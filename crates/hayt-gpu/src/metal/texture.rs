@@ -16,6 +16,7 @@
 //! misses (untracked memory) is not uploaded.
 
 mod assist;
+mod here;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -1784,7 +1785,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
-    if work.len() >= 2 {
+    if !here::stays(&work) {
         let mast_pool = crate::descriptor::pool::mast_tex_pool();
         let workers = if let Some(pool) = mast_pool {
             work.len().min(pool.threads())
@@ -2047,7 +2048,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // zero `watch` locks held.
     let stagings: Vec<Staging> = if work.is_empty() {
         Vec::new()
-    } else if work.len() >= 2 {
+    } else if !here::stays(&work) {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
         // LPT greedy bin-packing by estimated pixel count so large streamed
         // textures balance across workers instead of stacking on one core.
