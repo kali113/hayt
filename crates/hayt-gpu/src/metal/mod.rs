@@ -687,6 +687,321 @@ pub fn proof_b2_compute_fma(a: f32, b: f32, c: f32) -> Result<(String, u32, u32)
     Ok((dev, got_bits, exp_bits))
 }
 
+/// Proof B: translates a real RDNA2 Vertex Shader + Pixel Shader pair through `hayt-shader`
+/// (Direct-AIR 2.7 `HAIR`), compiles them into a Metal render pipeline via `Metal::render_pipeline`
+/// (ABI 42, zero Wine, zero Mast), clears an offscreen 64x64 `RGBA8Unorm` texture to red,
+/// draws a full-screen triangle whose vertex positions come from a real Metal vertex buffer and
+/// whose color comes from the pixel shader's root constants `[r, g, b, a]`, downloads the texture
+/// into a `0xAA`-poisoned shared buffer, and returns `(device_name, rgba_bytes)`.
+#[cfg(target_os = "macos")]
+pub fn proof_b_draw_triangle(
+    width: u32,
+    height: u32,
+    color: [f32; 4],
+) -> Result<(String, Vec<u8>), String> {
+    use hayt_shader::dxbc::{FourCC, Part};
+    use hayt_shader::emit::root::{Visibility, with_root_signature};
+    use hayt_shader::native::{
+        HwStage, NativeProgram, RootParam, RootType, StageIo, Usage, VsInput,
+    };
+
+    let m = metal().ok_or_else(|| "Metal backend failed to initialize".to_owned())?;
+    let opts = hayt_shader::emit::Options {
+        air_direct: true,
+        ..Default::default()
+    };
+
+    let sig_part = |semantic: &str, sys_value: u32| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u32.to_le_bytes()); // element count = 1
+        b.extend_from_slice(&8u32.to_le_bytes()); // offset to first element
+        b.extend_from_slice(&32u32.to_le_bytes()); // semantic name offset (8 + 24)
+        b.extend_from_slice(&0u32.to_le_bytes()); // semantic index
+        b.extend_from_slice(&sys_value.to_le_bytes()); // D3D_NAME (0=undefined, 1=position)
+        b.extend_from_slice(&3u32.to_le_bytes()); // D3D_REGISTER_COMPONENT_FLOAT32
+        b.extend_from_slice(&0u32.to_le_bytes()); // register 0
+        b.extend_from_slice(&[0x0f, 0x0f, 0, 0]); // mask, read_write_mask
+        b.extend_from_slice(semantic.as_bytes());
+        b.push(0);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b
+    };
+
+    // 1. Minimal RDNA2 vertex shader: pass-through POSITION0 (v4..v7) -> SV_Position (pos0).
+    let vs_code: [u32; 3] = [
+        0xF800_08CF,
+        0x0706_0504, // exp pos0, v4, v5, v6, v7 done
+        0xBF81_0000, // s_endpgm
+    ];
+    let vs_native = NativeProgram {
+        stage: HwStage::Vs,
+        wave64: true,
+        vgprs: 8,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Vs {
+            inputs: vec![VsInput {
+                usage: Usage::Generic,
+                row: 0,
+                mask: 0xF,
+                vgpr: 4,
+            }],
+            outputs: Vec::new(),
+        },
+        code: vs_code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let vs_isgn = sig_part("POSITION", 0);
+    let vs_osgn = sig_part("SV_Position", 1);
+    let vs_container = hayt_shader::Container {
+        parts: vec![
+            Part { fourcc: FourCC(*b"ISGN"), data: &vs_isgn },
+            Part { fourcc: FourCC(*b"OSGN"), data: &vs_osgn },
+        ],
+    };
+    let vs_ir = hayt_shader::ir::build(&vs_native.code, vs_native.wave64, vs_native.vgprs)
+        .map_err(|e| format!("VS ir::build: {e}"))?;
+    let vs_st = hayt_shader::structure::structure(&vs_ir)
+        .map_err(|e| format!("VS structure: {e}"))?;
+    let vs_res = hayt_shader::resource::track(&vs_ir, &vs_native.layout, vs_native.stage, Some(&vs_st))
+        .map_err(|e| format!("VS resource::track: {e}"))?;
+    let vs_io = hayt_shader::io::raise(&vs_ir, &vs_native)
+        .map_err(|e| format!("VS io::raise: {e}"))?;
+    let vs_host = hayt_shader::emit::emit_with(&vs_container, &vs_native, &vs_ir, &vs_st, &vs_io, &vs_res, opts.clone())
+        .map_err(|e| format!("VS emit_with: {e}"))?;
+
+    // 2. Minimal RDNA2 pixel shader: output root constants s[0:3] -> mrt0.
+    let ps_code: [u32; 7] = [
+        0x7E08_0200, // v_mov_b32 v4, s0
+        0x7E0A_0201, // v_mov_b32 v5, s1
+        0x7E0C_0202, // v_mov_b32 v6, s2
+        0x7E0E_0203, // v_mov_b32 v7, s3
+        0xF800_180F,
+        0x0706_0504, // exp mrt0, v4, v5, v6, v7 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let ps_native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: ps_code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ps_isgn = sig_part("SV_Position", 1);
+    let ps_osgn = sig_part("SV_Target", 0);
+    let ps_container = hayt_shader::Container {
+        parts: vec![
+            Part { fourcc: FourCC(*b"ISGN"), data: &ps_isgn },
+            Part { fourcc: FourCC(*b"OSGN"), data: &ps_osgn },
+        ],
+    };
+    let ps_ir = hayt_shader::ir::build(&ps_native.code, ps_native.wave64, ps_native.vgprs)
+        .map_err(|e| format!("PS ir::build: {e}"))?;
+    let ps_st = hayt_shader::structure::structure(&ps_ir)
+        .map_err(|e| format!("PS structure: {e}"))?;
+    let ps_res = hayt_shader::resource::track(&ps_ir, &ps_native.layout, ps_native.stage, Some(&ps_st))
+        .map_err(|e| format!("PS resource::track: {e}"))?;
+    let ps_io = hayt_shader::io::raise(&ps_ir, &ps_native)
+        .map_err(|e| format!("PS io::raise: {e}"))?;
+    let ps_host = hayt_shader::emit::emit_with(&ps_container, &ps_native, &ps_ir, &ps_st, &ps_io, &ps_res, opts)
+        .map_err(|e| format!("PS emit_with: {e}"))?;
+
+    let layout = crate::pipeline::layout::layout(
+        &[(&vs_host, Visibility::Vertex), (&ps_host, Visibility::Pixel)],
+        false,
+        true,
+    );
+    let vs_c = with_root_signature(&vs_host.dxil, &layout.root.for_stage(Visibility::Vertex).serialize())
+        .map_err(|e| format!("VS with_root_signature: {e}"))?;
+    let ps_c = with_root_signature(&ps_host.dxil, &layout.root.for_stage(Visibility::Pixel).serialize())
+        .map_err(|e| format!("PS with_root_signature: {e}"))?;
+
+    let vs_hair = hayt_shader::emit::air::extract_hair_part(&vs_c)
+        .ok_or_else(|| "hayt-shader did not emit Direct-AIR HAIR for VS".to_owned())?;
+    let ps_hair = hayt_shader::emit::air::extract_hair_part(&ps_c)
+        .ok_or_else(|| "hayt-shader did not emit Direct-AIR HAIR for PS".to_owned())?;
+    eprintln!(
+        "proof-b: vs_hair={} bytes, ps_hair={} bytes",
+        vs_hair.len(),
+        ps_hair.len()
+    );
+
+    let mut targets = RenderTargets::default();
+    targets.colors[0] = format::mtl::RGBA8_UNORM;
+    targets.samples = 1;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    targets.topology = 3; // MTLPrimitiveTopologyClassTriangle
+
+    let mut name = [0u8; 40];
+    name[..8].copy_from_slice(b"POSITION");
+    let inputs = [VertexInput {
+        name,
+        format: 31, // MTLVertexFormatFloat4
+        offset: 0,
+        slot: 0,
+        instanced: 0,
+        step_rate: 0,
+    }];
+
+    let pipeline = m
+        .render_pipeline(Program::Vertex(vs_hair), Some(ps_hair), &targets, &inputs)
+        .map_err(|e| format!("Metal::render_pipeline: {e}"))?;
+
+    // Full-screen triangle vertex buffer.
+    let verts: [[f32; 4]; 3] = [
+        [-1.0, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+    ];
+    let vb = m
+        .new_buffer(4096)
+        .ok_or_else(|| "new_buffer(vb) failed".to_owned())?;
+    // SAFETY: `vb.cpu` is a valid resident shared buffer of 4096 bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            verts.as_ptr().cast::<u8>(),
+            vb.cpu as *mut u8,
+            std::mem::size_of_val(&verts),
+        );
+    }
+
+    let row_bytes = (width as usize) * 4;
+    let total_bytes = row_bytes * (height as usize);
+    let tex = m
+        .texture(TextureArgs {
+            kind: 2, // MTLTextureType2D
+            format: format::mtl::RGBA8_UNORM,
+            width: u64::from(width),
+            height: u64::from(height),
+            depth: 1,
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage: 1 | 4, // ShaderRead | RenderTarget
+            storage: 2,   // Private
+            ..Default::default()
+        })
+        .ok_or_else(|| "texture creation failed".to_owned())?;
+    let rb = m
+        .new_buffer(total_bytes)
+        .ok_or_else(|| "new_buffer(readback) failed".to_owned())?;
+    // Poison readback buffer with 0xAA.
+    // SAFETY: `rb.cpu` is a valid resident shared buffer of `total_bytes`.
+    unsafe {
+        std::ptr::write_bytes(rb.cpu as *mut u8, 0xAA, total_bytes);
+    }
+
+    let ps_args: Vec<u8> = color.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+
+    let mut stream = Stream::default();
+    stream.pass(
+        &[(
+            stream::Attachment {
+                texture: tex.handle,
+                level: 0,
+                slice: 0,
+                load: 1,  // Clear to red; the drawn triangle must overwrite every pixel.
+                store: 0, // Store
+            },
+            [1.0, 0.0, 0.0, 1.0],
+        )],
+        None,
+        None,
+        (width, height),
+        1,
+        1,
+    );
+    stream.render_pipeline(pipeline.handle, 0);
+    stream.raster(0, 0, 0, [0.0; 3], 0); // cull none
+    stream.viewports(&[[0.0, 0.0, width as f32, height as f32, 0.0, 1.0]]);
+    stream.scissors(&[[0, 0, width, height]]);
+    stream.vertex_buffers(&[(0, vb.handle, 0, 16)]);
+    stream.args(stream::RenderStage::Fragment, (0, 0), &ps_args);
+    stream.draw(3, 0, 3, 1, 0); // MTLPrimitiveTypeTriangle, 3 vertices
+    stream.end_pass();
+    stream.barrier();
+    stream.download(
+        tex.handle,
+        0,
+        0,
+        [0, 0, 0],
+        [width, height, 1],
+        rb.handle,
+        0,
+        row_bytes as u64,
+        total_bytes as u64,
+    );
+
+    let serial = m
+        .submit(&mut stream)
+        .map_err(|w| format!("Metal stream submit failed at word {w}"))?;
+    let waited = m.wait(serial, Duration::from_secs(10));
+    if waited < serial {
+        m.release(rb.handle);
+        m.release(tex.handle);
+        m.release(vb.handle);
+        m.release(pipeline.handle);
+        return Err(format!("GPU wait timed out: got {waited}, expected {serial}"));
+    }
+    if m.errors() != 0 {
+        m.release(rb.handle);
+        m.release(tex.handle);
+        m.release(vb.handle);
+        m.release(pipeline.handle);
+        return Err(format!("Metal command buffer reported {} error(s)", m.errors()));
+    }
+
+    let mut out = vec![0u8; total_bytes];
+    // SAFETY: GPU finished `serial`; `rb.cpu` holds the readback bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(rb.cpu as *const u8, out.as_mut_ptr(), total_bytes);
+    }
+
+    m.release(rb.handle);
+    m.release(tex.handle);
+    m.release(vb.handle);
+    m.release(pipeline.handle);
+
+    let mut info_c = 0u64;
+    let mut info_e = 0u64;
+    let mut info_g = 0u64;
+    let mut info = InitArgs {
+        abi: bridge::ABI,
+        ok: 0,
+        completion: (&mut info_c as *mut u64) as u64,
+        errors: (&mut info_e as *mut u64) as u64,
+        gpu_ns: (&mut info_g as *mut u64) as u64,
+        max_buffer: 0,
+        working_set: 0,
+        unified: 0,
+        max_samplers: 0,
+        flags: 1,
+        host_flags: 1,
+        name: [0u8; 64],
+        err: [0u8; 128],
+        cache: [0u8; 512],
+    };
+    // SAFETY: `InitArgs` matches entry 0 (`init`).
+    unsafe { m.bridge.call(Call::Init, &mut info) };
+    let dev = bridge::text(&info.name);
+    Ok((dev, out))
+}
+
 /// A compute pipeline: its handle and thread-group size.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ComputePipeline {
