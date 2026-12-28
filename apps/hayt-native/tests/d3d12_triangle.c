@@ -41,6 +41,10 @@ static const GUID IID_ID3D12GraphicsCommandList =
     { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
 static const GUID IID_ID3D12Fence =
     { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
+static const GUID IID_ID3D12DescriptorHeap =
+    { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
+static const GUID IID_ID3D12Resource =
+    { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
 
 /* Imports from d3d12_xs.dll and kernel32.dll */
 __declspec(dllimport) HRESULT D3D12XboxCreateDevice(
@@ -49,6 +53,9 @@ __declspec(dllimport) HRESULT D3D12XboxCreateDevice(
     const GUID *iid,
     void **out_device);
 
+__declspec(dllimport) HANDLE CreateEventW(void *sec, int manual, int initial, const uint16_t *name);
+__declspec(dllimport) UINT WaitForSingleObject(HANDLE h, UINT ms);
+__declspec(dllimport) int CloseHandle(HANDLE h);
 __declspec(dllimport) void ExitProcess(UINT code);
 
 static inline void *vtbl_fn(void *obj, UINT slot) {
@@ -61,7 +68,20 @@ typedef UINT    (*GetNodeCountFn)(void *this_ptr);
 typedef HRESULT (*CreateCommandQueueFn)(void *this_ptr, const void *desc, const GUID *iid, void **out);
 typedef HRESULT (*CreateCommandAllocatorFn)(void *this_ptr, UINT type, const GUID *iid, void **out);
 typedef HRESULT (*CreateCommandListFn)(void *this_ptr, UINT node_mask, UINT type, void *alloc, void *pso, const GUID *iid, void **out);
+typedef HRESULT (*CreateDescriptorHeapFn)(void *this_ptr, const void *desc, const GUID *iid, void **out);
+typedef void    (*CreateRtvFn)(void *this_ptr, void *resource, const void *desc, UINT64 handle);
+typedef HRESULT (*CreateCommittedResourceFn)(
+    void *this_ptr, const void *heap, UINT heap_flags, const void *desc,
+    UINT state, const void *clear, const GUID *iid, void **out);
 typedef HRESULT (*CreateFenceFn)(void *this_ptr, UINT64 initial, UINT flags, const GUID *iid, void **out);
+
+typedef UINT64  (*GetCpuHeapStartFn)(void *this_ptr);
+typedef void    (*ClearRtvFn)(void *this_ptr, UINT64 rtv, const float color[4], UINT num_rects, const void *rects);
+typedef HRESULT (*CloseFn)(void *this_ptr);
+typedef void    (*ExecuteCommandListsFn)(void *this_ptr, UINT count, void *const *lists);
+typedef HRESULT (*QueueSignalFn)(void *this_ptr, void *fence, UINT64 value);
+typedef HRESULT (*SetEventOnCompletionFn)(void *this_ptr, UINT64 value, HANDLE event);
+typedef UINT64  (*GetCompletedValueFn)(void *this_ptr);
 
 /* Minimal D3D12_COMMAND_QUEUE_DESC (24 bytes). */
 typedef struct {
@@ -71,6 +91,23 @@ typedef struct {
     UINT NodeMask;
     uint64_t Extra;
 } QueueDesc;
+
+/* D3D12_DESCRIPTOR_HEAP_DESC (16 bytes). */
+typedef struct {
+    UINT Type;
+    UINT NumDescriptors;
+    UINT Flags;
+    UINT NodeMask;
+} HeapDesc;
+
+/* D3D12_HEAP_PROPERTIES (20 bytes). */
+typedef struct {
+    UINT Type;
+    UINT CPUPageProperty;
+    UINT MemoryPoolPreference;
+    UINT CreationNodeMask;
+    UINT VisibleNodeMask;
+} HeapProps;
 
 void _start(void) {
     /* 1. Create device (version 2.4 = 0x00020004). */
@@ -82,46 +119,106 @@ void _start(void) {
     }
 
     /* 2. GetNodeCount() -> slot 7 (must return 1). */
-    GetNodeCountFn get_node_count = (GetNodeCountFn)vtbl_fn(device, 7);
-    if (get_node_count(device) != 1) {
+    if (((GetNodeCountFn)vtbl_fn(device, 7))(device) != 1) {
         ExitProcess(11);
     }
 
     /* 3. CreateCommandQueue -> slot 8. */
     QueueDesc qdesc = { 0, 0, 0, 0, 0 };
     void *queue = 0;
-    CreateCommandQueueFn create_queue = (CreateCommandQueueFn)vtbl_fn(device, 8);
-    hr = create_queue(device, &qdesc, &IID_ID3D12CommandQueue, &queue);
+    hr = ((CreateCommandQueueFn)vtbl_fn(device, 8))(device, &qdesc, &IID_ID3D12CommandQueue, &queue);
     if (hr != 0 || !queue) {
         ExitProcess(12);
     }
 
     /* 4. CreateCommandAllocator -> slot 9. */
     void *alloc = 0;
-    CreateCommandAllocatorFn create_alloc = (CreateCommandAllocatorFn)vtbl_fn(device, 9);
-    hr = create_alloc(device, 0, &IID_ID3D12CommandAllocator, &alloc);
+    hr = ((CreateCommandAllocatorFn)vtbl_fn(device, 9))(device, 0, &IID_ID3D12CommandAllocator, &alloc);
     if (hr != 0 || !alloc) {
         ExitProcess(13);
     }
 
     /* 5. CreateCommandList -> slot 12. */
     void *list = 0;
-    CreateCommandListFn create_list = (CreateCommandListFn)vtbl_fn(device, 12);
-    hr = create_list(device, 0, 0, alloc, 0, &IID_ID3D12GraphicsCommandList, &list);
+    hr = ((CreateCommandListFn)vtbl_fn(device, 12))(device, 0, 0, alloc, 0, &IID_ID3D12GraphicsCommandList, &list);
     if (hr != 0 || !list) {
         ExitProcess(14);
     }
 
-    /* 6. CreateFence -> slot 36. */
+    /* 6. CreateDescriptorHeap (RTV, 1 descriptor) -> slot 14. */
+    HeapDesc rtv_hdesc = { 2 /* RTV */, 1, 0, 0 };
+    void *rtv_heap = 0;
+    hr = ((CreateDescriptorHeapFn)vtbl_fn(device, 14))(device, &rtv_hdesc, &IID_ID3D12DescriptorHeap, &rtv_heap);
+    if (hr != 0 || !rtv_heap) {
+        ExitProcess(16);
+    }
+    UINT64 rtv_handle = ((GetCpuHeapStartFn)vtbl_fn(rtv_heap, 9))(rtv_heap);
+    if (!rtv_handle) {
+        ExitProcess(17);
+    }
+
+    /* 7. CreateCommittedResource (64x64 RGBA8_UNORM render target) -> slot 27. */
+    HeapProps def_heap = { 1 /* DEFAULT */, 0, 0, 1, 1 };
+    uint32_t rt_desc[14] = {
+        3 /* TEX2D */, 0, 0, 0,
+        64 /* width */, 0, 64 /* height */, 1 | (1 << 16) /* depth|mips */,
+        28 /* R8G8B8A8_UNORM */, 1 /* sample count */, 0 /* quality */,
+        0x105 /* layout/flags */, 0, 0
+    };
+    void *rt = 0;
+    hr = ((CreateCommittedResourceFn)vtbl_fn(device, 27))(
+        device, &def_heap, 0, rt_desc, 4 /* RENDER_TARGET */, 0, &IID_ID3D12Resource, &rt);
+    if (hr != 0 || !rt) {
+        ExitProcess(18);
+    }
+
+    /* 8. CreateRenderTargetView -> slot 20. */
+    ((CreateRtvFn)vtbl_fn(device, 20))(device, rt, 0, rtv_handle);
+
+    /* 9. CreateFence -> slot 36. */
     void *fence = 0;
-    CreateFenceFn create_fence = (CreateFenceFn)vtbl_fn(device, 36);
-    hr = create_fence(device, 0, 0, &IID_ID3D12Fence, &fence);
+    hr = ((CreateFenceFn)vtbl_fn(device, 36))(device, 0, 0, &IID_ID3D12Fence, &fence);
     if (hr != 0 || !fence) {
         ExitProcess(15);
     }
 
+    /* 10. ClearRenderTargetView (red) -> list slot 52, Close -> list slot 9. */
+    float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    ((ClearRtvFn)vtbl_fn(list, 52))(list, rtv_handle, red, 0, 0);
+    hr = ((CloseFn)vtbl_fn(list, 9))(list);
+    if (hr != 0) {
+        ExitProcess(19);
+    }
+
+    /* 11. ExecuteCommandLists -> queue slot 10, Signal -> queue slot 14. */
+    void *lists[1] = { list };
+    ((ExecuteCommandListsFn)vtbl_fn(queue, 10))(queue, 1, lists);
+    hr = ((QueueSignalFn)vtbl_fn(queue, 14))(queue, fence, 1);
+    if (hr != 0) {
+        ExitProcess(20);
+    }
+
+    /* 12. Wait for fence via OS event. */
+    HANDLE ev = CreateEventW(0, 0, 0, 0);
+    if (!ev) {
+        ExitProcess(21);
+    }
+    hr = ((SetEventOnCompletionFn)vtbl_fn(fence, 9))(fence, 1, ev);
+    if (hr != 0) {
+        ExitProcess(22);
+    }
+    if (WaitForSingleObject(ev, 5000) != 0) {
+        ExitProcess(23);
+    }
+    if (((GetCompletedValueFn)vtbl_fn(fence, 8))(fence) < 1) {
+        ExitProcess(24);
+    }
+    CloseHandle(ev);
+
     /* Release created objects in reverse order. */
     ((ReleaseFn)vtbl_fn(fence, 2))(fence);
+    ((ReleaseFn)vtbl_fn(rt, 2))(rt);
+    ((ReleaseFn)vtbl_fn(rtv_heap, 2))(rtv_heap);
     ((ReleaseFn)vtbl_fn(list, 2))(list);
     ((ReleaseFn)vtbl_fn(alloc, 2))(alloc);
     ((ReleaseFn)vtbl_fn(queue, 2))(queue);

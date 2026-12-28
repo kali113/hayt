@@ -172,9 +172,11 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
     // SAFETY: forwarded straight into `hayt-gpu`'s own COM implementation.
     let ret = unsafe { f(a0, a1, a2, a3, a4, a5, a6, a7) };
     c.r[hayt_rt::reg::RAX] = ret;
+    // Pop the guest return address pushed by the caller's `call` (matching `rt_host.c`).
+    c.r[hayt_rt::reg::RSP] = c.r[hayt_rt::reg::RSP].wrapping_add(8);
 
     // Register vtables of any newly returned child COM object written through an `out` pointer.
-    for out_cand in [a3, a2, a4, a5] {
+    for out_cand in [a3, a2, a4, a5, a6, a7] {
         // Cheap heuristic only when `ret == 0` (S_OK) and `out_cand` is a valid non-null aligned stack/heap ptr.
         if ret == 0 && out_cand != 0 && (out_cand & 7) == 0 && out_cand > 0x1_0000 {
             // SAFETY: probe via `hayt_platform::mem::query` before reading.
@@ -190,13 +192,9 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
                         && hayt_platform::mem::query(maybe_vtbl as usize).is_some()
                     {
                         let first_fn = unsafe { *maybe_vtbl };
-                        let is_known_qi = com_table()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains(&first_fn);
-                        if !is_known_qi && first_fn > 0x1_0000 {
+                        if first_fn > 0x1_0000 {
                             // Newly created `hayt-gpu` child object: register its vtable slots conservatively.
-                            // IUnknown (3) + ID3D12Object (4) + interface methods; stop at null.
+                            // IUnknown (3) + ID3D12Object (4) + interface methods; stop at null or 160.
                             let mut n = 0usize;
                             while n < 160 {
                                 let p = unsafe { *maybe_vtbl.add(n) };
@@ -206,7 +204,7 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
                                 n += 1;
                             }
                             if n >= 3 {
-                                register_com_object(maybe_obj, n.min(80));
+                                register_com_object(maybe_obj, n);
                             }
                         }
                     }
@@ -344,6 +342,27 @@ fn cmd_run(
             binding: hayt_rt::Binding::Typed(
                 hayt_gpu::root::serialize_versioned as *const std::ffi::c_void,
                 "iii>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "CreateEventW",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::CreateEventW as *const std::ffi::c_void,
+                "iiii>i",
+            ),
+        },
+        hayt_rt::Import {
+            name: "WaitForSingleObject",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::WaitForSingleObject as *const std::ffi::c_void,
+                "ii>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "CloseHandle",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::CloseHandle as *const std::ffi::c_void,
+                "i>w",
             ),
         },
     ];
