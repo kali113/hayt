@@ -31,6 +31,9 @@ Included third-party material
   sources (MIT licence, notice kept in the folder).
 - tools/macos/patches-wine12/ and tools/macos/patches-fex/: patches applied to
   Wine 12 (LGPL-2.1-or-later) and FEX-Emu (MIT) during ARM64 setup.
+- crates/hayt-gpu/src/mac_switches.rs (AIR_BOUNDS_DEFAULT_MARKS): the list of
+  particle programs that keep their bounds checks comes from HybridMac
+  (GPL-3.0-or-later).
 
 Fetched at setup, not included
 ------------------------------
