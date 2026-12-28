@@ -118,7 +118,7 @@ mod tests {
         let rays: Vec<_> = settings(true, true).filter(|s| s.0.starts_with("rt_") || s.0 == "volumetrics_raymarch_quality").collect();
         assert!(rays.contains(&("rt_local_shadows", HIGH)));
         assert!(rays.contains(&("volumetrics_raymarch_quality", MEDIUM)));
-        assert!(!rays.iter().any(|s| s.0 == "rt_directional_shadows"));
+        assert!(rays.contains(&("rt_directional_shadows", HIGH)));
     }
 
     #[test]
