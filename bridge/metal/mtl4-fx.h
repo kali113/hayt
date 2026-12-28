@@ -2171,6 +2171,7 @@ static int mtl4_fx_enabled(void) { return 0; }
 static BOOL fg_risk_wanted(void) { return YES; }
 static void mtl4_fx_init(void) {}
 static void mtl4_fg_project_release(void) {}
+#include "fg-scene.h" // Redstone takes the scene without its HUD on the Metal 3 presenter too
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,

@@ -343,8 +343,9 @@ int main(void) { puts("no Metal 4 in this SDK"); return 0; }
 #endif
 TEST
 } > "$tmp/t.m"
+/usr/bin/clang++ -std=c++17 -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -Ibridge/metal -x objective-c++ -c bridge/metal/redstone-glue.h -o "$tmp/redstone.o"
 /usr/bin/clang -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -iquote . -iquote tools/metal/frame-replay -iquote bridge/metal "$tmp/t.m" \
-    bridge/metal/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
+    bridge/metal/dualsense.m "$tmp/redstone.o" -lc++ -framework CoreAudio -framework GameController -framework CoreHaptics \
     -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/t"
 run() {
     env HAYT_METALFX_FG_HITCH_SKIP=1 HAYT_METALFX_FG=1 HAYT_METALFX_FG_PROJECT=1 HAYT_METALFX_FG_SETTLE=1 HAYT_METAL4_CMD=1 HAYT_METAL_CACHE=0 \
