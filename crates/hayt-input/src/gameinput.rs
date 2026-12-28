@@ -881,6 +881,11 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// Anti-lag fresh read: the title is about to look, its look count and how many the poll
+    /// loop has served, plus the condition variables that wake the loop and the look.
+    wanted: Mutex<[u64; 2]>,
+    want: Condvar,
+    read: Condvar,
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -922,6 +927,9 @@ impl Hub {
                 controls_watcher: bind::Watcher::default(),
             }),
             returned: Condvar::new(),
+            wanted: Mutex::new([0, 0]),
+            want: Condvar::new(),
+            read: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -931,6 +939,37 @@ impl Hub {
             }
             &*hub
         }
+    }
+
+    /// How long [`Hub::freshen`] waits for the poll loop to read the controller anew.
+    const PATIENCE: Duration = Duration::from_millis(2);
+
+    /// The look count the poll loop is to serve; waits for a new look at most [`POLL`].
+    fn until_wanted(&self) -> u64 {
+        let wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        let (wanted, _) = self
+            .want
+            .wait_timeout_while(wanted, POLL, |w| w[0] == w[1])
+            .unwrap_or_else(|e| e.into_inner());
+        wanted[0]
+    }
+
+    /// The title is about to look at the controller: the poll loop reads it now, and this waits for that reading
+    /// for at most [`Hub::PATIENCE`].
+    fn freshen(&self) {
+        let mine = {
+            let mut wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+            wanted[0] += 1;
+            wanted[0]
+        };
+        #[cfg(windows)]
+        hayt_metal_bridge::dualsense::fresh();
+        self.want.notify_one();
+        let wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .read
+            .wait_timeout_while(wanted, Self::PATIENCE, |w| w[1] < mine)
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// A hub over the host's input, polled from now on.
@@ -944,13 +983,15 @@ impl Hub {
             // input the title got; a poll that panics is logged and the next one runs.
             let mut panics = 0u32;
             loop {
-                hayt_gpu::pause::sleep(POLL);
+                let wanted = hub.until_wanted();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.poll())).is_err() {
                     panics += 1;
                     if panics <= 5 {
                         tracing::error!(panics, "input: a poll panicked; input goes on with the next poll");
                     }
                 }
+                hub.wanted.lock().unwrap_or_else(|e| e.into_inner())[1] = wanted;
+                hub.read.notify_all();
             }
         });
         hub
@@ -1406,6 +1447,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    hayt_gpu::anti_lag::looks(Some(|| hub.freshen()));
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]

@@ -743,6 +743,8 @@ static int fg_pass_capture_mtl4(
     [cap_retain addObject:snap_m];
     dispatch_semaphore_t csem = mtl4_pres_sem[cap_slot];
     MTL4CommitOptions *copts = [MTL4CommitOptions new];
+    u64 al_cap = 0;
+    AL_PART_M4(al_cap, copts);
     uint32_t cap_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
     [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)cap_retain;
@@ -1394,6 +1396,8 @@ static BOOL present_mtl4_body_impl(
                                     dispatch_semaphore_t snsem = mtl4_pres_sem[snap_slot];
                                     uint32_t sn_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
                                     MTL4CommitOptions *snopts = [MTL4CommitOptions new];
+                                    u64 al_sn = 0;
+                                    AL_PART_M4(al_sn, snopts);
                                     [snopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                         (void)sn_retain;
                                         if (fb.error) {
@@ -1588,6 +1592,8 @@ static BOOL present_mtl4_body_impl(
                                 ? atomic_load_explicit(&mtl4_fg_gen, memory_order_relaxed)
                                 : atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
+                            u64 al_fg = 0;
+                            AL_PART_M4(al_fg, fgopts);
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
                                 if (fb.error) {
@@ -1606,6 +1612,7 @@ static BOOL present_mtl4_body_impl(
                                 free(fg_gtr_copy);
                                 dispatch_semaphore_signal(fgsem);
                             }];
+                            al_sends(frame_id, 0);
                             hg_hand(fgq, cb_fg4, fgopts);
                             if (fg_async) {
                                 u64 fg_done = atomic_fetch_add_explicit(&mtl4_fg_val, 1, memory_order_acq_rel) + 1;
@@ -1728,6 +1735,8 @@ static BOOL present_mtl4_body_impl(
             dispatch_semaphore_t ssem = mtl4_pres_sem[seed_slot];
             uint32_t seed_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
             MTL4CommitOptions *sopts = [MTL4CommitOptions new];
+            u64 al_seed = 0;
+            AL_PART_M4(al_seed, sopts);
             [sopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                 (void)seed_retain;
                 if (fb.error) {
@@ -1921,6 +1930,8 @@ static BOOL present_mtl4_body_impl(
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
         __block uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
+        u64 al_i = 0;
+        AL_PART_M4(al_i, iopts);
         __block u64 interp_commit_ns = now_ns();
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
@@ -1931,6 +1942,7 @@ static BOOL present_mtl4_body_impl(
                 if (error_word) atomic_fetch_add(error_word, 1);
                 mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
             }
+            al_pair_over('g', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
             dispatch_semaphore_signal(isem);
         }];
         if (!disp_bail_hold && spacing_enabled()) {
@@ -2098,8 +2110,12 @@ static BOOL present_mtl4_body_impl(
     __block uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
+    u64 al_r = 0;
+    AL_PART_M4(al_r, ropts);
     __block u64 real_commit_ns = now_ns();
+    al_sends(frame_id, 1);
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        al_pair_over('p', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
         (void)real_retain;
         visual_shot_finish(vshot_tex, vshot_path, frame_id, fb.error == nil);
         defer_unresident_drain(real_defer_unres);
@@ -2127,6 +2143,8 @@ static BOOL present_mtl4_body_impl(
         hg_show(to, drawable, fg_paced_real ? (double)fg_pace_dt : 0, 0, mtl4_disp_ev, disp_done);
         mtl4_capture_scope_frame_boundary();
     };
+    if (drawable) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
+    if (drawable_interp) [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
     if (in_turn) {
         present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
             // The queue as it is now: a fault may have replaced it since.

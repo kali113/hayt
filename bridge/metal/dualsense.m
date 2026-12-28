@@ -1034,6 +1034,18 @@ uint32_t wm_dualsense_call(void *args)
         return 0;
     }
 #endif
+    if (a->op == 14) {
+        // Fresh read (anti-lag): read the controller now, not at the timer's last tick.
+        if (NSThread.isMainThread) tick();
+        else {
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(usb_queue, ^{ @autoreleasepool { tick(); } dispatch_semaphore_signal(done); });
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_MSEC));
+        }
+        *a = latest;
+        a->op = 0;
+        return 0;
+    }
     if (a->op > 10) return 1;
     if (a->op == 8) {
         if (a->buttons != sizeof(PadAudio)) return 1;

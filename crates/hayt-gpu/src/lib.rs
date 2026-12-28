@@ -24,6 +24,8 @@
 // mac: `HAYT_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;
+// mac: always-on anti-lag; plain std, so its tests run everywhere.
+pub mod anti_lag;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]

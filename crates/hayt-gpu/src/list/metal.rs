@@ -825,6 +825,8 @@ pub(crate) struct Recording {
     discarded_subres: Vec<(Handle, SubresRange)>,
     /// Active native Metal occlusion query (`HAYT_METAL_OCCLUSION=1`).
     active_occlusion: Option<(Handle, u32)>,
+    /// When this list was closed and by which thread, for [`crate::anti_lag`].
+    recorded: crate::anti_lag::Closed,
 }
 
 impl Default for Recording {
@@ -889,6 +891,7 @@ impl Default for Recording {
             live_pass_writes: Vec::new(),
             discarded_subres: Vec::new(),
             active_occlusion: None,
+            recorded: None,
         }
     }
 }
@@ -922,6 +925,8 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
 pub(crate) struct MetalSlot {
     recording: std::cell::UnsafeCell<Option<Recording>>,
     published: std::sync::Mutex<Vec<Arc<Segment>>>,
+    /// The closure time and thread of the recording, for [`crate::anti_lag`], taken once by the queue.
+    recorded: std::sync::Mutex<crate::anti_lag::Closed>,
 }
 
 // SAFETY: D3D12 guarantees an open command list has one exclusive recording
@@ -934,6 +939,7 @@ impl MetalSlot {
         Self {
             recording: std::cell::UnsafeCell::new(None),
             published: std::sync::Mutex::new(Vec::new()),
+            recorded: std::sync::Mutex::new(None),
         }
     }
 
@@ -954,11 +960,16 @@ impl MetalSlot {
         *self.published.lock().unwrap_or_else(|e| e.into_inner()) = segments;
     }
 
+    fn publish_recorded(&self, recorded: crate::anti_lag::Closed) {
+        *self.recorded.lock().unwrap_or_else(|e| e.into_inner()) = recorded;
+    }
+
     fn clear_published(&self) {
         self.published
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self.recorded.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn segments(&self) -> Vec<Arc<Segment>> {
@@ -1013,6 +1024,14 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
         r.flush_pending_rt();
         f(r);
     });
+}
+
+/// When the title closed the list and by which thread, for [`crate::anti_lag`]; `None` where it is handed over again
+/// without having been recorded anew.
+pub(crate) fn newly_recorded(this: This) -> crate::anti_lag::Closed {
+    // SAFETY: the queue passes lists the title submits; reads only `recorded`.
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.recorded.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The list's segments to submit: those it closed, in order.
@@ -3062,15 +3081,18 @@ fn maybe_promote_recording_thread(draws: u64, dispatches: u64) {
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
-    let (done, draws, dispatches) = with_state(this, |r| {
+    let (done, draws, dispatches, recorded) = with_state(this, |r| {
         let (draws, dispatches) = r.counted;
         r.count();
         r.close_with(uploads);
-        (r.done.clone(), draws, dispatches)
+        r.recorded = crate::anti_lag::closes();
+        (r.done.clone(), draws, dispatches, r.recorded)
     });
     // SAFETY: called from the list's own methods; publishes closed segments
     // under the mutex for cross-thread queue submission (`segments()`).
-    unsafe { &*this.cast::<List>() }.metal.publish(done);
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.publish(done);
+    list.metal.publish_recorded(recorded);
     maybe_promote_recording_thread(draws, dispatches);
     crate::object::S_OK
 }
@@ -6691,7 +6713,7 @@ mod tests {
         assert!(r.copy_region(&CopyLocation::placed(rows[1], footprint), [0; 3], &CopyLocation::whole(c), None));
         r.close();
         for segment in &r.done {
-            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            let serial = m.submit_words(segment.stream.words(), 0).expect("the stream decodes");
             assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
         }
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
