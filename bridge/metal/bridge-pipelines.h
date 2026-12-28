@@ -2440,7 +2440,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+struct submit_args { u64 stream, words, ok, serial, bad, waited; };        // waited: how long it stood in line, in ns
 struct wait_args { u64 serial, timeout_ms, done; };
 static id<MTLCounterSet> gt_set;
 // HAYT_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every

@@ -2878,7 +2878,7 @@ fn a_build_whose_title_memory_is_gone_at_submission_is_built_empty() {
         let resolved = s.resolved(|va, len, _| if gone { (scratch, 0, 0, scratch_gpu, None) } else { memory::resolve(va, len) });
         assert_eq!(resolved.is_some(), gone, "the stream changes only where an address moved");
         let serial = match &resolved {
-            Some((words, _bytes)) => m.submit_words(words).expect("submit"),
+            Some((words, _bytes)) => m.submit_words(words, 0).expect("submit"),
             None => m.submit(&mut s).expect("submit"),
         };
         assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");

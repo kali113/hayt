@@ -529,12 +529,15 @@ enum SubmitJob {
         words: Packet,
         keep_bytes: Vec<Vec<u128>>,
         owed: Owed,
+        /// When it joined the queue, in ns from [`EPOCH`]; 0: not noted.
+        enq_ns: u64,
     },
     Uploads {
         seq: u64,
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
         coalesce_hint: bool,
+        enq_ns: u64,
     },
     Signal {
         fence: usize,
@@ -549,6 +552,15 @@ enum SubmitJob {
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
+}
+
+impl SubmitJob {
+    fn enq_ns(&self) -> u64 {
+        match self {
+            SubmitJob::Batch { enq_ns, .. } | SubmitJob::Uploads { enq_ns, .. } => *enq_ns,
+            _ => 0,
+        }
+    }
 }
 
 /// Lock-free submission token tracking so deferred unmaps (`memory::unwrap_deferred`)
@@ -873,19 +885,34 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
+static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// Nanoseconds since the first use of this queue worker.
+fn diag_now_ns() -> u64 {
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// For how long a job that joined the queue at `joined` has stood in it, in ns; 0 where nobody noted that.
+fn stood(joined: u64) -> u64 {
+    if joined == 0 { 0 } else { diag_now_ns().saturating_sub(joined) }
+}
+
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
+    let enq_ns = if crate::anti_lag::on() { diag_now_ns() } else { 0 };
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
     match &mut job {
-        SubmitJob::Batch { seq, owed, .. } => {
+        SubmitJob::Batch { seq, owed, enq_ns: at, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            *at = enq_ns;
             owed.max_seq = *seq;
             if cpu_write_drain_on() {
                 set_pending_seq(&owed.pending_ids, *seq);
             }
         }
-        SubmitJob::Uploads { seq, .. } => {
+        SubmitJob::Uploads { seq, enq_ns: at, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            *at = enq_ns;
         }
         _ => {}
     }
@@ -1110,7 +1137,7 @@ fn pump(s: &mut State) -> u32 {
                 batch_words = batch_words.prepend(patch_stream);
             }
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
+        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, enq_ns: 0 });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `hayt metal submit`
@@ -1209,6 +1236,9 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    if crate::anti_lag::on() {
+        crate::anti_lag::hands_over(lists.iter().map(|&l| crate::list::metal::newly_recorded(l)));
+    }
     workers();
     let timed = stats_timing_on();
     if timed {
@@ -1402,7 +1432,7 @@ fn upload_viewed() {
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint, enq_ns: 0 });
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -1527,6 +1557,8 @@ fn workers() {
                         q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let limit = merge_window(&q, wider);
+                    // When the latest of the jobs taken together joined the queue.
+                    let mut joined = first.enq_ns();
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
                     // and coalesce back-to-back queued non-empty Batches within the window so
                     // steady-state CB count stays low while an idle queue still commits immediately.
@@ -1534,16 +1566,17 @@ fn workers() {
                         SubmitJob::Uploads { seq: up_seq, stream, staging, .. }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed, enq_ns }) = q.pop_front() else {
                                 unreachable!()
                             };
+                            joined = joined.max(enq_ns);
                             let combined = words.prepend(stream);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, enq_ns }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
+                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed, ref mut enq_ns } = job
                         && !words.is_empty()
                     {
                         while matches!(
@@ -1551,11 +1584,13 @@ fn workers() {
                             Some(SubmitJob::Batch { words: next, .. })
                                 if !next.is_empty() && words.len() + next.len() <= limit
                         ) {
-                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
+                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed, enq_ns: next_enq }) =
                                 q.pop_front()
                             else {
                                 unreachable!()
                             };
+                            *enq_ns = (*enq_ns).max(next_enq);
+                            joined = joined.max(next_enq);
                             *seq = (*seq).max(next_seq);
                             owed.max_seq = owed.max_seq.max(next_owed.max_seq);
                             words.join(next_words);
@@ -1571,7 +1606,7 @@ fn workers() {
                     job
                 };
                 match job {
-                    SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                    SubmitJob::Batch { seq, words, keep_bytes, owed, .. } => {
                         if words.is_empty() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1593,7 +1628,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(words.payload(&mut scratch));
+                        let res = m.submit_words(words.payload(&mut scratch), stood(joined));
                         if scratch.capacity() > 128 * 1024 {
                             scratch = Vec::new();
                         }
@@ -1630,7 +1665,7 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging, .. } => {
-                        let res = m.submit(&mut stream);
+                        let res = m.submit_words(stream.sealed(), stood(joined));
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -1767,7 +1802,7 @@ mod tests {
         let batch = |count| {
             let mut words = Packet::new(false);
             words.resolved(vec![1; count]);
-            SubmitJob::Batch { seq: 1, words, keep_bytes: Vec::new(), owed: Owed::default() }
+            SubmitJob::Batch { seq: 1, words, keep_bytes: Vec::new(), owed: Owed::default(), enq_ns: 0 }
         };
         let mut queue = VecDeque::from([batch(1)]);
         assert_eq!(merge_window(&queue, true), MAX_MERGED_WORDS);

@@ -220,15 +220,45 @@ fn call(mut sample: Sample) -> Option<Sample> {
         .then_some(sample)
 }
 
+/// Set by the input poll thread when the title is about to look at the controller: the next [`poll`] asks the
+/// bridge to read it now (op 14) instead of at the bridge timer's last tick.
+static FRESH: AtomicBool = AtomicBool::new(false);
+
+/// The title is about to look at the controller: read it anew at the next poll.
+#[cfg(windows)]
+pub fn fresh() {
+    FRESH.store(true, Ordering::Release);
+}
+
 /// Never initialize the GPU from an input thread.
 #[cfg(windows)]
 pub fn poll() -> Option<Sample> {
     let bridge = crate::bridge::active()?;
-    poll_with(|sample| bridge.dualsense_sample(sample))
+    let fresh = FRESH.swap(false, Ordering::AcqRel);
+    let mut pad = Sample::default();
+    let send = |sample: &mut Sample| {
+        if fresh && sample.op == 0 {
+            // An earlier bridge leaves an unknown op untouched: then the poll goes out as op 0.
+            sample.op = 14;
+            let ok = bridge.dualsense_sample(sample);
+            if ok && sample.op == 14 {
+                sample.op = 0;
+                return bridge.dualsense_sample(sample);
+            }
+            return ok;
+        }
+        bridge.dualsense_sample(sample)
+    };
+    poll_with_send(send, &mut pad)
 }
 
 #[cfg(any(windows, test))]
-fn poll_with(mut send: impl FnMut(&mut Sample) -> bool) -> Option<Sample> {
+fn poll_with(send: impl FnMut(&mut Sample) -> bool) -> Option<Sample> {
+    poll_with_send(send, &mut Sample::default())
+}
+
+#[cfg(any(windows, test))]
+fn poll_with_send(mut send: impl FnMut(&mut Sample) -> bool, pad: &mut Sample) -> Option<Sample> {
     static SUPPORTED: AtomicBool = AtomicBool::new(false);
     if CHANGED.load(Ordering::Acquire) != 0 {
         let changes = CHANGED.swap(0, Ordering::Acquire);

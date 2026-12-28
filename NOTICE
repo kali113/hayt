@@ -18,6 +18,18 @@ Apple Silicon Macs from 2026 onward. The copyright of upstream authors in the
 parts derived from them is preserved; this release carries no change to their
 licence.
 
+Adapted code
+------------
+- bridge/metal/anti-lag.h, bridge/metal/anti-lag-glue.h and the bridge hooks
+  that feed them (bridge/metal/bridge-preamble.h, bridge-present.h,
+  bridge-submit.h, mtl4-fx.h, mtl4-cmd-submit.h, fg-spacing.h), the anti-lag
+  state in crates/hayt-gpu/src/anti_lag.rs and crates/hayt-gpu/src/list/metal.rs,
+  the input read-ahead in crates/hayt-input/src/gameinput.rs and the DualSense
+  report request in crates/hayt-metal-bridge/src/dualsense.rs, and
+  tools/macos/tests/anti-lag.sh: the anti-lag scheme (holding the title ahead
+  of its look at the controller), adapted from earlier GPL-3.0-or-later
+  projects, changed for Hayt; always on, with no switch.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

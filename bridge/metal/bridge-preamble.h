@@ -334,6 +334,17 @@ static double spacing_pair(id<MTLDrawable> generated, id<MTLDrawable> real, u64 
     [real addPresentedHandler:^(id<MTLDrawable> d) { sample(d.presentedTime, YES); }];
     return delay;
 }
+
+static void al_sleep(double seconds)
+{
+    static mach_timebase_info_data_t base;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&base); });
+    mach_wait_until(mach_absolute_time() + (u64)(seconds * 1e9 * base.denom / base.numer));
+}
+// Anti-lag: the title looks at the controller later.
+#include "anti-lag.h"
+#include "anti-lag-glue.h"
 // HAYT_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
 // allocation (about 0.35 ms for wrapped memory in the 160-185 s scene change of the boat run) and ran on the submit

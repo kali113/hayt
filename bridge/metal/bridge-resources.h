@@ -659,6 +659,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     hdr_display,
     configure_ct,
     window_display,
+    anti_lag,
 };
 
 static int32_t hayt_mast_metal_call(uint32_t code, void *args)
