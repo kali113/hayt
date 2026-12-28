@@ -103,7 +103,7 @@ pub mod external;
 pub mod fence;
 pub(crate) mod os_mem;
 #[cfg(target_os = "macos")]
-pub use metal::proof_b_gpu_clear_readback;
+pub use metal::{proof_b_gpu_clear_readback, proof_b2_compute_fma};
 // mac: plain std, so its tests run everywhere.
 #[cfg(any(windows, target_os = "macos"))]
 mod heap_worker;

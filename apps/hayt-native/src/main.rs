@@ -38,8 +38,10 @@ enum Cmd {
         #[arg(long)]
         quiet: bool,
     },
-    /// Run a real Proof B frame through hayt-gpu on Metal (not yet wired).
+    /// Run Proof B1: offscreen clear+download on Metal through hayt_gpu::metal.
     ProofB,
+    /// Run Proof B2: translated RDNA2 compute shader (v_fma_f32) through hayt-shader + hayt-gpu on Metal.
+    ProofB2,
 }
 
 fn main() -> Result<()> {
@@ -54,6 +56,7 @@ fn main() -> Result<()> {
             quiet,
         } => cmd_run(&pe, export.as_deref(), &arg, work_dir.as_deref(), quiet),
         Cmd::ProofB => cmd_proof_b(),
+        Cmd::ProofB2 => cmd_proof_b2(),
     }
 }
 
@@ -233,6 +236,30 @@ fn cmd_run(
     _quiet: bool,
 ) -> Result<()> {
     bail!("hayt-native run is macOS ARM64 only")
+}
+
+/// Proof B2: runs a real RDNA2 compute shader translated by `hayt-shader` on Metal via `hayt-gpu`.
+fn cmd_proof_b2() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let (a, b, c) = (3.5f32, 4.25f32, -1.125f32);
+        let (dev, got_bits, exp_bits) = hayt_gpu::proof_b2_compute_fma(a, b, c)
+            .map_err(|e| anyhow::anyhow!("Proof B2 failed: {e}"))?;
+        let got_f = f32::from_bits(got_bits);
+        let exp_f = f32::from_bits(exp_bits);
+        println!(
+            "hayt-native proof-b2 (hayt-shader -> hayt_gpu::metal compute v_fma_f32):\n  device: {dev}\n  input: a={a}, b={b}, c={c}\n  gpu: {got_f} ({got_bits:#010x})\n  ref: {exp_f} ({exp_bits:#010x})\n  exact_match: {}",
+            got_bits == exp_bits
+        );
+        if got_bits != exp_bits {
+            bail!("Proof B2 mismatch: got={got_bits:#010x}, expected={exp_bits:#010x}");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("hayt-native proof-b2 is macOS ARM64 only")
+    }
 }
 
 /// Proof B (partial — offscreen clear+download on the real Metal GPU through `crates/hayt-gpu`).

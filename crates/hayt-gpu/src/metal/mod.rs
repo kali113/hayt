@@ -489,6 +489,204 @@ pub fn proof_b_gpu_clear_readback(
     Ok((dev, out))
 }
 
+/// Proof B2: translates a real RDNA2 compute shader (`v_fma_f32 v0, s0, s1, s2` -> raw UAV)
+/// through `hayt-shader`, attaches its serialized root signature via `pipeline::layout`,
+/// compiles it to Metal via `Metal::compute_pipeline` (ABI 42, zero Wine, zero Mast),
+/// dispatches it on the Apple Silicon GPU via `hayt_gpu::metal::Stream`, waits for completion,
+/// and reads back the computed `f32` bits.
+#[cfg(target_os = "macos")]
+pub fn proof_b2_compute_fma(a: f32, b: f32, c: f32) -> Result<(String, u32, u32), String> {
+    use hayt_shader::emit::root::{Visibility, with_root_signature};
+    use hayt_shader::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+
+    let m = metal().ok_or_else(|| "Metal backend failed to initialize".to_owned())?;
+
+    // Minimal RDNA2 compute shader:
+    //   s_mov_b32 s5, 0
+    //   s_load_dwordx4 s[8:11], s[4:5], 0
+    //   v_mov_b32 v1, s0; v2, s1; v3, s2
+    //   v_fma_f32 v0, v1, v2, v3
+    //   buffer_store_dword v0, off, s[8:11], 0
+    //   s_endpgm
+    let words: [u32; 11] = [
+        0xBE85_0380,
+        0xF408_0202,
+        0xFA00_0000,
+        0x7E02_0200,
+        0x7E04_0201,
+        0x7E06_0202,
+        0xD54B_0000,
+        0x040E_0501,
+        0xE070_0000,
+        0x8002_0000,
+        0xBF81_0000,
+    ];
+    let param = |root, user_data, sgprs, slot| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            param(RootType::Constants, 0, 4, 0),
+            param(RootType::Table, 4, 1, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+
+    let p = hayt_shader::ir::build(&native.code, native.wave64, native.vgprs)
+        .map_err(|e| format!("hayt-shader ir::build: {e}"))?;
+    let st = hayt_shader::structure::structure(&p)
+        .map_err(|e| format!("hayt-shader structure: {e}"))?;
+    let res = hayt_shader::resource::track(&p, &native.layout, native.stage, Some(&st))
+        .map_err(|e| format!("hayt-shader resource::track: {e}"))?;
+    let io = hayt_shader::io::raise(&p, &native)
+        .map_err(|e| format!("hayt-shader io::raise: {e}"))?;
+    let empty = hayt_shader::Container { parts: Vec::new() };
+    let opts = hayt_shader::emit::Options {
+        air_direct: true,
+        ..Default::default()
+    };
+    let host_shader = hayt_shader::emit::emit_with(&empty, &native, &p, &st, &io, &res, opts)
+        .map_err(|e| format!("hayt-shader emit_with(air_direct): {e}"))?;
+
+    let hair_bytes = hayt_shader::emit::air::extract_hair_part(&host_shader.dxil);
+    eprintln!(
+        "proof-b2: dxil={} bytes, hair={:?}",
+        host_shader.dxil.len(),
+        hair_bytes.map(|b| b.len())
+    );
+
+    let layout = crate::pipeline::layout::layout(&[(&host_shader, Visibility::All)], true, true);
+    let container = with_root_signature(
+        &host_shader.dxil,
+        &layout.root.for_stage(Visibility::All).serialize(),
+    )
+    .map_err(|e| format!("with_root_signature: {e}"))?;
+
+    let hair_payload = hayt_shader::emit::air::extract_hair_part(&container)
+        .ok_or_else(|| "hayt-shader did not emit a Direct-AIR HAIR part".to_owned())?;
+    let pipeline = m
+        .compute_pipeline(hair_payload)
+        .map_err(|e| format!("Metal::compute_pipeline: {e}"))?;
+
+    // Allocate a 4 KiB output UAV buffer poisoned with 0xDEAD_BEEF.
+    let out_buf = m
+        .new_buffer(4096)
+        .ok_or_else(|| "new_buffer(out) failed".to_owned())?;
+    // SAFETY: `out_buf.cpu` is a valid resident shared buffer of 4096 bytes.
+    unsafe {
+        (out_buf.cpu as *mut u32).write(0xDEAD_BEEF);
+    }
+
+    // Allocate a 4 KiB resource descriptor heap holding one 16-byte raw UAV descriptor at slot 0.
+    // Descriptor format in Direct-AIR / Hayt's Metal heap (`Slot16`): [gpu_addr: u64, length: u64].
+    let heap_buf = m
+        .new_buffer(4096)
+        .ok_or_else(|| "new_buffer(heap) failed".to_owned())?;
+    // SAFETY: `heap_buf.cpu` is a valid resident shared buffer of 4096 bytes.
+    unsafe {
+        let p = heap_buf.cpu as *mut u64;
+        p.write(out_buf.gpu);
+        p.add(1).write(4096u64);
+    }
+
+    // Build top-level root argument buffer matching `layout.root.for_stage(Visibility::All)`:
+    // Constants dwords placed inline; descriptor heap index 0 in s4.
+    let ud_dwords = layout
+        .stages
+        .first()
+        .and_then(|s| s.user_data)
+        .map_or(5, |(_, n)| n as usize);
+    let mut args = vec![0u32; ud_dwords.max(5)];
+    args[0] = a.to_bits();
+    args[1] = b.to_bits();
+    args[2] = c.to_bits();
+    args[3] = 0;
+    args[4] = 0; // descriptor table starts at slot 0 in heap_buf
+    let args_bytes: Vec<u8> = args.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let mut stream = Stream::default();
+    stream.dispatch(
+        pipeline.handle,
+        pipeline.threads,
+        (heap_buf.handle, 0),
+        &args_bytes,
+        [1, 1, 1],
+    );
+
+    let serial = m
+        .submit(&mut stream)
+        .map_err(|w| format!("Metal stream submit failed at word {w}"))?;
+    let waited = m.wait(serial, Duration::from_secs(10));
+    if waited < serial {
+        m.release(heap_buf.handle);
+        m.release(out_buf.handle);
+        m.release(pipeline.handle);
+        return Err(format!("GPU wait timed out: got {waited}, expected {serial}"));
+    }
+    if m.errors() != 0 {
+        m.release(heap_buf.handle);
+        m.release(out_buf.handle);
+        m.release(pipeline.handle);
+        return Err(format!("Metal command buffer reported {} error(s)", m.errors()));
+    }
+
+    // SAFETY: GPU finished `serial`; `out_buf.cpu` holds the shader output dword.
+    let got_bits = unsafe { (out_buf.cpu as *const u32).read() };
+    let exp_bits = a.mul_add(b, c).to_bits();
+
+    m.release(heap_buf.handle);
+    m.release(out_buf.handle);
+    m.release(pipeline.handle);
+
+    let mut info_c = 0u64;
+    let mut info_e = 0u64;
+    let mut info_g = 0u64;
+    let mut info = InitArgs {
+        abi: bridge::ABI,
+        ok: 0,
+        completion: (&mut info_c as *mut u64) as u64,
+        errors: (&mut info_e as *mut u64) as u64,
+        gpu_ns: (&mut info_g as *mut u64) as u64,
+        max_buffer: 0,
+        working_set: 0,
+        unified: 0,
+        max_samplers: 0,
+        flags: 1,
+        host_flags: 1,
+        name: [0u8; 64],
+        err: [0u8; 128],
+        cache: [0u8; 512],
+    };
+    // SAFETY: `InitArgs` matches entry 0 (`init`).
+    unsafe { m.bridge.call(Call::Init, &mut info) };
+    let dev = bridge::text(&info.name);
+    Ok((dev, got_bits, exp_bits))
+}
+
 /// A compute pipeline: its handle and thread-group size.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ComputePipeline {
