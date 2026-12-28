@@ -39,7 +39,7 @@ pub(crate) mod wire_overlay;
 pub(crate) mod character_graph;
 // `HAYT_HAIR_BLUR`: less of the title's blur over hair.
 pub(crate) mod hair_blur;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests;
 
 use std::sync::atomic::AtomicU64;
@@ -699,6 +699,91 @@ pub fn proof_b_draw_triangle(
     height: u32,
     color: [f32; 4],
 ) -> Result<(String, Vec<u8>), String> {
+    let verts: [[f32; 4]; 3] = [
+        [-1.0, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+    ];
+    proof_b_draw_verts(width, height, [1.0, 0.0, 0.0, 1.0], color, verts)
+}
+
+/// Proof B (`proof_b_draw`): translates a real RDNA2 Vertex Shader + Pixel Shader
+/// through `hayt-shader` (Direct-AIR 2.7 `HAIR`), draws a triangle into a 64x64
+/// `RGBA8Unorm` texture cleared to red `[255, 0, 0, 255]`, reads it back, and
+/// checks every pixel inside and outside the triangle.
+///
+/// Returns `(device_name, rgba_bytes, inside_ok, outside_ok, inside_total, outside_total)`.
+#[cfg(target_os = "macos")]
+pub fn proof_b_draw() -> Result<(String, Vec<u8>, usize, usize, usize, usize), String> {
+    let (w, h) = (64u32, 64u32);
+    let clear = [1.0f32, 0.0, 0.0, 1.0];
+    let color = [0.2f32, 0.6, 0.8, 1.0];
+    let verts: [[f32; 4]; 3] = [
+        [-0.75, -0.75, 0.0, 1.0],
+        [0.75, -0.75, 0.0, 1.0],
+        [-0.75, 0.75, 0.0, 1.0],
+    ];
+    let (dev, rgba) = proof_b_draw_verts(w, h, clear, color, verts)?;
+
+    let bg = [
+        (clear[0] * 255.0).round() as u8,
+        (clear[1] * 255.0).round() as u8,
+        (clear[2] * 255.0).round() as u8,
+        (clear[3] * 255.0).round() as u8,
+    ];
+    let fg = [
+        (color[0] * 255.0).round() as u8,
+        (color[1] * 255.0).round() as u8,
+        (color[2] * 255.0).round() as u8,
+        (color[3] * 255.0).round() as u8,
+    ];
+
+    let (mut inside_ok, mut inside_total) = (0usize, 0usize);
+    let (mut outside_ok, mut outside_total) = (0usize, 0usize);
+    for py in 0..h {
+        let ndc_y = 1.0 - 2.0 * (py as f32 + 0.5) / h as f32;
+        for px in 0..w {
+            let ndc_x = 2.0 * (px as f32 + 0.5) / w as f32 - 1.0;
+            let off = ((py * w + px) * 4) as usize;
+            let got = &rgba[off..off + 4];
+            let diag = ndc_x + ndc_y;
+            if diag.abs() < 1e-4 {
+                // Skip exact hypotenuse center pixels (top-left tie-breaking edge).
+                continue;
+            }
+            let inside = ndc_x > -0.75 && ndc_y > -0.75 && diag < 0.0;
+            if inside {
+                inside_total += 1;
+                if got == fg {
+                    inside_ok += 1;
+                }
+            } else {
+                outside_total += 1;
+                if got == bg {
+                    outside_ok += 1;
+                }
+            }
+        }
+    }
+    if inside_total == 0 || outside_total == 0 {
+        return Err("proof_b_draw: degenerate triangle coverage".to_owned());
+    }
+    if inside_ok != inside_total || outside_ok != outside_total {
+        return Err(format!(
+            "proof_b_draw: pixel mismatch (inside {inside_ok}/{inside_total}, outside {outside_ok}/{outside_total})"
+        ));
+    }
+    Ok((dev, rgba, inside_ok, outside_ok, inside_total, outside_total))
+}
+
+#[cfg(target_os = "macos")]
+fn proof_b_draw_verts(
+    width: u32,
+    height: u32,
+    clear: [f32; 4],
+    color: [f32; 4],
+    verts: [[f32; 4]; 3],
+) -> Result<(String, Vec<u8>), String> {
     use hayt_shader::dxbc::{FourCC, Part};
     use hayt_shader::emit::root::{Visibility, with_root_signature};
     use hayt_shader::native::{
@@ -715,12 +800,15 @@ pub fn proof_b_draw_triangle(
         let mut b = Vec::new();
         b.extend_from_slice(&1u32.to_le_bytes()); // element count = 1
         b.extend_from_slice(&8u32.to_le_bytes()); // offset to first element
-        b.extend_from_slice(&32u32.to_le_bytes()); // semantic name offset (8 + 24)
+        // ISG1/OSG1 row (32 bytes):
+        b.extend_from_slice(&0u32.to_le_bytes()); // stream = 0
+        b.extend_from_slice(&40u32.to_le_bytes()); // semantic name offset (8 + 32)
         b.extend_from_slice(&0u32.to_le_bytes()); // semantic index
         b.extend_from_slice(&sys_value.to_le_bytes()); // D3D_NAME (0=undefined, 1=position)
         b.extend_from_slice(&3u32.to_le_bytes()); // D3D_REGISTER_COMPONENT_FLOAT32
         b.extend_from_slice(&0u32.to_le_bytes()); // register 0
         b.extend_from_slice(&[0x0f, 0x0f, 0, 0]); // mask, read_write_mask
+        b.extend_from_slice(&0u32.to_le_bytes()); // min precision = 0
         b.extend_from_slice(semantic.as_bytes());
         b.push(0);
         while b.len() % 4 != 0 {
@@ -756,8 +844,8 @@ pub fn proof_b_draw_triangle(
     let vs_osgn = sig_part("SV_Position", 1);
     let vs_container = hayt_shader::Container {
         parts: vec![
-            Part { fourcc: FourCC(*b"ISGN"), data: &vs_isgn },
-            Part { fourcc: FourCC(*b"OSGN"), data: &vs_osgn },
+            Part { fourcc: FourCC::ISG1, data: &vs_isgn },
+            Part { fourcc: FourCC::OSG1, data: &vs_osgn },
         ],
     };
     let vs_ir = hayt_shader::ir::build(&vs_native.code, vs_native.wave64, vs_native.vgprs)
@@ -803,11 +891,11 @@ pub fn proof_b_draw_triangle(
         code: ps_code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let ps_isgn = sig_part("SV_Position", 1);
-    let ps_osgn = sig_part("SV_Target", 0);
+    let ps_osgn = sig_part("SV_Target", 64);
     let ps_container = hayt_shader::Container {
         parts: vec![
-            Part { fourcc: FourCC(*b"ISGN"), data: &ps_isgn },
-            Part { fourcc: FourCC(*b"OSGN"), data: &ps_osgn },
+            Part { fourcc: FourCC::ISG1, data: &ps_isgn },
+            Part { fourcc: FourCC::OSG1, data: &ps_osgn },
         ],
     };
     let ps_ir = hayt_shader::ir::build(&ps_native.code, ps_native.wave64, ps_native.vgprs)
@@ -832,9 +920,15 @@ pub fn proof_b_draw_triangle(
         .map_err(|e| format!("PS with_root_signature: {e}"))?;
 
     let vs_hair = hayt_shader::emit::air::extract_hair_part(&vs_c)
-        .ok_or_else(|| "hayt-shader did not emit Direct-AIR HAIR for VS".to_owned())?;
+        .ok_or_else(|| {
+            hayt_shader::emit::air::dump_why_summary();
+            "hayt-shader did not emit Direct-AIR HAIR for VS".to_owned()
+        })?;
     let ps_hair = hayt_shader::emit::air::extract_hair_part(&ps_c)
-        .ok_or_else(|| "hayt-shader did not emit Direct-AIR HAIR for PS".to_owned())?;
+        .ok_or_else(|| {
+            hayt_shader::emit::air::dump_why_summary();
+            "hayt-shader did not emit Direct-AIR HAIR for PS".to_owned()
+        })?;
     eprintln!(
         "proof-b: vs_hair={} bytes, ps_hair={} bytes",
         vs_hair.len(),
@@ -848,7 +942,7 @@ pub fn proof_b_draw_triangle(
     targets.topology = 3; // MTLPrimitiveTopologyClassTriangle
 
     let mut name = [0u8; 40];
-    name[..8].copy_from_slice(b"POSITION");
+    name[..9].copy_from_slice(b"position0");
     let inputs = [VertexInput {
         name,
         format: 31, // MTLVertexFormatFloat4
@@ -862,12 +956,7 @@ pub fn proof_b_draw_triangle(
         .render_pipeline(Program::Vertex(vs_hair), Some(ps_hair), &targets, &inputs)
         .map_err(|e| format!("Metal::render_pipeline: {e}"))?;
 
-    // Full-screen triangle vertex buffer.
-    let verts: [[f32; 4]; 3] = [
-        [-1.0, -1.0, 0.0, 1.0],
-        [3.0, -1.0, 0.0, 1.0],
-        [-1.0, 3.0, 0.0, 1.0],
-    ];
+    // Triangle vertex buffer.
     let vb = m
         .new_buffer(4096)
         .ok_or_else(|| "new_buffer(vb) failed".to_owned())?;
@@ -915,10 +1004,10 @@ pub fn proof_b_draw_triangle(
                 texture: tex.handle,
                 level: 0,
                 slice: 0,
-                load: 1,  // Clear to red; the drawn triangle must overwrite every pixel.
+                load: 1,  // Clear to caller's background color.
                 store: 0, // Store
             },
-            [1.0, 0.0, 0.0, 1.0],
+            clear,
         )],
         None,
         None,

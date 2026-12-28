@@ -40,6 +40,12 @@ enum Cmd {
     },
     /// Run Proof B1: offscreen clear+download on Metal through hayt_gpu::metal.
     ProofB,
+    /// Run Proof B draw: translated VS+PS triangle into 64x64, verify inside+outside pixels, save PPM.
+    ProofBDraw {
+        /// Output path for the rendered 64x64 PPM image.
+        #[arg(long, default_value = "proof-b-draw.ppm")]
+        out: PathBuf,
+    },
     /// Run Proof B2: translated RDNA2 compute shader (v_fma_f32) through hayt-shader + hayt-gpu on Metal.
     ProofB2,
 }
@@ -56,6 +62,7 @@ fn main() -> Result<()> {
             quiet,
         } => cmd_run(&pe, export.as_deref(), &arg, work_dir.as_deref(), quiet),
         Cmd::ProofB => cmd_proof_b(),
+        Cmd::ProofBDraw { out } => cmd_proof_b_draw(&out),
         Cmd::ProofB2 => cmd_proof_b2(),
     }
 }
@@ -303,5 +310,38 @@ fn cmd_proof_b() -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         bail!("hayt-native proof-b is macOS ARM64 only")
+    }
+}
+
+/// Proof B draw: translates VS + PS with `hayt-shader`, draws a triangle into
+/// 64x64 on Metal, checks every pixel inside and outside, and saves the image as PPM (P6).
+fn cmd_proof_b_draw(out: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let (w, h) = (64usize, 64usize);
+        let (dev, rgba, inside_ok, outside_ok, inside_total, outside_total) =
+            hayt_gpu::proof_b_draw().map_err(|e| anyhow::anyhow!("proof-b-draw failed: {e}"))?;
+        let hash = blake3::hash(&rgba);
+
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        ppm.reserve(w * h * 3);
+        for px in rgba.chunks_exact(4) {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        std::fs::write(out, &ppm)
+            .with_context(|| format!("writing PPM image to {}", out.display()))?;
+
+        println!(
+            "hayt-native proof-b-draw (hayt-shader VS+PS -> hayt_gpu::metal 64x64 triangle):\n  device: {dev}\n  size: {w}x{h} ({} bytes RGBA)\n  inside: {inside_ok}/{inside_total}\n  outside: {outside_ok}/{outside_total}\n  blake3: {}\n  saved: {}",
+            rgba.len(),
+            hash.to_hex(),
+            out.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = out;
+        bail!("hayt-native proof-b-draw is macOS ARM64 only")
     }
 }
