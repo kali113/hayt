@@ -49,7 +49,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
 #[cfg(all(test, windows, hayt_dxc_metal))]
@@ -1082,7 +1082,7 @@ pub(crate) fn watch_hitches(dump: fn()) {
         const FREEZES: u32 = 2;
         let (mut freezes, mut frozen_at, mut frozen_dumps) = (0u32, 0u64, 0u64);
         loop {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(hitch_look(dumped < most));
             let last = LAST_PRESENT_NS.load(Ordering::Relaxed);
             let usual = FRAME_NS.load(Ordering::Relaxed);
             if last == 0 || usual == 0 || usual > 83_000_000 {
@@ -1113,6 +1113,13 @@ pub(crate) fn watch_hitches(dump: fn()) {
             }
         }
     });
+}
+
+/// Between two looks of the hitch watch: 10 ms while a long frame's stacks may be asked for,
+/// 250 ms otherwise (always on in this A/B branch).
+#[cfg(any(windows, test))]
+fn hitch_look(stacks_left: bool) -> Duration {
+    Duration::from_millis(if stacks_left { 10 } else { 250 })
 }
 
 #[cfg(windows)]
@@ -1659,6 +1666,12 @@ impl Metal {
 #[cfg(test)]
 mod stats_tests {
     use super::{FrameTimeSummary, FrameTimes};
+
+    #[test]
+    fn the_hitch_watch_looks_often_only_for_a_long_frames_stacks() {
+        assert_eq!(super::hitch_look(true).as_millis(), 10);
+        assert_eq!(super::hitch_look(false).as_millis(), 250);
+    }
 
     #[test]
     fn frame_times_empty_and_single() {
