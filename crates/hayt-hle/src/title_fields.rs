@@ -94,6 +94,7 @@ const FIELDS: &[(&str, usize, Kind)] = &[
     ("vehicle_max_texture_quality", 0x5d8, Kind::I32),
     ("vehicle_hd_count", 0x5dc, Kind::I32),
     ("volumetrics_lighting_quality", 0x5e0, Kind::I32),
+    ("volumetrics_raymarch_quality", 0x5e4, Kind::I32),
     ("volumetrics_raymarch_resolution_unclamped", 0x5e8, Kind::Bool),
     ("water_lighting_quality", 0x5ec, Kind::I32),
     ("water_reflection_res_x", 0x5f0, Kind::I32),
@@ -236,7 +237,8 @@ pub(crate) unsafe fn applying(settings: *mut u8) {
         }
     });
     if hayt_gpu::pro_look::on() {
-        let list = super::pro_look::settings(true, hayt_gpu::pro_look::rays());
+        let list = super::pro_look::settings(true, hayt_gpu::pro_look::rays())
+            .chain(super::pro_look::raised(super::pro_look::fog_raise()).iter().copied());
         // SAFETY: the caller's block.
         let (changed, kept) = unsafe { look(settings, list, asked()) };
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -327,7 +329,7 @@ mod tests {
         assert_eq!(get(&block, "vrs_enabled"), "0");
         assert_eq!(get(&block, "vehicle_hd_count"), "6");
         assert_eq!(get(&block, "water_quality"), "0");
-        assert_eq!((changed.len(), kept), (43 - 4, 2));
+        assert_eq!((changed.len(), kept), (45 - 4, 2));
         let mut off = before.clone();
         assert!(unsafe { look(off.as_mut_ptr(), super::super::pro_look::settings(false, true), &[]) }.0.is_empty());
         assert_eq!(off, before);

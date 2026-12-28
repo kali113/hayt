@@ -49,6 +49,7 @@ const PICTURE: &[(&str, To)] = &[
     ("hair_simulation_quality", HIGH),
     ("volumetrics_quality", HIGH),
     ("volumetrics_lighting_quality", MEDIUM),
+    ("volumetrics_raymarch_quality", MEDIUM),
     ("volumetrics_raymarch_resolution_unclamped", On),
     ("water_quality", HIGH),
     ("water_lighting_quality", HIGH),
@@ -71,8 +72,24 @@ const RAYS: &[(&str, To)] = &[
     ("global_illumination_quality", HIGH),
     ("reflection_quality", ULTRA),
     ("rt_dynamic_shadows", On),
+    ("rt_local_shadows", HIGH),
     ("rt_lod_light_shadows", On),
 ];
+
+/// The fog above the Pro look's own level: only on strong Macs, resolved by `HardwarePolicy`
+/// (`HAYT_PRO_LOOK_FOG`).
+const FOG_RAISE: &[(&str, To)] = &[("volumetrics_quality", ULTRA)];
+
+/// Whether `HAYT_PRO_LOOK_FOG` is on for this process (resolved once).
+pub(crate) fn fog_raise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hayt_core::run_config::resolve_from_process(None).get_bool("HAYT_PRO_LOOK_FOG"))
+}
+
+/// The extra adjustments for a strong Mac (`strong`); empty otherwise.
+pub(crate) fn raised(strong: bool) -> &'static [(&'static str, To)] {
+    if strong { FOG_RAISE } else { &[] }
+}
 
 /// Iterates the active preset adjustments; empty when disabled.
 pub(crate) fn settings(on: bool, rays: bool) -> impl Iterator<Item = (&'static str, To)> {
@@ -86,15 +103,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_fog_raise_is_only_a_step_above_the_pro_look() {
+        assert!(raised(false).is_empty());
+        let up = raised(true);
+        assert_eq!(up, [("volumetrics_quality", To::AtLeast(3))]);
+        // It targets a field of PICTURE and is strictly above what PICTURE asks for.
+        let base = PICTURE.iter().find(|p| p.0 == up[0].0).unwrap().1;
+        assert!(matches!((base, up[0].1), (To::AtLeast(a), To::AtLeast(b)) if b == a + 1));
+    }
+
+    #[test]
+    fn the_pro_look_has_the_denoiser_and_raymarch_settings() {
+        let rays: Vec<_> = settings(true, true).filter(|s| s.0.starts_with("rt_") || s.0 == "volumetrics_raymarch_quality").collect();
+        assert!(rays.contains(&("rt_local_shadows", HIGH)));
+        assert!(rays.contains(&("volumetrics_raymarch_quality", MEDIUM)));
+        assert!(!rays.iter().any(|s| s.0 == "rt_directional_shadows"));
+    }
+
+    #[test]
     fn preset_entries_are_unique_and_gated() {
         assert_eq!(settings(false, true).count(), 0);
         let all: Vec<_> = settings(true, true).map(|s| s.0).collect();
-        assert_eq!(all.len(), 43);
+        assert_eq!(all.len(), 45);
         assert_eq!(
             all.iter().collect::<std::collections::HashSet<_>>().len(),
             all.len()
         );
-        assert_eq!(settings(true, false).count(), 38);
+        assert_eq!(settings(true, false).count(), 39);
         for excluded in [
             "async_compute_enabled",
             "texture_quality",
