@@ -1,0 +1,421 @@
+//! Real macOS ARM64 implementation of Windows x64 structured exception unwinding:
+//! - `RtlVirtualUnwind`: full Microsoft x64 `UNWIND_INFO` opcode decoder
+//!   (PUSH_NONVOL, ALLOC_LARGE/SMALL, SET_FPREG, SAVE_NONVOL(_FAR),
+//!    SAVE_XMM128(_FAR), PUSH_MACHFRAME, CHAININFO, EHANDLER/UHANDLER).
+//! - `RtlUnwind` / `RtlUnwindEx`: walks frames using `RtlLookupFunctionEntry` +
+//!   `RtlVirtualUnwind` invoking unwind handlers via `hayt_rt::call_guest`.
+//! - `RaiseException`: captures live guest `hayt_rt::Cpu` context, builds
+//!   `EXCEPTION_RECORD`, and dispatches through frame handlers.
+
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+use core::ffi::c_void;
+
+use hayt_rt::{Binding, Cpu, Import, reg};
+
+const UNW_FLAG_EHANDLER: u8 = 0x01;
+const UNW_FLAG_UHANDLER: u8 = 0x02;
+const UNW_FLAG_CHAININFO: u8 = 0x04;
+const EXCEPTION_UNWINDING: u32 = 0x02;
+const EXCEPTION_EXIT_UNWIND: u32 = 0x04;
+
+// Win64 CONTEXT offsets (1232 bytes).
+const CTX_RAX: usize = 0x78; // integer register `i` is at 0x78 + i * 8
+const CTX_RSP: usize = 0x98;
+const CTX_RIP: usize = 0xf8;
+const CTX_XMM0: usize = 0x1a0;
+
+#[repr(C)]
+struct RuntimeFunction {
+    begin_addr: u32,
+    end_addr: u32,
+    unwind_data: u32,
+}
+
+#[repr(C)]
+struct ExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *mut ExceptionRecord,
+    exception_address: u64,
+    number_parameters: u32,
+    _pad: u32,
+    exception_information: [u64; 15],
+}
+
+#[repr(C)]
+struct DispatcherContext {
+    control_pc: u64,
+    image_base: u64,
+    function_entry: *const RuntimeFunction,
+    establisher_frame: u64,
+    target_ip: u64,
+    context_record: *mut u8,
+    language_handler: u64,
+    handler_data: *mut u8,
+    history_table: *mut c_void,
+    scope_index: u32,
+    fill0: u32,
+}
+
+unsafe fn read_ctx_gpr(ctx: *const u8, idx: usize) -> u64 {
+    unsafe { (ctx.add(CTX_RAX + idx * 8) as *const u64).read_unaligned() }
+}
+unsafe fn write_ctx_gpr(ctx: *mut u8, idx: usize, val: u64) {
+    unsafe { (ctx.add(CTX_RAX + idx * 8) as *mut u64).write_unaligned(val) };
+}
+unsafe fn read_u64(addr: u64) -> u64 {
+    unsafe { (addr as *const u64).read_unaligned() }
+}
+
+extern "C" fn rtl_virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    rf: *const RuntimeFunction,
+    ctx: *mut u8,
+    handler_data_out: *mut *mut u8,
+    establisher_frame_out: *mut u64,
+    _context_pointers: *mut c_void,
+) -> u64 {
+    if rf.is_null() || ctx.is_null() || image_base == 0 {
+        return 0;
+    }
+    let rf_ref = unsafe { &*rf };
+    let mut unwind_rva = rf_ref.unwind_data as usize;
+    let mut flags: u8 = 0;
+    let mut handler_va: u64 = 0;
+    let mut handler_data: *mut u8 = core::ptr::null_mut();
+
+    let mut rsp = unsafe { read_ctx_gpr(ctx, 4) };
+    let mut establisher_frame = rsp;
+    let mut first = true;
+
+    // Follow UNW_FLAG_CHAININFO links.
+    for _ in 0..8 {
+        if (unwind_rva & 1) != 0 {
+            unwind_rva &= !1;
+        }
+        let ui = unsafe { (image_base as *const u8).add(unwind_rva) };
+        let ver_flags = unsafe { *ui };
+        let _prolog_size = unsafe { *ui.add(1) };
+        let count_codes = unsafe { *ui.add(2) } as usize;
+        let frame_reg_off = unsafe { *ui.add(3) };
+        let cur_flags = ver_flags >> 3;
+        if first {
+            flags = cur_flags;
+            first = false;
+            let frame_reg = (frame_reg_off & 0x0f) as usize;
+            let frame_off = ((frame_reg_off >> 4) as u64) * 16;
+            if frame_reg != 0 {
+                establisher_frame = unsafe { read_ctx_gpr(ctx, frame_reg) }.wrapping_sub(frame_off);
+            }
+        }
+        let codes = unsafe { ui.add(4) as *const u16 };
+        let mut i = 0usize;
+        while i < count_codes {
+            let cw = unsafe { codes.add(i).read_unaligned() };
+            let op = ((cw >> 8) & 0x0f) as u8;
+            let info = ((cw >> 12) & 0x0f) as usize;
+            i += 1;
+            match op {
+                0 => {
+                    // UWOP_PUSH_NONVOL
+                    let val = unsafe { read_u64(rsp) };
+                    unsafe { write_ctx_gpr(ctx, info, val) };
+                    rsp = rsp.wrapping_add(8);
+                }
+                1 => {
+                    // UWOP_ALLOC_LARGE
+                    let sz = if info == 0 {
+                        let w = unsafe { codes.add(i).read_unaligned() } as u64;
+                        i += 1;
+                        w * 8
+                    } else {
+                        let lo = unsafe { codes.add(i).read_unaligned() } as u64;
+                        let hi = unsafe { codes.add(i + 1).read_unaligned() } as u64;
+                        i += 2;
+                        lo | (hi << 16)
+                    };
+                    rsp = rsp.wrapping_add(sz);
+                }
+                2 => {
+                    // UWOP_ALLOC_SMALL
+                    rsp = rsp.wrapping_add((info as u64) * 8 + 8);
+                }
+                3 => {
+                    // UWOP_SET_FPREG
+                    let frame_reg = (frame_reg_off & 0x0f) as usize;
+                    let frame_off = ((frame_reg_off >> 4) as u64) * 16;
+                    rsp = unsafe { read_ctx_gpr(ctx, frame_reg) }.wrapping_sub(frame_off);
+                }
+                4 => {
+                    // UWOP_SAVE_NONVOL
+                    let off = (unsafe { codes.add(i).read_unaligned() } as u64) * 8;
+                    i += 1;
+                    let val = unsafe { read_u64(establisher_frame.wrapping_add(off)) };
+                    unsafe { write_ctx_gpr(ctx, info, val) };
+                }
+                5 => {
+                    // UWOP_SAVE_NONVOL_FAR
+                    let lo = unsafe { codes.add(i).read_unaligned() } as u64;
+                    let hi = unsafe { codes.add(i + 1).read_unaligned() } as u64;
+                    i += 2;
+                    let val = unsafe { read_u64(establisher_frame.wrapping_add(lo | (hi << 16))) };
+                    unsafe { write_ctx_gpr(ctx, info, val) };
+                }
+                8 => {
+                    // UWOP_SAVE_XMM128
+                    let off = (unsafe { codes.add(i).read_unaligned() } as u64) * 16;
+                    i += 1;
+                    unsafe {
+                        let src = establisher_frame.wrapping_add(off) as *const u8;
+                        core::ptr::copy_nonoverlapping(src, ctx.add(CTX_XMM0 + info * 16), 16);
+                    }
+                }
+                9 => {
+                    // UWOP_SAVE_XMM128_FAR
+                    let lo = unsafe { codes.add(i).read_unaligned() } as u64;
+                    let hi = unsafe { codes.add(i + 1).read_unaligned() } as u64;
+                    i += 2;
+                    unsafe {
+                        let src = establisher_frame.wrapping_add(lo | (hi << 16)) as *const u8;
+                        core::ptr::copy_nonoverlapping(src, ctx.add(CTX_XMM0 + info * 16), 16);
+                    }
+                }
+                10 => {
+                    // UWOP_PUSH_MACHFRAME
+                    let off = if info != 0 { 8u64 } else { 0u64 };
+                    let rip = unsafe { read_u64(rsp.wrapping_add(off)) };
+                    let next_rsp = unsafe { read_u64(rsp.wrapping_add(off + 24)) };
+                    unsafe {
+                        (ctx.add(CTX_RIP) as *mut u64).write_unaligned(rip);
+                        write_ctx_gpr(ctx, 4, next_rsp);
+                    }
+                    rsp = next_rsp;
+                }
+                _ => {}
+            }
+        }
+        let aligned_codes = (count_codes + 1) & !1;
+        let tail = unsafe { ui.add(4 + aligned_codes * 2) };
+        if (cur_flags & UNW_FLAG_CHAININFO) != 0 {
+            let chained = unsafe { &*(tail as *const RuntimeFunction) };
+            unwind_rva = chained.unwind_data as usize;
+            continue;
+        }
+        if handler_va == 0
+            && (((handler_type as u8 & UNW_FLAG_EHANDLER) != 0 && (cur_flags & UNW_FLAG_EHANDLER) != 0)
+                || ((handler_type as u8 & UNW_FLAG_UHANDLER) != 0
+                    && (cur_flags & UNW_FLAG_UHANDLER) != 0))
+        {
+            let h_rva = unsafe { (tail as *const u32).read_unaligned() } as u64;
+            if h_rva != 0 {
+                handler_va = image_base.wrapping_add(h_rva);
+                handler_data = unsafe { tail.add(4) as *mut u8 };
+            }
+        }
+        break;
+    }
+
+    let _ = flags;
+    let _ = control_pc;
+    // Pop return address into Rip.
+    let ret_ip = unsafe { read_u64(rsp) };
+    unsafe {
+        (ctx.add(CTX_RIP) as *mut u64).write_unaligned(ret_ip);
+        (ctx.add(CTX_RSP) as *mut u64).write_unaligned(rsp.wrapping_add(8));
+    }
+    if !establisher_frame_out.is_null() {
+        unsafe { establisher_frame_out.write(establisher_frame) };
+    }
+    if !handler_data_out.is_null() {
+        unsafe { handler_data_out.write(handler_data) };
+    }
+    handler_va
+}
+
+extern "C" fn lookup_rf(pc: u64, base_out: *mut u64) -> *const RuntimeFunction {
+    let base = hayt_rt::image_base();
+    if base == 0 || pc < base as u64 {
+        if !base_out.is_null() { unsafe { base_out.write(0) }; }
+        return core::ptr::null();
+    }
+    let img = base as *const u8;
+    if unsafe { (img as *const u16).read_unaligned() } != 0x5A4D {
+        return core::ptr::null();
+    }
+    let pe_off = unsafe { (img.add(0x3c) as *const u32).read_unaligned() } as usize;
+    let opt = unsafe { img.add(pe_off + 24) };
+    let exc_rva = unsafe { (opt.add(112 + 3 * 8) as *const u32).read_unaligned() } as usize;
+    let exc_sz = unsafe { (opt.add(112 + 3 * 8 + 4) as *const u32).read_unaligned() } as usize;
+    if exc_rva == 0 || exc_sz < 12 {
+        return core::ptr::null();
+    }
+    let rva = (pc - base as u64) as u32;
+    let count = exc_sz / core::mem::size_of::<RuntimeFunction>();
+    let table = unsafe { img.add(exc_rva) as *const RuntimeFunction };
+    for i in 0..count {
+        let rf = unsafe { &*table.add(i) };
+        if rva >= rf.begin_addr && rva < rf.end_addr {
+            if !base_out.is_null() { unsafe { base_out.write(base as u64) }; }
+            return rf as *const RuntimeFunction;
+        }
+    }
+    core::ptr::null()
+}
+
+extern "C" fn rtl_unwind_ex(
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec: *mut ExceptionRecord,
+    return_val: u64,
+    ctx: *mut u8,
+    history: *mut c_void,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let mut rec = if !exc_rec.is_null() {
+        unsafe { core::ptr::read(exc_rec) }
+    } else {
+        ExceptionRecord {
+            exception_code: 0xC000_0027, // STATUS_UNWIND
+            exception_flags: EXCEPTION_UNWINDING,
+            exception_record: core::ptr::null_mut(),
+            exception_address: 0,
+            number_parameters: 0,
+            _pad: 0,
+            exception_information: [0; 15],
+        }
+    };
+    rec.exception_flags |= EXCEPTION_UNWINDING
+        | if target_frame == 0 { EXCEPTION_EXIT_UNWIND } else { 0 };
+    unsafe { write_ctx_gpr(ctx, 0, return_val) };
+
+    for _ in 0..256 {
+        let pc = unsafe { (ctx.add(CTX_RIP) as *const u64).read_unaligned() };
+        let mut base = 0u64;
+        let rf = lookup_rf(pc, &mut base);
+        if rf.is_null() {
+            break;
+        }
+        let mut hdata: *mut u8 = core::ptr::null_mut();
+        let mut est: u64 = 0;
+        let handler = rtl_virtual_unwind(UNW_FLAG_UHANDLER.into(), base, pc, rf, ctx, &mut hdata, &mut est, core::ptr::null_mut());
+        if handler != 0 {
+            let mut dc = DispatcherContext {
+                control_pc: pc,
+                image_base: base,
+                function_entry: rf,
+                establisher_frame: est,
+                target_ip,
+                context_record: ctx,
+                language_handler: handler,
+                handler_data: hdata,
+                history_table: history,
+                scope_index: 0,
+                fill0: 0,
+            };
+            let _ = hayt_rt::call_guest(
+                handler,
+                &[(&raw mut rec) as u64, est, ctx as u64, (&raw mut dc) as u64],
+                0,
+            );
+        }
+        if target_frame != 0 && est == target_frame {
+            break;
+        }
+    }
+}
+
+extern "C" fn rtl_unwind(
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec: *mut ExceptionRecord,
+    return_val: u64,
+) {
+    let mut ctx = [0u8; 1232];
+    rtl_unwind_ex(target_frame, target_ip, exc_rec, return_val, ctx.as_mut_ptr(), core::ptr::null_mut());
+}
+
+unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
+    let c = unsafe { &mut *cpu };
+    let code = c.r[reg::RCX] as u32;
+    let flags = c.r[reg::RDX] as u32;
+    let nparams = (c.r[reg::R8] as u32).min(15);
+    let args_ptr = c.r[reg::R9] as *const u64;
+    let rsp = c.r[reg::RSP];
+    let ret_ip = unsafe { read_u64(rsp) };
+
+    let mut rec = ExceptionRecord {
+        exception_code: code,
+        exception_flags: flags,
+        exception_record: core::ptr::null_mut(),
+        exception_address: ret_ip,
+        number_parameters: nparams,
+        _pad: 0,
+        exception_information: [0; 15],
+    };
+    if !args_ptr.is_null() && nparams > 0 {
+        for i in 0..nparams as usize {
+            rec.exception_information[i] = unsafe { args_ptr.add(i).read_unaligned() };
+        }
+    }
+    let mut ctx = [0u8; 1232];
+    for i in 0..16 {
+        unsafe { write_ctx_gpr(ctx.as_mut_ptr(), i, c.r[i]) };
+    }
+    unsafe {
+        (ctx.as_mut_ptr().add(CTX_RSP) as *mut u64).write_unaligned(rsp.wrapping_add(8));
+        (ctx.as_mut_ptr().add(CTX_RIP) as *mut u64).write_unaligned(ret_ip);
+    }
+
+    for _ in 0..256 {
+        let pc = unsafe { (ctx.as_ptr().add(CTX_RIP) as *const u64).read_unaligned() };
+        let mut base = 0u64;
+        let rf = lookup_rf(pc, &mut base);
+        if rf.is_null() {
+            break;
+        }
+        let mut hdata: *mut u8 = core::ptr::null_mut();
+        let mut est: u64 = 0;
+        let handler = rtl_virtual_unwind(UNW_FLAG_EHANDLER.into(), base, pc, rf, ctx.as_mut_ptr(), &mut hdata, &mut est, core::ptr::null_mut());
+        if handler != 0 {
+            let mut dc = DispatcherContext {
+                control_pc: pc,
+                image_base: base,
+                function_entry: rf,
+                establisher_frame: est,
+                target_ip: 0,
+                context_record: ctx.as_mut_ptr(),
+                language_handler: handler,
+                handler_data: hdata,
+                history_table: core::ptr::null_mut(),
+                scope_index: 0,
+                fill0: 0,
+            };
+            let (disp, _) = hayt_rt::call_guest(
+                handler,
+                &[(&raw mut rec) as u64, est, ctx.as_mut_ptr() as u64, (&raw mut dc) as u64],
+                0,
+            );
+            if disp as i32 == 0 {
+                // ExceptionContinueExecution
+                c.r[reg::RSP] = c.r[reg::RSP].wrapping_add(8);
+                return;
+            }
+        }
+    }
+    eprintln!("hayt-native: unhandled guest exception {code:#010x} at {ret_ip:#x}");
+    std::process::abort();
+}
+
+pub fn imports() -> Vec<Import> {
+    vec![
+        Import { name: "RtlVirtualUnwind", binding: Binding::Typed(rtl_virtual_unwind as *const c_void, "iiiiiiii>i") },
+        Import { name: "RtlUnwind", binding: Binding::Typed(rtl_unwind as *const c_void, "iiii>v") },
+        Import { name: "RtlUnwindEx", binding: Binding::Typed(rtl_unwind_ex as *const c_void, "iiiiii>v") },
+        Import { name: "RaiseException", binding: Binding::Raw(win32_raise_exception) },
+    ]
+}

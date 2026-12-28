@@ -33,6 +33,8 @@ mod msvcp_base;
 #[cfg(target_os = "macos")]
 mod msvc_dll_deps;
 #[cfg(target_os = "macos")]
+mod win64_eh;
+#[cfg(target_os = "macos")]
 mod vcruntime;
 #[cfg(target_os = "macos")]
 mod win32_core;
@@ -554,6 +556,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(ws2_32::imports());
     imports.extend(final_real::imports());
     imports.extend(msvc_dll_deps::imports());
+    imports.extend(win64_eh::imports());
     imports.push(hayt_rt::Import {
         name: "GetProcAddress",
         binding: hayt_rt::Binding::Typed(w32_get_proc_address as *const std::ffi::c_void, "ii>i"),
