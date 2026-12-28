@@ -14,7 +14,7 @@
 //!   one;
 //! - 32-bit integer arithmetic on those, and a select between two.
 //!
-//! Adapted from work by alexesprit (GPL-3.0-or-later).
+//! Adapted from an earlier GPL-3.0-or-later project (see NOTICE).
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;

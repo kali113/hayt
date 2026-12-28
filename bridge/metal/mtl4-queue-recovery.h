@@ -329,8 +329,9 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
         if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
         drain_shared_wake_all();
     } else {
-        if (event && last_serial > 0) hg_wait(new_q, event, last_serial);
-        if (mtl4_xev && mtl4_xval > 0) hg_wait(new_q, mtl4_xev, mtl4_xval);
+        // new_q is not mtl4_queue yet, and its work goes through the main queue's row.
+        if (event && last_serial > 0) hg_give(HG_MAIN, (struct hg_step){ .kind = HG_WAIT, .queue = new_q, .event = event, .value = last_serial });
+        if (mtl4_xev && mtl4_xval > 0) hg_give(HG_MAIN, (struct hg_step){ .kind = HG_WAIT, .queue = new_q, .event = mtl4_xev, .value = mtl4_xval });
     }
 
     if (mtl4_queue) {
