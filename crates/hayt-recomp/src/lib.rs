@@ -14,7 +14,7 @@ pub const HARNESS_H: &str = include_str!("harness.h");
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use image::{Func, Image};
+pub use image::{Func, Image};
 
 type Tables = BTreeMap<u64, Vec<u64>>;
 

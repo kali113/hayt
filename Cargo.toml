@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/hayt", "apps/hayt-cli", "xtask"]
+members = ["crates/*", "apps/hayt", "apps/hayt-cli", "apps/hayt-native", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
 exclude = ["tests/fixtures"]
 

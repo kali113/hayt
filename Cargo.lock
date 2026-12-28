@@ -439,6 +439,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayt-native"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "hayt-core",
+ "hayt-metal-bridge",
+ "hayt-metal-proto",
+ "hayt-native-loader",
+ "hayt-pe",
+ "hayt-platform",
+ "hayt-recomp",
+ "hayt-rt",
+ "tempfile",
+]
+
+[[package]]
 name = "hayt-native-loader"
 version = "0.1.0"
 dependencies = [
