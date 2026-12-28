@@ -146,7 +146,7 @@ unsafe extern "C" {
         name: *const core::ffi::c_char,
         oldp: *mut c_void,
         oldlenp: *mut usize,
-        newp: *const c_void,
+        newp: *mut c_void,
         newlen: usize,
     ) -> i32;
     fn mach_vm_read_overwrite(
@@ -297,19 +297,29 @@ pub unsafe extern "C" fn VirtualAlloc(
     let want_commit = alloc_type & MEM_COMMIT != 0;
     let prot = to_protect(fl_protect);
 
+    let rounded = size.div_ceil(ps).saturating_mul(ps);
     if want_reserve {
-        let at = if addr.is_null() {
-            None
+        let ptr = if addr.is_null() {
+            // Windows `VirtualAlloc` always returns 64 KiB-aligned addresses
+            // (`dwAllocationGranularity = 0x1_0000`), which `hayt-gpu` relies on.
+            let gran = 0x1_0000usize;
+            // SAFETY: fresh reservation aligned to 64 KiB.
+            unsafe { reserve_in(gran, usize::MAX, rounded, gran) }.and_then(|p| {
+                if want_commit {
+                    // SAFETY: commit the newly reserved pages.
+                    unsafe { commit(p, rounded, prot) }?;
+                }
+                Ok(p)
+            })
         } else {
-            Some(addr as usize)
-        };
-        let rounded = size.div_ceil(ps).saturating_mul(ps);
-        let ptr = if want_commit {
-            // SAFETY: fresh anonymous RW/prot region owned by the reservation table.
-            unsafe { alloc(at, rounded, prot) }
-        } else {
-            // SAFETY: fresh anonymous reserved region with NO_ACCESS pages.
-            unsafe { reserve(at, rounded) }
+            let at = Some(addr as usize);
+            if want_commit {
+                // SAFETY: fresh anonymous RW/prot region owned by the reservation table.
+                unsafe { alloc(at, rounded, prot) }
+            } else {
+                // SAFETY: fresh anonymous reserved region with NO_ACCESS pages.
+                unsafe { reserve(at, rounded) }
+            }
         };
         let Ok(p) = ptr else {
             return core::ptr::null_mut();
@@ -605,7 +615,6 @@ pub unsafe extern "C" fn VirtualAlloc2(
         return core::ptr::null_mut();
     }
     let ps = page_size();
-    let rounded = size.div_ceil(ps).saturating_mul(ps);
     // Strip flags macOS doesn't need at allocation time (`MEM_RESERVE_PLACEHOLDER`, `MEM_WRITE_WATCH`).
     let want_reserve = allocation_type & MEM_RESERVE != 0;
     let want_commit = allocation_type & MEM_COMMIT != 0;
@@ -633,6 +642,7 @@ pub unsafe extern "C" fn VirtualAlloc2(
         }
     }
 
+    let rounded = size.div_ceil(ps).saturating_mul(ps);
     if want_reserve {
         let ptr = if let Some((low, high, align)) = req {
             // SAFETY: fresh reservation inside caller-requested bounds.
@@ -1066,7 +1076,7 @@ pub unsafe extern "C" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> i3
             c"hw.memsize".as_ptr(),
             (&raw mut total).cast(),
             &mut len,
-            core::ptr::null(),
+            core::ptr::null_mut(),
             0,
         )
     };
