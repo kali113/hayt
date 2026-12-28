@@ -1,0 +1,23 @@
+LIBRARY g6_imports
+EXPORTS
+    BCryptOpenAlgorithmProvider
+    BCryptCloseAlgorithmProvider
+    BCryptGenRandom
+    RegOpenKeyW
+    RegQueryValueExW
+    RegCloseKey
+    WinHttpOpen
+    WinHttpCloseHandle
+    WinHttpConnect
+    WinHttpOpenRequest
+    WinHttpSetTimeouts
+    WinHttpSetOption
+    WinHttpSetStatusCallback
+    WinHttpAddRequestHeaders
+    WinHttpSendRequest
+    WinHttpReceiveResponse
+    WinHttpWriteData
+    WinHttpReadData
+    WinHttpQueryDataAvailable
+    WinHttpQueryHeaders
+    WinHttpCrackUrl
