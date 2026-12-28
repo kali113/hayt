@@ -111,6 +111,7 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+pub mod pause;
 // mac: the lamps with new shadows follow the GPU's time (`HAYT_LAMP_SHADOWS`); plain std, so its tests run everywhere.
 pub mod lamps;
 // mac: frames begin later to reduce controller delay (`HAYT_FRAME_LEAD`).
