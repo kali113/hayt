@@ -1363,6 +1363,18 @@ pub fn parse_allow_unknown(raw: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// `HardwarePolicy` math selector for AMD Redstone frame generation:
+/// Apple 10+ (M5+) -> 1 (`m5`), Apple 9 (M3/M4) -> 2 (`simd`), Apple 7/8 (M1/M2) -> 3 (`simd32`).
+pub fn redstone_math_for_host(gpu_family: u32) -> u64 {
+    if gpu_family >= 10 {
+        1
+    } else if gpu_family == 9 {
+        2
+    } else {
+        3
+    }
+}
+
 /// Resolve a complete run configuration following the strict linear precedence order.
 pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     let mut entries: BTreeMap<String, ResolvedEntry> = BTreeMap::new();
@@ -2670,5 +2682,14 @@ mod tests {
             prof_half.entries["HAYT_FULL_REFLECTIONS"].source,
             ValueSource::Profile("test-pro-half".to_owned())
         );
+    }
+
+    #[test]
+    fn redstone_math_follows_gpu_family() {
+        assert_eq!(redstone_math_for_host(7), 3);
+        assert_eq!(redstone_math_for_host(8), 3);
+        assert_eq!(redstone_math_for_host(9), 2);
+        assert_eq!(redstone_math_for_host(10), 1);
+        assert_eq!(redstone_math_for_host(11), 1);
     }
 }

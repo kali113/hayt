@@ -122,10 +122,19 @@ static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, i
 static const char *WIRE_RESOLVE_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
+    "struct Wires { atomic_uint groups; uint one[2]; atomic_uint count; uint2 at[131072]; };\n"
+    "static_assert(sizeof(Wires) == 16 + 131072 * 8, \"as redstone.h says\");\n"
+    "kernel void wires_begin(device uint *head [[buffer(1)]], uint i [[thread_position_in_grid]]) { head[i] = i == 1u || i == 2u ? 1u : 0u; }\n"
+    "static inline void list_wire(device Wires &wires, uint2 p, float z) {\n"
+    "    uint n = atomic_fetch_add_explicit(&wires.count, 1u, memory_order_relaxed);\n"
+    "    if (n >= 131072u) return;\n"
+    "    wires.at[n] = uint2(p.x | (p.y << 16u), as_type<uint>(z));\n"
+    "    atomic_fetch_max_explicit(&wires.groups, n / 64u + 1u, memory_order_relaxed);\n"
+    "}\n"
     "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
     "    depth2d<float, access::read> depth; float2 look; float dark; float pad; };\n"
     "static inline float covered(texture2d<half, access::read> cov, texture2d<float, access::read> wire,\n"
-    "    constant P &a, uint2 p) {\n"
+    "    constant P &a, uint2 p, thread float *out_z) {\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
     "    int2 b = int2(floor(q));\n"
     "    float c = 0.0f, near = 0.0f;\n"
@@ -145,7 +154,9 @@ static const char *WIRE_RESOLVE_SOURCE =
     "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
     "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
     "    }\n"
-    "    return (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) ? 0.0f : c;\n"
+    "    if (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) return 0.0f;\n"
+    "    if (out_z) *out_z = a.reversed ? near : (1.0f - near);\n"
+    "    return c;\n"
     "}\n"
     "static inline float3 blend_wire(float3 v, float3 target, float dark, float c) {\n"
     "    float3 vt = max(v, float3(0.0f));\n"
@@ -176,8 +187,21 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
     "    uint2 p [[thread_position_in_grid]]) {\n"
     "    if (any(p >= a.size)) return;\n"
-    "    float c = covered(cov, wire, a, p);\n"
+    "    float c = covered(cov, wire, a, p, nullptr);\n"
     "    if (c <= 0.0f) return;\n"
+    "    float4 v = dst.read(p);\n"
+    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
+    "    dst.write(v, p);\n"
+    "}\n"
+    "kernel void wire_resolve_listed(texture2d<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    device Wires &wires [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float z = 0.0f;\n"
+    "    float c = covered(cov, wire, a, p, &z);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    list_wire(wires, p, z);\n"
     "    float4 v = dst.read(p);\n"
     "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
     "    dst.write(v, p);\n"
@@ -187,8 +211,21 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
     "    uint2 p [[thread_position_in_grid]]) {\n"
     "    if (any(p >= a.size)) return;\n"
-    "    float c = covered(cov, wire, a, p);\n"
+    "    float c = covered(cov, wire, a, p, nullptr);\n"
     "    if (c <= 0.0f) return;\n"
+    "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
+    "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5_listed(texture2d<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    device Wires &wires [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float z = 0.0f;\n"
+    "    float c = covered(cov, wire, a, p, &z);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    list_wire(wires, p, z);\n"
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
     "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
@@ -218,38 +255,64 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
     return wp;
 }
 
-static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+enum { WIRES_BEGIN = 4 };
+static id<MTLComputePipelineState> wire_resolve_program(int which)
 {
-    static id<MTLComputePipelineState> pipelines[2];
+    static id<MTLComputePipelineState> pipelines[5];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
-        NSString *names[2] = { @"wire_resolve", @"wire_resolve_rgb9e5" };
-        for (int i = 0; i < 2; i++) {
+        NSString *names[5] = { @"wire_resolve", @"wire_resolve_rgb9e5", @"wire_resolve_listed", @"wire_resolve_rgb9e5_listed", @"wires_begin" };
+        for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pipelines[i]) fprintf(stderr, "hayt_metal: wire overlay resolve (%s): %s\n",
                 names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pipelines[packed ? 1 : 0];
+    return pipelines[which];
+}
+
+static id<MTLComputePipelineState> wire_resolve_pipeline_of(int packed, int listed)
+{
+    return wire_resolve_program((packed ? 1 : 0) | (listed ? 2 : 0));
+}
+
+static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+{
+    return wire_resolve_pipeline_of(packed, 0);
 }
 
 // Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
-static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire, id<MTLTexture> dst, const u64 *o)
+// When `wires` is non-nil, every visible wire pixel (x|y<<16, raw title depth) is listed for AMD Redstone.
+static int wire_resolve_listed(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire,
+                               id<MTLTexture> dst, const u64 *o, id<MTLBuffer> wires)
 {
     if (!cov || !wire || !dst) return 0;
-    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline(dst.pixelFormat == MTLPixelFormatR32Uint);
+    id<MTLComputePipelineState> begin = wires ? wire_resolve_program(WIRES_BEGIN) : nil;
+    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline_of(dst.pixelFormat == MTLPixelFormatR32Uint, begin != nil);
     if (!pipeline) return 0;
+    if (begin) {
+        [compute setComputePipelineState:begin];
+        [compute setBuffer:wires offset:0 atIndex:1];
+        [compute dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
     struct wire_resolve_params wp = wire_resolve_args(o);
     [compute setComputePipelineState:pipeline];
     [compute setTexture:cov atIndex:0];
     [compute setTexture:dst atIndex:1];
     [compute setTexture:wire atIndex:2];
     [compute setBytes:&wp length:sizeof(wp) atIndex:0];
+    if (begin) [compute setBuffer:wires offset:0 atIndex:1];
     [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [compute memoryBarrierWithScope:begin ? (MTLBarrierScopeTextures | MTLBarrierScopeBuffers) : MTLBarrierScopeTextures];
     return 1;
+}
+
+static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire, id<MTLTexture> dst, const u64 *o)
+{
+    return wire_resolve_listed(compute, cov, wire, dst, o, nil);
 }

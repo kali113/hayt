@@ -323,6 +323,7 @@ fn make() -> Result<Metal, String> {
     }
     let resolved_cfg = hayt_core::run_config::resolve_from_process(None);
     let mut bridge_cfg = hayt_metal_proto::config::BridgeConfig::from_env_map(&resolved_cfg.env_map());
+    bridge_cfg.set_redstone_math(hayt_core::run_config::redstone_math_for_host(resolved_cfg.host.gpu_family));
     // SAFETY: BridgeConfig is #[repr(C)] of u64 fields matching bridge/metal/bridge-config.h.
     // Applied before Call::Init so Init-time bridge helpers read the typed config on first call.
     unsafe { bridge.call(Call::Configure, &mut bridge_cfg) };

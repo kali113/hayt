@@ -41,6 +41,17 @@ Fetched at setup, not included
 - tools/macos/install-mast.sh optionally installs the external Mast Framework
   release (AGPL-3.0-only) from upstream. Mast is not vendored in or
   distributed with this repository or Hayt releases.
+- bridge/redstone/install.sh optionally downloads AMD FidelityFX SDK 2.4.0's
+  frame-generation DLL and Khronos SPIRV-Cross sources (pinned SHA-256) into
+  ~/Library/Application Support/Hayt/redstone (outside the repository),
+  converts the model and shaders locally on the user's Mac, verifies them on
+  the GPU, and deletes AMD's DLL. Nothing from AMD is vendored or committed.
+
+Adapted third-party GPL-3.0-or-later code
+-----------------------------------------
+- AMD Redstone frame generation setup/converter (bridge/redstone/) and Metal
+  implementation (bridge/metal/redstone*.h) are adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
 
 No game files
 -------------

@@ -644,6 +644,55 @@ static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
 static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
+// AMD Redstone snapshots (R32Float linear depth + RG16Float pixel motion), HUD state, and working textures.
+#include "redstone-hud.h"
+static RsHudState rs_hud;
+static id<MTLTexture> rs_depth[2];
+static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];
+static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
+static int rs_turn;
+static id<MTLTexture> rs_motion;
+static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
+static id<MTLBuffer> rs_wires;
+static int rs_wires_valid;
+static u64 rs_wires_w, rs_wires_h;
+static id<MTLBuffer> rs_ensure_wires(void)
+{
+    if (rs_wires) return rs_wires;
+    rs_wires = [device newBufferWithLength:REDSTONE_WIRES_BYTES
+                                   options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    if (rs_wires) make_resident(rs_wires);
+    return rs_wires;
+}
+static id<MTLTexture> rs_out;
+static u64 rs_out_w, rs_out_h, rs_out_fmt, rs_out_usage;
+static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_out;
+static u64 rs_work_cw, rs_work_ch, rs_work_cfmt, rs_work_cusage;
+static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
+static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
+static int rs_work_prev_valid;
+static int rs_prev_layered = -1;
+static int rs_need_history_reset = 1;
+// Shared fg-scene.h state (used by both Metal 3 and Metal 4 presenters).
+static id<MTLTexture> fg_scene_cover;
+static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
+static const void *fg_scene_target;
+static id<MTLTexture> fg_scene_layer;
+static BOOL fg_scene_taken, fg_scene_shown;
+static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out;
+static id<MTLComputePipelineState> fg_scene_pso;
+static BOOL fg_scene_failed;
+static void rs_fg_scene_next(id<MTLTexture> src, BOOL pq)
+{
+    fg_scene_target = NULL;
+    fg_scene_layer = nil;
+    fg_scene_taken = fg_scene_shown = NO;
+    if (!src) return;
+    fg_scene_out.w = src.width;
+    fg_scene_out.h = src.height;
+    fg_scene_out.format = src.pixelFormat;
+    fg_scene_out.pq = pq && (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+}
 // With UI split on, fg_curr_color is filled just before a final UI draw.
 // Keep the target alive until present verifies that it really was displayed.
 static id<MTLTexture> fg_composite_target;
@@ -697,11 +746,27 @@ static void mfx_fg_init_once(void)
     if (mfx_fg_ok && fg_project_enabled) fg_project_compile(device);
     const char *fg = getenv("HAYT_METALFX_FG");
     int fg_requested = (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0);
+    int want_redstone = (fg && (strcasecmp(fg, "redstone") == 0 || strcasecmp(fg, "amd-redstone") == 0 || strcmp(fg, "2") == 0));
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
     if (g_bridge_cfg_set) {
         fg_requested = g_bridge_cfg.fg_enabled != 0;
+        redstone_configure(g_bridge_cfg.reserved[0]);
+        want_redstone = redstone_asked();
     }
 #endif
+    if (want_redstone) {
+        char rs_why[256] = "";
+        if (redstone_there(device, rs_why, sizeof rs_why)) {
+            mfx_redstone_enabled = 1;
+            mfx_fg_enabled = 1;
+            mfx_fg_env = 2;
+            fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled\n");
+            return;
+        }
+        fprintf(stderr, "hayt_metal: AMD Redstone unavailable (%s); falling back to MetalFX\n", rs_why);
+        mfx_redstone_enabled = 0;
+        fg_requested = 1;
+    }
     if (fg_requested) {
         mfx_fg_env = 1;
         if (mfx_fg_ok) {

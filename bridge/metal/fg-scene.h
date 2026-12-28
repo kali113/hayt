@@ -7,15 +7,6 @@
 // order, formats and sizes in each frame; without them it is the same.
 #pragma once
 
-static id<MTLTexture> fg_scene_cover;     // the layer's alpha for the scene in fg_curr_color
-static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
-static const void *fg_scene_target;       // this frame's scene, compared only
-static id<MTLTexture> fg_scene_layer;     // the layer cleared after it
-static BOOL fg_scene_taken, fg_scene_shown;
-static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out; // the last picture presented
-static id<MTLComputePipelineState> fg_scene_pso;
-static BOOL fg_scene_failed;
-
 static NSString *const FG_SCENE_SOURCE =
     @"#include <metal_stdlib>\n"
     @"using namespace metal;\n"
@@ -42,8 +33,10 @@ static BOOL fg_scene_on(void)
             on = !e || strcmp(e, "0") != 0;
         }
     }
-    if (!on || fg_scene_failed || !fg_scene_out.pq || !mfx_fg_enabled || !fg_project_enabled || fg_project_failed
-        || fg_settle_mode() != 1 || !fg_settle_pso) return NO;
+    BOOL want_scene = mfx_redstone_enabled
+        ? YES
+        : (mfx_fg_enabled && fg_project_enabled && !fg_project_failed && fg_settle_mode() == 1 && fg_settle_pso != nil);
+    if (!on || fg_scene_failed || !fg_scene_out.pq || !want_scene) return NO;
     if (!fg_scene_pso) {
         NSError *e = nil;
         id<MTLFunction> f = [[device newLibraryWithSource:FG_SCENE_SOURCE options:nil error:&e] newFunctionWithName:@"wmScene"];
