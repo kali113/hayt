@@ -51,6 +51,11 @@ enum Cmd {
     },
     /// Run Proof B2: translated RDNA2 compute shader (v_fma_f32) through hayt-shader + hayt-gpu on Metal.
     ProofB2,
+    /// List every PE import (and delay import) that hayt-native does not provide yet.
+    CheckImports {
+        /// Path to an x86-64 PE32+ executable or DLL.
+        pe: PathBuf,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -131,6 +136,7 @@ fn main() -> Result<()> {
         Cmd::ProofB => cmd_proof_b(),
         Cmd::ProofBDraw { out } => cmd_proof_b_draw(&out),
         Cmd::ProofB2 => cmd_proof_b2(),
+        Cmd::CheckImports { pe } => cmd_check_imports(&pe),
     }
 }
 
@@ -372,51 +378,8 @@ fn compile_recompiled_unit(work: &Path, c_files: &[PathBuf]) -> Result<PathBuf> 
 }
 
 #[cfg(target_os = "macos")]
-fn cmd_run(
-    pe_path: &Path,
-    export: Option<&str>,
-    args: &[u64],
-    work_dir: Option<&Path>,
-    quiet: bool,
-) -> Result<()> {
-    let pe_bytes = std::fs::read(pe_path)
-        .with_context(|| format!("reading PE image {}", pe_path.display()))?;
-    let img = hayt_recomp::Image::parse(&pe_bytes)
-        .with_context(|| format!("parsing PE image {}", pe_path.display()))?;
-
-    let _tmp;
-    let work = match work_dir {
-        Some(d) => {
-            std::fs::create_dir_all(d)?;
-            d.to_path_buf()
-        }
-        None => {
-            _tmp = tempfile::tempdir().context("creating temporary work directory")?;
-            _tmp.path().to_path_buf()
-        }
-    };
-
-    let (n_funcs, n_lifted, stubs, n_units) =
-        hayt_recomp::lift_image_split(&img, &work, 64, &[])
-            .context("lifting x86-64 image with hayt-recomp")?;
-    if !quiet {
-        eprintln!(
-            "hayt-native: lifted {n_lifted}/{n_funcs} functions ({} stubs) across {n_units} unit(s)",
-            stubs.len()
-        );
-    }
-
-    let mut c_files = Vec::new();
-    for entry in std::fs::read_dir(&work)? {
-        let p = entry?.path();
-        if p.extension().is_some_and(|e| e == "c") {
-            c_files.push(p);
-        }
-    }
-    c_files.sort();
-    let dylib = compile_recompiled_unit(&work, &c_files)?;
-
-    let imports: Vec<hayt_rt::Import> = vec![
+fn native_imports() -> Vec<hayt_rt::Import> {
+    vec![
         hayt_rt::Import {
             name: "Sleep",
             binding: hayt_rt::Binding::Typed(win32_sleep as *const std::ffi::c_void, "i>v"),
@@ -530,7 +493,107 @@ fn cmd_run(
                 "i>v",
             ),
         },
-    ];
+    ]
+}
+
+fn cmd_check_imports(pe_path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let pe_bytes = std::fs::read(pe_path)
+            .with_context(|| format!("reading PE image {}", pe_path.display()))?;
+        let info = hayt_pe::ImageInfo::parse(&pe_bytes)
+            .with_context(|| format!("parsing PE image {}", pe_path.display()))?;
+        let provided: std::collections::HashSet<&str> =
+            native_imports().into_iter().map(|i| i.name).collect();
+
+        let mut total = 0usize;
+        let mut missing = Vec::new();
+        for (kind, modules) in [
+            ("import", &info.imports),
+            ("delay-import", &info.delay_imports),
+        ] {
+            for m in modules {
+                for entry in &m.entries {
+                    total += 1;
+                    let ok = match &entry.symbol {
+                        hayt_pe::ImportSymbol::Name { name, .. } => {
+                            provided.contains(name.as_str())
+                        }
+                        hayt_pe::ImportSymbol::Ordinal(_) => false,
+                    };
+                    if !ok {
+                        missing.push(format!("{kind}: {}!{}", m.dll, entry.symbol));
+                    }
+                }
+            }
+        }
+        println!(
+            "hayt-native check-imports: {} ({}/{total} provided, {} missing)",
+            pe_path.display(),
+            total - missing.len(),
+            missing.len()
+        );
+        for item in &missing {
+            println!("  MISSING {item}");
+        }
+        if !missing.is_empty() {
+            std::process::exit(1);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pe_path;
+        bail!("hayt-native check-imports is macOS ARM64 only")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cmd_run(
+    pe_path: &Path,
+    export: Option<&str>,
+    args: &[u64],
+    work_dir: Option<&Path>,
+    quiet: bool,
+) -> Result<()> {
+    let pe_bytes = std::fs::read(pe_path)
+        .with_context(|| format!("reading PE image {}", pe_path.display()))?;
+    let img = hayt_recomp::Image::parse(&pe_bytes)
+        .with_context(|| format!("parsing PE image {}", pe_path.display()))?;
+
+    let _tmp;
+    let work = match work_dir {
+        Some(d) => {
+            std::fs::create_dir_all(d)?;
+            d.to_path_buf()
+        }
+        None => {
+            _tmp = tempfile::tempdir().context("creating temporary work directory")?;
+            _tmp.path().to_path_buf()
+        }
+    };
+
+    let (n_funcs, n_lifted, stubs, n_units) =
+        hayt_recomp::lift_image_split(&img, &work, 64, &[])
+            .context("lifting x86-64 image with hayt-recomp")?;
+    if !quiet {
+        eprintln!(
+            "hayt-native: lifted {n_lifted}/{n_funcs} functions ({} stubs) across {n_units} unit(s)",
+            stubs.len()
+        );
+    }
+
+    let mut c_files = Vec::new();
+    for entry in std::fs::read_dir(&work)? {
+        let p = entry?.path();
+        if p.extension().is_some_and(|e| e == "c") {
+            c_files.push(p);
+        }
+    }
+    c_files.sort();
+    let dylib = compile_recompiled_unit(&work, &c_files)?;
+
+    let imports = native_imports();
 
     // Bind fallback so any unresolved indirect/import call stops with its name.
     let mut host = hayt_rt::Host::load(&dylib, &pe_bytes, &imports)
