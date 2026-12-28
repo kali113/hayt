@@ -26,9 +26,10 @@ In Hayt.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
 once Hayt itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
-One command, safe to run again. It needs macOS 26 or newer, Xcode with the
-Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python 3,
-Rosetta and a finished `./setup.sh`. It
+One command, safe to run again. It needs macOS 26 or newer, full Xcode with the
+Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`; Command Line
+Tools alone do not include it), Python 3, and a finished `./setup.sh` (Mast
+Framework or Native ARM64 Wine). It
 
 1. downloads `fsr4-mac-v4.7-crossover.zip` from the port's
    [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7)
@@ -37,10 +38,11 @@ Rosetta and a finished `./setup.sh`. It
    `HAYT_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
-3. runs `smoke.sh` for each mode on this Mac's GPU;
-4. builds the bridge with the adapter into `target/metal-fsr4`
-   (`HAYT_BUILD_FSR4=1 tools/macos/build-metal-bridge.sh`). The regular bridge in
-   `target/metal` is not touched and needs none of this.
+3. runs `smoke.sh` natively on `arm64` for each mode on this Mac's GPU;
+4. builds the bridge with the adapter into `target/metal-arm64-fsr4`
+   (`HAYT_BUILD_FSR4=1 HAYT_BRIDGE_ARCH=arm64 tools/macos/build-metal-bridge.sh`,
+   plus `tools/macos/build-mast-native.sh` for Mast). The regular bridge in
+   `target/metal-arm64` is not touched and needs none of this.
 
 If every model fails its check the script stops with the reason and builds
 no bridge, so what was installed before stays as it was.
@@ -62,21 +64,21 @@ or keeps v3.2 instead, which is the way back.
 
 Keep the runtime folder where it is: the graphs name it by its full path, and
 the bridge reads its `src` and `build` at run time. The script notes the folder
-in `target/metal-fsr4/fsr4-root`, where the launchers and the updater read it;
+in `target/metal-arm64-fsr4/fsr4-root`, where the launchers and the updater read it;
 a `HAYT_FSR4_ROOT` in front of a launcher still wins. No installer of the port
 runs and no subprocess is started from the game.
 
 ## Running the game with it
 
 ```sh
-HAYT_FSR4=1 tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
+HAYT_FSR4=1 ./target/release/hayt run "/path/to/<the game's executable>.exe"
 ```
 
-`repro-native.sh` picks `target/metal-fsr4` when `HAYT_FSR4` is `1` or `412`
+`hayt run` picks `target/metal-arm64-fsr4` when `HAYT_FSR4` is `1` or `412`
 and that bridge is built. Frame generation keeps its usual setting: it takes
 the same depth and motion as before and FSR 4's picture, and has been played
 that way on a 24 GB M5 Pro. Without
-the bridge it says so and MetalFX temporal upscales as before. An explicit
+the bridge MetalFX temporal upscales as before. An explicit
 `BRIDGE_DIR` or `HAYT_METAL_DLL` still wins.
 
 Hayt.app asks for FSR 4 Lite by default on every Apple Silicon Mac, so it is

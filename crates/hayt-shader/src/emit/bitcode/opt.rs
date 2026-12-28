@@ -49,6 +49,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod bounds;
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 pub(crate) mod check;
 mod counted_loops;

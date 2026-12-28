@@ -1393,6 +1393,12 @@ fn shader_clean_passes_with_superopt(
     mask
 }
 
+/// Group-shared memory without the bounds checks that always hold
+/// (`hayt_shader::emit::Options::lds_bounds_elision`). Always on.
+pub(crate) fn lds_bounds_elision() -> bool {
+    true
+}
+
 /// `HAYT_LDS_WAITS=1`: remove redundant group barriers around commutative no-return LDS atomics.
 pub(crate) fn lds_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

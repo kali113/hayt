@@ -24,6 +24,210 @@ enum ModEvent {
     LeftToHost { asi: PathBuf, host: PathBuf },
 }
 
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+
+fn is_env_import_dll(dll_lower: &str) -> bool {
+    dll_lower == "kernel32.dll" || dll_lower.starts_with("api-ms-win-core-processenvironment-")
+}
+
+fn should_treat_remove_env_as_ok(ok: i32, value_is_null: bool, last_error: u32) -> bool {
+    ok == 0 && value_is_null && last_error == ERROR_ENVVAR_NOT_FOUND
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod mast_env_shim {
+    use super::{is_env_import_dll, should_treat_remove_env_as_ok};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PAGE_READWRITE: u32 = 0x04;
+    const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+
+    static REAL_SET_ENV_W: AtomicUsize = AtomicUsize::new(0);
+    static REAL_SET_ENV_A: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn SetLastError(err: u32);
+        fn VirtualProtect(
+            address: *const c_void,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
+    }
+
+    type SetEnvWFn = unsafe extern "system" fn(*const u16, *const u16) -> i32;
+    type SetEnvAFn = unsafe extern "system" fn(*const u8, *const u8) -> i32;
+
+    unsafe extern "system" fn mast_set_environment_variable_w(
+        name: *const u16,
+        value: *const u16,
+    ) -> i32 {
+        let real = REAL_SET_ENV_W.load(Ordering::Acquire);
+        if real == 0 {
+            return 0;
+        }
+        // SAFETY: `real` is the original kernel32 `SetEnvironmentVariableW` pointer saved before patching.
+        let func: SetEnvWFn = unsafe { std::mem::transmute(real) };
+        // SAFETY: Forwards the caller's pointers verbatim to the original Win32 function.
+        let ok = unsafe { func(name, value) };
+        // Mast 1.0.3 returns FALSE (ERROR_ENVVAR_NOT_FOUND) when deleting an absent variable,
+        // breaking Rust `std::env::remove_var` across multi-pass mod runs.
+        // SAFETY: Plain query of this thread's last Win32 error code.
+        if should_treat_remove_env_as_ok(ok, value.is_null(), unsafe { GetLastError() }) {
+            // SAFETY: Clears the synthetic ERROR_ENVVAR_NOT_FOUND error for the current thread.
+            unsafe { SetLastError(0) };
+            return 1;
+        }
+        ok
+    }
+
+    unsafe extern "system" fn mast_set_environment_variable_a(
+        name: *const u8,
+        value: *const u8,
+    ) -> i32 {
+        let real = REAL_SET_ENV_A.load(Ordering::Acquire);
+        if real == 0 {
+            return 0;
+        }
+        // SAFETY: `real` is the original kernel32 `SetEnvironmentVariableA` pointer saved before patching.
+        let func: SetEnvAFn = unsafe { std::mem::transmute(real) };
+        // SAFETY: Forwards the caller's pointers verbatim to the original Win32 function.
+        let ok = unsafe { func(name, value) };
+        // SAFETY: Plain query of this thread's last Win32 error code.
+        if should_treat_remove_env_as_ok(ok, value.is_null(), unsafe { GetLastError() }) {
+            // SAFETY: Clears the synthetic ERROR_ENVVAR_NOT_FOUND error for the current thread.
+            unsafe { SetLastError(0) };
+            return 1;
+        }
+        ok
+    }
+
+    /// Patches `SetEnvironmentVariableW`/`A` IAT slots in a mapped PE32+ module so
+    /// deleting an absent variable succeeds under Mast 1.0.3.
+    ///
+    /// # Safety
+    /// `module` must be null or the base address of a live mapped PE module.
+    pub unsafe fn patch_mast_env_iat(module: *mut c_void) -> usize {
+        if module.is_null() {
+            return 0;
+        }
+        let base = module as usize;
+        let mut patched = 0usize;
+        // SAFETY: Walks the mapped PE32+ import directory and updates writable IAT slots
+        // while temporarily setting `PAGE_READWRITE`.
+        unsafe {
+            let e_lfanew = ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            if ((base + e_lfanew) as *const u32).read_unaligned() != 0x0000_4550 {
+                return 0;
+            }
+            let opt = base + e_lfanew + 24;
+            if (opt as *const u16).read_unaligned() != 0x020b {
+                return 0;
+            }
+            let dir_base = opt + 112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+            let imp_rva = (dir_base as *const u32).read_unaligned() as usize;
+            let imp_size = ((dir_base + 4) as *const u32).read_unaligned() as usize;
+            if imp_rva == 0 || imp_size < 20 {
+                return 0;
+            }
+            let mut desc = base + imp_rva;
+            while desc + 20 <= base + imp_rva + imp_size {
+                let ilt_rva = (desc as *const u32).read_unaligned() as usize;
+                let name_rva = ((desc + 12) as *const u32).read_unaligned() as usize;
+                let iat_rva = ((desc + 16) as *const u32).read_unaligned() as usize;
+                if name_rva == 0 || iat_rva == 0 {
+                    break;
+                }
+                let dll = std::ffi::CStr::from_ptr((base + name_rva) as *const core::ffi::c_char)
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if is_env_import_dll(&dll) {
+                    let mut thunk = base + if ilt_rva != 0 { ilt_rva } else { iat_rva };
+                    let mut slot = base + iat_rva;
+                    loop {
+                        let ent = (thunk as *const u64).read_unaligned();
+                        if ent == 0 {
+                            break;
+                        }
+                        if (ent & (1u64 << 63)) == 0 {
+                            let name_ptr = (base + (ent as usize) + 2) as *const core::ffi::c_char;
+                            let sym = std::ffi::CStr::from_ptr(name_ptr).to_bytes();
+                            let target = match sym {
+                                b"SetEnvironmentVariableW" => Some((
+                                    &REAL_SET_ENV_W,
+                                    mast_set_environment_variable_w as *const () as usize,
+                                )),
+                                b"SetEnvironmentVariableA" => Some((
+                                    &REAL_SET_ENV_A,
+                                    mast_set_environment_variable_a as *const () as usize,
+                                )),
+                                _ => None,
+                            };
+                            if let Some((real_slot, replacement)) = target {
+                                let old_fn = (slot as *const usize).read_unaligned();
+                                if old_fn != 0 && old_fn != replacement {
+                                    let _ = real_slot.compare_exchange(
+                                        0,
+                                        old_fn,
+                                        Ordering::Release,
+                                        Ordering::Relaxed,
+                                    );
+                                    let mut old_prot = 0u32;
+                                    if VirtualProtect(
+                                        slot as *const c_void,
+                                        std::mem::size_of::<usize>(),
+                                        PAGE_READWRITE,
+                                        &mut old_prot,
+                                    ) != 0
+                                    {
+                                        (slot as *mut usize).write_volatile(replacement);
+                                        let _ = VirtualProtect(
+                                            slot as *const c_void,
+                                            std::mem::size_of::<usize>(),
+                                            old_prot,
+                                            &mut old_prot,
+                                        );
+                                        patched += 1;
+                                    }
+                                }
+                            }
+                        }
+                        thunk += 8;
+                        slot += 8;
+                    }
+                }
+                desc += 20;
+            }
+        }
+        patched
+    }
+
+    pub fn patch_main_module_once() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: Null returns the current executable's base address.
+            let patched = unsafe { patch_mast_env_iat(GetModuleHandleW(std::ptr::null())) };
+            if patched > 0 {
+                tracing::info!(patched, "mods: patched main module Mast SetEnvironmentVariable IAT");
+            }
+        });
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[allow(dead_code)]
+mod mast_env_shim {
+    pub unsafe fn patch_mast_env_iat(_module: *mut std::ffi::c_void) -> usize {
+        0
+    }
+
+    pub fn patch_main_module_once() {}
+}
+
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
@@ -39,6 +243,17 @@ fn load_library(path: &Path) -> Result<(), u32> {
         // SAFETY: plain query of this thread's last error.
         Err(unsafe { GetLastError() })
     } else {
+        if hayt_core::under_mast() {
+            // SAFETY: `handle` is the live module returned by `LoadLibraryW`.
+            let patched = unsafe { mast_env_shim::patch_mast_env_iat(handle) };
+            if patched > 0 {
+                tracing::info!(
+                    patched,
+                    path = %path.display(),
+                    "mods: patched Mast SetEnvironmentVariable IAT"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -119,6 +334,10 @@ fn mod_dirs() -> Vec<PathBuf> {
 
 /// Loads `.dll` and `.asi` plugins when `HAYT_MODS=1` or `HAYT_MODS_DIR` is set.
 pub fn load_mods() {
+    #[cfg(windows)]
+    if hayt_core::under_mast() {
+        mast_env_shim::patch_main_module_once();
+    }
     let dirs = mod_dirs();
     if dirs.is_empty() {
         return;
@@ -199,5 +418,21 @@ mod tests {
                 ModEvent::Loaded(PathBuf::from("/a/alpha.asi")),
             ]
         );
+    }
+
+    #[test]
+    fn mast_env_remove_error_203_maps_to_success_only_for_null_value() {
+        assert!(should_treat_remove_env_as_ok(0, true, ERROR_ENVVAR_NOT_FOUND));
+        assert!(!should_treat_remove_env_as_ok(1, true, ERROR_ENVVAR_NOT_FOUND));
+        assert!(!should_treat_remove_env_as_ok(0, false, ERROR_ENVVAR_NOT_FOUND));
+        assert!(!should_treat_remove_env_as_ok(0, true, 5));
+    }
+
+    #[test]
+    fn env_import_dll_matching() {
+        assert!(is_env_import_dll("kernel32.dll"));
+        assert!(is_env_import_dll("api-ms-win-core-processenvironment-l1-1-0.dll"));
+        assert!(!is_env_import_dll("ucrtbase.dll"));
+        assert!(!is_env_import_dll("user32.dll"));
     }
 }

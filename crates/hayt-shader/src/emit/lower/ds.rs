@@ -162,6 +162,7 @@ impl<'a> Lower<'a> {
             let index = l.s.m.bin(c, Bin::LShr, at, two);
             let n = l.s.m.i32(l.s.lds_dwords);
             let inside = l.s.m.cmp(c, pred::IULT, index, n);
+            l.s.m.shared_bounds.push(inside);
             let zero = l.s.m.i32(0);
             let index = l.s.m.select(c, inside, index, zero);
             let lds = l.s.lds();

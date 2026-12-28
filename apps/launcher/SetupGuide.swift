@@ -4,6 +4,8 @@ private struct Prerequisites: Sendable {
     let tools: Bool
     let brew: Bool
     let metal: Bool
+    let xcodeApp: URL?
+    let activeDevDir: String?
     let freeGB: Int?
     let autoLoader: URL?
     let signingMatch: String?
@@ -11,10 +13,11 @@ private struct Prerequisites: Sendable {
     let autoGptk: URL?
 
     static func inspect() -> Self {
-        func succeeds(_ command: String, _ arguments: [String]) -> Bool {
+        func succeeds(_ command: String, _ arguments: [String], environment: [String: String]? = nil) -> Bool {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: command)
             process.arguments = arguments
+            if let environment { process.environment = environment }
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             do { try process.run() } catch { return false }
@@ -149,10 +152,36 @@ private struct Prerequisites: Sendable {
             }
         }
         let bytes = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
-        return Self(tools: succeeds("/usr/bin/xcode-select", ["-p"]),
+        let activeDevDir = output("/usr/bin/xcode-select", ["-p"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var xcodeApp: URL? = nil
+        let defaultXcode = URL(fileURLWithPath: "/Applications/Xcode.app/Contents/Developer")
+        var xcodeDirFlag: ObjCBool = false
+        if FileManager.default.fileExists(atPath: defaultXcode.path, isDirectory: &xcodeDirFlag), xcodeDirFlag.boolValue {
+            xcodeApp = defaultXcode
+        } else if let apps = try? FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: "/Applications"),
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            xcodeApp = apps
+                .filter { $0.lastPathComponent.hasPrefix("Xcode") && $0.pathExtension == "app" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .map { $0.appendingPathComponent("Contents/Developer") }
+                .first { url in
+                    var isDir: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+                }
+        }
+        var metal = succeeds("/usr/bin/xcrun", ["-f", "metal"])
+        if !metal, let xcodeApp {
+            var env = ProcessInfo.processInfo.environment
+            env["DEVELOPER_DIR"] = xcodeApp.path
+            metal = succeeds("/usr/bin/xcrun", ["-f", "metal"], environment: env)
+        }
+        return Self(tools: activeDevDir != nil,
                     brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
                         fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, metal: succeeds("/usr/bin/xcrun", ["-f", "metal"]), freeGB: bytes.map { $0 >> 30 },
+                    }, metal: metal, xcodeApp: xcodeApp, activeDevDir: activeDevDir, freeGB: bytes.map { $0 >> 30 },
                     autoLoader: autoLoader,
                     signingMatch: signingMatch, udid: udid, autoGptk: autoGptk)
     }
@@ -206,7 +235,7 @@ struct SetupGuide: View {
     /// Recommended Mast Framework runtime: auto-installed signed upstream Mast + native Hayt bridges.
     @ViewBuilder var mast: some View {
         let ready = s.mastReady
-        let canLoadExternal = s.mastExternalBridgesOK || prerequisites?.signingMatch != nil
+        let needsUpgrade = s.mastInstalled && !s.mastExternalBridgesOK && prerequisites?.signingMatch == nil
         Panel {
             HStack {
                 Text("Mast Framework").font(.title3.bold())
@@ -215,9 +244,9 @@ struct SetupGuide: View {
                 if ready {
                     Button("Reinstall") { confirmMast = true }.disabled(s.running)
                 } else {
-                    Button("Install Mast") { confirmMast = true }
+                    Button(needsUpgrade ? "Upgrade Mast" : "Install Mast") { confirmMast = true }
                         .buttonStyle(.borderedProminent)
-                        .disabled(s.running || (prerequisites?.tools == false) || (prerequisites?.brew == false) || !canLoadExternal)
+                        .disabled(s.running || (prerequisites?.tools == false) || (prerequisites?.brew == false))
                 }
             }
             if s.settingUp {
@@ -226,12 +255,12 @@ struct SetupGuide: View {
                 row("Official signed Mast Framework (TeamID TQK8H7V7RP)", s.mastInstalled)
                 row("External bridge support (disable-library-validation or local signed host)", s.mastExternalBridgesOK)
                 row("Hayt Metal & native ARM64 Mast bridges", s.mastBridgesInstalled)
-                if canLoadExternal {
-                    Text("Auto-downloads upstream Mast via Homebrew (or verified GitHub release DMG) and builds Hayt’s Mast bridges and runtime. First setup takes about 2 minutes and 4 GB free.")
+                if needsUpgrade {
+                    Text("Installed Mast.app is an older release without external bridge support (disable-library-validation). Upgrade to Mast 1.0.3+ for zero-signing bridge loading.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Mast 1.0.1 does not yet include com.apple.security.cs.disable-library-validation on mast-host for custom bridges. Use Native ARM64 Wine below for zero-signing setup now, or provide a local Apple Developer certificate + cross-architecture-support profile. Hayt auto-detects when upstream Mast adds that entitlement.")
+                    Text("Auto-downloads official signed Mast Framework 1.0.3+ via Homebrew (or verified GitHub release DMG) and builds Hayt’s Mast bridges and runtime. No Apple Developer account or signing required. First setup takes about 2 minutes and 4 GB free.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -409,8 +438,20 @@ struct SetupGuide: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let info = prerequisites, !info.metal {
-                    row("Xcode Metal toolchain", false)
-                    command("xcodebuild -downloadComponent MetalToolchain")
+                    if let xcode = info.xcodeApp {
+                        row("Xcode Metal toolchain", false)
+                        if info.activeDevDir == xcode.path {
+                            command("xcodebuild -downloadComponent MetalToolchain")
+                        } else {
+                            command("DEVELOPER_DIR=\(xcode.path) xcodebuild -downloadComponent MetalToolchain")
+                        }
+                    } else {
+                        row("Xcode + Metal toolchain (required for optional FSR 4)", false)
+                        Text("FSR 4 compiles AMD’s neural graphs with Apple’s Metal toolchain, which requires full Xcode.app (Command Line Tools alone do not include it). Base Hayt with MetalFX temporal does not need Xcode. Install Xcode from the App Store, then run:")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        command("xcodebuild -downloadComponent MetalToolchain")
+                    }
                 }
                 if !fsrSkipped {
                     HStack {
@@ -492,7 +533,7 @@ struct SetupGuide: View {
             Button("Install and build") { s.setup(); showSession() }
         } message: {
             Text(s.activeTranslator == "mast"
-                 ? "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. It auto-selects Mast when supported (or when a local dev signing profile is present), builds Hayt’s Mast bridges, x86_64 runtime, and hayt CLI. Allow about 2 minutes and 4 GB. Keep Hayt open."
+                 ? "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. It installs official signed Mast Framework (zero signing required), builds Hayt’s Mast bridges, x86_64 runtime, and hayt CLI. Allow about 2 minutes and 4 GB. Keep Hayt open."
                  : "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, builds Native ARM64 Wine 12 + ARM64EC and the ARM64 Metal bridge, and compiles the hayt CLI. Allow about 20 minutes and 20 GB for the first build. Keep Hayt open.")
         }
     }

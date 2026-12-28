@@ -563,22 +563,22 @@ The helper is an optional build. No system service or driver is installed.
 
 #### Wired controller speaker trial
 
-This is opt-in on the supported Series build. Setup and the launcher updater build the separate
-speaker bridge alongside the standard bridge. For a manual developer build, run
+This is opt-in on the supported Series build. Setup and the launcher updater build the standard
+ARM64 bridge with wired speaker support; no separate speaker bridge is needed. For a manual
+developer build, run
 
 ```sh
-sh tools/macos/build-metal-bridge.sh target/metal-speaker-trial /opt/homebrew/bin/x86_64-w64-mingw32-gcc --speaker-trial
+sh tools/macos/build-metal-bridge.sh target/metal-arm64 /opt/homebrew/bin/x86_64-w64-mingw32-gcc
 bash "Build Launcher.command"
 ```
 
 In the DualSense dialog, choosing **Controller speaker → On** enables **USB audio observer** and
-**USB speaker trial** for the next launch. The launcher selects the trial bridge.
-When FSR 4 is selected, its bridge also supports the wired speaker. If that bridge
-is missing or outdated, the trial bridge keeps speaker support with MetalFX temporal.
+**USB speaker trial** for the next launch. The launcher uses the standard ARM64 bridge.
+When FSR 4 is selected, its bridge also supports the wired speaker.
 The F10 speaker switch can mute or resume sound without changing the upscaler.
 This leaves the hardware volume permission and any explicit trace or mute settings alone.
 From the shell set
-`BRIDGE_DIR=metal-speaker-trial`, `HAYT_DUALSENSE_SPEAKER=1` and the existing
+`BRIDGE_DIR=metal-arm64`, `HAYT_DUALSENSE_SPEAKER=1` and the existing
 native input, feedback and audio observer switches. With one USB DualSense,
 set **USB haptics** to USB and **USB strength** above zero. In F10 switch
 **Controller speaker** on and start with **Speaker volume** 3. A saved F10

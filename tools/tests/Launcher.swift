@@ -114,6 +114,10 @@ struct LauncherTests {
 
         // 5. ARM64 Wine + CrossArchitecture + bridge install detection
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
+        precondition(
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
+            "Clean machine with neither Mast nor ARM64 Wine must default to mast"
+        )
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache))
         let arm64Wine = arm64Cache.appendingPathComponent("target/wine-arm64")
         for exeRel in ["bin/wine", "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"] {
@@ -131,8 +135,8 @@ struct LauncherTests {
         precondition(Settings.arm64Installed(root: repo, cache: arm64Cache))
         precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "fex",
-            "FEX-only ARM64 Wine without CrossArch must default to fex"
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "fex",
+            "FEX-only ARM64 Wine without Mast or CrossArch must default to fex"
         )
         try fm.createDirectory(
             at: arm64Wine.appendingPathComponent("lib/external/CrossArchitecture.framework"),
@@ -145,8 +149,8 @@ struct LauncherTests {
         }
         precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "crossarch",
-            "ARM64 Wine with CrossArch staged must default to crossarch"
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "crossarch",
+            "ARM64 Wine with CrossArch staged without Mast must default to crossarch"
         )
 
         // 5b. Mast bridge readiness detection (freshness checked without Wine DLL)
@@ -164,15 +168,15 @@ struct LauncherTests {
         precondition(Settings.mastBridgesInstalled(root: repo))
 
         // 5c. Local target/mast enables external bridge support, and Mast-only FSR 4 bridge satisfies fsrInstalled
-        precondition(!Settings.mastSupportsExternalBridges(root: repo))
+        precondition(!Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
         let fakeMastHelper = repo.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast")
         try fm.createDirectory(at: fakeMastHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/sh\n".write(to: fakeMastHelper, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeMastHelper.path)
-        precondition(Settings.mastSupportsExternalBridges(root: repo))
-        precondition(Settings.mastReady(root: repo))
+        precondition(Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
+        precondition(Settings.mastReady(root: repo, systemFrameworkRoots: []))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "mast",
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
             "Usable Mast must default to mast"
         )
 

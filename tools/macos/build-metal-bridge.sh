@@ -14,7 +14,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 bridge="$root/bridge/metal"
 controller="$bridge/dualsense.m"
-usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit"
+usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -framework IOKit"
 case "${3:-}" in
     --speaker-trial)
         [ "$out" = target/metal-speaker-trial ] || exit 2
@@ -51,7 +51,6 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 set -- -mmacosx-version-min=15.0
 if [ "${HAYT_BUILD_FSR4:-0}" = 1 ]; then
-    usb_flags="$usb_flags -DWM_USB_SPEAKER"
     fsr_src="$root/bridge/fsr4"
     fsr_dir="$out/fsr4"
     mkdir -p "$fsr_dir"

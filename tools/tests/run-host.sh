@@ -33,11 +33,26 @@ sh tools/tests/bridge-abi-parity.sh
 step "CLI config resolver & doctor --json"
 sh tools/tests/config-resolver.sh
 
+PYTHON_BIN=python3
+for py in \
+    python3 \
+    /opt/homebrew/bin/python3.13 \
+    /opt/homebrew/bin/python3.12 \
+    /opt/homebrew/bin/python3.11 \
+    /usr/local/bin/python3.13 \
+    /usr/local/bin/python3.12 \
+    /usr/local/bin/python3.11; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c "import tomllib" >/dev/null 2>&1; then
+        PYTHON_BIN="$py"
+        break
+    fi
+done
+
 step "Clean-room benchmark suite unit tests"
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/bench -p "test_*.py" -v
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "test_*.py" -v
 
 step "Bailout-safe live smoke harness self-tests"
-PYTHONDONTWRITEBYTECODE=1 python3 tools/tests/live-smoke.py --self-test
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
 step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher)"
 swiftc apps/launcher/Bindings.swift tools/tests/BindingTests.swift -o "$TMP/binding-tests"

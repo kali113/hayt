@@ -329,6 +329,32 @@ install_mast_direct_dmg() {
   trap - EXIT
 }
 
+install_or_upgrade_mast() {
+  local action="${1:-install}"
+  local installed=0
+  if [[ ${HAYT_MAST_DIRECT_DMG:-0} != 1 ]]; then
+    if [[ $action == upgrade ]]; then
+      say "upgrading Mast Framework via Homebrew cask (metalsharp/tap/mast)"
+      if HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade --cask metalsharp/tap/mast \
+        || HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask --force metalsharp/tap/mast; then
+        installed=1
+      else
+        warn "Homebrew cask upgrade failed; falling back to direct signed release DMG"
+      fi
+    else
+      say "installing Mast Framework via Homebrew cask (metalsharp/tap/mast)"
+      if HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask metalsharp/tap/mast; then
+        installed=1
+      else
+        warn "Homebrew cask install failed; falling back to direct signed release DMG"
+      fi
+    fi
+  fi
+  if (( ! installed )); then
+    install_mast_direct_dmg
+  fi
+}
+
 mast_fw=""
 if mast_fw="$(find_mast_fw)"; then
   say "Mast Framework already installed at $mast_fw"
@@ -337,18 +363,7 @@ if mast_fw="$(find_mast_fw)"; then
     say "verified Mast.app signature (TeamID $MAST_TEAM_ID)"
   fi
 else
-  installed=0
-  if [[ ${HAYT_MAST_DIRECT_DMG:-0} != 1 ]]; then
-    say "installing Mast Framework via Homebrew cask (metalsharp/tap/mast)"
-    if HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask metalsharp/tap/mast; then
-      installed=1
-    else
-      warn "Homebrew cask install failed; falling back to direct signed release DMG"
-    fi
-  fi
-  if (( ! installed )); then
-    install_mast_direct_dmg
-  fi
+  install_or_upgrade_mast install
   mast_fw="$(find_mast_fw)" || die "Mast Framework was not found after installation"
   if mast_app="$(find_mast_app)"; then
     verify_mast_app "$mast_app"
@@ -373,9 +388,23 @@ elif match_line="$(find_dev_signing_match)"; then
   mast_fw="$ROOT/target/mast/mast.framework"
   export WINE_SIGNING_IDENTITY="$sign_id"
   say "signed local Mast framework and bridges with: $sign_id"
+elif [[ -z ${HAYT_MAST_DIR:-} && ( "$mast_fw" == "/Applications/Mast.app/"* || "$mast_fw" == "$HOME/Applications/Mast.app/"* ) ]]; then
+  warn "installed Mast at $mast_fw lacks disable-library-validation on mast-host; upgrading to Mast ${MAST_VERSION}+"
+  install_or_upgrade_mast upgrade
+  mast_fw="$(find_mast_fw)" || die "Mast Framework was not found after upgrade"
+  if mast_app="$(find_mast_app)"; then
+    verify_mast_app "$mast_app"
+    say "verified Mast.app signature (TeamID $MAST_TEAM_ID)"
+  fi
+  if mast_has_disable_lib_val "$mast_fw"; then
+    say "Mast supports third-party bridges natively (disable-library-validation present) — no signing needed."
+  else
+    print >&2
+    die "The installed Mast Framework at $mast_fw does not include com.apple.security.cs.disable-library-validation on mast-host, so stock Mast.app cannot load third-party bridges without a local Apple Developer certificate and cross-architecture-support provisioning profile. Run './setup.sh --wine' for Native ARM64 Wine now, or update Mast.app to ${MAST_VERSION}+."
+  fi
 else
   print >&2
-  die "Mast ${MAST_VERSION} does not yet include com.apple.security.cs.disable-library-validation on mast-host, so stock Mast.app cannot load third-party bridges without a local Apple Developer certificate and cross-architecture-support provisioning profile. Run './setup.sh --wine' for zero-signing Native ARM64 Wine now. Once upstream Mast adds that entitlement, './setup.sh' will auto-detect it with no Hayt update needed."
+  die "The installed Mast Framework at $mast_fw does not include com.apple.security.cs.disable-library-validation on mast-host, so stock Mast.app cannot load third-party bridges without a local Apple Developer certificate and cross-architecture-support provisioning profile. Run './setup.sh --wine' for Native ARM64 Wine now, or update Mast.app to ${MAST_VERSION}+."
 fi
 
 # 5. Build Hayt's Metal bridge (no llvm-mingw required for Mast; build Wine DLL too if available).
@@ -412,6 +441,7 @@ if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 
   HAYT_BRIDGE_ARCH=arm64 HAYT_FSR4_ROOT="$fsr_root" HAYT_BUILD_FSR4=1 \
     sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64-fsr4" "$cc_arg" \
     && printf '%s\n' "$fsr_root" > "$ROOT/target/metal-arm64-fsr4/fsr4-root" \
+    && sh "$ROOT/tools/macos/build-mast-native.sh" "$ROOT/target/metal-arm64-fsr4" \
     || warn "FSR 4 bridge build failed; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
 fi
 
