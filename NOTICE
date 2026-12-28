@@ -18,6 +18,12 @@ Apple Silicon Macs from 2026 onward. The copyright of upstream authors in the
 parts derived from them is preserved; this release carries no change to their
 licence.
 
+Adapted code
+------------
+- crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
+  inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
+  changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
