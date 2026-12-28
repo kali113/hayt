@@ -597,7 +597,7 @@ pub(crate) mod tests {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         // SAFETY: a hidden Win32 control owned by this test thread.
         let hwnd = unsafe {
-            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Hayt display test"),
+            CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("Hayt display test"),
                 WS_POPUP, 0, 0, 1280, 720, None, None, None, None)
         }.unwrap();
         let presenter = host.presenter_for_window(&host.queue(), hwnd, 320, 180, format).unwrap();
