@@ -6,6 +6,9 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+#[cfg(target_os = "macos")]
+extern crate windows_macos as windows;
+
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;

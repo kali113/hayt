@@ -19,8 +19,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 #[cfg(any(windows, target_os = "macos"))]
 use windows::core::{Interface, PCSTR};
-#[cfg(target_os = "macos")]
-use super::d3d12_types::*;
 
 #[cfg(any(windows, target_os = "macos"))]
 use super::{Shader, Translated};

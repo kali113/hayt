@@ -2224,7 +2224,7 @@ const GPU_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 /// work is not done by [`GPU_DEADLINE`] (D3DMetal makes a pipeline Metal
 /// refuses a no-op whose work never completes, as a mesh pipeline over
 /// 32 KiB of outputs: the test then fails instead of hanging).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn wait_done(dev: &ID3D12Device, fence: &ID3D12Fence) -> Result<(), String> {
     let start = std::time::Instant::now();
     // SAFETY: plain queries on live objects.

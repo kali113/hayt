@@ -305,7 +305,7 @@ mod halves_order_tests;
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
-#[cfg(all(windows, any(test, feature = "host")))]
+#[cfg(all(any(windows, target_os = "macos"), any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
 mod image_store_tests;
