@@ -69,7 +69,7 @@ pub(crate) struct MetalPipeline {
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     /// What binding each stage takes (in `stages`' order), worked out at its first draw or dispatch.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) plans: Vec<std::sync::OnceLock<Option<crate::list::metal::plan::StagePlan>>>,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
     /// A pipeline with a geometry program: its draw sizes. Its vertex
@@ -111,7 +111,7 @@ pub(crate) struct MetalPipeline {
 /// Releases a Metal handle once no recorded or running command buffer may use it.
 fn bury_handle(h: Handle) {
     if h != 0 {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::metal::memory::bury(h);
         #[cfg(target_os = "macos")]
         if let Some(m) = crate::metal::made() {
@@ -164,7 +164,7 @@ impl SharedRender {
     /// attachment's. A pipeline made for R10G10B10A2 that draws into an R11G11B10 target stores its output in
     /// the wrong encoding for the target, so what the target is read back as is noise. Made once for each set
     /// of formats. `HAYT_METAL_RT_VARIANTS=0` keeps the title's pipeline.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn handle_for(&self, attached: &[u64; 8]) -> Handle {
         let Some(src) = &self.variant_src else { return self.handle };
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -739,11 +739,11 @@ fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool,
 
 /// `HAYT_WIRE_OVERLAY` (Windows side: the module that draws the overlay).
 fn wire_overlay_on() -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         crate::metal::wire_overlay::on()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
@@ -752,7 +752,7 @@ fn wire_overlay_on() -> bool {
 impl MetalPipeline {
     /// `HAYT_WIRE_OVERLAY`: this wire pipeline's first program with the bridge's coverage fragment program,
     /// drawing into the coverage and wire depth targets; made at its first use.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn wire_overlay(&self) -> Option<Handle> {
         if let Some(h) = self.overlay.get() {
             return *h;
@@ -788,7 +788,7 @@ impl MetalPipeline {
 
     /// Whether this pipeline's draws are kept for `HAYT_WIRE_OVERLAY` (it has, or may still get, an overlay
     /// variant).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn has_wire_overlay(&self) -> bool {
         match self.overlay.get() {
             Some(h) => h.is_some(),
@@ -801,7 +801,7 @@ impl MetalPipeline {
     /// attachment's. A pipeline made for R10G10B10A2 that draws into an R11G11B10 target stores its output in
     /// the wrong encoding for the target, so what the target is read back as is noise. Made once for each set
     /// of formats. `HAYT_METAL_RT_VARIANTS=0` keeps the title's pipeline.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn handle_for(&self, attached: &[u64; 8]) -> Handle {
         self.render.as_deref().map_or(self.handle, |r| r.handle_for(attached))
     }
@@ -918,12 +918,12 @@ impl MetalPipeline {
             if prebuild {
                 return 0;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let s = lay.root.for_stage(v).samplers;
                 if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (lay, v);
                 0
@@ -966,7 +966,7 @@ impl MetalPipeline {
                     depth: 0,
                     raster: Raster::default(),
                     layout,
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     plans: stages.iter().map(|_| Default::default()).collect(),
                     stages,
                     geometry: None,
@@ -1274,7 +1274,7 @@ impl MetalPipeline {
         if names_handles() && !shared {
             tracing::info!(handle = format_args!("{:#x}", render.handle), ?shaders, "metal: render pipeline made");
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let depth = if depth_used && !prebuild { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         #[cfg(not(windows))]
         let depth = {
@@ -1319,7 +1319,7 @@ impl MetalPipeline {
             depth,
             raster,
             layout,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             plans: stages.iter().map(|_| Default::default()).collect(),
             stages,
             geometry: has_geometry.then_some(threads),
@@ -1596,7 +1596,7 @@ mod tests {
         assert_eq!(render_log(&[0; 32], false), format!("{}\tmade", "00".repeat(32)));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     mod render_key_tests {
         use super::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;

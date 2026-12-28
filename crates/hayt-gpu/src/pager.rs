@@ -291,15 +291,15 @@ fn record_base_budgets(t: &Title, current: u64) {
     BUDGET_BASE.store(current, Ordering::Release);
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const ELASTIC_SHRINK_STEP: u64 = 64 << 20;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const ELASTIC_GROW_STEP: u64 = 32 << 20;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const ELASTIC_GROW_HEADROOM: u64 = 256 << 20;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const ELASTIC_MIN_FLOOR: u64 = 512 << 20;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const ELASTIC_LIVE_CUSHION: u64 = 128 << 20;
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -316,7 +316,7 @@ fn elastic_budget_enabled() -> bool {
 /// If `current` was shrunk during a temporary low-usage dip and `title_used`
 /// later rises, lifts `current` back up to the live floor even while
 /// `dev_used` remains near or over `target` so streaming cannot lock out.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn next_elastic_budget(base: u64, current: u64, title_used: u64, dev_used: u64, target: u64) -> u64 {
     let live_floor = title_used.saturating_add(ELASTIC_LIVE_CUSHION).min(base) & !0xFFFF;
     let floor = ELASTIC_MIN_FLOOR

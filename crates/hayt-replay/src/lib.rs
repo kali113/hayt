@@ -17,27 +17,30 @@
 // Elsewhere than Windows only what its tests need is used.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(target_os = "macos")]
+extern crate windows_macos as windows;
+
 mod edit;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod gpu;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod hook;
 pub mod look;
 mod plain;
 #[cfg(windows)]
 pub mod play;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod pso;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod record;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod snap;
 mod states;
 mod wire;
 
 /// Callbacks into `hayt-gpu` used during Windows replay (optional depth-write
 /// suppression and shader retranslation), registered via `hayt_gpu::register_replay_hooks`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub struct PlayHooks {
     pub replay_listed: fn(&str) -> bool,
@@ -45,15 +48,15 @@ pub struct PlayHooks {
     pub retranslate_stages: fn(&[(&'static str, &[u8])]) -> Vec<(Result<Vec<u8>, String>, bool)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static PLAY_HOOKS: std::sync::OnceLock<PlayHooks> = std::sync::OnceLock::new();
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn register_play_hooks(hooks: PlayHooks) {
     let _ = PLAY_HOOKS.set(hooks);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn play_hooks() -> Option<&'static PlayHooks> {
     PLAY_HOOKS.get()
 }

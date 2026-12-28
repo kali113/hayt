@@ -289,7 +289,7 @@ fn micro_detiles() -> u64 {
     {
         hayt_formats::texture::take_microtile_count()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         0
     }

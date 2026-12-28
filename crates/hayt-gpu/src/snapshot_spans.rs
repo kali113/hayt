@@ -13,12 +13,12 @@
 use crate::shadow::{give_back, pooled_preferring};
 
 /// Off Windows (native tests) there is no snapshot pool.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn pooled_preferring(_: usize, _: usize) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn give_back(_: Vec<u8>) {}
 
 #[derive(Default)]

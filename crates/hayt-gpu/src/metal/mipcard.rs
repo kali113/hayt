@@ -193,7 +193,7 @@ impl Hosted {
     pub(crate) fn unmade(&self) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         { matches!(self.texture.get(), Some(None)) }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { false }
     }
 

@@ -74,7 +74,7 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
             // SAFETY: a loaded module and a NUL-terminated name.
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         None
     })
 }

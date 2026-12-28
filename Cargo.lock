@@ -513,6 +513,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "windows",
+ "windows-macos",
  "windows-sys",
 ]
 
@@ -559,6 +560,7 @@ dependencies = [
  "miniz_oxide",
  "thiserror",
  "windows",
+ "windows-macos",
  "windows-sys",
 ]
 

@@ -310,42 +310,82 @@ struct Mapped {
 impl Mapped {
     /// Maps `file` (`len` bytes, not zero) for reading, or for writing.
     fn map(file: std::fs::File, len: usize, write: bool) -> Option<Mapped> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
-            PAGE_READWRITE,
-        };
         if len == 0 {
             return None;
         }
-        let (protect, access) = match write {
-            true => (PAGE_READWRITE, FILE_MAP_WRITE),
-            false => (PAGE_READONLY, FILE_MAP_READ),
-        };
-        // SAFETY: a file this holds open; the view keeps the mapping alive
-        // after its handle is closed.
-        let at = unsafe {
-            let mapping = CreateFileMappingW(
-                file.as_raw_handle(),
-                std::ptr::null(),
-                protect,
-                0,
-                0,
-                std::ptr::null(),
-            );
-            if mapping.is_null() {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const MAP_SHARED: i32 = 1;
+            unsafe extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    len: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    off: i64,
+                ) -> *mut std::ffi::c_void;
+            }
+            let prot = if write { PROT_READ | PROT_WRITE } else { PROT_READ };
+            // SAFETY: valid open file descriptor of length `len`.
+            let raw = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    prot,
+                    MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if raw.is_null() || raw as isize == -1 {
                 return None;
             }
-            let at = MapViewOfFile(mapping, access, 0, 0, 0);
-            CloseHandle(mapping);
-            at
-        };
-        (!at.Value.is_null()).then_some(Mapped {
-            at,
-            len,
-            _file: file,
-        })
+            return Some(Mapped {
+                at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: raw },
+                len,
+                _file: file,
+            });
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{
+                CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
+                PAGE_READWRITE,
+            };
+            let (protect, access) = match write {
+                true => (PAGE_READWRITE, FILE_MAP_WRITE),
+                false => (PAGE_READONLY, FILE_MAP_READ),
+            };
+            // SAFETY: a file this holds open; the view keeps the mapping alive
+            // after its handle is closed.
+            let at = unsafe {
+                let mapping = CreateFileMappingW(
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    protect,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                if mapping.is_null() {
+                    return None;
+                }
+                let at = MapViewOfFile(mapping, access, 0, 0, 0);
+                CloseHandle(mapping);
+                at
+            };
+            (!at.Value.is_null()).then_some(Mapped {
+                at,
+                len,
+                _file: file,
+            })
+        }
     }
 
     /// The file at `path`, mapped for reading; `None` if it is not there,
@@ -386,6 +426,17 @@ impl Mapped {
 #[cfg(any(windows, target_os = "macos"))]
 impl Drop for Mapped {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+            }
+            // SAFETY: this one's POSIX mmap view, unmapped once.
+            unsafe {
+                munmap(self.at.Value, self.len);
+            }
+        }
+        #[cfg(windows)]
         // SAFETY: this one's view, unmapped once.
         unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
     }

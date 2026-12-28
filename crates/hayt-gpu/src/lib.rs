@@ -512,7 +512,7 @@ pub use watch::{
     writing as kernel_will_write,
 };
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub(crate) fn under_wine() -> bool {
     hayt_core::under_wine()
 }

@@ -1927,7 +1927,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         let (width, height, row_bytes, rows, bytes) = crate::metal::direct::level(handle as usize, level)?;
         Some(CpuImage { bytes: bytes.into(), width, height, depth: 1, row_bytes, rows })
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (handle, level);
         None

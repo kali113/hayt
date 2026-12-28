@@ -2449,7 +2449,7 @@ fn setting(value: Option<&str>, default: bool) -> bool {
 /// run (side B's `value`, if given), asked at the first present: a side
 /// the switch's own rules refuse would measure nothing, or a picture the
 /// line never runs with.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ab_blocked(name: &str, value: Option<&str>) -> Option<String> {
     let _ = value;
     match name {

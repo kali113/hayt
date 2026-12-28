@@ -260,6 +260,11 @@ pub(super) fn noted_entry<const AT: usize>() -> usize {
     noted::<AT> as *const () as usize
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
+pub(super) fn noted_entry<const AT: usize>() -> usize {
+    panic!("hayt_replay::hook::noted_entry: D3D12 COM vtable hook is Windows-only")
+}
+
 /// On `arm64ec`, `#[unsafe(naked)]` does not emit the `#`-prefixed EC symbol,
 /// so emit a 28-byte x86-64 trampoline into executable memory instead. Wine's
 /// ARM64EC indirect-call dispatcher treats non-CodeMap pages as x86-64, so

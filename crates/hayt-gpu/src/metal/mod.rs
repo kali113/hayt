@@ -182,7 +182,7 @@ pub fn use_cache(dir: std::path::PathBuf) {
 /// subdirectory. Used to avoid skipping rebuilds if the user wiped `<cache>/metal`.
 pub(crate) fn has_archive_files() -> bool {
     let normalize_env = |v: &str| -> Option<std::path::PathBuf> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
         {
             if v.starts_with('/') {
                 if hayt_core::under_mast() {
@@ -247,7 +247,7 @@ pub(crate) fn has_archive_files() -> bool {
 /// `path` as the host sees it, through Wine's `wine_get_unix_file_name`;
 /// under Mast returns the guest path directly so the bridge resolves it via
 /// `g_mast_host->mac_path()`. `None` outside Wine/Mast or with no host file.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 fn unix_path(path: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -1067,7 +1067,7 @@ impl Metal {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 /// Summary of per-frame present intervals in a reporting window.
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 struct FrameTimeSummary {
@@ -1078,14 +1078,14 @@ struct FrameTimeSummary {
     over_100ms: u32,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 /// Per-frame interval collector for `HAYT_METAL_STATS=1`.
 #[derive(Default)]
 struct FrameTimes {
     samples: Vec<u64>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl FrameTimes {
     fn push(&mut self, ns: u64) {
         self.samples.push(ns);

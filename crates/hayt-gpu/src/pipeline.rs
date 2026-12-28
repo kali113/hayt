@@ -481,16 +481,6 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
     ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
 }
 
-#[cfg(target_os = "macos")]
-fn thread_cpu() -> (u64, u64) {
-    (0, 0)
-}
-
-#[cfg(target_os = "macos")]
-fn thread_cpu_since(_then: (u64, u64)) -> (u64, u64) {
-    (0, 0)
-}
-
 /// Only the BVH probe variants and the primary gather. In particular the
 /// voxel and fallback probe programs do not traverse the same structure.
 #[cfg(any(windows, target_os = "macos", test))]
@@ -578,11 +568,6 @@ fn ray_clean_options(stage: &str, container: &[u8]) -> Option<hayt_shader::emit:
     }
     tracing::info!(program = %name, passes = options.shader_clean, "HAYT_RAY_CLEAN");
     Some(options)
-}
-
-#[cfg(target_os = "macos")]
-fn ray_clean_options(_stage: &str, _container: &[u8]) -> Option<hayt_shader::emit::Options> {
-    None
 }
 
 /// The translation, and whether it came from the cache.

@@ -102,7 +102,16 @@ fn decide(var: Option<&str>, default: bool) -> bool {
     }
 }
 
+#[cfg(windows)]
 pub(crate) use hayt_core::{rosetta, wine_darwin};
+#[cfg(target_os = "macos")]
+pub(crate) fn rosetta() -> bool {
+    false
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn wine_darwin() -> bool {
+    false
+}
 
 /// The unit tracked and copied: 64 KiB, the console's page. Finer units
 /// made the checks of the world's big buffers cost more than the copies

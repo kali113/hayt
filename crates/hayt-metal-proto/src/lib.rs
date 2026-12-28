@@ -25,10 +25,10 @@ pub mod config;
 pub mod native;
 pub mod registry;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod client;
 pub mod texel;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use client::Client;
 
 /// `"VICTMTL1"`.

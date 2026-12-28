@@ -864,7 +864,7 @@ impl MetalTarget {
 #[cfg(any(windows, target_os = "macos"))]
 static METAL_FREE: Mutex<Vec<(usize, crate::metal::Handle, usize, u64)>> = Mutex::new(Vec::new());
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn drain_idle_metal_free<T>(
     pool: &mut Vec<(usize, T, usize, u64)>,
     frame: u64,

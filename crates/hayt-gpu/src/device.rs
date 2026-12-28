@@ -225,7 +225,7 @@ fn user_space() -> (u64, u64) {
             info.lpMaximumApplicationAddress as u64,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     (0x1_0000, 0x7fff_fffe_ffff)
 }
 

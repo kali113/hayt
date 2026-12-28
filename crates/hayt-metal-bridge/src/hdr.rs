@@ -14,23 +14,23 @@
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 
 /// `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, the colour space of an HDR10 plane.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const HDR10: u32 = 12;
 
 /// What the title and the layer were told, decided once.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy)]
 struct Hdr {
     nits: [f32; 3],
     paper_white: f32,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static DISPLAY_PROBE: std::sync::OnceLock<fn() -> Option<crate::bridge::DisplayArgs>> =
     std::sync::OnceLock::new();
 
 /// Registers the lazy Metal backend HDR display query callback (`hayt-gpu::metal::hdr_display`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn register_display_probe(f: fn() -> Option<crate::bridge::DisplayArgs>) {
     let _ = DISPLAY_PROBE.set(f);
 }
@@ -115,14 +115,14 @@ fn luminance(display: f32, asked: Option<&str>) -> [f32; 3] {
 /// Which presented plane carries the HDR10 scene: the one in colour space 12.
 /// With HDR on the title may hand its UI plane first, so neither order nor size
 /// tells the scene plane.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn scene_plane(colour_spaces: &[u32]) -> Option<usize> {
     colour_spaces.iter().position(|&c| c == HDR10)
 }
 
 /// Human-readable label for the presented picture in logs. Only colour space 12
 /// indicates HDR10; a 10-bit plane in an SDR colour space is still SDR.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn picture(hdr_on: bool, has_hdr_scene: bool) -> &'static str {
     match (hdr_on, has_hdr_scene) {
         (true, true) => "the title's own HDR10",

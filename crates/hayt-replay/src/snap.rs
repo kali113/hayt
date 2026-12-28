@@ -13,7 +13,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -1385,7 +1388,10 @@ fn zero(bytes: &[u8]) -> bool {
 
 fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
     while !bytes.is_empty() {
+        #[cfg(windows)]
         let n = file.seek_write(bytes, at)?;
+        #[cfg(unix)]
+        let n = file.write_at(bytes, at)?;
         if n == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());
         }

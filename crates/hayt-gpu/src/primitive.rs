@@ -75,7 +75,7 @@ enum Kind {
 
 /// Component count and kind code (`0=F32, 1=F16, 2=Unorm16, 3=Unorm8, 4=Snorm16, 5=Snorm8`)
 /// for Metal GPU-side indirect rectangle vertex expansion.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn rect_element_spec(format: u32) -> Option<(u8, u8)> {
     let (n, kind) = components(format)?;
     let code = match kind {

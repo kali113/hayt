@@ -19,12 +19,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(any(windows, target_os = "macos"))]
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK, D3D12_DEPTH_WRITE_MASK_ZERO,
-};
-#[cfg(target_os = "macos")]
-use super::d3d12_types::{
     D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK, D3D12_DEPTH_WRITE_MASK_ZERO,
 };
 

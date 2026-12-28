@@ -7398,6 +7398,7 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+#[cfg(windows)]
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("Hayt");
     let title: Vec<_> = crate::window_title().encode_utf16().chain([0]).collect();
@@ -7435,6 +7436,11 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
         )
     }
+}
+
+#[cfg(target_os = "macos")]
+fn make_window(_width: u32, _height: u32) -> windows::core::Result<HWND> {
+    panic!("hayt_gpu::host::make_window: Win32 HWND window creation not available on macOS ARM64");
 }
 
 fn pump() {
