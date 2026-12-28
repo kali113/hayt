@@ -18,6 +18,12 @@ Apple Silicon Macs from 2026 onward. The copyright of upstream authors in the
 parts derived from them is preserved; this release carries no change to their
 licence.
 
+Adapted code
+------------
+- crates/hayt-gpu/src/watch/quiet.rs, crates/hayt-gpu/src/watch/striped.rs:
+  announced writes take stripe locks only where a block is guarded, adapted
+  from Silica (GPL-3.0-or-later), changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
