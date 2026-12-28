@@ -989,6 +989,10 @@ pub struct Options {
     pub lds_rounds: bool,
     /// Removes redundant group barriers around commutative no-return LDS atomics (`HAYT_LDS_WAITS=1`).
     pub lds_waits: bool,
+    /// Group-shared memory accesses whose bounds checks always hold for every
+    /// thread of the group are lowered without them (`bitcode::opt::bounds`).
+    /// The same results. The shader cache keys on it. Mac.
+    pub lds_bounds_elision: bool,
     /// Drops safety loop-limit checks for loops proven to terminate below `loop_limit` (`HAYT_COUNTED_LOOPS=1`).
     pub counted_loops: bool,
     /// Replaces loop-limit abort discards in color-only pixel shaders with zero output stores (`HAYT_NO_LOOP_DISCARD=1`).
@@ -1944,6 +1948,7 @@ fn emit_form_with_fused(
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
             min_gather: options.min_gather_samples,
+            lds_bounds: options.lds_bounds_elision,
             cube_arrays: options.cube_arrays,
             typed_gap: options.typed_gap,
             walk: options.halves_walk,

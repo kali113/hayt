@@ -1723,6 +1723,9 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        if let Some(threads) = self.s.threads.filter(|_| self.x.mac.lds_bounds) {
+            self.s.m.prove_bounds(threads);
+        }
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,

@@ -124,6 +124,9 @@ use super::*;
 pub(crate) struct Mac {
     /// Native Metal with 32-lane host waves.
     pub native_metal: bool,
+    /// Group-shared memory bounds checks that always hold are left out
+    /// (`emit::Options::lds_bounds_elision`).
+    pub lds_bounds: bool,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).

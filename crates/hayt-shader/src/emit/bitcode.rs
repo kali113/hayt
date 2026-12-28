@@ -280,6 +280,8 @@ pub(crate) struct Module {
     /// `textureLoad` / `sampleLevel` / `sampleGrad` calls are invariant across
     /// stores and barriers (`Effect::Pure`).
     pub read_only_textures: bool,
+    /// The comparisons of group-shared dword indexes with the group's LDS that [`opt::bounds`] may leave out.
+    pub shared_bounds: Vec<V>,
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
