@@ -23,9 +23,12 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
+#[cfg(target_os = "macos")]
+use hayt_platform as _;
+#[cfg(windows)]
+use windows_sys::Win32::System::ProcessStatus::K32GetPerformanceInfo;
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
+    K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
@@ -1796,7 +1799,10 @@ fn view_on_heap(shared: &hayt_gpu::PhysicalHeap, base: usize, index: usize, len:
             tracing::error!("{text}");
         }
         if n == 0 {
+            #[cfg(windows)]
             hayt_loader::log_crash(&text);
+            #[cfg(not(windows))]
+            tracing::error!("{text}");
         }
     }
     again
@@ -1820,12 +1826,11 @@ fn commit(base: usize, len: usize) -> bool {
 /// gets; otherwise as a warning.
 fn commit_refused(len: usize, what: &str, error: std::io::Error) {
     if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        hayt_loader::log_crash(&commit_limit_message(
-            len,
-            what,
-            &error,
-            system_commit().as_ref(),
-        ));
+        let msg = commit_limit_message(len, what, &error, system_commit().as_ref());
+        #[cfg(windows)]
+        hayt_loader::log_crash(&msg);
+        #[cfg(not(windows))]
+        tracing::error!("{msg}");
     } else {
         tracing::warn!(len, %error, "committing {what} failed");
     }
@@ -1835,20 +1840,28 @@ fn commit_refused(len: usize, what: &str, error: std::io::Error) {
 /// APU heap memory. There is no Windows error code to give: `std::alloc`
 /// allocates with `HeapAlloc`, which does not set one when it fails.
 pub(crate) fn report_allocator_refusal(len_bytes: usize) {
-    hayt_loader::log_crash(&allocator_refusal_message(
-        len_bytes,
-        system_commit().as_ref(),
-    ));
+    let msg = allocator_refusal_message(len_bytes, system_commit().as_ref());
+    #[cfg(windows)]
+    hayt_loader::log_crash(&msg);
+    #[cfg(not(windows))]
+    tracing::error!("{msg}");
 }
 
 /// The system commit, if Windows reports it.
 fn system_commit() -> Option<PERFORMANCE_INFORMATION> {
-    let mut info = PERFORMANCE_INFORMATION {
-        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-    (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0).then_some(info)
+    #[cfg(not(windows))]
+    {
+        None
+    }
+    #[cfg(windows)]
+    {
+        let mut info = PERFORMANCE_INFORMATION {
+            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+        (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0).then_some(info)
+    }
 }
 
 fn commit_limit_message(

@@ -20,8 +20,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_void};
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::io::FromRawHandle;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -119,29 +123,44 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
     // SAFETY: the title passes a NUL-terminated path.
     let name = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
-    if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
-        return from_win32(&error);
-    }
+    #[cfg(windows)]
+    let file = {
+        // Goes through `files`, so paths on our virtual drives work too.
+        let handle = super::files::CreateFileW(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle as isize == -1 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+            return from_win32(&error);
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        unsafe { std::fs::File::from_raw_handle(handle) }
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let _ = (GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
+        let posix = name.replace('\\', "/");
+        match std::fs::File::open(&posix) {
+            Ok(f) => f,
+            Err(error) => {
+                tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+                return from_win32(&error);
+            }
+        }
+    };
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let cache_id = if super::dscache::any_on() || super::dsstore::on() {
         super::dscache::FileId::from_file(&name, &file)
     } else {
@@ -340,23 +359,33 @@ impl File {
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
+        #[cfg(windows)]
+        {
+            #[cfg(windows)]
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-        const GENERIC_READ: u32 = 0x8000_0000;
-        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            if !self.no_readers.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    error = %std::io::Error::last_os_error(),
-                    "dstorage: ReOpenFile failed; using shared handle"
-                );
+        #[cfg(unix)]
+        use std::os::unix::io::AsRawFd;
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+            const GENERIC_READ: u32 = 0x8000_0000;
+            // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
+            let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                if !self.no_readers.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(
+                        error = %std::io::Error::last_os_error(),
+                        "dstorage: ReOpenFile failed; using shared handle"
+                    );
+                }
+                return None;
             }
-            return None;
+            // SAFETY: freshly opened handle owned exclusively by this `File`.
+            Some(unsafe { std::fs::File::from_raw_handle(handle) })
         }
-        // SAFETY: freshly opened handle owned exclusively by this `File`.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        #[cfg(not(windows))]
+        {
+            self.file.try_clone().ok()
+        }
     }
 }
 
@@ -638,7 +667,10 @@ fn spawn_workers(
 }
 
 fn active_priority(base: i32, burst: bool, boost: bool) -> i32 {
+    #[cfg(windows)]
     use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+    #[cfg(not(windows))]
+    const THREAD_PRIORITY_NORMAL: i32 = 0;
     if burst && boost {
         base.max(THREAD_PRIORITY_NORMAL)
     } else {
@@ -647,13 +679,21 @@ fn active_priority(base: i32, burst: bool, boost: bool) -> i32 {
 }
 
 fn set_worker_priority(priority: i32, burst: bool) -> bool {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    // SAFETY: the pseudo-handle refers to this worker thread.
-    if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
-        false
-    } else {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: the pseudo-handle refers to this worker thread.
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (priority, burst);
         true
     }
 }
@@ -791,9 +831,14 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool) {
+    #[cfg(windows)]
     use windows_sys::Win32::System::Threading::{
         THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
+    #[cfg(not(windows))]
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    #[cfg(not(windows))]
+    const THREAD_PRIORITY_NORMAL: i32 = 0;
     let base = if burst {
         THREAD_PRIORITY_BELOW_NORMAL
     } else {
@@ -2110,7 +2155,11 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        #[cfg(windows)]
+        let r = file.seek_read(&mut out[done..], request.offset + done as u64);
+        #[cfg(unix)]
+        let r = file.read_at(&mut out[done..], request.offset + done as u64);
+        match r {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -2265,6 +2314,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
@@ -2283,7 +2333,10 @@ mod tests {
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {
+        #[cfg(windows)]
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        #[cfg(not(windows))]
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         let open: extern "system" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
             call(factory(), 0x20);
         let mut file = std::ptr::null_mut();
@@ -2791,7 +2844,10 @@ mod tests {
 
     #[test]
     fn archive_readers_are_reused_per_worker_and_released_with_the_file() {
+        #[cfg(windows)]
         use std::os::windows::io::AsRawHandle;
+        #[cfg(unix)]
+        use std::os::unix::io::AsRawFd;
         let path = std::env::temp_dir().join(format!(
             "hayt-dstorage-pool-{}.bin",
             std::process::id()
@@ -2807,8 +2863,16 @@ mod tests {
                 READER_SLOT.set((slot, 2));
                 let reader = file.reader();
                 assert!(std::ptr::eq(reader, file.reader()));
-                assert_ne!(reader.as_raw_handle(), file.file.as_raw_handle());
-                reader.as_raw_handle() as usize
+                #[cfg(windows)]
+                {
+                    assert_ne!(reader.as_raw_handle(), file.file.as_raw_handle());
+                    reader.as_raw_handle() as usize
+                }
+                #[cfg(unix)]
+                {
+                    assert_ne!(reader.as_raw_fd(), file.file.as_raw_fd());
+                    reader.as_raw_fd() as usize
+                }
             };
             let first = scope.spawn(move || worker(0));
             let second = scope.spawn(move || worker(1));

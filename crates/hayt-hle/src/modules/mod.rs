@@ -7,14 +7,14 @@
 //! Planned areas (driven by census results, not by completeness):
 //! `thread` (TLS callbacks for title threads), `xaudio2`.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use hayt_audio::apu;
 pub use hayt_audio::{audio, dsp};
 pub mod d3d12x;
 pub mod display;
 pub(crate) mod dscache;
 pub(crate) mod dsstore;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod dstorage;
 pub(crate) mod dstorage_zlib;
 #[cfg(windows)]
@@ -42,7 +42,7 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
@@ -70,13 +70,13 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     all.push(apu::module());
     #[cfg(windows)]
     all.push(audio::silent::module());
     #[cfg(windows)]
     all.push(media::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     all.push(dstorage::module());
     #[cfg(windows)]
     all.push(files::module());

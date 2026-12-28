@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod apu;
 pub mod audio;
 pub mod dsp;
@@ -35,7 +35,7 @@ pub fn register_hooks(hooks: AudioHooks) {
     let _ = HOOKS.set(hooks);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn mark_audio_thread() {
     if let Some(h) = HOOKS.get() {
         (h.mark_audio_thread)();

@@ -23,18 +23,15 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use hayt_audio::dsp;
+use hayt_audio::{apu, dsp};
 use hayt_gpu::device;
-use hayt_hle::modules::xg;
+use hayt_hle::modules::{dstorage, xg};
 use hayt_input::gameinput;
 use hayt_rt::{Binding, Import};
 
 const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
 const E_NOTIMPL: i32 = -2147467263;     // 0x80004001
-const E_FAIL: i32 = -2147467259;        // 0x80004005
-const E_HANDLE: i32 = -2147024890;      // 0x80070006
-const E_PENDING: i32 = -2147483638;     // 0x8000000A
 const E_NOINTERFACE: i32 = -2147467262; // 0x80004002
 const E_POINTER: i32 = -2147467261;     // 0x80004003
 const E_INVALIDARG: i32 = -2147024809;  // 0x80070057
@@ -467,33 +464,25 @@ extern "C" fn mf_create_source_reader(
     E_NOTIMPL
 }
 
-extern "C" fn xapu_connect(_in: *const c_void, _out: *mut c_void, handle: *mut *mut c_void) -> i32 {
-    if !handle.is_null() { unsafe { handle.write(core::ptr::null_mut()) }; }
-    E_FAIL
-}
-extern "C" fn xapu_disconnect(_h: *mut c_void) -> i32 { E_HANDLE }
-extern "C" fn xapu_enqueue_command(_h: *mut c_void, _cmd: *const c_void, total: *mut u32) -> i32 {
-    if !total.is_null() { unsafe { total.write(0) }; }
-    E_HANDLE
-}
-extern "C" fn xapu_dequeue_result(_h: *mut c_void, _out: *mut c_void) -> i32 { E_PENDING }
-extern "C" fn xapu_get_result_count(_h: *mut c_void, total: *mut u32) -> u32 {
-    if !total.is_null() { unsafe { total.write(0) }; }
-    0
-}
-extern "C" fn dstorage_get_factory(_iid: *const c_void, out: *mut *mut c_void) -> i32 {
-    if !out.is_null() { unsafe { out.write(core::ptr::null_mut()) }; }
-    E_NOTIMPL
+extern "C" fn dstorage_get_factory_reg(iid: *const c_void, out: *mut *const c_void) -> i32 {
+    let hr = dstorage::DStorageGetFactory(iid.cast(), out.cast());
+    if hr == S_OK && !out.is_null() {
+        let obj = unsafe { out.read() };
+        if !obj.is_null() {
+            crate::register_com_object(obj, 16);
+        }
+    }
+    hr
 }
 
 pub fn imports() -> Vec<Import> {
     vec![
-        // xapu.dll (5) — honest failures (hayt_audio::apu is #[cfg(windows)])
-        Import { name: "XApuConnect", binding: Binding::Typed(xapu_connect as *const c_void, "iii>w") },
-        Import { name: "XApuDisconnect", binding: Binding::Typed(xapu_disconnect as *const c_void, "i>w") },
-        Import { name: "XApuEnqueueCommand", binding: Binding::Typed(xapu_enqueue_command as *const c_void, "iii>w") },
-        Import { name: "XApuDequeueResult", binding: Binding::Typed(xapu_dequeue_result as *const c_void, "ii>w") },
-        Import { name: "XApuGetResultCount", binding: Binding::Typed(xapu_get_result_count as *const c_void, "ii>w") },
+        // xapu.dll (5) — real hayt_audio::apu (Opus decoder + worker pool)
+        Import { name: "XApuConnect", binding: Binding::Typed(apu::XApuConnect as *const c_void, "iii>w") },
+        Import { name: "XApuDisconnect", binding: Binding::Typed(apu::XApuDisconnect as *const c_void, "i>w") },
+        Import { name: "XApuEnqueueCommand", binding: Binding::Typed(apu::XApuEnqueueCommand as *const c_void, "iii>w") },
+        Import { name: "XApuDequeueResult", binding: Binding::Typed(apu::XApuDequeueResult as *const c_void, "ii>w") },
+        Import { name: "XApuGetResultCount", binding: Binding::Typed(apu::XApuGetResultCount as *const c_void, "ii>w") },
         // chad.dll (5) — real hayt_audio::dsp
         Import { name: "XDspConnectWithMaximumStreamLimit", binding: Binding::Typed(dsp::XDspConnectWithMaximumStreamLimit as *const c_void, "iiiiii>w") },
         Import { name: "XDspDisconnect", binding: Binding::Typed(dsp::XDspDisconnect as *const c_void, "i>w") },
@@ -508,7 +497,7 @@ pub fn imports() -> Vec<Import> {
         // xg_xs.dll (1), d3d12_xs.dll (1), GameInput.dll (1) — real Hayt subsystems
         Import { name: "XGCreateTextureComputer", binding: Binding::Typed(xg_create_texture_computer_reg as *const c_void, "ii>w") },
         Import { name: "D3D12ConfigureVirtualMemoryX", binding: Binding::Typed(device::configure_virtual_memory as *const c_void, "i>w") },
-        Import { name: "DStorageGetFactory", binding: Binding::Typed(dstorage_get_factory as *const c_void, "ii>w") },
+        Import { name: "DStorageGetFactory", binding: Binding::Typed(dstorage_get_factory_reg as *const c_void, "ii>w") },
         Import { name: "GameInputCreate", binding: Binding::Typed(game_input_create_reg as *const c_void, "i>w") },
     ]
 }

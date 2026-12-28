@@ -434,6 +434,30 @@ pub unsafe extern "C" fn VirtualProtect(
     }
 }
 
+thread_local! {
+    static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[unsafe(export_name = "GetLastError")]
+pub extern "C" fn GetLastError() -> u32 {
+    LAST_ERROR.with(|c| c.get())
+}
+
+#[unsafe(export_name = "SetLastError")]
+pub extern "C" fn SetLastError(err: u32) {
+    LAST_ERROR.with(|c| c.set(err));
+}
+
+#[unsafe(export_name = "VirtualQueryEx")]
+pub unsafe extern "C" fn VirtualQueryEx(
+    _process: *mut c_void,
+    addr: *const c_void,
+    buf: *mut c_void,
+    len: usize,
+) -> usize {
+    unsafe { VirtualQuery(addr, buf.cast(), len) }
+}
+
 #[unsafe(export_name = "VirtualQuery")]
 pub unsafe extern "C" fn VirtualQuery(
     addr: *const c_void,

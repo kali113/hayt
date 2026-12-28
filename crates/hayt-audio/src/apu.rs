@@ -19,8 +19,14 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
 
 use opus_pure::OpusDecoder;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+#[cfg(target_os = "macos")]
+type HANDLE = *mut c_void;
+#[cfg(target_os = "macos")]
+use hayt_platform::win32::{CloseHandle, CreateEventW, SetEvent};
 
 use hayt_core::hle::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HRESULT, HleModule, S_OK};
 use hayt_core::hle_export;
