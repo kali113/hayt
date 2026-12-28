@@ -95,8 +95,10 @@ typedef void    (*RsSetScissorsFn)(void *this_ptr, UINT num, const int32_t *rect
 typedef void    (*SetPipelineStateFn)(void *this_ptr, void *pso);
 typedef void    (*IaSetTopologyFn)(void *this_ptr, UINT topo);
 typedef void    (*IaSetVertexBuffersFn)(void *this_ptr, UINT start_slot, UINT num_views, const void *views);
+typedef void    (*IaSetIndexBufferFn)(void *this_ptr, const void *view);
 typedef void    (*SetGraphicsRoot32BitConstantsFn)(void *this_ptr, UINT root_idx, UINT num, const void *data, UINT dest_off);
 typedef void    (*DrawInstancedFn)(void *this_ptr, UINT vert_count, UINT inst_count, UINT start_vert, UINT start_inst);
+typedef void    (*DrawIndexedInstancedFn)(void *this_ptr, UINT idx_count, UINT inst_count, UINT start_idx, int32_t base_vert, UINT start_inst);
 typedef void    (*CopyTextureRegionFn)(
     void *this_ptr, const void *dst, UINT x, UINT y, UINT z, const void *src, const void *src_box);
 typedef HRESULT (*MapFn)(void *this_ptr, UINT sub, const void *read_range, void **out_data);
@@ -253,6 +255,11 @@ void _start(void) {
     for (UINT i = 0; i < 12; i++) {
         vb_data[i] = k_verts[i];
     }
+    /* Index buffer at offset 256 bytes inside the same upload buffer: [0, 1, 2] (R16_UINT). */
+    uint16_t *ib_data = (uint16_t *)((uint8_t *)vb_data + 256);
+    ib_data[0] = 0;
+    ib_data[1] = 1;
+    ib_data[2] = 2;
     ((UnmapFn)vtbl_fn(vb, 9))(vb, 0, 0);
     UINT64 vb_gpu = ((GetGpuVaFn)vtbl_fn(vb, 11))(vb);
 
@@ -427,7 +434,18 @@ void _start(void) {
         ((IaSetTopologyFn)vtbl_fn(list, 20))(list, 4 /* TRIANGLELIST */);
         ((IaSetVertexBuffersFn)vtbl_fn(list, 48))(list, 0, 1, &vbv);
         ((SetGraphicsRoot32BitConstantsFn)vtbl_fn(list, 40))(list, 0, 4, k_frame_colors[frame], 0);
-        ((DrawInstancedFn)vtbl_fn(list, 12))(list, 3, 1, 0, 0);
+        if (frame == 1) {
+            /* Frame 1 verifies indexed draw via IASetIndexBuffer + DrawIndexedInstanced. */
+            struct {
+                UINT64 buffer_location;
+                UINT size_in_bytes;
+                UINT format;
+            } ibv = { vb_gpu + 256, 6, 57 /* R16_UINT */ };
+            ((IaSetIndexBufferFn)vtbl_fn(list, 47))(list, &ibv);
+            ((DrawIndexedInstancedFn)vtbl_fn(list, 13))(list, 3, 1, 0, 0, 0);
+        } else {
+            ((DrawInstancedFn)vtbl_fn(list, 12))(list, 3, 1, 0, 0);
+        }
         ((CopyTextureRegionFn)vtbl_fn(list, 16))(list, &dst_loc, 0, 0, 0, &src_loc, 0);
 
         hr = ((CloseFn)vtbl_fn(list, 9))(list);
