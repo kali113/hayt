@@ -34,6 +34,11 @@ mod after;
 #[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
+pub mod kept_pipelines;
+pub mod title_loops;
+pub mod queue_turn;
+pub mod wakes;
+#[cfg(windows)]
 pub mod detour;
 pub mod relocate;
 #[cfg(windows)]
