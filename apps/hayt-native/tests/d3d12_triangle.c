@@ -65,7 +65,6 @@ __declspec(dllimport) void *VirtualAlloc(const void *addr, uint64_t size, UINT t
 __declspec(dllimport) int VirtualFree(void *addr, uint64_t size, UINT type);
 __declspec(dllimport) int VirtualProtect(const void *addr, uint64_t size, UINT new_prot, UINT *old_prot);
 __declspec(dllimport) uint64_t GetCurrentProcessId(void);
-__declspec(dllimport) void Sleep(UINT ms);
 __declspec(dllimport) void ExitProcess(UINT code);
 
 static inline void *vtbl_fn(void *obj, UINT slot) {
@@ -336,8 +335,6 @@ void _start(void) {
     if (hr != 0 || !pso) {
         ExitProcess(32);
     }
-    /* Hayt compiles Metal PSOs asynchronously on `hayt-pipelines-*` workers; give them a moment. */
-    Sleep(50);
 
     /* 8. CreateRenderTargetView -> slot 20. */
     ((CreateRtvFn)vtbl_fn(device, 20))(device, rt, 0, rtv_handle);
