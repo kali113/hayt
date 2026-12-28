@@ -232,9 +232,9 @@ impl Runs {
 /// written on the CPU with its records; and a build always takes a new range (not written in
 /// place where the size is the same), so a list recorded before reads the copy it was bound to.
 struct Pool {
-    buffer: super::pages::Ours,
+    buffer: Arc<Buffer>,
     /// The replacements' ray counters (`u252 space1`): a replacement adds to 16 dwords from byte 34000.
-    counts: super::pages::Ours,
+    counts: Arc<Buffer>,
     size: u64,
     state: Mutex<PoolState>,
 }
@@ -339,19 +339,31 @@ fn pool() -> Option<&'static Pool> {
     }
     POOL.get_or_init(|| {
         let size = mb << 20;
-        let made = (|| {
-            Some(Pool {
-                buffer: super::pages::Ours::new(size as usize)?,
-                counts: super::pages::Ours::new(1 << 16)?,
-                size,
-                state: Mutex::new(PoolState { free: Runs::new(size), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
-            })
-        })();
-        match &made {
-            Some(_) => tracing::info!("HAYT_METAL_RT_POSITIONS_MB={mb}: each bottom level built has a copy of its triangles' positions in a pool of {mb} MiB"),
-            None => tracing::warn!("HAYT_METAL_RT_POSITIONS_MB={mb}: the pool could not be made; no positions are copied"),
-        }
-        made
+        let Some(m) = super::metal() else {
+            tracing::warn!(
+                "HAYT_METAL_RT_POSITIONS_MB={mb}: metal bridge unavailable; no positions are copied and ray-query shader cache keys will fall back to \"no positions\""
+            );
+            return None;
+        };
+        let Some(buffer) = Buffer::new(m, size as usize) else {
+            tracing::warn!(
+                "HAYT_METAL_RT_POSITIONS_MB={mb}: {mb} MiB pool buffer allocation failed; no positions are copied and ray-query shader cache keys will fall back to \"no positions\""
+            );
+            return None;
+        };
+        let Some(counts) = Buffer::new(m, 1 << 16) else {
+            tracing::warn!(
+                "HAYT_METAL_RT_POSITIONS_MB={mb}: 64 KiB counts buffer allocation failed; no positions are copied and ray-query shader cache keys will fall back to \"no positions\""
+            );
+            return None;
+        };
+        tracing::info!("HAYT_METAL_RT_POSITIONS_MB={mb}: each bottom level built has a copy of its triangles' positions in a pool of {mb} MiB");
+        Some(Pool {
+            buffer,
+            counts,
+            size,
+            state: Mutex::new(PoolState { free: Runs::new(size), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
+        })
     })
     .as_ref()
 }
@@ -381,7 +393,7 @@ pub(crate) fn positions_read(at: u64, dwords: usize) -> Vec<u32> {
     let p = pool().expect("the pool");
     assert!(at + 4 * dwords as u64 <= p.size);
     // SAFETY: inside the pool (checked); the test reads when the GPU is done.
-    unsafe { std::slice::from_raw_parts(p.buffer.at.add(at as usize).cast::<u32>(), dwords) }.to_vec()
+    unsafe { std::slice::from_raw_parts((p.buffer.cpu as *const u8).add(at as usize).cast::<u32>(), dwords) }.to_vec()
 }
 
 /// A bottom level's copy: its range taken, its header written, and one pass a geometry recorded
@@ -420,7 +432,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     for (i, words) in p.words.iter().enumerate() {
         head.push(first as u32);
         if words[7] > 0 {
-            stream.rt_positions((pool.buffer.handle(), at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
+            stream.rt_positions((pool.buffer.handle, at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
             let base = RT_BOTTOM_HEAD + RT_GEOMETRY * i;
             for &(operand, va, bytes) in p.fixes.iter().filter(|f| (base..base + RT_GEOMETRY).contains(&f.0)) {
                 let operand = RT_POSITIONS_HEAD + operand - base;
@@ -430,8 +442,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
         first += words[7];
     }
     head.push(first as u32);
-    // SAFETY: the range's own first bytes in the pool, which no pass writes (they write from `header` on).
-    unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), pool.buffer.at.add(at as usize), 4 * head.len()) };
+    pool.buffer.write(at as usize, &head);
     Some(range)
 }
 
@@ -2989,7 +3000,7 @@ pub(crate) fn tick() {
         // The ray counters, as a replacement adds to them (16 dwords from byte 34000): per position block lanes at
         // its position test, lanes with positions, normals of length 0; then lanes at the facing test and passing it.
         // SAFETY: inside the counters' 64 KiB; the GPU adds to them while this reads, for a log.
-        let c: [u32; 14] = std::array::from_fn(|i| unsafe { p.counts.at.add(34000 + 4 * i).cast::<u32>().read_volatile() });
+        let c: [u32; 14] = std::array::from_fn(|i| unsafe { (p.counts.cpu as *const u8).add(34000 + 4 * i).cast::<u32>().read_volatile() });
         if c.iter().any(|&n| n != 0) {
             tracing::info!(
                 "metal rt: positions read by replacements since the start (wrapping): blocks' lanes at the position test / with positions / normals of length 0: {}/{}/{}, {}/{}/{}, {}/{}/{}, {}/{}/{}; lanes at the facing test {}, passing it {}",

@@ -339,15 +339,31 @@ static void install_hud_key_monitor_main(void)
     }];
 }
 
+static NSWindow *disp_window_for_layer_main(void);
+static __weak NSWindow *mouse_observed_window;
+
+static void observe_mouse_window_main(NSWindow *win, int pressure)
+{
+    if (!win) return;
+    mouse_window = win;
+    if (mouse_observed_window == win) return;
+    mouse_observed_window = win;
+    if (pressure) set_pressure_config_main(win.contentView);
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
+                                                      object:win
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+                                                      set_mouse_captured_main(0);
+                                                  }];
+}
+
 static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed || !mouse_pad_enabled()) return;
     mouse_monitor_installed = 1;
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *win = [view isKindOfClass:[NSView class]] ? view.window : nil;
-    mouse_window = win;
     int pressure = trackpad_pressure_enabled();
-    if (pressure && win) set_pressure_config_main(win.contentView);
+    NSWindow *win = disp_window_for_layer_main();
+    observe_mouse_window_main(win, pressure);
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:NSApplicationDidResignActiveNotification
                     object:nil
@@ -355,14 +371,6 @@ static void install_mouse_monitor_main(void)
                 usingBlock:^(__unused NSNotification *note) {
                     set_mouse_captured_main(0);
                 }];
-    if (win) {
-        [nc addObserverForName:NSWindowDidResignKeyNotification
-                        object:win
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification *note) {
-                        set_mouse_captured_main(0);
-                    }];
-    }
     NSEventMask mask = NSEventMaskMouseMoved
         | NSEventMaskLeftMouseDragged
         | NSEventMaskRightMouseDragged
@@ -379,13 +387,9 @@ static void install_mouse_monitor_main(void)
     fprintf(stderr, "hayt_metal: mouse look monitor on (window %s, pressure %d)\n", win ? "found" : "not yet", pressure);
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         NSWindow *gw = mouse_window;
-        if (!gw && metal_view) {
-            NSView *v = (__bridge NSView *)metal_view;
-            if ([v isKindOfClass:[NSView class]]) {
-                gw = v.window;
-                mouse_window = gw;
-                if (gw && pressure) set_pressure_config_main(gw.contentView);
-            }
+        if (!gw) {
+            gw = disp_window_for_layer_main();
+            if (gw) observe_mouse_window_main(gw, pressure);
         }
         NSEventType type = event.type;
         if (type == NSEventTypePressure) {

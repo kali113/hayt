@@ -379,17 +379,95 @@ fn default_host_cache_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".cache").join("hayt").join("cache"))
 }
 
-fn find_mast_container_dir(mast_fw: &Path) -> Option<PathBuf> {
+fn parse_mast_inspect_container_id(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("container") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let candidate = rest.trim();
+        if (16..=64).contains(&candidate.len())
+            && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn bootstrap_mast_container(mast_bin: &Path, rt_exe: &Path) {
+    let Ok(mut child) = Command::new(mast_bin)
+        .arg("run")
+        .arg(rt_exe)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn find_mast_container_dir(
+    mast_fw: &Path,
+    rt_exe: Option<&Path>,
+    allow_bootstrap: bool,
+) -> Option<PathBuf> {
     let mast_bin = mast_cli_bin(mast_fw);
     if !mast_bin.is_file() {
         return None;
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
+    if let Some(exe) = rt_exe.filter(|p| p.is_file()) {
+        let inspect = |bin: &Path, target: &Path| {
+            Command::new(bin)
+                .arg("inspect")
+                .arg(target)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
+        };
+        let mut cid = inspect(&mast_bin, exe);
+        if cid.is_none() && allow_bootstrap {
+            bootstrap_mast_container(&mast_bin, exe);
+            cid = inspect(&mast_bin, exe);
+        }
+        if let Some(cid) = cid {
+            if let Ok(out) = Command::new(&mast_bin)
+                .args(["containers", "path", &cid])
+                .output()
+                && out.status.success()
+            {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if path.starts_with('/') {
+                    return Some(PathBuf::from(path));
+                }
+            }
+            return Some(containers_root.join(cid));
+        }
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if line.contains("hayt-rt.exe")
@@ -749,7 +827,7 @@ fn run_native_prewarm(
             cmd.env("HAYT_METAL_CACHE", &mc);
         }
         if let Some(fw) = find_mast_framework(repo_root)
-            && let Some(container) = find_mast_container_dir(&fw)
+            && let Some(container) = find_mast_container_dir(&fw, None, false)
         {
             let mast_cache = container.join("hayt/cache");
             let _ = std::fs::create_dir_all(&mast_cache);
@@ -1184,6 +1262,41 @@ fn arm64_wine_runtime_env(
     ]
 }
 
+fn sync_mast_saves(
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    container: &Path,
+    action: &str,
+) {
+    if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
+        return;
+    }
+    let script = repo_root.join("tools/macos/saves-folder.sh");
+    if !script.is_file() {
+        return;
+    }
+    let mast_saves = container.join("hayt/saves");
+    match Command::new("sh")
+        .arg(&script)
+        .arg(action)
+        .arg(&mast_saves)
+        .current_dir(repo_root)
+        .output()
+    {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            eprintln!(
+                "hayt: warning: saves-folder.sh {action} failed ({}): {msg}",
+                out.status
+            );
+        }
+        Err(err) => {
+            eprintln!("hayt: warning: could not run saves-folder.sh {action}: {err}");
+        }
+    }
+}
+
 fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> Option<PathBuf> {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
         return None;
@@ -1602,7 +1715,7 @@ fn main() -> Result<ExitCode> {
                         && !dry_run
                         && Path::new(raw.trim()).is_file()
                         && let Some(fw) = mast_fw.as_deref()
-                        && let Some(container) = find_mast_container_dir(fw)
+                        && let Some(container) = find_mast_container_dir(fw, Some(&rt_exe), false)
                     {
                         let hayt_dir = container.join("hayt");
                         if std::fs::create_dir_all(&hayt_dir).is_ok()
@@ -1682,6 +1795,10 @@ fn main() -> Result<ExitCode> {
                         rt_exe.display()
                     );
                 }
+                let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
+                if let Some(container) = &mast_container {
+                    sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                }
                 let merged_bridges = stage_mast_bridge_folder(&bridge_dir, &mast_fw)?;
                 let args = mast_run_args(
                     game_dir,
@@ -1712,6 +1829,9 @@ fn main() -> Result<ExitCode> {
                     cmd.stdout(file).stderr(err_file);
                 }
                 let status = cmd.status().context("launching Mast")?;
+                if let Some(container) = &mast_container {
+                    sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                }
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
             let prefix = find_wine_prefix(&repo_root, resolved.host.runtime);
@@ -2174,6 +2294,18 @@ mod tests {
         assert!(merged.join("other/bridge.conf").is_file());
         assert!(merged.join("hayt-metal/bridge.conf").is_file());
         assert_eq!(mast_cli_bin(&fake_fw), fake_helper);
+    }
+
+    #[test]
+    fn parse_mast_inspect_container_id_handles_real_and_unrun_outputs() {
+        let ready = "kind       console program\nprocessor  x86-64\ncontainer  f6f99f069b6f31ae5ddc10d90bf2302d\n";
+        assert_eq!(
+            parse_mast_inspect_container_id(ready).as_deref(),
+            Some("f6f99f069b6f31ae5ddc10d90bf2302d")
+        );
+        let unrun = "kind       console program\ncontainer  made at the first launch\n";
+        assert_eq!(parse_mast_inspect_container_id(unrun), None);
+        assert_eq!(parse_mast_inspect_container_id("kind       console program\n"), None);
     }
 
     #[test]

@@ -645,6 +645,57 @@ log_lines = [
             self.assertEqual(rc, 0)
             self.assertIn(f"runtime={rt}", buf.getvalue())
 
+    def test_spawn_shot_helpers_and_cli_flags(self) -> None:
+        self.assertIsNone(run_bench.parse_frame_summary_readiness("ordinary log line"))
+        self.assertEqual(
+            run_bench.parse_frame_summary_readiness(
+                "\x1b[32mINFO\x1b[0m metal frame summary frame=1200 fps=40.0 gpu_ms=14.3 skipped=55"
+            ),
+            (14.3, 55),
+        )
+        self.assertEqual(run_bench.format_shot_trigger("00-spawn-1"), "00-spawn-1 1 4\n")
+        self.assertEqual(run_bench.format_shot_trigger("00-spawn-2", burst=99, stride=0), "00-spawn-2 16 1\n")
+
+        with tempfile.TemporaryDirectory(prefix="hayt-spawn-flag-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            (tmp / "game.exe").write_bytes(b"")
+            (tmp / "virage.dll").write_bytes(b"")
+            tracks = tmp / "tracks" / "zones"
+            tracks.mkdir(parents=True)
+            (tracks / "demo.toml").write_text(
+                '[route]\nmotion = "actor"\nstart = [0, 0, 0]\nend = [10, 0, 0]\n\n[[passes]]\nname = "p1"\nseconds = 20\n',
+                encoding="utf-8",
+            )
+            cases = [
+                (["--visual-shots"], True, False),
+                (["--visual-shots", "--no-spawn-shot"], False, False),
+                (["--spawn-shot-only"], True, True),
+            ]
+            for extra, want_spawn, want_only in cases:
+                buf = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "run_bench.py",
+                        "--repo", str(repo),
+                        "--game", str(tmp / "game.exe"),
+                        "--mods-dir", str(tmp),
+                        "--tracks-dir", str(tmp / "tracks"),
+                        "--track", "demo",
+                        "--dry-run",
+                        *extra,
+                    ]
+                    with redirect_stdout(buf):
+                        rc = run_bench.main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue().split("\n\nCommand:", 1)[0])
+                self.assertEqual(payload["spawn_shot"], want_spawn, extra)
+                self.assertEqual(payload["spawn_shot_only"], want_only, extra)
+
 
 if __name__ == "__main__":
     unittest.main()

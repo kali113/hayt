@@ -757,7 +757,7 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     let key = if options.dxil_fast_math {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"dxil fast math");
+        h.update(b"dxil fast math 2");
         *h.finalize().as_bytes()
     } else {
         key
@@ -1078,7 +1078,7 @@ fn ray_queries_key(key: [u8; 32], positions_pool: bool, ray_own_lanes: bool) -> 
     *h.finalize().as_bytes()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn positions_pool_setting(metal_rt: bool, raw_mb: Option<&str>) -> bool {
     metal_rt
         && raw_mb
@@ -1091,7 +1091,21 @@ fn positions_pool_setting(metal_rt: bool, raw_mb: Option<&str>) -> bool {
 /// env rule as runtime so prewarmed shader cache keys match `hayt-rt.exe` when `HAYT_RAY_QUERIES=1`.
 fn positions_pool() -> bool {
     #[cfg(windows)]
-    return crate::metal::rt::positions_on();
+    {
+        let active = crate::metal::rt::positions_on();
+        if !active {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            let raw = std::env::var("HAYT_METAL_RT_POSITIONS_MB").ok();
+            if positions_pool_setting(crate::mac_switches::metal_rt(), raw.as_deref()) {
+                WARNED.get_or_init(|| {
+                    tracing::warn!(
+                        "ray queries: HAYT_METAL_RT_POSITIONS_MB is configured but the RT positions pool is unavailable; hashing \"no positions\" into shader cache keys (expect shader cache misses)"
+                    );
+                });
+            }
+        }
+        return active;
+    }
     #[cfg(target_os = "macos")]
     {
         static ON: OnceLock<bool> = OnceLock::new();

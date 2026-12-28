@@ -34,25 +34,29 @@ Rebuild the Metal bridge after any change to `tools/macos/build-metal-bridge.sh`
 
 ## Release the Mac launcher
 
-The release workflow runs for tags such as `v0.1.0`. Ordinary pushes to main run CI only.
 Set the workspace version in `Cargo.toml`, update `Cargo.lock` with `cargo check`, and commit the release changes.
-The launcher reads the workspace version at build time. Use the matching tag in the commands below.
+The launcher reads the workspace version at build time. Use the matching tag in the commands below:
 
 ```bash
-tools/macos/package-release.sh v0.1.0
 git tag -s v0.1.0 -m "Hayt v0.1.0"
-git push origin main
-git push origin v0.1.0
-tools/macos/radicle-sync.sh
+bash tools/macos/publish-release.sh v0.1.0 --dry-run
+bash tools/macos/publish-release.sh v0.1.0
 ```
 
-Sign every release tag (`-s`) with the SSH key in `apps/launcher/release-signers.txt`
-(`git config gpg.format ssh` and `git config user.signingKey ~/.ssh/id_ed25519.pub`). The launcher installs a release
-from a mirror only when its tag carries that signature.
+`tools/macos/publish-release.sh` verifies the annotated tag's SSH signature against
+`apps/launcher/release-signers.txt`, runs `cargo xtask policy`, builds and tests the Apple Silicon ZIP via
+`tools/macos/package-release.sh`, pushes the tag, creates the GitHub release, verifies the published asset's
+`sha256:` digest (required by `Update.swift`), and runs `tools/macos/radicle-sync.sh`.
 
-The packaging script uses committed files from HEAD. It builds an ad-hoc signed app, tests the extracted ZIP,
-and writes the archive and SHA-256 checksum to `target/release-assets/`. GitHub Actions repeats the build after
-CI passes and publishes both assets with generated notes. The hosted build requires no game files or Apple credentials.
+Sign every release tag (`-s`) with the SSH key in `apps/launcher/release-signers.txt`
+(`git config --local gpg.format ssh` and `git config --local user.signingKey ~/.ssh/hayt_release_ed25519.pub`).
+The launcher installs a release from a mirror only when its tag carries that signature.
+
+The packaging script uses committed files from HEAD, builds an ad-hoc signed app, tests the extracted ZIP,
+and writes the archive and SHA-256 checksum to `target/release-assets/`. `.github/workflows/release.yml` is
+kept as a manual `workflow_dispatch` fallback when hosted `macos-26` runner capacity is available (pass an
+existing SSH-signed tag; it refuses to overwrite an already-published release). The hosted build requires no
+game files or Apple credentials.
 
 ## Mirror on Radicle
 

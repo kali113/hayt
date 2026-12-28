@@ -47,6 +47,27 @@ FLIGHT_WEATHER: dict[str, int] = {
 PATH_COLUMNS = "seconds,x,y,z,pitch_deg,yaw_deg"
 GPU_MEM_LIMIT_BYTES = 3_000_000_000
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+SPAWN_GPU_MS_RE = re.compile(r"gpu_ms=([0-9.]+)")
+SPAWN_SKIPPED_RE = re.compile(r"skipped=([0-9]+)")
+
+
+def parse_frame_summary_readiness(line: str) -> tuple[float, int] | None:
+    """Parse `(gpu_ms, skipped)` from a `metal frame summary` log line."""
+    clean = ANSI_RE.sub("", line).strip()
+    if "metal frame summary" not in clean:
+        return None
+    gm = SPAWN_GPU_MS_RE.search(clean)
+    sm = SPAWN_SKIPPED_RE.search(clean)
+    if gm is None:
+        return None
+    gpu_ms = float(gm.group(1))
+    skipped = int(sm.group(1)) if sm is not None else 0
+    return gpu_ms, skipped
+
+
+def format_shot_trigger(label: str, burst: int = 1, stride: int = 4) -> str:
+    """Format a trigger command for `HAYT_VISUAL_SHOT_TRIGGER`."""
+    return f"{label} {max(1, min(16, burst))} {max(1, min(60, stride))}\n"
 GPU_FAULT_RE = re.compile(
     r"kIOGPUCommandBufferCallbackErrorHang"
     r"|MTL4CommandQueueErrorDomain"
@@ -1610,6 +1631,196 @@ def execute_single_pass(
     return finished, had_error
 
 
+def run_spawn_visual_check(
+    *,
+    hayt_cmd: list[str],
+    repo: Path,
+    game: Path,
+    profile: str,
+    runtime: str,
+    run_dir: Path,
+    extra_env: dict[str, str],
+    startup_timeout: int,
+    visual_burst: int = 1,
+    visual_burst_stride: int = 4,
+    visual_fg: bool = False,
+    cache_dir: Path | None = None,
+    ready_fallback_s: float = 120.0,
+) -> dict[str, Any]:
+    """Capture two spaced close-up character spawn shots without teleport mods."""
+    shots_dir = run_dir / "visual-shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = run_dir / "spawn-shot"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "hayt.log"
+    trigger_path = shots_dir / ".trigger"
+    tmp_trigger = shots_dir / ".trigger.tmp"
+    try:
+        trigger_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    mast_drive_c: Path | None = None
+    if runtime == "arm64-mast":
+        mast_drive_c = resolve_mast_drive_c(repo)
+        if cache_dir is not None:
+            sync_mast_cache_in(cache_dir, mast_drive_c)
+
+    proc_env = os.environ.copy()
+    for k, v in extra_env.items():
+        if not k.startswith(("BENCHMARK_", "VIRAGE_")):
+            proc_env[k] = v
+    proc_env["HAYT_METAL_STATS"] = "1"
+    proc_env["HAYT_PREWARM"] = "0"
+    proc_env["HAYT_PREWARM_WINDOW"] = "0"
+    proc_env["HAYT_VISUAL_SHOT_DIR"] = str(shots_dir)
+    proc_env["HAYT_VISUAL_SHOT_TRIGGER"] = str(trigger_path)
+    if visual_fg:
+        proc_env["HAYT_VISUAL_SHOT_FG"] = "1"
+
+    labels = (("00-spawn-1", 2.0), ("00-spawn-2", 6.0))
+    burst = max(1, min(16, visual_burst))
+    stride = max(1, min(60, visual_burst_stride))
+
+    def expected_files(label: str) -> list[Path]:
+        if burst <= 1:
+            return [shots_dir / f"{label}.png"]
+        return [shots_dir / f"{label}-b{i}.png" for i in range(burst)]
+
+    deadline_s = max(60.0, float(startup_timeout))
+    fired: dict[str, str] = {}
+    captured: dict[str, list[str]] = {}
+    world_seen_at: float | None = None
+    ready_at: float | None = None
+    log_offset = 0
+    abort_reason: str | None = None
+
+    print(
+        f"[bench-mac] [spawn-shot] launching close-up character check -> {shots_dir}",
+        file=sys.stderr,
+        flush=True,
+    )
+    with log_path.open("w", encoding="utf-8") as log_f:
+        proc = subprocess.Popen(
+            [*hayt_cmd, "run", "--no-build", "--runtime", runtime, "--profile", profile, str(game)],
+            cwd=str(repo),
+            env=proc_env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        t0 = time.monotonic()
+        try:
+            while time.monotonic() - t0 < deadline_s:
+                if log_path.is_file():
+                    sz = log_path.stat().st_size
+                    if sz > log_offset:
+                        with log_path.open("rb") as rf:
+                            rf.seek(log_offset)
+                            chunk = rf.read()
+                        nl = chunk.rfind(b"\n")
+                        if nl != -1:
+                            chunk = chunk[: nl + 1]
+                            log_offset += len(chunk)
+                            for raw in chunk.decode("utf-8", errors="replace").splitlines():
+                                parsed = parse_frame_summary_readiness(raw)
+                                if parsed is None:
+                                    continue
+                                gpu_ms, skipped = parsed
+                                if gpu_ms >= 5.0:
+                                    now_m = time.monotonic()
+                                    if world_seen_at is None:
+                                        world_seen_at = now_m
+                                        print(
+                                            f"[bench-mac] [spawn-shot] in-world gpu_ms={gpu_ms:.1f} "
+                                            f"skipped={skipped} at +{world_seen_at - t0:.1f}s",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                    if ready_at is None and skipped < 100:
+                                        ready_at = now_m
+                                        print(
+                                            f"[bench-mac] [spawn-shot] pipelines ready skipped={skipped} "
+                                            f"gpu_ms={gpu_ms:.1f} at +{ready_at - t0:.1f}s",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                now_m = time.monotonic()
+                if world_seen_at is not None and ready_at is None and (now_m - world_seen_at) >= ready_fallback_s:
+                    ready_at = now_m
+                    print(
+                        f"[bench-mac] [spawn-shot] triggering after {ready_fallback_s:.0f}s pipeline wait",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if ready_at is not None:
+                    dt = now_m - ready_at
+                    for label, delay_s in labels:
+                        if label not in fired and dt >= delay_s:
+                            tmp_trigger.write_text(
+                                format_shot_trigger(label, burst=burst, stride=stride),
+                                encoding="utf-8",
+                            )
+                            os.replace(tmp_trigger, trigger_path)
+                            fired[label] = utc_now_iso()
+                            print(
+                                f"[bench-mac] [spawn-shot] trigger -> {label} (metal)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if label in fired and label not in captured:
+                            exp = expected_files(label)
+                            present = [str(p) for p in exp if p.is_file() and p.stat().st_size > 0]
+                            if len(present) == len(exp):
+                                captured[label] = present
+                                print(
+                                    f"[bench-mac] [spawn-shot] captured {label} ({len(present)} file(s))",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                    if len(captured) == len(labels) or dt >= 18.0:
+                        if len(captured) < len(labels):
+                            abort_reason = "spawn_shot_timeout"
+                        break
+                if proc.poll() is not None:
+                    abort_reason = f"spawn_exited_{proc.returncode}"
+                    break
+                time.sleep(0.25)
+            else:
+                abort_reason = "spawn_startup_timeout"
+        except KeyboardInterrupt:
+            abort_reason = "keyboard_interrupt"
+        finally:
+            stop_process_group(proc)
+            cleanup_wine_prefix(proc_env, "spawn-shot", game.name, runtime=runtime)
+            try:
+                trigger_path.unlink(missing_ok=True)
+                tmp_trigger.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if mast_drive_c is not None and cache_dir is not None:
+                sync_mast_cache_out(mast_drive_c, cache_dir)
+
+    result = {
+        "ok": len(captured) == len(labels),
+        "abort_reason": abort_reason,
+        "burst": burst,
+        "stride": stride,
+        "shots": [
+            {
+                "label": label,
+                "triggered_utc": fired.get(label),
+                "files": captured.get(label, []),
+            }
+            for label, _ in labels
+        ],
+    }
+    (shots_dir / "spawn-shots-manifest.json").write_text(
+        json.dumps(result, indent=2) + "\n", encoding="utf-8"
+    )
+    return result
+
+
 def main() -> int:
     env_repo = os.environ.get("HAYT_REPO")
     env_game = os.environ.get("HAYT_GAME")
@@ -1777,6 +1988,16 @@ def main() -> int:
         "--visual-fg",
         action="store_true",
         help="Capture paired interpolated FG frames (<label>-bN-fg.png) alongside real frames in Metal visual mode",
+    )
+    ap.add_argument(
+        "--no-spawn-shot",
+        action="store_true",
+        help="Skip the automatic 2-frame close-up character spawn shot when --visual-shots is set",
+    )
+    ap.add_argument(
+        "--spawn-shot-only",
+        action="store_true",
+        help="Capture only the 2-frame close-up character spawn shot without running the flyover track",
     )
     ap.add_argument("--dry-run", action="store_true", help="Print resolved config and env without launching")
     args = ap.parse_args()
@@ -1962,6 +2183,8 @@ def main() -> int:
         "runtime": runtime,
         "console": args.console,
         "total_measured_seconds": total_measured_s,
+        "spawn_shot": bool((args.visual_shots or args.spawn_shot_only) and not args.no_spawn_shot),
+        "spawn_shot_only": bool(args.spawn_shot_only),
         "cache_policy": cache_policy,
         "passes": [
             {
@@ -2103,6 +2326,23 @@ def main() -> int:
             host_ram = get_host_ram_bytes()
             max_live_gpu_bytes = int(host_ram * 0.80) if host_ram else None
 
+        if args.spawn_shot_only:
+            spawn_res = run_spawn_visual_check(
+                hayt_cmd=hayt_cmd,
+                repo=repo,
+                game=game,
+                profile=args.profile,
+                runtime=runtime,
+                run_dir=run_dir,
+                extra_env=extra_env,
+                startup_timeout=args.startup_timeout,
+                visual_burst=args.visual_burst,
+                visual_burst_stride=args.visual_burst_stride,
+                visual_fg=args.visual_fg,
+                cache_dir=cache_dir,
+            )
+            return 0 if spawn_res["ok"] else 1
+
         # Step 2: dedicated live warmup pass when track marker is absent (or --warmup always).
         warm_passes_done = 0
         if need_initial_warmup:
@@ -2209,6 +2449,33 @@ def main() -> int:
         if SCORER.is_file():
             subprocess.run([sys.executable, str(SCORER), str(run_dir)], check=False)
 
+        spawn_ok = True
+        if args.visual_shots and not args.no_spawn_shot and finished and not had_error:
+            if not args.skip_gpu_mem_check:
+                used = wait_for_gpu_memory()
+                if used is not None and used >= GPU_MEM_LIMIT_BYTES:
+                    mib = used // (1024 * 1024)
+                    print(
+                        f"error: GPU still holds {mib} MiB before spawn shot; aborting",
+                        file=sys.stderr,
+                    )
+                    return 1
+            spawn_res = run_spawn_visual_check(
+                hayt_cmd=hayt_cmd,
+                repo=repo,
+                game=game,
+                profile=args.profile,
+                runtime=runtime,
+                run_dir=run_dir,
+                extra_env=extra_env,
+                startup_timeout=args.startup_timeout,
+                visual_burst=args.visual_burst,
+                visual_burst_stride=args.visual_burst_stride,
+                visual_fg=args.visual_fg,
+                cache_dir=cache_dir,
+            )
+            spawn_ok = bool(spawn_res["ok"])
+
         cache_info = (scored or {}).get("cache") or {}
         is_warm = bool(cache_info.get("warm"))
         if finished and not had_error and is_warm:
@@ -2237,7 +2504,7 @@ def main() -> int:
             save_warm_markers(marker_file, markers_db)
             print(f"[bench-mac] recorded warm marker: {marker_file} ({post_key})", file=sys.stderr)
 
-        if had_error or not finished:
+        if had_error or not finished or not spawn_ok:
             return 1
         if not is_warm and not args.allow_cold:
             reasons = ", ".join(cache_info.get("cold_reasons") or ["unknown"])

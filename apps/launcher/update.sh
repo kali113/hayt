@@ -8,10 +8,12 @@ tag=$3
 # A release from a mirror (mirror-update.sh) names the mirror and the commit whose signed tag it verified.
 source=${4:-https://github.com/dartersfloss/hayt.git}
 expected=${5:-}
+tag_prefix=${6:-refs/tags/}
 fail() { echo "$*" >&2; exit 1; }
 [[ -f .hayt-root && -x setup.sh && -d Hayt.app && ! -L Hayt.app ]] ||
     fail "Keep Hayt.app in its original writable Hayt folder."
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid release tag."
+[[ $tag_prefix =~ ^refs/[A-Za-z0-9._/-]+/$ && $tag_prefix != *..* ]] || fail "Invalid release tag prefix."
 mkdir .hayt-update || fail "Check folder permissions and any unfinished .hayt-update folder."
 work="$PWD/.hayt-update"
 backup="$work/previous"
@@ -45,7 +47,7 @@ if [[ -e .git ]]; then
     changes=$(git status --porcelain --untracked-files=no)
     [[ -z $changes ]] ||
         fail "Commit or stash your changes before updating."
-    git fetch --no-tags "$source" "refs/tags/$tag"
+    git fetch --no-tags "$source" "${tag_prefix}${tag}"
     commit=$(git rev-parse 'FETCH_HEAD^{commit}')
     [[ -z $expected || $commit == "$expected" ]] || fail "The mirror changed $tag during the update."
     if git merge-base --is-ancestor "$commit" HEAD; then
@@ -168,3 +170,11 @@ else
     mv "$backup" "$saved/files"
 fi
 finished=yes
+# Keep the native host CLI (`target/release/hayt`) in lockstep with updated sources when already built.
+if [[ -x target/release/hayt && ! -L target && ! -L target/release ]]; then
+    if PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH" command -v cargo >/dev/null 2>&1; then
+        if ! (PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 cargo build --release -p hayt-cli >/dev/null 2>&1); then
+            echo "The native hayt CLI was not rebuilt. Run cargo build --release -p hayt-cli or re-run ./setup.sh." >&2
+        fi
+    fi
+fi

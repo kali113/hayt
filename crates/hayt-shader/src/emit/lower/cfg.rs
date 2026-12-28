@@ -316,6 +316,13 @@ impl<'a> Lower<'a> {
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
     pub(super) fn dead_on_edge(&self, b: usize, n: usize, reg: Reg, visits_per_block: usize) -> bool {
+        // Only the original IR, its guards and the visit budget enter the
+        // proof. In particular this does not cache live_edges or emitted values.
+        *self.kept.dead_edges.borrow_mut().entry((b, n, reg, visits_per_block))
+            .or_insert_with(|| self.prove_dead_on_edge(b, n, reg, visits_per_block))
+    }
+
+    fn prove_dead_on_edge(&self, b: usize, n: usize, reg: Reg, visits_per_block: usize) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.

@@ -14,5 +14,12 @@ while read -r _ ref; do
     git show-ref -q --verify "refs/remotes/origin/${ref#refs/heads/}" || specs+=(":$ref")
 done < <(git ls-remote --heads rad)
 git push rad "${specs[@]}"
-git push rad 'refs/tags/v*:refs/tags/v*'
+# Push only v* release tags that exist on origin (never leak local tags fetched from other remotes).
+tag_specs=()
+while read -r _ ref; do
+    [[ -n $ref ]] && tag_specs+=("$ref:$ref")
+done < <(git ls-remote --tags --refs origin 'refs/tags/v*')
+if [[ ${#tag_specs[@]} -gt 0 ]]; then
+    git push rad "${tag_specs[@]}"
+fi
 if command -v rad >/dev/null; then rad sync --announce || echo "The node didn't reach a seed yet. Run rad sync later." >&2; fi

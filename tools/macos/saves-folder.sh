@@ -3,11 +3,15 @@
 # in-game F10 settings, controls.ini, title profiles, screenshots). Rosetta 2 and native ARM64 Wine each use their own
 # Wine prefix, so before this folder each runtime saw only its own saves. Not chip-specific.
 #
-#   tools/macos/saves-folder.sh path           prints the folder
-#   tools/macos/saves-folder.sh prepare        brings in the saves of every Wine prefix not brought in yet, then
-#                                              prints the folder (hayt.sh runs this before every start)
-#   tools/macos/saves-folder.sh set <folder>   copies the current folder's contents into <folder>, then uses it
-#   tools/macos/saves-folder.sh reset          the same, back to the default folder
+#   tools/macos/saves-folder.sh path                 prints the folder
+#   tools/macos/saves-folder.sh prepare              brings in the saves of every Wine prefix not brought in yet, then
+#                                                    prints the folder (hayt.sh runs this before every start)
+#   tools/macos/saves-folder.sh sync-mast-in <dir>   prepares, rescues any newer saves in Mast's <dir>, and mirrors
+#                                                    the shared folder into <dir> (touches .hayt-synced-at)
+#   tools/macos/saves-folder.sh sync-mast-out <dir>  copies updated saves/settings/controls from Mast's <dir> back
+#                                                    into the shared folder (touches .hayt-synced-at)
+#   tools/macos/saves-folder.sh set <folder>         copies the current folder's contents into <folder>, then uses it
+#   tools/macos/saves-folder.sh reset                the same, back to the default folder
 #
 # The default is ~/Library/Application Support/Hayt/Saves; `set` records another in
 # ~/Library/Application Support/Hayt/saves-folder. Nothing here deletes or overwrites a save: when two copies of a
@@ -50,6 +54,63 @@ copy() {
     mv "$tmp" "$2"
 }
 
+# Copies <src> into <dst> via a temp path in the same directory, swapping <dst> atomically when it exists.
+replace_atomically() {
+    src=$1 dst=$2
+    parent=$(dirname "$dst")
+    base=$(basename "$dst")
+    mkdir -p "$parent"
+    tmp="$parent/.copying-$$-$base"
+    old="$parent/.old-$$-$base"
+    rm -rf "$tmp" "$old"
+    if ! cp -cRp "$src" "$tmp" 2>/dev/null; then
+        rm -rf "$tmp"
+        cp -Rp "$src" "$tmp" || { rm -rf "$tmp"; return 1; }
+    fi
+    if [ -e "$dst" ]; then
+        mv "$dst" "$old" || { rm -rf "$tmp"; return 1; }
+        if ! mv "$tmp" "$dst"; then
+            mv "$old" "$dst" || true
+            rm -rf "$tmp"
+            return 1
+        fi
+        rm -rf "$old"
+    else
+        mv "$tmp" "$dst" || { rm -rf "$tmp"; return 1; }
+    fi
+}
+
+# True when <marker> is missing or any file under <dir> (excluding temp/, marker, .DS_Store) is newer than <marker>.
+has_newer_than_marker() {
+    dir=$1 marker=$2
+    [ -f "$marker" ] || return 0
+    found=$(find "$dir" -path '*/temp' -prune -o -type f ! -name '.hayt-synced-at' ! -name '.DS_Store' ! -name '.copying-*' ! -name '.old-*' -newer "$marker" -print -quit 2>/dev/null || true)
+    [ -n "$found" ]
+}
+
+# Mirrors the shared saves folder <src_dest> into Mast container saves directory <mast_saves>.
+mirror_to_mast() {
+    src_dest=$1 mast_saves=$2
+    mkdir -p "$mast_saves"
+    for item in "$src_dest"/* "$src_dest"/.[!.]*; do
+        [ -e "$item" ] || continue
+        name=$(basename "$item")
+        case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
+        if [ -d "$item" ]; then
+            if [ -d "$mast_saves/$name" ] && diff -rq -x temp -x .DS_Store "$item" "$mast_saves/$name" >/dev/null 2>&1; then
+                continue
+            fi
+            replace_atomically "$item" "$mast_saves/$name" || return 1
+        elif [ -f "$item" ]; then
+            if [ -f "$mast_saves/$name" ] && cmp -s "$item" "$mast_saves/$name"; then
+                continue
+            fi
+            replace_atomically "$item" "$mast_saves/$name" || return 1
+        fi
+    done
+    touch "$mast_saves/.hayt-synced-at"
+}
+
 # Copies a title's saves, storage and settings to Backups/<stamp>-<label>/<title> (not its temp/ crash dumps).
 backup() {
     dst="$dest/Backups/$stamp-$3/$2"
@@ -69,7 +130,7 @@ merge() {
     for item in "$src"/* "$src"/.[!.]*; do
         [ -e "$item" ] || continue
         name=$(basename "$item")
-        case "$name" in .copying-*|Backups|.DS_Store) continue ;; esac
+        case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
         if [ ! -e "$dest/$name" ]; then
             copy "$item" "$dest/$name" || return 1
             continue
@@ -122,6 +183,13 @@ prefixes() {
                 (cd "$data" && pwd -P)
             done
         done
+        if [ -s "$HOME/Library/Application Support/WinMac/saves-folder" ]; then
+            wm_custom=$(head -n 1 "$HOME/Library/Application Support/WinMac/saves-folder")
+            case "$wm_custom" in /*) [ -d "$wm_custom" ] && (cd "$wm_custom" && pwd -P) ;; esac
+        fi
+        if [ -d "$HOME/Library/Application Support/WinMac/Saves" ]; then
+            (cd "$HOME/Library/Application Support/WinMac/Saves" && pwd -P)
+        fi
         for mast_data in "$HOME/Library/Application Support/Mast/Containers"/*/hayt/saves; do
             [ -d "$mast_data" ] || continue
             (cd "$mast_data" && pwd -P)
@@ -151,7 +219,7 @@ prepare() {
     while IFS= read -r data; do
         [ -n "$data" ] && [ "$data" != "$dest" ] || continue
         grep -Fxq "$data" "$imported" && continue
-        label=$(printf '%s' "$data" | sed -E 's#.*/(wineprefix[^/]*)/drive_c/users/([^/]*)/.*#\1-\2#; s#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/hayt/saves$#mast-\1#; s#[^A-Za-z0-9._-]#_#g')
+        label=$(printf '%s' "$data" | sed -E 's#.*/(wineprefix[^/]*)/drive_c/users/([^/]*)/.*#\1-\2#; s#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/hayt/saves$#mast-\1#; s#.*/WinMac/Saves$#winmac#; s#[^A-Za-z0-9._-]#_#g')
         if ! merge "$data" "$label"; then
             say "could not copy the saves of $data; left them there"
             return 1
@@ -168,6 +236,84 @@ case "${1:-}" in
     prepare)
         lock
         prepare
+        folder
+        ;;
+    sync-mast-in)
+        [ $# -eq 2 ] || { echo "usage: $0 sync-mast-in <mast_saves_dir>" >&2; exit 2; }
+        case "$2" in /*) mast_saves=$2 ;; *) mast_saves="$PWD/$2" ;; esac
+        lock
+        prepare
+        dest=$(folder)
+        mkdir -p "$dest"
+        dest=$(cd "$dest" && pwd -P)
+        if [ -d "$mast_saves" ] && has_newer_than_marker "$mast_saves" "$mast_saves/.hayt-synced-at"; then
+            mast_canon=$(cd "$mast_saves" && pwd -P)
+            label=$(printf '%s' "$mast_canon" | sed -E 's#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/hayt/saves$#mast-\1#; s#.*#mast#')
+            case "$mast_canon" in
+                */Mast/Containers/*/hayt/saves) ;;
+                *) label="mast" ;;
+            esac
+            if ! merge "$mast_canon" "$label"; then
+                say "could not merge saves from $mast_canon; left them there"
+                exit 1
+            fi
+            touch "$imported"
+            grep -Fxq "$mast_canon" "$imported" || printf '%s\n' "$mast_canon" >> "$imported"
+        fi
+        mirror_to_mast "$dest" "$mast_saves"
+        folder
+        ;;
+    sync-mast-out)
+        [ $# -eq 2 ] || { echo "usage: $0 sync-mast-out <mast_saves_dir>" >&2; exit 2; }
+        case "$2" in /*) mast_saves=$2 ;; *) mast_saves="$PWD/$2" ;; esac
+        lock
+        if [ ! -d "$mast_saves" ]; then
+            folder
+            exit 0
+        fi
+        dest=$(folder)
+        mkdir -p "$dest"
+        dest=$(cd "$dest" && pwd -P)
+        marker="$mast_saves/.hayt-synced-at"
+        for item in "$mast_saves"/* "$mast_saves"/.[!.]*; do
+            [ -e "$item" ] || continue
+            name=$(basename "$item")
+            case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at|temp) continue ;; esac
+            if [ "$name" = controls.ini ]; then
+                if [ ! -e "$dest/controls.ini" ] || { ! cmp -s "$item" "$dest/controls.ini" && [ "$item" -nt "$dest/controls.ini" ]; }; then
+                    replace_atomically "$item" "$dest/controls.ini" || exit 1
+                fi
+                continue
+            fi
+            if [ -d "$item/saves" ]; then
+                if [ ! -e "$dest/$name" ]; then
+                    copy "$item" "$dest/$name" || exit 1
+                    continue
+                fi
+                s=$(newest "$item")
+                d=$(newest "$dest/$name")
+                if ! diff -rq "$item/saves" "$dest/$name/saves" >/dev/null 2>&1; then
+                    if [ "$s" -ge "$d" ]; then
+                        replace_atomically "$item/saves" "$dest/$name/saves" || exit 1
+                    else
+                        backup "$item" "$name" "mast-out" || exit 1
+                    fi
+                fi
+                if [ -f "$item/settings.ini" ] && { [ ! -e "$dest/$name/settings.ini" ] || { ! cmp -s "$item/settings.ini" "$dest/$name/settings.ini" && [ "$item/settings.ini" -nt "$dest/$name/settings.ini" ]; }; }; then
+                    replace_atomically "$item/settings.ini" "$dest/$name/settings.ini" || exit 1
+                fi
+                if [ -d "$item/storage" ]; then
+                    if [ ! -d "$dest/$name/storage" ]; then
+                        copy "$item/storage" "$dest/$name/storage" || exit 1
+                    elif ! diff -rq -x .DS_Store "$item/storage" "$dest/$name/storage" >/dev/null 2>&1 && has_newer_than_marker "$item/storage" "$marker"; then
+                        replace_atomically "$item/storage" "$dest/$name/storage" || exit 1
+                    fi
+                fi
+            elif [ ! -e "$dest/$name" ]; then
+                copy "$item" "$dest/$name" || exit 1
+            fi
+        done
+        touch "$marker"
         folder
         ;;
     set|reset)

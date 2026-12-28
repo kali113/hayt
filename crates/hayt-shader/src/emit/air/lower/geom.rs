@@ -522,8 +522,11 @@ pub(crate) fn lower_fused_geom_mesh(
         dual_source: false,
     };
 
-    let fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
-    air.fast_math = fast_math != 0;
+    // Fused geometry-to-mesh shaders emit positions: omit binop fast-math flags
+    // so cross-pass depth/color evaluation stays invariant while `air::opt` keeps them.
+    let opt_fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
+    let fast_math = 0;
+    air.fast_math = false;
     let mut ctx = LowerCtx {
         air,
         dx_consts,
@@ -912,7 +915,7 @@ pub(crate) fn lower_fused_geom_mesh(
     ctx.air.terminate(expand_ab, AirTerm::Br(done_ab));
     ctx.air.terminate(done_ab, AirTerm::Ret);
     ctx.air.finalize_block_order();
-    super::super::opt::optimise(&mut ctx.air, ctx.fast_math);
+    super::super::opt::optimise(&mut ctx.air, opt_fast_math);
 
     // Emit !air.mesh metadata with gargs (buffer 4) & draw_info (buffer 5).
     let empty = ctx.air.md_node(vec![]);

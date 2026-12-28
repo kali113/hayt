@@ -27,5 +27,15 @@ struct UpdateTests {
         precondition(mirrored?.tag_name == "v0.1.10" && mirrored?.mirror == "https://mirror.invalid/Hayt.git")
         precondition(Release.newest(lsRemote: "", mirror: "x") == nil)
         precondition(update.mirror == nil)
+        precondition(Mirror(line: "https://mirror.invalid/Hayt.git") == Mirror(url: "https://mirror.invalid/Hayt.git", tagPrefix: "refs/tags/"))
+        let nsPrefix = "refs/namespaces/z6MkDelegate/refs/tags/"
+        precondition(Mirror(line: "https://mirror.invalid/Hayt.git \(nsPrefix)") == Mirror(url: "https://mirror.invalid/Hayt.git", tagPrefix: nsPrefix))
+        precondition(Mirror(line: "# comment") == nil)
+        precondition(Mirror(line: "http://mirror.invalid/Hayt.git") == nil)
+        precondition(Mirror(line: "https://mirror.invalid/Hayt.git ../bad/") == nil)
+        precondition(Mirror(line: "https://mirror.invalid/Hayt.git heads/tags/") == nil)
+        let nsTags = "a\t\(nsPrefix)v0.1.2\nb\trefs/namespaces/z6MkUntrusted/refs/tags/v9.9.9\nc\t\(nsPrefix)v0.1.10\n"
+        let nsMirrored = Release.newest(lsRemote: nsTags, mirror: "https://mirror.invalid/Hayt.git", tagPrefix: nsPrefix)
+        precondition(nsMirrored?.tag_name == "v0.1.10" && nsMirrored?.mirrorTagPrefix == nsPrefix)
     }
 }

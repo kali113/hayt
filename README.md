@@ -62,6 +62,10 @@ open Hayt.app
 | [Roadmap](docs/ROADMAP.md) | Completed milestones and planned work |
 | [Asset Policy](docs/asset-policy.md) | Strict asset exclusions and `cargo xtask policy` enforcement |
 
+## Community
+
+Join the clean-room [Hayt Fluxer community](https://fluxer.gg/C15r386e) for setup help, Apple Silicon hardware testing across M1–M5 (Apple GPU families 7–10), and development discussion. Strict clean-room rules apply.
+
 ## License & Attribution
 
 Hayt is licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)). Upstream provenance and third-party copyright/license notices are documented in [NOTICE](NOTICE).

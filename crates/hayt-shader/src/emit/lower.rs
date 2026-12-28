@@ -436,7 +436,7 @@ struct Lower<'a> {
     lockstep: Option<&'a super::lockstep::Plan>,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
-    /// What the exchanges ask of `x` alone, kept across retries.
+    /// Program analyses shared by attempts with the same lowering options.
     kept: &'a exchange::Kept,
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
@@ -539,7 +539,7 @@ struct Lower<'a> {
     exchange: exchange::State,
     /// In halves: per IR block, whether every lane of the group runs it
     /// together ([`in_step`]), where values can pass between the halves.
-    step: Vec<bool>,
+    step: &'a [bool],
     /// In halves: the group-shared dwords values pass between the halves
     /// through, once made ([`Lower::exchange_halves`]).
     half_words: Option<V>,
@@ -897,7 +897,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
-        let mut computed_alike: Option<HashSet<Value>> = None;
+        let uniform = || kept.uniform.get_or_init(|| halves::lane_uniform_with(x, lockstep));
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1037,11 +1037,7 @@ impl<'a> Lower<'a> {
                             Fields::Valu(v)
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
-                                        computed_alike
-                                            .get_or_insert_with(|| {
-                                                halves::lane_uniform_with(x, lockstep)
-                                            })
-                                            .contains(&val)
+                                        uniform().contains(&val)
                                     }))
                         )
                 }));
@@ -1094,9 +1090,11 @@ impl<'a> Lower<'a> {
             // Mac: UAV accesses that lean on the console wave's lockstep
             // across 32-lane host waves (`uav_order`),
             // counted for the log, ordered with `halves_order`.
-            let order = uav_order::applies(x)
-                .then(|| uav_order::analyze_with(p, x.st, x.native, x.res, &split_barriers, lockstep))
-                .flatten();
+            let order = kept.order.get_or_init(|| {
+                uav_order::applies(x)
+                    .then(|| uav_order::analyze_with(p, x.st, x.native, x.res, &split_barriers, lockstep))
+                    .flatten()
+            });
             uav_order::note(order.as_ref());
             // Ordered with group barriers that fence UAVs too (title memory
             // stores do not count for `writes_uavs` above).
@@ -1104,7 +1102,7 @@ impl<'a> Lower<'a> {
                 && let Some(order) = order
                 && !order.barriers.is_empty()
             {
-                split_barriers.extend(order.barriers);
+                split_barriers.extend(order.barriers.iter().copied());
                 writes_uavs = true;
             }
         }
@@ -1227,11 +1225,15 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step_with(p, x.st, lockstep) } else { Vec::new() },
+            step: if halves {
+                kept.steps.get_or_init(|| in_step_with(p, x.st, lockstep))
+            } else {
+                &[]
+            },
             half_words: None,
             level: 0,
             alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
+                uniform().clone()
             } else if x.mac.uniform_first {
                 halves::lane_uniform_with(x, None)
             } else {

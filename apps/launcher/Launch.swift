@@ -10,7 +10,7 @@ struct Option: Identifiable {
         switch id {
         case "HAYT_CONSOLE": "Series S (default)"
         case "HAYT_METAL_ASPECT_16_9": "Fit 16:9 (default)"
-        case "HAYT_DISPLAY_MODE": "Last used in game (default)"
+        case "HAYT_DISPLAY_MODE": "Native fullscreen / last used in game (default)"
         case "HAYT_PREFERRED_DISPLAY": "Automatic — Prefer External (default)"
         case "HAYT_UPSCALER_MODE": "Balanced (58%)"
         case "HAYT_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
@@ -63,7 +63,7 @@ let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
 // Option-Enter, saved in settings.ini); a choice here wins over it for each launch.
 let displayMode = Option("DISPLAY_MODE", "Display mode",
     "windowed:Windowed|borderless:Borderless fullscreen|native:Native fullscreen (macOS)",
-    "Borderless covers the window's display and hides the menu bar and Dock. Option-Enter switches in game. The render and output sizes stay the same.")
+    "First launch starts in macOS native fullscreen for Game Mode and lower frame pacing overhead. Changes made in game (F10 or Option-Enter) persist in settings.ini. Borderless and Windowed remain selectable here; render and output sizes stay the same.")
 // The display the game goes on (crates/hayt-hle/src/display_target.rs). A display is saved by its macOS UUID, never
 // by its place in the list; its name is kept beside it for when it is not connected. Unset keeps the one chosen in
 // game (F10, settings.ini), automatic at first; a choice here wins over it for each launch.

@@ -179,6 +179,13 @@ pub(super) struct Kept {
     once: std::cell::OnceCell<Vec<bool>>,
     together: std::cell::OnceCell<together::Together>,
     met: std::cell::OnceCell<Option<Vec<bool>>>,
+    // One Kept belongs to one lower_with call. The program, options and
+    // lockstep plan stay fixed even as retries mark more phis missing.
+    pub(super) steps: std::cell::OnceCell<Vec<bool>>,
+    pub(super) uniform: std::cell::OnceCell<HashSet<Value>>,
+    pub(super) order: std::cell::OnceCell<Option<uav_order::Order>>,
+    pub(super) resource_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    pub(super) dead_edges: std::cell::RefCell<Map<(usize, usize, Reg, usize), bool>>,
 }
 
 /// The exchanges of one program.

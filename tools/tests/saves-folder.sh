@@ -98,4 +98,56 @@ save "$mast_data" slot3 mast-progress 202612241200
 run prepare >/dev/null
 [ "$(cat "$folder/7952987A/saves/0009/slot3/0")" = mast-progress ] || fail "Mast container saves not imported"
 [ "$(cat "$mast_data/7952987A/saves/0009/slot3/0")" = mast-progress ] || fail "Mast container saves were modified"
+
+# 9. WinMac saves (both default Saves/ and custom saves-folder pointer) are imported non-destructively.
+winmac_support="$HOME/Library/Application Support/WinMac"
+mkdir -p "$winmac_support"
+winmac_default="$winmac_support/Saves"
+save "$winmac_default" slot4 winmac-default 202612251200
+winmac_custom="$work/Custom WinMac Saves"
+save "$winmac_custom" slot5 winmac-custom 202612261200
+printf '%s\n' "$winmac_custom" > "$winmac_support/saves-folder"
+run prepare >/dev/null
+[ "$(cat "$folder/7952987A/saves/0009/slot5/0")" = winmac-custom ] || fail "WinMac custom saves not imported"
+[ "$(cat "$winmac_default/7952987A/saves/0009/slot4/0")" = winmac-default ] || fail "WinMac default saves modified"
+[ "$(cat "$winmac_custom/7952987A/saves/0009/slot5/0")" = winmac-custom ] || fail "WinMac custom saves modified"
+find "$folder/Backups" -path '*winmac*/7952987A/saves/0009/slot4/0' -exec grep -l winmac-default {} + | grep -q . \
+    || fail "WinMac default saves backup missing winmac label"
+
+# 10. sync-mast-in / sync-mast-out: merge existing newer Mast saves, sync back without backup spam, push restored saves, and rescue crash saves.
+mast_sync="$HOME/Library/Application Support/Mast/Containers/1234567890abcdef/hayt/saves"
+save "$mast_sync" slot6 mast-newer-first 202612271200
+touch "$support/imported-prefixes"
+printf '%s\n' "$mast_sync" >> "$support/imported-prefixes"
+run sync-mast-in "$mast_sync" >/dev/null
+[ "$(cat "$folder/7952987A/saves/0009/slot6/0")" = mast-newer-first ] || fail "sync-mast-in missed newer Mast saves without marker"
+[ "$(cat "$mast_sync/7952987A/saves/0009/slot6/0")" = mast-newer-first ] || fail "sync-mast-in lost Mast saves"
+[ -f "$mast_sync/.hayt-synced-at" ] || fail "sync-mast-in did not create marker"
+
+# Gameplay updates saves, settings.ini and controls.ini -> sync-mast-out copies back without adding Backups/.
+backups_before=$(find "$folder/Backups" -type f | wc -l)
+sleep 1
+save "$mast_sync" slot7 played-in-mast 202612280800
+printf 'upscaler = mast-updated\n' > "$mast_sync/7952987A/settings.ini"
+printf '%ssprint = V\n' "$template" > "$mast_sync/controls.ini"
+run sync-mast-out "$mast_sync" >/dev/null
+[ "$(cat "$folder/7952987A/saves/0009/slot7/0")" = played-in-mast ] || fail "sync-mast-out did not copy saves back"
+grep -q mast-updated "$folder/7952987A/settings.ini" || fail "sync-mast-out did not copy settings.ini back"
+grep -q '^sprint = V' "$folder/controls.ini" || fail "sync-mast-out did not copy controls.ini back"
+[ "$(find "$folder/Backups" -type f | wc -l)" = "$backups_before" ] || fail "sync-mast-out added unexpected Backups/"
+
+# Restoring an older save in the shared folder pushes cleanly into Mast because nothing in Mast is newer than the marker.
+rm -rf "$folder/7952987A/saves/0009/slot7"
+save "$folder" slot6 restored-older 202612200100
+run sync-mast-in "$mast_sync" >/dev/null
+[ ! -e "$mast_sync/7952987A/saves/0009/slot7" ] || fail "sync-mast-in did not push restored saves into Mast"
+[ "$(cat "$mast_sync/7952987A/saves/0009/slot6/0")" = restored-older ] || fail "sync-mast-in did not replace Mast save with restored copy"
+
+# Simulated crash: newer save written inside Mast (newer than marker) without sync-mast-out is rescued on next sync-mast-in.
+sleep 1
+save "$mast_sync" slot8 rescued-after-crash 202612291200
+run sync-mast-in "$mast_sync" >/dev/null
+[ "$(cat "$folder/7952987A/saves/0009/slot8/0")" = rescued-after-crash ] || fail "sync-mast-in did not rescue newer Mast save after crash"
+[ ! -e "$folder/.hayt-synced-at" ] || fail "sync-mast-in leaked .hayt-synced-at into shared saves folder"
+
 echo "saves folder: ok"

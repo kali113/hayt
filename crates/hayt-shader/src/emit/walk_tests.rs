@@ -361,7 +361,7 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         whole_wave: true,
         ..walking()
     };
-    for mac in [walking(), whole] {
+    for mac in [walking(), whole, Mac { air_direct: true, ..whole }] {
         let lowered = |fresh| {
             lower::FRESH_KEPT.set(fresh);
             lower::RETRIES.set(0);
@@ -374,6 +374,9 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         assert!(retries > 0, "{mac:?}: no retry");
         assert_eq!(retries, fresh_retries, "{mac:?}");
         assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1), "{mac:?}");
+        if mac.air_direct {
+            assert!(super::air::extract_hair_part(&kept.dxil).is_some());
+        }
         assert_eq!(kept.dxil, fresh.dxil, "{mac:?}");
     }
 }

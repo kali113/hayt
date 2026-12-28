@@ -1634,7 +1634,12 @@ static NTSTATUS wrap(void *p)
         if (split_on) wt2 = now_ns();
         if (!b) {
             static _Atomic u64 refused;
-            if (atomic_fetch_add(&refused, 1) < 4) say_memory("a refused wrap");
+            if (atomic_fetch_add(&refused, 1) < 4) {
+                fprintf(stderr, "hayt_metal: refused wrap va=0x%llx len=0x%llx align_rem=0x%llx\n",
+                        (unsigned long long)a->va, (unsigned long long)a->len,
+                        (unsigned long long)(a->va & 0x3fffull));
+                say_memory("a refused wrap");
+            }
             return 0;
         }
         b.label = @"w";

@@ -757,7 +757,12 @@ fn lower_module_impl(
     }
     let entry_ab = bb_map[plan.layout[0]]?;
 
-    let fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
+    // Omit `contract`/`reassoc` binop flags (`0xf8`) on geometry stages so paired
+    // depth-prepass and color-pass position math remains invariant; Fragment/Compute
+    // keep full `0xf8`, and `air::opt` keeps `opt_fast_math` across all stages.
+    let is_geom_stage = gfx_spec.is_some_and(|s| matches!(s.stage, StageKind::Vertex | StageKind::Mesh));
+    let opt_fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
+    let fast_math = if is_geom_stage { 0 } else { opt_fast_math };
     air.fast_math = fast_math != 0;
     let mut ctx = LowerCtx {
         air,
@@ -986,7 +991,7 @@ fn lower_module_impl(
         ctx.air.set_phi_incoming(phi, pairs);
     }
     ctx.air.finalize_block_order();
-    super::opt::optimise(&mut ctx.air, ctx.fast_math);
+    super::opt::optimise(&mut ctx.air, opt_fast_math);
 
     if let Some(spec) = gfx_spec {
         if ctx.gfx.as_ref().is_some_and(|g| !g.mesh_pending.is_empty()) {
@@ -5811,5 +5816,80 @@ mod tests {
         assert!(txt.contains("2147483647"), "missing signed integer saturation:\n{txt}");
         assert!(txt.contains("-1") || txt.contains("4294967295"), "missing unsigned integer saturation:\n{txt}");
         assert!(txt.contains("fcmp uno float"), "missing NaN test:\n{txt}");
+    }
+
+    #[test]
+    fn geom_stage_omits_air_binop_fast_math_flags() {
+        use crate::emit::container::SigElement;
+        let build_stage = |stage: super::super::metallib::StageKind| -> Vec<u8> {
+            let mut m = DxModule::default();
+            m.fast_math_flags = 0x19;
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let f32t = m.float();
+            let void_t = m.void();
+            let bb = m.new_block();
+            let li_ty = m.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+            let li_f = m.function("dx.op.loadInput.f32", li_ty, Some(Attr::ReadNone), false);
+            let so_ty = m.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+            let so_f = m.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+            let c0 = m.i32(0);
+            let c4 = m.i32(4);
+            let c5 = m.i32(5);
+            let iu = m.undef(i32t);
+            let c0_i8 = m.i8(0);
+            let c1_i8 = m.i8(1);
+            let f1 = m.f32(1.0f32.to_bits());
+            let x = m.call(bb, li_f, vec![c4, c0, c0, c0_i8, iu]);
+            let y = m.call(bb, li_f, vec![c4, c0, c0, c1_i8, iu]);
+            let sum = m.bin(bb, crate::emit::bitcode::Bin::Add, x, y);
+            m.call(bb, so_f, vec![c5, c0, c0, c0_i8, sum]);
+            for ci in 1..4u8 {
+                let ci8 = m.i8(ci);
+                m.call(bb, so_f, vec![c5, c0, c0, ci8, f1]);
+            }
+            m.terminate(bb, DxTerm::Ret);
+            let (inputs, outputs) = if stage == super::super::metallib::StageKind::Vertex {
+                (
+                    vec![SigElement { name: "POSITION".into(), index: 0, kind: 0, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                    vec![SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                )
+            } else {
+                (
+                    vec![SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                    vec![SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                )
+            };
+            let spec = GfxSpec { stage, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+            lower_graphics_module_opts(&m, &spec, &[], false).expect("stage lowers").0
+        };
+
+        let vs_bc = build_stage(super::super::metallib::StageKind::Vertex);
+        let ps_bc = build_stage(super::super::metallib::StageKind::Fragment);
+        let dis = "/opt/homebrew/opt/llvm/bin/llvm-dis";
+        let opt = "/opt/homebrew/opt/llvm/bin/opt";
+        if std::path::Path::new(dis).exists() && std::path::Path::new(opt).exists() {
+            for (tag, bc, expect_fmf) in [("vs", &vs_bc, false), ("ps", &ps_bc, true)] {
+                let tmp = std::env::temp_dir().join(format!("hayt-air-fmf-{tag}.bc"));
+                std::fs::write(&tmp, bc).unwrap();
+                let v = std::process::Command::new(opt)
+                    .args(["-mtriple=aarch64-apple-macosx", "-passes=verify", "-disable-output"])
+                    .arg(&tmp)
+                    .output()
+                    .unwrap();
+                assert!(v.status.success(), "opt verify {tag} failed: {}", String::from_utf8_lossy(&v.stderr));
+                let d = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                assert!(d.status.success());
+                let ll = String::from_utf8_lossy(&d.stdout);
+                if expect_fmf {
+                    assert!(ll.contains("fadd reassoc nsz arcp contract afn float"), "PS should keep 0xf8 FMF:\n{ll}");
+                } else {
+                    assert!(ll.contains("fadd float "), "VS must emit strict fadd without FMF:\n{ll}");
+                    assert!(!ll.contains("contract"), "VS must omit contract flag:\n{ll}");
+                    assert!(!ll.contains("reassoc"), "VS must omit reassoc flag:\n{ll}");
+                }
+            }
+        }
     }
 }

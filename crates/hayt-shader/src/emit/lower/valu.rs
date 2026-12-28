@@ -530,7 +530,11 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        if self.x.mac.dxil_fast_math {
+                        // Keep RDNA2's unfused multiply-add separate in geometry stages so
+                        // paired depth-prepass and color-pass position math stays invariant.
+                        if self.x.mac.dxil_fast_math
+                            && matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs)
+                        {
                             self.fmad(a, bb, acc)
                         } else {
                             let m = self.s.m.bin(c, Bin::Mul, a, bb);
@@ -636,7 +640,10 @@ impl<'a> Lower<'a> {
                 let r = if name == "v_mad_legacy_f32" && self.x.mac.fast_legacy_mul {
                     let r = self.fmad(a, bb, cc);
                     self.legacy_zero(a, bb, cc, r)
-                } else if name != "v_mad_legacy_f32" && self.x.mac.dxil_fast_math {
+                } else if name != "v_mad_legacy_f32"
+                    && self.x.mac.dxil_fast_math
+                    && matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs)
+                {
                     self.fmad(a, bb, cc)
                 } else {
                     let m = if name == "v_mad_legacy_f32" {

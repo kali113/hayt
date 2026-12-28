@@ -2,6 +2,27 @@ import AppKit
 import CryptoKit
 import Combine
 
+struct Mirror: Equatable {
+    let url: String
+    let tagPrefix: String
+
+    init(url: String, tagPrefix: String = "refs/tags/") {
+        self.url = url
+        self.tagPrefix = tagPrefix
+    }
+
+    init?(line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
+        let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard let rawURL = parts.first, rawURL.hasPrefix("https://") else { return nil }
+        let prefix = parts.count > 1 ? String(parts[1]) : "refs/tags/"
+        guard prefix.hasPrefix("refs/"), prefix.hasSuffix("/"), !prefix.contains("..") else { return nil }
+        url = String(rawURL)
+        tagPrefix = prefix
+    }
+}
+
 struct Release: Decodable {
     struct Asset: Decodable {
         let name: String
@@ -14,6 +35,7 @@ struct Release: Decodable {
     /// The Git mirror that offered this release when GitHub did not answer. Such a release has no ZIP or checksum:
     /// mirror-update.sh installs it from its SSH-signed tag.
     var mirror: String? = nil
+    var mirrorTagPrefix: String? = nil
 
     var archive: String { "Hayt-\(tag_name)-macOS-arm64.zip" }
     var digest: String? { assets.first { $0.name == archive }?.digest }
@@ -28,7 +50,7 @@ struct Release: Decodable {
         if let mirror {
             let signers = resources.appendingPathComponent("release-signers.txt")
             return try Self.run(resources.appendingPathComponent("mirror-update.sh"),
-                                [directory.path, mirror, tag_name, signers.path])
+                                [directory.path, mirror, tag_name, signers.path, mirrorTagPrefix ?? "refs/tags/"])
         }
         guard let digest, digest.hasPrefix("sha256:") else {
             throw UpdateError("GitHub has no SHA-256 checksum for this release.")
@@ -64,24 +86,25 @@ struct Release: Decodable {
               response.url?.scheme == "https" else { throw UpdateError("Couldn’t reach the GitHub release. Try again later.") }
     }
 
-    /// The newest release tag in `git ls-remote` output from a mirror.
-    static func newest(lsRemote output: String, mirror: String) -> Release? {
+    /// The newest release tag in `git ls-remote` output from a mirror under the pinned tag prefix.
+    static func newest(lsRemote output: String, mirror: String, tagPrefix: String = "refs/tags/") -> Release? {
         output.split(separator: "\n").compactMap { line -> Release? in
-            guard let ref = line.split(separator: "\t").last, ref.hasPrefix("refs/tags/") else { return nil }
-            let release = Release(tag_name: String(ref.dropFirst(10)), assets: [], draft: false, prerelease: false,
-                                  mirror: mirror)
+            guard let ref = line.split(separator: "\t").last, ref.hasPrefix(tagPrefix) else { return nil }
+            let release = Release(tag_name: String(ref.dropFirst(tagPrefix.count)), assets: [], draft: false,
+                                  prerelease: false, mirror: mirror, mirrorTagPrefix: tagPrefix)
             return release.newer(than: "0") ? release : nil
         }.max { $0.tag_name.compare($1.tag_name, options: .numeric) == .orderedAscending }
     }
 
     /// Lists a mirror's release tags with Git, given 20 s. Nil when the mirror did not answer.
-    static func tags(at mirror: String) async -> String? {
+    static func tags(at mirror: Mirror) async -> String? {
         await withCheckedContinuation { done in
             DispatchQueue.global().async {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+                // Omit `--tags` so pinned Radicle `refs/namespaces/<DID>/refs/tags/*` prefixes are matched too.
                 process.arguments = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15",
-                                     "ls-remote", "--tags", "--refs", mirror, "refs/tags/v*"]
+                                     "ls-remote", "--refs", mirror.url, "\(mirror.tagPrefix)v*"]
                 var environment = ProcessInfo.processInfo.environment
                 environment["GIT_TERMINAL_PROMPT"] = "0"
                 process.environment = environment
@@ -99,6 +122,10 @@ struct Release: Decodable {
             }
         }
     }
+
+    static func tags(at mirror: String) async -> String? {
+        await tags(at: Mirror(url: mirror))
+    }
 }
 
 struct UpdateError: LocalizedError {
@@ -115,11 +142,10 @@ final class Updater: ObservableObject {
     private var started = false
 
     /// HTTPS Git mirrors (one per line in mirrors.txt), asked when GitHub does not answer.
-    static var mirrors: [String] {
+    static var mirrors: [Mirror] {
         guard let url = Bundle.main.url(forResource: "mirrors", withExtension: "txt"),
               let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.hasPrefix("https://") }
+        return text.split(separator: "\n").compactMap { Mirror(line: String($0)) }
     }
 
     func check(manual: Bool = false) {
@@ -144,7 +170,7 @@ final class Updater: ObservableObject {
                 // GitHub did not answer: ask the mirrors, in order, for a newer signed release tag.
                 for mirror in Self.mirrors {
                     guard let output = await Release.tags(at: mirror) else { continue }
-                    let release = Release.newest(lsRemote: output, mirror: mirror)
+                    let release = Release.newest(lsRemote: output, mirror: mirror.url, tagPrefix: mirror.tagPrefix)
                     available = release.flatMap { $0.newer(than: version) ? $0 : nil }
                     if manual && available == nil {
                         notice = "Hayt v\(version) is up to date. GitHub didn’t answer, so a mirror was checked."

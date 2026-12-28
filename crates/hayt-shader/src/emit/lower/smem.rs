@@ -328,19 +328,20 @@ impl<'a> Lower<'a> {
         // read only as data takes it from a load of the same descriptor that
         // the program uses (the compiler loads a descriptor again rather than
         // keep it, and queries sizes in loops of their own).
-        let use_of = |site: Site| {
-            self.x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        // Preserve the first resource descriptor and first leaf in program
+        // order, including when several loads refer to the same address.
+        let uses = self.kept.resource_uses.get_or_init(|| {
+            let mut uses = Map::default();
+            for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                for leaf in d.source.leaves() {
+                    if let Source::Loaded { load, first } = *leaf {
+                        uses.entry(load).or_insert((d.site, first));
+                    }
+                }
+            }
+            uses
+        });
+        let use_of = |site: Site| uses.get(&site).copied();
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;
