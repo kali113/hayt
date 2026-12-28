@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[cfg(target_os = "macos")]
+mod cpp_runtime_ext;
+#[cfg(target_os = "macos")]
 mod crt;
 #[cfg(target_os = "macos")]
 mod crt_runtime;
@@ -557,6 +559,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(final_real::imports());
     imports.extend(msvc_dll_deps::imports());
     imports.extend(win64_eh::imports());
+    imports.extend(cpp_runtime_ext::imports());
     imports.push(hayt_rt::Import {
         name: "GetProcAddress",
         binding: hayt_rt::Binding::Typed(w32_get_proc_address as *const std::ffi::c_void, "ii>i"),
