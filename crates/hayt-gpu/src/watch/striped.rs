@@ -92,7 +92,7 @@ fn nothing_to_open(g: &Guards, ranges: &[(usize, usize)]) -> bool {
     if !super::quiet::on() {
         return false;
     }
-    let none = ranges.iter().all(|&(first, last)| first >= last || g.protected.range(first..last).next().is_none())
+    let none = ranges.iter().all(|&(first, last)| !g.protected.any(first, last))
         && stripe_mask_for_ranges(ranges).iter().enumerate().all(|(wi, &w)| {
             let mut rem = w;
             while rem != 0 {

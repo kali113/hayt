@@ -673,15 +673,7 @@ static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
 static int rs_work_prev_valid;
 static int rs_prev_layered = -1;
 static int rs_need_history_reset = 1;
-// Shared fg-scene.h state (used by both Metal 3 and Metal 4 presenters).
-static id<MTLTexture> fg_scene_cover;
-static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
-static const void *fg_scene_target;
-static id<MTLTexture> fg_scene_layer;
-static BOOL fg_scene_taken, fg_scene_shown;
-static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out;
-static id<MTLComputePipelineState> fg_scene_pso;
-static BOOL fg_scene_failed;
+#include "fg-scene-state.h"
 static void rs_fg_scene_next(id<MTLTexture> src, BOOL pq)
 {
     fg_scene_target = NULL;

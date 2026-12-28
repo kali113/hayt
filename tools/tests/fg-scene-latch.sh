@@ -24,6 +24,7 @@ enum { K_PASS = 1, K_END_PASS = 2, K_DRAW = 3, K_DRAW_INDEXED = 4 };
 
 static id<MTLDevice> device;
 static BOOL mfx_fg_enabled = YES;
+static int mfx_redstone_enabled;
 static BOOL fg_project_enabled = YES;
 static BOOL fg_project_failed = NO;
 static id<MTLComputePipelineState> fg_settle_pso;

@@ -6,6 +6,7 @@
 // HAYT_METALFX_FG_SCENE=0 goes without it: the HUD's place is learnt then (wmHudSeen). The passes are known by their
 // order, formats and sizes in each frame; without them it is the same.
 #pragma once
+#include "fg-scene-state.h"
 
 static NSString *const FG_SCENE_SOURCE =
     @"#include <metal_stdlib>\n"
