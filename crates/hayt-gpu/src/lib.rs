@@ -98,6 +98,7 @@ mod exposure_rate;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+pub mod fence_sleep;
 // mac: plain std, so its tests run everywhere.
 #[cfg(windows)]
 mod heap_worker;
