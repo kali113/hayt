@@ -12,6 +12,8 @@
 //! looks at the destination again, and has nothing left to do when its
 //! bytes are already there.
 
+use std::borrow::Cow;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,6 +28,34 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     publish(path, bytes)
 }
 
+/// As [`write_if_changed`], for a file given in pieces that follow one another.
+pub fn write_pieces_if_changed(path: &Path, pieces: &[Cow<'_, [u8]>]) -> std::io::Result<()> {
+    if holds_pieces(path, pieces) {
+        return Ok(());
+    }
+    publish_with(
+        path,
+        |staging| {
+            let mut file = std::fs::File::create(staging)?;
+            pieces.iter().try_for_each(|piece| file.write_all(piece))
+        },
+        || holds_pieces(path, pieces),
+    )
+}
+
+fn holds_pieces(path: &Path, pieces: &[Cow<'_, [u8]>]) -> bool {
+    const CHUNK: usize = 1 << 16;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = vec![0; CHUNK];
+    let same = pieces.iter().flat_map(|piece| piece.chunks(CHUNK)).all(|chunk| {
+        let read = &mut buffer[..chunk.len()];
+        file.read_exact(read).is_ok() && read == chunk
+    });
+    same && matches!(file.read(&mut buffer[..1]), Ok(0))
+}
+
 /// Whether `path` can be read and holds exactly `bytes`.
 fn holds(path: &Path, bytes: &[u8]) -> bool {
     std::fs::read(path).is_ok_and(|existing| existing == bytes)
@@ -35,6 +65,18 @@ fn holds(path: &Path, bytes: &[u8]) -> bool {
 /// refused rename still counts when `path` holds `bytes` by then, because
 /// another writer has published the same bytes.
 fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_with(
+        path,
+        |staging| std::fs::write(staging, bytes),
+        || holds(path, bytes),
+    )
+}
+
+fn publish_with(
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+    held: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -44,10 +86,10 @@ fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ".{name}.{}.{sequence}.tmp",
         std::process::id()
     ));
-    std::fs::write(&staging, bytes)?;
+    write(&staging)?;
     if let Err(error) = std::fs::rename(&staging, path) {
         let _ = std::fs::remove_file(&staging);
-        if holds(path, bytes) {
+        if held() {
             return Ok(());
         }
         return Err(error);
