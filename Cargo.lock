@@ -342,6 +342,7 @@ dependencies = [
  "hayt-metal-bridge",
  "hayt-metal-proto",
  "hayt-pipeline",
+ "hayt-platform",
  "hayt-replay",
  "hayt-shader",
  "miniz_oxide",

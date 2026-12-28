@@ -98,6 +98,7 @@ mod exposure_rate;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+pub(crate) mod os_mem;
 // mac: plain std, so its tests run everywhere.
 #[cfg(windows)]
 mod heap_worker;
