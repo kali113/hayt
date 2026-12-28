@@ -24,6 +24,12 @@ mod msvcp_base;
 mod vcruntime;
 #[cfg(target_os = "macos")]
 mod win32_core;
+#[cfg(target_os = "macos")]
+mod win32_core_ext;
+#[cfg(target_os = "macos")]
+mod win32_window;
+#[cfg(target_os = "macos")]
+mod xmem;
 
 #[derive(Parser)]
 #[command(name = "hayt-native", about = "Native ARM64 macOS host (no Wine, no Mast)")]
@@ -502,6 +508,9 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(vcruntime::imports());
     imports.extend(msvcp_base::imports());
     imports.extend(win32_core::imports());
+    imports.extend(win32_core_ext::imports());
+    imports.extend(win32_window::imports());
+    imports.extend(xmem::imports());
     imports
 }
 
