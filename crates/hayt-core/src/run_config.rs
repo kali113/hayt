@@ -692,7 +692,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_NO_APP_NAP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BUFFER_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_SERIAL_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_SERIAL_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "pipeline", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BARRIER_AFTER_PIPES", category: SettingCategory::EngineBaseline, default_value: "d511f57ab09c0a90", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BARRIER_FILTER", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SCOPED_BARRIERS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -2780,5 +2780,25 @@ mod tests {
         assert_eq!(redstone_math_for_host(9), 2);
         assert_eq!(redstone_math_for_host(10), 1);
         assert_eq!(redstone_math_for_host(11), 1);
+    }
+
+    /// Compute encoders overlap within one pipeline and the bridge orders a
+    /// change of pipeline itself, rather than every dispatch serialized or
+    /// left to the title's barriers alone (which white-screened frames
+    /// without a targeted barrier after the exposure clear).
+    #[test]
+    fn serial_compute_defaults_to_pipeline_mode() {
+        for gpu_family in [7u32, 8, 9, 10] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps { gpu_family, ..HostCaps::default() },
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "pipeline", "family {gpu_family}");
+        }
+        // An explicit choice still wins.
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_SERIAL_COMPUTE".to_owned(), "0".to_owned());
+        let r = resolve(&ResolveInput { host: HostCaps::default(), explicit_env: env, ..Default::default() });
+        assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "0");
     }
 }
