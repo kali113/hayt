@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "apps/hayt", "apps/hayt-cli", "apps/hayt-native", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+exclude = ["tests/fixtures", "third-party/windows-macos"]
 
 [workspace.package]
 version = "0.1.0"

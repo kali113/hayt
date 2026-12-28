@@ -1,0 +1,16 @@
+[package]
+name = "windows-core-macos"
+version = "0.62.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+windows-implement = "=0.60.2"
+windows-interface = "=0.59.3"
+windows-result = "=0.4.1"
+windows-strings = { package = "windows-strings-macos", path = "../windows-strings", default-features = false }
+windows-link = "=0.2.1"
+
+[features]
+default = ["std"]
+std = ["windows-result/std", "windows-strings/std"]
