@@ -3336,6 +3336,9 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             prologue_load = prologue_load.union(live_in[idx]);
         }
     }
+    if is_fast_call_site.iter().any(Option::is_some) {
+        prologue_load = prologue_load.union(RegSet { g: 0x317, x: 0, xh: 0 });
+    }
     used = used.union(prologue_load);
 
     // Any function that may fault (memory access, div, trap) or call/unwind must not be inlined
@@ -3410,7 +3413,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         let mut fc_decls = String::from("u64 ");
         let mut first = true;
         for reg in 0..16u16 {
-            if used.g & (1 << reg) != 0 && !matches!(reg, 1 | 2 | 4 | 8 | 9) {
+            if (used.g & (1 << reg) != 0 || reg == 0) && !matches!(reg, 1 | 2 | 4 | 8 | 9) {
                 if !first { fc_decls.push(','); }
                 first = false;
                 let _ = write!(fc_decls, "r{reg}=0");

@@ -19,6 +19,8 @@ mod crt_stdio;
 #[cfg(target_os = "macos")]
 mod crt_time;
 #[cfg(target_os = "macos")]
+mod dll_loader;
+#[cfg(target_os = "macos")]
 mod group6_base;
 #[cfg(target_os = "macos")]
 mod group6_audio_misc;
@@ -84,6 +86,17 @@ enum Cmd {
     CheckImports {
         /// Path to an x86-64 PE32+ executable or DLL.
         pe: PathBuf,
+        /// Optional directory of side-by-side DLLs to resolve exports from (read-only).
+        #[arg(long)]
+        dll_dir: Option<PathBuf>,
+    },
+    /// Lift an x86-64 DLL with hayt-recomp into an external output directory.
+    LiftDll {
+        /// Path to the x86-64 DLL (read-only).
+        dll: PathBuf,
+        /// Output directory outside the repo for generated C and guest.dylib.
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -165,7 +178,8 @@ fn main() -> Result<()> {
         Cmd::ProofB => cmd_proof_b(),
         Cmd::ProofBDraw { out } => cmd_proof_b_draw(&out),
         Cmd::ProofB2 => cmd_proof_b2(),
-        Cmd::CheckImports { pe } => cmd_check_imports(&pe),
+        Cmd::CheckImports { pe, dll_dir } => cmd_check_imports(&pe, dll_dir.as_deref()),
+        Cmd::LiftDll { dll, out } => cmd_lift_dll(&dll, &out),
     }
 }
 
@@ -554,7 +568,25 @@ unsafe extern "C" fn w32_get_proc_address(
         .map_or(core::ptr::null(), |&p| p as *const std::ffi::c_void)
 }
 
-fn cmd_check_imports(pe_path: &Path) -> Result<()> {
+fn cmd_lift_dll(dll: &Path, out: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let (n_funcs, n_lifted, n_stubs, n_units, dylib) = dll_loader::lift_dll(dll, out)?;
+        println!(
+            "hayt-native lift-dll: {} -> {} ({n_lifted}/{n_funcs} lifted, {n_stubs} stubs, {n_units} units)",
+            dll.display(),
+            dylib.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dll, out);
+        bail!("hayt-native lift-dll is macOS ARM64 only")
+    }
+}
+
+fn cmd_check_imports(pe_path: &Path, dll_dir: Option<&Path>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let pe_bytes = std::fs::read(pe_path)
@@ -563,8 +595,13 @@ fn cmd_check_imports(pe_path: &Path) -> Result<()> {
             .with_context(|| format!("parsing PE image {}", pe_path.display()))?;
         let provided: std::collections::HashSet<&str> =
             native_imports().into_iter().map(|i| i.name).collect();
+        let side_by_side = match dll_dir {
+            Some(d) => Some(dll_loader::DllExportIndex::scan_dir(d)?),
+            None => None,
+        };
 
         let mut total = 0usize;
+        let mut from_dll = 0usize;
         let mut missing = Vec::new();
         for (kind, modules) in [
             ("import", &info.imports),
@@ -573,21 +610,30 @@ fn cmd_check_imports(pe_path: &Path) -> Result<()> {
             for m in modules {
                 for entry in &m.entries {
                     total += 1;
-                    let ok = match &entry.symbol {
+                    let host_ok = match &entry.symbol {
                         hayt_pe::ImportSymbol::Name { name, .. } => {
                             provided.contains(name.as_str())
                         }
                         hayt_pe::ImportSymbol::Ordinal(ord) => hayt_rt::ordinal_name(&m.dll, *ord)
                             .is_some_and(|n| provided.contains(n)),
                     };
-                    if !ok {
-                        missing.push(format!("{kind}: {}!{}", m.dll, entry.symbol));
+                    if host_ok {
+                        continue;
                     }
+                    let dll_ok = side_by_side.as_ref().is_some_and(|idx| match &entry.symbol {
+                        hayt_pe::ImportSymbol::Name { name, .. } => idx.has_name(&m.dll, name),
+                        hayt_pe::ImportSymbol::Ordinal(ord) => idx.has_ordinal(&m.dll, *ord),
+                    });
+                    if dll_ok {
+                        from_dll += 1;
+                        continue;
+                    }
+                    missing.push(format!("{kind}: {}!{}", m.dll, entry.symbol));
                 }
             }
         }
         println!(
-            "hayt-native check-imports: {} ({}/{total} provided, {} missing)",
+            "hayt-native check-imports: {} ({}/{total} provided [{from_dll} via side-by-side DLL], {} missing)",
             pe_path.display(),
             total - missing.len(),
             missing.len()
