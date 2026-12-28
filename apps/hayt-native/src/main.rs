@@ -22,6 +22,8 @@ mod crt_time;
 mod msvcp_base;
 #[cfg(target_os = "macos")]
 mod vcruntime;
+#[cfg(target_os = "macos")]
+mod win32_core;
 
 #[derive(Parser)]
 #[command(name = "hayt-native", about = "Native ARM64 macOS host (no Wine, no Mast)")]
@@ -423,20 +425,6 @@ fn native_imports() -> Vec<hayt_rt::Import> {
             ),
         },
         hayt_rt::Import {
-            name: "WaitForSingleObject",
-            binding: hayt_rt::Binding::Typed(
-                hayt_platform::win32::WaitForSingleObject as *const std::ffi::c_void,
-                "ii>w",
-            ),
-        },
-        hayt_rt::Import {
-            name: "CloseHandle",
-            binding: hayt_rt::Binding::Typed(
-                hayt_platform::win32::CloseHandle as *const std::ffi::c_void,
-                "i>w",
-            ),
-        },
-        hayt_rt::Import {
             name: "QueryPerformanceFrequency",
             binding: hayt_rt::Binding::Typed(
                 hayt_platform::win32::QueryPerformanceFrequency as *const std::ffi::c_void,
@@ -513,6 +501,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(crt_runtime::imports());
     imports.extend(vcruntime::imports());
     imports.extend(msvcp_base::imports());
+    imports.extend(win32_core::imports());
     imports
 }
 
