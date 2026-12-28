@@ -1,0 +1,8 @@
+LIBRARY final_real_imports
+EXPORTS
+    RtlCaptureContext
+    RtlLookupFunctionEntry
+    SetNamedPipeHandleState
+    WaitNamedPipeW
+    CoCreateInstance
+    XGSuggestSwizzleMode

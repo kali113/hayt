@@ -21,6 +21,8 @@ mod crt_time;
 #[cfg(target_os = "macos")]
 mod dll_loader;
 #[cfg(target_os = "macos")]
+mod final_real;
+#[cfg(target_os = "macos")]
 mod group6_base;
 #[cfg(target_os = "macos")]
 mod group6_audio_misc;
@@ -548,6 +550,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(libhttpclient::imports());
     imports.extend(group6_audio_misc::imports());
     imports.extend(ws2_32::imports());
+    imports.extend(final_real::imports());
     imports.push(hayt_rt::Import {
         name: "GetProcAddress",
         binding: hayt_rt::Binding::Typed(w32_get_proc_address as *const std::ffi::c_void, "ii>i"),

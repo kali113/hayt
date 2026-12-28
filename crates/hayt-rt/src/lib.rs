@@ -768,31 +768,8 @@ impl Host {
     pub fn load(dylib: &Path, pe: &[u8], imports: &[Import]) -> Result<Host> {
         open(dylib)?;
         let rt = *RT.get().expect("just opened");
-        // Map the image: sections at their RVAs, then base relocations.
-        let image = Image::parse(pe)?;
-        let size = (image.info.size_of_image as usize).next_multiple_of(0x4000);
-        // SAFETY: non-zero size, 16 KiB alignment (the arm64 page size).
-        let img = unsafe { alloc_zeroed(Layout::from_size_align(size, 0x4000)?) };
-        if img.is_null() {
-            bail!("cannot allocate {size} bytes for the image");
-        }
-        for s in &image.info.sections {
-            let raw = pe
-                .get(s.file_offset as usize..(s.file_offset + s.file_size) as usize)
-                .context("section outside the file")?;
-            // SAFETY: the section lies inside size_of_image.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), img.add(s.rva as usize), raw.len())
-            };
-        }
-        let delta = (img as u64).wrapping_sub(image.info.image_base);
-        for rva in image.dir64_relocs() {
-            // SAFETY: a relocation slot inside the image.
-            unsafe {
-                let p = img.add(rva as usize).cast::<u64>();
-                p.write_unaligned(p.read_unaligned().wrapping_add(delta));
-            }
-        }
+        // Map the image: PE headers + sections at their RVAs, then base relocations.
+        let (image, img, size) = map_pe(pe)?;
         // SAFETY: img/size describe the mapping just made.
         unsafe { attach_image(img, size)? };
 
