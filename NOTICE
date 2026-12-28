@@ -33,10 +33,6 @@ Included third-party material
   and windows-strings (MIT OR Apache-2.0, notices kept in the folder).
 - tools/macos/patches-wine12/ and tools/macos/patches-fex/: patches applied to
   Wine 12 (LGPL-2.1-or-later) and FEX-Emu (MIT) during ARM64 setup.
-- Selected graphics-layer components adapted from osx-box (Qilin's Metal 4
-  graphics layer), ported with explicit permission from its author to adapt
-  and include the code in this project. No game files, game code, or
-  decompiler notes were copied.
 
 Fetched at setup, not included
 ------------------------------
