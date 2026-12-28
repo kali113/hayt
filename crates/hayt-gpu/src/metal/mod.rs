@@ -57,12 +57,14 @@ use bridge::RegionArgs;
 use bridge::{
     Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, VmDetachArgs, VmRemapArgs,
 };
+#[cfg(any(windows, target_os = "macos"))]
+use bridge::{DisplayArgs, NewBufferArgs, ResidentArgs, WrapArgs};
 #[cfg(windows)]
-use bridge::{
-    DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
-};
+use bridge::{LayerArgs, PanelArgs, PresentArgs, SubmitArgs, WaitArgs};
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use bridge::TextureArgs;
 #[cfg(windows)]
-pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
+pub(crate) use bridge::{SamplerArgs, ViewArgs};
 pub(crate) use bridge::{DepthArgs, VertexInput, blend_word};
 #[cfg(windows)]
 pub(crate) use stream::{Handle, Stream};
@@ -149,7 +151,7 @@ pub(crate) fn metal() -> Option<&'static Metal> {
 
 /// What HDR10 output can show on the connected screens (`HAYT_HDR`,
 /// `crate::hdr`), or `None` without the Metal backend.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn hdr_display() -> Option<DisplayArgs> {
     let mut a = DisplayArgs::default();
     // SAFETY: the entry's struct.
@@ -415,7 +417,7 @@ pub(crate) struct RenderTargets {
     pub(crate) topology: u64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// Memory wrapped as a Metal buffer: its handle and GPU address.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wrapped {
@@ -423,7 +425,7 @@ pub(crate) struct Wrapped {
     pub(crate) gpu: u64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// A shared, untracked Metal buffer allocated for backing physical pages.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedBuffer {
@@ -432,7 +434,7 @@ pub(crate) struct SharedBuffer {
     pub(crate) cpu: usize,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// A texture or sampler: its handle and the resource id heap entries hold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Object {
@@ -440,7 +442,7 @@ pub(crate) struct Object {
     pub(crate) resource_id: u64,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
