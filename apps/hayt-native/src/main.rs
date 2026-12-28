@@ -19,6 +19,8 @@ mod crt_stdio;
 #[cfg(target_os = "macos")]
 mod crt_time;
 #[cfg(target_os = "macos")]
+mod msvcp_base;
+#[cfg(target_os = "macos")]
 mod vcruntime;
 
 #[derive(Parser)]
@@ -510,6 +512,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(crt_stdio::imports());
     imports.extend(crt_runtime::imports());
     imports.extend(vcruntime::imports());
+    imports.extend(msvcp_base::imports());
     imports
 }
 
