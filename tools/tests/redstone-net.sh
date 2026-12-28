@@ -1,0 +1,357 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# tools/metal/bridge/redstone-net.h without a graphics chip and without a file of AMD's: it reads a made-up folder, refuses every broken one without falling over it,
+# takes the right way for each chip and the right plan for each size, and puts the steps in the right order with the right textures. Stand-ins take the place of every
+# Metal object.
+set -eu
+here="$(cd "$(dirname "$0")/../../bridge/metal" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -r "$work"' EXIT
+cat > "$work/test.mm" <<'MM'
+#include "redstone-net.h"
+static int bad = 0, checked = 0;
+static void is(bool good, const std::string &what) { checked++; if (!good) { bad++; printf("not so: %s\n", what.c_str()); } }
+
+// What the stand-ins were told, one word each.
+static std::vector<std::string> told;
+static std::string all() { std::string s; for (const auto &t : told) s += (s.empty() ? "" : " ") + t; return s; }
+static void tell(const std::string &s) { told.push_back(s); }
+
+@interface Thing : NSObject
+@property(copy) NSString *label;
+@property(strong) id device;
+@property NSUInteger length, width, height;
+@property MTLPixelFormat pixelFormat;
+@property MTLTextureType textureType;
+@property MTLTextureUsage usage;
+@property MTLStorageMode storageMode;
+@property(getter=isFramebufferOnly) BOOL framebufferOnly;
+@property(strong) NSMutableData *data;
+@property NSUInteger threadExecutionWidth, maxTotalThreadsPerThreadgroup;
+@end
+@implementation Thing
+- (void *)contents { return self.data.mutableBytes; }
+@end
+static std::string name(id x) { const char *s = [(Thing *)x label].UTF8String; return s ? s : "?"; }
+static std::string shorter(std::string s) { return s.rfind("Redstone ", 0) == 0 ? s.substr(9) : s; }
+
+@interface Encoder : NSObject { @public NSString *program; id flags; bool quiet; int broken_check; }
+@property(copy) NSString *label;
+@end
+@implementation Encoder
+- (void)setComputePipelineState:(Thing *)p { program = p.label; if (!quiet) tell("[" + name(p)); }
+- (void)setBuffer:(Thing *)b offset:(NSUInteger)at atIndex:(NSUInteger)i { flags = b; if (!quiet) tell(rsnet::text("b%lu=%s+%lu", (unsigned long)i, shorter(name(b)).c_str(), (unsigned long)at)); }
+- (void)setBufferOffset:(NSUInteger)at atIndex:(NSUInteger)i { tell(rsnet::text("b%lu+%lu", (unsigned long)i, (unsigned long)at)); }
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i
+{
+    std::string s = rsnet::text("n%lu=", (unsigned long)i);
+    for (NSUInteger k = 0; k + 4 <= n && k < 24; k += 4) { uint32_t v; memcpy(&v, (const char *)p + k, 4); s += rsnet::text("%s%x", k ? "," : "", v); }
+    tell(s);
+}
+- (void)setTexture:(Thing *)t atIndex:(NSUInteger)i { tell(rsnet::text("t%lu=%s", (unsigned long)i, shorter(name(t)).c_str())); }
+- (void)setSamplerState:(Thing *)s atIndex:(NSUInteger)i { tell(rsnet::text("s%lu=%s", (unsigned long)i, name(s).c_str())); }
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t
+{
+    if (quiet) { if (!broken_check) memset([(Thing *)flags contents], 0, 128); return; }
+    tell(rsnet::text("%lux%lux%lu]", (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.depth)); (void)t;
+}
+- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { tell(rsnet::text("grid%lux%lu]", (unsigned long)g.width, (unsigned long)g.height)); (void)t; }
+- (void)dispatchThreadgroupsWithIndirectBuffer:(Thing *)b indirectBufferOffset:(NSUInteger)at threadsPerThreadgroup:(MTLSize)t { tell(rsnet::text("%s+%lu]", shorter(name(b)).c_str(), (unsigned long)at)); (void)t; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { tell(scope == (MTLBarrierScopeBuffers | MTLBarrierScopeTextures) ? "|" : "half-a-barrier"); }
+- (void)waitForFence:(id)f { tell("wait"); (void)f; }
+- (void)updateFence:(id)f { tell("signal"); (void)f; }
+- (void)endEncoding { if (!quiet) tell("end"); }
+- (void)fillBuffer:(Thing *)b range:(NSRange)r value:(uint8_t)v { if (r.length != b.length || v) tell("not-all-zero"); tell("zero:" + shorter(name(b))); }
+- (void)copyFromBuffer:(id)b sourceOffset:(NSUInteger)o sourceBytesPerRow:(NSUInteger)r sourceBytesPerImage:(NSUInteger)im sourceSize:(MTLSize)s toTexture:(Thing *)t destinationSlice:(NSUInteger)a destinationLevel:(NSUInteger)l destinationOrigin:(MTLOrigin)at
+{ (void)b; (void)o; (void)r; (void)a; (void)l; (void)at; if (s.width != t.width || s.height != t.height || im < r * s.height) tell("not-all-zero"); tell("zero:" + shorter(name(t))); }
+- (void)copyFromTexture:(Thing *)f sourceSlice:(NSUInteger)a sourceLevel:(NSUInteger)b sourceOrigin:(MTLOrigin)c sourceSize:(MTLSize)s toTexture:(Thing *)t destinationSlice:(NSUInteger)d destinationLevel:(NSUInteger)e destinationOrigin:(MTLOrigin)g
+{ (void)a; (void)b; (void)c; (void)s; (void)d; (void)e; (void)g; tell("copy:" + name(f) + ">" + shorter(name(t))); }
+@end
+
+@interface Commands : NSObject { @public bool quiet; int broken_check, fails; }
+@property(strong) id device, commandQueue;
+@property MTLCommandBufferStatus status;
+@property(readonly) NSError *error;
+@end
+@implementation Commands
+- (NSError *)error { return nil; }
+- (id)computeCommandEncoder { Encoder *e = [Encoder new]; e->quiet = quiet; e->broken_check = broken_check; if (!quiet) tell("begin"); return e; }
+- (id)blitCommandEncoder { Encoder *e = [Encoder new]; e->quiet = quiet; return e; }
+- (void)commit { self.status = fails ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted; }
+- (void)waitUntilCompleted {}
+@end
+@interface Queue : NSObject { @public bool quiet; }
+@property(strong) id device;
+@end
+
+// A chip of family `family`. Texts with the word BROKEN are not compiled, programs with narrow in their name run 16 wide.
+@interface Chip : NSObject { @public int family, broken_check, fails; NSMutableArray *sources; NSMutableSet *macros; }
+@end
+@interface Library : NSObject { @public NSString *text; id chip; }
+@end
+@implementation Queue
+- (id)commandBuffer { Commands *c = [Commands new]; Chip *chip = self.device; c.device = chip; c.commandQueue = self; c->quiet = quiet; c->broken_check = chip->broken_check; c->fails = chip->fails; return c; }
+@end
+@implementation Library
+- (id)newFunctionWithName:(NSString *)n { if (![text containsString:[NSString stringWithFormat:@"<%@>", n]]) return nil; Thing *f = [Thing new]; f.label = n; return f; }
+@end
+@implementation Chip
+- (BOOL)supportsFamily:(MTLGPUFamily)f { return f <= 1000 + family; }
+- (id)newLibraryWithSource:(NSString *)s options:(MTLCompileOptions *)o error:(NSError **)e
+{
+    @synchronized(self) { [sources addObject:[NSString stringWithFormat:@"%lx/%ld/%ld", (unsigned long)o.languageVersion, (long)o.mathMode, (long)o.mathFloatingPointFunctions]];
+        NSMutableArray *m = [NSMutableArray new]; for (NSString *k in [o.preprocessorMacros.allKeys sortedArrayUsingSelector:@selector(compare:)]) [m addObject:[NSString stringWithFormat:@"%@=%@", k, o.preprocessorMacros[k]]];
+        [macros addObject:[m componentsJoinedByString:@" "]]; }
+    if ([s containsString:@"BROKEN"]) { *e = [NSError errorWithDomain:@"test" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"no such word" }]; return nil; }
+    Library *l = [Library new]; l->text = s; l->chip = self; return l;
+}
+- (id)newComputePipelineStateWithFunction:(Thing *)f error:(NSError **)e { (void)e; Thing *p = [Thing new]; p.label = f.label; p.threadExecutionWidth = [f.label containsString:@"narrow"] ? 16 : 32; p.maxTotalThreadsPerThreadgroup = 1024; return p; }
+- (id)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o { Thing *b = [Thing new]; b.device = self; b.length = n; b.label = @"plain"; if (!(o & MTLResourceStorageModePrivate)) b.data = [NSMutableData dataWithLength:n]; return b; }
+- (id)newBufferWithBytes:(const void *)p length:(NSUInteger)n options:(MTLResourceOptions)o { Thing *b = [self newBufferWithLength:n options:o]; memcpy(b.contents, p, n); b.label = @"const"; return b; }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d { Thing *t = [Thing new]; t.device = self; t.width = d.width; t.height = d.height; t.pixelFormat = d.pixelFormat; t.textureType = d.textureType; t.usage = d.usage; t.storageMode = d.storageMode; return t; }
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d { Thing *s = [Thing new]; s.label = d.minFilter == MTLSamplerMinMagFilterLinear ? @"linear" : @"nearest"; return s; }
+- (id)newCommandQueue { Queue *q = [Queue new]; q.device = self; q->quiet = true; return q; }
+@end
+
+static NSString *folder;
+static NSString *sum_of(NSData *d) { unsigned char h[32]; CC_SHA256(d.bytes, CC_LONG(d.length), h); NSMutableString *s = [NSMutableString new]; for (int i = 0; i < 32; i++) [s appendFormat:@"%02x", h[i]]; return s; }
+static NSMutableDictionary *files;
+static void put(NSString *name, NSData *data) { [data writeToFile:[folder stringByAppendingPathComponent:name] atomically:NO]; files[name] = sum_of(data); }
+static void finish() { [[NSJSONSerialization dataWithJSONObject:@{ @"v": @1, @"made_by": @"test", @"files": files } options:0 error:nil] writeToFile:[folder stringByAppendingPathComponent:@"redstone.json"] atomically:NO]; }
+static NSData *words(NSString *s) { return [s dataUsingEncoding:NSUTF8StringEncoding]; }
+// Two sizes: the larger one has other groups and textures and no steps of ours.
+static NSString *const PLAN = @R"({"v":2,"sources":{"net":{"file":"net.metal","std":[3,1]},"deep":{"file":"deep.metal","std":[3,1]},"picture":{"file":"picture.metal","std":[3,1],"functions":"fast"}},
+ "displays":{"1920x1080":{"clean":[1280,720],SIZED},"2560x1440":{LARGER}}})";
+static NSString *const SIZED = @R"("buffers":{"scratch":1024,"lists":32},
+ "textures":{"motion_now":{"format":"RG16Float","size":[64,36]},"motion_before":{"format":"RG16Float","size":[64,36]},"splat":{"format":"RG32Uint","size":[64,36],"atomic":true}},
+ "constants":{"sizes":"0100000002000000"},
+ "frame":{"dilate":{"bytes":24,"start":"000000000000000007000000000000000000000000000000","fields":{"jitter_fix":0,"motion_scale":16}},"net":{"bytes":8,"start":"0500000009000000","fields":{"reset":4}}},
+ "swap":[["motion_now","motion_before"]],
+ "ways":{"m5":{"family":10,"check":["deep","deep_check"],"weights":"deep.bin","steps":[STEPS1]},"simd":{"family":9,"weights":"net.bin","steps":[STEPS2]},"simd32":{"family":7,"weights":"net.bin","steps":[STEPS3]}})";
+static NSString *steps(NSString *source)
+{
+    return [[NSString stringWithFormat:@"%@", @R"(
+ {"at":"1","source":"picture","kernel":"dilate","jitter":"dilate_jitter","groups":[80,45,1],"threads":[8,8,1],"bind":[["frame",0,"dilate"],["texture",0,"motion"],["texture",1,"motion_now"],["sampler",0,"nearest"]]},
+ {"at":"2","source":"picture","kernel":"carry","groups":[8,4,1],"threads":[8,8,1],"bind":[["buffer",0,"camera"],["texture",0,"motion_before"],["texture",1,"splat"]]},
+ {"at":"3","source":"NET","kernel":"layer_a","groups":[4,5,6],"threads":[32,1,1],"bind":[["buffer",0,"weights"],["buffer",1,"scratch"],["const",2,"sizes"]],"free":true},
+ {"at":"4","source":"NET","kernel":"layer_b","groups":[1,2,3],"threads":[128,1,1],"bind":[["buffer",0,"weights",256],["buffer",1,"scratch"],["const",2,"sizes"]]},
+ {"at":"5","source":"picture","kernel":"blend","groups":[240,135,1],"threads":[8,8,1],"bind":[["texture",0,"color_before"],["texture",1,"color"],["texture",7,"output"],["frame",1,"net"],["sampler",0,"color"]],"when":"first"},
+ {"at":"6","source":"picture","kernel":"own_begin","grid":[8,1,1],"threads":[8,1,1],"bind":[["buffer",0,"lists"]],"when":"history"},
+ {"at":"7","source":"picture","kernel":"own_narrow","any_width":true,"grid":[60,34,1],"threads":[8,8,1],"bind":[["texture",9,"depth_before_full"]],"when":"history","free":true},
+ {"at":"8","source":"picture","kernel":"own_end","indirect":["lists",12],"threads":[8,8,1],"bind":[["texture",7,"output"]],"when":"history"})"] stringByReplacingOccurrencesOfString:@"NET" withString:source];
+}
+static NSString *instead(NSString *s, NSString *a, NSString *b) { return [s stringByReplacingOccurrencesOfString:a withString:b]; }
+static NSString *sized() { return instead(instead(instead(SIZED, @"STEPS1", steps(@"deep")), @"STEPS2", steps(@"net")), @"STEPS3", steps(@"net")); }
+static NSString *whole()
+{
+    NSString *larger = instead(instead(instead(sized(), @"[64,36]", @"[85,48]"), @"[80,45,1]", @"[107,60,1]"), @"[240,135,1]", @"[320,180,1]");
+    return instead(instead(PLAN, @"SIZED", sized()), @"LARGER", larger);
+}
+static void make_folder(NSString *plan = nil)
+{
+    files = [NSMutableDictionary new];
+    put(@"plan.json", words(plan ?: whole()));
+    put(@"net.metal", words(@"<layer_a> <layer_b>"));
+    put(@"deep.metal", words(@"<layer_a> <layer_b> <deep_check>"));
+    put(@"picture.metal", words(@"<dilate> <dilate_jitter> <carry> <blend> <own_begin> <own_narrow> <own_end>"));
+    put(@"net.bin", [NSMutableData dataWithLength:512]);
+    put(@"deep.bin", [NSMutableData dataWithLength:512]);
+    finish();
+}
+static Chip *chip(int family) { Chip *c = [Chip new]; c->family = family; c->sources = [NSMutableArray new]; c->macros = [NSMutableSet new]; return c; }
+static char why[400];
+static const RSSize USUAL = { 1920, 1080, 1280, 720 };
+static RSNet *open(Chip *c, const char *way = nullptr, RSSize size = USUAL, MTLPixelFormat format = MTLPixelFormatBGRA8Unorm) { why[0] = 0; told.clear(); return rs_open((id<MTLDevice>)c, folder, format, size, way, why, sizeof why); }
+static void refused(const std::string &what, const char *words_of_it) { RSNet *n = open(chip(10)); is(!n && strstr(why, words_of_it), what + ", but: " + (n ? "taken" : why)); rs_close(n); }
+
+// Every value of a plan becomes something else, one after the other. None may be fallen over, and what is taken has to be whole. Both sizes are read each time: a value
+// that only one of them uses has to be found by that one.
+static int twisted = 0, taken = 0;
+static const RSSize BOTH[] = { { 1920, 1080, 1280, 720 }, { 2560, 1440, 1280, 720 } };
+static void twist(id root, id at, void (^set)(id));
+static void one(id root)
+{
+    NSData *d = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    bool both = true;
+    twisted++;
+    for (const RSSize &size : BOTH) {
+        rsnet::Plan p;
+        std::string wrong;
+        if (!rsnet::read_plan(d, size, p, wrong)) { both = false; if (wrong.empty()) is(false, "a refused plan says why"); continue; }
+        for (const auto &w : p.ways) for (const auto &s : w.second.steps) {
+            bool fine = s.run >= 0 && size_t(s.run) < w.second.programs.size() && s.jitter < int(w.second.programs.size()) && s.threads.width * s.threads.height * s.threads.depth <= 1024;
+            fine = fine && (s.how != rsnet::Indirect || s.lists_at + 12 <= p.buffers.at(s.lists - rsnet::OwnBuffers).bytes);
+            for (const auto &b : s.binds) fine = fine && b.slot < rsnet::SLOTS && (b.kind != rsnet::Buffer || b.which < p.buffers.size() + 2) && (b.kind != rsnet::Texture || b.which < p.textures.size() + 6) &&
+                (b.kind != rsnet::Const || b.which < p.consts.size()) && (b.kind != rsnet::Frame || b.which < p.frames.size());
+            for (const auto &f : p.frames) fine = fine && f.jitter_fix + 8 <= int(f.start.size()) && f.motion_scale + 8 <= int(f.start.size()) && f.reset + 4 <= int(f.start.size());
+            if (!fine) is(false, "a taken plan is whole");
+        }
+    }
+    taken += both;
+}
+static void twist(id root, id at, void (^set)(id))
+{
+    for (id other in @[ @"", @"x", @"../x", @(-1), @0, @3, @1e18, @0.5, @[], @{}, NSNull.null, @[ @1, @2 ], @[ @"a", @"b", @"c" ], @{ @"file": @1 } ]) { set(other); one(root); }
+    set(at);
+    if ([at isKindOfClass:NSMutableDictionary.class]) for (id k in [at allKeys]) {
+        id was = at[k];
+        [at removeObjectForKey:k]; one(root);
+        at[@"other"] = was; one(root); [at removeObjectForKey:@"other"];
+        at[k] = was;
+        twist(root, was, ^(id v) { at[k] = v; });
+    } else if ([at isKindOfClass:NSMutableArray.class]) for (NSUInteger i = 0; i < [at count]; i++) {
+        id was = at[i];
+        [at removeObjectAtIndex:i]; one(root); [at insertObject:was atIndex:i];
+        twist(root, was, ^(id v) { at[i] = v; });
+    }
+}
+
+static Thing *texture(Chip *c, MTLPixelFormat f, NSUInteger w, NSUInteger h, NSString *label)
+{
+    Thing *t = [c newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO]];
+    t.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; t.label = label; return t;
+}
+static bool has(const char *part) { return all().find(part) != std::string::npos; }
+static void has_not(const char *part, const char *what) { is(!has(part), std::string(what) + ": " + all()); }
+static void has_all(const char *part, const char *what) { is(has(part), std::string(what) + ": " + part + " is not in " + all()); }
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        (void)argc;
+        folder = @(argv[1]);
+        // (no env switch for sampling mode; linear is always enabled)
+
+        // The way each chip takes.
+        make_folder();
+        const struct { int family; const char *way; } chips[] = { { 7, "simd32" }, { 8, "simd32" }, { 9, "simd" }, { 10, "m5" }, { 11, "m5" } };
+        for (const auto &x : chips) { RSNet *n = open(chip(x.family)); is(n && !strcmp(rs_way(n), x.way), rsnet::text("family %d takes %s, not %s (%s)", x.family, x.way, rs_way(n), why)); rs_close(n); }
+        { RSNet *n = open(chip(6)); is(!n && why[0], "an older chip is refused"); }
+        { Chip *c = chip(10); c->broken_check = 1; RSNet *n = open(c); is(n && !strcmp(rs_way(n), "simd"), "registers in another order: the next way"); rs_close(n); }
+        { Chip *c = chip(10); c->broken_check = 1; RSNet *n = open(c, "m5"); is(!n && strstr(why, "registers"), "that way and no other was asked for"); }
+        { RSNet *n = open(chip(10), "simd32"); is(n && !strcmp(rs_way(n), "simd32"), "a way that is asked for"); rs_close(n); }
+        { RSNet *n = open(chip(9), "m5"); is(!n && why[0], "a way this chip cannot take"); n = open(chip(9), "none"); is(!n && strstr(why, "none"), "a way there is not"); }
+        { Chip *c = chip(9); c->fails = 1; RSNet *n = open(c); is(!n && strstr(why, "graphics chip"), "the chip fails while the memory is prepared"); }
+        { Chip *c = chip(9); RSNet *n = open(c); NSArray *s = [c->sources sortedArrayUsingSelector:@selector(compare:)];
+          is(s.count == 2 && [s[0] isEqual:[NSString stringWithFormat:@"30001/%ld/%ld", (long)MTLMathModeSafe, (long)std::min(MTLMathFloatingPointFunctionsFast, MTLMathFloatingPointFunctionsPrecise)]] && ![s[0] isEqual:s[1]], "each source with its own language and functions, and only those of the way");
+          for (const char *z : { "zero:scratch", "zero:lists", "zero:motion_now", "zero:motion_before", "zero:splat" }) has_all(z, "memory begins with 0");
+          has_not("not-all-zero", "all of it"); rs_close(n); }
+
+        // Broken folders.
+        put(@"deep.metal", words(@"BROKEN")); finish();
+        { RSNet *n = open(chip(10)); is(n && !strcmp(rs_way(n), "simd"), "a text that is not compiled: the next way"); rs_close(n); }
+        put(@"net.metal", words(@"<layer_a>")); finish();
+        refused("a program is missing in both ways", "layer_b");
+        make_folder(); [words(@"<layer_a> <layer_b> ") writeToFile:[folder stringByAppendingPathComponent:@"deep.metal"] atomically:NO]; [words(@"") writeToFile:[folder stringByAppendingPathComponent:@"net.metal"] atomically:NO];
+        refused("a file was changed", "deep.metal is not the file");
+        make_folder(); [words([whole() stringByAppendingString:@" "]) writeToFile:[folder stringByAppendingPathComponent:@"plan.json"] atomically:NO];
+        refused("the plan was changed", "plan.json is not the file");
+        make_folder(); [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingPathComponent:@"net.bin"] error:nil]; [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingPathComponent:@"deep.bin"] error:nil];
+        refused("the weights are gone", "net.bin is not there");
+        make_folder(); put(@"net.bin", [NSMutableData dataWithLength:200]); put(@"deep.bin", [NSMutableData dataWithLength:200]); finish();
+        refused("the weights are too short", "beyond the weights");
+        make_folder(); [files removeObjectForKey:@"plan.json"]; finish();
+        refused("a file without a sum", "no sum");
+        make_folder(); [words(@"{\"v\":1,") writeToFile:[folder stringByAppendingPathComponent:@"redstone.json"] atomically:NO];
+        refused("half a redstone.json", "redstone.json");
+        [NSFileManager.defaultManager removeItemAtPath:[folder stringByAppendingPathComponent:@"redstone.json"] error:nil];
+        refused("no redstone.json", "redstone.json");
+        const struct { NSString *from, *to; const char *says; } wrongs[] = {
+            { @"\"v\":2", @"\"v\":1", "version" }, { @"\"displays\"", @"\"display\"", "displays" }, { @"\"1920x1080\"", @"\"1920x1088\"", "no pictures of 1920x1080" }, { @"[1280,720]", @"[1280]", "clean" }, { @"\"file\":\"net.metal\"", @"\"file\":\"../net.metal\"", "out of the folder" }, { @"[80,45,1]", @"[80,45,0]", "step 1" }, { @"[128,1,1]", @"[128,16,1]", "too many threads" },
+            { @"\"weights\",256", @"\"weights\",128", "wrong offset" }, { @"[\"lists\",12]", @"[\"lists\",24]", "its size is nowhere" }, { @"\"motion_before\"],[\"texture\",1,\"splat\"", @"\"nowhere\"],[\"texture\",1,\"splat\"", "no texture nowhere" },
+            { @"[\"texture\",1,\"color\"]", @"[\"texture\",0,\"color\"]", "slot 0 twice" }, { @"\"reset\":4", @"\"reset\":6", "field reset" }, { @"\"reset\":4", @"\"resett\":4", "field resett" }, { @"\"first\"", @"\"never\"", "unknown when" },
+            { @"RG32Uint", @"R64Uint", "format" }, { @"\"scratch\":1024", @"\"scratch\":999999999", "size" }, { @"\"swap\":[[\"motion_now\",\"motion_before\"]]", @"\"swap\":[[\"motion_now\",\"splat\"]]", "differ" }, { @"\"scratch\":1024", @"\"camera\":1024", "taken" },
+            { @"\"std\":[3,1]", @"\"std\":[9,1]", "std" } };
+        for (const auto &w : wrongs) { NSString *plan = [whole() stringByReplacingOccurrencesOfString:w.from withString:w.to]; is(![plan isEqual:whole()], std::string("the test changes the plan: ") + w.says); make_folder(plan); refused(std::string("a plan with ") + w.to.UTF8String, w.says); }
+        id root = [NSJSONSerialization JSONObjectWithData:words(whole()) options:NSJSONReadingMutableContainers error:nil];
+        for (id k in [root allKeys]) { id was = root[k]; twist(root, was, ^(id v) { root[k] = v; }); }
+        for (NSUInteger n = 0; n < whole().length; n += 7) { rsnet::Plan p; std::string wrong; is(!rsnet::read_plan([words(whole()) subdataWithRange:NSMakeRange(0, n)], USUAL, p, wrong) && !wrong.empty(), "a plan that ends early"); }
+        is(twisted > 5000 && taken < twisted / 5, rsnet::text("%d twisted plans, %d taken", twisted, taken));
+
+        // Every size has a plan of its own, the texts learn it, and what the plan does not have is refused with a sentence.
+        make_folder();
+        { Chip *c = chip(9); RSNet *n = open(c); is(c->macros.count == 1 && [c->macros containsObject:@"RS_H=1080 RS_RH=720 RS_RW=1280 RS_W=1920"], rsnet::text("the texts are told the size: %s", [c->macros.allObjects componentsJoinedByString:@"; "].UTF8String)); is(rs_own_last(n), "our last step at the usual size"); rs_close(n); }
+        { Chip *c = chip(9); RSNet *n = open(c, nullptr, { 2560, 1440, 1472, 828 }, MTLPixelFormatRGBA16Float); is(n && [c->macros containsObject:@"RS_H=1440 RS_PQ=1 RS_RH=828 RS_RW=1472 RS_W=2560"], "a larger size with PQ codes"); is(n && !rs_own_last(n) && n->textures[rsnet::OwnTextures].width == 85, "its own textures and none of our steps"); rs_close(n); }
+        { RSNet *n = open(chip(9), nullptr, { 1920, 1080, 1472, 828 }); is(n && !rs_own_last(n), "rendered at another size: none of our steps either"); rs_close(n); }
+        const struct { RSSize size; const char *says; } sizes[] = { { { 3840, 2160, 1280, 720 }, "no pictures of 3840x2160" }, { { 1920, 1080, 1921, 1080 }, "out of 1921x1080" }, { { 1920, 1080, 1280, 1081 }, "out of 1280x1081" }, { { 1920, 1080, 639, 360 }, "out of 639x360" }, { { 1920, 1080, 640, 359 }, "out of 640x359" }, { { 0, 0, 0, 0 }, "no pictures of 0x0" } };
+        for (const auto &x : sizes) { RSNet *n = open(chip(10), nullptr, x.size); is(!n && strstr(why, x.says), std::string("a size there is not: ") + x.says + ", but: " + (n ? "taken" : why)); rs_close(n); }
+        for (const RSSize x : { RSSize{ 1920, 1080, 640, 360 }, RSSize{ 1920, 1080, 1920, 1080 } }) { RSNet *n = open(chip(10), nullptr, x); is(n, "a third and all of it"); rs_close(n); }
+
+        // The steps of a few pictures in a row.
+        make_folder();
+        Chip *c = chip(9);
+        RSNet *net = open(c);
+        is(net, why);
+        if (!net) return 1;
+        Queue *queue = [Queue new]; queue.device = c;
+        Thing *a = texture(c, MTLPixelFormatBGRA8Unorm, 1920, 1080, @"A"), *b = texture(c, MTLPixelFormatBGRA8Unorm, 1920, 1080, @"B"), *out = texture(c, MTLPixelFormatBGRA8Unorm, 1920, 1080, @"out");
+        Thing *d = texture(c, MTLPixelFormatR32Float, 1280, 720, @"d"), *before = texture(c, MTLPixelFormatR32Float, 1280, 720, @"d-before"), *m = texture(c, MTLPixelFormatRG16Float, 1280, 720, @"m");
+        Thing *camera = [c newBufferWithLength:208 options:MTLResourceStorageModeShared], *fence = [Thing new]; camera.label = @"cam"; fence.device = c;
+        RSInput in = {}; RSFrame f = rs_frame();
+        const auto go = [&](int want, const char *what) { told.clear(); Commands *cb = [queue commandBuffer]; const int got = rs_encode(net, (id<MTLCommandBuffer>)cb, &in, &f, why, sizeof why); is(got == want, rsnet::text("%s: %d, not %d (%s)", what, got, want, got < 0 ? why : "")); if (got >= 0) [cb commit]; };
+        in.color = (id<MTLTexture>)a; in.depth = (id<MTLTexture>)d; in.motion = (id<MTLTexture>)m; in.output = (id<MTLTexture>)out; in.camera = (id<MTLBuffer>)camera; in.fence = (id<MTLFence>)fence;
+        in.prelude = ^(id<MTLComputeCommandEncoder> e) { (void)e; tell("prelude"); };
+        go(0, "the first picture begins a history");
+        has_all("begin wait prelude | [dilate n0=0,0,7,0,3f800000,3f800000 t0=m t1=motion_now s0=nearest 80x45x1] [carry b0=cam+0 t0=motion_before t1=splat 8x4x1] [layer_a b0=weights+0 b1=scratch+0 b2=const+0 4x5x6]", "the first steps");
+        has_all("[layer_b b0+256 1x2x3] [blend", "only what changes is said again");
+        has_all("t1=A t7=out n1=5,1 s0=linear 240x135x1] signal end wait copy:A>last color signal end", "AMD's last step, a reset and a copy of the color");
+        has_not("[own", "no step of ours without a history");
+        in.color = (id<MTLTexture>)b; in.depth_before = (id<MTLTexture>)before;
+        go(1, "the second one");
+        has_all("t1=motion_before", "motion of the picture before is the one before now, without a copy");
+        has_all("[own_begin b0=lists+0 grid8x1] [own_narrow t9=d-before grid60x34] | [own_end t7=out lists+12] signal end wait copy:B>last color", "our last step with its own barriers");
+        has_not("[blend", "in place of AMD's");
+        in.color_before = (id<MTLTexture>)b; in.color = (id<MTLTexture>)a; in.depth_before = nil;
+        go(1, "without the depth before");
+        has_all("t0=B t1=A t7=out n1=5,0", "AMD's last step with the color before that is handed over"); has_not("copy:", "no copy then"); has_not("[own", "none of ours");
+        in.color_before = nil; go(0, "the color before is missing, and there is no copy");
+        go(1, "now there is one"); has_all("t0=last color", "that copy");
+        f.reset = true; in.depth_before = (id<MTLTexture>)before; go(0, "a cut"); has_not("[own", "a cut has no step of ours"); f.reset = false;
+        f.frame = 7; go(1, "counted pictures"); f.frame = 8; go(1, "the next one"); f.frame = 10; go(0, "one was left out"); f.frame = 0;
+        f.cancel_jitter = true; f.jitter[0] = 0.5f; go(1, "jitter"); has_all("[dilate_jitter n0=bf000000,0,7", "the jitter between two pictures, taken out"); f.cancel_jitter = false; f.jitter[0] = 0;
+        in.camera = nil; in.depth_before = nil; go(1, "no camera buffer"); has_all("[carry n0=3f800000,0,0,0,0,3f800000", "the camera from its own numbers");
+
+        // What is refused changes nothing.
+        in.camera = (id<MTLBuffer>)camera;
+        const unsigned history = net->history; id now = net->textures[rsnet::OwnTextures];
+        const auto no = [&](const char *what) { go(-1, what); is(told.empty() && net->history == history && net->textures[rsnet::OwnTextures] == now && why[0], std::string(what) + " leaves everything as it was"); };
+        in.output = in.color; no("output is the color"); in.output = (id<MTLTexture>)out;
+        Thing *small = texture(c, MTLPixelFormatR32Float, 640, 360, @"small"); in.depth = (id<MTLTexture>)small; no("a small depth"); in.depth = (id<MTLTexture>)d;
+        in.depth_before = (id<MTLTexture>)d; no("the depth twice"); in.depth_before = nil;
+        camera.length = 100; no("a short camera"); camera.length = 144; in.depth_before = (id<MTLTexture>)before; no("too short for our step"); camera.length = 208; in.depth_before = nil;
+        f.motion_scale[0] = 0; no("no scale"); f.motion_scale[0] = NAN; no("a scale that is no number"); f.motion_scale[0] = 1; f.jitter[1] = INFINITY; no("jitter without end"); f.jitter[1] = 0;
+        in.camera = nil; f.up[1] = 3; no("a bent camera"); f.up[1] = 1; f.near_plane = 0; no("no near plane"); f.near_plane = 0.1f; in.camera = (id<MTLBuffer>)camera;
+        { Queue *other = [Queue new]; other.device = c; Queue *was = queue; queue = other; no("another queue"); queue = was; }
+        { told.clear(); Commands *cb = [queue commandBuffer]; cb.status = MTLCommandBufferStatusCommitted; is(rs_encode(net, (id<MTLCommandBuffer>)cb, &in, &f, why, sizeof why) == -1 && told.empty(), "a command buffer that is on its way"); }
+        go(1, "and it goes on as before");
+        rs_close(net);
+        // Linear sampling is always enabled (no env switch).
+
+        // A larger size: its own groups, and the depth of the last picture changes nothing, for there is no last step of ours.
+        net = open(c, nullptr, { 2560, 1440, 1280, 720 }); is(net, why); queue = [Queue new]; queue.device = c;
+        if (net) {
+            Thing *l = texture(c, MTLPixelFormatBGRA8Unorm, 2560, 1440, @"L"), *k = texture(c, MTLPixelFormatBGRA8Unorm, 2560, 1440, @"K"), *o = texture(c, MTLPixelFormatBGRA8Unorm, 2560, 1440, @"large");
+            in.color = (id<MTLTexture>)l; in.color_before = nil; in.depth_before = nil; go(-1, "the output is still a small one"); in.output = (id<MTLTexture>)o;
+            go(0, "the first large picture"); has_all("s0=nearest 107x60x1]", "groups of this size"); has_all("320x180x1]", "and AMD's last step");
+            in.color = (id<MTLTexture>)k; in.color_before = (id<MTLTexture>)l; in.depth_before = (id<MTLTexture>)before; go(1, "the second one with the depth before");
+            has_all("[blend", "AMD's last step all the same"); has_not("[own", "none of ours at this size");
+        }
+        rs_close(net);
+
+        // The camera's numbers: there and back again is nothing, and a step sideways moves what is near.
+        RSFrame x = rs_frame(), y = rs_frame();
+        const float turn = 0.1f; y.right[0] = cosf(turn); y.right[2] = -sinf(turn); y.forward[0] = sinf(turn); y.forward[2] = cosf(turn); y.position[0] = 0.5f;
+        float there[16], back[16], both[16];
+        is(rsnet::carry(there, &x, &y, 16 / 9.0) && rsnet::carry(back, &y, &x, 16 / 9.0), "two cameras");
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { both[4 * i + j] = 0; for (int k = 0; k < 4; k++) both[4 * i + j] += back[4 * k + j] * there[4 * i + k]; }
+        for (int i = 0; i < 16; i++) is(fabsf(both[i] / both[15] - (i % 5 == 0)) < 1e-4f, rsnet::text("there and back: %d is %f", i, both[i] / both[15]));
+        y = rs_frame(); y.position[0] = 1; rsnet::carry(there, &x, &y, 1);
+        is(fabsf(there[8] + 1 / tanf(0.5f * x.fov_y) / 0.1f) < 1e-3f && there[0] == 1 && there[15] == 1, rsnet::text("a step to the right: %f", there[8]));
+        printf(bad ? "redstone-net: %d of %d wrong\n" : "redstone-net: ok (%2$d checks, %3$d twisted plans)\n", bad, checked, twisted);
+    }
+    return bad != 0;
+}
+MM
+/usr/bin/clang++ -arch arm64 -std=c++20 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-format -I"$here" "$work/test.mm" -framework Foundation -framework Metal -o "$work/test"
+mkdir "$work/folder"
+"$work/test" "$work/folder" 2> "$work/said" || { head -40 "$work/said"; exit 1; }
