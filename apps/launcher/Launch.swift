@@ -153,10 +153,10 @@ let world = [
 ]
 // Empirically checked visual polish levers (M4 Max 1440p RT, MetalFX Balanced, FG=1).
 let visualPolish = [
-    Option("HAIR_BLUR", "Hair blur strength", "0.35:Light (35%)|0.5:Medium (50%)|0:Off",
-           "Reduces the post-upscale blur over hair, brows, and lashes so faces stay sharper. M4 Max 1440p RT FG at 35%: ~0 ms GPU impact, 0 hitches."),
+    Option("HAIR_BLUR", "Hair blur strength", "0.35:Light (35%)|0.5:Medium (50%)|1:Full (the game's own)|0:Off",
+           "Reduces the post-upscale blur over hair, brows, and lashes so faces stay sharper. Default 35%. M4 Max 1440p RT FG at 35%: ~0 ms GPU impact, 0 hitches."),
     Option("METALFX_UNCOVERED", "Disocclusion shimmer calm", "1:On|0:Off",
-           "Gently calms noise revealed behind moving objects on the Metal 4 path. M4 Max 1440p RT FG: ~0 ms GPU impact, 0 hitches.")
+           "Gently calms noise revealed behind moving objects on the Metal 4 path. On by default. M4 Max 1440p RT FG: ~0 ms GPU impact, 0 hitches.")
 ]
 // Pro fidelity switches (also enabled by the Series X Pro RT profiles).
 let proGraphics = [
