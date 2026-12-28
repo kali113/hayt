@@ -520,7 +520,35 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(group6_base::imports());
     imports.extend(libhttpclient::imports());
     imports.extend(group6_audio_misc::imports());
+    imports.push(hayt_rt::Import {
+        name: "GetProcAddress",
+        binding: hayt_rt::Binding::Typed(w32_get_proc_address as *const std::ffi::c_void, "ii>i"),
+    });
     imports
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn w32_get_proc_address(
+    _hmod: *mut std::ffi::c_void,
+    name: *const core::ffi::c_char,
+) -> *const std::ffi::c_void {
+    if name.is_null() || (name as usize) <= 0xffff {
+        return core::ptr::null();
+    }
+    let sym = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    static MAP: std::sync::OnceLock<std::collections::HashMap<String, usize>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for imp in native_imports() {
+            if let hayt_rt::Binding::Typed(ptr, _) = imp.binding {
+                m.insert(imp.name.to_string(), ptr as usize);
+            }
+        }
+        m
+    });
+    map.get(sym.as_ref())
+        .map_or(core::ptr::null(), |&p| p as *const std::ffi::c_void)
 }
 
 fn cmd_check_imports(pe_path: &Path) -> Result<()> {

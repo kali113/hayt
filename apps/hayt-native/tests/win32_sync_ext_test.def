@@ -1,0 +1,13 @@
+LIBRARY sync_ext_imports
+EXPORTS
+    CreateEventA
+    SetEvent
+    ResetEvent
+    WaitForSingleObject
+    WaitForMultipleObjects
+    CloseHandle
+    GetProcAddress
+    CreateFileW
+    SetFileTime
+    GetFileTime
+    DeleteFileW

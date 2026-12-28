@@ -948,6 +948,22 @@ pub unsafe extern "C" fn SetEvent(h_event: *mut c_void) -> i32 {
     1
 }
 
+#[unsafe(export_name = "ResetEvent")]
+pub unsafe extern "C" fn ResetEvent(h_event: *mut c_void) -> i32 {
+    let ev = {
+        let table = handles().lock().unwrap_or_else(|e| e.into_inner());
+        match table.get(&(h_event as usize)) {
+            Some(HandleObj::Event(ev)) => Some(Arc::clone(ev)),
+            _ => None,
+        }
+    };
+    let Some(ev) = ev else {
+        return 0;
+    };
+    ev.reset();
+    1
+}
+
 #[unsafe(export_name = "WaitForSingleObject")]
 pub unsafe extern "C" fn WaitForSingleObject(h_handle: *mut c_void, milliseconds: u32) -> u32 {
     let ev = {

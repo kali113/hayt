@@ -502,6 +502,83 @@ extern "C" fn w32_wait_for_single_object(h: *mut c_void, ms: u32) -> u32 {
     w32_wait_for_single_object_ex(h, ms, 0)
 }
 
+extern "C" fn w32_wait_for_multiple_objects(
+    count: u32,
+    handles: *const *mut c_void,
+    wait_all: i32,
+    ms: u32,
+) -> u32 {
+    if count == 0 || handles.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0xFFFF_FFFF;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(handles, count as usize) };
+    let deadline = if ms == u32::MAX {
+        None
+    } else {
+        Some(Instant::now() + std::time::Duration::from_millis(u64::from(ms)))
+    };
+    if wait_all != 0 {
+        for &h in slice {
+            let rem = match deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()).as_millis() as u32,
+                None => u32::MAX,
+            };
+            let r = w32_wait_for_single_object_ex(h, rem, 0);
+            if r != 0 {
+                return r;
+            }
+        }
+        return 0;
+    }
+    loop {
+        for (i, &h) in slice.iter().enumerate() {
+            if w32_wait_for_single_object_ex(h, 0, 0) == 0 {
+                return i as u32;
+            }
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return 0x102; // WAIT_TIMEOUT
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+extern "C" fn w32_set_file_time(
+    h: *mut c_void,
+    _c: *const WinFileTime,
+    a: *const WinFileTime,
+    w: *const WinFileTime,
+) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct Timespec { tv_sec: i64, tv_nsec: i64 }
+    const UTIME_OMIT: i64 = -2;
+    unsafe extern "C" {
+        fn futimens(fd: i32, times: *const Timespec) -> i32;
+    }
+    let entry = get_handle(h);
+    let Some(CoreHandle::File(fm)) = entry.as_deref() else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let to_ts = |p: *const WinFileTime| -> Timespec {
+        if p.is_null() {
+            return Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT };
+        }
+        let raw = unsafe { *p };
+        let t100 = ((raw.high as u64) << 32 | raw.low as u64) as i64 - FILETIME_EPOCH_DIFF_100NS;
+        let secs = t100.div_euclid(10_000_000);
+        let nsec = t100.rem_euclid(10_000_000) * 100;
+        Timespec { tv_sec: secs, tv_nsec: nsec }
+    };
+    let times = [to_ts(a), to_ts(w)];
+    let f = fm.lock().unwrap_or_else(|e| e.into_inner());
+    i32::from(unsafe { futimens(f.as_raw_fd(), times.as_ptr()) } == 0)
+}
+
 extern "C" fn w32_create_thread(
     _sa: *const c_void,
     _stack_size: usize,
@@ -1062,6 +1139,9 @@ pub fn imports() -> Vec<Import> {
         // Re-exports from `hayt_platform::win32` (replacing CloseHandle/WaitForSingleObject with tag-aware wrappers)
         Import { name: "GetCurrentProcess", binding: Binding::Typed(hayt_platform::win32::GetCurrentProcess as *const c_void, ">i") },
         Import { name: "SetEvent", binding: Binding::Typed(hayt_platform::win32::SetEvent as *const c_void, "i>w") },
+        Import { name: "ResetEvent", binding: Binding::Typed(hayt_platform::win32::ResetEvent as *const c_void, "i>w") },
+        Import { name: "WaitForMultipleObjects", binding: Binding::Typed(w32_wait_for_multiple_objects as *const c_void, "iiii>w") },
+        Import { name: "SetFileTime", binding: Binding::Typed(w32_set_file_time as *const c_void, "iiii>w") },
         Import { name: "GlobalMemoryStatusEx", binding: Binding::Typed(hayt_platform::win32::GlobalMemoryStatusEx as *const c_void, "i>w") },
         Import { name: "WakeByAddressAll", binding: Binding::Typed(hayt_platform::win32::WakeByAddressAll as *const c_void, "i>v") },
         // Tag-aware handle overrides
