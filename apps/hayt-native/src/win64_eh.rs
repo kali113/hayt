@@ -236,11 +236,10 @@ extern "C" fn rtl_virtual_unwind(
 }
 
 extern "C" fn lookup_rf(pc: u64, base_out: *mut u64) -> *const RuntimeFunction {
-    let base = hayt_rt::image_base();
-    if base == 0 || pc < base as u64 {
+    let Some(base) = hayt_rt::image_containing(pc) else {
         if !base_out.is_null() { unsafe { base_out.write(0) }; }
         return core::ptr::null();
-    }
+    };
     let img = base as *const u8;
     if unsafe { (img as *const u16).read_unaligned() } != 0x5A4D {
         return core::ptr::null();
@@ -293,6 +292,7 @@ extern "C" fn rtl_unwind_ex(
         | if target_frame == 0 { EXCEPTION_EXIT_UNWIND } else { 0 };
     unsafe { write_ctx_gpr(ctx, 0, return_val) };
 
+    let mut matched = false;
     for _ in 0..256 {
         let pc = unsafe { (ctx.add(CTX_RIP) as *const u64).read_unaligned() };
         let mut base = 0u64;
@@ -324,8 +324,19 @@ extern "C" fn rtl_unwind_ex(
             );
         }
         if target_frame != 0 && est == target_frame {
+            matched = true;
             break;
         }
+    }
+    if matched && target_ip != 0 {
+        let mut gprs = [0u64; 16];
+        for (i, slot) in gprs.iter_mut().enumerate() {
+            *slot = unsafe { read_ctx_gpr(ctx, i) };
+        }
+        gprs[0] = return_val;
+        gprs[4] = target_frame;
+        let rc = hayt_rt::resume_guest(target_ip, &gprs);
+        std::process::exit(rc as i32);
     }
 }
 
@@ -371,6 +382,7 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
         (ctx.as_mut_ptr().add(CTX_RIP) as *mut u64).write_unaligned(ret_ip);
     }
 
+    let mut matched = false;
     for _ in 0..256 {
         let pc = unsafe { (ctx.as_ptr().add(CTX_RIP) as *const u64).read_unaligned() };
         let mut base = 0u64;
@@ -395,11 +407,14 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
                 scope_index: 0,
                 fill0: 0,
             };
+            let hd_magic = unsafe { (hdata as *const u32).read_unaligned() };
+            eprintln!("hayt-native: RaiseException CALL handler={handler:#x} base={base:#x} est={est:#x} pc={pc:#x} hd_magic={hd_magic:#x} ei={:?}", &rec.exception_information[..4]);
             let (disp, _) = hayt_rt::call_guest(
                 handler,
                 &[(&raw mut rec) as u64, est, ctx.as_mut_ptr() as u64, (&raw mut dc) as u64],
                 0,
             );
+            eprintln!("hayt-native: RaiseException -> disp={}", disp as i32);
             if disp as i32 == 0 {
                 // ExceptionContinueExecution
                 c.r[reg::RSP] = c.r[reg::RSP].wrapping_add(8);

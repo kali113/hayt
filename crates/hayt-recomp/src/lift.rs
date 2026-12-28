@@ -1774,6 +1774,24 @@ impl L<'_> {
                     self.emit(&format!("{d} = {s};"));
                 }
             }
+            M::Movhps | M::Movhpd => {
+                if i.op0_kind() == OpKind::Memory {
+                    let (a, s) = (self.addr(i)?, Self::xreg(i, 1)?);
+                    self.emit(&format!("st64({a}, {s}.q[1]);"));
+                } else {
+                    let (d, a) = (Self::xreg(i, 0)?, self.addr(i)?);
+                    self.emit(&format!("{d}.q[1] = ld64({a});"));
+                }
+            }
+            M::Movlps | M::Movlpd => {
+                if i.op0_kind() == OpKind::Memory {
+                    let (a, s) = (self.addr(i)?, Self::xreg(i, 1)?);
+                    self.emit(&format!("st64({a}, {s}.q[0]);"));
+                } else {
+                    let (d, a) = (Self::xreg(i, 0)?, self.addr(i)?);
+                    self.emit(&format!("{d}.q[0] = ld64({a});"));
+                }
+            }
             M::Movd | M::Movq if i.op0_register().is_xmm() || i.op1_register().is_xmm() => {
                 let to_xmm = i.op0_kind() == OpKind::Register && i.op0_register().is_xmm();
                 let bits = if m == M::Movd { 32 } else { 64 };

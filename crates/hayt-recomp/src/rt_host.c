@@ -431,6 +431,18 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
   return c.r[0];
 }
 
+u64 rt_resume_guest(u64 target, const u64 *gprs) {
+  thread_defaults();
+  Cpu c; memset(&c, 0, sizeof c);
+  c.gs_base = (u64)tl_gs;
+  for (u32 i = 0; i < 16; i++) c.r[i] = gprs[i];
+  Cpu *saved = rt_cur, *saved_run = rt_run;
+  rt_cur = 0; rt_run = &c;
+  rt_dispatch(&c, target);
+  rt_cur = saved; rt_run = saved_run;
+  return c.r[0];
+}
+
 /* ---- CPUID, XGETBV, RDTSC: the console's CPU ----
  * The Xbox Series X is a custom Zen 2 part (8 cores, 16 threads, 3.8 GHz, AVX2/FMA/BMI2/AES/PCLMUL/SHA/ADX, no
  * AVX-512; the GDK reference confirms AVX2, BMI and FMA and no AVX-512). What victory-hle reports (IsProcessorFeaturePresent: SSE..SSE4.2, RDTSC, NX, CX16, XSAVE, RDRAND) is a

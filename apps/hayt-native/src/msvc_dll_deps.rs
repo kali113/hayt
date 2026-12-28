@@ -478,8 +478,7 @@ extern "C" fn dep_get_module_handle_ex_w(flags: u32, name: *const u16, out: *mut
     unsafe { hayt_platform::win32::GetModuleHandleExW(flags, name, out) }
 }
 extern "C" fn dep_rtl_pc_to_file_header(pc: u64, base_out: *mut u64) -> u64 {
-    let b = hayt_rt::image_base() as u64;
-    let ret = if b != 0 && pc >= b { b } else { 0 };
+    let ret = hayt_rt::image_containing(pc).unwrap_or(0) as u64;
     if !base_out.is_null() { unsafe { base_out.write(ret) }; }
     ret
 }

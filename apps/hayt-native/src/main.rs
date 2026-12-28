@@ -23,6 +23,8 @@ mod crt_time;
 #[cfg(target_os = "macos")]
 mod dll_loader;
 #[cfg(target_os = "macos")]
+mod final_18;
+#[cfg(target_os = "macos")]
 mod final_real;
 #[cfg(target_os = "macos")]
 mod group6_base;
@@ -560,6 +562,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(msvc_dll_deps::imports());
     imports.extend(win64_eh::imports());
     imports.extend(cpp_runtime_ext::imports());
+    imports.extend(final_18::imports());
     imports.push(hayt_rt::Import {
         name: "GetProcAddress",
         binding: hayt_rt::Binding::Typed(w32_get_proc_address as *const std::ffi::c_void, "ii>i"),
@@ -769,6 +772,7 @@ fn cmd_run(
     };
     host.init_thread();
     host.set_fallback(missing_import_trap_extern);
+    host.init_dlls();
 
     let (rax, _rdx) = if let Some(name) = export {
         host.call_ex(name, args, 0)

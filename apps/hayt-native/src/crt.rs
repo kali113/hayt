@@ -580,6 +580,17 @@ extern "C" fn crt_set_errno(val: i32) -> i32 {
     0
 }
 extern "C" fn crt_abort() -> ! {
+    eprintln!("hayt-native: GUEST crt_abort()");
+    #[cfg(target_os = "macos")]
+    unsafe {
+        unsafe extern "C" {
+            fn backtrace(array: *mut *mut c_void, size: i32) -> i32;
+            fn backtrace_symbols_fd(array: *const *mut c_void, size: i32, fd: i32);
+        }
+        let mut frames = [core::ptr::null_mut::<c_void>(); 24];
+        let n = backtrace(frames.as_mut_ptr(), frames.len() as i32);
+        backtrace_symbols_fd(frames.as_ptr(), n, 2);
+    }
     std::process::abort()
 }
 

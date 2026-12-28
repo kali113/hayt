@@ -415,7 +415,7 @@ extern "C" fn w32_release_mutex(h: *mut c_void) -> i32 {
     1
 }
 
-extern "C" fn w32_create_semaphore_w(_sa: *const c_void, initial: i32, _max: i32, _name: *const u16) -> *mut c_void {
+pub(crate) extern "C" fn w32_create_semaphore_w(_sa: *const c_void, initial: i32, _max: i32, _name: *const u16) -> *mut c_void {
     insert_handle(CoreHandle::Semaphore(Arc::new((Mutex::new(initial.max(0)), Condvar::new()))))
 }
 

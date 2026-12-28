@@ -231,6 +231,7 @@ extern "C" fn vc_purecall() -> ! {
 }
 
 extern "C" fn vc_std_terminate() -> ! {
+    eprintln!("hayt-native: GUEST vc_std_terminate()");
     std::process::abort()
 }
 

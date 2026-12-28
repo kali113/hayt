@@ -337,6 +337,7 @@ extern "C" fn crt_quick_exit(code: i32) -> ! {
     std::process::exit(code)
 }
 extern "C" fn crt_terminate() -> ! {
+    eprintln!("hayt-native: GUEST crt_terminate()");
     std::process::abort()
 }
 extern "C" fn crt_invalid_parameter_noinfo() {

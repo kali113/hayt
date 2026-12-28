@@ -166,6 +166,7 @@ fn parse_sig(sig: &str) -> Result<(u8, u16, u16, u8, u16, u16)> {
 #[derive(Clone, Copy)]
 struct Rt {
     call_guest: CallGuest,
+    resume_guest: Option<unsafe extern "C" fn(u64, *const u64) -> u64>,
     thread_init: ThreadInit,
     set_fallback: SetFallback,
     unresolved_count: UnresolvedCount,
@@ -246,6 +247,17 @@ pub fn image_base() -> usize {
     IMAGE.load(Ordering::Acquire)
 }
 
+/// Returns the base address of the mapped guest image containing `addr`, if any.
+pub fn image_containing(addr: u64) -> Option<usize> {
+    let a = addr as usize;
+    RANGES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(b, e)| (b..e).contains(&a))
+        .map(|&(b, _)| b)
+}
+
 /// Whether `addr` is inside an attached guest image: a callback pointer there is lifted code and must be
 /// called through [`call_guest`]; any other address is a function of ours.
 pub fn contains(addr: u64) -> bool {
@@ -309,6 +321,8 @@ pub struct Host {
     img: *mut u8,
     size: usize,
     exports: HashMap<String, u32>,
+    /// Entry points `(base, entry_rva)` of attached side-by-side DLLs for `DLL_PROCESS_ATTACH`.
+    dll_entries: Vec<(u64, u32)>,
     /// The thread environment block the calling thread's `gs:` accesses read.
     pub teb: *mut u8,
 }
@@ -340,6 +354,9 @@ pub fn open(dylib: &Path) -> Result<()> {
     let rt = unsafe {
         Rt {
             call_guest: std::mem::transmute::<*mut c_void, CallGuest>(sym("rt_call_guest")?),
+            resume_guest: sym("rt_resume_guest")
+                .ok()
+                .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64, *const u64) -> u64>(p)),
             thread_init: std::mem::transmute::<*mut c_void, ThreadInit>(sym("rt_thread_init")?),
             set_fallback: std::mem::transmute::<*mut c_void, SetFallback>(sym("rt_set_fallback")?),
             unresolved_count: std::mem::transmute::<*mut c_void, UnresolvedCount>(sym(
@@ -611,6 +628,18 @@ pub fn current_import() -> Option<String> {
     })
 }
 
+/// Resumes guest execution at `target` with all 16 GPRs restored from `gprs`
+/// (used by `RtlUnwindEx` to transfer control to a `catch` / `__except` landing pad).
+pub fn resume_guest(target: u64, gprs: &[u64; 16]) -> u64 {
+    let rt = RT.get().expect("no host loaded");
+    if let Some(f) = rt.resume_guest {
+        // SAFETY: `gprs` is a valid 16-element slice; `target` is a guest landing pad.
+        unsafe { f(target, gprs.as_ptr()) }
+    } else {
+        call_guest(target, &[gprs[1], gprs[2], gprs[8], gprs[9]], 0).0
+    }
+}
+
 /// Maps a PE32+ image into 16 KiB-aligned memory and applies DIR64 relocations.
 fn map_pe(pe: &[u8]) -> Result<(Image<'_>, *mut u8, usize)> {
     let image = Image::parse(pe)?;
@@ -748,6 +777,11 @@ impl Host {
         if !missing.is_empty() {
             bail!("unbound imports: {}", missing.join(", "));
         }
+        let dll_entries: Vec<(u64, u32)> = mapped_dlls
+            .iter()
+            .filter(|(_, dimg, _, _)| dimg.info.entry_rva != 0)
+            .map(|(_, dimg, dptr, _)| (*dptr as u64, dimg.info.entry_rva))
+            .collect();
         let exports = image
             .info
             .exports
@@ -759,6 +793,7 @@ impl Host {
             img,
             size,
             exports,
+            dll_entries,
             teb: std::ptr::null_mut(),
         })
     }
@@ -825,6 +860,7 @@ impl Host {
             img,
             size,
             exports,
+            dll_entries: Vec::new(),
             teb: std::ptr::null_mut(),
         };
         host.init_thread();
@@ -895,5 +931,13 @@ impl Host {
 
     pub fn image(&self) -> (*mut u8, usize) {
         (self.img, self.size)
+    }
+
+    /// Calls `DllMain(base, DLL_PROCESS_ATTACH, 0)` on each attached side-by-side DLL in order.
+    pub fn init_dlls(&self) {
+        for &(base, entry_rva) in &self.dll_entries {
+            let entry = base.wrapping_add(u64::from(entry_rva));
+            let _ = call_guest(entry, &[base, 1, 0], 0);
+        }
     }
 }

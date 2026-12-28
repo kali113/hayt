@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use hayt_rt::{Binding, Import};
+use hayt_rt::{Binding, Cpu, Import, reg};
 
 unsafe extern "C" {
     fn malloc(sz: usize) -> *mut c_void;
@@ -90,11 +90,17 @@ extern "C" fn ext_get_proc_affinity(_h: *mut c_void, proc_mask: *mut usize, sys_
 extern "C" fn ext_set_proc_affinity(_h: *mut c_void, _mask: usize) -> i32 { 1 }
 extern "C" fn ext_open_process(_access: u32, _inherit: i32, _pid: u32) -> *mut c_void { core::ptr::null_mut() }
 extern "C" fn ext_duplicate_handle(
-    _sp: *mut c_void, _sh: *mut c_void, _tp: *mut c_void, out: *mut *mut c_void,
+    _sp: *mut c_void, sh: *mut c_void, _tp: *mut c_void, out: *mut *mut c_void,
     _acc: u32, _inh: i32, _opt: u32,
 ) -> i32 {
-    if !out.is_null() { unsafe { out.write(core::ptr::null_mut()) }; }
-    0
+    if out.is_null() { return 0; }
+    // For current-process/current-thread pseudo-handles (or valid pointers), duplicate directly.
+    if sh.is_null() {
+        unsafe { out.write(core::ptr::null_mut()) };
+        return 0;
+    }
+    unsafe { out.write(sh) };
+    1
 }
 extern "C" fn ext_strnlen(s: *const u8, max: usize) -> usize {
     if s.is_null() { return 0; }
@@ -154,7 +160,12 @@ extern "C" fn ext_p_fmode() -> *mut i32 { FMODE_VAL.as_ptr() }
 extern "C" fn ext_fileno(_f: *mut c_void) -> i32 { -1 }
 extern "C" fn ext_setmode(_fd: i32, _mode: i32) -> i32 { -1 }
 extern "C" fn ext_read(fd: i32, buf: *mut c_void, n: u32) -> i32 { unsafe { read(fd, buf, n as usize) as i32 } }
-extern "C" fn ext_assert(_msg: *const c_char, _file: *const c_char, _line: u32) -> ! { std::process::abort() }
+extern "C" fn ext_assert(msg: *const c_char, file: *const c_char, line: u32) -> ! {
+    let m = if msg.is_null() { "" } else { unsafe { std::ffi::CStr::from_ptr(msg) }.to_str().unwrap_or("?") };
+    let f = if file.is_null() { "" } else { unsafe { std::ffi::CStr::from_ptr(file) }.to_str().unwrap_or("?") };
+    eprintln!("hayt-native: GUEST ASSERT: {m} at {f}:{line}");
+    std::process::abort()
+}
 extern "C" fn ext_signal(_sig: i32, _handler: u64) -> u64 { 0 }
 extern "C" fn ext_mbrtowc(pwc: *mut u16, s: *const u8, n: usize, _ps: *mut c_void) -> usize {
     if s.is_null() || n == 0 { return 0; }
@@ -182,8 +193,89 @@ extern "C" fn ext_mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, _ps:
     n
 }
 
+extern "C" fn ext_create_semaphore_a(sa: *const c_void, init: i32, max: i32, _name: *const c_char) -> *mut c_void {
+    crate::win32_core::w32_create_semaphore_w(sa, init, max, core::ptr::null())
+}
+extern "C" fn ext_get_thread_context(_h: *mut c_void, _ctx: *mut c_void) -> i32 { 0 }
+extern "C" fn ext_set_thread_context(_h: *mut c_void, _ctx: *const c_void) -> i32 { 0 }
+extern "C" fn ext_wcsftime(buf: *mut u16, max: usize, fmt: *const u16, tm: *const c_void) -> usize {
+    #[repr(C)]
+    struct PosixTm {
+        tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32,
+        tm_mon: i32, tm_year: i32, tm_wday: i32, tm_yday: i32,
+        tm_isdst: i32, tm_gmtoff: i64, tm_zone: *const c_char,
+    }
+    unsafe extern "C" { fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const PosixTm) -> usize; }
+    if buf.is_null() || fmt.is_null() || tm.is_null() || max == 0 { return 0; }
+    let mut u = Vec::new();
+    let mut i = 0usize;
+    while unsafe { *fmt.add(i) } != 0 { u.push(unsafe { *fmt.add(i) }); i += 1; }
+    let Ok(cf) = std::ffi::CString::new(String::from_utf16_lossy(&u)) else { return 0 };
+    let w = unsafe { core::slice::from_raw_parts(tm.cast::<i32>(), 9) };
+    let p = PosixTm {
+        tm_sec: w[0], tm_min: w[1], tm_hour: w[2], tm_mday: w[3], tm_mon: w[4],
+        tm_year: w[5], tm_wday: w[6], tm_yday: w[7], tm_isdst: w[8],
+        tm_gmtoff: 0, tm_zone: core::ptr::null(),
+    };
+    let mut tmp = vec![0u8; max.min(512)];
+    let n = unsafe { strftime(tmp.as_mut_ptr().cast(), tmp.len(), cf.as_ptr(), &p) };
+    let out_u: Vec<u16> = String::from_utf8_lossy(&tmp[..n]).encode_utf16().collect();
+    let cp = out_u.len().min(max - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(out_u.as_ptr(), buf, cp);
+        buf.add(cp).write(0);
+    }
+    cp
+}
+
+extern "C" fn ext_c_specific_handler(
+    _exc_rec: *const c_void,
+    _est_frame: u64,
+    _ctx: *mut c_void,
+    _disp_ctx: *mut c_void,
+) -> i32 {
+    1 // ExceptionContinueSearch
+}
+
+unsafe extern "C" fn ext_intrinsic_setjmp(cpu: *mut Cpu) {
+    // Win64 jmp_buf (256 bytes): save Frame, RBX, RSP, RBP, RSI, RDI, R12-R15, RIP.
+    let c = unsafe { &mut *cpu };
+    let jb = c.r[reg::RCX] as *mut u64;
+    let rsp = c.r[reg::RSP];
+    let ret_ip = unsafe { *(rsp as *const u64) };
+    if !jb.is_null() {
+        unsafe {
+            jb.add(0).write_unaligned(c.r[reg::RDX]); // Frame
+            jb.add(1).write_unaligned(c.r[3]);        // RBX
+            jb.add(2).write_unaligned(rsp.wrapping_add(8)); // RSP
+            jb.add(3).write_unaligned(c.r[5]);        // RBP
+            jb.add(4).write_unaligned(c.r[6]);        // RSI
+            jb.add(5).write_unaligned(c.r[7]);        // RDI
+            jb.add(6).write_unaligned(c.r[12]);       // R12
+            jb.add(7).write_unaligned(c.r[13]);       // R13
+            jb.add(8).write_unaligned(c.r[14]);       // R14
+            jb.add(9).write_unaligned(c.r[15]);       // R15
+            jb.add(10).write_unaligned(ret_ip);       // RIP
+        }
+    }
+    c.r[reg::RAX] = 0;
+    c.r[reg::RSP] = rsp.wrapping_add(8);
+}
+
+extern "C" fn ext_longjmp(_jb: *const u64, val: i32) -> ! {
+    eprintln!("hayt-native: GUEST longjmp(val={val})");
+    std::process::abort()
+}
+
 pub fn imports() -> Vec<Import> {
     vec![
+        Import { name: "CreateSemaphoreA", binding: Binding::Typed(ext_create_semaphore_a as *const c_void, "iiii>i") },
+        Import { name: "GetThreadContext", binding: Binding::Typed(ext_get_thread_context as *const c_void, "ii>w") },
+        Import { name: "SetThreadContext", binding: Binding::Typed(ext_set_thread_context as *const c_void, "ii>w") },
+        Import { name: "wcsftime", binding: Binding::Typed(ext_wcsftime as *const c_void, "iiii>i") },
+        Import { name: "__C_specific_handler", binding: Binding::Typed(ext_c_specific_handler as *const c_void, "iiii>w") },
+        Import { name: "__intrinsic_setjmp", binding: Binding::Raw(ext_intrinsic_setjmp) },
+        Import { name: "longjmp", binding: Binding::Typed(ext_longjmp as *const c_void, "ii>v") },
         Import { name: "OpenThread", binding: Binding::Typed(mt_open_thread as *const c_void, "iii>i") },
         Import { name: "SuspendThread", binding: Binding::Typed(mt_suspend_thread as *const c_void, "i>w") },
         Import { name: "ResumeThread", binding: Binding::Typed(mt_resume_thread as *const c_void, "i>w") },

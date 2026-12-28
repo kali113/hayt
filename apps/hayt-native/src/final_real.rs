@@ -61,11 +61,10 @@ extern "C" fn rtl_lookup_function_entry(
     image_base_out: *mut u64,
     _history: *mut c_void,
 ) -> *const RuntimeFunction {
-    let base = hayt_rt::image_base();
-    if base == 0 || control_pc < base as u64 {
+    let Some(base) = hayt_rt::image_containing(control_pc) else {
         if !image_base_out.is_null() { unsafe { image_base_out.write(0) }; }
         return core::ptr::null();
-    }
+    };
     let img = base as *const u8;
     // Parse DOS -> PE32+ -> DataDirectory[3] (EXCEPTION / .pdata).
     let mz = unsafe { (img as *const u16).read_unaligned() };
