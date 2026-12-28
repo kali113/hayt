@@ -823,6 +823,15 @@ mod persist_tests {
     }
 
     #[test]
+    fn pro_look_writes_the_live_block_once_on_first_sight() {
+        assert!(first_pro_look_write(0x1000, true, true, false));
+        assert!(!first_pro_look_write(0, true, true, false));
+        assert!(!first_pro_look_write(0x1000, false, true, false));
+        assert!(!first_pro_look_write(0x1000, true, false, false));
+        assert!(!first_pro_look_write(0x1000, true, true, true));
+    }
+
+    #[test]
     fn hdr_sliders_are_three_numbers_in_the_guides_order() {
         assert_eq!(hdr_sliders("1300/15/45"), Some([1300, 15, 45]));
         assert_eq!(hdr_sliders(" 600 / 50 / 50 "), Some([600, 50, 50]));
@@ -995,6 +1004,8 @@ static MOTION_BLUR_SCALE: AtomicU32 = AtomicU32::new(0);
 /// A setting the title keeps in its settings block changed (motion blur, frame-rate limit): written at
 /// the title's next `needs_update`.
 static TITLE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The live settings block was written once for `HAYT_PRO_LOOK=1` (see [`asking`]).
+static LIVE_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The frame-rate limit asked for (frames a second), 0 for the title's own.
 static FRAME_RATE: AtomicU32 = AtomicU32::new(0);
 /// The title's own frame-rate limit, read before the first one of ours replaced it (0 before then).
@@ -1257,20 +1268,36 @@ pub unsafe fn applying(settings: *mut u8) {
     }
 }
 
+/// Whether `HAYT_PRO_LOOK=1` still has to write the live block once on first sight of the manager.
+fn first_pro_look_write(manager: usize, pro_look: bool, manager_known: bool, written: bool) -> bool {
+    manager != 0 && pro_look && manager_known && !written
+}
+
 /// Called from `frame_settings_mgr_needs_update(manager)`: if live motion blur or
 /// frame-rate limit settings changed, or the title can take the HDR sliders asked for now, writes
-/// them into the manager's current block and marks an update pending.
+/// them into the manager's current block and marks an update pending. With `HAYT_PRO_LOOK=1` the
+/// block is also written once on first sight, even before anything in it is dirty.
 ///
 /// # Safety
 /// `manager` must be a valid pointer to the title's frame settings manager.
 pub unsafe fn asking(manager: usize) {
     let sliders = !HDR_TAKEN.load(Ordering::Acquire) && HdrTaking::new().is_some_and(|s| s.heard());
-    if manager == 0 || !(TITLE_DIRTY.swap(false, Ordering::AcqRel) | sliders) {
+    let pro = first_pro_look_write(
+        manager,
+        hayt_gpu::pro_look::on(),
+        SETTINGS_MGR.get().is_some(),
+        LIVE_WRITTEN.load(Ordering::Acquire),
+    );
+    if manager == 0 || !(TITLE_DIRTY.swap(false, Ordering::AcqRel) | sliders | pro) {
         return;
     }
     let Some(&(current_at, pending_flag_at)) = SETTINGS_MGR.get() else {
         return;
     };
+    if pro {
+        LIVE_WRITTEN.store(true, Ordering::Release);
+        tracing::info!("HAYT_PRO_LOOK=1: settings written into the live block");
+    }
     // SAFETY: `manager + current_at` is the live settings block, `pending_flag_at` triggers re-apply.
     unsafe {
         applying((manager + current_at) as *mut u8);
