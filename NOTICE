@@ -48,6 +48,8 @@ command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
 Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.
+Parts of the Pro look's settings and the local shadow denoiser patch are
+adapted from PengVIn (GPL-3.0-or-later).
 
 Included third-party material
 -----------------------------

@@ -1159,6 +1159,10 @@ pub(crate) fn host_shader_with(
     let fog = fog_fix_on() && hayt_shader::emit::fog_fix_for(&blake3::hash(container).to_hex()[..16]);
     let full = crate::full_reflections::on()
         && hayt_shader::emit::full_reflections_for(&blake3::hash(container).to_hex()[..16]);
+    // Local shadow denoiser: active with the Pro look and rays, under a key of its own.
+    let denoise = crate::pro_look::on()
+        && crate::pro_look::rays()
+        && hayt_shader::emit::shadow_denoise_for(&blake3::hash(container).to_hex()[..16]);
     let bounded = makeup_fix_on() && hayt_shader::emit::view_ends_for(&blake3::hash(container).to_hex()[..16]);
     let translate = |c: &[u8]| {
         // The water's and the fog classifier's fixes wrap every translation of this program (below).
@@ -1169,7 +1173,9 @@ pub(crate) fn host_shader_with(
                     hayt_shader::emit::with_water_fixes(water || fog, || {
                         hayt_shader::emit::with_view_ends(bounded, || {
                             hayt_shader::emit::with_full_reflections(full, || {
-                                hayt_shader::emit::translate_with(c, opts)
+                                hayt_shader::emit::with_shadow_denoise(denoise, || {
+                                    hayt_shader::emit::translate_with(c, opts)
+                                })
                             })
                         })
                     })
@@ -1189,6 +1195,24 @@ pub(crate) fn host_shader_with(
             made
         };
         let made = translate(options);
+        // The denoiser patch's one line per program: only after the program really changed.
+        if denoise {
+            if let Some(hash) = hayt_shader::emit::take_denoise_refusal() {
+                static REFUSED_ONCE: std::sync::Mutex<Option<std::collections::BTreeSet<&'static str>>> = std::sync::Mutex::new(None);
+                let mut lock = REFUSED_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = lock.get_or_insert_with(std::collections::BTreeSet::new);
+                if seen.insert(hash) {
+                    tracing::warn!(hash, "shadow denoiser: words differ from the shipped ones, left as it is");
+                }
+            } else if hayt_shader::emit::take_denoise_applied() {
+                static CHANGED_ONCE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
+                let mut lock = CHANGED_ONCE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+                let hash = blake3::hash(c).to_hex()[..16].to_owned();
+                if lock.insert(hash.clone()) {
+                    tracing::info!(hash = %hash, "shadow denoiser: the 3x3 sum is divided by 9");
+                }
+            }
+        }
         // A translation that reads its hits' vertices reads them from the positions' pool
         // (`hayt_shader::emit::queries::SLOT_POOL`, bound as for a replacement that declares
         // `positions`): with no pool the program's walks stay as they are.
@@ -1295,6 +1319,15 @@ pub(crate) fn host_shader_with(
         *h.finalize().as_bytes()
     });
     let build = filled.as_ref().unwrap_or(build);
+    // Its key covers the translation with the patch on; the log line is written only after
+    // the program really changed (or its words differed), on the translation path.
+    let denoised = denoise.then(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(b"shadow denoise 1");
+        *h.finalize().as_bytes()
+    });
+    let build = denoised.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),

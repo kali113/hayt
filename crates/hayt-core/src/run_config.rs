@@ -192,6 +192,11 @@ impl Default for HostCaps {
 }
 
 impl HostCaps {
+    /// Whether this is a strong Mac: Apple GPU family 9 or later with 36 GB or more.
+    pub fn strong_mac(&self) -> bool {
+        self.gpu_family >= 9 && self.ram_gb >= 36
+    }
+
     /// Detect host capabilities on macOS (probing `<selected_bridge>/gpu-family` first,
     /// then `target/metal-arm64/gpu-family`, `sysctl hw.memsize`, and `sw_vers`).
     pub fn detect(repo_root: &Path, selected_bridge_dir: Option<&Path>) -> Self {
@@ -981,6 +986,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PRO_LOOK_FOG", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SKIP_LAUNCHER_BUILD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1939,6 +1945,22 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             ValueSource::HardwarePolicy("pro-look-full-reflections"),
         );
     }
+    // The Pro look raises the fog only on strong Macs (Apple GPU family 9+ with 36 GB or
+    // more); other hosts keep the Pro look's own fog level unless a profile or env asks.
+    let fog_unset = entries.get("HAYT_PRO_LOOK_FOG").is_none_or(|e| {
+        matches!(
+            e.source,
+            ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)
+        )
+    });
+    if pro_look_on && h.strong_mac() && fog_unset {
+        set(
+            &mut entries,
+            "HAYT_PRO_LOOK_FOG",
+            "1",
+            ValueSource::HardwarePolicy("pro-look-fog"),
+        );
+    }
 
     // 6. Coded Safety Fallbacks (never silent!)
     // macOS 26 startup divide-by-zero crash (#484): force HAYT_METAL_MTL4_COMPILER=0
@@ -2272,6 +2294,8 @@ mod tests {
                         ] {
                             assert_eq!(resolved.get(key), "0", "expected {key}=0 by default");
                         }
+                        // Invariant 16: the Pro look's fog raise stays off unless the Pro look is on
+                        assert_eq!(resolved.get("HAYT_PRO_LOOK_FOG"), "0");
                     }
                 }
             }
@@ -2805,6 +2829,48 @@ mod tests {
             "4A1B2C3D-0000-1111-2222-333344445555"
         );
         assert_eq!(explicit.get("HAYT_PREFERRED_DISPLAY_EXPLICIT"), "1");
+    }
+
+    #[test]
+    fn pro_look_fog_raise_follows_strong_hosts_and_respects_overrides() {
+        let strong = HostCaps { gpu_family: 9, ram_gb: 36, macos_major: 27, runtime: WineRuntime::Arm64CrossArch, fsr4_installed: false, ..Default::default() };
+        let mut pro = BTreeMap::new();
+        pro.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        let on = resolve(&ResolveInput { host: strong.clone(), explicit_env: pro.clone(), ..Default::default() });
+        assert_eq!(on.get("HAYT_PRO_LOOK_FOG"), "1");
+        assert_eq!(on.entries["HAYT_PRO_LOOK_FOG"].source, ValueSource::HardwarePolicy("pro-look-fog"));
+
+        // Weak hosts keep it off: Apple 8, or under 36 GB even on Apple 9/10.
+        for host in [
+            HostCaps { gpu_family: 8, ..strong.clone() },
+            HostCaps { gpu_family: 9, ram_gb: 24, ..strong.clone() },
+            HostCaps { gpu_family: 10, ram_gb: 16, ..strong.clone() },
+        ] {
+            let weak = resolve(&ResolveInput { host, explicit_env: pro.clone(), ..Default::default() });
+            assert_eq!(weak.get("HAYT_PRO_LOOK_FOG"), "0");
+            assert_eq!(weak.entries["HAYT_PRO_LOOK_FOG"].source, ValueSource::CompiledDefault);
+        }
+
+        // Without the Pro look it stays off even on a strong host.
+        let off = resolve(&ResolveInput { host: strong.clone(), ..Default::default() });
+        assert_eq!(off.get("HAYT_PRO_LOOK_FOG"), "0");
+
+        // Explicit env wins over the hardware rule, both ways.
+        let mut off_env = pro.clone();
+        off_env.insert("HAYT_PRO_LOOK_FOG".to_owned(), "0".to_owned());
+        let forced_off = resolve(&ResolveInput { host: strong.clone(), explicit_env: off_env, ..Default::default() });
+        assert_eq!(forced_off.get("HAYT_PRO_LOOK_FOG"), "0");
+        assert_eq!(forced_off.entries["HAYT_PRO_LOOK_FOG"].source, ValueSource::ExplicitEnv);
+
+        let mut on_env = BTreeMap::new();
+        on_env.insert("HAYT_PRO_LOOK_FOG".to_owned(), "1".to_owned());
+        let forced_on = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 8, ..strong.clone() },
+            explicit_env: on_env,
+            ..Default::default()
+        });
+        assert_eq!(forced_on.get("HAYT_PRO_LOOK_FOG"), "1");
+        assert_eq!(forced_on.entries["HAYT_PRO_LOOK_FOG"].source, ValueSource::ExplicitEnv);
     }
 
     #[test]
