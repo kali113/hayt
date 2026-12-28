@@ -372,6 +372,125 @@ fn make() -> Result<Metal, String> {
     })
 }
 
+/// Executes a real offscreen render pass (clear + barrier + texture-to-buffer download)
+/// on the Metal GPU through `hayt_gpu::metal` and `hayt-metal-bridge` (ABI 42, zero Wine, zero Mast),
+/// returning `(device_name, readback_rgba_bytes)`.
+#[cfg(target_os = "macos")]
+pub fn proof_b_gpu_clear_readback(
+    width: u32,
+    height: u32,
+    color: [f32; 4],
+) -> Result<(String, Vec<u8>), String> {
+    let m = metal().ok_or_else(|| "Metal backend failed to initialize".to_owned())?;
+    let row_bytes = (width as usize) * 4;
+    let total_bytes = row_bytes * (height as usize);
+
+    let tex = m
+        .texture(TextureArgs {
+            kind: 2, // MTLTextureType2D
+            format: format::mtl::RGBA8_UNORM,
+            width: u64::from(width),
+            height: u64::from(height),
+            depth: 1,
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage: 1 | 4, // ShaderRead | RenderTarget
+            storage: 2,   // Private (GPU-only)
+            ..Default::default()
+        })
+        .ok_or_else(|| "Metal texture creation failed".to_owned())?;
+
+    let buf = m
+        .new_buffer(total_bytes)
+        .ok_or_else(|| "Metal shared buffer creation failed".to_owned())?;
+
+    // Poison the shared readback buffer with 0xAA so we prove the GPU overwrote every byte.
+    // SAFETY: `buf.cpu` is a valid resident shared MTLBuffer of `total_bytes`.
+    unsafe {
+        std::ptr::write_bytes(buf.cpu as *mut u8, 0xAA, total_bytes);
+    }
+
+    let mut stream = Stream::default();
+    stream.pass(
+        &[(
+            stream::Attachment {
+                texture: tex.handle,
+                level: 0,
+                slice: 0,
+                load: 1,  // Clear
+                store: 0, // Store
+            },
+            color,
+        )],
+        None,
+        None,
+        (width, height),
+        1,
+        1,
+    );
+    stream.end_pass();
+    stream.barrier();
+    stream.download(
+        tex.handle,
+        0,
+        0,
+        [0, 0, 0],
+        [width, height, 1],
+        buf.handle,
+        0,
+        row_bytes as u64,
+        total_bytes as u64,
+    );
+
+    let serial = m
+        .submit(&mut stream)
+        .map_err(|word| format!("Metal stream submit failed at word {word}"))?;
+    let waited = m.wait(serial, Duration::from_secs(10));
+    if waited < serial {
+        m.release(buf.handle);
+        m.release(tex.handle);
+        return Err(format!("Metal GPU wait timed out: got {waited}, expected {serial}"));
+    }
+    if m.errors() != 0 {
+        m.release(buf.handle);
+        m.release(tex.handle);
+        return Err(format!("Metal command buffer reported {} error(s)", m.errors()));
+    }
+
+    let mut out = vec![0u8; total_bytes];
+    // SAFETY: GPU finished `serial`; `buf.cpu` is valid for `total_bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.cpu as *const u8, out.as_mut_ptr(), total_bytes);
+    }
+    m.release(buf.handle);
+    m.release(tex.handle);
+
+    let mut c = 0u64;
+    let mut e = 0u64;
+    let mut g = 0u64;
+    let mut info = InitArgs {
+        abi: bridge::ABI,
+        ok: 0,
+        completion: (&mut c as *mut u64) as u64,
+        errors: (&mut e as *mut u64) as u64,
+        gpu_ns: (&mut g as *mut u64) as u64,
+        max_buffer: 0,
+        working_set: 0,
+        unified: 0,
+        max_samplers: 0,
+        flags: 1,
+        host_flags: 1,
+        name: [0u8; 64],
+        err: [0u8; 128],
+        cache: [0u8; 512],
+    };
+    // SAFETY: `InitArgs` matches entry 0 (`init`).
+    unsafe { m.bridge.call(Call::Init, &mut info) };
+    let dev = bridge::text(&info.name);
+    Ok((dev, out))
+}
+
 /// A compute pipeline: its handle and thread-group size.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ComputePipeline {

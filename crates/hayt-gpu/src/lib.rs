@@ -99,6 +99,8 @@ mod exposure_rate;
 pub mod external;
 pub mod fence;
 pub(crate) mod os_mem;
+#[cfg(target_os = "macos")]
+pub use metal::proof_b_gpu_clear_readback;
 // mac: plain std, so its tests run everywhere.
 #[cfg(windows)]
 mod heap_worker;

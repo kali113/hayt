@@ -447,6 +447,7 @@ dependencies = [
  "blake3",
  "clap",
  "hayt-core",
+ "hayt-gpu",
  "hayt-metal-bridge",
  "hayt-metal-proto",
  "hayt-native-loader",

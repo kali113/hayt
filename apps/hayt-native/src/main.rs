@@ -219,7 +219,42 @@ fn cmd_run(
     bail!("hayt-native run is macOS ARM64 only")
 }
 
-/// Proof B is not complete yet: must render a real frame through `crates/hayt-gpu` on Metal.
+/// Proof B (partial — offscreen clear+download on the real Metal GPU through `crates/hayt-gpu`).
+/// Note: full D3D12 replay parity (shader + draw + compute) still requires porting the remaining
+/// `#[cfg(windows)]` modules in `hayt-gpu` and `hayt-hle`.
 fn cmd_proof_b() -> Result<()> {
-    bail!("hayt-native proof-b: not implemented yet (requires Stage 2 hayt-gpu macOS port)")
+    #[cfg(target_os = "macos")]
+    {
+        let (w, h) = (64u32, 64u32);
+        let clear = [0.25f32, 0.50f32, 0.75f32, 1.0f32];
+        let (dev, gpu_bytes) = hayt_gpu::proof_b_gpu_clear_readback(w, h, clear)
+            .map_err(|e| anyhow::anyhow!("GPU clear/readback failed: {e}"))?;
+        let gpu_hash = blake3::hash(&gpu_bytes);
+
+        let r = (clear[0] * 255.0).round() as u8;
+        let g = (clear[1] * 255.0).round() as u8;
+        let b = (clear[2] * 255.0).round() as u8;
+        let a = (clear[3] * 255.0).round() as u8;
+        let mut expected = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            expected.extend_from_slice(&[r, g, b, a]);
+        }
+        let exp_hash = blake3::hash(&expected);
+
+        println!(
+            "hayt-native proof-b (Metal offscreen clear+readback via hayt_gpu::metal):\n  device: {dev}\n  size: {w}x{h} ({} bytes)\n  gpu_blake3: {}\n  ref_blake3: {}\n  exact_match: {}",
+            gpu_bytes.len(),
+            gpu_hash.to_hex(),
+            exp_hash.to_hex(),
+            gpu_bytes == expected
+        );
+        if gpu_bytes != expected {
+            bail!("GPU readback mismatch: first pixel={:?} expected={:?}", &gpu_bytes[..4], &expected[..4]);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("hayt-native proof-b is macOS ARM64 only")
+    }
 }
