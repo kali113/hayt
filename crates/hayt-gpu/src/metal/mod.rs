@@ -17,6 +17,8 @@ pub(crate) mod governor;
 pub(crate) mod memory;
 pub(crate) mod mipcard;
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) mod owed;
 pub(crate) mod pages;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod poolheap;
