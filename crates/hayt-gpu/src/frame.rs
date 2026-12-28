@@ -246,10 +246,10 @@ pub(crate) extern "system" fn wait(
         crate::lead::takes(tick);
     }
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        crate::pause::sleep_exact(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        crate::pause::sleep_exact(wait);
         S_OK
     };
     #[cfg(windows)]
