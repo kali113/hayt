@@ -42,8 +42,10 @@ static BOOL fg_scene_on(void)
             on = !e || strcmp(e, "0") != 0;
         }
     }
-    if (!on || fg_scene_failed || !fg_scene_out.pq || !mfx_fg_enabled || !fg_project_enabled || fg_project_failed
-        || fg_settle_mode() != 1 || !fg_settle_pso) return NO;
+    BOOL want_scene = mfx_redstone_enabled
+        ? YES
+        : (mfx_fg_enabled && fg_project_enabled && !fg_project_failed && fg_settle_mode() == 1 && fg_settle_pso != nil);
+    if (!on || fg_scene_failed || !fg_scene_out.pq || !want_scene) return NO;
     if (!fg_scene_pso) {
         NSError *e = nil;
         id<MTLFunction> f = [[device newLibraryWithSource:FG_SCENE_SOURCE options:nil error:&e] newFunctionWithName:@"wmScene"];

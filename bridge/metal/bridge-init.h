@@ -644,7 +644,9 @@ static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
 static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
-// AMD Redstone snapshots (R32Float linear depth + RG16Float pixel motion) and history counter.
+// AMD Redstone snapshots (R32Float linear depth + RG16Float pixel motion), HUD state, and working textures.
+#include "redstone-hud.h"
+static RsHudState rs_hud;
 static id<MTLTexture> rs_depth[2];
 static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];
 static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
@@ -653,6 +655,13 @@ static id<MTLTexture> rs_motion;
 static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
 static id<MTLTexture> rs_out;
 static u64 rs_out_w, rs_out_h, rs_out_fmt, rs_out_usage;
+static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_out;
+static u64 rs_work_cw, rs_work_ch, rs_work_cfmt, rs_work_cusage;
+static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
+static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
+static int rs_work_prev_valid;
+static int rs_prev_layered = -1;
+static int rs_need_history_reset = 1;
 // With UI split on, fg_curr_color is filled just before a final UI draw.
 // Keep the target alive until present verifies that it really was displayed.
 static id<MTLTexture> fg_composite_target;

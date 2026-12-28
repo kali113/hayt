@@ -1655,7 +1655,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 M4_END_R4();
                 // The scene and its HUD's cover, before the one goes over the other (fg-scene.h).
-                if (fg_project_enabled && fg_scene_pass(o, w, at + len, a->words)) {
+                if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o, w, at + len, a->words)) {
                     id<MTLTexture> scene = OBJ(o[0]), layer = fg_scene_layer;
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     id<MTLTexture> cur_c = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -2006,7 +2006,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             u64 cph2 = fg_composite_pipeline(o2, w, tmp_pos + nl, a->words);
                             if (cph2 && objc_getAssociatedObject(OBJ(cph2), &fg_composite_tag) && o2[0]) break;
                         }
-                        if (fg_project_enabled && fg_scene_pass(o2, w, tmp_pos + nl, a->words)) {
+                        if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o2, w, tmp_pos + nl, a->words)) {
                             fg_scene_layer = nil;
                             break;
                         }
