@@ -992,6 +992,11 @@ pub struct Options {
     pub first_lane: bool,
     /// Fuses consecutive diamond branches sharing the same condition (`HAYT_TYPED_FUSE=1`).
     pub typed_fuse: bool,
+    /// Reads of neighbouring dwords of a read-only buffer are one read
+    /// (`bitcode::opt::join_reads`): 0 off, 1 within a block, 2 also across a
+    /// branch that comes together again. The same results, where the
+    /// converter adds no bounds checks. The shader cache keys on it. Mac.
+    pub join_reads: u8,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1673,6 +1678,7 @@ fn emit_pruned(
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
+    let _join_reads = shader::JoinReadsScope::new(options.join_reads);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a

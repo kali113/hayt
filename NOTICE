@@ -18,6 +18,12 @@ Apple Silicon Macs from 2026 onward. The copyright of upstream authors in the
 parts derived from them is preserved; this release carries no change to their
 licence.
 
+Adapted code
+------------
+- crates/hayt-shader/src/emit/bitcode/opt/join_reads.rs: reads of neighbouring
+  dwords of a read-only buffer joined into one read, adapted from earlier
+  GPL-3.0-or-later projects (see NOTICE), changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
