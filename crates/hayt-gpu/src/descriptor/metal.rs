@@ -5357,6 +5357,12 @@ fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
     &TYPED[(wrap_id as usize) & (TYPED_SHARDS - 1)]
 }
 
+mod shadow_watch;
+
+/// What a shadow typed view copies: the title's bytes (address and length), where they go, and the fourth word of a
+/// widened RGB32 element ([`ShadowTyped::source`]).
+type ShadowSource = (u64, usize, usize, Option<u32>);
+
 /// Shadow typed SRV buffers for formats Metal lacks natively (`RGB32` `dxgi=6/7/8`,
 /// widened 12->16 B/element to `RGBA32`) and for unaligned (`offset % 16 != 0`)
 /// typed SRVs. Keyed by `wrap_id` so [`wrap_gone`] releases them in O(1).
@@ -5369,7 +5375,7 @@ struct ShadowTyped {
     data_bytes: usize,
     /// What it copies, for `HAYT_METAL_SHADOW_REFRESH`: the title's bytes (address and length), where they go
     /// (the CPU address of its piece of the buffer) and the fourth word of a widened RGB32 element.
-    source: (u64, usize, usize, Option<u32>),
+    source: ShadowSource,
     /// The heap slots that show it ([`ShadowHold`]); nothing counts in it unless [`shadow_uses_on`].
     uses: Arc<ShadowUse>,
 }
@@ -5989,6 +5995,9 @@ fn refresh_shadows(mode: ShadowRefresh) {
             for shadows in map.values() {
                 plan.items.extend(shadows.values().filter(|s| !shown || s.uses.slots.load(Ordering::Acquire) != 0).map(|s| s.source));
             }
+            if shadow_watch::on() {
+                shadow_watch::sort_out(&mut plan.items, &mut plan.watched);
+            }
             plan.spans = plan_spans(&mut plan.items);
             plan.generation = Some(generation);
             plan.direct_epoch = None;
@@ -6081,10 +6090,28 @@ fn refresh_shadows(mode: ShadowRefresh) {
                 }
             }
         }
-        for (sum, n) in SHADOW_REFRESHES.iter().zip([1, plan.items.len() as u64, calls, bytes, changed]) {
+        let frame = crate::frame::current();
+        for w in &mut plan.watched {
+            let Some(quiet) = w.before(frame) else { continue };
+            let (address, n, cpu, widen) = w.item;
+            calls += 1;
+            bytes += n as u64;
+            plan.one.resize(n, 0);
+            if !crate::host::read_into(address as *const u8, &mut plan.one[..n]) {
+                w.failed(frame);
+                continue;
+            }
+            // SAFETY: `cpu` is a live shadow's Metal shared buffer memory.
+            let dst = unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, widen.map_or(n, |_| n / 12 * 16)) };
+            let differs = copy_if_changed(&plan.one[..n], dst, widen);
+            changed += differs as u64;
+            w.after(quiet, differs, frame);
+        }
+        let shadows = plan.items.len() + plan.watched.len();
+        for (sum, n) in SHADOW_REFRESHES.iter().zip([1, shadows as u64, calls, bytes, changed]) {
             sum.fetch_add(n, Ordering::Relaxed);
         }
-        (plan.items.len(), plan.spans.len(), calls, bytes, changed)
+        (shadows, plan.spans.len(), calls, bytes, changed)
     };
     drop(guard);
     drop(_building);
@@ -6102,7 +6129,8 @@ static SHADOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The shadows sorted by address and their runs, made again when the generation moves.
 struct ShadowPlan {
     generation: Option<(u64, u64, bool)>,
-    items: Vec<(u64, usize, usize, Option<u32>)>,
+    items: Vec<ShadowSource>,
+    watched: Vec<shadow_watch::Watched>,
     spans: Vec<(u64, usize, std::ops::Range<usize>)>,
     native_items: Vec<hayt_metal_bridge::mast_native::ShadowSyncItem>,
     direct_epoch: Option<u64>,
@@ -6114,6 +6142,7 @@ struct ShadowPlan {
 static SHADOW_PLAN: Mutex<ShadowPlan> = Mutex::new(ShadowPlan {
     generation: None,
     items: Vec::new(),
+    watched: Vec::new(),
     spans: Vec::new(),
     native_items: Vec::new(),
     direct_epoch: None,
