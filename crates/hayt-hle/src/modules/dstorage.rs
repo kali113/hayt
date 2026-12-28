@@ -268,7 +268,7 @@ extern "system" fn create_queue(
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = u64::from(size).max(STAGING_FLOOR);
     }
     S_OK
 }
@@ -460,6 +460,8 @@ struct Wake {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Always-on DirectStorage staging buffer floor for this A/B branch (128 MiB, no switch).
+const STAGING_FLOOR: u64 = 128 << 20;
 /// Maximum same-class status batches that may finish ahead of an older waiting
 /// status batch before that batch is promoted to prevent starvation.
 const MAX_BATCH_BYPASS: u64 = 8;
@@ -674,7 +676,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 idle_burst: 0,
                 finish_waiters: 0,
                 staged: 0,
-                staging: STAGING,
+                staging: STAGING_FLOOR,
                 starved: false,
                 clock: [0; 3],
                 now: 0,
