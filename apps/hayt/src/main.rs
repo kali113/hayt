@@ -8,6 +8,7 @@
 // keeps the full lint.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod camera_turn;
 mod census;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod character_graph;
