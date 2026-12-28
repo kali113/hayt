@@ -21,6 +21,9 @@ hayt-native-loader.workspace = true
 hayt-metal-bridge.workspace = true
 hayt-metal-proto = { path = "../../crates/hayt-metal-proto" }
 hayt-gpu.workspace = true
+hayt-audio.workspace = true
+hayt-input.workspace = true
+hayt-hle.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true

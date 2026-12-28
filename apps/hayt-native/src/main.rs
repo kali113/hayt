@@ -259,7 +259,7 @@ fn com_table() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
 }
 
 #[cfg(target_os = "macos")]
-fn register_com_object(obj: *const std::ffi::c_void, slots: usize) {
+pub(crate) fn register_com_object(obj: *const std::ffi::c_void, slots: usize) {
     if obj.is_null() {
         return;
     }

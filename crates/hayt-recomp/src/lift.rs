@@ -703,6 +703,7 @@ pub fn compute_summaries(
             && stack_only_mem
             && !reads_ret_addr
             && balanced_rsp
+            && (writes.g & 1) != 0
             && (reads.g & !saved_mask & !0x316u16) == 0
             && f.landing_pads.is_empty()
             && f.entries.is_empty()
@@ -4010,5 +4011,25 @@ mod tests {
             a.ret()
         });
         assert!(heap_rbp_fn.contains("sld32("), "non-frame heap rbp load must keep sld32: {heap_rbp_fn}");
+    }
+
+    #[test]
+    fn fast_call_skips_ret_stub_that_preserves_rax() {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(0x1_4000_1000).unwrap();
+        let mut d = Decoder::with_ip(64, &code, 0x1_4000_1000, DecoderOptions::NONE);
+        let ins: Vec<_> = d.iter().collect();
+        let f = FuncIn {
+            begin_va: 0x1_4000_1000,
+            end_va: 0x1_4000_1000 + code.len() as u64,
+            ins: &ins,
+            tables: std::collections::BTreeMap::new(),
+            landing_pads: vec![],
+            entries: vec![],
+            extra: vec![],
+        };
+        let summaries = compute_summaries(&[f], &|_| false);
+        assert!(!summaries[&0x1_4000_1000].fast_call, "ret-only stub must not become fast_call (would clobber RAX with 0)");
     }
 }

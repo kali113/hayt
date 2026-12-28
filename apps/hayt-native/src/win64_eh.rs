@@ -18,6 +18,7 @@ const UNW_FLAG_UHANDLER: u8 = 0x02;
 const UNW_FLAG_CHAININFO: u8 = 0x04;
 const EXCEPTION_UNWINDING: u32 = 0x02;
 const EXCEPTION_EXIT_UNWIND: u32 = 0x04;
+const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 
 // Win64 CONTEXT offsets (1232 bytes).
 const CTX_RAX: usize = 0x78; // integer register `i` is at 0x78 + i * 8
@@ -293,6 +294,7 @@ extern "C" fn rtl_unwind_ex(
     unsafe { write_ctx_gpr(ctx, 0, return_val) };
 
     let mut matched = false;
+    let is_consolidate = rec.exception_code == STATUS_UNWIND_CONSOLIDATE;
     for _ in 0..256 {
         let pc = unsafe { (ctx.add(CTX_RIP) as *const u64).read_unaligned() };
         let mut base = 0u64;
@@ -300,9 +302,25 @@ extern "C" fn rtl_unwind_ex(
         if rf.is_null() {
             break;
         }
+        let frame_ctx = ctx;
+        let mut next_ctx = [0u8; 1232];
+        unsafe { core::ptr::copy_nonoverlapping(ctx, next_ctx.as_mut_ptr(), 1232) };
         let mut hdata: *mut u8 = core::ptr::null_mut();
         let mut est: u64 = 0;
-        let handler = rtl_virtual_unwind(UNW_FLAG_UHANDLER.into(), base, pc, rf, ctx, &mut hdata, &mut est, core::ptr::null_mut());
+        let handler = rtl_virtual_unwind(
+            UNW_FLAG_UHANDLER.into(),
+            base,
+            pc,
+            rf,
+            next_ctx.as_mut_ptr(),
+            &mut hdata,
+            &mut est,
+            core::ptr::null_mut(),
+        );
+        if target_frame != 0 && est == target_frame {
+            matched = true;
+            break;
+        }
         if handler != 0 {
             let mut dc = DispatcherContext {
                 control_pc: pc,
@@ -310,7 +328,7 @@ extern "C" fn rtl_unwind_ex(
                 function_entry: rf,
                 establisher_frame: est,
                 target_ip,
-                context_record: ctx,
+                context_record: frame_ctx,
                 language_handler: handler,
                 handler_data: hdata,
                 history_table: history,
@@ -319,24 +337,32 @@ extern "C" fn rtl_unwind_ex(
             };
             let _ = hayt_rt::call_guest(
                 handler,
-                &[(&raw mut rec) as u64, est, ctx as u64, (&raw mut dc) as u64],
+                &[(&raw mut rec) as u64, est, frame_ctx as u64, (&raw mut dc) as u64],
                 0,
             );
         }
-        if target_frame != 0 && est == target_frame {
-            matched = true;
-            break;
-        }
+        unsafe { core::ptr::copy_nonoverlapping(next_ctx.as_ptr(), ctx, 1232) };
     }
-    if matched && target_ip != 0 {
-        let mut gprs = [0u64; 16];
-        for (i, slot) in gprs.iter_mut().enumerate() {
-            *slot = unsafe { read_ctx_gpr(ctx, i) };
+    if matched {
+        let resume_ip = if is_consolidate
+            && rec.number_parameters >= 1
+            && rec.exception_information[0] != 0
+        {
+            let cb = rec.exception_information[0];
+            let (cont_ip, _) = hayt_rt::call_guest(cb, &[(&raw mut rec) as u64], 0);
+            cont_ip
+        } else {
+            target_ip
+        };
+        if resume_ip != 0 {
+            let mut gprs = [0u64; 16];
+            for (i, slot) in gprs.iter_mut().enumerate() {
+                *slot = unsafe { read_ctx_gpr(ctx, i) };
+            }
+            gprs[0] = return_val;
+            let rc = hayt_rt::resume_guest(resume_ip, &gprs);
+            std::process::exit(rc as i32);
         }
-        gprs[0] = return_val;
-        gprs[4] = target_frame;
-        let rc = hayt_rt::resume_guest(target_ip, &gprs);
-        std::process::exit(rc as i32);
     }
 }
 
@@ -382,7 +408,6 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
         (ctx.as_mut_ptr().add(CTX_RIP) as *mut u64).write_unaligned(ret_ip);
     }
 
-    let mut matched = false;
     for _ in 0..256 {
         let pc = unsafe { (ctx.as_ptr().add(CTX_RIP) as *const u64).read_unaligned() };
         let mut base = 0u64;
@@ -390,9 +415,19 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
         if rf.is_null() {
             break;
         }
+        let mut next_ctx = ctx;
         let mut hdata: *mut u8 = core::ptr::null_mut();
         let mut est: u64 = 0;
-        let handler = rtl_virtual_unwind(UNW_FLAG_EHANDLER.into(), base, pc, rf, ctx.as_mut_ptr(), &mut hdata, &mut est, core::ptr::null_mut());
+        let handler = rtl_virtual_unwind(
+            UNW_FLAG_EHANDLER.into(),
+            base,
+            pc,
+            rf,
+            next_ctx.as_mut_ptr(),
+            &mut hdata,
+            &mut est,
+            core::ptr::null_mut(),
+        );
         if handler != 0 {
             let mut dc = DispatcherContext {
                 control_pc: pc,
@@ -407,20 +442,18 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
                 scope_index: 0,
                 fill0: 0,
             };
-            let hd_magic = unsafe { (hdata as *const u32).read_unaligned() };
-            eprintln!("hayt-native: RaiseException CALL handler={handler:#x} base={base:#x} est={est:#x} pc={pc:#x} hd_magic={hd_magic:#x} ei={:?}", &rec.exception_information[..4]);
             let (disp, _) = hayt_rt::call_guest(
                 handler,
                 &[(&raw mut rec) as u64, est, ctx.as_mut_ptr() as u64, (&raw mut dc) as u64],
                 0,
             );
-            eprintln!("hayt-native: RaiseException -> disp={}", disp as i32);
             if disp as i32 == 0 {
                 // ExceptionContinueExecution
                 c.r[reg::RSP] = c.r[reg::RSP].wrapping_add(8);
                 return;
             }
         }
+        ctx = next_ctx;
     }
     eprintln!("hayt-native: unhandled guest exception {code:#010x} at {ret_ip:#x}");
     std::process::abort();
