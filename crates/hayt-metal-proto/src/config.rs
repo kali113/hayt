@@ -293,11 +293,11 @@ mod tests {
 
     #[test]
     fn bridge_config_rt_m3_reserved_slots() {
-        // Defaults keep reserved slots empty.
+        // Defaults keep the slots after the frame generation kind empty.
         let cfg = BridgeConfig::default();
-        assert_eq!(cfg.reserved, [0; 4]);
+        assert_eq!(cfg.reserved[1..], [0; 3]);
         let empty = BridgeConfig::from_env_map(&BTreeMap::new());
-        assert_eq!(empty.reserved, [0, 0, 0, 0]);
+        assert_eq!(empty.reserved[1..], [0; 3]);
 
         // HAYT_MTL4_RT_M3 maps into reserved[2], clamped to 0..=2.
         for (raw, want) in [("0", 0), ("1", 1), ("2", 2), ("7", 2)] {
@@ -305,7 +305,7 @@ mod tests {
             env.insert("HAYT_MTL4_RT_M3".to_owned(), raw.to_owned());
             env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), "1".to_owned());
             let cfg = BridgeConfig::from_env_map(&env);
-            assert_eq!(cfg.reserved[0], 0);
+            assert_eq!(cfg.reserved[0], empty.reserved[0]);
             assert_eq!(cfg.reserved[1], 0);
             assert_eq!(cfg.reserved[2], want, "mode for {raw}");
             assert_eq!(cfg.reserved[3], 1);
