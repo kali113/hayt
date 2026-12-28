@@ -1,7 +1,7 @@
 //! Wave, SIMD, and quad intrinsic lowering for direct AIR 2.7 compute kernels.
 
 use super::{LowerCtx, MappedVal};
-use crate::emit::air::bitcode::{CastOp, Op as AirOp, V as AirV};
+use crate::emit::air::bitcode::{BinOp, CastOp, Op as AirOp, V as AirV};
 use crate::emit::bitcode::V as DxV;
 
 impl<'a> LowerCtx<'a> {
@@ -19,28 +19,20 @@ impl<'a> LowerCtx<'a> {
                 let z = self.air.c_i32(0);
                 Some(MappedVal::Fields(vec![mask, z, z, z]))
             }
-            // waveReadLaneAt (117)
+            // waveReadLaneAt (117). `air.simd_shuffle` takes a lane in 0..31
+            // (the wave is 32 wide on Apple silicon); a wider or negative DXIL
+            // lane is out of range and misbehaves in hardware (lanes above 31
+            // have been seen to clear the low bits instead of wrapping), so
+            // the lane is masked to the wave first, constants included.
             ("dx.op.waveReadLaneAt.i32", 117) => {
                 let a0 = self.val_of(*args.get(1)?)?;
-                let lane_arg = *args.get(2)?;
-                let lane16 = if let Some(c) = self.const_u32(lane_arg) {
-                    self.air.c_i16(c as i16)
-                } else {
-                    let lane32 = self.val_of(lane_arg)?;
-                    self.air.emit(ab, self.i16_ty, AirOp::Cast { op: CastOp::Trunc, v: lane32 })
-                };
+                let lane16 = self.wave_lane16(*args.get(2)?, ab)?;
                 let fn_id = self.air.declare_fn("air.simd_shuffle.u.i32", self.i32_ty, vec![self.i32_ty, self.i16_ty], 2);
                 Some(MappedVal::Val(self.air.emit(ab, self.i32_ty, AirOp::Call { func: fn_id, args: vec![a0, lane16] })))
             }
             ("dx.op.waveReadLaneAt.f32", 117) => {
                 let a0 = self.val_of(*args.get(1)?)?;
-                let lane_arg = *args.get(2)?;
-                let lane16 = if let Some(c) = self.const_u32(lane_arg) {
-                    self.air.c_i16(c as i16)
-                } else {
-                    let lane32 = self.val_of(lane_arg)?;
-                    self.air.emit(ab, self.i16_ty, AirOp::Cast { op: CastOp::Trunc, v: lane32 })
-                };
+                let lane16 = self.wave_lane16(*args.get(2)?, ab)?;
                 let fn_id = self.air.declare_fn("air.simd_shuffle.f32", self.f32_ty, vec![self.f32_ty, self.i16_ty], 2);
                 Some(MappedVal::Val(self.air.emit(ab, self.f32_ty, AirOp::Call { func: fn_id, args: vec![a0, lane16] })))
             }
@@ -126,16 +118,12 @@ impl<'a> LowerCtx<'a> {
                 let fn_id = self.air.declare_fn("air.simd_prefix_exclusive_sum.f32", self.f32_ty, vec![self.f32_ty], 2);
                 Some(MappedVal::Val(self.air.emit(ab, self.f32_ty, AirOp::Call { func: fn_id, args: vec![a0] })))
             }
-            // quadReadLaneAt (122) -> air.quad_shuffle.u.i32
+            // quadReadLaneAt (122) -> air.quad_shuffle.u.i32. The lane is the
+            // one in the four-lane quad; an outside value reads as the lane
+            // modulo four on D3D, so it is masked to 0..3 like the wave lane.
             ("dx.op.quadReadLaneAt.i32", 122) => {
                 let a0 = self.val_of(*args.get(1)?)?;
-                let lane_arg = *args.get(2)?;
-                let lane16 = if let Some(c) = self.const_u32(lane_arg) {
-                    self.air.c_i16(c as i16)
-                } else {
-                    let lane32 = self.val_of(lane_arg)?;
-                    self.air.emit(ab, self.i16_ty, AirOp::Cast { op: CastOp::Trunc, v: lane32 })
-                };
+                let lane16 = self.lane16(ab, *args.get(2)?, 3)?;
                 let fn_id = self.air.declare_fn("air.quad_shuffle.u.i32", self.i32_ty, vec![self.i32_ty, self.i16_ty], 2);
                 Some(MappedVal::Val(self.air.emit(ab, self.i32_ty, AirOp::Call { func: fn_id, args: vec![a0, lane16] })))
             }
@@ -158,5 +146,22 @@ impl<'a> LowerCtx<'a> {
             }
             _ => None,
         }
+    }
+
+    /// DXIL lane index masked to `mask` and narrowed to the `i16` shuffles take.
+    fn lane16(&mut self, ab: usize, lane_arg: DxV, mask: u32) -> Option<AirV> {
+        if let Some(c) = self.const_u32(lane_arg) {
+            let c16 = (c & mask) as i16;
+            return Some(self.air.c_i16(c16));
+        }
+        let lane32 = self.val_of(lane_arg)?;
+        let mask_v = self.air.c_i32(mask as i32);
+        let masked = self.air.emit(ab, self.i32_ty, AirOp::Bin { op: BinOp::And, a: lane32, b: mask_v, fast_math: 0 });
+        Some(self.air.emit(ab, self.i16_ty, AirOp::Cast { op: CastOp::Trunc, v: masked }))
+    }
+
+    /// `waveReadLaneAt` lane, masked to the 32 lanes of an Apple silicon wave.
+    fn wave_lane16(&mut self, lane_arg: DxV, ab: usize) -> Option<AirV> {
+        self.lane16(ab, lane_arg, 31)
     }
 }
