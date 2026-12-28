@@ -5058,6 +5058,43 @@ pub(crate) mod tests {
 
     #[test]
     fn writing_guarantees_writable_under_concurrent_faults_and_takes() {
+        for quiet in [false, true] {
+            quiet::set(quiet);
+            writable_while_written();
+        }
+        quiet::reset();
+    }
+
+    /// `HAYT_WATCH_QUIET`: a write where nothing is guarded passes over the
+    /// stripes, marks what it wrote and leaves the blocks to the next take;
+    /// one where a block is guarded opens it.
+    #[test]
+    fn a_quiet_write_is_marked_and_guarded_again() {
+        if !stripes() {
+            return;
+        }
+        let before = quiet::set(true);
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert!(read_only(p) && read_only(p + PAGE));
+        for _ in 0..3 {
+            let w = writing(p, PAGE);
+            assert!(writable(p) && read_only(p + PAGE), "the guarded block is opened, the other left");
+            drop(writing(p, PAGE));
+            assert!(writable(p));
+            drop(w);
+            assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)], "the write is seen, and guarded again");
+            assert!(read_only(p));
+        }
+        let _ = quiet::set(false);
+        quiet::reset();
+        let _ = before;
+        drop(t);
+        free(p);
+    }
+
+    fn writable_while_written() {
         let p = pool(2);
         let t = Arc::new(track(p, 2 * PAGE, true).expect("tracked"));
         let _ = t.take(p, p + 2 * PAGE);

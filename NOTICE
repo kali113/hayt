@@ -68,6 +68,9 @@ adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-gpu/src/metal/memory.rs: the lazy commit step size
   (`HAYT_METAL_LAZY_STEP_MB`, 4 MiB on a Mac of 16 GB), adapted from Silica
   (GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/watch/quiet.rs, crates/hayt-gpu/src/watch/striped.rs:
+  announced writes take stripe locks only where a block is guarded, adapted
+  from Silica (GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------
