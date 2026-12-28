@@ -284,7 +284,8 @@ fn unix_path(path: &std::path::Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn unix_path(path: &std::path::Path) -> Option<String> {
-    path.to_str().map(str::to_owned)
+    let s = path.to_str()?;
+    s.starts_with('/').then(|| s.to_owned())
 }
 
 fn make() -> Result<Metal, String> {

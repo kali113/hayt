@@ -1445,6 +1445,12 @@ fn sanitize_float3_on() -> bool {
     *ON.get_or_init(|| !std::env::var("HAYT_METAL_RT_SANITIZE_FLOAT3").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Whether plain index/vertex inputs allocate a GPU clamp/sanitize decode buffer.
+#[cfg(test)]
+pub(super) fn uses_decoded_for_plain() -> bool {
+    plain_clamp_on() || sanitize_float3_on()
+}
+
 /// Returns true iff every float in a 3x4 transform is finite and within `RT_MAX_COORD`.
 fn transform_finite_and_bounded(words: &[u32; 12]) -> bool {
     words.iter().all(|&b| {

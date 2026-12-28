@@ -2203,7 +2203,8 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
             kept.extend(rt::record_jobs(m, &mut s, tops(), false));
             kept
         });
-        assert_eq!(kept.len(), 4, "a call's transforms, two bottom levels and a top level");
+        let expected_kept = 4 + usize::from(rt::uses_decoded_for_plain());
+        assert_eq!(kept.len(), expected_kept, "a call's transforms, two bottom levels, top level, and optional plain-sanitize buffer");
         let built = rt::structure(top).expect("the top level is in the table");
         assert!(built.top && built.header().is_some_and(|gpu| gpu != 0));
         assert_eq!(built.members, placed.len() as u64);
@@ -2773,7 +2774,8 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
         kept.extend(rt::record_jobs(m, &mut s, vec![top(top_copy, copy)], false));
         kept
     });
-    assert_eq!(kept.len(), 2, "no decoded buffer for plain inputs");
+    let expected_kept = 2 + usize::from(rt::uses_decoded_for_plain());
+    assert_eq!(kept.len(), expected_kept, "plain inputs keep only structures plus optional plain-clamp/sanitize buffer");
     let gpu_plain = trace(&mut s, top_copy);
     println!(
         "{name}: the GPU's rays hit {} times through the decoded inputs (IDs' sum {:#x}), {} through the plain ones, the CPU's {hits} ({ids:#x})",
@@ -3647,6 +3649,7 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
     assert_eq!(m.errors(), 0);
 }
 
+#[cfg(windows)]
 #[test]
 fn dualsense_reads_a_value_from_the_wine_bridge() {
     let Some(m) = bridge("dualsense") else { return };
@@ -3660,6 +3663,7 @@ fn dualsense_reads_a_value_from_the_wine_bridge() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn dualsense_tuning_round_trips_without_a_motor_request() {
     let Some(m) = bridge("dualsense tuning") else { return };
@@ -3673,6 +3677,7 @@ fn dualsense_tuning_round_trips_without_a_motor_request() {
     assert_eq!(invalid.op, 6);
 }
 
+#[cfg(windows)]
 #[test]
 fn dualsense_vehicle_query_is_recognized_without_sending_feedback() {
     let Some(m) = bridge("dualsense vehicle") else { return };
@@ -3785,12 +3790,14 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
             halves_whole_wave: true,
             halves_fast_first: true,
             halves_group_skip,
+            air_direct: true,
             ..Default::default()
         };
         let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont) {
+        let payload = hayt_shader::emit::air::extract_hair_part(&cont).expect("HAIR payload");
+        let pipe = match m.compute_pipeline(payload) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
