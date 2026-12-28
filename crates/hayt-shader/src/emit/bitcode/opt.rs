@@ -57,6 +57,7 @@ pub(crate) mod check;
 mod counted_loops;
 mod first_lane;
 mod flat;
+mod join_reads;
 #[cfg(test)]
 mod group;
 mod logic;

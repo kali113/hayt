@@ -982,6 +982,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_MEET_TOGETHER", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FIRST_LANE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_TYPED_FUSE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_JOIN_READS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CHARACTER_GRAPH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
@@ -1544,6 +1545,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
 
     if h.gpu_family <= 8 {
         set(&mut entries, "HAYT_METAL_BOUNDS", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
+        set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_IR_YIELD", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_NATIVE_F16", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
@@ -1582,6 +1584,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
+        set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("ram-16gb"));
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
@@ -1599,6 +1602,17 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-24gb-idle"));
+    }
+
+    // The 16 GB safe profile keeps bounds checks, so joined buffer reads stay off there.
+    let selected = input
+        .profile_file
+        .as_ref()
+        .map(|p| p.name.as_str())
+        .or(input.profile_name.as_deref())
+        .unwrap_or("default");
+    if selected == "16gb-safe" {
+        set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("16gb-safe-bounds"));
     }
 
     // 3. Profile (declarative profiles/<name>.toml)

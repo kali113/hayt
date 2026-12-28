@@ -836,6 +836,15 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.join_reads != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"join reads ");
+        h.update(&[options.join_reads]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -987,6 +996,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         typed_fuse: crate::mac_switches::typed_fuse(),
         guarded_texture_waterfall: crate::mac_switches::guarded_texture_waterfall(),
         texture_width_waterfall: crate::mac_switches::texture_width_waterfall(),
+        join_reads: crate::mac_switches::join_reads(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HAYT_HALVES_WHOLE_WAVE_LDS`).
@@ -2041,6 +2051,7 @@ mod tests {
             hayt_shader::emit::Options { typed_fuse: true, ..off },
             hayt_shader::emit::Options { guarded_texture_waterfall: true, ..off },
             hayt_shader::emit::Options { texture_width_waterfall: true, ..off },
+            hayt_shader::emit::Options { join_reads: 2, ..off },
             hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::SUPEROPT, ..off },
         ] {
             assert_ne!(translation_build(off), translation_build(on));

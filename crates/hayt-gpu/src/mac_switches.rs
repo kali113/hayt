@@ -1498,6 +1498,25 @@ pub(crate) fn texture_width_waterfall() -> bool {
     true
 }
 
+/// Reads of neighbouring dwords of a read-only buffer are one read
+/// (`hayt_shader::emit::Options::join_reads`): 1 within a block, 2 also across
+/// a branch that comes together. On unless `HAYT_JOIN_READS=0` or Direct-AIR
+/// keeps heap bounds checks (`HAYT_METAL_BOUNDS=1`): past the end of a view a
+/// read of four may give 0 for dwords it holds where the bounds checks are on,
+/// so HardwarePolicy turns it off there (Apple 7/8, the 16 GB safe profile).
+pub(crate) fn join_reads() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        if air_bounds_check() {
+            return 0;
+        }
+        match std::env::var("HAYT_JOIN_READS").ok().as_deref() {
+            Some("0" | "off" | "false") => 0,
+            _ => 2,
+        }
+    })
+}
+
 #[cfg(test)]
 mod shader_clean_tests {
     use super::{shader_clean_passes, shader_clean_passes_with_superopt};
