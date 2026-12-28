@@ -32,6 +32,7 @@ typedef struct {
     int ok;
     // Learnt HUD state for this output size (8x8 tiles, packed_float3 = 12 bytes/tile).
     id<MTLBuffer> tiles;
+    id<MTLFence> fence;
     uint64_t tw, th;
     uint32_t frames;
     int fresh;
@@ -189,8 +190,9 @@ static inline int rs_hud_init(RsHudState *s, id<MTLDevice> dev)
     RS_HUD_PSO(hud_seen, "wmHudSeen");
     RS_HUD_PSO(hud_is, "wmHudIs");
 #undef RS_HUD_PSO
-    s->ok = 1;
-    return 1;
+    s->fence = [dev newFence];
+    s->ok = (s->fence != nil);
+    return s->ok;
 }
 
 static inline int rs_hud_ensure_tiles(RsHudState *s, id<MTLDevice> dev, uint64_t outW, uint64_t outH)
@@ -208,23 +210,25 @@ static inline int rs_hud_ensure_tiles(RsHudState *s, id<MTLDevice> dev, uint64_t
 }
 
 static inline void rs_hud_encode_copy(
-    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst)
+    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLFence> fence, id<MTLTexture> src, id<MTLTexture> dst)
 {
     if (!s || !s->ok || !cb || !src || !dst) return;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     if (!e) return;
+    if (fence) [e waitForFence:fence];
     RsHudPutParams p = { (uint32_t)dst.width, (uint32_t)dst.height, 0, 0 };
     [e setComputePipelineState:s->copy_f];
     [e setTexture:src atIndex:0];
     [e setTexture:dst atIndex:1];
     [e setBytes:&p length:sizeof(p) atIndex:0];
     [e dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (fence) [e updateFence:fence];
     [e endEncoding];
 }
 
 // Updates wmHudSeen/wmHudIs from the real pair (cur_hud, prev_hud) and motion (pixel units at render size).
 static inline int rs_hud_encode_learn(
-    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLTexture> cur_hud, id<MTLTexture> prev_hud,
+    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLFence> fence, id<MTLTexture> cur_hud, id<MTLTexture> prev_hud,
     id<MTLTexture> motion_px, int reset)
 {
     if (!s || !s->ok || !cb || !cur_hud || !prev_hud || !motion_px) return 0;
@@ -232,13 +236,16 @@ static inline int rs_hud_encode_learn(
     if (s->fresh) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (!blit) return 0;
+        if (fence) [blit waitForFence:fence];
         [blit fillBuffer:s->tiles range:NSMakeRange(0, s->tiles.length) value:0];
+        if (fence) [blit updateFence:fence];
         [blit endEncoding];
         s->fresh = 0;
     }
     if (reset) return s->frames >= RS_HUD_READY_FRAMES;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     if (!e) return 0;
+    if (fence) [e waitForFence:fence];
     RsHudLearnParams lp = {
         (uint32_t)motion_px.width, (uint32_t)motion_px.height,
         (uint32_t)cur_hud.width, (uint32_t)cur_hud.height,
@@ -256,18 +263,20 @@ static inline int rs_hud_encode_learn(
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:s->hud_is];
     [e dispatchThreads:tiles threadsPerThreadgroup:eight];
+    if (fence) [e updateFence:fence];
     [e endEncoding];
     if (s->frames < RS_HUD_READY_FRAMES) s->frames++;
     return s->frames >= RS_HUD_READY_FRAMES;
 }
 
 static inline void rs_hud_encode_put_layer(
-    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLTexture> made, id<MTLTexture> real_hud,
+    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLFence> fence, id<MTLTexture> made, id<MTLTexture> real_hud,
     id<MTLTexture> scene_cur, id<MTLTexture> cover, id<MTLTexture> dst, int pq)
 {
     if (!s || !s->ok || !cb || !made || !real_hud || !scene_cur || !cover || !dst) return;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     if (!e) return;
+    if (fence) [e waitForFence:fence];
     RsHudPutParams p = { (uint32_t)dst.width, (uint32_t)dst.height, pq ? 1u : 0u, (uint32_t)((dst.width + 7u) / 8u) };
     int f16 = rs_hud_format_is_f16(dst.pixelFormat) && rs_hud_format_is_f16(made.pixelFormat);
     [e setComputePipelineState:f16 ? s->put_layer_h : s->put_layer_f];
@@ -278,15 +287,17 @@ static inline void rs_hud_encode_put_layer(
     [e setTexture:dst atIndex:4];
     [e setBytes:&p length:sizeof(p) atIndex:0];
     [e dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (fence) [e updateFence:fence];
     [e endEncoding];
 }
 
 static inline void rs_hud_encode_put_learnt(
-    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLTexture> made, id<MTLTexture> real_hud, id<MTLTexture> dst)
+    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLFence> fence, id<MTLTexture> made, id<MTLTexture> real_hud, id<MTLTexture> dst)
 {
     if (!s || !s->ok || !cb || !made || !real_hud || !dst || !s->tiles) return;
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     if (!e) return;
+    if (fence) [e waitForFence:fence];
     RsHudPutParams p = { (uint32_t)dst.width, (uint32_t)dst.height, 0u, (uint32_t)((dst.width + 7u) / 8u) };
     int f16 = rs_hud_format_is_f16(dst.pixelFormat) && rs_hud_format_is_f16(made.pixelFormat);
     [e setComputePipelineState:f16 ? s->put_learnt_h : s->put_learnt_f];
@@ -296,5 +307,6 @@ static inline void rs_hud_encode_put_learnt(
     [e setBuffer:s->tiles offset:0 atIndex:0];
     [e setBytes:&p length:sizeof(p) atIndex:1];
     [e dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (fence) [e updateFence:fence];
     [e endEncoding];
 }

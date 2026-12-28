@@ -1096,18 +1096,19 @@ static BOOL present_mtl4_body_impl(
                         if (!rs_layered) {
                             id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
                             [rbe copyFromTexture:src toTexture:rs_cur];
+                            [rbe updateFence:rs_hud.fence];
                             [rbe endEncoding];
                         }
                         if (rs_need_conv) {
-                            rs_hud_encode_copy(&rs_hud, rcb, rs_cur, rs_wcur);
+                            rs_hud_encode_copy(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_wcur);
                             if (!rs_work_prev_valid) {
-                                rs_hud_encode_copy(&rs_hud, rcb, rs_prev, rs_wprev);
+                                rs_hud_encode_copy(&rs_hud, rcb, rs_hud.fence, rs_prev, rs_wprev);
                                 rs_work_prev_valid = 1;
                             }
                         }
                         int rs_learnt_ready = 0;
                         if (!rs_layered) {
-                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, src, rs_prev, rs_motion, rs_reset);
+                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, src, rs_prev, rs_motion, rs_reset);
                         }
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
@@ -1117,14 +1118,16 @@ static BOOL present_mtl4_body_impl(
                         if (rs_show_real) {
                             // Learnt HUD is not ready yet: show the real picture, never a moved HUD.
                             id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
+                            [rbe waitForFence:rs_hud.fence];
                             [rbe copyFromTexture:src toTexture:rs_dst];
+                            [rbe updateFence:rs_hud.fence];
                             [rbe endEncoding];
                             rs_need_history_reset = 1;
                             made = 1;
                         } else {
                             struct redstone_picture rp = {
                                 .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
-                                .motion = rs_motion, .out = rs_net_out, .fence = nil,
+                                .motion = rs_motion, .out = rs_net_out, .fence = rs_hud.fence,
                                 .fov = fg_snap_fov, .reset = rs_reset,
                             };
                             rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
@@ -1140,9 +1143,9 @@ static BOOL present_mtl4_body_impl(
                                 rs_need_history_reset = 0;
                                 if (made > 0) {
                                     if (rs_layered) {
-                                        rs_hud_encode_put_layer(&rs_hud, rcb, rs_net_out, src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
+                                        rs_hud_encode_put_layer(&rs_hud, rcb, rs_hud.fence, rs_net_out, src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
                                     } else {
-                                        rs_hud_encode_put_learnt(&rs_hud, rcb, rs_net_out, src, rs_dst);
+                                        rs_hud_encode_put_learnt(&rs_hud, rcb, rs_hud.fence, rs_net_out, src, rs_dst);
                                     }
                                 }
                             }
