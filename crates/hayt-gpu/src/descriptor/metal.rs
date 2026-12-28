@@ -6696,7 +6696,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         w: address(w[3]),
         compare: if comparison { crate::pipeline::metal::compare(windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(w[6] as i32)) } else { 0 },
         reduction,
-        anisotropy: if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 },
+        anisotropy: if anisotropic { 16 } else { 1 },
         lod_min: u64::from(w[11]),
         lod_max: u64::from(w[12]),
         lod_bias: u64::from(w[4]),
@@ -8029,9 +8029,9 @@ mod tests {
         // Point, clamp; comparison less-equal; opaque white border.
         let c = sampler_args(&[0x80, 3, 4, 3, 0, 1, 4, 1.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits(), 0, 0]);
         assert_eq!((c.min, c.mag, c.mip, c.u, c.v, c.compare, c.border), (0, 0, 1, 0, 5, 3, 2));
-        // Anisotropic.
+        // Anisotropic (forced to 16x for A/B).
         let a = sampler_args(&[0x55, 1, 1, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!((a.min, a.mag, a.anisotropy), (1, 1, 8));
+        assert_eq!((a.min, a.mag, a.anisotropy), (1, 1, 16));
     }
     #[test]
     fn late_entries_are_written_by_the_gpu_and_hold_later_ones_back() {

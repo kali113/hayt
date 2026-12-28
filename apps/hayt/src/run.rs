@@ -946,6 +946,11 @@ pub fn run(
     // Always-on 4× job-batch pool headroom for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::job_batches::install(image.base()) };
+    crate::camera_turn::install(image.base(), image.info().size_of_image as usize);
+    crate::probe_spacing::install(image.base(), image.info().size_of_image as usize);
+    // Always-on far-shadow cull for this A/B branch (factor 48.0).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::far_shadows::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,

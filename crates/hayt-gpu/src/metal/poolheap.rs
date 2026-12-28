@@ -534,7 +534,9 @@ fn lay_out(
     let (shares, any) = sharing(&spans, &pages);
     let with_pages: Vec<usize> = (0..spans.len()).filter(|&i| any[i]).collect();
     let ones: Vec<(u64, u64)> = with_pages.iter().map(|&i| sized[i]).collect();
-    let (offsets, top) = pack(&ones, |a, b| shares[with_pages[a]][with_pages[b]]);
+    let bytes = |k: usize| spans[with_pages[k]].1 - spans[with_pages[k]].0;
+    let (offsets, top) =
+        pack(&ones, |a, b| shares[with_pages[a]][with_pages[b]].allows(bytes(a).min(bytes(b))));
     let reused = had.filter(|h| top != 0 && h.size >= top);
     let again = reused.is_some();
     let heap = match reused {
@@ -615,27 +617,41 @@ pub(crate) fn pack(ones: &[(u64, u64)], shares: impl Fn(usize, usize) -> bool) -
     (offsets, placed.iter().map(|p| p.1).max().unwrap_or(0))
 }
 
-/// Which pairs of `spans` (start, end, in title memory) share a physical
-/// page, given the `pages` mapped there in address order: a matrix, and for
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Common {
+    page: bool,
+    bytes: usize,
+}
+
+impl Common {
+    fn allows(self, smaller: usize) -> bool {
+        self.page && self.bytes != 0 && self.bytes * 10 >= smaller * 9
+    }
+}
+
+/// What pairs of `spans` (start, end, in title memory) have in common, given
+/// the physical `pages` mapped there in address order: a matrix, and for
 /// each span whether any page lies under it.
-fn sharing(spans: &[(usize, usize)], pages: &[(usize, [usize; 2])]) -> (Vec<Vec<bool>>, Vec<bool>) {
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+fn sharing(spans: &[(usize, usize)], pages: &[(usize, [usize; 2])]) -> (Vec<Vec<Common>>, Vec<bool>) {
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
     let mut any = vec![false; spans.len()];
     for (i, &(from, to)) in spans.iter().enumerate() {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
         for p in pages[first..].iter().take_while(|p| p.0 < to) {
             let there = by_page.entry(p.1).or_default();
-            if there.last() != Some(&i) {
-                there.push(i);
+            if there.last().is_none_or(|t| t.0 != i) {
+                there.push((i, from.saturating_sub(p.0), (to - p.0).min(PAGE)));
             }
             any[i] = true;
         }
     }
-    let mut shares = vec![vec![false; spans.len()]; spans.len()];
+    let mut shares = vec![vec![Common::default(); spans.len()]; spans.len()];
     for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
+        for &(i, from, to) in there {
+            for &(j, start, end) in there.iter().filter(|t| t.0 != i) {
+                let common = &mut shares[i][j];
+                common.page = true;
+                common.bytes += to.min(end).saturating_sub(from.max(start));
             }
         }
     }
@@ -796,7 +812,11 @@ fn census(s: &mut State, frame: u64, placement: u64) {
         // Targets with pages under them are what would be placed.
         let placeable: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].target && any[i]).collect();
         let sized: Vec<(u64, u64)> = placeable.iter().map(|&i| (ones[i].size, ones[i].align.max(PAGE as u64))).collect();
-        let (_, top) = pack(&sized, |a, b| shares[placeable[a]][placeable[b]]);
+        let (_, top) = pack(&sized, |a, b| {
+            let sa = ones[placeable[a]].end - ones[placeable[a]].address;
+            let sb = ones[placeable[b]].end - ones[placeable[b]].address;
+            shares[placeable[a]][placeable[b]].allows(sa.min(sb))
+        });
         let own: u64 = sized.iter().map(|o| o.0).sum();
         let title: u64 = placeable.iter().map(|&i| (ones[i].end - ones[i].address) as u64).sum();
         let sum_of = |pick: &dyn Fn(&One, bool) -> bool| -> (usize, u64) {
@@ -808,7 +828,7 @@ fn census(s: &mut State, frame: u64, placement: u64) {
         let msaa = sum_of(&|o, a| o.target && a && o.desc.sample_count > 1);
         let depth = sum_of(&|o, a| o.target && a && o.desc.flags & 2 != 0);
         let big = sum_of(&|o, a| o.target && a && o.size > 64 << 20);
-        let partners = placeable.iter().filter(|&&i| placeable.iter().any(|&j| shares[i][j])).count();
+        let partners = placeable.iter().filter(|&&i| placeable.iter().any(|&j| shares[i][j].page)).count();
         // What changed since the last line of this placement.
         let addresses: Vec<usize> = ones.iter().map(|o| o.address).collect();
         let pages_sum = pages.iter().fold(0u64, |h, p| {
@@ -872,7 +892,7 @@ fn census(s: &mut State, frame: u64, placement: u64) {
                 o.desc.format,
                 o.desc.sample_count,
                 o.desc.flags,
-                placeable.iter().filter(|&&j| shares[i][j]).count(),
+                placeable.iter().filter(|&&j| shares[i][j].page).count(),
             );
         }
     }
@@ -915,9 +935,14 @@ mod tests {
         let pages = [(0x10000, [1, 7]), (0x20000, [1, 8]), (0x30000, [1, 7])];
         let spans = [(0x10000, 0x18000), (0x20000, 0x30000), (0x30000, 0x38000), (0x50000, 0x60000)];
         let (shares, any) = sharing(&spans, &pages);
-        assert!(shares[0][2] && shares[2][0]);
-        assert!(!shares[0][1] && !shares[1][2] && !shares[0][0]);
+        assert!(shares[0][2].page && shares[2][0].page);
+        assert!(!shares[0][1].page && !shares[1][2].page && !shares[0][0].page);
+        assert!(shares[0][2].allows(0x8000));
         assert_eq!(any, vec![true, true, true, false]);
+        // Only 10% overlap fails the 90% aliasing gate.
+        let edge = [(0x10000, 0x1a000), (0x19000, 0x23000)];
+        let (es, _) = sharing(&edge, &[(0x10000, [1, 1]), (0x20000, [1, 2])]);
+        assert!(es[0][1].page && !es[0][1].allows(0xa000));
         // A span that starts inside a page has that page under it.
         let (_, any) = sharing(&[(0x18000, 0x19000)], &pages);
         assert_eq!(any, vec![true]);

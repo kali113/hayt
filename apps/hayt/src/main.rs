@@ -8,11 +8,14 @@
 // keeps the full lint.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod camera_turn;
 mod census;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod character_graph;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cull_area;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod far_shadows;
 #[cfg(windows)]
 mod first_person_fov;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -30,6 +33,7 @@ mod mods;
 mod mips;
 #[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
+mod probe_spacing;
 mod replay;
 mod run;
 mod shader;
