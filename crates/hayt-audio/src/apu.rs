@@ -236,6 +236,19 @@ fn async_worker_count() -> usize {
     (logical / 4).clamp(1, 4)
 }
 
+/// Whether the audio thread `role` goes on the real-time policy: the mixer,
+/// the threads that call the decoders, and the workers the mixer waits for
+/// (Opus, reverb, XMA — always on in this A/B branch, no switch).
+#[cfg(any(windows, test))]
+fn wants_realtime(role: &str, output: bool) -> bool {
+    match role {
+        "apu-mixer" | "apu-caller" | "dsp-caller"
+        | "apu-worker" | "dsp-worker" | "xma-decoder-0" | "xma-decoder-1" => true,
+        "audio-output" => output,
+        _ => false,
+    }
+}
+
 /// Promotes the calling real-time audio thread once to `THREAD_PRIORITY_HIGHEST`
 /// and, through the Metal bridge, to a Mach real-time or precedence policy
 /// (Wine's priorities do not reach macOS's scheduler), so it is not starved
@@ -268,7 +281,7 @@ pub(crate) fn promote_audio_thread(role: &'static str) {
             let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
             // The thread that writes each 10 ms period to the device: real-time only with HAYT_AUDIO_OUTPUT_RT=1.
             let output_rt = role == "audio-output" && std::env::var_os("HAYT_AUDIO_OUTPUT_RT").is_some_and(|v| v == "1");
-            let realtime = (matches!(role, "apu-mixer" | "apu-caller" | "dsp-caller") || output_rt)
+            let realtime = wants_realtime(role, output_rt)
                 && std::env::var_os("HAYT_AUDIO_RT").is_none_or(|v| v != "0");
             let (qos_ok, qos_status, qos_rc, rt_kr) = hayt_metal_bridge::promote_current_thread_qos(realtime);
             // SAFETY: plain query of calling thread's Windows TID.
@@ -873,6 +886,23 @@ pub fn module() -> HleModule {
 mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
+
+    #[test]
+    fn workers_join_realtime_policy() {
+        const ROLES: [&str; 8] = [
+            "apu-mixer", "apu-caller", "dsp-caller", "audio-output",
+            "apu-worker", "dsp-worker", "xma-decoder-0", "xma-decoder-1",
+        ];
+        assert_eq!(
+            ROLES.map(|role| wants_realtime(role, false)),
+            [true, true, true, false, true, true, true, true]
+        );
+        assert_eq!(
+            ROLES.map(|role| wants_realtime(role, true)),
+            [true, true, true, true, true, true, true, true]
+        );
+        assert!(!wants_realtime("shader", true));
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
