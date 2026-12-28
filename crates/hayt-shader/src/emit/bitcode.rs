@@ -463,6 +463,29 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// The [`Module::fast_math_flags`] of a float operation on `a` and `b`:
+    /// none beside a constant that is infinite or no number. Programs
+    /// multiply by infinity for a hard limit (saturated: 1 above zero, else
+    /// 0), and Metal's compiler takes a fast operation with infinity as
+    /// undefined, so the limit was lost. Half constants are stored as
+    /// [`Const::Float`] bits too, so their type picks the mask (half
+    /// infinity is 0x7C00; as f32 bits that would be a small number).
+    fn float_flags(&self, a: V, b: V) -> u64 {
+        let endless = |v: V| match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                let mask = match self.types[ty.0 as usize] {
+                    TypeDef::Half => 0x7C00,
+                    TypeDef::Float => 0x7F80_0000,
+                    _ => return false,
+                };
+                matches!(c, Const::Float(x) if x & mask == mask)
+            }
+            _ => false,
+        };
+        if endless(a) || endless(b) { 0 } else { self.fast_math_flags }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -2025,8 +2048,9 @@ impl Module {
                 match &inst.op {
                     Op::Bin(op, a, b) => {
                         let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
-                        if is_fp && self.fast_math_flags != 0 {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
+                        let flags = if is_fp { self.float_flags(*a, *b) } else { 0 };
+                        if flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }
@@ -2414,6 +2438,35 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_operation_with_infinity_is_not_fast() {
+        let mut m = Module { fast_math_flags: 0x19, ..Default::default() };
+        let [one, inf, less, nan] = [1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].map(|x| m.f32(x.to_bits()));
+        assert_eq!(m.float_flags(one, one), 0x19);
+        for v in [inf, less, nan] {
+            assert_eq!([m.float_flags(v, one), m.float_flags(one, v)], [0, 0]);
+        }
+        // A whole number with the same bits is none.
+        let whole = m.i32(0x7F80_0000);
+        assert_eq!(m.float_flags(whole, one), 0x19);
+        // Half constants: infinity 0x7C00, NaN 0x7E00 are endless; a half
+        // whose bits look like an f32 infinity is just a small number.
+        let ht = m.half();
+        let h_one = m.constant(ht, Const::Float(0x3C00));
+        let h_inf = m.constant(ht, Const::Float(0x7C00));
+        let h_neg_inf = m.constant(ht, Const::Float(0xFC00));
+        let h_nan = m.constant(ht, Const::Float(0x7E00));
+        let h_small = m.constant(ht, Const::Float(0x7BFF)); // largest finite half
+        assert_eq!(m.float_flags(h_one, h_one), 0x19);
+        assert_eq!(m.float_flags(h_small, h_one), 0x19);
+        for v in [h_inf, h_neg_inf, h_nan] {
+            assert_eq!([m.float_flags(v, h_one), m.float_flags(h_one, v)], [0, 0]);
+        }
+        // An f32 with bits that are a half infinity is a tiny number.
+        let tiny = m.f32(0x0000_7C00);
+        assert_eq!(m.float_flags(tiny, one), 0x19);
+    }
 
     #[test]
     fn vbr_and_blocks() {
