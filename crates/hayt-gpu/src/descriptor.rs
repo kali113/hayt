@@ -17,14 +17,14 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod metal;
 // Also built for tests, which run where `host` cannot.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod paged;
 // mac: plain std too.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod pool;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod reports;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod slots;
 // mac: views named whole in their records (`HAYT_VIEW_INLINE`).
 pub(crate) mod inline;
