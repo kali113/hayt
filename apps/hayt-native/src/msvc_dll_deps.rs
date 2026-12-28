@@ -182,8 +182,13 @@ static mut LC_LOCALE_NAMES: [*const u16; 6] = [
     C_NAME_W.as_ptr(), C_NAME_W.as_ptr(), C_NAME_W.as_ptr(),
     C_NAME_W.as_ptr(), C_NAME_W.as_ptr(), C_NAME_W.as_ptr(),
 ];
-static LOCALE_LOCK: Mutex<()> = Mutex::new(());
-static mut LOCALE_GUARD: Option<std::sync::MutexGuard<'static, ()>> = None;
+static LOCALE_LOCK: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+static LOCALE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn cur_tid() -> u64 {
+    unsafe extern "C" { fn pthread_self() -> *mut c_void; }
+    unsafe { pthread_self() as u64 }
+}
 
 extern "C" fn dep_setlocale(_cat: i32, _locale: *const c_char) -> *const c_char { C_NAME.as_ptr().cast() }
 extern "C" fn dep_pctype_func() -> *const u16 { unsafe { PCTYPE_TABLE.as_ptr().add(1) } }
@@ -191,8 +196,26 @@ extern "C" fn dep_mb_cur_max_func() -> i32 { 1 }
 extern "C" fn dep_lc_codepage_func() -> u32 { 65001 }
 extern "C" fn dep_lc_collate_cp_func() -> i32 { 0 }
 extern "C" fn dep_lc_locale_name_func() -> *const *const u16 { (&raw const LC_LOCALE_NAMES).cast() }
-extern "C" fn dep_lock_locales() { unsafe { LOCALE_GUARD = Some(LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner())); } }
-extern "C" fn dep_unlock_locales() { unsafe { LOCALE_GUARD = None; } }
+extern "C" fn dep_lock_locales() {
+    let tid = cur_tid();
+    let mut g = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while g.1 > 0 && g.0 != tid {
+        g = LOCALE_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g.0 = tid;
+    g.1 += 1;
+}
+extern "C" fn dep_unlock_locales() {
+    let tid = cur_tid();
+    let mut g = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 == tid && g.1 > 0 {
+        g.1 -= 1;
+        if g.1 == 0 {
+            g.0 = 0;
+            LOCALE_CV.notify_one();
+        }
+    }
+}
 
 // ============================================================================
 // Stdio & filesystem extras

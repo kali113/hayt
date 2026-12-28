@@ -935,7 +935,8 @@ impl Host {
 
     /// Calls `DllMain(base, DLL_PROCESS_ATTACH, 0)` on each attached side-by-side DLL in order.
     pub fn init_dlls(&self) {
-        for &(base, entry_rva) in &self.dll_entries {
+        // Initialize dependencies before dependents (BFS discovered dependents first).
+        for &(base, entry_rva) in self.dll_entries.iter().rev() {
             let entry = base.wrapping_add(u64::from(entry_rva));
             let _ = call_guest(entry, &[base, 1, 0], 0);
         }
