@@ -927,6 +927,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::fence_sleep::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on thread-local pipeline lookup cache for this A/B branch.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::kept_pipelines::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
