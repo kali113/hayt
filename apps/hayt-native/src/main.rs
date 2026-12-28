@@ -10,6 +10,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+#[cfg(target_os = "macos")]
+mod crt;
+
 #[derive(Parser)]
 #[command(name = "hayt-native", about = "Native ARM64 macOS host (no Wine, no Mast)")]
 struct Cli {
@@ -379,7 +382,7 @@ fn compile_recompiled_unit(work: &Path, c_files: &[PathBuf]) -> Result<PathBuf> 
 
 #[cfg(target_os = "macos")]
 fn native_imports() -> Vec<hayt_rt::Import> {
-    vec![
+    let mut imports = vec![
         hayt_rt::Import {
             name: "Sleep",
             binding: hayt_rt::Binding::Typed(win32_sleep as *const std::ffi::c_void, "i>v"),
@@ -493,7 +496,9 @@ fn native_imports() -> Vec<hayt_rt::Import> {
                 "i>v",
             ),
         },
-    ]
+    ];
+    imports.extend(crt::imports());
+    imports
 }
 
 fn cmd_check_imports(pe_path: &Path) -> Result<()> {
