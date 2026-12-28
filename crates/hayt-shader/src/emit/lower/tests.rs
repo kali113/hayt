@@ -120,6 +120,19 @@ fn lower_mac(
     wave64: bool,
     mac: super::Mac,
 ) -> Result<Lowered, crate::ShaderError> {
+    lower_more(words, layout, used, wave64, mac, Default::default())
+}
+
+/// [`lower_mac`] with the waterfall loops `more` asks for traced too
+/// (`resource::MoreLoops`).
+fn lower_more(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    wave64: bool,
+    mac: super::Mac,
+    more: resource::MoreLoops,
+) -> Result<Lowered, crate::ShaderError> {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
     let native = NativeProgram {
@@ -137,7 +150,7 @@ fn lower_mac(
     };
     let p = ir::build(&native.code, wave64, 256).unwrap();
     let st = structure::structure(&p).unwrap();
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let res = resource::track_with(&p, &native.layout, native.stage, Some(&st), more)?;
     let io = io::raise(&p, &native).unwrap();
     lower(&Parts {
         native: &native,
@@ -611,6 +624,27 @@ fn a_waterfall_loop_that_only_sizes_takes_the_kind_of_the_sampled_one() {
     ];
     let (layout, used) = texture_and_uav_tables();
     lower_wave(&words, layout, used, false).unwrap();
+}
+
+#[test]
+fn a_width_only_waterfall_loop_taken_leaves_no_wave_op() {
+    use crate::resource::width_tests::SIZED_AND_LOADED;
+    // Each lane's texture width, then a texel: without the width loop
+    // taken one `v_readfirstlane_b32` stays (the texel loop's); with it,
+    // none does.
+    let (layout, used) = texture_and_uav_tables();
+    let off = lower_wave(SIZED_AND_LOADED, layout.clone(), used.clone(), false).unwrap();
+    assert!(off.wave_ops);
+    let on = lower_more(
+        SIZED_AND_LOADED,
+        layout,
+        used,
+        false,
+        Default::default(),
+        resource::MoreLoops { width: true },
+    )
+    .unwrap();
+    assert!(!on.wave_ops, "both loops became each lane's own");
 }
 
 #[test]

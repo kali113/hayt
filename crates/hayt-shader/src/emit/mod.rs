@@ -992,6 +992,10 @@ pub struct Options {
     pub first_lane: bool,
     /// Fuses consecutive diamond branches sharing the same condition (`HAYT_TYPED_FUSE=1`).
     pub typed_fuse: bool,
+    /// In a wave32 compute program, a waterfall loop that only reads the width of each lane's own 1D texture is one
+    /// pass, with each lane asking for its own (`resource::width`). Exact, or the loop stays as it was. The shader
+    /// cache keys on it. Mac.
+    pub texture_width_waterfall: bool,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1320,13 +1324,17 @@ struct Prepared<'a> {
 }
 
 fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
-    prepare_for(container, false)
+    prepare_for(container, false, Default::default())
 }
 
 /// [`prepare`]; `thread_counts`: a compute program is structured with EXEC
 /// on entry the lanes a dispatch counted in threads launches
-/// ([`Options::thread_counts`]).
-fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, ShaderError> {
+/// ([`Options::thread_counts`]); `more`: further waterfall loops to take for one.
+fn prepare_for(
+    container: &[u8],
+    thread_counts: bool,
+    more: resource::MoreLoops,
+) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -1359,7 +1367,7 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         p.thread_counts = true;
         st = structure::structure(&p);
     }
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let res = resource::track_with(&p, &native.layout, native.stage, st.as_ref().ok(), more)?;
     let io = io::raise(&p, &native)?;
     let st = st?;
     Ok(Prepared {
@@ -1415,8 +1423,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts)?;
-    emit_pruned(
+    // (A console wave of 32 lanes is one host wave there.)
+    let more = resource::MoreLoops {
+        width: options.texture_width_waterfall && options.host_wave32,
+    };
+    let prep = prepare_for(container, options.thread_counts, more)?;
+    let made = emit_pruned(
         &EmitInput {
             c: &prep.c,
             native: &prep.native,
@@ -1427,7 +1439,12 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
         },
         options,
         None,
-    )
+    );
+    if made.is_err() && !prep.res.waterfall.more.is_empty() {
+        // Refused with those loops taken, it may translate as it did without.
+        return translate_with(container, Options { texture_width_waterfall: false, ..options });
+    }
+    made
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (or
@@ -1773,7 +1790,7 @@ pub fn translate_fused_geom(
     options: Options,
     geom: FusedGeom,
 ) -> Result<Vec<u8>, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts)?;
+    let prep = prepare_for(container, options.thread_counts, Default::default())?;
     if prep.native.stage != HwStage::Vs {
         return Err(ShaderError::Unsupported {
             offset: 0,

@@ -1435,6 +1435,13 @@ pub(crate) fn typed_fuse() -> bool {
     *ON.get_or_init(|| setting(std::env::var("HAYT_TYPED_FUSE").ok().as_deref(), false))
 }
 
+/// Whether a wave32 compute program's waterfall loop that only reads the width of each lane's own 1D texture is one
+/// pass (`hayt_shader::emit::Options::texture_width_waterfall`). Always on: exact, or the loop stays as it was and the
+/// program translates without it.
+pub(crate) fn texture_width_waterfall() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod shader_clean_tests {
     use super::{shader_clean_passes, shader_clean_passes_with_superopt};
