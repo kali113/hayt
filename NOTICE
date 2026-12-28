@@ -65,6 +65,9 @@ adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-shader/src/emit/lower/exchange.rs: one ballot handed across the
   halves for every read of a condition in a block, adapted from work by
   alexesprit (GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/metal/memory.rs: the lazy commit step size
+  (`HAYT_METAL_LAZY_STEP_MB`, 4 MiB on a Mac of 16 GB), adapted from Silica
+  (GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

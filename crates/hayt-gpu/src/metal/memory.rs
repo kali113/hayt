@@ -223,6 +223,22 @@ pub(crate) fn lazy_sections() -> [u64; 4] {
 
 const LAZY_STEP: usize = 32 << 20;
 const LAZY_MIN: usize = 64 << 20;
+/// The step size (`HAYT_METAL_LAZY_STEP_MB`, a power of two up to [`LAZY_STEP`];
+/// default 32, and 4 on a Mac of 16 GB by hardware policy): a step is wired
+/// whole from its first use, with the pages the title never wrote, so smaller
+/// steps wire less of them and make more buffers.
+fn lazy_step() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mb = std::env::var("HAYT_METAL_LAZY_STEP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(32, |v| v.clamp(1, 32));
+        // A power of two: the largest not above `mb`.
+        let step = 1usize << (usize::BITS - 1 - mb.leading_zeros());
+        step << 20
+    })
+}
 /// Steps wrapped without residency (count), those made resident since
 /// (count, bytes), and the bytes of all steps.
 static LAZY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2064,8 +2080,9 @@ pub(crate) fn wrap(at: usize, len: usize) {
     // used (`lazy_residency`).
     if who == 0 && len >= LAZY_MIN && lazy_residency() {
         SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
-        for from in (at..at + len).step_by(LAZY_STEP) {
-            wrap_range(m, from, (at + len - from).min(LAZY_STEP), who, true);
+        let step = lazy_step();
+        for from in (at..at + len).step_by(step) {
+            wrap_range(m, from, (at + len - from).min(step), who, true);
         }
         return;
     }
