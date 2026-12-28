@@ -73,7 +73,13 @@ impl StaticSampler {
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias: if bits(w[2], 0, 14) != 0 {
+                ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0
+            } else {
+                // The secondary bias (bits 19:14, signed 4 fraction bits)
+                // applies when the first is zero, as in the sampler heap.
+                ((bits(w[2], 14, 6) << 26) as i32 >> 26) as f32 / 16.0
+            },
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
@@ -215,5 +221,18 @@ mod tests {
 
         let linear_mip = StaticSampler::from_words([0, w1, 2 << 26, 0]);
         assert_eq!(linear_mip.filter, 1);
+    }
+
+    #[test]
+    fn secondary_lod_bias_is_used_when_the_first_is_zero() {
+        // Word 2 bias bits 0-13 zero, bits 19:14 = -25 (-1.5625).
+        let sec = (-25i32 as u32 & 0x3f) << 14;
+        let s = StaticSampler::from_words([0x2000, 0x00FF_F000, 0x1810_0000 | sec, 0x8000_0000]);
+        assert_eq!(s.mip_lod_bias, -1.5625);
+        let s = StaticSampler::from_words([0x2000, 0x00FF_F000, 0x1810_0000 | (12u32 << 14), 0x8000_0000]);
+        assert_eq!(s.mip_lod_bias, 0.75);
+        // A set first bias wins.
+        let s = StaticSampler::from_words([0x2000, 0x00FF_F000, 0x1810_0080 | sec, 0x8000_0000]);
+        assert_eq!(s.mip_lod_bias, 0.5);
     }
 }

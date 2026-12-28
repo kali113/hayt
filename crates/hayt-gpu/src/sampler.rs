@@ -33,6 +33,21 @@ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     }
 }
 
+/// The console's two LOD bias fields as one: word 11 is an f32, word 12
+/// bits 19:14 (signed 6-bit, 4 fraction bits) is the secondary bias the
+/// title may write while leaving word 11 zero. The hardware scales the
+/// secondary bias per texture view, which the sampler state cannot carry,
+/// so it is used in full when word 11 is zero.
+fn lod_bias(primary: u32, secondary: u32) -> f32 {
+    let first = f32::from_bits(primary);
+    if first == 0.0 {
+        let sec = ((secondary >> 14) & 0x3f) as i32;
+        ((sec << 26) >> 26) as f32 / 16.0
+    } else {
+        first
+    }
+}
+
 /// Sanitizes an LOD bound for D3D12, substituting `fallback` for `NaN` and clamping infinities.
 fn finite_lod(value: f32, fallback: f32) -> f32 {
     if value.is_nan() {
@@ -55,7 +70,11 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     // maximum 2.
     let (mip, mode) = (words[3], words[5]);
     let (anisotropy, compare) = (words[13], words[16]);
-    let bias = f(11);
+    // The title may put its bias only in the secondary field (word 12
+    // bits 19:14, signed 4-fraction-bit fixed point), leaving word 11 zero;
+    // the console scales the secondary one per texture, which the sampler
+    // state cannot express, and the texture descriptor's scale is not here.
+    let bias = lod_bias(words[11], words[12]);
     let linear = |x: u32| u32::from(x == 1 || x == 3);
     let aniso = mag >= 2 || min >= 2;
     // The console compares when the instruction says so, with the
@@ -286,5 +305,22 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn secondary_lod_bias_is_used_when_the_first_is_zero() {
+        // -1.585 (log2 1/3) in signed 4-fraction-bit fixed point is -25/16.
+        assert_eq!(lod_bias(0, (-25i32 as u32 & 0x3f) << 14), -1.5625);
+        assert_eq!(lod_bias(0, 12u32 << 14), 0.75);
+        // Word 11 wins when it is set; the secondary field is not added.
+        assert_eq!(lod_bias((-2.0f32).to_bits(), 12u32 << 14), -2.0);
+        // Bits outside 19:14 do not leak into the bias.
+        assert_eq!(lod_bias(0, 0xffff_ffff), -1.0 / 16.0);
+        let mut w = [0u32; 27];
+        w[1] = 1;
+        w[12] = (-25i32 as u32 & 0x3f) << 14;
+        assert_eq!(console(&w, true).MipLODBias, -1.5625);
+        w[11] = (-2.0f32).to_bits();
+        assert_eq!(console(&w, true).MipLODBias, -2.0);
     }
 }
