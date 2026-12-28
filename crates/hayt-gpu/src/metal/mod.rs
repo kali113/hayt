@@ -43,13 +43,13 @@ pub(crate) mod hair_blur;
 mod tests;
 
 use std::sync::atomic::AtomicU64;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Duration;
 
 #[cfg(all(test, windows, hayt_dxc_metal))]
@@ -58,13 +58,11 @@ use bridge::{
     Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, VmDetachArgs, VmRemapArgs,
 };
 #[cfg(any(windows, target_os = "macos"))]
-use bridge::{DisplayArgs, NewBufferArgs, ResidentArgs, WrapArgs};
+use bridge::{DisplayArgs, NewBufferArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs};
 #[cfg(windows)]
-use bridge::{LayerArgs, PanelArgs, PresentArgs, SubmitArgs, WaitArgs};
+use bridge::{LayerArgs, PanelArgs, PresentArgs};
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use bridge::TextureArgs;
-#[cfg(windows)]
-pub(crate) use bridge::{SamplerArgs, ViewArgs};
+pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
 pub(crate) use bridge::{DepthArgs, VertexInput, blend_word};
 #[cfg(windows)]
 pub(crate) use stream::{Handle, Stream};
@@ -844,7 +842,7 @@ impl Metal {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Metal {
     /// A depth-stencil state.
     pub(crate) fn depth_state(&self, mut desc: DepthArgs) -> Option<Handle> {
@@ -856,6 +854,7 @@ impl Metal {
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
+    #[cfg(windows)]
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
@@ -1047,7 +1046,7 @@ struct Presenting {
 /// (`worst_ms`), and with the switch the count of such frames (`hitches`).
 /// The time in the bridge's submit calls, never reset: for a long frame's
 /// line (`HAYT_METAL_HITCH_MS`) to take the difference of.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SUBMIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
