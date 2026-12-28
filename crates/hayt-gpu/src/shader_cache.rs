@@ -214,10 +214,17 @@ pub fn halves_shared_lds() -> bool {
 }
 
 /// Whether one-wave groups that share LDS get the exact order of
-/// `hayt_shader::emit::Options::lds_order` where there is one
+/// `hayt_shader::emit::Options::lds_order` in every program
 /// (`HAYT_HALVES_LDS_ORDER=1`; the rule is in `mac_switches`).
 pub fn halves_lds_order() -> bool {
     crate::mac_switches::lds_order()
+}
+
+/// Whether the program in `container` gets that order: with
+/// `HAYT_HALVES_LDS_ORDER=1`, or when the switch (or its default list)
+/// names the program's hash. What `run` applies per program.
+pub fn halves_lds_order_for(container: &[u8]) -> bool {
+    crate::mac_switches::lds_order_for(container)
 }
 
 /// Whether lane reads across 32-lane halves are handed over through
@@ -2021,6 +2028,17 @@ mod tests {
         assert_ne!(translation_build(off), translation_build(on(0x3a4)));
         assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
         assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { frame_seconds_at: None, ..off }));
+    }
+
+    /// The LDS order (`Options::lds_order`) changes the translation, so the
+    /// cache keys on it; off, the key is the one without it, so only the
+    /// programs it is on for get new entries.
+    #[test]
+    fn the_cache_keys_on_lds_order() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { lds_order: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { lds_order: false, ..off }));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

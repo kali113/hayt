@@ -1,7 +1,7 @@
 //! The defaults of the switches that name the title's shader programs:
 //! `HAYT_UAV_SIZE_LEVEL0`, `HAYT_HALVES_WHOLE_WAVE_LDS`,
-//! `HAYT_TEXTURE_BACK`, and the program `HAYT_EXPOSURE_REALTIME`
-//! changes. They come from the user's title profile (its `[shaders]`, which
+//! `HAYT_HALVES_LDS_ORDER`, `HAYT_TEXTURE_BACK`, and the program
+//! `HAYT_EXPOSURE_REALTIME` changes. They come from the user's title profile (its `[shaders]`, which
 //! `apps/hayt` gives here at start), else from the values built in, until
 //! every profile carries them; a switch set in the environment wins over
 //! both. `HAYT_NO_DEPTH_WRITE` is opt-in via the environment variable only
@@ -19,6 +19,10 @@ pub struct Defaults {
     /// Each switch's value, as the switch takes it.
     pub uav_size_level0: Option<String>,
     pub halves_whole_wave_lds: Option<String>,
+    /// The compute programs, by hash, that get waits for the other half of
+    /// a 64-lane wave where they share group memory: the four in which
+    /// the brightness grid read wrong values at random without them.
+    pub halves_lds_order: Option<String>,
     pub no_depth_write: Option<String>,
     pub texture_back: Option<String>,
     /// The exposure program's hash (16 digits, as `shader translated` lines
@@ -34,6 +38,10 @@ pub fn built_in() -> Defaults {
         halves_whole_wave_lds: Some(
             "03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,\
              11276d0c8bbe180a"
+                .into(),
+        ),
+        halves_lds_order: Some(
+            "9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc,fd46520032208bed"
                 .into(),
         ),
         no_depth_write: None,
@@ -69,6 +77,7 @@ fn default_of(d: &Defaults, name: &str) -> Option<String> {
     match name {
         "HAYT_UAV_SIZE_LEVEL0" => d.uav_size_level0.clone(),
         "HAYT_HALVES_WHOLE_WAVE_LDS" => d.halves_whole_wave_lds.clone(),
+        "HAYT_HALVES_LDS_ORDER" => d.halves_lds_order.clone(),
         "HAYT_NO_DEPTH_WRITE" => d.no_depth_write.clone(),
         "HAYT_TEXTURE_BACK" => d.texture_back.clone(),
         _ => None,
@@ -90,16 +99,24 @@ mod tests {
         assert_eq!(default_of(&d, "HAYT_UAV_SIZE_LEVEL0").as_deref(), Some("a"));
         assert_eq!(default_of(&d, "HAYT_NO_DEPTH_WRITE").as_deref(), Some("b"));
         assert_eq!(default_of(&d, "HAYT_TEXTURE_BACK"), None);
+        assert_eq!(default_of(&d, "HAYT_HALVES_LDS_ORDER"), None);
         assert_eq!(default_of(&d, "HAYT_SOMETHING_ELSE"), None);
+        let lds = Defaults { halves_lds_order: Some("c".into()), ..Default::default() };
+        assert_eq!(default_of(&lds, "HAYT_HALVES_LDS_ORDER").as_deref(), Some("c"));
+        assert_eq!(default_of(&lds, "HAYT_UAV_SIZE_LEVEL0"), None);
     }
 
     #[test]
     fn the_built_in_values_are_what_the_switches_take() {
         let d = built_in();
         let hashes = |v: &Option<String>| v.as_deref().unwrap().split(',').all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(hashes(&d.uav_size_level0) && hashes(&d.halves_whole_wave_lds));
+        assert!(hashes(&d.uav_size_level0) && hashes(&d.halves_whole_wave_lds) && hashes(&d.halves_lds_order));
         assert_eq!(d.no_depth_write, None);
         assert_eq!(d.halves_whole_wave_lds.unwrap().split(',').count(), 7);
+        assert_eq!(
+            d.halves_lds_order.as_deref().unwrap(),
+            "9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc,fd46520032208bed"
+        );
         let back: Vec<&str> = d.texture_back.as_deref().unwrap().split(',').collect();
         assert!(back.contains(&"256x256f41"));
         assert!(back.contains(&"960x536f28"));

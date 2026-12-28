@@ -179,9 +179,6 @@ struct Checks {
     /// and one-wave groups share LDS between the halves without sync
     /// (`HAYT_HALVES_SHARED_LDS=1`).
     halves_local: [bool; 2],
-    /// One-wave groups that share LDS get its exact order where there is
-    /// one (`HAYT_HALVES_LDS_ORDER=1`, as `run`).
-    lds_order: bool,
     /// Lane reads across the halves are handed over through group-shared
     /// memory where every lane runs (`HAYT_HALVES_EXCHANGE=1`, as `run`).
     exchange: bool,
@@ -250,6 +247,11 @@ pub fn run(
     let lds_order = hayt_gpu::shader_cache::halves_lds_order();
     if lds_order {
         println!("LDS          of one-wave groups ordered exactly where it can be (HAYT_HALVES_LDS_ORDER=1)");
+    } else if let Some(list) = hayt_core::title_defaults::switch("HAYT_HALVES_LDS_ORDER") {
+        let list = list.trim();
+        if !list.is_empty() && list != "0" {
+            println!("LDS          of one-wave groups ordered exactly where it can be in the programs HAYT_HALVES_LDS_ORDER names");
+        }
     }
     let exchange = hayt_gpu::shader_cache::halves_exchange();
     if exchange {
@@ -322,7 +324,6 @@ pub fn run(
                                     .flatten(),
                                 wave32,
                                 halves_local,
-                                lds_order,
                                 exchange,
                                 walk,
                                 across,
@@ -861,6 +862,13 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
+    // As the title passes it: the container's own size (a raw source runs on
+    // to the end of the file). The LDS order is asked per program, as `run`
+    // asks it (`host_shader_with`).
+    let size = bytes.get(0x18..0x1c).map_or(0, |b| {
+        u32::from_le_bytes(b.try_into().expect("4")) as usize
+    });
+    let lds_order = hayt_gpu::shader_cache::halves_lds_order_for(&bytes[..size.min(bytes.len())]);
     let Some(dxil) = container
         .part(FourCC::DXIL)
         .or(container.part(FourCC::ACCC))
@@ -943,7 +951,7 @@ fn translate(
                         host_wave32: checks.wave32,
                         halves_local: checks.halves_local[0],
                         halves_shared_lds: checks.halves_local[1],
-                        lds_order: checks.lds_order,
+                        lds_order,
                         halves_exchange: checks.exchange,
                         halves_walk: checks.walk,
                         halves_across: checks.across,

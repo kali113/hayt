@@ -2364,6 +2364,23 @@ mod tests {
     }
 
     #[test]
+    fn the_lds_order_switch_is_known() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_HALVES_LDS_ORDER".to_owned(), "1".to_owned());
+        let r = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert!(!r.has_conflicts(), "{:?}", r.diagnostics);
+        assert_eq!(r.get("HAYT_HALVES_LDS_ORDER"), "1");
+        // Unset, the child does not see it: its built-in default is a list
+        // of programs in `title_defaults`, and the per-program translation
+        // key (`mac_switches::key`) covers turning it on for one.
+        let base = resolve(&ResolveInput::default());
+        assert!(!base.env_map().contains_key("HAYT_HALVES_LDS_ORDER"));
+    }
+
+    #[test]
     fn cpu_profile_is_separate_from_run_profile() {
         let mut env = BTreeMap::new();
         env.insert("HAYT_PROFILE".to_owned(), "seriesx-1440p-rt".to_owned());
