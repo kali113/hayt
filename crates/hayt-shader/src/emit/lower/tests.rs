@@ -123,7 +123,8 @@ fn lower_mac(
     lower_more(words, layout, used, wave64, mac, Default::default())
 }
 
-/// [`lower_mac`] with the waterfall loops `more` asks for traced too.
+/// [`lower_mac`] with the waterfall loops `more` asks for traced too
+/// (`resource::MoreLoops`).
 fn lower_more(
     words: &[u32],
     layout: Vec<RootParam>,
@@ -637,10 +638,31 @@ fn a_texture_loop_inside_a_sampler_loop_is_guarded_when_asked() {
         used,
         false,
         Default::default(),
-        resource::MoreLoops { nested: true },
+        resource::MoreLoops { nested: true, ..Default::default() },
     )
     .unwrap();
     assert_ne!(off.dxil, on.dxil, "the sample sits behind its lane's condition");
+}
+
+#[test]
+fn a_width_only_waterfall_loop_taken_leaves_no_wave_op() {
+    use crate::resource::width_tests::SIZED_AND_LOADED;
+    // Each lane's texture width, then a texel: without the width loop
+    // taken one `v_readfirstlane_b32` stays (the texel loop's); with it,
+    // none does.
+    let (layout, used) = texture_and_uav_tables();
+    let off = lower_wave(SIZED_AND_LOADED, layout.clone(), used.clone(), false).unwrap();
+    assert!(off.wave_ops);
+    let on = lower_more(
+        SIZED_AND_LOADED,
+        layout,
+        used,
+        false,
+        Default::default(),
+        resource::MoreLoops { width: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(!on.wave_ops, "both loops became each lane's own");
 }
 
 #[test]

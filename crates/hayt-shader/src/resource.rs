@@ -21,6 +21,9 @@ use crate::structure::{Bool, LaneExit, Structured};
 mod nested;
 #[cfg(test)]
 pub(crate) mod nested_tests;
+mod width;
+#[cfg(test)]
+pub(crate) mod width_tests;
 
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
@@ -181,6 +184,8 @@ pub fn track(
 pub(crate) struct MoreLoops {
     /// Loops over a texture inside one over a sampler ([`nested`]).
     pub nested: bool,
+    /// Loops that only read a texture's width ([`width`]).
+    pub width: bool,
 }
 
 /// [`track`], with the loops `more` names taken too.
@@ -330,6 +335,11 @@ pub(crate) fn track_with(
         {
             out.waterfall.add(proof);
             out.waterfall.guarded.push(access);
+        }
+    }
+    if more.width {
+        for proof in t.width_loops(&out) {
+            out.waterfall.add(proof);
         }
     }
     Ok(out)

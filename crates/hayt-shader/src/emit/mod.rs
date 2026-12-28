@@ -1003,6 +1003,10 @@ pub struct Options {
     pub first_lane: bool,
     /// Fuses consecutive diamond branches sharing the same condition (`HAYT_TYPED_FUSE=1`).
     pub typed_fuse: bool,
+    /// In a wave32 compute program, a waterfall loop that only reads the width of each lane's own 1D texture is one
+    /// pass, with each lane asking for its own (`resource::width`). Exact, or the loop stays as it was. The shader
+    /// cache keys on it. Mac.
+    pub texture_width_waterfall: bool,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1440,6 +1444,7 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
             && options.host_wave32
             && !options.view_marks
             && !options.min_gather_samples,
+        width: options.texture_width_waterfall && options.host_wave32,
     };
     let prep = prepare_for(container, options.thread_counts, more)?;
     let made = emit_pruned(
@@ -1456,7 +1461,10 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
     );
     if made.is_err() && !prep.res.waterfall.more.is_empty() {
         // Refused with those loops taken, it may translate as it did without.
-        return translate_with(container, Options { guarded_texture_waterfall: false, ..options });
+        return translate_with(
+            container,
+            Options { guarded_texture_waterfall: false, texture_width_waterfall: false, ..options },
+        );
     }
     made
 }

@@ -56,6 +56,9 @@ adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-shader/src/emit/bitcode/opt/bounds.rs: proof that a group-shared
   memory bounds check always holds, adapted from work by alexesprit
   (GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/resource/width.rs: the waterfall loops of shaders that
+  only read the width of each lane's own texture, adapted from work by
+  alexesprit (GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------
