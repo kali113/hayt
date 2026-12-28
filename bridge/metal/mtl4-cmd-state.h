@@ -206,8 +206,7 @@ static int mtl4_rt_split_n(void)
 }
 
 // --- Ray structures on a Metal 3 queue ---
-// Ported from WinMac by sahib453 and the WinMac contributors (https://github.com/sahib453/WinMac),
-// fork https://github.com/MarvinCdr/WinMac_M1_M2 commit 0fc7fd6; GPL-3.0-or-later. See NOTICE.
+// Adapted from earlier GPL-3.0-or-later work (see NOTICE).
 // HAYT_MTL4_RT_M3=1 (Apple family 7/8 default comes from HardwarePolicy, mode 2): ray-structure commands (builds,
 // refits, copies, compacted sizes) of the Metal 4 queue run in Metal 3 structure encoders on a Metal 3 queue of
 // their own, between shared-event waits, one command buffer a run of them. The Metal 4 validation layer on an

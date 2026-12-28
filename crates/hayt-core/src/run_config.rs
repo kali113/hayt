@@ -1792,9 +1792,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
 
     // Apple 7-8 (M1/M2) with Metal 4 and rays: Metal 4 cannot build ray structures on these GPUs
     // (the builds do nothing and every ray misses); the bridge builds them on a Metal 3 queue in
-    // batches instead (HAYT_MTL4_RT_M3=2, HAYT_MTL4_RT_M3_LEAN=1; ported from WinMac by sahib453,
-    // fork MarvinCdr/WinMac_M1_M2 commit 0fc7fd6, see NOTICE). Switches that fault or show a wrong
-    // picture on top of that fix stay off.
+    // batches instead (HAYT_MTL4_RT_M3=2, HAYT_MTL4_RT_M3_LEAN=1; adapted from earlier
+    // GPL-3.0-or-later work, see NOTICE). Switches that fault or show a wrong picture on top
+    // of that fix stay off.
     let mtl4_cmd = entries
         .get("HAYT_METAL4_CMD")
         .map(|e| e.value.trim().to_owned())
@@ -1815,8 +1815,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 set(&mut entries, key, val, ValueSource::HardwarePolicy("apple7-8-rt-m3"));
             }
         }
-        // HAYT_METAL_RT_FAST_TRACE is read straight from the environment and off (0) unless set:
-        // force it off when a profile sets it, and leave it out of the manifest when unset.
+        // HAYT_METAL_RT_FAST_TRACE stays off (0): also when a profile sets it.
         if entries.contains_key("HAYT_METAL_RT_FAST_TRACE")
             && not_explicit(&entries, "HAYT_METAL_RT_FAST_TRACE")
         {
@@ -2537,8 +2536,8 @@ mod tests {
                     assert_eq!(r.get("HAYT_METAL_RT_TOP_REFIT"), "0");
                     assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "0");
                     assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "0");
-                    // Not a registry key: left out of the manifest when unset, off when a profile sets it.
-                    assert!(!r.entries.contains_key("HAYT_METAL_RT_FAST_TRACE"));
+                    // Registered and off (0) for these hosts; forced back to 0 when a profile sets it.
+                    assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "0");
                 }
             }
         }

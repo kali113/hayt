@@ -385,8 +385,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
         // HAYT_MTL4_RT_M3: the open Metal 3 command buffer and structure encoder of a run of ray-structure commands.
-        // Ported from WinMac by sahib453 and the WinMac contributors (https://github.com/sahib453/WinMac),
-        // fork https://github.com/MarvinCdr/WinMac_M1_M2 commit 0fc7fd6; GPL-3.0-or-later. See NOTICE.
+        // Adapted from earlier GPL-3.0-or-later work (see NOTICE).
         const int rt_m3 = mtl4_rt_m3_on();
         id<MTLCommandBuffer> m3rt_cb = nil;
         id m3rt_enc = nil;
