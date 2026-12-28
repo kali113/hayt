@@ -725,17 +725,26 @@ fn cmd_run(
         let main_unit = dll_loader::compile_unit_dylib(&work)?;
         let idx = dll_loader::DllExportIndex::scan_dir(ddir)?;
         let mut needed: Vec<String> = Vec::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         for m in img.info.imports.iter().chain(img.info.delay_imports.iter()) {
             let key = m.dll.to_ascii_lowercase();
             if idx.dll_paths.contains_key(&key) && !needed.contains(&key) {
-                needed.push(key);
+                needed.push(key.clone());
+                queue.push_back(key);
             }
         }
         let mut extra = Vec::new();
-        for key in needed {
+        while let Some(key) = queue.pop_front() {
             let dll_path = &idx.dll_paths[&key];
             let dll_bytes = std::fs::read(dll_path)?;
             let dll_img = hayt_recomp::Image::parse(&dll_bytes)?;
+            for m in dll_img.info.imports.iter().chain(dll_img.info.delay_imports.iter()) {
+                let dep = m.dll.to_ascii_lowercase();
+                if idx.dll_paths.contains_key(&dep) && !needed.contains(&dep) {
+                    needed.push(dep.clone());
+                    queue.push_back(dep);
+                }
+            }
             let dll_work = work.join(format!("dll_{}", key.replace('.', "_")));
             std::fs::create_dir_all(&dll_work)?;
             let (df, dl, ds, du) = hayt_recomp::lift_image_split(&dll_img, &dll_work, 64, &[])?;

@@ -1,0 +1,9 @@
+LIBRARY msvcp140
+EXPORTS
+    _Mtx_init_in_situ
+    _Mtx_destroy_in_situ
+    _Mtx_lock
+    _Mtx_unlock
+    _Query_perf_counter
+    _Query_perf_frequency
+    _Xtime_get_ticks

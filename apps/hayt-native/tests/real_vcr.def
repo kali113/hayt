@@ -1,0 +1,9 @@
+LIBRARY vcruntime140
+EXPORTS
+    memcpy
+    memcmp
+    memset
+    strchr
+    __std_type_info_compare
+    __std_exception_copy
+    __std_exception_destroy
