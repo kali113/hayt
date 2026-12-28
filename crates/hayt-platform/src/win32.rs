@@ -6,11 +6,14 @@
 
 use core::ffi::c_void;
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU32;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::mem::{Protect, alloc, commit, decommit, page_size, protect, query, release, reserve};
+use crate::mem::{
+    PagePool, Protect, alloc, commit, decommit, footprint, page_size, protect, query, release,
+    reserve, reserve_in,
+};
 use crate::sync;
 
 pub const MEM_COMMIT: u32 = 0x1000;
@@ -18,6 +21,145 @@ pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
 pub const MEM_FREE: u32 = 0x1_0000;
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+pub const MEM_WRITE_WATCH: u32 = 0x20_0000;
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+pub const MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS: u64 = 1;
+
+const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+const FILE_MAP_READ: u32 = 0x4;
+const FILE_MAP_WRITE: u32 = 0x2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MEMORY_MAPPED_VIEW_ADDRESS {
+    pub Value: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MEM_ADDRESS_REQUIREMENTS {
+    pub LowestStartingAddress: *mut c_void,
+    pub HighestEndingAddress: *mut c_void,
+    pub Alignment: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MEM_EXTENDED_PARAMETER {
+    pub Type: u64,
+    pub Pointer: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_INFO {
+    pub dwOemId: u32,
+    pub dwPageSize: u32,
+    pub lpMinimumApplicationAddress: *mut c_void,
+    pub lpMaximumApplicationAddress: *mut c_void,
+    pub dwActiveProcessorMask: usize,
+    pub dwNumberOfProcessors: u32,
+    pub dwProcessorType: u32,
+    pub dwAllocationGranularity: u32,
+    pub wProcessorLevel: u16,
+    pub wProcessorRevision: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MEMORYSTATUSEX {
+    pub dwLength: u32,
+    pub dwMemoryLoad: u32,
+    pub ullTotalPhys: u64,
+    pub ullAvailPhys: u64,
+    pub ullTotalPageFile: u64,
+    pub ullAvailPageFile: u64,
+    pub ullTotalVirtual: u64,
+    pub ullAvailVirtual: u64,
+    pub ullAvailExtendedVirtual: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESS_MEMORY_COUNTERS {
+    pub cb: u32,
+    pub PageFaultCount: u32,
+    pub PeakWorkingSetSize: usize,
+    pub WorkingSetSize: usize,
+    pub QuotaPeakPagedPoolUsage: usize,
+    pub QuotaPagedPoolUsage: usize,
+    pub QuotaPeakNonPagedPoolUsage: usize,
+    pub QuotaNonPagedPoolUsage: usize,
+    pub PagefileUsage: usize,
+    pub PeakPagefileUsage: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILETIME {
+    pub dwLowDateTime: u32,
+    pub dwHighDateTime: u32,
+}
+
+enum HandleObj {
+    Event(Arc<sync::Event>),
+    Section(Arc<PagePool>),
+}
+
+/// Handle values start high and remain 4-byte aligned so they never collide with
+/// null (0) or pseudo-handles (`-1` process, `-2` thread).
+fn next_handle() -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(0x1000_0000);
+    NEXT.fetch_add(4, Ordering::Relaxed) as usize
+}
+
+fn handles() -> &'static Mutex<BTreeMap<usize, HandleObj>> {
+    static TABLE: OnceLock<Mutex<BTreeMap<usize, HandleObj>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[derive(Clone, Copy)]
+struct MappedView {
+    len: usize,
+    preserve_placeholder: bool,
+}
+
+fn mapped_views() -> &'static Mutex<BTreeMap<usize, MappedView>> {
+    static TABLE: OnceLock<Mutex<BTreeMap<usize, MappedView>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn getpid() -> i32;
+    fn sched_yield() -> i32;
+    fn backtrace(array: *mut *mut c_void, size: i32) -> i32;
+    fn sysctlbyname(
+        name: *const core::ffi::c_char,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *const c_void,
+        newlen: usize,
+    ) -> i32;
+    fn mach_vm_read_overwrite(
+        target_task: u32,
+        address: u64,
+        size: u64,
+        data: u64,
+        outsize: *mut u64,
+    ) -> i32;
+    fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+}
+
+const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
 
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
@@ -224,6 +366,23 @@ pub unsafe extern "C" fn VirtualFree(addr: *mut c_void, size: usize, free_type: 
         i32::from(ok)
     } else if free_type & MEM_RELEASE != 0 {
         let key = addr as usize;
+        if free_type & MEM_PRESERVE_PLACEHOLDER != 0 {
+            // Split/coalesce placeholder: leave the range mapped as NO_ACCESS.
+            let len = if size != 0 {
+                size
+            } else {
+                reservations()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .map_or(0, |r| r.len)
+            };
+            if len == 0 {
+                return 0;
+            }
+            // SAFETY: keeps the reservation backed by NO_ACCESS pages.
+            return i32::from(unsafe { decommit(addr.cast(), len) }.is_ok());
+        }
         let tracked = reservations()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -349,8 +508,21 @@ pub extern "C" fn GetCurrentProcess() -> *mut c_void {
 }
 
 #[unsafe(export_name = "CloseHandle")]
-pub unsafe extern "C" fn CloseHandle(_handle: *mut c_void) -> i32 {
-    1
+pub unsafe extern "C" fn CloseHandle(handle: *mut c_void) -> i32 {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+    let key = handle as usize;
+    if handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+        .is_some()
+    {
+        return 1;
+    }
+    // Unknown handle (e.g. a pseudo-handle): succeed only for process/thread.
+    i32::from(key == (-2isize) as usize)
 }
 
 #[unsafe(export_name = "QueryPerformanceFrequency")]
@@ -413,6 +585,813 @@ pub unsafe extern "C" fn WakeByAddressAll(address: *const c_void) {
 #[unsafe(export_name = "Sleep")]
 pub extern "C" fn Sleep(ms: u32) {
     std::thread::sleep(Duration::from_millis(u64::from(ms)));
+}
+
+// ============================================================================
+// Additional real macOS implementations (memory, sections, events, threads)
+// ============================================================================
+
+#[unsafe(export_name = "VirtualAlloc2")]
+pub unsafe extern "C" fn VirtualAlloc2(
+    _process: *mut c_void,
+    base_address: *const c_void,
+    size: usize,
+    allocation_type: u32,
+    page_protection: u32,
+    extended_parameters: *mut MEM_EXTENDED_PARAMETER,
+    parameter_count: u32,
+) -> *mut c_void {
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
+    let ps = page_size();
+    let rounded = size.div_ceil(ps).saturating_mul(ps);
+    // Strip flags macOS doesn't need at allocation time (`MEM_RESERVE_PLACEHOLDER`, `MEM_WRITE_WATCH`).
+    let want_reserve = allocation_type & MEM_RESERVE != 0;
+    let want_commit = allocation_type & MEM_COMMIT != 0;
+    let prot = to_protect(page_protection);
+
+    let mut req: Option<(usize, usize, usize)> = None;
+    if !extended_parameters.is_null() && parameter_count > 0 {
+        // SAFETY: caller supplied `parameter_count` valid parameters.
+        let params = unsafe {
+            core::slice::from_raw_parts(extended_parameters, parameter_count as usize)
+        };
+        for p in params {
+            if (p.Type & 0xFF) == MEM_EXTENDED_PARAMETER_ADDRESS_REQUIREMENTS && !p.Pointer.is_null()
+            {
+                // SAFETY: `p.Pointer` points to a valid `MEM_ADDRESS_REQUIREMENTS`.
+                let r = unsafe { &*(p.Pointer as *const MEM_ADDRESS_REQUIREMENTS) };
+                let low = r.LowestStartingAddress as usize;
+                let high = if r.HighestEndingAddress.is_null() {
+                    usize::MAX
+                } else {
+                    r.HighestEndingAddress as usize
+                };
+                req = Some((low, high, r.Alignment));
+            }
+        }
+    }
+
+    if want_reserve {
+        let ptr = if let Some((low, high, align)) = req {
+            // SAFETY: fresh reservation inside caller-requested bounds.
+            unsafe { reserve_in(low, high, rounded, align) }.and_then(|p| {
+                if want_commit {
+                    // SAFETY: commit the newly reserved pages.
+                    unsafe { commit(p, rounded, prot) }?;
+                }
+                Ok(p)
+            })
+        } else {
+            let at = (!base_address.is_null()).then_some(base_address as usize);
+            if want_commit {
+                // SAFETY: fresh anonymous committed region.
+                unsafe { alloc(at, rounded, prot) }
+            } else {
+                // SAFETY: fresh anonymous reserved region with NO_ACCESS pages.
+                unsafe { reserve(at, rounded) }
+            }
+        };
+        let Ok(p) = ptr else {
+            return core::ptr::null_mut();
+        };
+        let base = p as usize;
+        let committed = if want_commit {
+            vec![(base, base + rounded)]
+        } else {
+            Vec::new()
+        };
+        reservations()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                base,
+                Reservation {
+                    len: rounded,
+                    alloc_protect: page_protection & 0xff,
+                    committed,
+                },
+            );
+        p.cast()
+    } else if want_commit && !base_address.is_null() {
+        let (start, end) = round_range(base_address as usize, size);
+        // SAFETY: commits pages within an existing reservation.
+        if unsafe { commit(start as *mut u8, end - start, prot) }.is_err() {
+            return core::ptr::null_mut();
+        }
+        let mut table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, res)) = find_reservation_mut(&mut table, start) {
+            res.mark_committed(start, end);
+        }
+        start as *mut c_void
+    } else {
+        core::ptr::null_mut()
+    }
+}
+
+#[unsafe(export_name = "CreateFileMappingW")]
+pub unsafe extern "C" fn CreateFileMappingW(
+    h_file: *mut c_void,
+    _security_attributes: *const c_void,
+    _fl_protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    _name: *const u16,
+) -> *mut c_void {
+    if h_file != INVALID_HANDLE_VALUE {
+        // File-backed mappings are not implemented here; fail honestly.
+        return core::ptr::null_mut();
+    }
+    let size = ((max_size_high as usize) << 32) | (max_size_low as usize);
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
+    let Ok(pool) = PagePool::new(size) else {
+        return core::ptr::null_mut();
+    };
+    let h = next_handle();
+    handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(h, HandleObj::Section(Arc::new(pool)));
+    h as *mut c_void
+}
+
+fn get_section(h: *mut c_void) -> Option<Arc<PagePool>> {
+    let table = handles().lock().unwrap_or_else(|e| e.into_inner());
+    match table.get(&(h as usize)) {
+        Some(HandleObj::Section(pool)) => Some(Arc::clone(pool)),
+        _ => None,
+    }
+}
+
+fn file_map_protect(access: u32) -> Protect {
+    if access & FILE_MAP_WRITE != 0 {
+        Protect::READ_WRITE
+    } else if access & FILE_MAP_READ != 0 {
+        Protect::READ
+    } else {
+        Protect::READ_WRITE
+    }
+}
+
+#[unsafe(export_name = "MapViewOfFile")]
+pub unsafe extern "C" fn MapViewOfFile(
+    h_file_mapping_object: *mut c_void,
+    desired_access: u32,
+    file_offset_high: u32,
+    file_offset_low: u32,
+    bytes_to_map: usize,
+) -> MEMORY_MAPPED_VIEW_ADDRESS {
+    let Some(pool) = get_section(h_file_mapping_object) else {
+        return MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: core::ptr::null_mut(),
+        };
+    };
+    let offset = ((file_offset_high as usize) << 32) | (file_offset_low as usize);
+    let len = if bytes_to_map == 0 {
+        pool.len().saturating_sub(offset)
+    } else {
+        bytes_to_map
+    };
+    // SAFETY: maps a fresh view of `pool` anywhere in the address space.
+    let Ok(ptr) = (unsafe { pool.map(offset, len, None, file_map_protect(desired_access)) }) else {
+        return MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: core::ptr::null_mut(),
+        };
+    };
+    mapped_views()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ptr as usize,
+            MappedView {
+                len,
+                preserve_placeholder: false,
+            },
+        );
+    MEMORY_MAPPED_VIEW_ADDRESS { Value: ptr.cast() }
+}
+
+#[unsafe(export_name = "MapViewOfFile3")]
+pub unsafe extern "C" fn MapViewOfFile3(
+    file_mapping: *mut c_void,
+    _process: *mut c_void,
+    base_address: *const c_void,
+    offset: u64,
+    view_size: usize,
+    allocation_type: u32,
+    page_protection: u32,
+    _extended_parameters: *mut MEM_EXTENDED_PARAMETER,
+    _parameter_count: u32,
+) -> MEMORY_MAPPED_VIEW_ADDRESS {
+    let Some(pool) = get_section(file_mapping) else {
+        return MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: core::ptr::null_mut(),
+        };
+    };
+    let off = offset as usize;
+    let len = if view_size == 0 {
+        pool.len().saturating_sub(off)
+    } else {
+        view_size
+    };
+    let at = (!base_address.is_null()).then_some(base_address as usize);
+    let prot = to_protect(page_protection);
+    // SAFETY: maps `[off, off + len)` of `pool` at `at` (replacing a placeholder if given).
+    let Ok(ptr) = (unsafe { pool.map(off, len, at, prot) }) else {
+        return MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: core::ptr::null_mut(),
+        };
+    };
+    let preserve = (allocation_type & MEM_REPLACE_PLACEHOLDER) != 0;
+    mapped_views()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ptr as usize,
+            MappedView {
+                len,
+                preserve_placeholder: preserve,
+            },
+        );
+    MEMORY_MAPPED_VIEW_ADDRESS { Value: ptr.cast() }
+}
+
+#[unsafe(export_name = "UnmapViewOfFile")]
+pub unsafe extern "C" fn UnmapViewOfFile(base_address: MEMORY_MAPPED_VIEW_ADDRESS) -> i32 {
+    if base_address.Value.is_null() {
+        return 0;
+    }
+    let key = base_address.Value as usize;
+    let view = mapped_views()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    let Some(v) = view else {
+        return 0;
+    };
+    // SAFETY: unmaps the exact view range previously recorded.
+    i32::from(unsafe { release(base_address.Value.cast(), v.len) }.is_ok())
+}
+
+#[unsafe(export_name = "UnmapViewOfFile2")]
+pub unsafe extern "C" fn UnmapViewOfFile2(
+    _process: *mut c_void,
+    base_address: MEMORY_MAPPED_VIEW_ADDRESS,
+    unmap_flags: u32,
+) -> i32 {
+    if base_address.Value.is_null() {
+        return 0;
+    }
+    let key = base_address.Value as usize;
+    let view = mapped_views()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    let Some(v) = view else {
+        return 0;
+    };
+    if unmap_flags & MEM_PRESERVE_PLACEHOLDER != 0 || v.preserve_placeholder {
+        // SAFETY: replaces view back with NO_ACCESS placeholder pages.
+        i32::from(unsafe { decommit(base_address.Value.cast(), v.len) }.is_ok())
+    } else {
+        // SAFETY: unmaps the exact view range previously recorded.
+        i32::from(unsafe { release(base_address.Value.cast(), v.len) }.is_ok())
+    }
+}
+
+#[unsafe(export_name = "GetWriteWatch")]
+pub unsafe extern "C" fn GetWriteWatch(
+    _flags: u32,
+    _base_address: *const c_void,
+    _region_size: usize,
+    _addresses: *mut *mut c_void,
+    _count: *mut usize,
+    _granularity: *mut u32,
+) -> u32 {
+    // Kernel write-watch tracking is not available on macOS; return ERROR_INVALID_PARAMETER (87).
+    87
+}
+
+#[unsafe(export_name = "ReadProcessMemory")]
+pub unsafe extern "C" fn ReadProcessMemory(
+    h_process: *mut c_void,
+    base_address: *const c_void,
+    buffer: *mut c_void,
+    size: usize,
+    bytes_read: *mut usize,
+) -> i32 {
+    if h_process != GetCurrentProcess() || buffer.is_null() {
+        return 0;
+    }
+    let mut out_size = 0u64;
+    // SAFETY: kernel-checked copy within our own task; bad source addresses return non-zero kr.
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            mach_task_self_,
+            base_address as u64,
+            size as u64,
+            buffer as u64,
+            &mut out_size,
+        )
+    };
+    if !bytes_read.is_null() {
+        // SAFETY: caller supplied writable `bytes_read`.
+        unsafe { bytes_read.write(out_size as usize) };
+    }
+    i32::from(kr == 0)
+}
+
+#[unsafe(export_name = "CreateEventW")]
+pub unsafe extern "C" fn CreateEventW(
+    _security_attributes: *const c_void,
+    manual_reset: i32,
+    initial_state: i32,
+    _name: *const u16,
+) -> *mut c_void {
+    let Ok(ev) = sync::Event::new(manual_reset != 0, initial_state != 0) else {
+        return core::ptr::null_mut();
+    };
+    let h = next_handle();
+    handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(h, HandleObj::Event(Arc::new(ev)));
+    h as *mut c_void
+}
+
+#[unsafe(export_name = "SetEvent")]
+pub unsafe extern "C" fn SetEvent(h_event: *mut c_void) -> i32 {
+    let ev = {
+        let table = handles().lock().unwrap_or_else(|e| e.into_inner());
+        match table.get(&(h_event as usize)) {
+            Some(HandleObj::Event(ev)) => Some(Arc::clone(ev)),
+            _ => None,
+        }
+    };
+    let Some(ev) = ev else {
+        return 0;
+    };
+    ev.set();
+    1
+}
+
+#[unsafe(export_name = "WaitForSingleObject")]
+pub unsafe extern "C" fn WaitForSingleObject(h_handle: *mut c_void, milliseconds: u32) -> u32 {
+    let ev = {
+        let table = handles().lock().unwrap_or_else(|e| e.into_inner());
+        match table.get(&(h_handle as usize)) {
+            Some(HandleObj::Event(ev)) => Some(Arc::clone(ev)),
+            _ => None,
+        }
+    };
+    let Some(ev) = ev else {
+        return WAIT_FAILED;
+    };
+    let timeout = if milliseconds == u32::MAX {
+        None
+    } else {
+        Some(Duration::from_millis(u64::from(milliseconds)))
+    };
+    if ev.wait(timeout) {
+        WAIT_OBJECT_0
+    } else {
+        WAIT_TIMEOUT
+    }
+}
+
+#[unsafe(export_name = "SwitchToThread")]
+pub extern "C" fn SwitchToThread() -> i32 {
+    // SAFETY: yields CPU to another runnable thread.
+    let _ = unsafe { sched_yield() };
+    1
+}
+
+#[unsafe(export_name = "GetCurrentProcessId")]
+pub extern "C" fn GetCurrentProcessId() -> u32 {
+    // SAFETY: always succeeds on POSIX.
+    unsafe { getpid() as u32 }
+}
+
+#[unsafe(export_name = "GetCurrentThread")]
+pub extern "C" fn GetCurrentThread() -> *mut c_void {
+    (-2isize) as *mut c_void
+}
+
+#[unsafe(export_name = "SetThreadPriority")]
+pub unsafe extern "C" fn SetThreadPriority(_h_thread: *mut c_void, _priority: i32) -> i32 {
+    // Windows thread priority classes have no direct 1:1 macOS equivalent here.
+    0
+}
+
+#[unsafe(export_name = "GetThreadTimes")]
+pub unsafe extern "C" fn GetThreadTimes(
+    h_thread: *mut c_void,
+    creation_time: *mut FILETIME,
+    exit_time: *mut FILETIME,
+    kernel_time: *mut FILETIME,
+    user_time: *mut FILETIME,
+) -> i32 {
+    if h_thread != GetCurrentThread() {
+        return 0;
+    }
+    // SAFETY: returns monotonic thread CPU time in nanoseconds.
+    let ns = unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) };
+    let ticks_100ns = ns / 100;
+    let ft = FILETIME {
+        dwLowDateTime: ticks_100ns as u32,
+        dwHighDateTime: (ticks_100ns >> 32) as u32,
+    };
+    let zero = FILETIME::default();
+    if !creation_time.is_null() {
+        // SAFETY: caller supplied writable pointer.
+        unsafe { creation_time.write(zero) };
+    }
+    if !exit_time.is_null() {
+        // SAFETY: caller supplied writable pointer.
+        unsafe { exit_time.write(zero) };
+    }
+    if !kernel_time.is_null() {
+        // SAFETY: caller supplied writable pointer.
+        unsafe { kernel_time.write(zero) };
+    }
+    if !user_time.is_null() {
+        // SAFETY: caller supplied writable pointer.
+        unsafe { user_time.write(ft) };
+    }
+    1
+}
+
+#[unsafe(export_name = "GetSystemInfo")]
+pub unsafe extern "C" fn GetSystemInfo(info: *mut SYSTEM_INFO) {
+    if info.is_null() {
+        return;
+    }
+    let ps = page_size() as u32;
+    let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let mask = if ncpu >= usize::BITS {
+        usize::MAX
+    } else {
+        (1usize << ncpu) - 1
+    };
+    // SAFETY: caller supplied writable `SYSTEM_INFO`.
+    unsafe {
+        info.write(SYSTEM_INFO {
+            dwOemId: 0,
+            dwPageSize: ps,
+            lpMinimumApplicationAddress: 0x1_0000 as *mut c_void,
+            lpMaximumApplicationAddress: 0x7FFF_FFFF_FFFFusize as *mut c_void,
+            dwActiveProcessorMask: mask,
+            dwNumberOfProcessors: ncpu,
+            dwProcessorType: 0,
+            dwAllocationGranularity: 0x1_0000,
+            wProcessorLevel: 0,
+            wProcessorRevision: 0,
+        });
+    }
+}
+
+#[unsafe(export_name = "GlobalMemoryStatusEx")]
+pub unsafe extern "C" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> i32 {
+    if status.is_null() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    let mut len = core::mem::size_of::<u64>();
+    // SAFETY: valid NUL-terminated sysctl name and output pointer.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut total).cast(),
+            &mut len,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 || total == 0 {
+        return 0;
+    }
+    let used = footprint() as u64;
+    let avail = total.saturating_sub(used);
+    let load = ((used.saturating_mul(100)) / total.max(1)).min(100) as u32;
+    // SAFETY: caller supplied writable `MEMORYSTATUSEX`.
+    unsafe {
+        status.write(MEMORYSTATUSEX {
+            dwLength: core::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            dwMemoryLoad: load,
+            ullTotalPhys: total,
+            ullAvailPhys: avail,
+            ullTotalPageFile: total,
+            ullAvailPageFile: avail,
+            ullTotalVirtual: 1u64 << 47,
+            ullAvailVirtual: 1u64 << 47,
+            ullAvailExtendedVirtual: 0,
+        });
+    }
+    1
+}
+
+#[unsafe(export_name = "K32GetProcessMemoryInfo")]
+pub unsafe extern "C" fn K32GetProcessMemoryInfo(
+    process: *mut c_void,
+    counters: *mut PROCESS_MEMORY_COUNTERS,
+    cb: u32,
+) -> i32 {
+    if process != GetCurrentProcess()
+        || counters.is_null()
+        || (cb as usize) < core::mem::size_of::<PROCESS_MEMORY_COUNTERS>()
+    {
+        return 0;
+    }
+    let rss = footprint();
+    // SAFETY: caller supplied writable `PROCESS_MEMORY_COUNTERS` of size `cb`.
+    unsafe {
+        counters.write(PROCESS_MEMORY_COUNTERS {
+            cb: core::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            WorkingSetSize: rss,
+            PeakWorkingSetSize: rss,
+            PagefileUsage: rss,
+            PeakPagefileUsage: rss,
+            ..Default::default()
+        });
+    }
+    1
+}
+
+#[unsafe(export_name = "RtlCaptureStackBackTrace")]
+pub unsafe extern "C" fn RtlCaptureStackBackTrace(
+    frames_to_skip: u32,
+    frames_to_capture: u32,
+    back_trace: *mut *mut c_void,
+    back_trace_hash: *mut u32,
+) -> u16 {
+    if back_trace.is_null() || frames_to_capture == 0 {
+        return 0;
+    }
+    let skip = frames_to_skip as usize + 1;
+    let want = (frames_to_capture as usize).min(128);
+    let mut buf = [core::ptr::null_mut::<c_void>(); 128];
+    let max_n = (skip + want).min(buf.len()) as i32;
+    // SAFETY: `buf` holds `max_n` frame pointers.
+    let got = unsafe { backtrace(buf.as_mut_ptr(), max_n) };
+    if got <= skip as i32 {
+        return 0;
+    }
+    let n = ((got as usize) - skip).min(want);
+    let mut hash = 0u32;
+    for i in 0..n {
+        let addr = buf[skip + i];
+        // SAFETY: caller supplied writable array of `frames_to_capture` pointers.
+        unsafe { back_trace.add(i).write(addr) };
+        hash = hash.wrapping_mul(31).wrapping_add(addr as usize as u32);
+    }
+    if !back_trace_hash.is_null() {
+        // SAFETY: caller supplied writable hash output.
+        unsafe { back_trace_hash.write(hash) };
+    }
+    n as u16
+}
+
+// ============================================================================
+// Documented failure stubs: Window / DXGI / D3D12 / Win32 Loader / Registry
+// Never return fake success.
+// ============================================================================
+
+#[unsafe(export_name = "AddVectoredExceptionHandler")]
+pub unsafe extern "C" fn AddVectoredExceptionHandler(
+    _first: u32,
+    _handler: *const c_void,
+) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(export_name = "RemoveVectoredExceptionHandler")]
+pub unsafe extern "C" fn RemoveVectoredExceptionHandler(_handle: *mut c_void) -> u32 {
+    0
+}
+
+#[unsafe(export_name = "GetModuleHandleA")]
+pub unsafe extern "C" fn GetModuleHandleA(_name: *const core::ffi::c_char) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(export_name = "GetModuleHandleExW")]
+pub unsafe extern "C" fn GetModuleHandleExW(
+    _flags: u32,
+    _name: *const u16,
+    module: *mut *mut c_void,
+) -> i32 {
+    if !module.is_null() {
+        // SAFETY: caller supplied writable output pointer.
+        unsafe { module.write(core::ptr::null_mut()) };
+    }
+    0
+}
+
+#[unsafe(export_name = "LoadLibraryExW")]
+pub unsafe extern "C" fn LoadLibraryExW(
+    _lib_file_name: *const u16,
+    _h_file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(export_name = "GetProcAddress")]
+pub unsafe extern "C" fn GetProcAddress(
+    _module: *mut c_void,
+    _proc_name: *const core::ffi::c_char,
+) -> *const c_void {
+    core::ptr::null()
+}
+
+#[unsafe(export_name = "RegGetValueW")]
+pub unsafe extern "C" fn RegGetValueW(
+    _hkey: *mut c_void,
+    _sub_key: *const u16,
+    _value: *const u16,
+    _flags: u32,
+    _type: *mut u32,
+    _data: *mut c_void,
+    _data_size: *mut u32,
+) -> u32 {
+    ERROR_FILE_NOT_FOUND
+}
+
+#[unsafe(export_name = "CreateDXGIFactory2")]
+pub unsafe extern "C" fn CreateDXGIFactory2(
+    _flags: u32,
+    _riid: *const c_void,
+    pp_factory: *mut *mut c_void,
+) -> i32 {
+    if !pp_factory.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { pp_factory.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+#[unsafe(export_name = "D3D12CreateDevice")]
+pub unsafe extern "C" fn D3D12CreateDevice(
+    _adapter: *mut c_void,
+    _min_feature_level: u32,
+    _riid: *const c_void,
+    pp_device: *mut *mut c_void,
+) -> i32 {
+    if !pp_device.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { pp_device.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+#[unsafe(export_name = "D3D12GetDebugInterface")]
+pub unsafe extern "C" fn D3D12GetDebugInterface(
+    _riid: *const c_void,
+    ppv_debug: *mut *mut c_void,
+) -> i32 {
+    if !ppv_debug.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { ppv_debug.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+#[unsafe(export_name = "D3D12SerializeVersionedRootSignature")]
+pub unsafe extern "C" fn D3D12SerializeVersionedRootSignature(
+    _root_sig: *const c_void,
+    pp_blob: *mut *mut c_void,
+    pp_error_blob: *mut *mut c_void,
+) -> i32 {
+    if !pp_blob.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { pp_blob.write(core::ptr::null_mut()) };
+    }
+    if !pp_error_blob.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { pp_error_blob.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+#[unsafe(export_name = "D3DCompile")]
+pub unsafe extern "C" fn D3DCompile(
+    _src_data: *const c_void,
+    _src_data_size: usize,
+    _source_name: *const core::ffi::c_char,
+    _defines: *const c_void,
+    _include: *mut c_void,
+    _entrypoint: *const core::ffi::c_char,
+    _target: *const core::ffi::c_char,
+    _flags1: u32,
+    _flags2: u32,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> i32 {
+    if !pp_code.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { pp_code.write(core::ptr::null_mut()) };
+    }
+    if !pp_error_msgs.is_null() {
+        // SAFETY: clear output pointer on failure.
+        unsafe { pp_error_msgs.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+#[unsafe(export_name = "CreateWindowExW")]
+pub unsafe extern "C" fn CreateWindowExW(
+    _ex_style: u32,
+    _class_name: *const u16,
+    _window_name: *const u16,
+    _style: u32,
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+    _hwnd_parent: *mut c_void,
+    _h_menu: *mut c_void,
+    _h_instance: *mut c_void,
+    _lp_param: *const c_void,
+) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+#[unsafe(export_name = "DestroyWindow")]
+pub unsafe extern "C" fn DestroyWindow(_hwnd: *mut c_void) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "DispatchMessageW")]
+pub unsafe extern "C" fn DispatchMessageW(_msg: *const c_void) -> isize {
+    0
+}
+
+#[unsafe(export_name = "EnumWindows")]
+pub unsafe extern "C" fn EnumWindows(_enum_func: *const c_void, _lparam: isize) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "GetClientRect")]
+pub unsafe extern "C" fn GetClientRect(_hwnd: *mut c_void, _rect: *mut c_void) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "GetMessageW")]
+pub unsafe extern "C" fn GetMessageW(
+    _msg: *mut c_void,
+    _hwnd: *mut c_void,
+    _msg_filter_min: u32,
+    _msg_filter_max: u32,
+) -> i32 {
+    -1
+}
+
+#[unsafe(export_name = "GetWindowThreadProcessId")]
+pub unsafe extern "C" fn GetWindowThreadProcessId(
+    _hwnd: *mut c_void,
+    _process_id: *mut u32,
+) -> u32 {
+    0
+}
+
+#[unsafe(export_name = "InternalGetWindowText")]
+pub unsafe extern "C" fn InternalGetWindowText(
+    _hwnd: *mut c_void,
+    _string: *mut u16,
+    _max_count: i32,
+) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "IsWindowVisible")]
+pub unsafe extern "C" fn IsWindowVisible(_hwnd: *mut c_void) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "SetWindowPos")]
+pub unsafe extern "C" fn SetWindowPos(
+    _hwnd: *mut c_void,
+    _hwnd_insert_after: *mut c_void,
+    _x: i32,
+    _y: i32,
+    _cx: i32,
+    _cy: i32,
+    _flags: u32,
+) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "SetWindowTextW")]
+pub unsafe extern "C" fn SetWindowTextW(_hwnd: *mut c_void, _string: *const u16) -> i32 {
+    0
+}
+
+#[unsafe(export_name = "TranslateMessage")]
+pub unsafe extern "C" fn TranslateMessage(_msg: *const c_void) -> i32 {
+    0
 }
 
 #[cfg(test)]
