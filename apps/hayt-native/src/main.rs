@@ -38,24 +38,8 @@ enum Cmd {
         #[arg(long)]
         quiet: bool,
     },
-    /// Initialize the native host runtime and idle (for memory/CPU measurement).
-    Idle {
-        /// Seconds to sleep before exiting (0 = sleep until killed).
-        #[arg(long, default_value_t = 0)]
-        seconds: u64,
-    },
-    /// Proof B: invoke the in-process Metal bridge (ABI 42) and emit a deterministic frame digest.
-    ProofB {
-        /// Optional output path for the raw RGBA frame bytes.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Width of the synthetic frame.
-        #[arg(long, default_value_t = 256)]
-        width: u32,
-        /// Height of the synthetic frame.
-        #[arg(long, default_value_t = 256)]
-        height: u32,
-    },
+    /// Run a real Proof B frame through hayt-gpu on Metal (not yet wired).
+    ProofB,
 }
 
 fn main() -> Result<()> {
@@ -69,8 +53,7 @@ fn main() -> Result<()> {
             work_dir,
             quiet,
         } => cmd_run(&pe, export.as_deref(), &arg, work_dir.as_deref(), quiet),
-        Cmd::Idle { seconds } => cmd_idle(seconds),
-        Cmd::ProofB { out, width, height } => cmd_proof_b(out.as_deref(), width, height),
+        Cmd::ProofB => cmd_proof_b(),
     }
 }
 
@@ -236,81 +219,7 @@ fn cmd_run(
     bail!("hayt-native run is macOS ARM64 only")
 }
 
-fn cmd_idle(seconds: u64) -> Result<()> {
-    // Minimal native host baseline: keep platform layer linked and alive.
-    let _ = hayt_platform::thread::current_id();
-    if seconds == 0 {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
-    } else {
-        std::thread::sleep(std::time::Duration::from_secs(seconds));
-    }
-    Ok(())
-}
-
-/// Initializes the real Apple Silicon Metal GPU in-process via `hayt_metal.dylib` (ABI 42,
-/// zero Wine, zero Mast) and emits a deterministic synthetic RGBA frame digest for Proof B.
-fn cmd_proof_b(out: Option<&Path>, width: u32, height: u32) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use hayt_metal_bridge::bridge::{ABI, Bridge, Call, InitArgs};
-        let bridge = Bridge::load().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut completion = 0u64;
-        let mut errors = 0u64;
-        let mut gpu_ns = 0u64;
-        let mut init = InitArgs {
-            abi: ABI,
-            ok: 0,
-            completion: (&mut completion as *mut u64) as u64,
-            errors: (&mut errors as *mut u64) as u64,
-            gpu_ns: (&mut gpu_ns as *mut u64) as u64,
-            max_buffer: 0,
-            working_set: 0,
-            unified: 0,
-            max_samplers: 0,
-            flags: 1, // read-only archive for proof check
-            host_flags: 1, // native arm64
-            name: [0u8; 64],
-            err: [0u8; 128],
-            cache: [0u8; 512],
-        };
-        // SAFETY: `InitArgs` matches entry 0 (`init`); pointers stay alive for the call.
-        let st = unsafe { bridge.call(Call::Init, &mut init) };
-        if st != 0 || init.ok == 0 {
-            let err = hayt_metal_bridge::bridge::text(&init.err);
-            bail!("Metal bridge Call::Init failed: status={st}, ok={}, err={err}", init.ok);
-        }
-        let dev = hayt_metal_bridge::bridge::text(&init.name);
-        println!(
-            "hayt-native proof-b Metal init: OK (abi={}, device=\"{dev}\", unified={}, working_set={:.1} GiB, max_buffer={:.1} GiB)",
-            init.abi,
-            init.unified,
-            init.working_set as f64 / (1024.0 * 1024.0 * 1024.0),
-            init.max_buffer as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
-    }
-
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let i = ((y * width + x) * 4) as usize;
-            rgba[i] = (x & 0xff) as u8;
-            rgba[i + 1] = (y & 0xff) as u8;
-            rgba[i + 2] = ((x ^ y) & 0xff) as u8;
-            rgba[i + 3] = 0xff;
-        }
-    }
-    let hash = blake3::hash(&rgba);
-    if let Some(p) = out {
-        std::fs::write(p, &rgba).with_context(|| format!("writing frame to {}", p.display()))?;
-    }
-    println!(
-        "hayt-native proof-b: {}x{} rgba={} bytes blake3={}",
-        width,
-        height,
-        rgba.len(),
-        hash.to_hex()
-    );
-    Ok(())
+/// Proof B is not complete yet: must render a real frame through `crates/hayt-gpu` on Metal.
+fn cmd_proof_b() -> Result<()> {
+    bail!("hayt-native proof-b: not implemented yet (requires Stage 2 hayt-gpu macOS port)")
 }
