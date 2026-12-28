@@ -213,7 +213,7 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
 }
 
 fn user_space() -> (u64, u64) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
         // SAFETY: plain data, filled in by the call.
@@ -436,7 +436,7 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 
 /// The host device's state: the console's device is removed when the host's is.
 extern "system" fn removed_reason(_: This) -> HRESULT {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(host) = crate::host::host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
@@ -580,7 +580,7 @@ mod tests {
     }
 
     /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn the_hosts_children_hand_out_newer_device_levels() {
         use windows::Win32::Graphics::Direct3D12::{

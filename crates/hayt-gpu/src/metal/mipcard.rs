@@ -30,11 +30,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use hayt_formats::texture::{Dimension, Layout};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::Stream;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::texture::{MetalTexture, Staging};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::mips::Op;
 use crate::resource::ResourceDesc;
 
@@ -119,7 +119,7 @@ pub(crate) struct Hosted {
     depth: u32,
     /// The bytes of its levels as they are uploaded.
     bytes: u64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     texture: OnceLock<Option<Arc<MetalTexture>>>,
 }
 
@@ -154,7 +154,7 @@ impl Hosted {
             height: l.desc.height,
             depth: if three_d { l.desc.depth.max(1) } else { 1 },
             bytes,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             texture: OnceLock::new(),
         }))
     }
@@ -170,7 +170,7 @@ impl Hosted {
     }
 
     /// The Metal texture, made here if it is not yet; none: Metal made none.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn texture(&self) -> Option<&Arc<MetalTexture>> {
         self.texture
             .get_or_init(|| {
@@ -191,7 +191,7 @@ impl Hosted {
 
     /// Whether Metal was asked for it and made none.
     pub(crate) fn unmade(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         { matches!(self.texture.get(), Some(None)) }
         #[cfg(not(windows))]
         { false }
@@ -203,7 +203,7 @@ impl Hosted {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Hosted {
     fn drop(&mut self) {
         if matches!(self.texture.get(), Some(Some(_))) {
@@ -325,7 +325,7 @@ pub(crate) fn take_null_waits() -> [u64; 5] {
 /// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<(Arc<MetalTexture>, u32)>, u64, bool) {
     let visible = |e: &Entry| {
         let (h, first) = e.shown.as_ref()?;
@@ -367,7 +367,7 @@ static LINE_AT: AtomicU64 = AtomicU64::new(0);
 /// the slots showing the handle (queued for `take_late`, which the caller
 /// runs on the same stream after this). The staging memory to keep until
 /// the GPU ran the stream.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
     let frame = crate::frame::current();
     let last = LINE_AT.load(Relaxed);
@@ -448,7 +448,7 @@ impl Budget {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut remade = 0u64;
@@ -546,7 +546,7 @@ mod tests {
         handle_released(b);
         assert_eq!(with_by_ident(|m| m.get(&ident).copied()), None, "its own release forgets it");
         assert!(with_registry(|r| !r.contains_key(&b)));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let (shown, id, stood) = shown_and_ident(b, true);
             assert!(shown.is_none() && id == 0 && !stood, "a released handle shows nothing");

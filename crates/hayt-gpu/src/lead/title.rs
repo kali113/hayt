@@ -28,7 +28,7 @@ static AT: AtomicUsize = AtomicUsize::new(0);
 ///
 /// # Safety
 /// The title's image is mapped at `base`, whole, and none of its threads runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) unsafe fn find(base: usize) -> Result<(), &'static str> {
     // SAFETY: inside the image (the caller's).
     let same = |at: usize, bytes: &[u8]| unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) == bytes };
@@ -44,7 +44,7 @@ pub(super) unsafe fn find(base: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe extern "system" fn begins(out: *mut i64) -> i32 {
     // SAFETY: the title's own out value, as for the counter function.
     unsafe { out.write(now()) };
@@ -67,7 +67,7 @@ fn least_steps(interval: std::time::Duration) -> i64 {
     (interval.as_secs_f64() * GRID as f64 + 0.02).floor() as i64
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe extern "system" fn counter(out: *mut i64) -> i32 {
     use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
     static GIVEN: std::sync::Mutex<(i64, i64, i64, bool)> = std::sync::Mutex::new((0, 0, 0, false));
@@ -93,7 +93,7 @@ unsafe extern "system" fn counter(out: *mut i64) -> i32 {
     1
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe fn point(site: usize, bytes: &[u8], to: usize) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
@@ -129,7 +129,7 @@ pub(super) fn rate() -> i64 {
     *RATE.get_or_init(|| {
         let mut rate = 0i64;
         // SAFETY: an out value.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         unsafe {
             windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut rate)
         };
@@ -137,7 +137,7 @@ pub(super) fn rate() -> i64 {
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn now() -> i64 {
     let mut now = 0;
     // SAFETY: an out value.
@@ -148,7 +148,7 @@ pub(super) fn now() -> i64 {
 pub(super) fn passed_ns(read: u64) -> i128 {
     let mut now = 0i64;
     // SAFETY: an out value.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     unsafe {
         windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now)
     };

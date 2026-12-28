@@ -148,7 +148,7 @@ fn history() -> Option<&'static History> {
 
 /// Shaders read `slots` through the heap (their read marks), by the frame
 /// presented now.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn note_reads(slots: &[u32]) {
     if let Some(h) = history() {
         let hits = h.note(slots, crate::queue::presented());
@@ -159,7 +159,7 @@ pub(crate) fn note_reads(slots: &[u32]) {
 /// Whether a heap sync makes slot `index`, found rewritten with a view of a
 /// placed texture not made yet, at once (`HAYT_PLACED_AT_ONCE=read`).
 /// Counted as made at once when it is.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn at_once(index: u32) -> bool {
     let Some(h) = history() else { return false };
     let hot = h.choose(index, crate::queue::presented(), frames());

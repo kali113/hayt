@@ -62,7 +62,7 @@ const SHAPE_SLAB_SIZE: usize = 1 << SHAPE_SLAB_SHIFT;
 const SHAPE_SLAB_MASK: usize = SHAPE_SLAB_SIZE - 1;
 const SHAPE_SLAB_COUNT: usize = SHAPES >> SHAPE_SLAB_SHIFT;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlacedBufferMeta {
     pub metal_offset: u64,
@@ -80,7 +80,7 @@ struct ShapeSlab {
     shapes: Box<[OnceLock<Shape>]>,
     /// Bit `i` is set iff shape `i` is a plain non-RTAS buffer (`resource[0] == 1 && (unordered || desc[1] != 11)`).
     plain_buf: [AtomicU64; SHAPE_SLAB_SIZE / 64],
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     plain_buf_meta: Box<[OnceLock<PlacedBufferMeta>]>,
 }
 
@@ -191,7 +191,7 @@ fn shape_get(id: usize) -> Option<&'static Shape> {
         .get()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn compute_placed_buffer_meta(
     unordered: bool,
     resource: &[u32; 14],
@@ -245,7 +245,7 @@ pub(super) fn is_placed_buffer(i: u32, generation: u32) -> bool {
     (slab.plain_buf[local >> 6].load(Ordering::Acquire) & (1u64 << (local & 63))) != 0
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[inline]
 pub(super) fn placed_buffer_meta(i: u32, generation: u32) -> Option<(u64, PlacedBufferMeta)> {
     if kind(generation) != PLACED {
@@ -450,7 +450,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
                         .collect::<Vec<_>>()
                         .into_boxed_slice(),
                     plain_buf: [const { AtomicU64::new(0) }; SHAPE_SLAB_SIZE / 64],
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     plain_buf_meta: (0..SHAPE_SLAB_SIZE)
                         .map(|_| OnceLock::new())
                         .collect::<Vec<_>>()
@@ -459,7 +459,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
                 // Publish plain-buffer metadata & bit BEFORE storing the shape so any reader observing `at` sees them.
                 if shape.1[0] == 1 && (shape.0 || shape.2[1] != 11) {
                     let local = id & SHAPE_SLAB_MASK;
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         let _ = slab.plain_buf_meta[local]
                             .set(compute_placed_buffer_meta(shape.0, &shape.1, &shape.2));
@@ -538,7 +538,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
 }
 
 /// The shapes of placed views kept (for the views line).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn shapes() -> usize {
     SHAPE_NEXT_ID.load(Ordering::Relaxed) as usize
 }

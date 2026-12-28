@@ -117,14 +117,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         crate::metal::queue::execute(this, lists);
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::host::host().is_some() {
         let _inside = crate::flights::threads::Inside::enter();
         // SAFETY: the title passes `count` lists.
@@ -158,19 +158,19 @@ pub(crate) enum Why {
     Timer,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::hold::Item;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::host::unwaited;
 
 /// Every queue's held work.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type Holding = crate::hold::Held<std::sync::Arc<crate::host::HostList>>;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static HELD: std::sync::Mutex<Holding> = std::sync::Mutex::new(crate::hold::Held::new());
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn held() -> std::sync::MutexGuard<'static, Holding> {
     // mac: its wait, per thread (E1, `crate::flights::threads`).
     let at = std::time::Instant::now();
@@ -181,7 +181,7 @@ fn held() -> std::sync::MutexGuard<'static, Holding> {
 
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() && crate::metal::queue::held_poll() {
         crate::metal::queue::run_ready();
     } else {
@@ -194,7 +194,7 @@ pub(crate) fn pump_held(why: Why) {
 /// The same unless another thread is at it (calls that poll: a fence's
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() && crate::metal::queue::held_poll() {
         crate::metal::queue::run_ready_if_free();
     } else if let Ok(mut held) = HELD.try_lock() {
@@ -237,10 +237,10 @@ pub(crate) fn test_queue() -> This {
 // shortcut: a safety valve against a wait nothing satisfies (a write we do
 // not make), which would hold the title's fences until its 30 s watchdog
 // ends the run; counted and logged, remove once runs show it never fires.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const VALVE: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn pump(held: &mut Holding, why: Why) {
     if held.is_empty() {
         return;
@@ -383,7 +383,7 @@ fn pump(held: &mut Holding, why: Why) {
 }
 
 /// The value a wait tests (4 or 8 bytes), if the memory can be read.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn read_value(address: u64, bytes: u8) -> Option<u64> {
     let mut value = [0u8; 8];
     crate::host::read_into(address as *const u8, &mut value[..usize::from(bytes.min(8))]).then(|| u64::from_le_bytes(value))
@@ -391,13 +391,13 @@ fn read_value(address: u64, bytes: u8) -> Option<u64> {
 
 /// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
 /// release queues that hold work.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn kind(queue: usize) -> u32 {
     self::queue(queue as This).kind
 }
 
 /// What queues did with held work since the last presented frame.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 struct Account {
     submissions: u32,
@@ -412,7 +412,7 @@ struct Account {
     pump: std::time::Duration,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn account() -> std::sync::MutexGuard<'static, Account> {
     static ACCOUNT: std::sync::OnceLock<std::sync::Mutex<Account>> = std::sync::OnceLock::new();
     ACCOUNT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
@@ -420,7 +420,7 @@ fn account() -> std::sync::MutexGuard<'static, Account> {
 
 /// The frame line of held work: what waited, how long and what released it,
 /// and what is still held at the present, with the waits that do not hold.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn account_frame(frame: u64) {
     let (cuts, early) = crate::list::take_cuts();
     let (copy_cuts, copy_splits) = (crate::list::take_copy_cuts(), crate::host::take_copy_splits());
@@ -530,12 +530,12 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() {
         crate::metal::queue::signal(this, fence, value);
         return S_OK;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let _inside = crate::flights::threads::Inside::enter();
         let mut held = held();
@@ -569,12 +569,12 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() {
         crate::metal::queue::wait(this, fence, value);
         return S_OK;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
         let _inside = crate::flights::threads::Inside::enter();
         let mut held = held();
@@ -631,7 +631,7 @@ impl Written {
 }
 
 fn system_timestamp() -> u64 {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let mut count = 0;
         // SAFETY: a valid out pointer.
@@ -657,7 +657,7 @@ static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 const LAST_FRAME_DRAWS: u64 = (1 << 24) - 1;
 
 /// mac: notes frame `frame`'s draws (`drawn`: the host's draws so far).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn note_last_frame(frame: u64, drawn: u64) {
     static DRAWN: AtomicU64 = AtomicU64::new(0);
     let draws = drawn.saturating_sub(DRAWN.swap(drawn, Ordering::Relaxed));
@@ -677,7 +677,7 @@ pub fn last_presented() -> (u64, u64) {
 /// found by their stride: the first offset past the first plane where the
 /// same frame token is followed by a count of 1 to 16 and a list whose
 /// first entry is one of our resources. All reads there are checked.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
@@ -724,7 +724,7 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
 /// `spaces`: the planes' colour spaces when the frame read them (HDR on),
 /// otherwise read once here when the presentation's `(planes, sizes)` change,
 /// so an HDR-off frame never reads the plane parameters.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn log_planes(
     frame: u64,
     planes: u32,
@@ -791,7 +791,7 @@ fn log_planes(
 /// of that line; `read_spaces`: reads them from the plane parameters.
 /// HDR off (`read` is `None`) reads only when the presentation changes and
 /// otherwise reuses `last`, so an HDR-off frame reads nothing per frame.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spaces_to_log(
     read: Option<&[u32]>,
     changed: bool,
@@ -809,7 +809,7 @@ fn spaces_to_log(
 /// presented plane. A plane's parameters take 72 bytes, the colour space at
 /// +40; planes after the first carry the first plane's frame token. Every
 /// read is checked.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn plane_colour_spaces(planes: u32, plane: *const Plane) -> Vec<u32> {
     let read_u64 = |at: usize| {
         let mut b = [0u8; 8];
@@ -833,7 +833,7 @@ fn plane_colour_spaces(planes: u32, plane: *const Plane) -> Vec<u32> {
 /// once when found; a warning once if the title was told HDR is on but 600
 /// frames passed without such a plane (the picture then stays SDR on the
 /// HDR10 layer). HDR off: nothing is read, `(None, None)`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn hdr_scene_plane(
     frame: u64,
     planes: u32,
@@ -865,7 +865,7 @@ fn hdr_scene_plane(
 /// (counted from 0) when that plane was found, else the plane whose first
 /// resource has the most pixels (on Series S plane 0 is a 1920x1080
 /// overlay and plane 1 the 3840x2160 picture). Ties keep the earlier plane.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn shown_plane(found: &[Vec<This>]) -> usize {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
@@ -934,7 +934,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let _inside = crate::flights::threads::Inside::enter();
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
@@ -944,11 +944,11 @@ extern "system" fn present(
     // mac (`HAYT_LANDER=2`, 30 November): with the relay only where
     // something at the present reads what the flights write; else the
     // picture's copy goes behind them on the GPU (`Host::present`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // mac: the frame's draws, for `HAYT_KEYS=menu:` (`last_presented`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     note_last_frame(
         frame,
         if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
@@ -959,21 +959,21 @@ extern "system" fn present(
     crate::render_size::presented(frame);
     // mac: `HAYT_AB` (`crate::ab`): the frame's lines name the side its
     // work ran on, and the side may flip here for the frames after.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::ab::present(
         frame,
         || if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
         crate::mac_switches::ab_blocked,
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     account_frame(frame);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::shadow::trim_pool();
     #[cfg(feature = "diagnostics")]
     crate::frame::presented();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let (drawn, dispatched) = {
             static DRAWN: AtomicU64 = AtomicU64::new(0);
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
@@ -993,7 +993,7 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
@@ -1002,7 +1002,7 @@ extern "system" fn present(
     // The draws run so far, for the frame recorder's world frame
     // (`HAYT_RECORD_AT=w<n>`): read where `capture::presented` reads
     // them, so that both tell the same frame as the world's first.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let drawn = crate::draw::drawn();
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -1013,16 +1013,16 @@ extern "system" fn present(
             crate::capture::dump_targets(frame);
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let found = plane_resources(planes, plane_parameters);
     // mac (`HAYT_HDR`): with HDR output on, the HDR10 scene plane is shown, wherever it is.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let (hdr_scene, colour_spaces) = hdr_scene_plane(frame, planes, plane_parameters, found.len());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let shown = hdr_scene.unwrap_or_else(|| shown_plane(&found));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     log_planes(frame, planes, plane_parameters, &found, shown, colour_spaces, hdr_scene);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() {
         crate::metal::queue::run_ready();
         let plane = |i: usize| found.get(i).and_then(|p| p.first()).copied();
@@ -1043,7 +1043,7 @@ extern "system" fn present(
         crate::replay::record::present(frame, None, drawn);
         return S_OK;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(&resource) = found.get(shown).and_then(|p| p.first())
         && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
@@ -1190,13 +1190,13 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if held().holds_work(this as usize) {
         account().mappings += 1;
     }
     // The queue's work before it has run: what it owes title memory goes
     // where the pages still are.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         // mac: the flags, and the settle's time (`HAYT_SYNC_CENSUS`).
         // The clock is read only with the census on.
@@ -1339,7 +1339,7 @@ mod tests {
     /// place them), each listing one of our textures, are both found; a
     /// list naming something else is not taken for a plane. This reads
     /// title memory through the host, so it runs where a host exists.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn planes_after_the_first_are_found_by_their_stride() {
         let texture = || {
@@ -1454,7 +1454,7 @@ mod tests {
 
     /// `HAYT_HDR`: each plane's colour space at +40 of its 72 bytes; a
     /// plane with another frame token ends the list.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn hdr_plane_colour_spaces_are_read_per_72_byte_plane() {
         let mut planes = [0u64; 9 * 3];
@@ -1474,7 +1474,7 @@ mod tests {
     /// `HAYT_HDR`: HDR off reads the plane colour spaces only when the
     /// presentation changes; HDR on reuses the spaces already read, and
     /// neither re-reads them for the log.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn colour_spaces_are_not_read_per_frame_with_hdr_off() {
         let reads = std::cell::Cell::new(0);

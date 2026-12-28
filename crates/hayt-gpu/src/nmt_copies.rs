@@ -213,7 +213,7 @@ fn pieces(len: usize) -> impl Iterator<Item = (usize, usize)> {
 /// while it waits, so a refresh that holds its copy's locks cannot pick up
 /// work that waits for them; a helper that starts after the last piece was
 /// taken finds nothing and touches nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn cut(len: usize, copy: impl Fn(usize, usize) + Send + Sync + 'static) {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -306,7 +306,7 @@ pub(crate) mod tests {
         assert_eq!(p.iter().map(|&(_, n)| n).sum::<usize>(), len);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_cut_copy_copies_every_piece_once() {
         let len = 3 * PIECE + 5;

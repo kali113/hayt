@@ -357,7 +357,7 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>(
 /// module.
 #[inline(never)]
 fn caller() -> String {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
         use windows_sys::Win32::System::LibraryLoader::{

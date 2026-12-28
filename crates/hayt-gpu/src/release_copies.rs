@@ -115,10 +115,10 @@ impl Counts {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use imp::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -472,7 +472,7 @@ mod tests {
 
     /// Under Wine on macOS, macOS's count reads: a share of the memory
     /// available, and the compressor and swap.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn macos_memory_reads_under_rosetta() {
         if !crate::watch::rosetta() && crate::metal::made().is_none() {

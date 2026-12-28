@@ -30,7 +30,7 @@ pub(crate) struct Desc {
 struct Heap {
     object: Object,
     desc: Desc,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     metal_buf: Option<crate::metal::SharedBuffer>,
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn metal_occlusion_on() -> bool {
 
 /// Returns `(metal_buffer_handle, query_count)` for an occlusion query heap when
 /// `HAYT_METAL_OCCLUSION=1` allocated a backing Metal buffer.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn occlusion_buffer(heap: This) -> Option<(crate::metal::Handle, u32)> {
     if heap.is_null() {
         return None;
@@ -73,7 +73,7 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "query heap");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let metal_buf = if desc.kind == 0 && desc.count > 0 && metal_occlusion_on() {
         crate::metal::metal().and_then(|m| m.new_buffer(desc.count as usize * 8))
     } else {
@@ -82,7 +82,7 @@ pub(crate) extern "system" fn create(
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         metal_buf,
     });
     object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
@@ -97,7 +97,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !this.is_null() {
         // SAFETY: valid query heap object created by `create`.
         let h = unsafe { &mut *this.cast::<Heap>().cast_mut() };

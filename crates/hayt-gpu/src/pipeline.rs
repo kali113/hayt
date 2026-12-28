@@ -104,30 +104,30 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 created = true;
                 // The programs the ambient stand-in follows are known by
                 // name (`crate::ambient`; nothing while it is off).
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 crate::ambient::note_program(&full.to_hex()[..16], bytes);
                 // So are the ray passes `HAYT_RAY_SKIP` leaves out
                 // (`crate::ray_skip`; nothing while it is off).
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
                 // mac: the program `HAYT_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 crate::alpha_light::note_program(stage, &full.to_hex()[..16], bytes);
                 // mac: upscaler programs (`crate::render_size`; nothing
                 // while `HAYT_RENDER_SIZE_LOG` is off).
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
                 // mac: every program by name (`HAYT_PROGRAM_NAMES=1`, a
                 // diagnostic: which hash in the GPU times is which pass).
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 crate::ray_skip::log_name(stage, &full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
     };
     // Written outside the lock every pipeline creation takes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if created {
         // With the frame recorder asked for (`HAYT_RECORD`), the
         // container is kept beside its captures, so that a replay can
@@ -182,7 +182,7 @@ fn spill_path(dir: &std::path::Path, full: &[u8; 32]) -> std::path::PathBuf {
 /// Moves `shader`'s container to disk if spilling is on: written under a
 /// temporary name and renamed, so a file found there is whole; one already
 /// there from an earlier run is kept.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spill(shader: &Shader, full: &[u8; 32]) {
     if let Some(dir) = SPILL_DIR.get() {
         spill_to(dir, SPILLED_BEFORE.get(), shader, full);
@@ -190,7 +190,7 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
 }
 
 /// [`spill`] into `dir`, skipping disk probes for files already listed in `before` with matching size.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spill_to(dir: &std::path::Path, before: Option<&HashMap<[u8; 32], u64>>, shader: &Shader, full: &[u8; 32]) {
     let path = spill_path(dir, full);
     let there = match before.and_then(|b| b.get(full)) {
@@ -240,7 +240,7 @@ impl Shader {
 
     /// A shader of its own (not shared by hash with other pipelines),
     /// translated as `options` say: the BVH builder's forms ([`builder`]).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn own(stage: &'static str, bytes: &[u8], options: hayt_shader::emit::Options) -> Arc<Shader> {
         Arc::new(Shader {
             options: Some(options),
@@ -460,7 +460,7 @@ fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, S
 }
 
 /// This thread's processor time so far, user and kernel, in 100 ns units.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn thread_cpu() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
@@ -475,7 +475,7 @@ fn thread_cpu() -> (u64, u64) {
 /// This thread's processor time since `then` ([`thread_cpu`]): user and
 /// kernel milliseconds. Against the wall time, it tells work from waiting
 /// (for a processor, a lock, the disk).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
     let now = thread_cpu();
     ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
@@ -559,7 +559,7 @@ fn lighting_options(stage: &str, hash: &str) -> Option<hayt_shader::emit::Option
 
 /// Select before the cache lookup so the existing shader_clean key covers
 /// these variants. Leave explicit builder options and global masks alone.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ray_clean_options(stage: &str, container: &[u8]) -> Option<hayt_shader::emit::Options> {
     static MODE: OnceLock<String> = OnceLock::new();
     let mode = MODE.get_or_init(|| std::env::var("HAYT_RAY_CLEAN").unwrap_or_default());
@@ -749,7 +749,7 @@ pub(crate) fn link_mesh_over() -> u32 {
 /// D3DMetal (3.0 and 4.0 beta 3) such a pipeline hangs the queue for good,
 /// and the title's watchdog then ends the run. Its draws are
 /// dropped instead. `HAYT_MESH_OVER_LIMIT=1` makes it anyway.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn refuse_over_limit_mesh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("HAYT_MESH_OVER_LIMIT") {
@@ -890,29 +890,29 @@ struct Pipeline {
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     host: Arc<make::Pending>,
     /// Whether it is one of the title's acceleration-structure builder's
     /// ([`builder`]).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     builder: bool,
     /// A builder pipeline's form for dispatches counted in threads
     /// (`HAYT_BVH_BUILDER=1`, [`builder::forms`]); None otherwise.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     threads: Option<builder::ThreadForm>,
     /// What its programs are to the ambient stand-in ([`crate::ambient`]):
     /// bits, 0 for nothing (always while the stand-in is off).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ambient: u8,
     /// Which ray passes `HAYT_RAY_SKIP` leaves out it is, by bits
     /// ([`ray_pass_left_out`]): 0 for none (always while it is off, unless
     /// `HAYT_AB` flips it: then what either side leaves out; and for the
     /// programs the ambient stand-in works after).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ray_pass: u8,
     /// mac: whether its program is the one `HAYT_ALPHA_LIGHT` works
     /// after ([`alpha_light`]; always false while it is off).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     alpha_light: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
@@ -955,7 +955,7 @@ pub(crate) fn stage_hash(this: This, stage: &str) -> Option<u64> {
 /// The host pipeline of a title pipeline; `None` if it is skipped, one of its
 /// shaders does not translate, the host refuses it, or it is still being made
 /// (its first use starts that, see [`make`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
@@ -964,7 +964,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 }
 
 /// The Metal pipeline of a title pipeline (`HAYT_GPU=metal`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
     if this.is_null() {
         return None;
@@ -974,7 +974,7 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
 /// with the title pipeline.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) enum Counted<'a> {
     /// As groups, as before: the pipeline has no forms of the builder's
     /// (`HAYT_BVH_BUILDER` off, or not the builder's).
@@ -986,7 +986,7 @@ pub(crate) enum Counted<'a> {
 }
 
 /// How a dispatch counted in threads runs with the title pipeline.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn counted<'a>(this: This) -> Counted<'a> {
     let Some(t) = (!this.is_null()).then(|| pipeline(this).threads.as_ref()).flatten() else {
         return Counted::Groups;
@@ -1001,7 +1001,7 @@ pub(crate) fn counted<'a>(this: This) -> Counted<'a> {
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs on Metal.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) enum MetalCounted<'a> {
     Groups,
     Form(&'a metal::MetalPipeline, [u32; 3]),
@@ -1009,7 +1009,7 @@ pub(crate) enum MetalCounted<'a> {
 }
 
 /// How a dispatch counted in threads runs on Metal with the title pipeline.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn metal_counted<'a>(this: This) -> MetalCounted<'a> {
     let Some(t) = (!this.is_null()).then(|| pipeline(this).threads.as_ref()).flatten() else {
         return MetalCounted::Groups;
@@ -1024,7 +1024,7 @@ pub(crate) fn metal_counted<'a>(this: This) -> MetalCounted<'a> {
 }
 
 /// The BVH builder runs no more in this run (`builder::trip`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn stop_builder(why: String) {
     builder::trip(why);
 }
@@ -1032,13 +1032,13 @@ pub(crate) fn stop_builder(why: String) {
 /// The host GPU ended a submission before it finished: under
 /// `HAYT_BVH_BUILDER=1` the builder stops if it ran this frame or the
 /// last (`builder::submission_lost`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn submission_lost() {
     builder::submission_lost();
 }
 
 /// True when this frame can trace against the title's acceleration structures.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn builder_runs() -> bool {
     builder::runs()
 }
@@ -1046,7 +1046,7 @@ pub(crate) fn builder_runs() -> bool {
 /// Whether a dispatch with the title pipeline is held back: it is the
 /// acceleration-structure builder's, which does not run this frame
 /// ([`builder::runs`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn held_back(this: This) -> bool {
     !this.is_null() && pipeline(this).builder && !builder::runs()
 }
@@ -1060,7 +1060,7 @@ pub(crate) fn held_back(this: This) -> bool {
 ///
 /// mac: on `HAYT_AB` side `b` (`crate::ab`), the recording list's: the
 /// parts that side leaves out.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
     if this.is_null() {
         return false;
@@ -1082,7 +1082,7 @@ pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
 
 /// [`ray_pass_left_out`], asked ahead and not counted (mac: hoisted clamps
 /// of indirect dispatches, `crate::list`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ray_pass_is_left_out(this: This, b: bool) -> bool {
     !this.is_null() && {
         let kind = pipeline(this).ray_pass;
@@ -1092,21 +1092,21 @@ pub(crate) fn ray_pass_is_left_out(this: This, b: bool) -> bool {
 
 /// What the title pipeline's programs are to the ambient stand-in
 /// ([`crate::ambient`]): bits, 0 for nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ambient_role(this: This) -> u8 {
     if this.is_null() { 0 } else { pipeline(this).ambient }
 }
 
 /// mac: whether the title pipeline's program is the one
 /// `HAYT_ALPHA_LIGHT` works after ([`crate::alpha_light`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
 }
 
 /// mac: the title pipeline's shader hashes, as logged
 /// (`crate::render_size`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
     (!this.is_null())
         .then(|| pipeline(this))
@@ -1116,26 +1116,26 @@ pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
 
 /// A title DLL was mapped at `base`, `size` bytes (the acceleration-
 /// structure builder's pipelines are known by its image).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn note_title_dll(file: &str, base: usize, size: usize) {
     builder::note_title_dll(file, base, size);
 }
 
 /// Host pipelines queued and not made yet.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
 /// Host pipelines made so far this run (the FPS counter's shader rows).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn made_so_far() -> u64 {
     make::made_so_far()
 }
 
 /// mac: [`making`] for hayt-hle (`HAYT_KEYS=menu:`): the frame line's
 /// "being made" count, one atomic load.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn waiting() -> u64 {
     making()
 }
@@ -1205,7 +1205,7 @@ pub(crate) fn note_skips() {
     let _ = skip_hashes();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn skipped_shader<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
     if hashes.is_empty() {
         return None;
@@ -1217,7 +1217,7 @@ fn skipped_shader<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&
 }
 
 /// Whether one of `this`'s shaders has a logged hash starting with one of `prefixes` (`HAYT_DRAIN_BEFORE`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn has_shader(this: This, prefixes: &[String]) -> bool {
     !this.is_null()
         && pipeline(this)
@@ -1296,23 +1296,23 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
 /// acceleration-structure builder is known, [`builder`]).
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(any(windows, target_os = "macos"))] graphics: Option<Box<host::GraphicsState>>,
     code: &[*const u8],
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let builder = !code.is_empty() && builder::created_by_builder(code);
     #[cfg(not(windows))]
     let _ = code;
     // Mac (`HAYT_BVH_BUILDER=1`): a builder compute pipeline runs from
     // forms of its own (`builder::forms`); otherwise from the shared shaders.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let forms = (builder && graphics.is_none())
         .then(|| builder::forms(&shaders, code))
         .flatten();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let (host, threads) = match forms {
         Some(f) => (f.plain, Some(f.threads)),
         None => (
@@ -1322,42 +1322,42 @@ fn hand_out(
     };
     // mac (`HAYT_METAL_RT=only`): the builder's pipelines are never dispatched (its
     // functions are not called), so none is made ahead of a use that never comes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !(builder && crate::mac_switches::metal_rt_only()) {
         make::early(&host);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if builder {
         builder::note(&host, threads.is_some());
         if let Some(t) = &threads {
             builder::note_threads(t);
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
     // Never a program the stand-in works after (it would not run).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let ray_pass = if ambient == 0 {
         crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
     } else {
         0
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         host,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         builder,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         threads,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         ambient,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         ray_pass,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         alpha_light,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1380,7 +1380,7 @@ pub(crate) extern "system" fn create_graphics(
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
         shaders,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         None,
         &[],
         iid,
@@ -1401,7 +1401,7 @@ pub(crate) extern "system" fn create_compute(
     };
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         None,
         &[desc.stage.code],
         iid,
@@ -1481,7 +1481,7 @@ pub(crate) extern "system" fn create_stream(
     let (shaders, graphics) = read_stream(stream, copy);
     hand_out(
         shaders,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Some(Box::new(graphics)),
         &[],
         iid,
@@ -1558,7 +1558,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod builder;
 #[cfg(any(windows, target_os = "macos"))]
 mod depth16_bias;
@@ -1574,7 +1574,7 @@ pub(crate) mod metal;
 pub(crate) mod library;
 #[cfg(any(windows, target_os = "macos", test))]
 mod mesh_limit;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod make;
 
 /// What identifies a title pipeline across runs: its shader containers
@@ -1592,7 +1592,7 @@ pub(crate) fn pipeline_key(shaders: &[Arc<Shader>], graphics: Option<&host::Grap
 
 /// Uses skipped since the last call because their pipeline was still being made when the frame's wait budget
 /// ran out (`HAYT_LIVE_BUDGET`; for the Metal frame summary).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
 }
@@ -1746,7 +1746,7 @@ impl Prebuild {
         {
             Err("offline prebuild on macOS requires HAYT_GPU=metal".to_owned())
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let key = self.key();
             library::keep_early_list();
@@ -1902,7 +1902,7 @@ mod tests {
 
     /// A spilled container leaves memory, is on disk whole, and one already
     /// there is kept rather than written again.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn spilled_containers_round_trip_through_their_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1936,7 +1936,7 @@ mod tests {
     /// dispatches are held back while its host pipeline is not made: here
     /// never, as its bytes are no shader container. Pipelines of other
     /// code are never held back.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn builder_dispatches_wait_for_every_builder_pipeline() {
         let _one = builder::test_lock();
@@ -2025,7 +2025,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn translation_lets_the_container_go() {
         // Not a container: it does not translate, and goes all the same.
@@ -2078,7 +2078,7 @@ mod tests {
         let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
         assert_eq!(hr, S_OK);
         assert_eq!(shaders(p), [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let g = pipeline(p).host.graphics.as_deref().unwrap();
             assert_eq!(g.topology.0, 3);
@@ -2091,7 +2091,7 @@ mod tests {
 
     /// The pre-build reads a stream as the title's creation does: the same
     /// shaders and state, so the same key and the same host pipeline name.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_prebuild_is_the_pipeline_the_title_creates() {
         let (vs, ps) = ([7u8; 9], [5u8; 6]);

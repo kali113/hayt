@@ -158,10 +158,10 @@ pub(crate) fn log(frames: f64) {
     tracing::info!("{}", line(mode(), &n, DIFFS_EVER.load(Relaxed), frames));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use lookups::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod lookups {
     use super::*;
     use crate::bindless::Viewed;
@@ -397,7 +397,7 @@ mod tests {
         assert!(verify.ends_with("; verify: 0.0 steps/frame looked up differently (7 since the start)"), "{verify}");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     mod lookups {
         use super::super::*;
         use crate::bindless::{Seen, Viewed};

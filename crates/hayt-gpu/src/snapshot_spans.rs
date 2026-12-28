@@ -9,7 +9,7 @@
 //! beside the segments (shared by both forms), not in here; and the module
 //! sits outside `shadow` so that its tests run on any host.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::shadow::{give_back, pooled_preferring};
 
 /// Off Windows (native tests) there is no snapshot pool.

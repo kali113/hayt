@@ -483,7 +483,7 @@ pub(crate) fn tables() -> usize {
 /// View heap `key` was released: its page table goes with it (lists that
 /// name it hold the table), and a heap made later at its address starts
 /// with none of its state.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn release(key: usize) {
     shared().retain(|(k, _)| *k != key);
 }

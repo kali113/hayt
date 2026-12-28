@@ -215,7 +215,7 @@ pub(crate) fn interval() -> Duration {
 }
 
 /// How long until the flip's tick `more` after the next one that can be taken when `last` was taken last, in ms.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn flip_in_ms(last: u64, more: u64) -> f64 {
     let clock = clock();
     let Some(c) = clock.as_ref() else { return 0.0 };
@@ -241,7 +241,7 @@ pub(crate) extern "system" fn wait(
     // Taking the tick is what counts; it is logged (diagnostics) and `HAYT_FRAME_LEAD` goes by it.
     #[cfg_attr(not(any(windows, feature = "diagnostics")), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if kind == FLIP && wait <= limit {
         crate::lead::takes(tick);
     }
@@ -252,7 +252,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(wait);
         S_OK
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if kind == FLIP && hr == S_OK {
         crate::lead::goes();
     }

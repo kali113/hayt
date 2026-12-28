@@ -10,11 +10,11 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod ahead;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod host;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, target_os = "macos", test))]
@@ -71,21 +71,21 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     host: std::sync::OnceLock<Option<host::HostHeap>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pending: std::sync::Mutex<Vec<u32>>,
     /// mac: the Metal twin (`HAYT_GPU=metal`), heap-allocated in `Arc` so
     /// its address is pinned before `scan()` registers slots.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     metal: std::sync::OnceLock<Option<std::sync::Arc<metal::MetalHeap>>>,
     /// A shader-visible heap in the title's memory, tracked: the title also
     /// copies descriptors into it itself, as bytes (`sync_heaps`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     written: Option<crate::watch::Tracked>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use host::fallback_samplers;
 
 /// A title heap's host copy.
@@ -103,7 +103,7 @@ impl Heap {
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
             return h.as_ref();
@@ -135,7 +135,7 @@ impl Heap {
 
     /// The Metal twin, made on first use with every slot the title wrote so
     /// far (`HAYT_GPU=metal`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn metal(&self) -> Option<&metal::MetalHeap> {
         if let Some(h) = self.metal.get() {
             return h.as_deref();
@@ -159,13 +159,13 @@ impl Heap {
     }
 
     /// The Metal twin if it is already made (never allocates).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn metal_made(&self) -> Option<&metal::MetalHeap> {
         self.metal.get()?.as_deref()
     }
 
     /// `(start, end, step, twin)` cached on a command list when bound via `SetDescriptorHeaps`.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn metal_span(&'static self) -> Option<(u64, u64, u64, &'static metal::MetalHeap)> {
         let step = u64::from(increment(self.desc.kind)?);
         let twin = self.metal()?;
@@ -184,7 +184,7 @@ impl Heap {
     /// How many descriptors `handle` lies past this heap's last (0 for a
     /// handle inside the heap or before it): for the native texture check's
     /// counters (`crate::draw::native_slots`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn overshoot(&self, handle: u64) -> u64 {
         let Some(step) = increment(self.desc.kind).map(u64::from) else {
             return 0;
@@ -196,7 +196,7 @@ impl Heap {
     }
 
     /// The descriptor handle for title slot `index` in this heap, if in range.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
@@ -204,7 +204,7 @@ impl Heap {
 
     /// The host heap if it has already been created (never allocates or calls
     /// `Host::quiet`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn made_host(&self) -> Option<&host::HostHeap> {
         self.host.get()?.as_ref()
     }
@@ -310,7 +310,7 @@ impl<T> ShardedDataRwLock<T> {
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SHADER_HEAPS: ShardedDataRwLock<Vec<(u64, u64, usize)>> = ShardedDataRwLock::new(Vec::new());
 
 #[cfg(any(windows, test))]
@@ -404,7 +404,7 @@ fn maybe_in_shader_heap(handle: u64) -> bool {
 /// Whether `handle` lies in a registered shader-visible heap, bound by the
 /// list or not: for the native texture check's counters
 /// (`crate::draw::native_slots`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn in_shader_heap(handle: u64) -> bool {
     if !maybe_in_shader_heap(handle) {
         return false;
@@ -434,7 +434,7 @@ fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn mirror(handle: u64) {
     if !maybe_in_shader_heap(handle) {
         return;
@@ -493,7 +493,7 @@ fn mirror(handle: u64) {
 /// Mirrors `count` contiguous descriptor slots starting at `dst` (stride `step`),
 /// batching Metal updates under one `SHADER_HEAPS` read lock, one `BUILDING.read()`,
 /// and one stripe lock per stripe on the caller's thread.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn mirror_range(dst: u64, count: u32, step: u64) {
     if count == 0 {
         return;
@@ -533,7 +533,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
 /// world 1,300-14,400 slots a frame, against a few hundred views made by
 /// calls). Called before each submission: shaders take descriptors from the
 /// heap at indices in their data, where a slot never mirrored reads nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sync_heaps() {
     sync(None);
 }
@@ -543,7 +543,7 @@ pub(crate) fn sync_heaps() {
 /// for the slots a round leaves ([`host::HostHeap::mirror`]). `ran` says
 /// that the GPU has run the submission: the round stops at the next page,
 /// and the pages it took and did not look at are kept for the next sync.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sync_heaps_ahead(ran: &dyn Fn() -> bool) {
     let _round = ahead::Round::start();
     // mac: the lock's holder is in a round, and its tail from the GPU's
@@ -557,13 +557,13 @@ pub(crate) fn sync_heaps_ahead(ran: &dyn Fn() -> bool) {
 /// unless asked for: this line's syncs have changed since (rounds ahead,
 /// told slots, slot locks), nothing here has run it in the game, and a
 /// tester of the Mac port reported loading screens that froze with it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn fast_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("HAYT_HEAP_FAST_SKIP"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 thread_local! {
     /// A heap page's bytes, for [`fast_skip`]'s look.
     static PAGE_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
@@ -602,7 +602,7 @@ pub(crate) fn exclusive_sync() -> ExclusiveSync {
     ExclusiveSync(guard)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn sync(ran: Option<&dyn Fn() -> bool>) {
     #[cfg(test)]
     let _shared_sync = (!EXCLUSIVE_SYNC.with(|flag| flag.get()))
@@ -847,7 +847,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
 /// round ahead of a submission (`ran`) ends at the next page once the GPU
 /// has run it. False for a round that ended so: the slots it took and did
 /// not look at are told again.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn sync_told(heap: &Heap, host: &host::HostHeap, start: u64, step: u64, ran: Option<&dyn Fn() -> bool>) -> bool {
     let runs = reports::take(start);
     let page = crate::watch::PAGE as u64;
@@ -884,7 +884,7 @@ fn sync_told(heap: &Heap, host: &host::HostHeap, start: u64, step: u64, ran: Opt
 /// `slots` shaders read through a view heap, those holding a view made from
 /// a record that is no view any more (as the heap sync leaves them with the
 /// switch), counted: 0 if no shader reads such a slot.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn count_past_record_reads(slots: &[u32]) {
     let heaps = SHADER_HEAPS.read();
     let mut n = 0;
@@ -913,7 +913,7 @@ pub(crate) fn count_past_record_reads(slots: &[u32]) {
 /// bytes) of the buffer view slot `index` of the shader-visible view heap
 /// `heap` (its object, as draws bind it) holds; None for a heap no longer
 /// registered, a slot past its title slots or of anything else.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn title_buffer_range(heap: usize, index: u32) -> Option<(u64, u64)> {
     let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, at)| at == heap) {
@@ -932,7 +932,7 @@ pub(crate) fn title_buffer_range(heap: usize, index: u32) -> Option<(u64, u64)> 
 /// table dword of the shader-visible view heap `heap` as shaders will read
 /// it ([`host::HostHeap::stride_word`]); None for a heap no longer
 /// registered.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn title_stride_word(heap: usize, index: u32) -> Option<u32> {
     let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, at)| at == heap) {
@@ -951,7 +951,7 @@ pub(crate) fn title_stride_word(heap: usize, index: u32) -> Option<u32> {
 /// placed itself, textures given up) in every shader-visible view heap, now
 /// that shaders read them (`crate::shadow::take_reads`), and stamps what
 /// they view as used (`crate::resource::evict`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn make_read(slots: &[u32]) {
     if crate::heap_worker::on() {
         let frame = crate::queue::presented();
@@ -1053,7 +1053,7 @@ pub(crate) fn make_read(slots: &[u32]) {
 /// `at` (placed textures not made, [`HostHeap::unmade_placed`]) and the
 /// other slots whose texture was given up. Before the textures are made, so
 /// that "made already" means made before the read.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn flicker_reads(slots: &[u32], placed: &[View], at: &[u32]) {
     use crate::flicker::{Placed, Read, Why};
     let mut reads: Vec<Read> = Vec::new();
@@ -1078,7 +1078,7 @@ fn flicker_reads(slots: &[u32], placed: &[View], at: &[u32]) {
 
 /// Wakes the background heap worker for any shader-visible view heap that has
 /// queued texture slots or tracked bindless textures.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn kick_worker_heaps() {
     if !crate::heap_worker::on() {
         return;
@@ -1102,7 +1102,7 @@ pub(crate) fn kick_worker_heaps() {
 /// Makes again, in every shader-visible view heap, the unordered texture
 /// views left null when their textures were given up
 /// (`HAYT_EVICT_HEAP_UAV`): from now on shaders write through heaps.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn remake_unordered() {
     let heaps = SHADER_HEAPS.read();
     let mut made = 0;
@@ -1118,7 +1118,7 @@ pub(crate) fn remake_unordered() {
 
 /// The host textures (raw pointers) that slots `slots` of the
 /// shader-visible view heaps view.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
     let heaps = SHADER_HEAPS.read();
     let mut textures = std::collections::HashSet::new();
@@ -1136,7 +1136,7 @@ pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
 /// textures `textures` (raw pointers) are left null, made again when read
 /// (`crate::resource::evict` gives those textures up). Dynamic slots stay
 /// made for the lists that recorded them.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
     let heaps = SHADER_HEAPS.read();
     for &(_, _, at) in heaps.iter() {
@@ -1150,7 +1150,7 @@ pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -1163,7 +1163,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 /// Runs `f` on the host heap behind the title heap at `heap` while that
 /// heap cannot be released; None if it is gone or has no host heap.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
     let heaps = SHADER_HEAPS.read();
     if !heaps.iter().any(|&(_, _, h)| h == heap) {
@@ -1175,7 +1175,7 @@ pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) ->
     Some(f(host))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
@@ -1224,7 +1224,7 @@ impl RtvRecord {
     /// arrays; `depth` is a depth view, whose description has its flags
     /// before the dimension's words. The refusals are counted by why
     /// (`crate::native_metal::TargetWhy`): samples, volumes and the rest.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn subresources(&self, depth: bool) -> Result<(u32, u32, u32), crate::native_metal::TargetWhy> {
         use crate::native_metal::TargetWhy::{Dimension, Multisample, Volume};
         if self.described == 0 {
@@ -1247,7 +1247,7 @@ impl RtvRecord {
 
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn key(&self) -> (usize, [u32; 7]) {
         let mut words = [self.described; 7];
         words[1..].copy_from_slice(&self.desc);
@@ -1255,7 +1255,7 @@ impl RtvRecord {
     }
 
     /// The view description in the host's type (the same layout).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
@@ -1264,7 +1264,7 @@ impl RtvRecord {
     }
 
     /// The depth view description in the host's type (the same layout).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
@@ -1275,7 +1275,7 @@ impl RtvRecord {
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
     /// The title's format, which the host needs spelled out.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn host_desc<T>(&self, dimension: u32) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
         let mut words = if self.described != 0 {
@@ -1453,7 +1453,7 @@ impl ViewList {
         self.len
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn capacity(&self) -> usize {
         self.slabs.iter().map(Vec::capacity).sum()
     }
@@ -1508,7 +1508,7 @@ impl ViewIndex {
         ((h ^ (h >> 32)) as usize) & (VIEW_INDEX_BUCKETS - 1)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -1621,7 +1621,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 
 /// mac: with the frame line (`frames` since the last one): the view table's
 /// size and growth, the records named whole, and the waits for its lock.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn log_views(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let [read, read_ns, write, write_ns, new, entries, whole] =
@@ -1690,7 +1690,7 @@ fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
         meter(NAMED_WHOLE, 1);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         mirror(handle);
         return;
     }
@@ -1716,7 +1716,7 @@ fn record_entry(handle: u64, view: View) {
         found.is_some()
     };
     if known {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         mirror(handle);
         return;
     }
@@ -1746,7 +1746,7 @@ fn record_entry(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     mirror(handle);
 }
 
@@ -1792,7 +1792,7 @@ pub(crate) fn forget(resource: usize) {
     }
     drop(views);
     // Their kept Metal entries go (`HAYT_METAL_VIEW_CACHE`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     metal::forget_cached_views(&freed);
 }
 
@@ -1828,7 +1828,7 @@ impl std::fmt::Debug for ViewPin {
 #[cfg(any(windows, test))]
 impl ViewPin {
     /// Whether dropping this pin releases any underlying COM resource reference.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[inline]
     pub(crate) fn has_held(&self) -> bool {
         self.held[0] != 0 || self.held[1] != 0
@@ -1886,7 +1886,7 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
 
 /// Resolves a batch of `(index, generation)` records under at most one shared
 /// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn views_at_batch(records: &[(u32, u32)], out: &mut Vec<Option<ViewPin>>) {
     debug_assert!(out.is_empty());
     out.reserve(records.len());
@@ -1952,7 +1952,7 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
 /// names none. `None`: it cannot be told (a record no longer current, a resource with no bound).
 // Windows only: its `metal` description parser and its only caller
 // (`list::metal`) are Windows-side, and no host test reaches it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
     const NONE: (u64, u64) = (0, 0);
     if tag != VIEW_TAG || (i == 0 && generation == 0) {
@@ -2127,7 +2127,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         mirror_range(dst, count, step);
     }
 }
@@ -2243,13 +2243,13 @@ pub(crate) extern "system" fn create_heap(
         desc,
         start,
         memory,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         host: std::sync::OnceLock::new(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         pending: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         metal: std::sync::OnceLock::new(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         // `HAYT_NMT_PAGES=heaps`: no
         // tracker, so no guard and no write fault on the heap's pages, and
         // `sync_heaps` passes the heap by: the descriptors the title copies
@@ -2264,22 +2264,22 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track_heap(start as usize, size as usize, true))
             .flatten(),
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if placed && visible && crate::nmt_pages::heaps() {
         crate::nmt_pages::heap_untracked();
     }
     // mac: the title's own stores tell this heap's slots
     // (`HAYT_HEAP_REPORTS`; nothing without it).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if placed && visible && desc.kind == VIEWS_KIND {
         reports::adopt(start, desc.count);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let at = std::ptr::from_ref::<Heap>(&heap) as usize;
     #[cfg(not(windows))]
     let _ = visible;
     let result = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if visible && result == crate::object::S_OK {
         let mut heaps = SHADER_HEAPS.write();
         register_heap(&mut heaps, (start, start + size), at);
@@ -2321,10 +2321,10 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 pub(crate) mod tests {
     /// The work [`WHILE_MAKING`] and `descriptor::host::tests::WHILE_PREPARING` run.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) type Work = Box<dyn FnOnce() + Send>;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     thread_local! {
         /// Work to run on this thread while `make_read` makes the textures of a
         /// read slot (the slot), outside the heaps' lock. Thread-local so
@@ -2335,10 +2335,10 @@ pub(crate) mod tests {
 
     /// Installs a one-shot [`WHILE_MAKING`] hook for the current thread and
     /// clears it on drop.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) struct MakingHook;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     impl MakingHook {
         pub(crate) fn set(slot: u32, work: Work) -> Self {
             WHILE_MAKING.with(|hook| *hook.borrow_mut() = Some((slot, work)));
@@ -2350,7 +2350,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     impl Drop for MakingHook {
         fn drop(&mut self) {
             WHILE_MAKING.with(|hook| {
@@ -2359,7 +2359,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn while_making(slots: &[u32]) {
         let work = WHILE_MAKING.with(|hook| {
             let mut hook = hook.borrow_mut();
@@ -2380,7 +2380,7 @@ pub(crate) mod tests {
     /// The subresources a render target or depth view shows, for the native
     /// pass to attach a mip or a slice as a texture view, and the
     /// dimensions it refuses (each counted by why).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn views_name_their_mip_and_slices() {
         use crate::native_metal::TargetWhy;
@@ -2427,7 +2427,7 @@ pub(crate) mod tests {
     /// A released view heap takes its title memory page table with it, also
     /// when no heap is made at its address afterwards (else the table, its
     /// 16.8 MiB mapping and the copies it names live on).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_released_view_heap_drops_its_page_table() {
         let Some(host) = crate::host::host() else {
@@ -2481,10 +2481,10 @@ pub(crate) mod tests {
         assert_eq!(heaps, [(10, 20, 2)]);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     struct HeapOwner(This);
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     impl Drop for HeapOwner {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -2493,7 +2493,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn owner(desc: HeapDesc, placement: Placement) -> HeapOwner {
         let mut this = std::ptr::null();
         assert_eq!(create(desc, placement, &mut this), S_OK);
@@ -2706,7 +2706,7 @@ pub(crate) mod tests {
 
     /// A record the title copies into its shader-visible heap as bytes (no
     /// call) is made on the host at the next sync, and only then.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn records_copied_as_bytes_are_made_at_the_next_sync() {
         let memory = crate::watch::tests::pool(1);
@@ -2741,7 +2741,7 @@ pub(crate) mod tests {
 
     /// A placed heap reused at the same address replaces the stale range;
     /// descriptor writes go only to the new heap.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn overlapping_placed_heaps_mirror_into_the_replacement() {
         let mut memory = vec![0u8; 2 * 32];
@@ -2781,7 +2781,7 @@ pub(crate) mod tests {
 
     /// A creation that does not hand out a heap must not retire an existing
     /// registration for the same memory.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn failed_overlapping_creation_keeps_the_existing_heap() {
         let mut memory = vec![0u8; 32];
@@ -2918,7 +2918,7 @@ pub(crate) mod tests {
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
         release(h);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             // Reuse the address without relying on the allocator to give it
             // to another test. The descriptor write must reach the new heap.

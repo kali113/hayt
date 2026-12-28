@@ -76,10 +76,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use hayt_core::console::Console;
 use hayt_formats::texture::{Desc, Dimension, Error, Swizzle};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::Win32::Graphics::Direct3D12::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::object::This;
 
 /// A title texture's width, height and DXGI format number.
@@ -361,7 +361,7 @@ fn water_height(kind: Kind, desc: Desc, at: usize) -> bool {
     kind == (256, 256, 41) && desc == WATER_HEIGHT && at.is_multiple_of(65536)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn can_tile(layout: &hayt_formats::texture::Layout, kind: Kind, at: usize) -> bool {
     use std::sync::LazyLock;
     static ENABLED: LazyLock<bool> = LazyLock::new(|| crate::switch::on("HAYT_WATER_XOR"));
@@ -472,7 +472,7 @@ fn tile_all(
 
 /// Whether this is the first time `kind` is told about as `what` (0: seen,
 /// 1: refused).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn first_time(kind: Kind, what: u8) -> bool {
     static TOLD: Mutex<Vec<(Kind, u8)>> = Mutex::new(Vec::new());
     let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +485,7 @@ fn first_time(kind: Kind, what: u8) -> bool {
 
 /// Whether title texture `resource` is of a kind copied back (while the
 /// switch is off: one stored value looked at).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn wanted(resource: This) -> bool {
     on() && crate::resource::texture_kind(resource).is_some_and(copied_back)
 }
@@ -493,14 +493,14 @@ pub(crate) fn wanted(resource: This) -> bool {
 /// A texture a list's shaders write, noted when the draw or dispatch is
 /// prepared: its host texture (held, whatever the title releases), its
 /// console layout and its ticket.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: hayt_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Target {
     /// For title texture `resource` of a kind copied back; `None` (logged
     /// once per kind) for one that cannot land.
@@ -557,7 +557,7 @@ impl Target {
 /// What a list copies of a [`Target`] when it closes: the read-back buffer
 /// and its mapping, where each subresource lies in it, and where its texels
 /// go.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct Back {
     /// Given back to [`FREE`] when it goes.
     buffer: Option<ID3D12Resource>,
@@ -572,23 +572,23 @@ pub(crate) struct Back {
 /// Read-back buffers of copies that are done with, for the next copy of the
 /// same bytes (lists copy the same textures every frame, and a buffer is a
 /// committed resource of its own): bytes, buffer, mapping.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Free(Vec<(u64, ID3D12Resource, usize)>);
 
 // SAFETY: D3D12 resources are free-threaded; the mappings are persistent
 // mappings of the buffers.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for Free {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static FREE: Mutex<Free> = Mutex::new(Free(Vec::new()));
 
 /// Buffers kept free at most (a few per kind).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const KEPT: usize = 32;
 
 /// A read-back buffer of `bytes` and its mapping: a free one, or new.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn read_back_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, usize)> {
     {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
@@ -602,7 +602,7 @@ fn read_back_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resou
     Some((buffer, data as usize))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Back {
     /// Its list was reset or let go, so the GPU is done with the buffer
     /// (it ran the list, or never will).
@@ -619,7 +619,7 @@ impl Drop for Back {
 /// Records into open list `list` the copy of `target`'s host texture (in
 /// the copy-source state) into a read-back buffer: what lands once the
 /// list has run ([`land_all`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn record(list: &crate::host::HostList, target: Target) -> Option<Back> {
     if !target.valid() {
         count(STALE, 1);
@@ -713,14 +713,14 @@ fn last_of_each(keys: &[(usize, usize)]) -> Vec<bool> {
 /// mac: the title memory a copy lands in once its list has run (`[at,
 /// end)`), for a submission prepared while that list still runs
 /// (`crate::host::unwaited::flights`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Back {
     pub(crate) fn lands(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn land_all(backs: &[Arc<Back>]) {
     if backs.is_empty() {
         return;
@@ -739,12 +739,12 @@ pub(crate) fn land_all(backs: &[Arc<Back>]) {
 
 /// Lands one copy, unless its memory changed hands, is not all committed,
 /// or its texels cannot be tiled.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn land(back: &Back) {
     land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes as usize);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn land_raw(
     ticket: &Ticket,
     layout: &hayt_formats::texture::Layout,
@@ -794,14 +794,14 @@ pub(crate) fn land_first_level(layout: &hayt_formats::texture::Layout, at: usize
 
 /// A Metal texture written by shaders/passes that will be copied back into
 /// tiled title memory when its command-list segment closes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct MetalTarget {
     texture: Arc<crate::metal::texture::MetalTexture>,
     layout: hayt_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl MetalTarget {
     pub(crate) fn new(resource: This) -> Option<MetalTarget> {
         let kind = crate::resource::texture_kind(resource)?;
@@ -861,7 +861,7 @@ impl MetalTarget {
 
 /// Pooled Metal read-back buffers (64 KiB-aligned so they suballocate from
 /// `buf_heaps` without dirtying `MTLResidencySet`): `(alloc_bytes, handle, cpu, idle_since)`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static METAL_FREE: Mutex<Vec<(usize, crate::metal::Handle, usize, u64)>> = Mutex::new(Vec::new());
 
 #[cfg(any(windows, test))]
@@ -884,7 +884,7 @@ fn drain_idle_metal_free<T>(
 
 /// Under governor pressure, trims idle Metal read-back buffers above a warm
 /// floor (oldest first, paced per pass) and buries them outside the lock.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn trim_metal_free(frame: u64) {
     const METAL_FREE_PRESSURE_KEEP: usize = 4;
     const METAL_FREE_IDLE_FRAMES: u64 = 60;
@@ -900,7 +900,7 @@ pub(crate) fn trim_metal_free(frame: u64) {
 }
 
 /// Recorded Metal GPU->CPU texture copy-back awaiting GPU completion.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct MetalBack {
     buffer: crate::metal::Handle,
     data: usize,
@@ -913,12 +913,12 @@ pub(crate) struct MetalBack {
 }
 
 // SAFETY: `data` points into Metal shared buffer `buffer`, kept alive until Drop.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for MetalBack {}
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Sync for MetalBack {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for MetalBack {
     fn drop(&mut self) {
         if self.buffer != 0 {
@@ -935,7 +935,7 @@ impl Drop for MetalBack {
 
 /// Records Metal blit downloads for every subresource of `target` into a shared
 /// read-back buffer; lands into tiled title memory once the GPU finishes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn record_metal(
     stream: &mut crate::metal::Stream,
     target: MetalTarget,
@@ -1025,7 +1025,7 @@ pub(crate) fn record_metal(
     ))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl MetalBack {
     /// Title-memory byte range `[start, end)` this copy-back will write into.
     pub(crate) fn range(&self) -> (usize, usize) {
@@ -1037,7 +1037,7 @@ impl MetalBack {
 /// multiple writes to the same texture within one completed batch). Entries
 /// cancelled by a timed-out unmap/remap are skipped so late copy-backs never
 /// touch a remapped virtual address.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn land_all_metal(
     backs: &[(Arc<MetalBack>, Option<Arc<crate::metal::queue::CpuWriteCancel>>)],
 ) {
@@ -1079,7 +1079,7 @@ pub(crate) fn land_all_metal(
 /// results there: its pages open (no fault on a guarded one) and marked
 /// changed in every copy holding them while a kernel copy writes them,
 /// which leaves a page that is not mapped alone.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn write_title(at: usize, bytes: &[u8]) {
     let _writing = crate::watch::writing(at, bytes.len());
     crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), bytes.len());
@@ -1324,7 +1324,7 @@ mod tests {
     /// A landing writes through pages a copy of the memory guards (the
     /// kernel copy alone leaves them unwritten), and that copy takes the
     /// pages again.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_landing_writes_through_guarded_pages_and_tells_the_copies_there() {
         use crate::watch::PAGE;

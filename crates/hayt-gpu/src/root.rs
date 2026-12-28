@@ -54,7 +54,7 @@ type SerializeVersioned =
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
     *cache.get_or_init(|| {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             use windows_sys::Win32::System::LibraryLoader::{
                 GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -433,7 +433,7 @@ mod tests {
     }
 
     /// One 32-bit constant at b0, serialized by the host, then created.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn host_serialized_blobs_create_root_signatures() {
         use windows::Win32::Graphics::Direct3D12::{
@@ -475,7 +475,7 @@ mod tests {
     }
 
     /// The host's deserializer reads our blobs back (the upscaler's call).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn our_blobs_deserialize_on_the_host() {
         use windows::Win32::Graphics::Direct3D12::ID3D12RootSignatureDeserializer;
@@ -513,7 +513,7 @@ mod tests {
     }
 
     /// Version 1.0 through the versioned entry point, with a console flag.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn versioned_descriptions_serialize_on_the_host() {
         let desc = VersionedDesc {
@@ -539,7 +539,7 @@ mod tests {
 
     /// Truncated and nonsense blobs reach the host, which rejects them
     /// without writing an object.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn malformed_blobs_are_rejected_by_the_host() {
         use windows::Win32::Graphics::Direct3D12::ID3D12RootSignatureDeserializer;

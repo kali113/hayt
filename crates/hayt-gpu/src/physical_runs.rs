@@ -39,7 +39,7 @@ static VIEWS: Mutex<BTreeMap<usize, (usize, usize, usize)>> = Mutex::new(BTreeMa
 
 /// `xmem` mapped `len` bytes of `section` from page `index` at `at`.
 pub fn mapped(at: usize, len: usize, section: usize, index: usize) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::metal::on() {
         crate::metal::memory::wrap(at, len);
     }
@@ -56,7 +56,7 @@ pub fn mapped(at: usize, len: usize, section: usize, index: usize) {
 
 /// `xmem` mapped `len` bytes of a Metal-backed `section` (`handle`, byte
 /// `base_offset`, GPU address `gpu`) from page `index` at `at`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn mapped_metal(
     at: usize,
     len: usize,
@@ -72,7 +72,7 @@ pub fn mapped_metal(
     if counting() {
         VIEWS_NOW.fetch_add(1, Relaxed);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::native_metal::view_mapped(at, len, section, index * PAGE);
     if on() {
         VIEWS
@@ -87,7 +87,7 @@ pub fn unmapped(at: usize) {
     if counting() {
         VIEWS_NOW.fetch_sub(1, Relaxed);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::native_metal::view_unmapped(at);
     if on() {
         VIEWS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
@@ -573,7 +573,7 @@ fn stage2_log(frames: f64) {
     let backing = BACKING_ON
         .load(Relaxed)
         .then(|| BACKING.each_ref().map(|n| n.load(Relaxed)));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let gpu = GPU_ON
         .load(Relaxed)
         .then(crate::alias_physical::take_counts);
@@ -584,7 +584,7 @@ fn stage2_log(frames: f64) {
         stage2_line(window, total, now, &r, backing, gpu, frames)
     );
     // mac: `HAYT_ALIAS_PHYSICAL=verify`'s own line.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(line) = crate::alias_verify::line(frames) {
         tracing::info!("{line}");
     }

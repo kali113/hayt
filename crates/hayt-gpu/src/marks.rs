@@ -202,7 +202,7 @@ pub(crate) fn work_out(draw: &HostDraw, title: &mut dyn Title, out: &mut Vec<u32
 /// through the registered heaps' records, memory through the kernel (a
 /// page that is not readable answers nothing): 64 KiB pieces read once,
 /// and where one has a page that is not readable, its 4 KiB pages.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 pub(crate) struct TitleMemory {
     pieces: std::collections::HashMap<u64, Option<Box<[u8]>>>,
@@ -212,13 +212,13 @@ pub(crate) struct TitleMemory {
 }
 
 /// `len` bytes of title memory at `at`, if all are readable.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn read_title(at: u64, len: usize) -> Option<Box<[u8]>> {
     let mut buf = vec![0u8; len].into_boxed_slice();
     crate::host::read_into(at as usize as *const u8, &mut buf).then_some(buf)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Title for TitleMemory {
     fn heap_range(&mut self, heap: usize, index: u32) -> Option<(u64, u64)> {
         *self

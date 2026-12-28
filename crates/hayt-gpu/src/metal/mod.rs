@@ -8,34 +8,34 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 pub(crate) use hayt_metal_bridge::bridge;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod direct;
 pub(crate) mod format;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod governor;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod memory;
 pub(crate) mod mipcard;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod pages;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod poolheap;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod queue;
 // `HAYT_METAL_RT`: Metal acceleration structures beside the console's.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod rt;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod stream;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod texture;
 // `HAYT_METAL_SMALL_ATOMICS`: R8_UINT/R16_UINT UAV textures backed by R32_UINT.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod wide_small;
 // `HAYT_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod wire_overlay;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod character_graph;
 // `HAYT_HAIR_BLUR`: less of the title's blur over hair.
 pub(crate) mod hair_blur;
@@ -45,7 +45,7 @@ mod tests;
 use std::sync::atomic::AtomicU64;
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::atomic::Ordering;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -59,7 +59,7 @@ use bridge::{
 };
 #[cfg(any(windows, target_os = "macos"))]
 use bridge::{DisplayArgs, NewBufferArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use bridge::{LayerArgs, PanelArgs, PresentArgs};
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
@@ -110,7 +110,7 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Metal {
     bridge: Bridge,
     native_lod_bias: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     presenting: Mutex<Presenting>,
 }
 
@@ -182,7 +182,7 @@ pub fn use_cache(dir: std::path::PathBuf) {
 /// subdirectory. Used to avoid skipping rebuilds if the user wiped `<cache>/metal`.
 pub(crate) fn has_archive_files() -> bool {
     let normalize_env = |v: &str| -> Option<std::path::PathBuf> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             if v.starts_with('/') {
                 if hayt_core::under_mast() {
@@ -247,7 +247,7 @@ pub(crate) fn has_archive_files() -> bool {
 /// `path` as the host sees it, through Wine's `wine_get_unix_file_name`;
 /// under Mast returns the guest path directly so the bridge resolves it via
 /// `g_mast_host->mac_path()`. `None` outside Wine/Mast or with no host file.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn unix_path(path: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -353,19 +353,19 @@ fn make() -> Result<Metal, String> {
     );
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::ambient::announce();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::ray_skip::announce();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::alpha_light::announce();
     crate::exposure_rate::announce();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::texback::announce();
     Ok(Metal {
         bridge,
         native_lod_bias: init.host_flags & 4 != 0,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         presenting: Mutex::new(Presenting::default()),
     })
 }
@@ -915,7 +915,7 @@ impl Metal {
     /// `HAYT_WIRE_OVERLAY`: a vertex (or, with `mesh`, a mesh) program (a DXIL container carrying its
     /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
     /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let mut colors = [0; 8];
@@ -1118,7 +1118,7 @@ impl FrameTimes {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
@@ -1164,17 +1164,17 @@ struct Presenting {
 #[cfg(any(windows, target_os = "macos"))]
 static SUBMIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// When the last frame was presented, in nanoseconds since [`epoch`] (0: none yet).
 static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn epoch() -> Instant {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// mac, diagnostics: `HAYT_METAL_HITCH_STACKS=<n>` (off unless set; with
 /// `HAYT_METAL_HITCH_MS`) has `dump` called while a frame is overdue, at
 /// most `n` times in a run: every thread's stack at the moment the title
@@ -1231,29 +1231,29 @@ pub(crate) fn watch_hitches(dump: fn()) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn hitch_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| std::env::var("HAYT_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// How often the frame line is written.
 const REPORT: Duration = Duration::from_secs(5);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// Frames between checks that the drawable still has the window's size.
 pub(crate) const REFIT: u64 = 30;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// Tries for a layer before presenting stops for the run.
 const TRIES: u32 = 20;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 /// Every title frame's time (present to present), for the frame line.
 static FRAME_NS: AtomicU64 = AtomicU64::new(0);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Metal {
     /// mac: gives the bridge the layer's own panels that changed
     /// (`crate::overlay::mac`), drawn for a drawable of `size` (the last

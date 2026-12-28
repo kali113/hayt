@@ -302,7 +302,7 @@ const ELASTIC_MIN_FLOOR: u64 = 512 << 20;
 #[cfg(any(windows, test))]
 const ELASTIC_LIVE_CUSHION: u64 = 128 << 20;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn elastic_budget_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("HAYT_ELASTIC_STREAM_BUDGET").as_deref() != Ok("0"))
@@ -340,7 +340,7 @@ fn next_elastic_budget(base: u64, current: u64, title_used: u64, dev_used: u64, 
 /// limits, and steps back up smoothly once headroom recovers.
 /// Set `HAYT_ELASTIC_STREAM_BUDGET=0` to disable elastic shrinking while
 /// keeping `HAYT_METAL_GOVERNOR=1` texture/RT eviction active.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     const GROW_EVERY_FRAMES: u64 = 30;
     const SHRINK_EVERY_FRAMES: u64 = 5;

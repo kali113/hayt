@@ -83,7 +83,7 @@ fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = rule(std::env::var("HAYT_NMT_TEX").ok().as_deref());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         hayt_formats::texture::set_microtiles(mode & MICRO != 0);
         if mode != 0 {
             tracing::info!(
@@ -285,7 +285,7 @@ pub(crate) fn changed(kept: &mut Option<Kept>, trusted: bool, bytes: &[u8]) -> O
 /// Subresources detiled by whole micro tiles since the last line
 /// (`micro`), from the detiler's count.
 fn micro_detiles() -> u64 {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         hayt_formats::texture::take_microtile_count()
     }

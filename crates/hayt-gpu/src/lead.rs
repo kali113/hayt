@@ -76,7 +76,7 @@ fn reserve(value: &str) -> Option<u32> {
 ///
 /// # Safety
 /// The title's image is mapped at `base`, whole, and none of its threads runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn find(base: usize) {
     let Some(reserve) = std::env::var("HAYT_FRAME_LEAD").ok().and_then(|v| reserve(&v)) else { return };
     // SAFETY: the caller's.
@@ -89,7 +89,7 @@ pub unsafe fn find(base: usize) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn put(reserve: u32) {
     lead().reserve = f64::from(reserve);
     ON.store(true, Ordering::Release);
@@ -99,7 +99,7 @@ fn on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn hold_ns() -> i64 {
     if !on() {
         return 0;
@@ -111,7 +111,7 @@ fn hold_ns() -> i64 {
     hold
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn begins() {
     let due = DUE.swap(0, Ordering::Relaxed);
     if due == 0 {

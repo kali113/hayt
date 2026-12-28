@@ -6,25 +6,25 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use hayt_shader::emit::root::{ParamKind, RootLayout, Visibility};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::Win32::Graphics::Direct3D12::*;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::Win32::Graphics::Dxgi::Common::*;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::core::{Interface, PCSTR};
 #[cfg(target_os = "macos")]
 use super::d3d12_types::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use super::{Shader, Translated};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::host::host;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -137,7 +137,7 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// first stage (vertex or mesh), the pixel stage and, when the pipeline has a
 /// geometry shader `gs`, its stage: by their ids. With `gs` the vertex stage is
 /// converted for geometry emulation (as an object function).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn native_stages(
     stages: &[(&std::sync::Arc<super::Shader>, D3D12_SHADER_VISIBILITY)],
     params: &[D3D12_ROOT_PARAMETER1],
@@ -314,7 +314,7 @@ impl GraphicsState {
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn depth_with_bounds(&self, host: &crate::host::Host) -> Option<D3D12_DEPTH_STENCIL_DESC1> {
         if !self.depth_bounds {
             return None;
@@ -399,7 +399,7 @@ pub(super) const RECTANGLES: i32 = 19;
 pub(super) const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
@@ -416,7 +416,7 @@ pub(crate) struct Stage {
     pub(crate) view_addresses: Option<u32>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
@@ -425,7 +425,7 @@ impl Stage {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -468,7 +468,7 @@ pub(crate) struct HostPipeline {
 /// mesh pipeline over the output mark, the one made for the pair
 /// (`super::translate_linked`, with `HAYT_MERGE_MESH_ROWS` as this run
 /// has it); and whether it is one made for the pipeline alone.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<u8>, String>, bool)> {
     let shaders: Vec<Arc<Shader>> = stages
         .iter()
@@ -501,7 +501,7 @@ pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,7 +512,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -972,7 +972,7 @@ impl HostPipeline {
 
 /// The host's topology type: the console's rectangle and quad types draw
 /// as triangles on the host (see `draw`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn host_topology(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
     match g.topology.0 {
         RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -981,13 +981,13 @@ fn host_topology(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 /// What a vertex pipeline's stream has in place of the mesh shader (the
 /// geometry shader is the rectangle lists' one, or empty).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[repr(C)]
 struct VertexStream {
     vs: Sub<D3D12_SHADER_BYTECODE>,
@@ -997,7 +997,7 @@ struct VertexStream {
 }
 
 /// The stream form used by mesh pipelines and vertex pipelines with depth bounds.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn stream_pipeline<S, D>(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1053,7 +1053,7 @@ fn stream_pipeline<S, D>(
 }
 
 /// The bytes of shader code (none for an absent stage).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
@@ -1064,7 +1064,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
 }
 
 /// A [`RootLayout`]'s D3D12 parameters and static samplers.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn d3d12_root(layout: &RootLayout) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_STATIC_SAMPLER_DESC>) {
     let params = layout
         .params
@@ -1124,7 +1124,7 @@ fn d3d12_root(layout: &RootLayout) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_STA
     (params, samplers)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1176,7 +1176,7 @@ fn root_signature(
 /// (measured on D3DMetal): per vertex, clip/cull distances, position, then
 /// remaining outputs in signature order, aligned to own size; same for
 /// primitives; multiplied by declared max counts.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn metal_mesh_bytes(dxil: &[u8]) -> Option<u32> {
     let u32_at = |b: &[u8], at: usize| {
         b.get(at..at + 4)

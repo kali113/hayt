@@ -45,12 +45,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::sync::Condvar;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::Win32::Graphics::Direct3D12::*;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -66,7 +66,7 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Library {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library
@@ -82,11 +82,11 @@ struct Library {
 
 // SAFETY: D3D12 objects are free-threaded (a pipeline library with the
 // exception `NAMES` takes care of).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for Library {}
 
 /// The library for loads, beside the one stores and saves lock.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Shared {
     device: ID3D12Device1,
     /// The library as opened, `state`'s until a new one replaces it,
@@ -108,15 +108,15 @@ struct Shared {
 }
 
 // SAFETY: as for `Library`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for Shared {}
 // SAFETY: the libraries are free-threaded but for loads of one name, which
 // `NAMES` keeps apart; the rest is behind `state`'s and `kept`'s locks.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Sync for Shared {}
 
 /// Pipelines a library must have refused as stale before it is replaced.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const STALE_MIN: u64 = 32;
 
 /// Whether a library that refused `stale` pipelines whose stored entries did
@@ -125,26 +125,26 @@ const STALE_MIN: u64 = 32;
 /// leave the library as it is, since it also holds the pipelines of places
 /// the run has not been to; when most of what the run asked of it did not
 /// load, those likely do not load either.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn worn_out(stale: u64, loaded: u64) -> bool {
     stale >= STALE_MIN && stale > loaded
 }
 
 /// Names one thread at a time holds.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Names {
     held: Mutex<Option<HashSet<String>>>,
     released: Condvar,
 }
 
 /// A name held until this is dropped.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Held<'a> {
     names: &'a Names,
     name: &'a str,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Names {
     const fn new() -> Names {
         Names {
@@ -164,7 +164,7 @@ impl Names {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut held = self.names.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -177,23 +177,23 @@ impl Drop for Held<'_> {
 }
 
 /// Pipelines being loaded, or made and stored.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static NAMES: Names = Names::new();
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// A saved library that could not take the library file's place while the
 /// file was mapped (Wine refuses a rename over a mapped file): it takes the
 /// place at the next start, before the file is mapped.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn library() -> Option<&'static Shared> {
     static LIBRARY: OnceLock<Option<Shared>> = OnceLock::new();
     LIBRARY
@@ -222,16 +222,16 @@ fn library() -> Option<&'static Shared> {
 /// the file and at an address as aligned in a mapping of it. Files of the
 /// mark before ("VPL1" and the checksum, 12 bytes) are still read, into
 /// memory.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const MAGIC: &[u8; 4] = b"VPL2";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const HEAD: usize = 16;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const OLD_MAGIC: &[u8; 4] = b"VPL1";
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const OLD_HEAD: usize = 12;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn checksum(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -241,7 +241,7 @@ fn checksum(data: &[u8]) -> u64 {
 /// The mark that goes in front of the library bytes `blob` in the file. It is
 /// not joined to them: a save writes the two one after the other, so a library
 /// of hundreds of megabytes is not copied to put the mark in front of it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn mark(blob: &[u8]) -> [u8; HEAD] {
     let mut head = [0; HEAD];
     head[..4].copy_from_slice(MAGIC);
@@ -253,7 +253,7 @@ fn mark(blob: &[u8]) -> [u8; HEAD] {
 /// of before), or `None` if the mark or checksum is wrong. Not every host
 /// checks the bytes itself (D3DMetal accepts any), so a damaged file is
 /// refused here before the host sees it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn sealed(file: &[u8]) -> Option<usize> {
     let (head, sum) = match file.get(..4)? {
         m if m == MAGIC => (HEAD, file.get(8..HEAD)?),
@@ -267,7 +267,7 @@ fn sealed(file: &[u8]) -> Option<usize> {
 /// The library bytes of a sealed file read into memory, or `None` if the
 /// mark or checksum is wrong. The bytes stay in the file's buffer, with the
 /// mark taken off the front of it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn unseal(mut file: Vec<u8>) -> Option<Vec<u8>> {
     let head = sealed(&file)?;
     file.drain(..head);
@@ -289,7 +289,7 @@ fn unseal(mut file: Vec<u8>) -> Option<Vec<u8>> {
 /// pages back without writing them anywhere when memory runs short. A save
 /// serialises into a mapping of its file, not into one more buffer of the
 /// library's size.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HAYT_LIBRARY_MAP").is_none_or(|v| v != "0"))
@@ -299,14 +299,14 @@ fn mapped() -> bool {
 /// held open until the view is unmapped (on
 /// Windows a mapping whose file was closed and renamed over read zeros as
 /// its pages left memory). Unmapped when dropped.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Mapped {
     at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     _file: std::fs::File,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Mapped {
     /// Maps `file` (`len` bytes, not zero) for reading, or for writing.
     fn map(file: std::fs::File, len: usize, write: bool) -> Option<Mapped> {
@@ -383,7 +383,7 @@ impl Mapped {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Mapped {
     fn drop(&mut self) {
         // SAFETY: this one's view, unmapped once.
@@ -393,7 +393,7 @@ impl Drop for Mapped {
 
 /// The bytes a library is made from: the host reads them for as long as
 /// the library lives, so they are kept beside it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 enum Blob {
     /// Read into memory (none: an empty library; `HAYT_LIBRARY_MAP=0`,
     /// a file of the mark before, or one that could not be mapped).
@@ -403,14 +403,14 @@ enum Blob {
     Mapped(Mapped),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Default for Blob {
     fn default() -> Blob {
         Blob::Held(Vec::new())
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Blob {
     /// The library file in `dir`, after a library a save left beside it
     /// ([`NEXT_FILE`]) took its place; empty if there is none or it is
@@ -444,7 +444,7 @@ impl Blob {
 
 /// A library a save left beside the library file takes the file's place
 /// (before it is mapped, when nothing holds it).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn take_next(dir: &std::path::Path) {
     let next = dir.join(NEXT_FILE);
     if next.exists() && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
@@ -454,7 +454,7 @@ fn take_next(dir: &std::path::Path) {
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // The `windows` binding hands the method the pointer of the slice it
@@ -524,14 +524,14 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// What the pre-build's list holds for: the library's bytes, and what
 /// names its pipelines (the translation, as the shader cache keys it; the
 /// host descriptions).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn tag(blob: &[u8]) -> String {
     use crate::shader_cache;
     let translation = shader_cache::translation_build(shader_cache::runtime_options());
     tag_with_settings(blob, translation, super::link_mesh_outputs())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn tag_with_settings(blob: &[u8], translation: &[u8; 32], link_mesh_outputs: bool) -> String {
     let mut h = blake3::Hasher::new();
     for part in [
@@ -670,7 +670,7 @@ pub(crate) fn prebuilt(key: &str) -> bool {
     if crate::metal::on() {
         return with_metal_prebuilt(|m| m.keys.contains(key));
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         library().is_some_and(|l| {
             l.state
@@ -694,7 +694,7 @@ pub(crate) fn note_prebuilt(key: String) {
         });
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(l) = library() {
         let mut l = l.state.lock().unwrap_or_else(|e| e.into_inner());
         l.prebuilt_changed |= l.prebuilt.insert(key);
@@ -703,7 +703,7 @@ pub(crate) fn note_prebuilt(key: String) {
 
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root]
@@ -721,7 +721,7 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// there with the same description, else made by `create` and stored. A
 /// name asked for by several threads is loaded or made by one at a time
 /// (the others then find it in the library); different names overlap.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
@@ -736,7 +736,7 @@ pub(crate) fn pipeline(
     library.pipeline(name, load, create)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Shared {
     fn new(device: ID3D12Device1, l: Library) -> Shared {
         Shared {
@@ -883,7 +883,7 @@ pub(crate) fn save(now: bool) {
         }
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let Some(library) = library() else {
             // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
@@ -985,7 +985,7 @@ pub(crate) fn save(now: bool) {
 /// library is about 1.7 GB on NVIDIA (each pipeline's machine code), and an
 /// infallible allocation of that size aborted the whole process mid-run
 /// ("memory allocation of 2650101862 bytes failed", RTX 4050 Laptop).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn zeroed(n: usize) -> Option<Vec<u8>> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).ok()?;
@@ -995,14 +995,14 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 
 /// Room a library is serialised into: a new file beside the library's,
 /// mapped ([`mapped`]), or a buffer.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 enum Room {
     /// The file, of [`HEAD`] bytes for the mark and the library's after.
     Mapped(std::path::PathBuf, Mapped),
     Bytes(Vec<u8>),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Room {
     /// Room for `size` serialised bytes (`None` if none could be had).
     fn new(dir: &std::path::Path, size: usize) -> Option<Room> {
@@ -1049,7 +1049,7 @@ impl Room {
 }
 
 /// A serialised library on its way to the library file.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 enum Staged {
     /// A sealed file beside the library's, and the library's bytes in it.
     File(std::path::PathBuf, usize),
@@ -1057,7 +1057,7 @@ enum Staged {
     Bytes(Vec<u8>),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Staged {
     /// The library's bytes.
     fn len(&self) -> usize {
@@ -1607,7 +1607,7 @@ mod tests {
         struct Shared(ID3D12Device1, ID3D12RootSignature, ID3D12PipelineLibrary1);
         // SAFETY: D3D12 objects are free-threaded.
         unsafe impl Sync for Shared {}
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
 impl Shared {
             fn desc(&self, code: &[u8]) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC {

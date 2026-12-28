@@ -83,7 +83,7 @@ pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let var = std::env::var("HAYT_HEAP_REPORTS").ok();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if var.is_none() && crate::metal::on() {
             return Mode::Use;
         }
@@ -111,7 +111,7 @@ fn every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         let var = std::env::var("HAYT_HEAP_REPORTS_EVERY").ok();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if var.is_none() && crate::metal::on() {
             return 30;
         }
@@ -1109,7 +1109,7 @@ pub(crate) mod tests {
     /// at the written pages, and so does a record overwritten with other
     /// data, which keeps its view until then. In the `check` form every
     /// record is made at the next sync, as without the switch.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_sync_makes_the_told_slots_and_the_fallback_the_rest() {
         use crate::descriptor::{

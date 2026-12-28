@@ -119,21 +119,21 @@ struct List {
     /// for every wait the title records after commands ([`wait`]). Shared
     /// with the queues that hold them until their waits hold
     /// (`crate::hold`), so they outlive a list the title releases first.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hosts: std::sync::Mutex<Vec<std::sync::Arc<crate::host::HostList>>>,
     /// Which of them the calls record into.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     segment: std::sync::atomic::AtomicUsize,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     state: std::sync::Mutex<crate::draw::State>,
     /// mac: the `HAYT_AB` side (`crate::ab`) taken at creation and at
     /// each reset, which every host list it records into takes
     /// (`crate::host::HostList::ab`): a list is recorded on one side.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ab: std::sync::atomic::AtomicBool,
     /// mac: what the list recorded for Metal (`HAYT_GPU=metal`, [`metal`]).
     /// Lock-free while open; closed segments are published under a mutex on `Close`.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     metal: metal::MetalSlot,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
@@ -141,7 +141,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     // SAFETY: the title passes one of our lists.
@@ -151,7 +151,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 
 /// The host list a title list's calls record into (its current segment),
 /// if there is a host GPU.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
@@ -168,7 +168,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 }
 
 /// A title list's host lists, in order: what a submission of it runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>> {
     if this.is_null() {
         return Vec::new();
@@ -231,7 +231,7 @@ static DISPATCH_HOISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// `crate::indirect::hoisting_dispatches_at`, unless the clamps already go to
 /// the host list before and no barrier, sync, copy, clear or immediate
 /// write was recorded since (`State::hoists_dispatches_into`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn hoist(this: This, kind: u32) {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
@@ -254,7 +254,7 @@ fn hoist(this: This, kind: u32) {
 
 /// [`hoist`] for an indirect draw, or a `dispatch`, whose clamp can be
 /// hoisted, with the list's state.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn start_run(this: This, state: &mut crate::draw::State, dispatch: bool) {
     let Some(current) = host_list(this) else { return };
     let joins = if dispatch {
@@ -286,7 +286,7 @@ fn start_run(this: This, state: &mut crate::draw::State, dispatch: bool) {
 /// Ends the run whose clamps go to the host list before the current one,
 /// if any: that list closes. Before anything that ends the current host
 /// list, or counts who holds the list's host lists.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn end_hoist(this: This) {
     with_state(this, |list, s| s.end_hoist(list));
 }
@@ -303,7 +303,7 @@ fn end_hoist(this: This) {
 /// run on the GPU with the old bytes when the copy is made. On the console
 /// a list's copies and commands run in their order; here a submission's
 /// copies are all made before its first GPU command.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn copy_into<'a>(this: This, dst: *const u8, len: u64) -> Option<&'a crate::host::HostList> {
     let current = host_list(this)?;
     let (at, len) = (dst as usize, usize::try_from(len).unwrap_or(usize::MAX));
@@ -343,7 +343,7 @@ pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, 
 }
 
 fn wait(this: This, wait: crate::hold::ValueWait) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let Some(current) = host_list(this) else { return };
         // Clamps hoisted from here on would run before the wait holds.
@@ -368,7 +368,7 @@ fn wait(this: This, wait: crate::hold::ValueWait) {
 
 /// Moves a title list's recording on to its next host list (made, or one
 /// it held since an earlier recording, reset then): that host list.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn next_segment<'a>(this: This) -> Option<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
@@ -389,7 +389,7 @@ fn next_segment<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// mac: at a list's creation or reset, the `HAYT_AB` side now
 /// (`crate::ab`): the list records on it until its next reset, and so does
 /// the host list it starts in (the later ones take it in [`next_segment`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn take_side(list: &List) {
     let b = crate::ab::side();
     list.ab.store(b, std::sync::atomic::Ordering::Relaxed);
@@ -402,7 +402,7 @@ fn take_side(list: &List) {
 /// and a host list a queue still holds (`crate::hold`) is left to the
 /// queue and replaced. The last one left so, which should keep what the
 /// title list owned.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
@@ -428,12 +428,12 @@ fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
 /// Host lists [`restart`] left to a queue, back once they ran: the next
 /// ones it hands out (a host list and its allocators are not free to make;
 /// The title resets up to 21 lists a frame while they are held).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
 
 /// A host list a queue has run: one no title list holds any more is reset
 /// and kept for [`restart`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
     const KEPT: usize = 64;
     if let Ok(list) = std::sync::Arc::try_unwrap(list) {
@@ -449,7 +449,7 @@ pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
 /// may read: its upload memory (list 0x4a0) and its draw state's dynamic
 /// descriptor slots and title-memory page table. Freed once that host list
 /// (the list's last held one, so the last to run) is gone.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<std::sync::Arc<Upload>>, state: crate::draw::State) {
     struct Kept(#[allow(dead_code)] Vec<std::sync::Arc<Upload>>, #[allow(dead_code)] crate::draw::State);
     // SAFETY: only dropped, with the host list, after it has run.
@@ -541,7 +541,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         hosts: std::sync::Mutex::new(
             crate::host::host()
                 .and_then(|h| match h.new_list() {
@@ -554,20 +554,20 @@ fn new_list(
                 .into_iter()
                 .collect(),
         ),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         segment: Default::default(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         ab: false.into(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         metal: metal::MetalSlot::new(),
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     take_side(&list);
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
@@ -598,7 +598,7 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
 extern "system" fn list_release(this: This) -> u32 {
     // A queue may still hold some of its host lists; they are its own, and
     // the last of them takes what the list owned.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !this.is_null() && object::refs(this) == 1 {
         end_hoist(this);
         // SAFETY: the title passes one of our lists.
@@ -620,7 +620,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 #[cfg_attr(not(windows), allow(unused_variables))]
 extern "system" fn close(this: This) -> HRESULT {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(host) = host_list(this) {
         end_hoist(this);
         with_state(this, |_, s| {
@@ -643,7 +643,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let uploads = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         end_hoist(this);
         let held = restart(this);
@@ -679,7 +679,7 @@ pub(crate) struct Barrier {
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
@@ -762,7 +762,7 @@ fn read_only_transition(b: &Barrier) -> bool {
 /// Returns the console's barrier "actions" (none).
 #[cfg_attr(not(windows), allow(unused_variables))]
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -824,7 +824,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
@@ -835,13 +835,13 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const COPY_DEST: u32 = 0x400;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const COPY_SOURCE: u32 = 0x800;
 
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     let (data, size) = crate::resource::buffer_bytes(buffer)?;
     let end = offset.checked_add(len)?;
@@ -862,7 +862,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if host_list(this).is_some()
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -875,7 +875,7 @@ extern "system" fn copy_buffer_region(
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let Some(list) = host_list(this) else {
             return;
@@ -932,7 +932,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
@@ -1064,7 +1064,7 @@ static READ_BACK_PAIRS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex
 /// readback memory laid out as the title's footprint, and once the list has
 /// run its rows go into the title's buffer (the title reads them on the CPU
 /// after its fence).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u32; 3], src: &CopyLocation, source_box: *const [u32; 6]) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BOX, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
@@ -1186,7 +1186,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1254,7 +1254,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -1302,7 +1302,7 @@ extern "system" fn clear_rtv(
 /// as a native op (`HAYT_METAL_NATIVE_DRAWS`): of the whole texture or of
 /// one mip or slice that has a bridge texture (or a view of it), else the
 /// list stops being whole. `whole`: the clear has no rectangles.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn native_clear(
     list: &crate::host::HostList,
     resource: This,
@@ -1334,7 +1334,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1383,7 +1383,7 @@ extern "system" fn clear_dsv(
 /// an unmapped source page reads as zeros). Overlapping ranges move with
 /// `memmove` when both ranges are committed.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if dst != 0
         && src != 0
         && let Some(list) = copy_into(this, dst as *const u8, len)
@@ -1410,7 +1410,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     // mac: `HAYT_SYNC_CENSUS`.
     crate::sync_census::note(crate::sync_census::Site::DispatchX, flags, 0, 0, 0);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     state::dispatch_x(this, x, y, z, flags);
     #[cfg(not(windows))]
     {
@@ -1487,7 +1487,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     if crate::mask_count::on() {
         crate::mask_count::pipeline(this, pipeline);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     with_state(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
@@ -1499,7 +1499,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// to do but end a run of hoisted clamps of indirect dispatches, as a
 /// barrier does.
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(list) = host_list(this) {
         list.count_order();
     }
@@ -1554,7 +1554,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// Pooled wrapped upload blocks on Metal (`(at, len)` and total pooled bytes)
 /// so `AllocateFromCommandAllocatorX` does not churn `VirtualAlloc2` or Metal
 /// residency sets every frame.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static METAL_UPLOAD_POOL: std::sync::Mutex<(Vec<(usize, usize)>, usize)> =
     std::sync::Mutex::new((Vec::new(), 0));
 
@@ -1564,16 +1564,16 @@ static METAL_UPLOAD_POOL: std::sync::Mutex<(Vec<(usize, usize)>, usize)> =
 /// addresses have 40 bits), and is a buffer of its own to the host copies
 /// (`crate::shadow`), so its copy is exactly it.
 pub(crate) struct Upload {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     at: usize,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     len: usize,
     #[cfg(not(windows))]
     block: Vec<u8>,
 }
 
 impl Upload {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn new(len: usize) -> Option<Upload> {
         use windows_sys::Win32::System::Memory::{
             MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
@@ -1646,14 +1646,14 @@ impl Upload {
     }
 
     fn start(&self) -> *mut u8 {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.at as *mut u8;
         #[cfg(not(windows))]
         return self.block.as_ptr().cast_mut();
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Upload {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -1681,11 +1681,11 @@ impl Drop for Upload {
 }
 
 // SAFETY: plain memory, handed out once.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for Upload {}
 
 /// Live list upload blocks and their bytes (the statistics).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) static UPLOADS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -1736,7 +1736,7 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
 }
 
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     #[cfg(not(windows))]
     let _ = (this, min, max);
@@ -1744,7 +1744,7 @@ extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod state {
     use super::{This, with_state};
     use crate::draw::{IndexView, VertexView};
@@ -2004,7 +2004,7 @@ fn count_draw() {
 }
 
 /// mac: [`count_draw`] and [`count_dispatch`] of all a list recorded.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn count_recorded(draws: u64, dispatches: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if draws != 0 {
@@ -2018,7 +2018,7 @@ fn count_recorded(draws: u64, dispatches: u64) {
 
 /// mac: a draw recorded into `list`, for `HAYT_MASK_COUNT=1`
 /// (`crate::mask_count`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn count_masked(list: This) {
     if crate::mask_count::on() {
         crate::mask_count::draw(list);
@@ -2060,7 +2060,7 @@ extern "system" fn execute_indirect(
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     // The native side clamps one-argument executions whose records and
     // count lie in the registry (`Cmd::ClampIndirect`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::native_metal::recorder::on()
         && let Some(list) = host_list(this)
     {
@@ -2073,7 +2073,7 @@ extern "system" fn execute_indirect(
         }
     }
     let mut ran = false;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2094,7 +2094,7 @@ extern "system" fn execute_indirect(
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         crate::native_metal::census::indirect_other();
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
@@ -2147,7 +2147,7 @@ pub(crate) fn take_counts() -> (u64, u64) {
 
 /// Cumulative draws recorded by the title (used under `HAYT_GPU=metal`
 /// where D3D12's `draw::drawn()` stays 0).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn title_draws() -> u64 {
     TITLE_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2159,7 +2159,7 @@ pub(crate) fn title_draws() -> u64 {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if count > 0
         && let Some(list) = host_list(this)
     {
@@ -2215,7 +2215,7 @@ fn written_kind(value: u64, flags: u32) -> Written {
 }
 
 /// What a resolved query of `kind` stores, and its size.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn query_value(kind: u32) -> (Written, u64) {
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
@@ -2234,7 +2234,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(list) = host_list(this) {
         list.defer_write(address as *mut u8, what, bytes);
         return;
@@ -2367,9 +2367,9 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static METAL_LIST_FUNCTIONS: Table<160> = Table(metal::table(false));
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static METAL_NEWER_LIST_FUNCTIONS: Table<160> = Table(metal::table(true));
 #[cfg(not(windows))]
 static METAL_LIST_FUNCTIONS: Table<160> = Table(list_table(false));
@@ -2377,13 +2377,13 @@ static METAL_LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static METAL_NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 fn metal_lists() -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::on();
     #[cfg(not(windows))]
     false
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 
 #[cfg(all(test, windows))]
@@ -2398,7 +2398,7 @@ pub(crate) fn has_newer_table(list: This) -> bool {
 ///
 /// # Safety
 /// `list` is a live command list object.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) unsafe fn is_direct_metal(list: This) -> bool {
     // SAFETY: every list object starts with its vtable pointer.
     let table = unsafe { list.cast::<*const *const ()>().read() };
@@ -2417,7 +2417,7 @@ mod tests {
     };
     use tracing::{Event, Metadata, Subscriber, span};
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn native_metal_sample_mask_recording() {
         const TEST: &str = "list::tests::native_metal_sample_mask_recording";
@@ -2677,7 +2677,7 @@ mod tests {
     }
 
     /// A title buffer of `bytes` bytes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn title_buffer(bytes: u32) -> This {
         let desc: [u32; 14] = [1, 0, 0, 0, bytes, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
         let properties = [1u32, 0, 0, 0, 0];
@@ -2702,7 +2702,7 @@ mod tests {
     /// queue; the part before the copy has run and been finished (its work
     /// for after is done, title memory still holding the old bytes) when
     /// the second part's steps make the copy.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_list_cut_at_a_copy_runs_as_two_submissions_through_its_queue() {
         if crate::host::host().is_none() {
@@ -2766,7 +2766,7 @@ mod tests {
     /// new host list, marked as starting after a copy and holding the copy;
     /// a copy before any read, a copy elsewhere, and a second copy into
     /// the same bytes (the new part has read nothing yet) do not.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_copy_into_what_the_list_read_cuts_it_with_the_split_on() {
         if crate::host::host().is_none() {
@@ -2832,7 +2832,7 @@ mod tests {
     /// host list after such a cut goes on with the budget of the one
     /// before; after a wait it has its own. The host lists run in order,
     /// and a reset starts from one again.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn indirect_draws_cut_lists_for_hoisted_clamps() {
         let Some(host) = crate::host::host() else {
@@ -2892,7 +2892,7 @@ mod tests {
     /// barrier, enhanced barriers, pipeline sync, copy or clamp in the list
     /// itself does. A run of draws takes the clamps of dispatches after it
     /// until one of those. One budget across the cuts.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn indirect_dispatches_cut_lists_for_hoisted_clamps() {
         let Some(host) = crate::host::host() else {
@@ -2974,7 +2974,7 @@ mod tests {
     /// the barrier that began it, so after the writes. (Hoisted at the
     /// first run's start, the last clamps would read the stale records the
     /// CPU left: 6 groups; with no count, 9.)
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn hoisted_dispatch_clamps_read_what_an_earlier_dispatch_wrote() {
         use crate::compute::Param;
@@ -3114,7 +3114,7 @@ void main(uint3 g : SV_GroupID) {
     /// In half of the orders the dispatches' clamps are hoisted too
     /// (`HAYT_DISPATCH_CLAMPS`), every other one after a title barrier,
     /// which ends the run there.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn the_same_records_are_cut_however_the_list_is_cut_for_runs() {
         use crate::batch::tests::{FRESH, RECORD_BUFFERS, Spec, alone, draws, laid_out, orders};
@@ -3229,7 +3229,7 @@ void main(uint3 g : SV_GroupID) {
     /// them recorded there cuts it as it does without hoisting. The cut
     /// ends the run (its list of clamps closes) and the part after the copy
     /// has a budget of its own, as without hoisting.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_copy_into_the_arguments_of_a_hoisted_draw_cuts_the_list() {
         let Some(host) = crate::host::host() else {
@@ -3278,7 +3278,7 @@ void main(uint3 g : SV_GroupID) {
     }
 
     /// Without the switch nothing is noted and no copy cuts a list.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_copy_cuts_no_list_without_the_split() {
         if crate::host::host().is_none() {
@@ -3340,7 +3340,7 @@ void main(uint3 g : SV_GroupID) {
         // shaders find title memory), gone at reset.
         let p = allocate_upload(list, 40, 0x100);
         assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         assert!((1 << 32..1 << 40).contains(&(p as usize)), "{p:p}");
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };

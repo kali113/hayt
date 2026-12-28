@@ -22,10 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hayt_shader::emit::root::{Visibility, with_root_signature};
-#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
-#[cfg(target_os = "macos")]
-use super::d3d12_types::*;
 
 use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};

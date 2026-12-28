@@ -63,7 +63,7 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     // SAFETY: the title passed an event handle.
     unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
@@ -95,7 +95,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     // stands behind a submission left to the host GPU
     // (`crate::host::unwaited::signal_behind`) moves the fence once that
     // submission is finished, here if nothing has yet.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if event.is_null() && fence.value.load(Ordering::Acquire) < value {
         crate::host::unwaited::settle(crate::host::unwaited::By::Signal);
     }
@@ -154,7 +154,7 @@ pub(crate) fn take_waited() -> (u64, std::time::Duration) {
 
 /// mac: whether an event of the title's waits for the fence to reach
 /// `value` or less (E5's counter, `crate::host::unwaited::flights::two`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn awaited(this: This, value: u64) -> bool {
     fence(this)
         .waiters
@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn signals_set_waiting_events() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};

@@ -121,7 +121,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod bands;
 
 use crate::metal::mipcard::{self, Hosted, Shape};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::metal::texture::Staging;
 
 /// The bit every handle has set and no address has.
@@ -425,7 +425,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: the staging memory (kept
     /// until the GPU has copied from it) and each piece's rows in it.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Upload { into: Arc<Hosted>, buffer: crate::metal::Handle, staging: Staging, pieces: Vec<Piece> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (title level, slice).
@@ -1237,7 +1237,7 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let Some((buffer, data, staging)) = crate::metal::texture::stage(total as usize) else {
         add(NO_UPLOAD, 1);
         return d;
@@ -1245,7 +1245,7 @@ fn detile(
     // Native tests can detile into ordinary memory, but have no GPU to upload to.
     #[cfg(not(windows))]
     let mut scratch = vec![0u8; total as usize];
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut made = Vec::with_capacity(parts.len());
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
@@ -1262,7 +1262,7 @@ fn detile(
             let size = (image * u64::from(depth)) as usize;
             // SAFETY: inside the staging memory, `total` bytes from `data`,
             // which nothing else names yet.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let linear = unsafe { std::slice::from_raw_parts_mut(data.add(at as usize), size) };
             #[cfg(not(windows))]
             let linear = &mut scratch[at as usize..][..size];
@@ -1289,7 +1289,7 @@ fn detile(
                 d.hashes.push(((level, slice), piece_hash(linear)));
             }
             add(count, size as u64);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             made.push(Piece { level, slice, offset: at, row, image, size: hosted.texels(level, depth) });
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
@@ -1303,7 +1303,7 @@ fn detile(
             }
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !made.is_empty() {
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, staging, pieces: made });
     }
@@ -1617,7 +1617,7 @@ impl Store {
         let frame = crate::frame::current();
         #[cfg(not(windows))]
         let (target, over) = (0, 0);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let (target, over) = (
             crate::metal::governor::figures().map_or(0, |f| f.target()),
             crate::metal::governor::over(),
@@ -1745,7 +1745,7 @@ fn trim_on_submission(store: &RwLock<Option<Mips>>, misses: &AtomicU64) {
 /// Trims kept mip textures by the Metal memory governor's current excess
 /// (`over` bytes past target) without clearing the whole cache on minor
 /// excursions. Non-blocking on the presenting thread (`try_write`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn trim_for_pressure(target: u64, over: u64) {
     if KEPT_BYTES.load(Relaxed) == 0 || over == 0 {
         return;
@@ -1860,7 +1860,7 @@ pub fn direct_textures_asked() -> bool {
 /// Where the texture qualifies its bytes there are in the GPU's order from
 /// now on ([`is_loaded`]).
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::metal::direct::hand_out(&mipcard::resource_desc(&l.desc), l.memory, l.size);
     l.memory as u64
 }
@@ -1868,7 +1868,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 /// Whether a loaded texture of `desc` ([`Loaded::desc`]) with `size` bytes can lie in the game's memory in the
 /// GPU's order: no is the title's own way for it, start to end ([`placed_plainly`]).
 pub fn can_take_loaded(desc: &[u32; 14], size: u64) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::direct::can_take(&mipcard::resource_desc(desc), size);
     #[cfg(not(windows))]
     {
@@ -1879,7 +1879,7 @@ pub fn can_take_loaded(desc: &[u32; 14], size: u64) -> bool {
 
 /// The title placed a loaded texture of `size` bytes at `memory` its own way.
 pub fn placed_plainly(memory: usize, size: u64) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::metal::direct::placed_plainly(memory, size as usize);
     #[cfg(not(windows))]
     let _ = (memory, size);
@@ -1888,7 +1888,7 @@ pub fn placed_plainly(memory: usize, size: u64) {
 /// The texture at `handle` ([`is_loaded`]) has its bytes in the console's order again, for a reader that can
 /// only be served that way: the GPU gets a copy of its own.
 pub fn turn_back(handle: u64) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::metal::direct::overwritten(handle as usize, 1);
     #[cfg(not(windows))]
     let _ = handle;
@@ -1897,14 +1897,14 @@ pub fn turn_back(handle: u64) {
 /// The front end does not have the title's readers in place: no loaded texture is turned in this run. Call
 /// before the title runs.
 pub fn refuse_direct_textures() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::metal::direct::turn_off();
 }
 
 /// Whether the texture at `handle`, an address, has its bytes in the GPU's
 /// order ([`hand_out_loaded`]), so that its readers are to come here.
 pub fn is_loaded(handle: u64) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::direct::stands(handle as usize);
     #[cfg(not(windows))]
     {
@@ -1922,7 +1922,7 @@ pub fn field_names(handle: u64, names: bool) {
 /// A plain image of level `level` of the texture at `handle`
 /// ([`is_loaded`]).
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let (width, height, row_bytes, rows, bytes) = crate::metal::direct::level(handle as usize, level)?;
         Some(CpuImage { bytes: bytes.into(), width, height, depth: 1, row_bytes, rows })
@@ -1942,7 +1942,7 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 
 /// [`placed_row_prefix`], owned.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::direct::prefix(handle as usize, len);
     #[cfg(not(windows))]
     {

@@ -978,7 +978,7 @@ pub fn apply(hash: &str, stage: &str, host: &HostShader) -> Option<(HostShader, 
 /// the file cannot take the translation's place.
 fn replaced(host: &HostShader, file: &File, layout_words: Option<u32>) -> Result<HostShader, String> {
     let structures = crate::mac_switches::metal_rt();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let positions = structures && crate::metal::rt::positions_on();
     #[cfg(target_os = "macos")]
     let positions = structures
@@ -1098,7 +1098,7 @@ pub(crate) fn logs_views(hash: &str) -> bool {
 /// GPU addresses of the table lists, in which dword `i` holds `i`, and of
 /// the shifts, all zeros; made at the first use. `None` without the Metal
 /// backend or its memory.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn lists() -> Option<(u64, u64)> {
     static LISTS: OnceLock<Option<(crate::metal::pages::Ours, crate::metal::pages::Ours)>> = OnceLock::new();
     LISTS

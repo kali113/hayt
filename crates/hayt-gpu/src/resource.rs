@@ -269,7 +269,7 @@ const PACKED_16: [u32; 2] = [86, 115];
 /// support for `format` (asked once per format). NVIDIA has neither for
 /// B4G4R4A4 and no typed UAV for B5G5R5A1, which the title's
 /// 2560x1440 UI targets need; AMD has both.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn host_lacks_target(format: u32) -> bool {
     use std::sync::OnceLock;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -362,7 +362,7 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     let own = pc_format(resource(this).desc.format);
     let host = host_copy(this)?;
@@ -956,10 +956,10 @@ struct Resource {
     /// Textures also live on the host GPU (decision 0007), made on first use
     /// ([`Resource::host`]); buffers do not yet. `None`: not made (yet, or
     /// given up by [`evict`]); `Some(None)`: the host refused it.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     host: std::sync::Mutex<Option<Option<std::sync::Arc<HostTexture>>>>,
     /// The creation's initial state and clear value, for the host texture.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     made_with: (u32, Option<[u32; 5]>),
 }
 
@@ -973,7 +973,7 @@ struct Resource {
 /// One per texture memory (decision 0007, "One host texture per texture
 /// memory"): title textures at the same address with the same shape and
 /// element size share it, each viewing it in its own format.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
@@ -1022,7 +1022,7 @@ pub(crate) struct HostTexture {
     last: [std::sync::atomic::AtomicU64; 2],
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl HostTexture {
     /// A host texture made outside the title's resources (twins).
     pub(crate) fn new(
@@ -1143,30 +1143,30 @@ impl HostTexture {
 }
 
 /// Bytes of host textures some list used (while they live).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Host textures alive and the bytes they take (the fps line's companion).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Title textures that found their memory's host texture made already.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Bytes the title textures that shared would have taken in host textures
 /// of their own.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Title textures whose memory's host texture could not take them (more
 /// uses, a format it cannot be viewed in): a new one replaced it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Host textures alive, their bytes and the bytes of those lists used,
 /// title textures that shared one (and the bytes that saved), those that
 /// replaced their memory's.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn texture_counts() -> (u64, u64, u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let shared = (SHARED.load(Relaxed), SAVED.load(Relaxed), REPLACED.load(Relaxed));
@@ -1190,7 +1190,7 @@ pub(crate) fn texture_census() -> [[u64; 3]; 2] {
     bytes
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for HostTexture {
     fn drop(&mut self) {
         if let Some(p) = self.placement.take() {
@@ -1301,7 +1301,7 @@ pub(crate) mod life {
 
 /// Moves the host texture to `wanted` (a host texture state); the host
 /// resource and the state it leaves, if that is a change.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
     let host = resource(this).host()?;
@@ -1313,7 +1313,7 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 
 /// The host GPU's copy of a title resource, if it has one (made on first
 /// use). Owned: [`evict`] may give the host texture up meanwhile.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_resource(this: This) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
@@ -1323,7 +1323,7 @@ pub(crate) fn host_resource(this: This) -> Option<windows::Win32::Graphics::Dire
 
 /// A title texture's host copy if it is made, without making it: for work
 /// that is no use of the title's (uploads of what heap slots view).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
@@ -1332,7 +1332,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 }
 
 /// A title texture's host copy, shared, for a list to hold.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
@@ -1342,7 +1342,7 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 
 /// The host description of a title texture: the same, without the
 /// console's layout and flags, in a format the host takes for its use.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -1377,15 +1377,15 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     Some(d)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const RENDER_TARGET: u32 = 1;
 const DEPTH: u32 = 2;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const UNORDERED: u32 = 4;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const DENY_SHADER_RESOURCE: u32 = 8;
 /// Render target, depth, unordered access: what a host texture allows.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const USES: u32 = 0x7;
 
 /// What a texture memory is, for the one host texture it gets: its address
@@ -1470,7 +1470,7 @@ pub(crate) fn castable_metal(format: u32) -> Vec<u32> {
 
 /// Live host textures by texture memory: title textures (resource objects
 /// and placed views) of one memory share one.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static MEMORY: std::sync::Mutex<
     Option<std::collections::HashMap<MemoryKey, std::sync::Weak<HostTexture>>>,
 > = std::sync::Mutex::new(None);
@@ -1478,7 +1478,7 @@ static MEMORY: std::sync::Mutex<
 /// The host texture of the memory at `address` that `desc` describes: the
 /// live one if it takes `desc` (its uses, a format it can be viewed in),
 /// else a new one, which becomes the memory's.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn shared_texture(
     address: u64,
     desc: &ResourceDesc,
@@ -1548,7 +1548,7 @@ fn shared_texture(
 /// Whether host texture `t` takes a title texture of host description
 /// `d` at its memory: its uses, and a view format of its family or
 /// castable list.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
     // SAFETY: a live resource.
     let td = unsafe { t.texture.GetDesc() };
@@ -1566,7 +1566,7 @@ fn takes(t: &HostTexture, d: &ResourceDesc, title_format: u32) -> bool {
 
 /// Whether `this`'s host texture is still its memory's (not replaced by one
 /// with more uses).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn current(this: This) -> bool {
     let r = resource(this);
     let made = r.host.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1582,7 +1582,7 @@ fn current(this: This) -> bool {
 /// A host texture of host description `d` in GPU memory, castable to
 /// [`castable`]'s formats (colour textures, through the enhanced-barrier
 /// creation; it starts in the common state) where the host takes that.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
     // Native Metal (`HAYT_METAL_TEXTURES=1`): made inside a key window,
     // so the Mac side can tell D3DMetal's `MTLTexture` for it.
@@ -1603,7 +1603,7 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
     Some(t)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn make_host_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -1739,7 +1739,7 @@ fn make_host_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Opti
 }
 
 /// A plain description plus the sampler feedback region (none).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn desc1_of(p: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1 {
     windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1 {
         Dimension: p.Dimension,
@@ -1777,7 +1777,7 @@ pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
 
 /// Width, height and format of title texture `this` if it is a 2D texture
 /// of one sample (`crate::texback`'s kinds); `None` otherwise.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     const TEXTURE_2D: u32 = 3;
     if this.is_null() {
@@ -1792,7 +1792,7 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 /// for a buffer, a texture of more planes, and one whose layout is larger
 /// than the memory it was given (committed or placed; at an address the
 /// title mapped itself, the title's word is taken).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize)> {
     if this.is_null() {
         return None;
@@ -1824,7 +1824,7 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
 
 /// mac (`HAYT_DEPTH_TOUCH_LOG`, `crate::depth_touch`): dimension, width,
 /// height, format and flags of a resource of ours, as the title gave them.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn brief(this: This) -> (u32, u64, u32, u32, u32) {
     let d = resource(this).desc;
     (d.dimension, d.width, d.height, d.format, d.flags)
@@ -1887,7 +1887,7 @@ impl Resource {
     /// the texture, a heap slot views it, a copy or upload reaches it. Most
     /// of the title's textures are never used (decision 0007, "Host
     /// textures made on first use").
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn host(&self) -> Option<std::sync::Arc<HostTexture>> {
         if let Some(made) = self.host.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return made;
@@ -1922,7 +1922,7 @@ impl Resource {
 
 /// Whether `p` points at one of our resource objects: its first word, read
 /// without faulting, is the resource method table.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn is_resource(p: This) -> bool {
     let mut word = [0u8; 8];
     !p.is_null()
@@ -1936,13 +1936,13 @@ fn resource<'a>(this: This) -> &'a Resource {
 }
 
 /// A title texture's host texture if it is made.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn made(r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
     r.host.lock().unwrap_or_else(|e| e.into_inner()).clone().flatten()
 }
 
 /// Milliseconds since the first call: host textures' use stamps.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
@@ -1952,41 +1952,41 @@ fn now_ms() -> u64 {
 /// this long (and this many presented frames) is given up ([`evict`]).
 /// Two minutes: of the textures given up after 20 s, nine in ten were
 /// read again within a minute (run evict4).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) const IDLE_MS: u64 = 120_000;
 /// Frames as well as time: in slow runs (seconds a frame) 20 s alone cycled
 /// the textures of a cutscene's alternating shots (run evict2), and 30
 /// frames gave up what the menus and loading made (at 30 fps) before the
 /// world read it (run evict3). At 30 fps the idle time decides; slower, the
 /// card's budget does.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) const IDLE_FRAMES: u64 = 300;
 /// A use stamp's frame for "never" (tests).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const NEVER: u64 = u64::MAX;
 /// Past this share of the card's memory budget, host textures fed from
 /// title memory are given up least recently used first, until the card's
 /// use is back under [`BUDGET_LOW`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const BUDGET_HIGH: f64 = 0.90;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const BUDGET_LOW: f64 = 0.85;
 /// A texture made again within this many frames of being given up counts
 /// as remade soon ([`EVICTIONS`]): too eager an [`IDLE_MS`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) const SOON_FRAMES: u64 = 10;
 
 /// Host textures given up, their bytes, those made again since, and those
 /// made again within [`SOON_FRAMES`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) static EVICTIONS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Memories whose host texture was given up, with the frame it was.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static GIVEN_UP: std::sync::Mutex<Option<std::collections::HashMap<MemoryKey, u64>>> = std::sync::Mutex::new(None);
 
 /// A host texture is made for memory `k`: counted if it had been given up.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn remade(k: &MemoryKey) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut given = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
@@ -2004,7 +2004,7 @@ fn remade(k: &MemoryKey) {
 /// contents back: title memory's, or none for one with GPU uses that
 /// nothing wrote yet (2 GB of those, viewed by heap slots alone,
 /// filled an 8 GB Mac).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn evictable(t: &HostTexture) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     t.key.is_some()
@@ -2023,13 +2023,13 @@ pub(crate) fn evict_heap_uav() -> bool {
 }
 
 /// The presented frame [`evict_unused`] last ran in.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static EVICTED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// mac: whether [`evict_unused`] would run now (once per presented frame),
 /// for a submission prepared while the one before still runs
 /// (`crate::host::unwaited::flights`), which finishes that one first.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn evict_due() -> bool {
     EVICTED_IN.load(std::sync::atomic::Ordering::Relaxed) != crate::queue::presented()
 }
@@ -2038,7 +2038,7 @@ pub(crate) fn evict_due() -> bool {
 /// time, the last one has run): gives up host textures fed from title memory
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
     let frame = crate::queue::presented();
@@ -2087,15 +2087,15 @@ pub(crate) fn evict_unused() {
 /// mac (`HAYT_NMT_TEX=evict`): when the last full pass of
 /// [`evict_unused`] ran (ms, `u64::MAX` for none), and whether it found the
 /// card's or the computer's memory short (the next pass is full then).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static LAST_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// mac (`HAYT_NMT_TEX=evict`): every made host texture of a title
 /// texture, by its raw pointer, as the last walk of the title textures
 /// ([`candidates_noting`]) found them: the use stamps between full passes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static STAMP_TABLE: std::sync::Mutex<Option<std::collections::HashMap<usize, std::sync::Weak<HostTexture>>>> =
     std::sync::Mutex::new(None);
 
@@ -2106,7 +2106,7 @@ static STAMP_TABLE: std::sync::Mutex<Option<std::collections::HashMap<usize, std
 /// texture the table does not hold (made since the last walk, or no title
 /// texture's) walks the title textures as the full pass does, and the
 /// table is made again.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn stamp_only(frame: u64, now: u64) {
     use crate::nmt_tex::{C, clock, since};
     use windows::core::Interface;
@@ -2146,7 +2146,7 @@ fn stamp_only(frame: u64, now: u64) {
 
 /// [`candidates`], and with `HAYT_NMT_TEX=evict` [`STAMP_TABLE`] made
 /// again in the same walk.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn candidates_noting() -> Vec<Owned> {
     use windows::core::Interface;
     let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
@@ -2175,14 +2175,14 @@ fn candidates_noting() -> Vec<Owned> {
 /// the card's use reached it; each guard's `VirtualProtect` then took about
 /// 2.3 ms instead of 10-60 us, 7-11 s a frame (a clean process under the
 /// same Wine: 2-5 us).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const RAM_LOW: f64 = 0.10;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const RAM_FREE: f64 = 0.15;
 
 /// The bytes [`evict_unused`] gives up for the computer's free memory
 /// ([`RAM_LOW`]): none unless the card's memory is unified.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ram_over() -> u64 {
     if !unified() {
         return 0;
@@ -2200,7 +2200,7 @@ fn ram_over() -> u64 {
 
 /// With `available` of `total` bytes free: what to give up so that
 /// `marks.free` of the memory is, once less than `marks.low` is.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ram_excess(available: u64, total: u64, marks: RamMarks) -> u64 {
     let total = total as f64;
     if (available as f64) < marks.low * total {
@@ -2219,7 +2219,7 @@ fn ram_excess(available: u64, total: u64, marks: RamMarks) -> u64 {
 /// 7.2 GB and the system swapped. Where both segments offer
 /// one budget (this 48 GB M4 Pro: 40201 MB each) the memory is unified
 /// already and the switch changes nothing. Off by default.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn texture_trim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2235,7 +2235,7 @@ fn texture_trim() -> bool {
 }
 
 /// The computer's memory in MB, 0 if the system does not say.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn physical_mb() -> f64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data, its length set as the call asks.
@@ -2250,7 +2250,7 @@ fn physical_mb() -> f64 {
 
 /// The shares of the computer's memory that [`ram_excess`] works to:
 /// below `low` free it gives up, until `free` would be.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RamMarks {
     low: f64,
@@ -2259,7 +2259,7 @@ struct RamMarks {
 
 /// The largest share `HAYT_RAM_LOW` or `HAYT_RAM_FREE` may name:
 /// above it there would be no room for the title itself.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const RAM_MARK_MOST: f64 = 0.5;
 
 /// [`RAM_LOW`] and [`RAM_FREE`], or what `HAYT_RAM_LOW` and
@@ -2267,7 +2267,7 @@ const RAM_MARK_MOST: f64 = 0.5;
 /// differ. A tenth is late on a Mac whose memory the title fills: with
 /// 24 GB, macOS was compressing and decompressing about 800 MB a second
 /// in the world while 14 % still counted as free, so nothing was given up.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ram_marks() -> RamMarks {
     static MARKS: std::sync::OnceLock<RamMarks> = std::sync::OnceLock::new();
     *MARKS.get_or_init(|| {
@@ -2291,7 +2291,7 @@ fn ram_marks() -> RamMarks {
 /// each a share of the computer's memory from 0 to [`RAM_MARK_MOST`]. A
 /// value that is not one is left out. `free` without a value of its own
 /// keeps its default distance above `low`, and is never under `low`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ram_marks_from(low: Option<&str>, free: Option<&str>) -> RamMarks {
     let share = |value: Option<&str>| {
         value
@@ -2310,7 +2310,7 @@ fn ram_marks_from(low: Option<&str>, free: Option<&str>) -> RamMarks {
 /// and the same budget (D3DMetal reports no UMA on Apple silicon, and both
 /// segments as the same 12713 MB on a 16 GB Mac), or with
 /// `HAYT_TEXTURE_TRIM=1` a budget above the computer's memory.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn unified() -> bool {
     static UNIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&unified) = UNIFIED.get() {
@@ -2355,7 +2355,7 @@ fn unified() -> bool {
 /// (MB) are one, or the card's budget is more than the computer's whole
 /// memory (`physical` in MB, 0 to leave that rule out): a card of its own
 /// cannot offer more memory than the computer has.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn one_memory(uma: bool, local: f64, non_local: f64, physical: f64) -> bool {
     uma || (local > 0.0 && local == non_local) || (physical > 0.0 && local > physical)
 }
@@ -2366,7 +2366,7 @@ fn one_memory(uma: bool, local: f64, non_local: f64, physical: f64) -> bool {
 /// title's own memory shares, and memory freed through D3DMetal stays with
 /// the process for its next resources: on a Mac with 8 GB, unused textures
 /// filled memory into swap long before the pass would start.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn budget_mb(device: f64) -> f64 {
     static SET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     let set = SET.get_or_init(|| {
@@ -2383,7 +2383,7 @@ fn budget_mb(device: f64) -> f64 {
 }
 
 /// A `HAYT_GPU_BUDGET_MB` value: a number of MB above zero, else none.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn budget_setting(value: Option<&str>) -> Option<f64> {
     value?
         .trim()
@@ -2393,14 +2393,14 @@ fn budget_setting(value: Option<&str>) -> Option<f64> {
 }
 
 /// A host texture and the title textures (resource objects) holding it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type Owned = (std::sync::Arc<HostTexture>, Vec<usize>);
 
 /// Gives up the host textures fed from title memory that the title has
 /// not used for [`IDLE_MS`] and [`IDLE_FRAMES`] at (`frame`, `now` ms),
 /// then least recently used ones until `over` bytes are gone
 /// ([`give_up`]). Returns how many and their bytes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
     // Read through the heap since the last pass: used (a slot's read mark is
     // reported as new only once, so its first read alone stamped it; run
@@ -2423,7 +2423,7 @@ fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
 
 /// [`evict`] among `candidates`, with `read` (raw pointers) the host
 /// textures shaders read through the heap since the last pass.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn evict_among(
     candidates: &[Owned],
     read: &std::collections::HashSet<usize>,
@@ -2446,7 +2446,7 @@ pub(crate) fn evict_among(
 
 /// The host textures that may be given up ([`evictable`]), each with the
 /// title textures holding it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn candidates() -> Vec<Owned> {
     let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
     let mut by: std::collections::HashMap<usize, Owned> = std::collections::HashMap::new();
@@ -2466,7 +2466,7 @@ fn candidates() -> Vec<Owned> {
 /// again at once (on a 16 GB Mac with `HAYT_GPU_BUDGET_MB=4096`, 53 % of
 /// the textures given up were made again within [`SOON_FRAMES`], and the
 /// picture flickered), and the card's use stays where it was.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usize> {
     let idle = |&(f, ms, _): &(u64, u64, u64)| frame.saturating_sub(f) >= IDLE_FRAMES && now.saturating_sub(ms) >= IDLE_MS;
     let (mut gone, mut rest): (Vec<usize>, Vec<usize>) = (0..uses.len()).partition(|&i| idle(&uses[i]));
@@ -2491,7 +2491,7 @@ fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usiz
 /// shortcut: a use racing this (a title thread recording) may view the
 /// texture made again in a list that moved the one given up; the pass
 /// gives up only textures unused for a while, or the least recently used.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if gone.is_empty() {
@@ -2561,15 +2561,15 @@ fn hand_out_resource(
         heap,
         heap_flags,
         backing,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         host: std::sync::Mutex::new(None),
         // The clear value names the format too: format, then color or
         // depth and stencil (5 words), kept for when the texture is made.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         // SAFETY: the title passes a whole clear value (or null).
         made_with: (state, (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() })),
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
@@ -2596,13 +2596,13 @@ fn hand_out_resource(
 
 /// Live title textures (by raw pointer), for fast [`hold`] checks from
 /// background threads before `Resource::drop` frees the allocation.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static LIVE_TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Holds title texture `this` alive for work on a background thread. Returns
 /// `None` if `this` is not a live texture or is already being released.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn hold(this: This) -> Option<Held> {
     if this.is_null() {
         return None;
@@ -2617,21 +2617,21 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 /// view it in each one's format; where it cannot (block-compressed against
 /// plain formats, a cast the host refused, a host texture replaced),
 /// [`alias_source`] finds the one the GPU writes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static TEXTURES_AT: std::sync::RwLock<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// A live reference to a title resource, taken under the lookup table's lock
 /// so the title cannot free it while the caller uses it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) struct Held(This);
 
 // SAFETY: owns a COM reference to a live `Resource`; only atomic refcounts and
 // locked/immutable fields are accessed across threads.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 unsafe impl Send for Held {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Held {
     // mac: an accessor; nothing here reads it.
     #[allow(dead_code)]
@@ -2640,7 +2640,7 @@ impl Held {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Held {
     fn drop(&mut self) {
         crate::object::release_ref(self.0);
@@ -2660,7 +2660,7 @@ impl Drop for Held {
 /// `address` now: a live resource of that size there, or any texture the
 /// title placed there and views without a resource (those are never
 /// released, so their address counts as taken for good).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn texture_stands_at(address: u64, width: u32, height: u32) -> bool {
     let live = {
         let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
@@ -2680,7 +2680,7 @@ pub(crate) fn texture_stands_at(address: u64, width: u32, height: u32) -> bool {
         .is_some()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn alias_source(placed: This) -> Option<This> {
     const WRITTEN: u32 = 0x7; // render target, depth, unordered access
     // A shader view of no resource (a null view) has no memory.
@@ -2712,7 +2712,7 @@ pub(crate) fn alias_source(placed: This) -> Option<This> {
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Drop for Resource {
     fn drop(&mut self) {
         // First, while its memory is still there: a copy-back landing in it
@@ -2961,17 +2961,17 @@ pub(crate) extern "system" fn create_at_address(
 /// shortcut: never released (one host texture per distinct address and
 /// description viewed); release them when the title unmaps or reuses the
 /// memory once streaming grows VRAM use.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// Console bytes of the placed textures [`texture_at`] made (they are never
 /// released).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) static PLACED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Console bytes of a texture of resource description `desc` (as words).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -2994,7 +2994,7 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
 /// textures of one memory a frame): what the lighting reads is never
 /// written, and no change to the reflections reached the picture.
 /// shortcut: same start and shape only (as `alias_source`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
     const WRITTEN: u32 = 0x7; // render target, depth, unordered access
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3034,7 +3034,7 @@ fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
 /// whose host texture is made, without making either
 /// (`HAYT_FLICKER_WATCH`). A placed view of a written title texture
 /// (`HAYT_PLACED_TWIN`) counts as not made.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> bool {
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
@@ -3044,7 +3044,7 @@ pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> bool {
 
 /// mac: width, height, mip levels and format of a resource description
 /// as words (`HAYT_FLICKER_WATCH`).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3053,7 +3053,7 @@ pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // A mip handle (`HAYT_MIPS_ON_CARD`) is no memory: its views are the
     // handles' own (`crate::metal::mipcard`).
@@ -3369,7 +3369,7 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_null_view_has_no_alias_source() {
         assert_eq!(alias_source(std::ptr::null()), None);
@@ -3510,7 +3510,7 @@ mod tests {
     /// texture of the same memory made later with more uses (unordered
     /// access) shares it: the first one made takes every use the memory's
     /// title textures have.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn host_textures_are_made_on_first_use_with_every_use_of_their_memory() {
         if crate::host::host().is_none() {
@@ -3541,7 +3541,7 @@ mod tests {
     /// texture (nothing else holds it); one fed from title memory, or one
     /// with GPU uses that nothing wrote yet, is given up and made again on
     /// its next use.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn only_textures_the_gpu_did_not_write_are_given_up() {
         if crate::host::host().is_none() {
@@ -3584,7 +3584,7 @@ mod tests {
 
     /// Placed textures asked for from several threads at once: one resource
     /// and one host texture for each memory, made side by side.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn placed_textures_made_side_by_side_are_one_each() {
         if crate::host::host().is_none() {
@@ -3607,7 +3607,7 @@ mod tests {
 
     /// Unified: by the architecture, by one budget for both segments, or
     /// (`HAYT_TEXTURE_TRIM=1`) by a budget above the computer's memory.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn one_budget_for_both_segments_is_one_memory() {
         assert!(one_memory(true, 8192.0, 16384.0, 0.0));
@@ -3626,7 +3626,7 @@ mod tests {
 
     /// Below [`RAM_LOW`] of the computer's memory free, what is given up
     /// brings it back to [`RAM_FREE`].
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn free_memory_below_its_share_gives_up_up_to_the_higher_share() {
         let gb = 1u64 << 30;
@@ -3649,7 +3649,7 @@ mod tests {
 
     /// `HAYT_RAM_LOW` and `HAYT_RAM_FREE` move the two shares, and
     /// with them where giving up starts and how far it goes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn the_memory_marks_can_be_set() {
         let gb = 1u64 << 30;
@@ -3680,7 +3680,7 @@ mod tests {
     /// Unset, the marks are the constants. `free` follows a `low` set
     /// alone and is never under it, and a value that is no share of the
     /// memory changes nothing.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn the_memory_marks_keep_their_order_and_ignore_bad_values() {
         let default = RamMarks {
@@ -3720,7 +3720,7 @@ mod tests {
     /// Textures idle for the idle time and frames are given up; past the
     /// budget the least recently used others follow until the excess is
     /// gone, but never one used within the last [`SOON_FRAMES`] frames.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn idle_textures_go_and_past_the_budget_the_least_recently_used() {
         let (frame, now) = (1_000, 1_000_000);
@@ -3749,7 +3749,7 @@ mod tests {
 
     /// `HAYT_GPU_BUDGET_MB` takes a number of MB above zero; anything
     /// else leaves the device's budget.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_budget_setting_is_megabytes_above_zero() {
         assert_eq!(budget_setting(Some("2500")), Some(2500.0));
@@ -4227,7 +4227,7 @@ mod tests {
 
     /// A 4x4 texture filled from a title buffer through our list and queue,
     /// then read back from the host GPU.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
@@ -4426,7 +4426,7 @@ mod tests {
     /// A texture region copied into a title buffer through our list and
     /// queue: once the list has run, its rows are in the buffer at the
     /// footprint's offset and pitch, and nothing else of the buffer moved.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_texture_read_back_reaches_the_title_buffer() {
         if crate::host::host().is_none() {
@@ -4500,7 +4500,7 @@ mod tests {
     /// console's layout puts them, and the bytes no texel covers are as
     /// they were. A second one, released by the title after its list was
     /// closed and before it ran, lands nothing.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_texture_shaders_wrote_lands_tiled_in_title_memory() {
         use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
@@ -4612,7 +4612,7 @@ mod tests {
     /// records Metal copy-backs via `texback::record_metal`, releases the second
     /// texture before landing, and checks that tiled texels land accurately for
     /// the live texture while the released one stays untouched.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_metal_texture_shaders_wrote_lands_tiled_in_title_memory() {
         let Some(m) = crate::metal::metal() else {
@@ -4706,7 +4706,7 @@ mod tests {
     /// back the texture that graphics list fills. Submitted first, its first
     /// part runs at once and the rest waits for the graphics list, then
     /// reads what it wrote.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_list_waiting_for_another_queues_write_reads_what_it_wrote() {
         if crate::host::host().is_none() {
