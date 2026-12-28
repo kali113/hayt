@@ -931,6 +931,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::kept_pipelines::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on title loop optimizations (counter, sweep, ring) for this A/B branch.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::title_loops::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
