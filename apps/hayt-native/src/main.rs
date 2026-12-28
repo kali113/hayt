@@ -249,19 +249,46 @@ fn cmd_idle(seconds: u64) -> Result<()> {
     Ok(())
 }
 
-/// Generates a deterministic synthetic RGBA frame (matching normal Hayt's software reference)
-/// and verifies the in-process Metal bridge (ABI 42) is reachable without Wine or Mast.
+/// Initializes the real Apple Silicon Metal GPU in-process via `hayt_metal.dylib` (ABI 42,
+/// zero Wine, zero Mast) and emits a deterministic synthetic RGBA frame digest for Proof B.
 fn cmd_proof_b(out: Option<&Path>, width: u32, height: u32) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        use hayt_metal_bridge::bridge::{ABI, Bridge, Call};
+        use hayt_metal_bridge::bridge::{ABI, Bridge, Call, InitArgs};
         let bridge = Bridge::load().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut got_abi = 0u64;
-        // SAFETY: `Call::Nop` writes ABI 42.
-        let st = unsafe { bridge.call(Call::Nop, &mut got_abi) };
-        if st != 0 || got_abi != ABI {
-            bail!("Metal bridge ABI check failed: status={st}, abi={got_abi}");
+        let mut completion = 0u64;
+        let mut errors = 0u64;
+        let mut gpu_ns = 0u64;
+        let mut init = InitArgs {
+            abi: ABI,
+            ok: 0,
+            completion: (&mut completion as *mut u64) as u64,
+            errors: (&mut errors as *mut u64) as u64,
+            gpu_ns: (&mut gpu_ns as *mut u64) as u64,
+            max_buffer: 0,
+            working_set: 0,
+            unified: 0,
+            max_samplers: 0,
+            flags: 1, // read-only archive for proof check
+            host_flags: 1, // native arm64
+            name: [0u8; 64],
+            err: [0u8; 128],
+            cache: [0u8; 512],
+        };
+        // SAFETY: `InitArgs` matches entry 0 (`init`); pointers stay alive for the call.
+        let st = unsafe { bridge.call(Call::Init, &mut init) };
+        if st != 0 || init.ok == 0 {
+            let err = hayt_metal_bridge::bridge::text(&init.err);
+            bail!("Metal bridge Call::Init failed: status={st}, ok={}, err={err}", init.ok);
         }
+        let dev = hayt_metal_bridge::bridge::text(&init.name);
+        println!(
+            "hayt-native proof-b Metal init: OK (abi={}, device=\"{dev}\", unified={}, working_set={:.1} GiB, max_buffer={:.1} GiB)",
+            init.abi,
+            init.unified,
+            init.working_set as f64 / (1024.0 * 1024.0 * 1024.0),
+            init.max_buffer as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
     }
 
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
