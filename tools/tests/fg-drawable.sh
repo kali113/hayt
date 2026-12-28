@@ -34,7 +34,8 @@ int main(int argc, char **argv) {
             layer.first = mask & 1 ? (id)[NSObject new] : nil;
             layer.second = mask & 2 ? (id)[NSObject new] : nil;
             BOOL want_fg = (mask & 4) != 0;
-            struct { uint64_t waited_ns; } args = {0}, *a = &args;
+#define al_got(f, asked0, got) ((void)0)
+            struct { uint64_t frame; uint64_t waited_ns; } args = {0}, *a = &args;
             uint64_t asked = 10, before_fg = 0;
 OBJC
     sed -n '/id<CAMetalDrawable> drawable_interp = want_fg/,/^        if (!drawable) {$/ {
