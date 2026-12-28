@@ -71,6 +71,7 @@ const RAYS: &[(&str, To)] = &[
     ("bvh_quality", ULTRA),
     ("global_illumination_quality", HIGH),
     ("reflection_quality", ULTRA),
+    ("rt_directional_shadows", HIGH),
     ("rt_dynamic_shadows", On),
     ("rt_local_shadows", HIGH),
     ("rt_lod_light_shadows", On),
@@ -124,7 +125,7 @@ mod tests {
     fn preset_entries_are_unique_and_gated() {
         assert_eq!(settings(false, true).count(), 0);
         let all: Vec<_> = settings(true, true).map(|s| s.0).collect();
-        assert_eq!(all.len(), 45);
+        assert_eq!(all.len(), 46);
         assert_eq!(
             all.iter().collect::<std::collections::HashSet<_>>().len(),
             all.len()
@@ -133,7 +134,6 @@ mod tests {
         for excluded in [
             "async_compute_enabled",
             "texture_quality",
-            "rt_directional_shadows",
             "tree_tessellation_enabled",
         ] {
             assert!(!all.contains(&excluded), "{excluded}");
