@@ -23,7 +23,8 @@ pub use mouse::{MetalMouse, metal_poll_mouse};
 pub fn metal_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+        let on = cfg!(target_os = "macos")
+            || std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
         if on {
             tracing::info!("HAYT_GPU=metal: native Metal backend enabled (D3D12 host disabled)");
         }

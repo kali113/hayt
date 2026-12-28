@@ -77,7 +77,24 @@ typedef HRESULT (*CreateFenceFn)(void *this_ptr, UINT64 initial, UINT flags, con
 
 typedef UINT64  (*GetCpuHeapStartFn)(void *this_ptr);
 typedef void    (*ClearRtvFn)(void *this_ptr, UINT64 rtv, const float color[4], UINT num_rects, const void *rects);
+typedef void    (*CopyTextureRegionFn)(
+    void *this_ptr, const void *dst, UINT x, UINT y, UINT z, const void *src, const void *src_box);
+typedef HRESULT (*MapFn)(void *this_ptr, UINT sub, const void *read_range, void **out_data);
+typedef void    (*UnmapFn)(void *this_ptr, UINT sub, const void *written_range);
 typedef HRESULT (*CloseFn)(void *this_ptr);
+
+typedef struct {
+    void *resource;
+    UINT kind; /* 0 = SUBRESOURCE_INDEX, 1 = PLACED_FOOTPRINT */
+    UINT pad;
+    UINT64 offset;
+    UINT format;
+    UINT width;
+    UINT height;
+    UINT depth;
+    UINT row_pitch;
+    UINT pad2;
+} CopyLocation;
 typedef void    (*ExecuteCommandListsFn)(void *this_ptr, UINT count, void *const *lists);
 typedef HRESULT (*QueueSignalFn)(void *this_ptr, void *fence, UINT64 value);
 typedef HRESULT (*SetEventOnCompletionFn)(void *this_ptr, UINT64 value, HANDLE event);
@@ -163,13 +180,28 @@ void _start(void) {
         3 /* TEX2D */, 0, 0, 0,
         64 /* width */, 0, 64 /* height */, 1 | (1 << 16) /* depth|mips */,
         28 /* R8G8B8A8_UNORM */, 1 /* sample count */, 0 /* quality */,
-        0x105 /* layout/flags */, 0, 0
+        0x105 /* layout */, 1 /* D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET */, 0
     };
     void *rt = 0;
     hr = ((CreateCommittedResourceFn)vtbl_fn(device, 27))(
         device, &def_heap, 0, rt_desc, 4 /* RENDER_TARGET */, 0, &IID_ID3D12Resource, &rt);
     if (hr != 0 || !rt) {
         ExitProcess(18);
+    }
+
+    /* 7b. CreateCommittedResource (readback buffer 64*256 bytes) -> slot 27. */
+    HeapProps rb_heap = { 3 /* READBACK */, 0, 0, 1, 1 };
+    uint32_t rb_desc[14] = {
+        1 /* BUFFER */, 0, 0, 0,
+        64 * 256 /* width */, 0, 1 /* height */, 1 | (1 << 16) /* depth|mips */,
+        0 /* UNKNOWN */, 1 /* sample count */, 0 /* quality */,
+        1 /* ROW_MAJOR */, 0, 0
+    };
+    void *rb = 0;
+    hr = ((CreateCommittedResourceFn)vtbl_fn(device, 27))(
+        device, &rb_heap, 0, rb_desc, 0x400 /* COPY_DEST */, 0, &IID_ID3D12Resource, &rb);
+    if (hr != 0 || !rb) {
+        ExitProcess(25);
     }
 
     /* 8. CreateRenderTargetView -> slot 20. */
@@ -182,9 +214,26 @@ void _start(void) {
         ExitProcess(15);
     }
 
-    /* 10. ClearRenderTargetView (red) -> list slot 52, Close -> list slot 9. */
+    /* 10. ClearRenderTargetView (red) -> list slot 52, CopyTextureRegion -> slot 16, Close -> slot 9. */
     float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
     ((ClearRtvFn)vtbl_fn(list, 52))(list, rtv_handle, red, 0, 0);
+
+    CopyLocation dst_loc = { 0 };
+    dst_loc.resource = rb;
+    dst_loc.kind = 1; /* PLACED_FOOTPRINT */
+    dst_loc.offset = 0;
+    dst_loc.format = 28; /* R8G8B8A8_UNORM */
+    dst_loc.width = 64;
+    dst_loc.height = 64;
+    dst_loc.depth = 1;
+    dst_loc.row_pitch = 256;
+
+    CopyLocation src_loc = { 0 };
+    src_loc.resource = rt;
+    src_loc.kind = 0; /* SUBRESOURCE_INDEX */
+
+    ((CopyTextureRegionFn)vtbl_fn(list, 16))(list, &dst_loc, 0, 0, 0, &src_loc, 0);
+
     hr = ((CloseFn)vtbl_fn(list, 9))(list);
     if (hr != 0) {
         ExitProcess(19);
@@ -215,8 +264,26 @@ void _start(void) {
     }
     CloseHandle(ev);
 
+    /* 13. Map readback buffer and check every pixel of 64x64 is [255, 0, 0, 255]. */
+    uint8_t *mapped = 0;
+    hr = ((MapFn)vtbl_fn(rb, 8))(rb, 0, 0, (void **)&mapped);
+    if (hr != 0 || !mapped) {
+        ExitProcess(26);
+    }
+    for (UINT y = 0; y < 64; y++) {
+        const uint8_t *row = mapped + (UINT64)y * 256;
+        for (UINT x = 0; x < 64; x++) {
+            const uint8_t *px = row + x * 4;
+            if (px[0] != 255 || px[1] != 0 || px[2] != 0 || px[3] != 255) {
+                ExitProcess(100 + px[0]);
+            }
+        }
+    }
+    ((UnmapFn)vtbl_fn(rb, 9))(rb, 0, 0);
+
     /* Release created objects in reverse order. */
     ((ReleaseFn)vtbl_fn(fence, 2))(fence);
+    ((ReleaseFn)vtbl_fn(rb, 2))(rb);
     ((ReleaseFn)vtbl_fn(rt, 2))(rt);
     ((ReleaseFn)vtbl_fn(rtv_heap, 2))(rtv_heap);
     ((ReleaseFn)vtbl_fn(list, 2))(list);
