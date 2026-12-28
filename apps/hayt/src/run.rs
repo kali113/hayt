@@ -923,6 +923,9 @@ pub fn run(
     // Opt-in double-precision far corners for the full-detail culling volume (`HAYT_CULL_AREA_FIX=1`).
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::cull_area::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on 4× job-batch pool headroom for this A/B branch.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::job_batches::install(image.base()) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
