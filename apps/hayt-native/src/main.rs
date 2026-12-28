@@ -372,6 +372,76 @@ fn cmd_run(
                 "i>w",
             ),
         },
+        hayt_rt::Import {
+            name: "QueryPerformanceFrequency",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::QueryPerformanceFrequency as *const std::ffi::c_void,
+                "i>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "QueryPerformanceCounter",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::QueryPerformanceCounter as *const std::ffi::c_void,
+                "i>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "VirtualAlloc",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::VirtualAlloc as *const std::ffi::c_void,
+                "iiii>i",
+            ),
+        },
+        hayt_rt::Import {
+            name: "VirtualFree",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::VirtualFree as *const std::ffi::c_void,
+                "iii>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "VirtualProtect",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::VirtualProtect as *const std::ffi::c_void,
+                "iiii>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "VirtualQuery",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::VirtualQuery as *const std::ffi::c_void,
+                "iii>i",
+            ),
+        },
+        hayt_rt::Import {
+            name: "GetCurrentProcessId",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::GetCurrentProcessId as *const std::ffi::c_void,
+                ">w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "GetCurrentThread",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::GetCurrentThread as *const std::ffi::c_void,
+                ">i",
+            ),
+        },
+        hayt_rt::Import {
+            name: "WaitOnAddress",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::WaitOnAddress as *const std::ffi::c_void,
+                "iiii>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "WakeByAddressSingle",
+            binding: hayt_rt::Binding::Typed(
+                hayt_platform::win32::WakeByAddressSingle as *const std::ffi::c_void,
+                "i>v",
+            ),
+        },
     ];
 
     // Bind fallback so any unresolved indirect/import call stops with its name.

@@ -59,6 +59,12 @@ __declspec(dllimport) HRESULT D3D12XboxCreateDevice(
 __declspec(dllimport) HANDLE CreateEventW(void *sec, int manual, int initial, const uint16_t *name);
 __declspec(dllimport) UINT WaitForSingleObject(HANDLE h, UINT ms);
 __declspec(dllimport) int CloseHandle(HANDLE h);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t *freq);
+__declspec(dllimport) int QueryPerformanceCounter(int64_t *count);
+__declspec(dllimport) void *VirtualAlloc(const void *addr, uint64_t size, UINT type, UINT protect);
+__declspec(dllimport) int VirtualFree(void *addr, uint64_t size, UINT type);
+__declspec(dllimport) int VirtualProtect(const void *addr, uint64_t size, UINT new_prot, UINT *old_prot);
+__declspec(dllimport) uint64_t GetCurrentProcessId(void);
 __declspec(dllimport) void Sleep(UINT ms);
 __declspec(dllimport) void ExitProcess(UINT code);
 
@@ -96,6 +102,8 @@ typedef void    (*CopyTextureRegionFn)(
 typedef HRESULT (*MapFn)(void *this_ptr, UINT sub, const void *read_range, void **out_data);
 typedef void    (*UnmapFn)(void *this_ptr, UINT sub, const void *written_range);
 typedef HRESULT (*CloseFn)(void *this_ptr);
+typedef HRESULT (*ResetAllocFn)(void *this_ptr);
+typedef HRESULT (*ResetListFn)(void *this_ptr, void *alloc, void *pso);
 
 typedef struct {
     void *resource;
@@ -334,26 +342,59 @@ void _start(void) {
         ExitProcess(15);
     }
 
-    /* 10. Clear -> Draw triangle -> CopyTextureRegion -> Close. */
+    /* 10-13. Multi-frame check (3 frames with changing root constants) + QPC timer check. */
+    int64_t qpc_freq = 0, t0 = 0, t1 = 0;
+    if (!QueryPerformanceFrequency(&qpc_freq) || qpc_freq <= 0) {
+        ExitProcess(40);
+    }
+    if (!QueryPerformanceCounter(&t0)) {
+        ExitProcess(41);
+    }
+    if (GetCurrentProcessId() == 0) {
+        ExitProcess(42);
+    }
+
+    /* Check VirtualAlloc / VirtualProtect / VirtualFree round-trip. */
+    uint8_t *vmem = (uint8_t *)VirtualAlloc(0, 65536, 0x3000 /* RESERVE|COMMIT */, 0x04 /* RW */);
+    if (!vmem) {
+        ExitProcess(43);
+    }
+    vmem[0] = 0x5A;
+    vmem[4096] = 0xA5;
+    UINT old_prot = 0;
+    if (!VirtualProtect(vmem, 65536, 0x02 /* RO */, &old_prot) || old_prot != 0x04) {
+        ExitProcess(44);
+    }
+    if (vmem[0] != 0x5A || vmem[4096] != 0xA5) {
+        ExitProcess(45);
+    }
+    if (!VirtualFree(vmem, 0, 0x8000 /* RELEASE */)) {
+        ExitProcess(46);
+    }
+
+    HANDLE ev = CreateEventW(0, 0, 0, 0);
+    if (!ev) {
+        ExitProcess(21);
+    }
+
+    static const float k_frame_colors[3][4] = {
+        { 0.2f, 0.6f, 0.8f, 1.0f }, /* [51, 153, 204, 255] */
+        { 0.8f, 0.4f, 0.2f, 1.0f }, /* [204, 102, 51, 255] */
+        { 0.4f, 0.8f, 0.2f, 1.0f }, /* [102, 204, 51, 255] */
+    };
+    static const uint8_t k_frame_bytes[3][4] = {
+        { 51, 153, 204, 255 },
+        { 204, 102, 51, 255 },
+        { 102, 204, 51, 255 },
+    };
     float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
-    float tri[4] = { 0.2f, 0.6f, 0.8f, 1.0f };
-    ((ClearRtvFn)vtbl_fn(list, 52))(list, rtv_handle, red, 0, 0);
-    ((OmSetRenderTargetsFn)vtbl_fn(list, 50))(list, 1, &rtv_handle, 0, 0);
     float vp[6] = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
-    ((RsSetViewportsFn)vtbl_fn(list, 21))(list, 1, vp);
     int32_t sc[4] = { 0, 0, 64, 64 };
-    ((RsSetScissorsFn)vtbl_fn(list, 22))(list, 1, sc);
-    ((SetPipelineStateFn)vtbl_fn(list, 25))(list, pso);
-    ((IaSetTopologyFn)vtbl_fn(list, 20))(list, 4 /* TRIANGLELIST */);
     struct {
         UINT64 buffer_location;
         UINT size_in_bytes;
         UINT stride_in_bytes;
     } vbv = { vb_gpu, 48, 16 };
-    ((IaSetVertexBuffersFn)vtbl_fn(list, 48))(list, 0, 1, &vbv);
-    ((SetGraphicsRoot32BitConstantsFn)vtbl_fn(list, 40))(list, 0, 4, tri, 0);
-    ((DrawInstancedFn)vtbl_fn(list, 12))(list, 3, 1, 0, 0);
-
     CopyLocation dst_loc = { 0 };
     dst_loc.resource = rb;
     dst_loc.kind = 1; /* PLACED_FOOTPRINT */
@@ -363,85 +404,102 @@ void _start(void) {
     dst_loc.height = 64;
     dst_loc.depth = 1;
     dst_loc.row_pitch = 256;
-
     CopyLocation src_loc = { 0 };
     src_loc.resource = rt;
     src_loc.kind = 0; /* SUBRESOURCE_INDEX */
 
-    ((CopyTextureRegionFn)vtbl_fn(list, 16))(list, &dst_loc, 0, 0, 0, &src_loc, 0);
-
-    hr = ((CloseFn)vtbl_fn(list, 9))(list);
-    if (hr != 0) {
-        ExitProcess(19);
-    }
-
-    /* 11. ExecuteCommandLists -> queue slot 10, Signal -> queue slot 14. */
-    void *lists[1] = { list };
-    ((ExecuteCommandListsFn)vtbl_fn(queue, 10))(queue, 1, lists);
-    hr = ((QueueSignalFn)vtbl_fn(queue, 14))(queue, fence, 1);
-    if (hr != 0) {
-        ExitProcess(20);
-    }
-
-    /* 12. Wait for fence via OS event. */
-    HANDLE ev = CreateEventW(0, 0, 0, 0);
-    if (!ev) {
-        ExitProcess(21);
-    }
-    hr = ((SetEventOnCompletionFn)vtbl_fn(fence, 9))(fence, 1, ev);
-    if (hr != 0) {
-        ExitProcess(22);
-    }
-    if (WaitForSingleObject(ev, 5000) != 0) {
-        ExitProcess(23);
-    }
-    if (((GetCompletedValueFn)vtbl_fn(fence, 8))(fence) < 1) {
-        ExitProcess(24);
-    }
-    CloseHandle(ev);
-
-    /* 13. Map readback buffer and check every pixel inside and outside the triangle. */
-    uint8_t *mapped = 0;
-    hr = ((MapFn)vtbl_fn(rb, 8))(rb, 0, 0, (void **)&mapped);
-    if (hr != 0 || !mapped) {
-        ExitProcess(26);
-    }
-    UINT inside_ok = 0, inside_total = 0;
-    UINT outside_ok = 0, outside_total = 0;
-    for (UINT y = 0; y < 64; y++) {
-        float ndc_y = 1.0f - 2.0f * ((float)y + 0.5f) / 64.0f;
-        const uint8_t *row = mapped + (UINT64)y * 256;
-        for (UINT x = 0; x < 64; x++) {
-            float ndc_x = 2.0f * ((float)x + 0.5f) / 64.0f - 1.0f;
-            float diag = ndc_x + ndc_y;
-            if (diag > -0.0001f && diag < 0.0001f) {
-                continue;
+    for (UINT frame = 0; frame < 3; frame++) {
+        if (frame > 0) {
+            hr = ((ResetAllocFn)vtbl_fn(alloc, 8))(alloc);
+            if (hr != 0) {
+                ExitProcess(47);
             }
-            const uint8_t *px = row + x * 4;
-            int inside = (ndc_x > -0.75f && ndc_y > -0.75f && diag < 0.0f);
-            if (inside) {
-                inside_total++;
-                if (px[0] == 51 && px[1] == 153 && px[2] == 204 && px[3] == 255) {
-                    inside_ok++;
+            hr = ((ResetListFn)vtbl_fn(list, 10))(list, alloc, pso);
+            if (hr != 0) {
+                ExitProcess(48);
+            }
+        }
+        ((ClearRtvFn)vtbl_fn(list, 52))(list, rtv_handle, red, 0, 0);
+        ((OmSetRenderTargetsFn)vtbl_fn(list, 50))(list, 1, &rtv_handle, 0, 0);
+        ((RsSetViewportsFn)vtbl_fn(list, 21))(list, 1, vp);
+        ((RsSetScissorsFn)vtbl_fn(list, 22))(list, 1, sc);
+        ((SetPipelineStateFn)vtbl_fn(list, 25))(list, pso);
+        ((IaSetTopologyFn)vtbl_fn(list, 20))(list, 4 /* TRIANGLELIST */);
+        ((IaSetVertexBuffersFn)vtbl_fn(list, 48))(list, 0, 1, &vbv);
+        ((SetGraphicsRoot32BitConstantsFn)vtbl_fn(list, 40))(list, 0, 4, k_frame_colors[frame], 0);
+        ((DrawInstancedFn)vtbl_fn(list, 12))(list, 3, 1, 0, 0);
+        ((CopyTextureRegionFn)vtbl_fn(list, 16))(list, &dst_loc, 0, 0, 0, &src_loc, 0);
+
+        hr = ((CloseFn)vtbl_fn(list, 9))(list);
+        if (hr != 0) {
+            ExitProcess(19);
+        }
+
+        void *lists[1] = { list };
+        ((ExecuteCommandListsFn)vtbl_fn(queue, 10))(queue, 1, lists);
+        UINT64 target_val = (UINT64)(frame + 1);
+        hr = ((QueueSignalFn)vtbl_fn(queue, 14))(queue, fence, target_val);
+        if (hr != 0) {
+            ExitProcess(20);
+        }
+        hr = ((SetEventOnCompletionFn)vtbl_fn(fence, 9))(fence, target_val, ev);
+        if (hr != 0) {
+            ExitProcess(22);
+        }
+        if (WaitForSingleObject(ev, 5000) != 0) {
+            ExitProcess(23);
+        }
+        if (((GetCompletedValueFn)vtbl_fn(fence, 8))(fence) < target_val) {
+            ExitProcess(24);
+        }
+
+        uint8_t *mapped = 0;
+        hr = ((MapFn)vtbl_fn(rb, 8))(rb, 0, 0, (void **)&mapped);
+        if (hr != 0 || !mapped) {
+            ExitProcess(26);
+        }
+        const uint8_t *fg = k_frame_bytes[frame];
+        UINT inside_ok = 0, inside_total = 0;
+        UINT outside_ok = 0, outside_total = 0;
+        for (UINT y = 0; y < 64; y++) {
+            float ndc_y = 1.0f - 2.0f * ((float)y + 0.5f) / 64.0f;
+            const uint8_t *row = mapped + (UINT64)y * 256;
+            for (UINT x = 0; x < 64; x++) {
+                float ndc_x = 2.0f * ((float)x + 0.5f) / 64.0f - 1.0f;
+                float diag = ndc_x + ndc_y;
+                if (diag > -0.0001f && diag < 0.0001f) {
+                    continue;
                 }
-            } else {
-                outside_total++;
-                if (px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255) {
-                    outside_ok++;
+                const uint8_t *px = row + x * 4;
+                int inside = (ndc_x > -0.75f && ndc_y > -0.75f && diag < 0.0f);
+                if (inside) {
+                    inside_total++;
+                    if (px[0] == fg[0] && px[1] == fg[1] && px[2] == fg[2] && px[3] == fg[3]) {
+                        inside_ok++;
+                    }
+                } else {
+                    outside_total++;
+                    if (px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255) {
+                        outside_ok++;
+                    }
                 }
             }
         }
+        ((UnmapFn)vtbl_fn(rb, 9))(rb, 0, 0);
+        if (inside_total == 0 || outside_total == 0) {
+            ExitProcess(33);
+        }
+        if (inside_ok != inside_total) {
+            ExitProcess(50 + frame);
+        }
+        if (outside_ok != outside_total) {
+            ExitProcess(60 + frame);
+        }
     }
-    ((UnmapFn)vtbl_fn(rb, 9))(rb, 0, 0);
-    if (inside_total == 0 || outside_total == 0) {
-        ExitProcess(33);
-    }
-    if (inside_ok != inside_total) {
-        const uint8_t *sample = mapped + 40 * 256 + 20 * 4;
-        ExitProcess(100 + (sample[0] == 255 ? 1 : 0) + (sample[1] == 153 ? 2 : 0) + (sample[2] == 204 ? 4 : 0) + (inside_ok > 0 ? 8 : 0) + (sample[0] == 0 ? 16 : 0));
-    }
-    if (outside_ok != outside_total) {
-        ExitProcess(35);
+    CloseHandle(ev);
+
+    if (!QueryPerformanceCounter(&t1) || t1 < t0) {
+        ExitProcess(49);
     }
 
     /* Release created objects in reverse order. */
