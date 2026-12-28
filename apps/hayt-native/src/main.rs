@@ -105,10 +105,138 @@ fn cmd_bridge_check() -> Result<()> {
 /// Hard-stop handler for any missing Windows or console import.
 /// Never silently stubs: always prints the exact name and exits non-zero.
 fn missing_import_trap(cpu: *mut hayt_rt::Cpu, target: u64) {
+    if let Some(handled) = try_com_dispatch(cpu, target) {
+        let _ = handled;
+        return;
+    }
     let name = hayt_rt::current_import().unwrap_or_else(|| format!("<unresolved@{target:#x}>"));
-    let _ = cpu;
     eprintln!("hayt-native: MISSING IMPORT: {name} (target={target:#x})");
     std::process::exit(97);
+}
+
+#[cfg(target_os = "macos")]
+fn com_table() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn register_com_object(obj: *const std::ffi::c_void, slots: usize) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: `obj` is a live `hayt_gpu::object::Object` whose first word is its static vtable pointer.
+    let vtbl = unsafe { *(obj as *const *const u64) };
+    if vtbl.is_null() {
+        return;
+    }
+    let mut t = com_table().lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..slots {
+        // SAFETY: `slots` is bounded by the known table length for this COM interface.
+        let f = unsafe { *vtbl.add(i) };
+        if f != 0 {
+            t.insert(f);
+        }
+    }
+}
+
+/// Calls a registered `hayt-gpu` COM method using the Win64 -> AAPCS64 integer/pointer mapping.
+#[cfg(target_os = "macos")]
+fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
+    let known = com_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&target);
+    if !known {
+        return None;
+    }
+    // SAFETY: `cpu` is the live lifted thread state supplied by `hayt-rt`.
+    let c = unsafe { &mut *cpu };
+    let rsp = c.r[hayt_rt::reg::RSP] as *const u64;
+    let stack = |off_words: usize| -> u64 {
+        // SAFETY: Win64 shadow space is at [rsp+0x08..0x28); stack args start at [rsp+0x28].
+        unsafe { *rsp.add(off_words) }
+    };
+    type ComFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    // SAFETY: `target` is a verified native `extern "system"` fn pointer from a `hayt-gpu` vtable.
+    let f: ComFn = unsafe { std::mem::transmute(target as usize) };
+    let a0 = c.r[hayt_rt::reg::RCX];
+    let a1 = c.r[hayt_rt::reg::RDX];
+    let a2 = c.r[hayt_rt::reg::R8];
+    let a3 = c.r[hayt_rt::reg::R9];
+    let a4 = stack(5); // [rsp + 0x28]
+    let a5 = stack(6); // [rsp + 0x30]
+    let a6 = stack(7); // [rsp + 0x38]
+    let a7 = stack(8); // [rsp + 0x40]
+    // SAFETY: forwarded straight into `hayt-gpu`'s own COM implementation.
+    let ret = unsafe { f(a0, a1, a2, a3, a4, a5, a6, a7) };
+    c.r[hayt_rt::reg::RAX] = ret;
+
+    // Register vtables of any newly returned child COM object written through an `out` pointer.
+    for out_cand in [a3, a2, a4, a5] {
+        // Cheap heuristic only when `ret == 0` (S_OK) and `out_cand` is a valid non-null aligned stack/heap ptr.
+        if ret == 0 && out_cand != 0 && (out_cand & 7) == 0 && out_cand > 0x1_0000 {
+            // SAFETY: probe via `hayt_platform::mem::query` before reading.
+            if hayt_platform::mem::query(out_cand as usize).is_some() {
+                let maybe_obj = unsafe { *(out_cand as *const *const std::ffi::c_void) };
+                if !maybe_obj.is_null()
+                    && ((maybe_obj as usize) & 7) == 0
+                    && hayt_platform::mem::query(maybe_obj as usize).is_some()
+                {
+                    let maybe_vtbl = unsafe { *(maybe_obj as *const *const u64) };
+                    if !maybe_vtbl.is_null()
+                        && ((maybe_vtbl as usize) & 7) == 0
+                        && hayt_platform::mem::query(maybe_vtbl as usize).is_some()
+                    {
+                        let first_fn = unsafe { *maybe_vtbl };
+                        let is_known_qi = com_table()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&first_fn);
+                        if !is_known_qi && first_fn > 0x1_0000 {
+                            // Newly created `hayt-gpu` child object: register its vtable slots conservatively.
+                            // IUnknown (3) + ID3D12Object (4) + interface methods; stop at null.
+                            let mut n = 0usize;
+                            while n < 160 {
+                                let p = unsafe { *maybe_vtbl.add(n) };
+                                if p == 0 {
+                                    break;
+                                }
+                                n += 1;
+                            }
+                            if n >= 3 {
+                                register_com_object(maybe_obj, n.min(80));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_com_dispatch(_cpu: *mut hayt_rt::Cpu, _target: u64) -> Option<()> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn d3d12_xbox_create_device(
+    adapter: *const std::ffi::c_void,
+    parameters: *const u32,
+    iid: *const hayt_gpu::object::Iid,
+    out: *mut *const hayt_gpu::object::Object,
+) -> hayt_gpu::object::HRESULT {
+    hayt_gpu::register_runtime_hooks();
+    let hr = hayt_gpu::device::create(adapter, parameters, iid, out);
+    if hr == 0 && !out.is_null() {
+        // SAFETY: `device::create` returned `S_OK` and wrote a valid `DEVICE` pointer.
+        let dev = unsafe { *out };
+        register_com_object(dev.cast(), 160);
+    }
+    hr
 }
 
 extern "C" fn win32_sleep(ms: u32) {
@@ -198,11 +326,25 @@ fn cmd_run(
     let imports: Vec<hayt_rt::Import> = vec![
         hayt_rt::Import {
             name: "Sleep",
-            binding: hayt_rt::Binding::Typed(win32_sleep as *const std::ffi::c_void, "w>v"),
+            binding: hayt_rt::Binding::Typed(win32_sleep as *const std::ffi::c_void, "i>v"),
         },
         hayt_rt::Import {
             name: "ExitProcess",
-            binding: hayt_rt::Binding::Typed(win32_exit_process as *const std::ffi::c_void, "w>v"),
+            binding: hayt_rt::Binding::Typed(win32_exit_process as *const std::ffi::c_void, "i>v"),
+        },
+        hayt_rt::Import {
+            name: "D3D12XboxCreateDevice",
+            binding: hayt_rt::Binding::Typed(
+                d3d12_xbox_create_device as *const std::ffi::c_void,
+                "iiii>w",
+            ),
+        },
+        hayt_rt::Import {
+            name: "D3D12SerializeVersionedRootSignature",
+            binding: hayt_rt::Binding::Typed(
+                hayt_gpu::root::serialize_versioned as *const std::ffi::c_void,
+                "iii>w",
+            ),
         },
     ];
 
