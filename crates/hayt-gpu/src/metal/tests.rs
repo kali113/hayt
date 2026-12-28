@@ -3649,13 +3649,12 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
     assert_eq!(m.errors(), 0);
 }
 
-#[cfg(windows)]
 #[test]
 fn dualsense_reads_a_value_from_the_wine_bridge() {
     let Some(m) = bridge("dualsense") else { return };
-    let mut poll = crate::dualsense::Sample::default();
+    let mut poll = hayt_metal_bridge::dualsense::Sample::default();
     poll.buttons = u64::MAX;
-    assert!(m.dualsense(&mut poll));
+    assert!(m.bridge.dualsense_sample(&mut poll));
     // With no controller the bridge still replaces the sentinel with zero.
     assert_eq!(poll.buttons & !0x3fff, 0);
     if poll.connection == 0 {
@@ -3663,27 +3662,25 @@ fn dualsense_reads_a_value_from_the_wine_bridge() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn dualsense_tuning_round_trips_without_a_motor_request() {
     let Some(m) = bridge("dualsense tuning") else { return };
     for (slot, value) in [10, 0, 0, 0, 10, 20, 0, 0, 0, 2, 0].into_iter().enumerate() {
-        let mut request = crate::dualsense::setting(slot, value);
-        assert!(m.dualsense(&mut request));
+        let mut request = hayt_metal_bridge::dualsense::setting(slot, value);
+        assert!(m.bridge.dualsense_sample(&mut request));
         assert_eq!(request.op, 0, "unrecognized DualSense setting {slot}");
     }
-    let mut invalid = crate::dualsense::setting(5, 101);
-    assert!(m.dualsense(&mut invalid));
+    let mut invalid = hayt_metal_bridge::dualsense::setting(5, 101);
+    assert!(m.bridge.dualsense_sample(&mut invalid));
     assert_eq!(invalid.op, 6);
 }
 
-#[cfg(windows)]
 #[test]
 fn dualsense_vehicle_query_is_recognized_without_sending_feedback() {
     let Some(m) = bridge("dualsense vehicle") else { return };
-    let mut query = crate::dualsense::foreground_query();
+    let mut query = hayt_metal_bridge::dualsense::foreground_query();
     query.buttons = u64::MAX;
-    assert!(m.dualsense(&mut query));
+    assert!(m.bridge.dualsense_sample(&mut query));
     // Even without a focused controller a bridge supporting op 3 clears the sentinel.
     assert_eq!(query.buttons & !0x3fff, 0);
     if query.connection == 0 {

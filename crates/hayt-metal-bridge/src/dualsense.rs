@@ -185,7 +185,7 @@ pub fn available() -> bool {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
-    pub(crate) op: u64,
+    pub op: u64,
     pub connection: u64,
     pub packet: u64,
     pub buttons: u64,
@@ -203,7 +203,7 @@ impl Sample {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn setting(slot: usize, value: u32) -> Sample {
     Sample {
         op: 6,
@@ -294,7 +294,7 @@ pub fn feedback(connection: u64, levels: [u16; 4]) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn foreground_query() -> Sample {
     Sample {
         op: 3,
@@ -366,7 +366,7 @@ pub fn title_effect(pad: &Sample, target: u8, kind: u8, data: [u8; 16]) {
 
 /// A value-only extension of the existing ABI. Nothing is retained from
 /// the game mixer buffers and the native side never waits for Core Audio.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[repr(C)]
 pub struct PadAudio {
     sample: Sample,

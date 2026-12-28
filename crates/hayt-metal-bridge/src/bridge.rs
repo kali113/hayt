@@ -1045,7 +1045,7 @@ pub fn active() -> Option<Bridge> {
     ACTIVE.get().copied()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Bridge {
     /// Polls relative mouse/trackpad motion since the last call.
     pub fn poll_mouse(&self) -> Option<PollMouseArgs> {
