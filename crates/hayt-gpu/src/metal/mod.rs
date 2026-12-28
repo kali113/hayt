@@ -29,6 +29,8 @@ pub(crate) mod rt;
 pub(crate) mod stream;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod texture;
+#[allow(dead_code)]
+pub(crate) mod tile_heaps;
 // `HAYT_METAL_SMALL_ATOMICS`: R8_UINT/R16_UINT UAV textures backed by R32_UINT.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod wide_small;
