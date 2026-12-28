@@ -163,7 +163,14 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            reserved: [0; 4],
+            // ABI 42 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
+            // `reserved[3]` carries HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
+            reserved: [
+                0,
+                0,
+                num("HAYT_MTL4_RT_M3", 0).min(2),
+                flag("HAYT_MTL4_RT_M3_LEAN", 0),
+            ],
         }
     }
 
@@ -242,6 +249,33 @@ mod tests {
         assert_eq!(cfg.tex_heap_mb, 64);
         assert_eq!(cfg.present_filter, PRESENT_FILTER_METALFX);
         assert_eq!(cfg.visual_shot_enabled, 1);
+    }
+
+    #[test]
+    fn bridge_config_rt_m3_reserved_slots() {
+        // Defaults keep reserved slots empty.
+        let cfg = BridgeConfig::default();
+        assert_eq!(cfg.reserved, [0; 4]);
+        let empty = BridgeConfig::from_env_map(&BTreeMap::new());
+        assert_eq!(empty.reserved, [0, 0, 0, 0]);
+
+        // HAYT_MTL4_RT_M3 maps into reserved[2], clamped to 0..=2.
+        for (raw, want) in [("0", 0), ("1", 1), ("2", 2), ("7", 2)] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_MTL4_RT_M3".to_owned(), raw.to_owned());
+            env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), "1".to_owned());
+            let cfg = BridgeConfig::from_env_map(&env);
+            assert_eq!(cfg.reserved[0], 0);
+            assert_eq!(cfg.reserved[1], 0);
+            assert_eq!(cfg.reserved[2], want, "mode for {raw}");
+            assert_eq!(cfg.reserved[3], 1);
+        }
+        // LEAN follows flag semantics (0/false/off/empty are 0).
+        for raw in ["0", "false", "off", "OFF", ""] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), raw.to_owned());
+            assert_eq!(BridgeConfig::from_env_map(&env).reserved[3], 0, "lean for {raw:?}");
+        }
     }
 
     #[test]
