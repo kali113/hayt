@@ -21,6 +21,9 @@
 // keeps the full lint.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(target_os = "macos")]
+extern crate windows_macos as windows;
+
 // mac: `HAYT_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;
