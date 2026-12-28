@@ -18,6 +18,12 @@ Apple Silicon Macs from 2026 onward. The copyright of upstream authors in the
 parts derived from them is preserved; this release carries no change to their
 licence.
 
+Adapted code
+------------
+- crates/hayt-gpu/src/metal/memory.rs: the lazy commit step size
+  (`HAYT_METAL_LAZY_STEP_MB`, 4 MiB on a Mac of 16 GB), adapted from Silica
+  (GPL-3.0-or-later), changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

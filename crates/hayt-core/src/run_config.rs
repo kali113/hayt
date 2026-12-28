@@ -773,6 +773,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RESIDENCY_QUEUE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_ASYNC_RESIDENCY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LAZY_RESIDENCY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_LAZY_STEP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_CONCURRENT_RUN", category: SettingCategory::EngineBaseline, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PACKET_WINDOW", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_BIND_REUSE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1489,6 +1490,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
+        set(&mut entries, "HAYT_METAL_LAZY_STEP_MB", "4", ValueSource::HardwarePolicy("ram-16gb"));
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
@@ -2134,6 +2136,11 @@ mod tests {
                         assert_eq!(
                             resolved.get("HAYT_IDLE_TEXTURE_MEMORY"),
                             if ram_gb <= 24 { "30" } else { "60" }
+                        );
+                        // Lazy commit steps: 4 MiB on a Mac of 16 GB, 32 MiB elsewhere
+                        assert_eq!(
+                            resolved.get("HAYT_METAL_LAZY_STEP_MB"),
+                            if ram_gb <= 16 { "4" } else { "32" }
                         );
                         assert_eq!(resolved.get("HAYT_SERIES_S_POOLS"), "fit");
                         // Invariant 15: Opt-in experiments stay off by default
