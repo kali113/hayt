@@ -3116,12 +3116,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 id<MTLTexture> cov_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> wire_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> dst_tex = o[2] ? OBJ(o[2]) : nil;
-                id<MTLComputePipelineState> wp_pipe = dst_tex ? wire_resolve_pipeline(dst_tex.pixelFormat == MTLPixelFormatR32Uint) : nil;
+                id<MTLBuffer> wbuf = mfx_redstone_enabled ? rs_ensure_wires() : nil;
+                id<MTLComputePipelineState> wbegin = wbuf ? wire_resolve_program(WIRES_BEGIN) : nil;
+                id<MTLComputePipelineState> wp_pipe = dst_tex
+                    ? wire_resolve_pipeline_of(dst_tex.pixelFormat == MTLPixelFormatR32Uint, wbegin != nil) : nil;
                 if (!cov_tex || !wire_tex || !wp_pipe) break;
                 struct wire_resolve_params wp = wire_resolve_args(o);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                if (wbegin) {
+                    [ce4 setComputePipelineState:wbegin];
+                    M4_RESET_C();
+                    [at_c setAddress:wbuf.gpuAddress atIndex:1];
+                    [ce4 dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
                     [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                 }
@@ -3131,6 +3142,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
                 [at_c setTexture:wire_tex.gpuResourceID atIndex:2];
                 [at_c setAddress:M4_TLAB(&wp, sizeof(wp)) atIndex:0];
+                if (wbegin) {
+                    [at_c setAddress:wbuf.gpuAddress atIndex:1];
+                    rs_wires_valid = 1;
+                    rs_wires_w = (u64)wp.size[0];
+                    rs_wires_h = (u64)wp.size[1];
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    [cb_retain addObject:wbuf];
+                }
                 [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch

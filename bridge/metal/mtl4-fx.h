@@ -1125,10 +1125,12 @@ static BOOL present_mtl4_body_impl(
                             rs_need_history_reset = 1;
                             made = 1;
                         } else {
+                            id<MTLBuffer> wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
+                            rs_wires_valid = 0;
                             struct redstone_picture rp = {
                                 .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
                                 .motion = rs_motion, .out = rs_net_out, .fence = rs_hud.fence,
-                                .fov = fg_snap_fov, .reset = rs_reset,
+                                .fov = fg_snap_fov, .reset = rs_reset, .wires = wbuf,
                             };
                             rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
                                                          1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);

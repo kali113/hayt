@@ -653,6 +653,17 @@ static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
 static int rs_turn;
 static id<MTLTexture> rs_motion;
 static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
+static id<MTLBuffer> rs_wires;
+static int rs_wires_valid;
+static u64 rs_wires_w, rs_wires_h;
+static id<MTLBuffer> rs_ensure_wires(void)
+{
+    if (rs_wires) return rs_wires;
+    rs_wires = [device newBufferWithLength:REDSTONE_WIRES_BYTES
+                                   options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    if (rs_wires) make_resident(rs_wires);
+    return rs_wires;
+}
 static id<MTLTexture> rs_out;
 static u64 rs_out_w, rs_out_h, rs_out_fmt, rs_out_usage;
 static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_out;

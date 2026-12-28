@@ -721,10 +721,18 @@ static NTSTATUS submit(void *p)
                 break;
             case K_WIRE_RESOLVE: {
                 if (len != 12) { ok = 0; break; }
+                id<MTLBuffer> wbuf = mfx_redstone_enabled ? rs_ensure_wires() : nil;
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
-                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o)) compute_dirty = 0;
+                if (wire_resolve_listed(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o, wbuf)) {
+                    if (wbuf) {
+                        rs_wires_valid = 1;
+                        rs_wires_w = (u64)(o[3] & 0xffffffffull);
+                        rs_wires_h = (u64)(o[3] >> 32);
+                    }
+                    compute_dirty = 0;
+                }
                 break;
             }
             case K_CHARACTER_GRAPH: {
