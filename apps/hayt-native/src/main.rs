@@ -18,6 +18,8 @@ mod crt_runtime;
 mod crt_stdio;
 #[cfg(target_os = "macos")]
 mod crt_time;
+#[cfg(target_os = "macos")]
+mod vcruntime;
 
 #[derive(Parser)]
 #[command(name = "hayt-native", about = "Native ARM64 macOS host (no Wine, no Mast)")]
@@ -507,6 +509,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(crt_time::imports());
     imports.extend(crt_stdio::imports());
     imports.extend(crt_runtime::imports());
+    imports.extend(vcruntime::imports());
     imports
 }
 

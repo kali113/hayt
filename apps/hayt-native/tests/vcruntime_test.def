@@ -1,0 +1,17 @@
+LIBRARY vcruntime_imports
+EXPORTS
+    memchr
+    memcmp
+    memcpy
+    memmove
+    memset
+    strchr
+    strrchr
+    strstr
+    wcsrchr
+    __std_exception_copy
+    __std_exception_destroy
+    __std_type_info_compare
+    _set_purecall_handler
+    __current_exception
+    __current_exception_context
