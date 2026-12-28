@@ -837,24 +837,24 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     atomic_store(&cb_last_commit_ns, now_ns()); \
     if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) { \
         if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) { \
-            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val]; \
+            hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val); \
         } \
         mtl4_fg_done_val = 0; \
     } \
     if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) { \
         if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) { \
-            [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val]; \
+            hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val); \
         } \
         mtl4_disp_done_val = 0; \
     } \
     cb_wrote_fg_snap = 0; \
-    [q4 commit:&cb4 count:1 options:_mopts]; \
+    hg_hand(q4, cb4, _mopts); \
     mid_committed = 1; \
     mtl4_last_on_m3 = 0; \
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
-        [q4 signalEvent:mtl4_xev value:_wv]; \
-        [mtl4_xev waitUntilSignaledValue:_wv timeoutMS:(u64)mtl4_wait_secs() * 1000ull]; \
+        hg_tell(q4, mtl4_xev, _wv); \
+        hg_reached(mtl4_xev, _wv, (u64)mtl4_wait_secs() * 1000000000ull); \
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
     if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
@@ -4117,8 +4117,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!ok) break;
                 if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {
                     u64 _dv = atomic_fetch_add_explicit(&drain_ev_seq, 1, memory_order_acq_rel) + 1;
-                    [q4 signalEvent:drain_shared_ev value:_dv];
-                    [q4 waitForEvent:drain_shared_ev value:_dv];
+                    hg_tell(q4, drain_shared_ev, _dv);
+                    hg_wait_own(q4, drain_shared_ev, _dv);
                     mtl4_need_queue_bar = 1;
                 }
                 break;
@@ -4159,7 +4159,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 err_serial = ++last_serial;
                 if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = err_serial;
                 if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
-                if (event) [q4 signalEvent:event value:err_serial];
+                if (event) hg_tell(q4, event, err_serial);
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
@@ -4217,18 +4217,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         atomic_store(&cb_last_commit_ns, now_ns());
         if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) {
             if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
-                [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+                hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
             }
             mtl4_fg_done_val = 0;
         }
         if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) {
             if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
-                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
             }
             mtl4_disp_done_val = 0;
         }
-        [q4 commit:&cb4 count:1 options:opts];
-        [q4 signalEvent:event value:serial];
+        hg_hand(q4, cb4, opts);
+        hg_tell(q4, event, serial);
         if (stamped_mark) mtl4_mark_expected = serial;
         mtl4_last_on_m3 = 0;
 

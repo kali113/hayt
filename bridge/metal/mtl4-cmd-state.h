@@ -21,6 +21,8 @@ static _Atomic int mtl4_gpu_halted = 0;
 static _Atomic int mtl4_post_fault_bar = 0;
 
 static __strong id mtl4_queue;
+static __strong id mtl4_disp_queue;
+static __strong id mtl4_fg_queue;
 static id<MTLSharedEvent> mtl4_xev;
 static _Atomic u64 mtl4_xval = 0;
 static _Atomic u64 mtl4_last_serial_pub = 0;
@@ -34,6 +36,7 @@ static _Atomic u64 mtl4_disp_val = 0;
 static u64 mtl4_disp_done_val = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
+#include "handoff-gate.h"
 
 static id<MTLFence> mtl4_fence;
 static id<MTLFence> mtl4_rfence;
@@ -324,7 +327,7 @@ static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVA
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)fb; (void)alloc; (void)cb;
     }];
-    [q commit:&cb count:1 options:opts];
+    hg_hand(q, cb, opts);
 }
 
 static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
@@ -542,7 +545,7 @@ static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
         if (!mtl4_last_on_m3) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
             u64 v = ++mtl4_xval;
-            [q4 signalEvent:mtl4_xev value:v];
+            hg_tell(q4, mtl4_xev, v);
             [m3_cb encodeWaitForEvent:mtl4_xev value:v];
             mtl4_last_on_m3 = 1;
         }
@@ -556,7 +559,7 @@ static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
         u64 v = ++mtl4_xval;
         [m3_cb encodeSignalEvent:mtl4_xev value:v];
-        [q4 waitForEvent:mtl4_xev value:v];
+        hg_wait(q4, mtl4_xev, v);
         mtl4_last_on_m3 = 0;
         mtl4_need_queue_bar = 1;
         return v;

@@ -285,9 +285,9 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
     [popts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)fb; (void)pa; (void)pcb;
     }];
-    [q commit:&pcb count:1 options:popts];
-    [q signalEvent:mtl4_xev value:v];
-    [mtl4_xev waitUntilSignaledValue:v timeoutMS:2000];
+    hg_hand(q, pcb, popts);
+    hg_tell(q, mtl4_xev, v);
+    hg_reached(mtl4_xev, v, 2000000000ull);
     if (diag) {
         diag->ev_after = event ? event.signaledValue : 0ull;
         diag->xev_after = mtl4_xev ? mtl4_xev.signaledValue : 0ull;
@@ -323,13 +323,14 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     }
     residency_attach_m4_queue(new_q);
 
+    hg_empty(mtl4_queue);
     if (fatal) {
         if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
         if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
         drain_shared_wake_all();
     } else {
-        if (event && last_serial > 0) [new_q waitForEvent:event value:last_serial];
-        if (mtl4_xev && mtl4_xval > 0) [new_q waitForEvent:mtl4_xev value:mtl4_xval];
+        if (event && last_serial > 0) hg_wait(new_q, event, last_serial);
+        if (mtl4_xev && mtl4_xval > 0) hg_wait(new_q, mtl4_xev, mtl4_xval);
     }
 
     if (mtl4_queue) {
