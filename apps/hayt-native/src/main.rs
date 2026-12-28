@@ -101,6 +101,14 @@ fn missing_import_trap(cpu: *mut hayt_rt::Cpu, target: u64) {
     std::process::exit(97);
 }
 
+extern "C" fn win32_sleep(ms: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+}
+
+extern "C" fn win32_exit_process(code: u32) -> ! {
+    std::process::exit(code as i32);
+}
+
 #[cfg(target_os = "macos")]
 fn compile_recompiled_unit(work: &Path, c_files: &[PathBuf]) -> Result<PathBuf> {
     let dylib = work.join("guest.dylib");
@@ -177,7 +185,16 @@ fn cmd_run(
     c_files.sort();
     let dylib = compile_recompiled_unit(&work, &c_files)?;
 
-    let mut imports: Vec<hayt_rt::Import> = Vec::new();
+    let imports: Vec<hayt_rt::Import> = vec![
+        hayt_rt::Import {
+            name: "Sleep",
+            binding: hayt_rt::Binding::Typed(win32_sleep as *const std::ffi::c_void, "w>v"),
+        },
+        hayt_rt::Import {
+            name: "ExitProcess",
+            binding: hayt_rt::Binding::Typed(win32_exit_process as *const std::ffi::c_void, "w>v"),
+        },
+    ];
 
     // Bind fallback so any unresolved indirect/import call stops with its name.
     let mut host = hayt_rt::Host::load(&dylib, &pe_bytes, &imports)
@@ -200,7 +217,6 @@ fn cmd_run(
     } else {
         println!("{rax}");
     }
-    let _ = &mut imports;
     Ok(())
 }
 
