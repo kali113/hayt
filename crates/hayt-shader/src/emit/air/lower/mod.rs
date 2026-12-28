@@ -1181,6 +1181,33 @@ pub(super) fn classify_handle_phi(
     }
 }
 
+/// Whether a float operation on `a` and `b` may take fast flags: not beside
+/// a constant that is infinite or no number. Programs multiply by infinity
+/// for a hard limit (saturated: 1 above zero, else 0), and Metal's compiler
+/// takes a fast operation with infinity as undefined, so the limit is lost.
+fn fast_flags_ok(
+    dx_consts: &[(crate::emit::bitcode::Ty, DxConst)],
+    dx_types: &[DxTypeDef],
+    ty: crate::emit::bitcode::Ty,
+    a: DxV,
+    b: DxV,
+) -> bool {
+    let endless = |v: DxV| match v {
+        DxV::Const(ci) => match dx_consts[ci as usize].1 {
+            DxConst::Float(bits) => {
+                if matches!(dx_types[ty.0 as usize], DxTypeDef::Half) {
+                    bits as u16 & 0x7C00 == 0x7C00
+                } else {
+                    bits & 0x7F80_0000 == 0x7F80_0000
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    !endless(a) && !endless(b)
+}
+
 /// Recursively lowers a DXIL constant (including `Aggregate` lookup tables) into `air`.
 pub(super) fn lower_const_to_air(
     air: &mut AirModule,
@@ -1246,7 +1273,9 @@ pub(super) fn lower_one_inst(
                         Bin::Or => BinOp::Or,
                         Bin::Xor => BinOp::Xor,
                     };
-                    let fm = if matches!(dx_types[inst.ty.0 as usize], DxTypeDef::Float | DxTypeDef::Half) {
+                    let fm = if matches!(dx_types[inst.ty.0 as usize], DxTypeDef::Float | DxTypeDef::Half)
+                        && fast_flags_ok(ctx.dx_consts, ctx.dx_types, inst.ty, *a, *b_)
+                    {
                         ctx.fast_math
                     } else {
                         0
@@ -2253,6 +2282,64 @@ pub(super) fn lower_one_inst(
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Attr, Bin, Term};
+
+    #[test]
+    fn a_fast_float_op_beside_infinity_is_not_fast() {
+        let mut m = DxModule::default();
+        m.fast_math_flags = 0x19;
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bh_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let bh_f = m.function("dx.op.createHandleFromBinding", bh_ty, Some(Attr::ReadNone), false);
+        let rbl_ty = m.func_ty(res_i32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let rbl_f = m.function("dx.op.rawBufferLoad.i32", rbl_ty, Some(Attr::ReadOnly), false);
+        let rbs_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let rbs_f = m.function("dx.op.rawBufferStore.i32", rbs_ty, Some(Attr::NoUnwind), false);
+        let l16_32_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let l16_32 = m.function("dx.op.legacyF16ToF32", l16_32_ty, Some(Attr::ReadNone), false);
+        let l32_16_ty = m.func_ty(i32t, vec![i32t, f32t]);
+        let l32_16 = m.function("dx.op.legacyF32ToF16", l32_16_ty, Some(Attr::ReadNone), false);
+        let (c0, c1, c4, c93, c130, c139, c140, c217) =
+            (m.i32(0), m.i32(1), m.i32(4), m.i32(93), m.i32(130), m.i32(139), m.i32(140), m.i32(217));
+        let c1_i8 = m.i8(1);
+        let fl = m.bool(false);
+        let iu = m.undef(i32t);
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let h_uav = m.call(bb, bh_f, vec![c217, uav_bind, c0, fl]);
+        let tid = m.call(bb, tid_f, vec![c93, c0]);
+        let off = m.bin(bb, Bin::Mul, tid, c4);
+        let ld = m.call(bb, rbl_f, vec![c139, h_uav, off, iu, c1_i8, c4]);
+        let raw = m.extract(bb, ld, 0);
+        let f_in = m.call(bb, l16_32, vec![c130, raw]);
+        let one = m.f32(1.0f32.to_bits());
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let doubled = m.bin(bb, Bin::Mul, f_in, one);
+        let capped = m.bin(bb, Bin::Mul, doubled, inf);
+        let back = m.call(bb, l32_16, vec![c130, capped]);
+        let _ = m.call(bb, rbs_f, vec![c140, h_uav, off, iu, back, iu, iu, iu, c1_i8, c4]);
+        m.terminate(bb, Term::Ret);
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let bc = lower_compute_module_opts(&m, [32, 1, 1], &slots, false);
+        // The finite product keeps fast flags; one beside infinity does not.
+        let ci = |v: crate::emit::bitcode::V| match v {
+            crate::emit::bitcode::V::Const(i) => DxV::Const(i),
+            _ => panic!("constant"),
+        };
+        let (dcs, dtys) = (m.air_consts(), m.air_types());
+        assert!(!fast_flags_ok(dcs, dtys, f32t, ci(inf), ci(one)));
+        assert!(fast_flags_ok(dcs, dtys, f32t, ci(one), ci(one)));
+        let _ = bc;
+    }
 
     #[test]
     fn lowers_tier1_compute_and_falls_back_on_unsupported() {
