@@ -993,6 +993,11 @@ pub struct Options {
     /// thread of the group are lowered without them (`bitcode::opt::bounds`).
     /// The same results. The shader cache keys on it. Mac.
     pub lds_bounds_elision: bool,
+    /// In a wave64 program run in halves, the ballot of a condition is handed
+    /// across the halves once for all its reads in a block
+    /// (`lower::exchange::exact_ballot`). The same results. The shader cache
+    /// keys on it. Mac.
+    pub wave64_ballot_reuse: bool,
     /// Drops safety loop-limit checks for loops proven to terminate below `loop_limit` (`HAYT_COUNTED_LOOPS=1`).
     pub counted_loops: bool,
     /// Replaces loop-limit abort discards in color-only pixel shaders with zero output stores (`HAYT_NO_LOOP_DISCARD=1`).
@@ -1981,6 +1986,7 @@ fn emit_form_with_fused(
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             lds_waits: options.lds_waits,
+            ballot_reuse: options.wave64_ballot_reuse,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,

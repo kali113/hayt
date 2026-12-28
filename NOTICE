@@ -62,6 +62,9 @@ adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-shader/src/emit/bitcode/opt/join_reads.rs: reads of neighbouring
   dwords of a read-only buffer joined into one read, adapted from earlier
   GPL-3.0-or-later projects (see NOTICE), changed for Hayt.
+- crates/hayt-shader/src/emit/lower/exchange.rs: one ballot handed across the
+  halves for every read of a condition in a block, adapted from work by
+  alexesprit (GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

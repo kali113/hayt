@@ -2807,3 +2807,4 @@ fn pixel_wave_sum_does_not_emit_helper_override() {
     assert!(ps.wave_reduce_calls[0] > 0, "expected waveActiveOp.i32 in PS sum");
     assert_eq!(ps.lock_calls[0], 0, "PS wave sum must not emit isHelperLane.i1");
 }
+

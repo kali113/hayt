@@ -141,6 +141,7 @@ fn lowered_with(
 const EARLY: Mac = Mac {
     native_metal: false,
     lds_bounds: false,
+    ballot_reuse: false,
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
@@ -336,6 +337,7 @@ fn the_early_depth_option_reaches_the_translation() {
 const WRITERS: Mac = Mac {
     native_metal: false,
     lds_bounds: false,
+    ballot_reuse: false,
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,

@@ -20,6 +20,7 @@ const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
     native_metal: false,
     lds_bounds: false,
+    ballot_reuse: false,
     early_depth: false,
     lock_helpers: false,
     lock_keys: false,

@@ -127,6 +127,9 @@ pub(crate) struct Mac {
     /// Group-shared memory bounds checks that always hold are left out
     /// (`emit::Options::lds_bounds_elision`).
     pub lds_bounds: bool,
+    /// One ballot handed across the halves for every read of the same
+    /// condition in a block (`emit::Options::wave64_ballot_reuse`).
+    pub ballot_reuse: bool,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).

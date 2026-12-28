@@ -1442,6 +1442,13 @@ pub(crate) fn lds_bounds_elision() -> bool {
     true
 }
 
+/// A wave64 program in halves hands the ballot of a condition across the
+/// halves once for all its reads in a block
+/// (`hayt_shader::emit::Options::wave64_ballot_reuse`). Always on.
+pub(crate) fn wave64_ballot_reuse() -> bool {
+    true
+}
+
 /// `HAYT_LDS_WAITS=1`: remove redundant group barriers around commutative no-return LDS atomics.
 pub(crate) fn lds_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
