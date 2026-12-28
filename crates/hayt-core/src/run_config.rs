@@ -668,6 +668,9 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    // Metal 3 queue for the Metal 4 queue's ray-structure commands (Apple 7-8 policy below; bridge-config.h reserved[2..4]).
+    SettingSpec { key: "HAYT_MTL4_RT_M3", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MTL4_RT_M3_LEAN", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_GOVERNOR", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -1871,6 +1874,44 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         _ => {}
     }
 
+    // Apple 7-8 (M1/M2) with Metal 4 and rays: Metal 4 cannot build ray structures on these GPUs
+    // (the builds do nothing and every ray misses); the bridge builds them on a Metal 3 queue in
+    // batches instead (HAYT_MTL4_RT_M3=2, HAYT_MTL4_RT_M3_LEAN=1; adapted from earlier
+    // GPL-3.0-or-later work, see NOTICE). Switches that fault or show a wrong picture on top
+    // of that fix stay off.
+    let mtl4_cmd = entries
+        .get("HAYT_METAL4_CMD")
+        .map(|e| e.value.trim().to_owned())
+        .unwrap_or_else(|| "1".to_owned());
+    if h.gpu_family <= 8
+        && h.macos_major >= 26
+        && mtl4_cmd != "0"
+        && matches!(rays.as_str(), "1" | "hw" | "hybrid")
+    {
+        for (key, val) in [
+            ("HAYT_MTL4_RT_M3", "2"),
+            ("HAYT_MTL4_RT_M3_LEAN", "1"),
+            ("HAYT_METAL_RT_TOP_REFIT", "0"),
+            ("HAYT_METAL_RT_SKIP_STATIC_TLAS", "0"),
+            ("HAYT_METAL_RT_COALESCE_CALLS", "0"),
+        ] {
+            if not_explicit(&entries, key) {
+                set(&mut entries, key, val, ValueSource::HardwarePolicy("apple7-8-rt-m3"));
+            }
+        }
+        // HAYT_METAL_RT_FAST_TRACE stays off (0): also when a profile sets it.
+        if entries.contains_key("HAYT_METAL_RT_FAST_TRACE")
+            && not_explicit(&entries, "HAYT_METAL_RT_FAST_TRACE")
+        {
+            set(
+                &mut entries,
+                "HAYT_METAL_RT_FAST_TRACE",
+                "0",
+                ValueSource::HardwarePolicy("apple7-8-rt-m3"),
+            );
+        }
+    }
+
     // Match crates/hayt-gpu/src/full_reflections.rs: when HAYT_PRO_LOOK=1 and ray tracing
     // is active, enable full-resolution RT reflections unless explicitly set by profile or env.
     let pro_look_on = entries
@@ -2563,6 +2604,116 @@ mod tests {
         let parsed = HostCaps::parse_override("gpu=apple10,ram=24,macos=27,form=desktop", &HostCaps::default()).unwrap();
         assert_eq!(parsed.form_factor, FormFactor::Desktop);
         assert_eq!(HostCaps::parse_override(&parsed.to_spec(), &HostCaps::default()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn apple7_8_metal4_rays_use_mtl4_rt_m3() {
+        let host = |gpu_family: u32, macos_major: u32| HostCaps {
+            gpu_family,
+            ram_gb: 16,
+            macos_major,
+            ..HostCaps::default()
+        };
+        let with_rays = |host: HostCaps, rays: &str| {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_RAYS".to_owned(), rays.to_owned());
+            resolve(&ResolveInput {
+                host,
+                explicit_env: env,
+                ..Default::default()
+            })
+        };
+
+        // Family 7 and 8 with Metal 4 and rays: the Metal 3 ray-structure queue, batched
+        // and LEAN, and the combinations that fault or show a wrong picture off.
+        for family in [7u32, 8] {
+            for macos in [26u32, 27] {
+                for rays in ["1", "hw", "hybrid"] {
+                    let r = with_rays(host(family, macos), rays);
+                    assert_eq!(r.get("HAYT_METAL4_CMD"), "1");
+                    assert_eq!(r.get("HAYT_MTL4_RT_M3"), "2", "family {family} macOS {macos} rays {rays}");
+                    assert_eq!(r.get("HAYT_MTL4_RT_M3_LEAN"), "1");
+                    assert_eq!(r.entries["HAYT_MTL4_RT_M3"].source, ValueSource::HardwarePolicy("apple7-8-rt-m3"));
+                    assert_eq!(r.get("HAYT_METAL_RT_TOP_REFIT"), "0");
+                    assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "0");
+                    assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "0");
+                    // Registered and off (0) for these hosts; forced back to 0 when a profile sets it.
+                    assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "0");
+                }
+            }
+        }
+
+        // A profile that sets HAYT_METAL_RT_FAST_TRACE on family 7/8 with rays is brought back to 0.
+        let mut prof_env = BTreeMap::new();
+        prof_env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let profile = ProfileFile {
+            name: "rt".to_owned(),
+            ..Default::default()
+        };
+        let mut profile = profile;
+        profile.experimental_overrides.insert("HAYT_METAL_RT_FAST_TRACE".to_owned(), "1".to_owned());
+        let r = resolve(&ResolveInput {
+            host: host(8, 27),
+            profile_file: Some(profile.clone()),
+            explicit_env: prof_env.clone(),
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "0");
+        assert_eq!(
+            r.entries["HAYT_METAL_RT_FAST_TRACE"].source,
+            ValueSource::HardwarePolicy("apple7-8-rt-m3")
+        );
+
+        // Explicit environment wins over the policy, for every key.
+        let mut explicit = prof_env.clone();
+        for (key, val) in [
+            ("HAYT_MTL4_RT_M3", "0"),
+            ("HAYT_MTL4_RT_M3_LEAN", "0"),
+            ("HAYT_METAL_RT_SKIP_STATIC_TLAS", "1"),
+            ("HAYT_METAL_RT_COALESCE_CALLS", "1"),
+            ("HAYT_METAL_RT_FAST_TRACE", "1"),
+        ] {
+            explicit.insert(key.to_owned(), val.to_owned());
+        }
+        let r = resolve(&ResolveInput {
+            host: host(7, 27),
+            explicit_env: explicit,
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_MTL4_RT_M3"), "0");
+        assert_eq!(r.get("HAYT_MTL4_RT_M3_LEAN"), "0");
+        assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "1");
+        assert_eq!(r.entries["HAYT_MTL4_RT_M3"].source, ValueSource::ExplicitEnv);
+
+        // Off everywhere else: rays off, no Metal 4, macOS before 26, other GPU families.
+        for r in [
+            with_rays(host(7, 27), "0"),
+            with_rays(host(8, 27), "off"),
+            resolve(&ResolveInput {
+                host: host(8, 27),
+                explicit_env: {
+                    let mut env = BTreeMap::new();
+                    env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+                    env.insert("HAYT_METAL4_CMD".to_owned(), "0".to_owned());
+                    env
+                },
+                ..Default::default()
+            }),
+            with_rays(host(7, 15), "1"),
+            with_rays(host(9, 27), "1"),
+            with_rays(host(10, 27), "1"),
+        ] {
+            assert_eq!(r.get("HAYT_MTL4_RT_M3"), "0");
+            assert_eq!(r.get("HAYT_MTL4_RT_M3_LEAN"), "0");
+            assert_eq!(r.entries["HAYT_MTL4_RT_M3"].source, ValueSource::CompiledDefault);
+        }
+        // On family 9/10 the ray switches keep their own defaults.
+        let r = with_rays(host(10, 27), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_TOP_REFIT"), "12");
     }
 
     #[test]

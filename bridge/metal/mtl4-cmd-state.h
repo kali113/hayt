@@ -208,6 +208,99 @@ static int mtl4_rt_split_n(void)
     return 0;
 }
 
+// --- Ray structures on a Metal 3 queue ---
+// Adapted from earlier GPL-3.0-or-later work (see NOTICE).
+// HAYT_MTL4_RT_M3=1 (Apple family 7/8 default comes from HardwarePolicy, mode 2): ray-structure commands (builds,
+// refits, copies, compacted sizes) of the Metal 4 queue run in Metal 3 structure encoders on a Metal 3 queue of
+// their own, between shared-event waits, one command buffer a run of them. The Metal 4 validation layer on an
+// M2 Pro refuses raytracing with software emulation at a Metal 4 encoder's build; without the layer such builds
+// and compacted-size writes do nothing (sizes stay 0).
+// 2: while a run is open, decode/position passes, copies and barriers join it too, so the structure work of
+// consecutive calls is one run and one round trip between the queues.
+// HAYT_MTL4_RT_M3_LEAN=1: passes of the open compute encoder take a buffer barrier only after a pass that wrote
+// what they read or write (last 16 written buffers/ranges).
+// Mode and LEAN arrive in BridgeConfig.reserved[2..4] (ABI 42 unchanged); env is the standalone fallback.
+static id<MTLFence> mtl4_rt_m3_fence;
+static _Atomic u64 mtl4_rt_m3_runs;
+static id<MTLCommandQueue> mtl4_rt_m3_queue;
+static id<MTLSharedEvent> mtl4_rt_m3_ev;
+static _Atomic u64 mtl4_rt_m3_val;
+static os_unfair_lock mtl4_rt_m3_ev_lock = OS_UNFAIR_LOCK_INIT;
+static void mtl4_rt_m3_release(u64 v)
+{
+    if (!mtl4_rt_m3_ev) return;
+    os_unfair_lock_lock(&mtl4_rt_m3_ev_lock);
+    if (mtl4_rt_m3_ev.signaledValue < v) mtl4_rt_m3_ev.signaledValue = v;
+    os_unfair_lock_unlock(&mtl4_rt_m3_ev_lock);
+}
+// Submission scratch buffers kept resident past a split (M4_FLUSH_MID_CB), and the runs' GPU time since the last line.
+static _Atomic u64 mtl4_rt_m3_kept, mtl4_rt_m3_gpu_ns, mtl4_rt_m3_done, mtl4_rt_m3_said_ns;
+// What the runs held since the last line: bottom builds, bottom refits, top builds, top refits, copies/compactions,
+// passes, and [6] barriers LEAN left out.
+static _Atomic u64 mtl4_rt_m3_k[7];
+// Log only: encoders the runs opened, commit-to-GPU-start waits (ns, summed), the longest run's GPU time (ns).
+static _Atomic u64 mtl4_rt_m3_encs, mtl4_rt_m3_wait_ns, mtl4_rt_m3_max_ns;
+static int mtl4_rt_m3_lean_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+#ifdef HAYT_BRIDGE_CONFIG_VERSION
+        if (g_bridge_cfg_set) {
+            v = g_bridge_cfg.reserved[3] != 0 ? 1 : 0;
+        } else
+#endif
+        {
+            const char *e = getenv("HAYT_MTL4_RT_M3_LEAN");
+            v = e && strcmp(e, "1") == 0;
+        }
+        if (v) fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3_LEAN=1: the Metal 3 queue's ray-structure passes take a barrier only after one that wrote what they read or write\n");
+    }
+    return v;
+}
+static void mtl4_rt_m3_account(double start, double end, u64 commit_ns)
+{
+    u64 n = atomic_fetch_add(&mtl4_rt_m3_done, 1) + 1;
+    u64 ns = (end > start && end - start < 60.0) ? (u64)((end - start) * 1e9) : 0;
+    u64 gs = start > 0 ? (u64)(start * 1e9) : 0;
+    if (gs > commit_ns && gs - commit_ns < 10000000000ull) atomic_fetch_add(&mtl4_rt_m3_wait_ns, gs - commit_ns);
+    for (u64 m = atomic_load(&mtl4_rt_m3_max_ns); ns > m && !atomic_compare_exchange_weak(&mtl4_rt_m3_max_ns, &m, ns);) {}
+    u64 sum = atomic_fetch_add(&mtl4_rt_m3_gpu_ns, ns) + ns;
+    u64 now = now_ns(), said = atomic_load(&mtl4_rt_m3_said_ns);
+    if (!said) { atomic_compare_exchange_strong(&mtl4_rt_m3_said_ns, &said, now); return; }
+    if (now - said < 5000000000ull || !atomic_compare_exchange_strong(&mtl4_rt_m3_said_ns, &said, now)) return;
+    atomic_fetch_sub(&mtl4_rt_m3_done, n);
+    atomic_fetch_sub(&mtl4_rt_m3_gpu_ns, sum);
+    u64 k[7];
+    for (int i = 0; i < 7; i++) k[i] = atomic_exchange(&mtl4_rt_m3_k[i], 0);
+    fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3: %llu runs in %.1f s, %.1f ms of GPU (%.2f ms a run); scratch kept past a split %llu; "
+            "bottom built %llu refit %llu, top built %llu refit %llu, copies %llu, passes %llu (barriers left out %llu)\n",
+            n, (now - said) / 1e9, sum / 1e6, n ? sum / 1e6 / n : 0.0, (unsigned long long)atomic_load(&mtl4_rt_m3_kept),
+            (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3],
+            (unsigned long long)k[4], (unsigned long long)k[5], (unsigned long long)k[6]);
+    u64 encs = atomic_exchange(&mtl4_rt_m3_encs, 0), wait = atomic_exchange(&mtl4_rt_m3_wait_ns, 0), most = atomic_exchange(&mtl4_rt_m3_max_ns, 0);
+    fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3 detail: encoders %llu (%.1f a run), commit to GPU start %.2f ms a run, longest run %.2f ms\n",
+            (unsigned long long)encs, n ? (double)encs / n : 0.0, n ? wait / 1e6 / n : 0.0, most / 1e6);
+}
+static int mtl4_rt_m3_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+#ifdef HAYT_BRIDGE_CONFIG_VERSION
+        if (g_bridge_cfg_set) {
+            u64 v = g_bridge_cfg.reserved[2];
+            on = v >= 2 ? 2 : (v == 1 ? 1 : 0);
+        } else
+#endif
+        {
+            const char *e = getenv("HAYT_MTL4_RT_M3");
+            on = (e && (strcmp(e, "1") == 0 || strcmp(e, "2") == 0)) ? atoi(e) : 0;
+        }
+        if (on) fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3=%d: ray-structure commands run on the Metal 3 queue%s\n",
+                        on, on == 2 ? ", with the passes, copies and barriers between them" : "");
+    }
+    return on;
+}
+
 // --- Out-of-order completion watermark ---
 
 static os_unfair_lock mtl4_comp_lock = OS_UNFAIR_LOCK_INIT;
@@ -288,6 +381,7 @@ static void mtl4_release_residency_on_halt(void)
     if (mtl4_detach_disp_residency_fn) mtl4_detach_disp_residency_fn();
     if (@available(macOS 15.0, *)) {
         if (queue) residency_detach_m3_queue(queue);
+        if (mtl4_rt_m3_queue) residency_detach_m3_queue(mtl4_rt_m3_queue);
     }
     residency_end_all_on_halt();
 }
@@ -300,6 +394,7 @@ static void mtl4_wake_all_waiters(void)
     u64 dv = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
     if (event && serial > event.signaledValue) event.signaledValue = serial;
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    mtl4_rt_m3_release(atomic_load_explicit(&mtl4_rt_m3_val, memory_order_acquire));
     if (mtl4_fg_ev && fgv > mtl4_fg_ev.signaledValue) mtl4_fg_ev.signaledValue = fgv;
     if (mtl4_disp_ev && dv > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = dv;
     drain_shared_wake_all();

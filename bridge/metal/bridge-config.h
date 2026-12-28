@@ -58,6 +58,9 @@ struct hayt_bridge_config {
     uint64_t residency_detach;
     uint64_t no_app_nap;
     uint64_t visual_shot_enabled;
+    // ABI 42 keeps its 38 fields. Occupied slots (no struct change):
+    //   reserved[2] = HAYT_MTL4_RT_M3 (0 off, 1/2 Metal 3 queue for ray structures)
+    //   reserved[3] = HAYT_MTL4_RT_M3_LEAN (0/1 barrier elision between passes)
     uint64_t reserved[4];
 };
 

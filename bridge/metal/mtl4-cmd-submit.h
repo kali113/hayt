@@ -361,6 +361,31 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        // HAYT_MTL4_RT_M3: the open Metal 3 command buffer and structure encoder of a run of ray-structure commands.
+        // Adapted from earlier GPL-3.0-or-later work (see NOTICE).
+        const int rt_m3 = mtl4_rt_m3_on();
+        id<MTLCommandBuffer> m3rt_cb = nil;
+        id m3rt_enc = nil;
+        int m3rt_kind = 0, m3rt_cmp_dirty = 0;
+        // HAYT_MTL4_RT_M3_LEAN=1: what the passes of the open compute encoder wrote since its last barrier (buffer,
+        // range); a pass takes the barrier only when it reads one of those buffers or writes over one of those ranges.
+        const void *m3rt_w_obj[16]; u64 m3rt_w_lo[16], m3rt_w_hi[16]; int m3rt_w_n = 0;
+        u64 m3rt_used = 0;
+        int m3rt_fenced = 0;
+        // A submission's runs, the commands in them and the CPU time encoding them (a line when it is long).
+        u64 m3rt_sub_runs = 0, m3rt_sub_cmds = 0, m3rt_sub_ns = 0, m3rt_t0 = 0, m3rt_sub_said = 0;
+        const u64 m3rt_sub_t0 = rt_m3 ? now_ns() : 0;
+        if (rt_m3 && !mtl4_rt_m3_fence) mtl4_rt_m3_fence = [device newFence];
+        if (rt_m3 && !mtl4_rt_m3_ev) mtl4_rt_m3_ev = [device newSharedEvent];
+        if (rt_m3 && !mtl4_rt_m3_queue) {
+            mtl4_rt_m3_queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            if (mtl4_rt_m3_queue && !detach_on()) {
+                // All residency buckets (static, wraps, transient) when partitioned, as the main Metal 3 queue gets.
+                int _rn = res_bucket_count();
+                for (int _ri = 0; _ri < _rn; _ri++)
+                    if (res_buckets[_ri].set) [mtl4_rt_m3_queue addResidencySet:res_buckets[_ri].set];
+            }
+        }
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -793,6 +818,44 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         } \
     } \
 } while (0)
+#define M4_IS_RT_OP(k) ((k) == K_BUILD_BOTTOM || (k) == K_BUILD_TOP || (k) == K_RT_COPY || (k) == K_RT_SIZE)
+// HAYT_MTL4_RT_M3: ends a run's open Metal 3 encoder (its fence updated for the next).
+#define M4_RT_M3_ENC_END() do { \
+    if (m3rt_enc) { \
+        [m3rt_enc updateFence:mtl4_rt_m3_fence]; \
+        [m3rt_enc endEncoding]; \
+        m3rt_enc = nil; m3rt_fenced = 1; \
+    } \
+    m3rt_kind = 0; m3rt_cmp_dirty = 0; m3rt_w_n = 0; \
+} while (0)
+// HAYT_MTL4_RT_M3: ends a run's Metal 3 command buffer; what the Metal 4 queue is given after it waits for it.
+#define M4_RT_M3_END() do { \
+    if (m3rt_cb) { \
+        M4_RT_M3_ENC_END(); \
+        m3rt_sub_ns += now_ns() - m3rt_t0; \
+        u64 _rv = atomic_fetch_add(&mtl4_rt_m3_val, 1) + 1; \
+        [m3rt_cb encodeSignalEvent:mtl4_rt_m3_ev value:_rv]; \
+        [q4 waitForEvent:mtl4_rt_m3_ev value:_rv]; \
+        mtl4_need_queue_bar = 1; \
+        u64 _rc_ns = now_ns(); \
+        [m3rt_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
+            atomic_fetch_sub(&cb_inflight, 1); \
+            mtl4_slow_note("ray structures on the Metal 3 queue", _rc_ns, done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime); \
+            if (done.status == MTLCommandBufferStatusError) { \
+                if (error_word) atomic_fetch_add(error_word, 1); \
+                mtl4_rt_m3_release(_rv); \
+                fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3: a run's command buffer failed: %s\n", done.error.description.UTF8String ?: "?"); \
+            } else if (done.status == MTLCommandBufferStatusCompleted) { \
+                if (gpu_word && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
+                    atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
+                mtl4_rt_m3_account(done.GPUStartTime, done.GPUEndTime, _rc_ns); \
+            } \
+        }]; \
+        atomic_fetch_add(&cb_inflight, 1); \
+        commit_timed(m3rt_cb); \
+        m3rt_cb = nil; \
+    } \
+} while (0)
 #define M4_FLUSH_MID_CB(wait_cpu) do { \
     M4_END_CE4(); \
     M4_END_R4(); \
@@ -803,6 +866,20 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     dispatch_semaphore_t _mid_sem = mtl4_sem[_mid_slot]; \
     NSMutableArray *_mid_ret = cb_retain; cb_retain = nil; \
     NSMutableArray *_mid_unres = unres_list; unres_list = nil; \
+    if (rt_m3) { \
+        /* HAYT_MTL4_RT_M3: the submission's own scratch buffers (made when the pools were all in flight) serve the \
+           command buffers after this one too: they leave the residency set with the last, not with this one. */ \
+        id<MTLBuffer> _keep[2] = { scratch_used_slot < 0 ? scratch : nil, rt_used_slot < 0 ? rt_scratch : nil }; \
+        for (int _k = 0; _k < 2; _k++) { \
+            if (!_keep[_k] || ![_mid_unres containsObject:_keep[_k]]) continue; \
+            [_mid_unres removeObjectIdenticalTo:_keep[_k]]; \
+            if (!cb_retain) cb_retain = [NSMutableArray new]; \
+            [cb_retain addObject:_keep[_k]]; \
+            if (!unres_list) unres_list = [NSMutableArray new]; \
+            [unres_list addObject:_keep[_k]]; \
+            atomic_fetch_add(&mtl4_rt_m3_kept, 1); \
+        } \
+    } \
     NSMutableArray<void (^)(int)> *_mid_post = cb_post_done; cb_post_done = nil; \
     id _mid_gth = gt4_heap; gt4_heap = nil; \
     int _mid_gtn = gt_n; gt_n = 0; gt_cur = NULL; \
@@ -884,6 +961,191 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (!len || len > a->words - at) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            // HAYT_MTL4_RT_M3: a run of structure commands goes into one Metal 3 command buffer, encoded as the Metal 3
+            // submit encodes them (bridge-submit.h), after what the Metal 4 queue has so far and before what follows.
+            // 2: while a run is open, decode/position passes, copies and barriers join it too, so the structure work
+            // of consecutive calls (a call's size answers and side copies, the next call's passes) is one run and one
+            // round trip between the queues.
+            int m3_take = M4_IS_RT_OP(kind)
+                || (rt_m3 == 2 && m3rt_cb && (kind == K_COPY || kind == K_BARRIER || kind == K_RT_DECODE || kind == K_RT_POSITIONS));
+            if (m3rt_cb && !m3_take) M4_RT_M3_END();
+            if (rt_m3 && m3_take) {
+                if (kind == K_BUILD_BOTTOM ? (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch)
+                    : kind == K_BUILD_TOP ? (len != 9 || !o[0] || !o[3] || !o[5] || !rt_scratch)
+                    : kind == K_RT_COPY ? (len != 4 || !o[0] || !o[1] || o[0] == o[1])
+                    : kind == K_RT_SIZE ? (len != 4 || !o[0] || !o[1] || o[2] % 4 || o[2] + 4 > ((id<MTLBuffer>)OBJ(o[1])).length)
+                    : kind == K_COPY ? (len != 6)
+                    : kind == K_BARRIER ? (len != 1 && len != 2)
+                    : kind == K_RT_DECODE ? (len != 10 || o[0] > 4 || !o[1] || !o[3])
+                    : (len != 7 + RT_GEOMETRY_WORDS || !o[0])) { ok = 0; break; }
+                if (!m3rt_cb) {
+                    M4_FLUSH_MID_CB(0);
+                    if (!ok) break;
+                    // Its own pool: the submission's pool drains only when the submission ends, and a queue makes no
+                    // new command buffer while its most (256 here) are alive, done or not: a submission of that many
+                    // runs (a world load) would wait in commandBuffer for ever, with the GPU idle.
+                    @autoreleasepool { m3rt_cb = [(mtl4_rt_m3_queue ?: queue) commandBuffer]; }
+                    if (!m3rt_cb || !mtl4_rt_m3_ev || !mtl4_rt_m3_fence) { m3rt_cb = nil; ok = 0; break; }
+                    // After all the Metal 4 queue has been given so far (M4_FLUSH_MID_CB just committed it).
+                    u64 _sv = atomic_fetch_add(&mtl4_rt_m3_val, 1) + 1;
+                    [q4 signalEvent:mtl4_rt_m3_ev value:_sv];
+                    [m3rt_cb encodeWaitForEvent:mtl4_rt_m3_ev value:_sv];
+                    m3rt_used = 0; m3rt_fenced = 0;
+                    m3rt_t0 = now_ns(); m3rt_sub_runs++;
+                    u64 _rn = atomic_fetch_add(&mtl4_rt_m3_runs, 1);
+                    if (_rn < 3 || _rn % 20000 == 0) fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3: %llu runs of structure commands on the Metal 3 queue\n", _rn + 1);
+                }
+                if (M4_IS_RT_OP(kind) && cur_trail) cur_trail->rt_ops++;
+                m3rt_sub_cmds++;
+                {
+                    int ki = kind == K_BUILD_BOTTOM ? ((o[1] & 0x100) ? 1 : 0) : kind == K_BUILD_TOP ? ((o[1] & 0x100) ? 3 : 2)
+                        : kind == K_RT_COPY ? 4 : (kind == K_RT_DECODE || kind == K_RT_POSITIONS) ? 5 : -1;
+                    if (ki >= 0) atomic_fetch_add_explicit(&mtl4_rt_m3_k[ki], 1, memory_order_relaxed);
+                }
+                if (m3rt_sub_said < 4 && now_ns() - m3rt_sub_t0 > 2000000000ull * (m3rt_sub_said + 1)) {
+                    // (A submission that never ends says where it is: a world load showed a 25 s one before a crash.)
+                    m3rt_sub_said++;
+                    fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3: a submission still encoding after %.1f s: run %llu, %llu structure commands, %.1f ms in them, word %llu of %llu, kind %llu\n",
+                            (now_ns() - m3rt_sub_t0) / 1e9, m3rt_sub_runs, m3rt_sub_cmds, (m3rt_sub_ns + now_ns() - m3rt_t0) / 1e6,
+                            (unsigned long long)at, (unsigned long long)a->words, (unsigned long long)kind);
+                }
+                // Encoders of a run follow each other through one fence (the resources are untracked); an encoder
+                // serves one kind of command: structures (1), the passes (2, compute) or the copies (3, blit).
+                int want = (kind == K_RT_DECODE || kind == K_RT_POSITIONS) ? 2 : kind == K_COPY ? 3 : kind == K_BARRIER ? 0 : 1;
+                u64 rt_at = 0;
+                if (kind == K_BUILD_BOTTOM || kind == K_BUILD_TOP) {
+                    // Each build its own scratch range; past the buffer's end the encoder ends (the fence) and starts at 0 again.
+                    u64 rt_need = (o[2] + 255ull) & ~255ull;
+                    if (rt_scratch_used + m3rt_used + rt_need > rt_scratch.length) { M4_RT_M3_ENC_END(); m3rt_used = 0; }
+                    rt_at = rt_scratch_used + m3rt_used;
+                    m3rt_used += rt_need;
+                }
+                if (want && m3rt_kind != want) {
+                    M4_RT_M3_ENC_END();
+                    if (want == 1) m3rt_enc = [m3rt_cb accelerationStructureCommandEncoder];
+                    else if (want == 2) m3rt_enc = [m3rt_cb computeCommandEncoder];
+                    else m3rt_enc = [m3rt_cb blitCommandEncoder];
+                    if (!m3rt_enc) { ok = 0; break; }
+                    atomic_fetch_add_explicit(&mtl4_rt_m3_encs, 1, memory_order_relaxed);
+                    if (m3rt_fenced) [m3rt_enc waitForFence:mtl4_rt_m3_fence];
+                    m3rt_kind = want;
+                }
+                if (want == 2 && m3rt_cmp_dirty) {
+                    int need = 1;
+                    if (mtl4_rt_m3_lean_on() && (kind == K_RT_DECODE || kind == K_RT_POSITIONS)) {
+                        // The buffers this pass reads, and the range it writes (as the checks below size them).
+                        const void *rd[3] = { 0, 0, 0 }; const void *wo = 0; u64 wlo = 0, whi = ~0ull;
+                        if (kind == K_RT_DECODE) {
+                            u64 dt = (o[0] == 0 || o[0] == 2) ? (o[5] + 1) / 2 : o[5];
+                            rd[0] = (__bridge const void *)OBJ(o[1]); wo = (__bridge const void *)OBJ(o[3]); wlo = o[4]; whi = o[4] + 12 * dt;
+                        } else {
+                            const u64 *g = o + 6;
+                            rd[0] = g[0] ? (__bridge const void *)OBJ(g[0]) : 0;
+                            rd[1] = (g[6] && g[4]) ? (__bridge const void *)OBJ(g[4]) : 0;
+                            rd[2] = g[9] ? (__bridge const void *)OBJ(g[9]) : 0;
+                            wo = (__bridge const void *)OBJ(o[0]); wlo = o[1]; whi = o[1] + o[2] + 36 * (o[3] + g[7]);
+                        }
+                        need = m3rt_w_n >= 16;
+                        for (int i = 0; i < m3rt_w_n && !need; i++) {
+                            if (m3rt_w_obj[i] == rd[0] || m3rt_w_obj[i] == rd[1] || m3rt_w_obj[i] == rd[2]) need = 1;
+                            else if (m3rt_w_obj[i] == wo && wlo < m3rt_w_hi[i] && m3rt_w_lo[i] < whi) need = 1;
+                        }
+                        if (need) m3rt_w_n = 0;
+                        else atomic_fetch_add_explicit(&mtl4_rt_m3_k[6], 1, memory_order_relaxed);
+                        m3rt_w_obj[m3rt_w_n] = wo; m3rt_w_lo[m3rt_w_n] = wlo; m3rt_w_hi[m3rt_w_n] = whi; m3rt_w_n++;
+                    }
+                    if (need) [(id<MTLComputeCommandEncoder>)m3rt_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                } else if (want == 2 && mtl4_rt_m3_lean_on() && (kind == K_RT_DECODE || kind == K_RT_POSITIONS)) {
+                    m3rt_w_n = 0;       // the encoder's first pass: what it writes is the first entry
+                    const void *wo = (__bridge const void *)OBJ(kind == K_RT_DECODE ? o[3] : o[0]);
+                    u64 wlo = kind == K_RT_DECODE ? o[4] : o[1];
+                    u64 whi = kind == K_RT_DECODE ? o[4] + 12 * ((o[0] == 0 || o[0] == 2) ? (o[5] + 1) / 2 : o[5]) : o[1] + o[2] + 36 * (o[3] + o[6 + 7]);
+                    m3rt_w_obj[0] = wo; m3rt_w_lo[0] = wlo; m3rt_w_hi[0] = whi; m3rt_w_n = 1;
+                }
+                id<MTLAccelerationStructureCommandEncoder> m3rt_acc = want == 1 ? m3rt_enc : nil;
+                if (kind == K_BUILD_BOTTOM) {
+                    if (o[1] & 0x100)
+                        [m3rt_acc refitAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4])
+                            destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at
+                            options:MTLAccelerationStructureRefitOptionVertexData];
+                    else
+                        [m3rt_acc buildAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4])
+                            scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                } else if (kind == K_BUILD_TOP) {
+                    if (o[1] & 0x100)
+                        [m3rt_acc refitAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff)
+                            destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                    else
+                        [m3rt_acc buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1])
+                            scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                } else if (kind == K_RT_COPY) {
+                    if (o[2]) [m3rt_acc copyAndCompactAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
+                    else [m3rt_acc copyAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
+                } else if (kind == K_RT_SIZE) {
+                    [m3rt_acc writeCompactedAccelerationStructureSize:OBJ(o[0]) toBuffer:OBJ(o[1]) offset:o[2] sizeDataType:MTLDataTypeUInt];
+                } else if (kind == K_COPY) {
+                    // (Copies in one blit encoder run in order, as the Metal 3 submit's blit encoder runs them.)
+                    if (o[4]) [(id<MTLBlitCommandEncoder>)m3rt_enc copyFromBuffer:OBJ(o[0]) sourceOffset:(NSUInteger)o[1]
+                                                          toBuffer:OBJ(o[2]) destinationOffset:(NSUInteger)o[3] size:(NSUInteger)o[4]];
+                } else if (kind == K_RT_DECODE) {
+                    // As the Metal 3 submit's K_RT_DECODE (bridge-submit.h), each pass after a barrier.
+                    id<MTLComputePipelineState> dp = rt_decode_pipeline(o[0]);
+                    __unsafe_unretained id<MTLBuffer> dsrc = OBJ(o[1]), dout = OBJ(o[3]);
+                    u64 dthreads = (o[0] == 0 || o[0] == 2) ? (o[5] + 1) / 2 : o[5];
+                    id<MTLBuffer> rdiag = rt_diag_buffer();
+                    if (!rdiag) { ok = 0; break; }
+                    u64 dat = o[2] & ~15ull;
+                    if (o[2] >= dsrc.length || o[4] % 4 || o[4] + 12 * dthreads > dout.length || o[5] > 0xffffffffull) { ok = 0; break; }
+                    if (dp && dthreads) {
+                        u64 dlimit = (o[8] && o[1] == o[8]) ? 0 : (dsrc.length - dat) / 4;
+                        if (!dlimit) {
+                            u64 rk = atomic_fetch_add(&rt_emptied, 1);
+                            if (rk < 20 || rk % 1000 == 0)
+                                fprintf(stderr, "hayt_metal: a decode pass's title memory is no longer mapped: decoded as zeros (%llu so far)\n", rk + 1);
+                        }
+                        struct rt_decode_args da = { (uint32_t)o[5], (uint32_t)o[6], (uint32_t)(o[2] & 15),
+                                                     (uint32_t)(dlimit > 0x3fffffffull ? 0x3fffffffull : dlimit), (uint32_t)o[7] };
+                        id<MTLComputeCommandEncoder> ce = m3rt_enc;
+                        [ce setComputePipelineState:dp];
+                        [ce setBuffer:dsrc offset:dat atIndex:0];
+                        [ce setBuffer:dout offset:o[4] atIndex:1];
+                        [ce setBytes:&da length:sizeof da atIndex:2];
+                        [ce setBuffer:rdiag offset:0 atIndex:3];
+                        [ce dispatchThreadgroups:MTLSizeMake((dthreads + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        m3rt_cmp_dirty = 1;
+                    }
+                } else if (kind == K_RT_POSITIONS) {
+                    // As the Metal 3 submit's K_RT_POSITIONS (the plain kernel), each pass after a barrier.
+                    const u64 *g = o + 6;
+                    id<MTLComputePipelineState> pp = rt_positions_pipeline();
+                    u64 ptriangles = g[7];
+                    if (pp && ptriangles && g[0] && o[4]) {
+                        __unsafe_unretained id<MTLBuffer> pvb = OBJ(g[0]), pib = (g[6] && g[4]) ? OBJ(g[4]) : nil, ppool = OBJ(o[0]);
+                        if (o[1] % 16 || o[2] % 4 || o[1] + o[2] + 36 * (o[3] + ptriangles) > ppool.length || g[1] >= pvb.length || (pib && g[5] >= pib.length)) { ok = 0; break; }
+                        int pgone = o[5] && (g[0] == o[5] || (pib && g[4] == o[5]));
+                        u64 pvat = g[1] & ~15ull, piat = g[5] & ~15ull;
+                        u64 pvlimit = pgone ? 0 : (pvb.length - pvat) / 4, pilimit = (pgone || !pib) ? 0 : (pib.length - piat) / 4;
+                        struct rt_positions_args pa = { (uint32_t)ptriangles, (uint32_t)o[3], (uint32_t)o[2], (uint32_t)g[3], (uint32_t)g[2], (uint32_t)o[4],
+                            (uint32_t)(g[1] & 15), (uint32_t)(pvlimit > 0x3fffffffull ? 0x3fffffffull : pvlimit), g[6] == 0 ? 0u : (g[6] == 2 ? 4u : 2u),
+                            (uint32_t)(g[5] & 15), (uint32_t)(pilimit > 0x3fffffffull ? 0x3fffffffull : pilimit), g[9] != 0 };
+                        id<MTLBuffer> rdiag = rt_diag_buffer();
+                        if (!rdiag) { ok = 0; break; }
+                        id<MTLComputeCommandEncoder> ce = m3rt_enc;
+                        [ce setComputePipelineState:pp];
+                        [ce setBuffer:pvb offset:pvat atIndex:0];
+                        [ce setBuffer:pib ? pib : pvb offset:pib ? piat : pvat atIndex:1];
+                        [ce setBuffer:g[9] ? OBJ(g[9]) : pvb offset:g[9] ? g[10] : pvat atIndex:2];
+                        [ce setBuffer:ppool offset:o[1] atIndex:3];
+                        [ce setBytes:&pa length:sizeof pa atIndex:4];
+                        [ce setBuffer:rdiag offset:0 atIndex:5];
+                        [ce dispatchThreadgroups:MTLSizeMake((ptriangles + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        m3rt_cmp_dirty = 1;
+                    }
+                }
+                // (K_BARRIER: the encoders of a run are ordered already, and passes have a barrier between them.)
+                at += len;
+                continue;
+            }
             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
             if (kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) {
@@ -4130,6 +4392,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             at += len;
         }
 
+        // HAYT_MTL4_RT_M3: a run at the end, or cut short by an error, is committed all the same: the queue waits for it.
+        M4_RT_M3_END();
+        if (m3rt_sub_runs && (m3rt_sub_ns > 250000000ull || m3rt_sub_runs > 128))
+            fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3: a submission with %llu runs of %llu commands: %.1f ms encoding them, %.1f ms in the submission so far\n",
+                    m3rt_sub_runs, m3rt_sub_cmds, m3rt_sub_ns / 1e6, (now_ns() - m3rt_sub_t0) / 1e6);
+
         int stamped_mark = 0;
         if (ok && mtl4_gpu_trail_on() && mtl4_mark_buf && mtl4_mark_src) {
             u64 mark_val = last_serial + 1;
@@ -4254,6 +4522,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_GT_OWNED
 #undef M4_MESH_DIRTY_WAR
 #undef M4_FLUSH_MID_CB
+#undef M4_IS_RT_OP
+#undef M4_RT_M3_END
+#undef M4_RT_M3_ENC_END
 }
 
 static NTSTATUS submit_mtl4(struct submit_args *a)
