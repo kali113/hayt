@@ -403,8 +403,40 @@ const AIR_BOUNDS_DEFAULT_HASHES: [&str; 4] = [
     "99c77b686a2d332c",
 ];
 
+/// Thirteen programs that draw particle effects (two vertex, eleven pixel) and read past the end
+/// of a view: without the checks, passes in one mission took several times as long and the title
+/// then ended with an access violation. Kept as the [`air_bounds_mark`] of their hash.
+const AIR_BOUNDS_DEFAULT_MARKS: [u32; 13] = [
+    0xE82E_DDC3,
+    0x237F_3703,
+    0x99FF_82EB,
+    0x84FA_D243,
+    0xCC5F_0CD3,
+    0x8FA5_BDF4,
+    0xDF1D_BB5C,
+    0x2906_3524,
+    0x9972_082B,
+    0x0E6F_E4A1,
+    0xCF8B_D98A,
+    0x0C50_9277,
+    0x4289_C8D5,
+];
+
+/// FNV-1a over the 16 lowercase hex digits of a program's hash.
+fn air_bounds_mark(hash: &str) -> u32 {
+    hash.bytes().fold(0x811C_9DC5, |sum, b| {
+        (sum ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Whether `raw` leaves the built-in list on (unset, empty or `"1"`).
+fn air_bounds_built_in(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), None | Some("" | "1"))
+}
+
 /// Parses `HAYT_AIR_BOUNDS_FOR`:
-/// - Unset or `"1"` -> [`AIR_BOUNDS_DEFAULT_HASHES`].
+/// - Unset or `"1"` -> [`AIR_BOUNDS_DEFAULT_HASHES`] (and [`AIR_BOUNDS_DEFAULT_MARKS`],
+///   which [`air_bounds_for`] looks up).
 /// - `"0"` / `"off"` / `"false"` -> empty set.
 /// - Otherwise comma-separated lowercase 16-hex shader container hashes.
 pub(crate) fn parse_air_bounds_for(raw: Option<&str>) -> std::collections::HashSet<String> {
@@ -431,17 +463,19 @@ pub(crate) fn parse_air_bounds_for(raw: Option<&str>) -> std::collections::HashS
 /// Whether the shader with 16-hex BLAKE3 prefix `hash` enables selective Direct-AIR
 /// buffer bounds checks (`HAYT_AIR_BOUNDS_FOR`, default `"1"`).
 pub(crate) fn air_bounds_for(hash: &str) -> bool {
-    static SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    let set = SET.get_or_init(|| {
+    static SET: OnceLock<(std::collections::HashSet<String>, bool)> = OnceLock::new();
+    let (set, built_in) = SET.get_or_init(|| {
         let raw = std::env::var("HAYT_AIR_BOUNDS_FOR").ok();
         let parsed = parse_air_bounds_for(raw.as_deref());
+        let built_in = air_bounds_built_in(raw.as_deref());
         tracing::info!(
-            count = parsed.len(),
+            count = parsed.len() + if built_in { AIR_BOUNDS_DEFAULT_MARKS.len() } else { 0 },
             "HAYT_AIR_BOUNDS_FOR: selective Direct-AIR buffer bounds checks"
         );
-        parsed
+        (parsed, built_in)
     });
     set.contains(&hash.to_ascii_lowercase())
+        || (*built_in && AIR_BOUNDS_DEFAULT_MARKS.contains(&air_bounds_mark(hash)))
 }
 
 /// Whether Direct-AIR uses native hardware 64-bit typed texture `umax`/`umin`
@@ -3013,5 +3047,27 @@ mod metal_rt_tests {
         assert!(custom.contains("24da8a76ee9d2bda"));
         assert!(custom.contains("0123456789abcdef"));
         assert!(!custom.contains("655606bde02cfb00"));
+    }
+
+    #[test]
+    fn air_bounds_marks_are_fnv_1a_distinct_and_only_built_in() {
+        use super::{AIR_BOUNDS_DEFAULT_HASHES, AIR_BOUNDS_DEFAULT_MARKS, air_bounds_mark};
+        // Published test values of FNV-1a.
+        assert_eq!(
+            ["", "a", "foobar"].map(air_bounds_mark),
+            [0x811C_9DC5, 0xE40C_292C, 0xBF9C_F968]
+        );
+        assert_eq!(air_bounds_mark("24DA8A76EE9D2BDA"), air_bounds_mark("24da8a76ee9d2bda"));
+        let all: std::collections::HashSet<u32> = AIR_BOUNDS_DEFAULT_MARKS
+            .into_iter()
+            .chain(AIR_BOUNDS_DEFAULT_HASHES.map(air_bounds_mark))
+            .collect();
+        assert_eq!(all.len(), 17);
+        for on in [None, Some(""), Some(" 1 ")] {
+            assert!(super::air_bounds_built_in(on));
+        }
+        for off in [Some("0"), Some("off"), Some("24da8a76ee9d2bda")] {
+            assert!(!super::air_bounds_built_in(off));
+        }
     }
 }
