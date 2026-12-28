@@ -2077,6 +2077,18 @@ enum SlotAction {
     XInput(Option<(PadState, u32)>),
 }
 
+/// How long the XInput poller rests when no pad is connected or polling is paused (always on in this A/B branch).
+#[cfg(any(windows, test))]
+const PAD_REST: Duration = Duration::from_millis(50);
+#[cfg(any(windows, test))]
+const PAUSED_LONG: Duration = Duration::from_secs(2);
+
+#[cfg(any(windows, test))]
+fn poller_sleep(poll: Duration, paused: Option<Duration>, all_empty: bool) -> Duration {
+    let idle = paused.map_or(all_empty, |paused| paused >= PAUSED_LONG);
+    if idle { PAD_REST.max(poll) } else { poll }
+}
+
 #[cfg(any(windows, test))]
 struct AsyncXInput {
     shared: std::sync::Arc<XInputShared>,
@@ -2110,6 +2122,7 @@ impl AsyncXInput {
         let poller_running = match spawn_poller(Box::new(move || {
             let mut empty_until: [Option<Instant>; PADS] = [None; PADS];
             let mut generation = 0;
+            let mut paused: Option<Instant> = None;
             loop {
                 #[cfg(test)]
                 if poll_shared.is_shutdown() {
@@ -2121,9 +2134,11 @@ impl AsyncXInput {
                     generation = current;
                 }
                 if !poll_shared.may_ask() {
-                    std::thread::sleep(poll_interval);
+                    let since = paused.get_or_insert_with(Instant::now).elapsed();
+                    std::thread::sleep(poller_sleep(poll_interval, Some(since), false));
                     continue;
                 }
+                paused = None;
                 let now = Instant::now();
                 let mut snap: [PolledSlot; PADS] = [None; PADS];
                 let mut updated = [false; PADS];
@@ -2153,7 +2168,8 @@ impl AsyncXInput {
                 if updated.iter().any(|&u| u) {
                     poll_shared.update_slots(generation, &snap, &updated);
                 }
-                std::thread::sleep(poll_interval);
+                let all_empty = empty_until.iter().all(Option::is_some);
+                std::thread::sleep(poller_sleep(poll_interval, None, all_empty));
             }
         })) {
             Ok(_handle) => {
