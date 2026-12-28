@@ -324,7 +324,7 @@ pub fn halves_order() -> bool {
 
 /// Whether programs run in either of those ways here: asked for, on a host
 /// of 32-lane waves (elsewhere the settings change no translation).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn halves_local_here() -> bool {
     (halves_local() || halves_shared_lds()) && host_wave32()
 }
