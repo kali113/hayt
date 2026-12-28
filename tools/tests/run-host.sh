@@ -137,7 +137,8 @@ for test_script in \
     tools/tests/tile-kinds.sh \
     tools/tests/metal-occlusion.sh \
     tools/tests/character-graph.sh \
-    tools/tests/direct-textures.sh
+    tools/tests/direct-textures.sh \
+    tools/tests/barrier-chains.sh
 do
     step "$test_script"
     sh "$test_script"

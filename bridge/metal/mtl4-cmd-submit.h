@@ -19,6 +19,8 @@
 #define M4_CE_ALL3 (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
+#include "barrier-chains.h"
+
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
     id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs) API_AVAILABLE(macos(26.0))
@@ -297,6 +299,7 @@ static int mtl4_shadow_encode(
     *ce4_io = ce4;
     if (!ce4) return 0;
     [ce4 waitForFence:mtl4_fence beforeEncoderStages:ce_all];
+    barrier_chains_reset();
     [ce4 setArgumentTable:at_c];
     [ce4 setComputePipelineState:original];
     [ce4 dispatchThreadgroupsWithIndirectBuffer:route.gpuAddress
@@ -701,6 +704,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         } else { gt_cur = NULL; } \
         ce4 = [cb4 computeCommandEncoder]; \
         if (!ce4) { ok = 0; break; } \
+        barrier_chains_reset(); \
         [ce4 setArgumentTable:at_c]; \
         [ce4 waitForFence:mtl4_fence beforeEncoderStages:M4_CE_ALL3]; \
         if (mtl4_rfence_armed) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
@@ -1005,6 +1009,19 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     mtl4_need_queue_bar = 1;
                     break;
+                }
+                if (len == 2 && (bflags & (1ULL << 10))) {
+                    // Read-to-read tracking record from list/metal.rs: it never needs a barrier
+                    // of its own. barrier_chains() updates the chain state and returns only the
+                    // stages a barrier must wait for (bits 0..3, bit 8 for visibility), or 0
+                    // when the transition is pure read-to-read and nothing is added: then no
+                    // barrier is inserted. Outside an open compute encoder there is no chain.
+                    if (!ce4) break;
+                    u64 need = barrier_chains(bflags);
+                    if (!need) break;
+                    bflags = need;
+                } else if (ce4) {
+                    bflags = barrier_chains(bflags);
                 }
                 MTLStages b_ce = 0, a_ce = 0;
                 if (bflags & 1ULL) b_ce |= MTLStageDispatch;

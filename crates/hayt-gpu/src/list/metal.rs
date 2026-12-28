@@ -4111,6 +4111,9 @@ const SCOPE_ACCEL: u64 = 4;
 const SCOPE_RENDER: u64 = 8;
 const SCOPE_ALL: u64 = SCOPE_DISPATCH | SCOPE_BLIT | SCOPE_ACCEL | SCOPE_RENDER;
 const SCOPE_VIS_DEVICE: u64 = 1 << 8;
+/// Read-to-read tracking record for `bridge/metal/barrier-chains.h`.
+/// Uses bit 10 because bit 9 is reserved for `MTL4VisibilityOptionResourceAlias`.
+const SCOPE_CHAINED: u64 = 1 << 10;
 
 #[cfg(windows)]
 const _: () = {
@@ -4490,6 +4493,35 @@ unsafe fn group_twins(groups: &[BarrierGroup]) -> Vec<(Arc<MetalTexture>, bool)>
 /// descriptors of its tables, none of them in the memory the barrier names, is recorded ahead of it. Any other
 /// command, and a dispatch of a program that reads title memory at addresses it computes or indexes the heap
 /// itself, leaves the barrier before it, as without the switch.
+/// Scopes of read-to-read transitions in `groups` that move a resource to new
+/// stages (split into non-render-before and render-before so they never merge
+/// into a render-to-render barrier).
+///
+/// # Safety
+/// As `group_texture_events`, for validated `groups`.
+#[cfg(any(windows, test))]
+unsafe fn group_chains(groups: &[BarrierGroup]) -> [u64; 2] {
+    let mut scopes = [0; 2];
+    for g in groups {
+        let len = if g.kind == GROUP_TEXTURE { TEXTURE_RECORD.0 } else { BUFFER_RECORD.0 };
+        for i in 0..g.count as usize {
+            // SAFETY: each record begins with sync_before, sync_after, access_before, access_after.
+            let [sb, sa, ab, aa] = unsafe { g.records.add(i * len).cast::<[u32; 4]>().read_unaligned() };
+            if sb == BARRIER_SYNC_NONE || sa == BARRIER_SYNC_NONE || sa == BARRIER_SYNC_SPLIT {
+                continue;
+            }
+            if access_is_pure_read(ab) && access_is_pure_read(aa) {
+                let before = record_scope(sb, ab);
+                let new = record_scope(sa, aa) & !before;
+                if new != 0 {
+                    scopes[usize::from(before & SCOPE_RENDER != 0)] |= before | (new << 4);
+                }
+            }
+        }
+    }
+    scopes
+}
+
 fn barrier_reach() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4690,6 +4722,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
             GROUP_COUNTS[3].fetch_add(records[1], Ordering::Relaxed);
             let twinned = !twins.is_empty();
+            if barrier_groups_scoped() {
+                // SAFETY: as above.
+                for chained in unsafe { group_chains(groups) } {
+                    if chained != 0 {
+                        with_state(this, |r| r.current.stream.barrier_chained(chained | SCOPE_CHAINED));
+                    }
+                }
+            }
             if !need_barrier && !twinned && barrier_groups_filter() {
                 GROUP_COUNTS[4].fetch_add(1, Ordering::Relaxed);
                 // Even when the GPU barrier is a no-op (e.g. SyncBefore=NONE layout transition

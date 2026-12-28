@@ -619,7 +619,8 @@ impl Stream {
     /// bits 0..3 = before stages (1=dispatch, 2=blit, 4=accel, 8=render),
     /// bits 4..7 = after stages, bit 8 = device cache visibility (1=Device, 0=None),
     /// bit 9 = resource-alias cache visibility (1=ResourceAlias, 0=None; flushes
-    /// across aliased GPU VAs on canonical span transitions).
+    /// across aliased GPU VAs on canonical span transitions),
+    /// bit 10 = chained read-to-read tracking scope (`barrier-chains.h`).
     #[track_caller]
     pub(crate) fn barrier_scoped(&mut self, flags: u64) {
         if !self.last_barrier {
@@ -712,6 +713,18 @@ impl Stream {
             1
         } else {
             5
+        }
+    }
+
+    /// A read-to-read tracking record (bit 10): it is recorded before a held barrier (which is taken
+    /// out and held again after it), so a filtered no-op group never pins a held barrier (`barrier_reach`).
+    pub(crate) fn barrier_chained(&mut self, flags: u64) {
+        match self.take_held_barrier() {
+            Some(held) => {
+                self.barrier_scoped(flags);
+                self.barrier_held(held);
+            }
+            None => self.barrier_scoped(flags),
         }
     }
 

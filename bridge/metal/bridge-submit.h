@@ -689,6 +689,9 @@ static NTSTATUS submit(void *p)
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 break;
             case K_BARRIER:
+                // Bit 10 (SCOPE_CHAINED): a read-to-read tracking record emitted for the
+                // Metal 4 barrier chains; it never requests a barrier here.
+                if (len == 2 && (o[0] & (1ULL << 10))) break;
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
