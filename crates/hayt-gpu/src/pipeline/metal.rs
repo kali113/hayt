@@ -31,10 +31,8 @@ use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::metal::stream::GeometrySizes;
-#[cfg(target_os = "macos")]
-use crate::metal::GeometrySizes;
 use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
 
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,

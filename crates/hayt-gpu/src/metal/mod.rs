@@ -66,8 +66,6 @@ pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
 pub(crate) use bridge::{DepthArgs, VertexInput, blend_word};
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use stream::{Handle, Stream};
-#[cfg(target_os = "macos")]
-pub(crate) type GeometrySizes = [u64; 3];
 
 thread_local! {
     /// Within [`only_cached`]: pipelines take their programs from the IR
