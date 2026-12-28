@@ -22,6 +22,8 @@ mod fence_sleep;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod job_batches;
 mod mods;
 // The title's mip streaming replaced whole (`HAYT_MIPS_ON_CARD`).
 #[cfg(windows)]

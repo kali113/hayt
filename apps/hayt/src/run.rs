@@ -943,6 +943,9 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::wakes::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on 4× job-batch pool headroom for this A/B branch.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::job_batches::install(image.base()) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
