@@ -62,6 +62,9 @@ enum Cmd {
         /// Optional arguments (u64) passed to the export.
         #[arg(long)]
         arg: Vec<u64>,
+        /// Optional directory of side-by-side DLLs to lift and link in-process.
+        #[arg(long)]
+        dll_dir: Option<PathBuf>,
         /// Working directory for translated C units and compiled dylib.
         #[arg(long)]
         work_dir: Option<PathBuf>,
@@ -171,10 +174,18 @@ fn main() -> Result<()> {
             pe,
             export,
             arg,
+            dll_dir,
             work_dir,
             log: _,
             quiet,
-        } => cmd_run(&pe, export.as_deref(), &arg, work_dir.as_deref(), quiet),
+        } => cmd_run(
+            &pe,
+            export.as_deref(),
+            &arg,
+            dll_dir.as_deref(),
+            work_dir.as_deref(),
+            quiet,
+        ),
         Cmd::ProofB => cmd_proof_b(),
         Cmd::ProofBDraw { out } => cmd_proof_b_draw(&out),
         Cmd::ProofB2 => cmd_proof_b2(),
@@ -658,6 +669,7 @@ fn cmd_run(
     pe_path: &Path,
     export: Option<&str>,
     args: &[u64],
+    dll_dir: Option<&Path>,
     work_dir: Option<&Path>,
     quiet: bool,
 ) -> Result<()> {
@@ -696,13 +708,44 @@ fn cmd_run(
         }
     }
     c_files.sort();
-    let dylib = compile_recompiled_unit(&work, &c_files)?;
-
     let imports = native_imports();
 
     // Bind fallback so any unresolved indirect/import call stops with its name.
-    let mut host = hayt_rt::Host::load(&dylib, &pe_bytes, &imports)
-        .context("loading translated guest.dylib via hayt-rt")?;
+    let mut host = if let Some(ddir) = dll_dir {
+        let rt_dylib = dll_loader::compile_multi_runtime(&work)?;
+        let main_unit = dll_loader::compile_unit_dylib(&work)?;
+        let idx = dll_loader::DllExportIndex::scan_dir(ddir)?;
+        let mut needed: Vec<String> = Vec::new();
+        for m in img.info.imports.iter().chain(img.info.delay_imports.iter()) {
+            let key = m.dll.to_ascii_lowercase();
+            if idx.dll_paths.contains_key(&key) && !needed.contains(&key) {
+                needed.push(key);
+            }
+        }
+        let mut extra = Vec::new();
+        for key in needed {
+            let dll_path = &idx.dll_paths[&key];
+            let dll_bytes = std::fs::read(dll_path)?;
+            let dll_img = hayt_recomp::Image::parse(&dll_bytes)?;
+            let dll_work = work.join(format!("dll_{}", key.replace('.', "_")));
+            std::fs::create_dir_all(&dll_work)?;
+            let (df, dl, ds, du) = hayt_recomp::lift_image_split(&dll_img, &dll_work, 64, &[])?;
+            if !quiet {
+                eprintln!(
+                    "hayt-native: lifted side-by-side DLL {key} ({dl}/{df}, {} stubs, {du} units)",
+                    ds.len()
+                );
+            }
+            let unit_dylib = dll_loader::compile_unit_dylib(&dll_work)?;
+            extra.push((key, dll_bytes, unit_dylib));
+        }
+        hayt_rt::Host::load_multi(&rt_dylib, &pe_bytes, &main_unit, &extra, &imports)
+            .context("loading multi-image executable + side-by-side DLLs")?
+    } else {
+        let dylib = compile_recompiled_unit(&work, &c_files)?;
+        hayt_rt::Host::load(&dylib, &pe_bytes, &imports)
+            .context("loading translated guest.dylib via hayt-rt")?
+    };
     host.init_thread();
     host.set_fallback(missing_import_trap_extern);
 
@@ -733,6 +776,7 @@ fn cmd_run(
     _pe_path: &Path,
     _export: Option<&str>,
     _args: &[u64],
+    _dll_dir: Option<&Path>,
     _work_dir: Option<&Path>,
     _quiet: bool,
 ) -> Result<()> {

@@ -117,3 +117,75 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
     }
     Ok((n_funcs, n_lifted, stubs.len(), n_units, dylib))
 }
+
+/// Compiles `work/rt_host.c` with `-DRT_MULTI` into `work/rt_host.dylib`.
+#[cfg(target_os = "macos")]
+pub fn compile_multi_runtime(work: &Path) -> Result<PathBuf> {
+    let out = work.join("rt_host.dylib");
+    let status = Command::new("/usr/bin/clang")
+        .args([
+            "-arch",
+            "arm64",
+            "-shared",
+            "-O2",
+            "-fPIC",
+            "-DRT_MULTI",
+            "-I",
+        ])
+        .arg(work)
+        .arg(work.join("rt_host.c"))
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .context("compiling multi-image rt_host.dylib")?;
+    if !status.success() {
+        bail!("clang failed compiling rt_host.dylib: {status}");
+    }
+    Ok(out)
+}
+
+/// Compiles all unit sources (`tu_*.c`, `table.c`, `rt_unit.c`) into `work/unit.dylib`
+/// (linked against `rt_host.dylib` symbols via `-undefined dynamic_lookup`).
+#[cfg(target_os = "macos")]
+pub fn compile_unit_dylib(work: &Path) -> Result<PathBuf> {
+    let mut srcs = Vec::new();
+    for entry in std::fs::read_dir(work)? {
+        let p = entry?.path();
+        if p.extension().is_some_and(|e| e == "c")
+            && p.file_name().and_then(|n| n.to_str()) != Some("rt_host.c")
+        {
+            srcs.push(p);
+        }
+    }
+    srcs.sort();
+    let out = work.join("unit.dylib");
+    let mut cmd = Command::new("/usr/bin/clang");
+    cmd.args([
+        "-arch",
+        "arm64",
+        "-shared",
+        "-O2",
+        "-fPIC",
+        "-undefined",
+        "dynamic_lookup",
+        "-Wno-unused-label",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-parentheses-equality",
+        "-Wno-incompatible-pointer-types",
+        "-I",
+    ])
+    .arg(work)
+    .arg("-o")
+    .arg(&out);
+    for s in &srcs {
+        cmd.arg(s);
+    }
+    let status = cmd
+        .status()
+        .context("compiling lifted unit.dylib")?;
+    if !status.success() {
+        bail!("clang failed compiling unit.dylib in {}: {status}", work.display());
+    }
+    Ok(out)
+}

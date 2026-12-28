@@ -611,7 +611,158 @@ pub fn current_import() -> Option<String> {
     })
 }
 
+/// Maps a PE32+ image into 16 KiB-aligned memory and applies DIR64 relocations.
+fn map_pe(pe: &[u8]) -> Result<(Image<'_>, *mut u8, usize)> {
+    let image = Image::parse(pe)?;
+    let size = (image.info.size_of_image as usize).next_multiple_of(0x4000);
+    // SAFETY: non-zero size, 16 KiB alignment (the arm64 page size).
+    let img = unsafe { alloc_zeroed(Layout::from_size_align(size, 0x4000)?) };
+    if img.is_null() {
+        bail!("cannot allocate {size} bytes for the image");
+    }
+    let hdr_len = image
+        .info
+        .sections
+        .iter()
+        .map(|s| s.rva as usize)
+        .min()
+        .unwrap_or(0)
+        .min(pe.len())
+        .min(size);
+    if hdr_len > 0 {
+        // SAFETY: headers sit at offset 0 and precede the first section.
+        unsafe { std::ptr::copy_nonoverlapping(pe.as_ptr(), img, hdr_len) };
+    }
+    for s in &image.info.sections {
+        let raw = pe
+            .get(s.file_offset as usize..(s.file_offset + s.file_size) as usize)
+            .context("section outside the file")?;
+        // SAFETY: the section lies inside size_of_image.
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), img.add(s.rva as usize), raw.len())
+        };
+    }
+    let delta = (img as u64).wrapping_sub(image.info.image_base);
+    for rva in image.dir64_relocs() {
+        // SAFETY: a relocation slot inside the image.
+        unsafe {
+            let p = img.add(rva as usize).cast::<u64>();
+            p.write_unaligned(p.read_unaligned().wrapping_add(delta));
+        }
+    }
+    Ok((image, img, size))
+}
+
 impl Host {
+    /// Loads a `-DRT_MULTI` runtime dylib, maps the main PE + its unit dylib, maps & attaches
+    /// any side-by-side DLLs, and resolves imports across attached DLL exports and host `imports`.
+    pub fn load_multi(
+        rt_dylib: &Path,
+        pe: &[u8],
+        main_unit: &Path,
+        extra_dlls: &[(String, Vec<u8>, std::path::PathBuf)],
+        imports: &[Import],
+    ) -> Result<Host> {
+        open(rt_dylib)?;
+        let rt = *RT.get().expect("just opened");
+        let (image, img, size) = map_pe(pe)?;
+        // SAFETY: img/size describe the mapping just made.
+        unsafe { attach_unit(main_unit, img, size)? };
+
+        let mut mapped_dlls: Vec<(String, Image, *mut u8, usize)> = Vec::new();
+        let mut dll_by_name: HashMap<(String, String), u64> = HashMap::new();
+        let mut dll_by_ord: HashMap<(String, u16), u64> = HashMap::new();
+        for (dll_name, dll_bytes, unit_path) in extra_dlls {
+            let (dimg, dptr, dsize) = map_pe(dll_bytes)?;
+            // SAFETY: dptr/dsize describe the mapping just made.
+            unsafe { attach_unit(unit_path, dptr, dsize)? };
+            let key = dll_name.to_ascii_lowercase();
+            for exp in &dimg.info.exports {
+                if let Some(rva) = exp.rva {
+                    let va = dptr as u64 + u64::from(rva);
+                    if let Some(n) = &exp.name {
+                        dll_by_name.insert((key.clone(), n.clone()), va);
+                    }
+                    dll_by_ord.insert((key.clone(), exp.ordinal), va);
+                }
+            }
+            mapped_dlls.push((key, dimg, dptr, dsize));
+        }
+
+        let by_name: HashMap<&str, &Import> = imports.iter().map(|i| (i.name, i)).collect();
+        let mut thunks: HashMap<String, u64> = HashMap::new();
+        let mut missing = Vec::new();
+
+        let mut bind_image = |im: &Image, base: *mut u8| -> Result<()> {
+            for m in &im.info.imports {
+                let dkey = m.dll.to_ascii_lowercase();
+                for e in &m.entries {
+                    let dll_target = match &e.symbol {
+                        hayt_pe::ImportSymbol::Name { name, .. } => {
+                            dll_by_name.get(&(dkey.clone(), name.clone())).copied()
+                        }
+                        hayt_pe::ImportSymbol::Ordinal(ord) => {
+                            dll_by_ord.get(&(dkey.clone(), *ord)).copied()
+                        }
+                    };
+                    let target = if let Some(va) = dll_target {
+                        va
+                    } else {
+                        let sym = match &e.symbol {
+                            hayt_pe::ImportSymbol::Name { name, .. } => name.as_str(),
+                            hayt_pe::ImportSymbol::Ordinal(ord) => match ordinal_name(&m.dll, *ord) {
+                                Some(n) => n,
+                                None => {
+                                    missing.push(format!("{}!{}", m.dll, e.symbol));
+                                    continue;
+                                }
+                            },
+                        };
+                        let Some(imp) = by_name.get(sym) else {
+                            missing.push(format!("{}!{sym}", m.dll));
+                            continue;
+                        };
+                        if let Some(&t) = thunks.get(sym) {
+                            t
+                        } else {
+                            let t = import_thunk(sym, imp.binding)?;
+                            thunks.insert(sym.to_string(), t);
+                            t
+                        }
+                    };
+                    // SAFETY: IAT slot lies inside the mapped image.
+                    unsafe {
+                        base.add(e.iat_slot_rva as usize)
+                            .cast::<u64>()
+                            .write_unaligned(target)
+                    };
+                }
+            }
+            Ok(())
+        };
+
+        bind_image(&image, img)?;
+        for (_, dimg, dptr, _) in &mapped_dlls {
+            bind_image(dimg, *dptr)?;
+        }
+        if !missing.is_empty() {
+            bail!("unbound imports: {}", missing.join(", "));
+        }
+        let exports = image
+            .info
+            .exports
+            .iter()
+            .filter_map(|e| Some((e.name.clone()?, e.rva?)))
+            .collect();
+        Ok(Host {
+            rt,
+            img,
+            size,
+            exports,
+            teb: std::ptr::null_mut(),
+        })
+    }
+
     /// Loads `dylib` (lifted units and runtime, built by the caller), maps `pe` into it and binds `imports`.
     /// Fails if the image imports something not in `imports`.
     pub fn load(dylib: &Path, pe: &[u8], imports: &[Import]) -> Result<Host> {
