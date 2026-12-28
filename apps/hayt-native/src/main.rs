@@ -21,6 +21,8 @@ mod crt_time;
 #[cfg(target_os = "macos")]
 mod group6_base;
 #[cfg(target_os = "macos")]
+mod group6_audio_misc;
+#[cfg(target_os = "macos")]
 mod libhttpclient;
 #[cfg(target_os = "macos")]
 mod msvcp_base;
@@ -517,6 +519,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(xmem::imports());
     imports.extend(group6_base::imports());
     imports.extend(libhttpclient::imports());
+    imports.extend(group6_audio_misc::imports());
     imports
 }
 

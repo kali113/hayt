@@ -1,0 +1,23 @@
+LIBRARY g6am_imports
+EXPORTS
+    ApuCreateHeap
+    ApuAlloc
+    ApuFree
+    ApuIsVirtualAddressValid
+    ApuMapVirtualAddress
+    ApuMapApuAddress
+    AcpHalAllocateShapeContexts
+    AcpHalReleaseShapeContexts
+    AcpHalCreate
+    getaddrinfo
+    freeaddrinfo
+    RegisterAppStateChangeNotification
+    UnregisterAppStateChangeNotification
+    RegisterAppConstrainedChangeNotification
+    UnregisterAppConstrainedChangeNotification
+    LoadLibraryW
+    LoadLibraryExW
+    LoadLibraryExA
+    MFStartup
+    MFShutdown
+    MFGetSystemTime
