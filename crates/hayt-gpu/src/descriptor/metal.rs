@@ -1356,7 +1356,7 @@ impl MetalHeap {
     ///
     /// # Safety
     /// `index` must be `< self.entries_count`.
-    #[cfg(all(test, hayt_dxc_metal))]
+    #[cfg(test)]
     #[inline]
     unsafe fn read_slot(&self, index: usize) -> Entry {
         // SAFETY: caller guarantees `index < self.entries_count`.
@@ -7071,7 +7071,8 @@ mod tests {
         shard.entries.get_mut(&0).unwrap().owner = Some(Weak::new());
         shard.trim(true);
         assert!(shard.entries.contains_key(&0));
-        assert!(resolve_cached_entry(&shard.entries[&0], false, 1).is_none());
+        let mut dead = ResolvedCachedView::default();
+        assert!(!resolve_cached_entry_into(&shard.entries[&0], false, 1, &mut dead));
         for key in shard.entries.len() as u64..=next as u64 {
             shard.entries.insert(key, view());
         }

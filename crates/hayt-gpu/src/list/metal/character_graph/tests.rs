@@ -28,7 +28,7 @@ fn run(list: This) {
         let mut segment = std::mem::take(&mut r.current);
         let serial = m.submit(&mut segment.stream).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
-        segment.finish_downloads();
+        segment.finish_downloads(None);
     });
 }
 

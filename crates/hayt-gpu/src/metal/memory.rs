@@ -4722,13 +4722,16 @@ mod tests {
         let base = 0xDEAD_0000_0002_0000u64;
         let mut pins = Pins::default();
         assert!(!is_collecting());
+        let pins_ptr: *const Pins = &pins;
         collecting_into(&mut pins, || {
             assert!(is_collecting());
             ignoring_misses(|| {
                 pin(base + 1);
                 note_miss();
             });
-            assert!(!pins.had_miss, "ignoring_misses must restore false");
+            // SAFETY: the test's own `pins`, read here on the same thread while
+            // `collecting_into` has exclusive access to it.
+            assert!(!unsafe { (*pins_ptr).had_miss }, "ignoring_misses must restore false");
             note_miss();
             ignoring_misses(|| {
                 pin(base + 2);

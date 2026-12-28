@@ -619,7 +619,7 @@ impl<B> Models<B> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use crate::metal::character_graph::{
     Prepared, State, available, find, first_sight, keep_live, prepare, record, record_check, takes,
 };

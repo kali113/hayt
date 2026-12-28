@@ -3746,6 +3746,7 @@ pub(crate) mod tests {
         assert_eq!(stores_need_patching(), fault_tracking() && wine_darwin());
     }
 
+    #[cfg(windows)]
     #[test]
     fn crossarch_detection_matches_loaded_module() {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;

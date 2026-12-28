@@ -785,7 +785,7 @@ fn land_raw(
 }
 
 /// [`land_raw`] of the first level alone, `linear` its rows of `pitch` bytes, over a texture of one slice.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn land_first_level(layout: &hayt_formats::texture::Layout, at: usize, linear: &[u8], pitch: u32) {
     let sub = Sub { offset: 0, pitch, rows: linear.len() as u32 / pitch, depth: 1 };
     let ticket = TICKETS.track(1, at, at + layout.size as usize);

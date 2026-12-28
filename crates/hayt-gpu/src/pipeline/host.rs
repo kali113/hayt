@@ -1348,7 +1348,7 @@ mod tests {
 
     /// Ensures `GraphicsState::describe()` (and therefore `early-pipelines.txt`
     /// and `prebuilt-metal-pipelines.txt` keys) matches byte-for-byte between
-    /// `windows` (`windows 0.62.2`) and native macOS (`d3d12_types`).
+    /// `windows` (`windows 0.62.2`).
     #[test]
     fn graphics_state_describe_matches_windows_golden() {
         let mut g = GraphicsState::default();

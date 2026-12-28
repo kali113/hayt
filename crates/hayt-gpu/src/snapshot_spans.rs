@@ -43,7 +43,7 @@ impl Spans {
     }
 
     /// The bytes held (the shadow's tests, which run under Wine).
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, any(windows, target_os = "macos")))]
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
     }

@@ -248,7 +248,7 @@ impl Shader {
         })
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn for_test(stage: &'static str, translated: Translated) -> Arc<Shader> {
         let shader = Shader::new(stage, b"");
         let _ = shader.translated.set(Some(translated));
@@ -1547,8 +1547,6 @@ static FUNCTIONS: Table<24> = {
 mod builder;
 #[cfg(any(windows, target_os = "macos"))]
 mod depth16_bias;
-#[cfg(target_os = "macos")]
-pub(crate) mod d3d12_types;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod host;
 #[cfg(any(windows, target_os = "macos", test))]

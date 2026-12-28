@@ -569,10 +569,10 @@ thread_local! {
     static PAGE_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 static SYNC_ISOLATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 thread_local! {
     static EXCLUSIVE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -585,17 +585,17 @@ thread_local! {
 /// heaps under that lock (`Host::run`), so a holder of this guard that waited
 /// for the lock (`Heap::host` and `Host::quiet`, a submission of its own, a
 /// settle) and a submission waiting here would wait for each other.
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) struct ExclusiveSync(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
 
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 impl Drop for ExclusiveSync {
     fn drop(&mut self) {
         EXCLUSIVE_SYNC.with(|flag| flag.set(false));
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn exclusive_sync() -> ExclusiveSync {
     let guard = SYNC_ISOLATION.write().unwrap_or_else(|e| e.into_inner());
     EXCLUSIVE_SYNC.with(|flag| flag.set(true));

@@ -64,9 +64,6 @@ mod tests {
 
     #[test]
     fn only_d16_stencil_scales_bias_in_either_stream_order() {
-        #[cfg(target_os = "macos")]
-        use super::super::d3d12_types::D3D12_RASTERIZER_DESC;
-        #[cfg(windows)]
         use windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC;
         #[repr(C, align(8))]
         struct Raster(u32, D3D12_RASTERIZER_DESC);

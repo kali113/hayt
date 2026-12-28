@@ -206,7 +206,7 @@ pub(crate) fn pump_held_if_free(why: Why) {
 
 /// Tests: `segment` held on `queue` behind `waits`, then a pump; whether
 /// the queue still holds work.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn hold_and_pump(
     queue: This,
     segment: std::sync::Arc<crate::host::HostList>,
@@ -219,13 +219,13 @@ pub(crate) fn hold_and_pump(
 }
 
 /// Tests: whether `queue` holds work.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn holds(queue: This) -> bool {
     held().holds_work(queue as usize)
 }
 
 /// Tests: a graphics queue of ours (kept for the run).
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn test_queue() -> This {
     let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
     let mut q = std::ptr::null();

@@ -457,6 +457,7 @@ dependencies = [
  "hayt-recomp",
  "hayt-rt",
  "tempfile",
+ "tracing-subscriber",
 ]
 
 [[package]]

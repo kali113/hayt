@@ -1147,7 +1147,7 @@ pub(crate) fn replaced_with_views_for_test(host: &HostShader, bytes: &[u8], layo
 /// interface made from its own bindings alone (64 dwords of user data, each root view and
 /// structure it binds in space 1, a plain sampler for each it binds), so that it can be given a
 /// root signature and converted without its program's translation. Its stage's name with it.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn standalone_for_test(path: &Path) -> Result<(HostShader, &'static str), String> {
     let ((_, stage), file) = load(path)?;
     let plain = hayt_shader::emit::StaticSampler {
