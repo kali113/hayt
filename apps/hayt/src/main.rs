@@ -17,6 +17,8 @@ mod cull_area;
 mod first_person_fov;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod discovery;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod fence_sleep;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
