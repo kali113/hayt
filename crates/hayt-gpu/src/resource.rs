@@ -769,6 +769,10 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Length wrapped in `crate::metal::memory` when created for a committed
+    /// buffer on Metal; unwrapped on drop before releasing backing pages.
+    #[cfg(any(windows, target_os = "macos"))]
+    metal_wrapped_len: usize,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -832,6 +836,8 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(any(windows, target_os = "macos"))]
+            metal_wrapped_len: 0,
         })
     }
 
@@ -857,12 +863,18 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            metal_wrapped_len: 0,
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.metal_wrapped_len != 0 {
+            crate::metal::memory::unwrap(self.ptr.as_ptr() as usize, self.metal_wrapped_len);
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -2811,7 +2823,8 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+    let mut memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -2819,6 +2832,7 @@ pub(crate) extern "system" fn create_committed(
     if crate::metal::on() && desc.dimension == 1 {
         let len = memory.layout.size().next_multiple_of(1 << 16);
         crate::metal::memory::wrap(memory.ptr.as_ptr() as usize, len);
+        memory.metal_wrapped_len = len;
     }
     hand_out_resource(
         desc,
@@ -4863,5 +4877,43 @@ mod tests {
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn committed_buffers_unwrap_metal_memory_on_drop() {
+        let wrapped_bytes = || -> usize {
+            crate::metal::memory::wrapped_by_kind()
+                .iter()
+                .map(|&(_, b)| b)
+                .sum()
+        };
+        let heap = HeapProperties {
+            kind: 2, // UPLOAD
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let desc = buffer(4096);
+        let before = wrapped_bytes();
+        for _ in 0..1000 {
+            let mut out = std::ptr::null();
+            let hr = create_committed(
+                std::ptr::null(),
+                &heap,
+                0,
+                &desc,
+                0xC00,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            assert_eq!(slot::<Release>(out, 0x10)(out), 0);
+        }
+        let after = wrapped_bytes();
+        assert_eq!(after, before, "committed buffer wraps leaked: before={before}, after={after}");
     }
 }
