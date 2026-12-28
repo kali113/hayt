@@ -214,17 +214,17 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const SHADER_HEAPS_SHARDS: usize = 16;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[repr(align(128))]
 struct PaddedHeapLock(std::sync::RwLock<()>);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 static NEXT_HEAP_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 thread_local! {
     static HEAP_SHARD: usize = NEXT_HEAP_SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (SHADER_HEAPS_SHARDS - 1);
 }
@@ -232,7 +232,7 @@ thread_local! {
 /// 16-shard 128-byte-padded read-write lock protecting a single read-mostly
 /// value so concurrent readers never bounce a shared reader count cache line.
 /// Writers acquire all shards strictly in ascending index order.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct ShardedDataRwLock<T> {
     locks: [PaddedHeapLock; SHADER_HEAPS_SHARDS],
     data: std::cell::UnsafeCell<T>,
@@ -241,16 +241,16 @@ struct ShardedDataRwLock<T> {
 // SAFETY: Access to `data` is gated by either a shard read lock (shared `&T`,
 // requiring `T: Sync`) or all 16 shard write locks (exclusive `&mut T`,
 // requiring `T: Send`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 unsafe impl<T: Send + Sync> Sync for ShardedDataRwLock<T> {}
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct ShardedDataReadGuard<'a, T> {
     _guard: std::sync::RwLockReadGuard<'a, ()>,
     data: &'a T,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<T> std::ops::Deref for ShardedDataReadGuard<'_, T> {
     type Target = T;
     #[inline]
@@ -259,13 +259,13 @@ impl<T> std::ops::Deref for ShardedDataReadGuard<'_, T> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct ShardedDataWriteGuard<'a, T> {
     _guards: [std::sync::RwLockWriteGuard<'a, ()>; SHADER_HEAPS_SHARDS],
     data: &'a mut T,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<T> std::ops::Deref for ShardedDataWriteGuard<'_, T> {
     type Target = T;
     #[inline]
@@ -274,7 +274,7 @@ impl<T> std::ops::Deref for ShardedDataWriteGuard<'_, T> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<T> std::ops::DerefMut for ShardedDataWriteGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
@@ -282,7 +282,7 @@ impl<T> std::ops::DerefMut for ShardedDataWriteGuard<'_, T> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<T> ShardedDataRwLock<T> {
     const fn new(value: T) -> Self {
         Self {
@@ -313,47 +313,47 @@ impl<T> ShardedDataRwLock<T> {
 #[cfg(any(windows, target_os = "macos"))]
 static SHADER_HEAPS: ShardedDataRwLock<Vec<(u64, u64, usize)>> = ShardedDataRwLock::new(Vec::new());
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 type Registration = (u64, u64, usize);
 
 /// Registers a heap, retiring any range it overlaps. Descriptor handles carry
 /// no heap identity, so two live heaps cannot unambiguously own one address.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn register_heap(heaps: &mut Vec<Registration>, (start, end): (u64, u64), at: usize) {
     heaps.retain(|&(old_start, old_end, _)| old_end <= start || end <= old_start);
     heaps.push((start, end, at));
 }
 
 /// Removes only this heap's registration.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn unregister_heap(heaps: &mut Vec<Registration>, at: usize) {
     heaps.retain(|&(_, _, heap)| heap != at);
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 static AMBIGUOUS_RANGE: std::sync::Once = std::sync::Once::new();
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const SHADER_HEAP_FAST_CAP: usize = 8;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 static SHADER_HEAP_FAST_RANGES: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); SHADER_HEAP_FAST_CAP] =
     [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; SHADER_HEAP_FAST_CAP];
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 static SHADER_HEAP_FAST_LO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 static SHADER_HEAP_FAST_HI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Number of valid entries in `SHADER_HEAP_FAST_RANGES`, or `usize::MAX` while
 /// updating or when more than `SHADER_HEAP_FAST_CAP` heaps are registered.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 static SHADER_HEAP_FAST_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Publishes the registered shader-visible heap ranges into the lock-free
 /// prefilter. Caller must hold `SHADER_HEAPS.write()`.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn sync_shader_heap_fast_ranges(heaps: &[Registration]) {
     use std::sync::atomic::Ordering;
     SHADER_HEAP_FAST_LEN.store(usize::MAX, Ordering::Release);
@@ -375,7 +375,7 @@ fn sync_shader_heap_fast_ranges(heaps: &[Registration]) {
 
 /// Lock-free conservative check whether `handle` may lie inside a registered
 /// shader-visible heap (returns `true` during updates or above `SHADER_HEAP_FAST_CAP`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[inline]
 fn maybe_in_shader_heap(handle: u64) -> bool {
     use std::sync::atomic::Ordering;
@@ -414,7 +414,7 @@ pub(crate) fn in_shader_heap(handle: u64) -> bool {
 }
 
 /// The heap owning `handle`, if exactly one registered range contains it.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
     let mut found = None;
     for &(start, end, at) in heaps {
@@ -1478,7 +1478,7 @@ impl ViewList {
         self.len += 1;
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn iter(&self) -> impl Iterator<Item = &(View, u32)> {
         self.slabs.iter().flat_map(|s| s.iter())
     }
@@ -1753,7 +1753,7 @@ fn record_entry(handle: u64, view: View) {
 /// Bumped whenever [`forget`] invalidates a recorded view while holding `VIEWS`.
 static VIEWS_FORGOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn views_forgot() -> u64 {
     VIEWS_FORGOT.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -1803,13 +1803,13 @@ pub(crate) fn forget(resource: usize) {
 /// at the pin's drop instead, on whichever thread drops it, so a pin is
 /// dropped outside the locks the destructor takes (`VIEWS`, `bindless`,
 /// `shadow`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) struct ViewPin {
     view: View,
     held: [usize; 2],
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl std::ops::Deref for ViewPin {
     type Target = View;
 
@@ -1818,14 +1818,14 @@ impl std::ops::Deref for ViewPin {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl std::fmt::Debug for ViewPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.view.fmt(f)
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl ViewPin {
     /// Whether dropping this pin releases any underlying COM resource reference.
     #[cfg(any(windows, target_os = "macos"))]
@@ -1835,7 +1835,7 @@ impl ViewPin {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl Drop for ViewPin {
     fn drop(&mut self) {
         for r in self.held.into_iter().filter(|&r| r != 0) {
@@ -1852,7 +1852,7 @@ impl Drop for ViewPin {
 /// current entry's resource is still there to count on. A resource whose
 /// count already reached zero is on its way out, and the view is not current
 /// for it.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     // mac: a view named whole in its record (`inline`) names no resource
     // object: nothing to pin.
@@ -1994,7 +1994,7 @@ pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64)
 
 /// The view recorded at `handle`, if one is (and its resource is alive),
 /// pinned until the returned value is dropped.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn view(handle: u64) -> Option<ViewPin> {
     if handle == 0 {
         return None;
@@ -2006,7 +2006,7 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
 
 /// The view recorded at `handle` and the `(generation << 32) | index` key that
 /// identifies that specific record (`host::HostHeap::publish`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn view_and_key(handle: u64) -> Option<(ViewPin, u64)> {
     if handle == 0 {
         return None;
@@ -2276,7 +2276,7 @@ pub(crate) extern "system" fn create_heap(
     }
     #[cfg(any(windows, target_os = "macos"))]
     let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = visible;
     let result = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
     #[cfg(any(windows, target_os = "macos"))]

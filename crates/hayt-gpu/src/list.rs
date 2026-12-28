@@ -362,7 +362,7 @@ fn wait(this: This, wait: crate::hold::ValueWait) {
         current.own_budget();
         current.defer_wait(wait);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, wait);
 }
 
@@ -656,10 +656,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         drop(state);
         leave(held, uploads, old);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     drop(uploads);
     crate::pipeline::bound(pipeline);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = this;
     S_OK
 }
@@ -870,7 +870,7 @@ extern "system" fn copy_buffer_region(
     {
         list.defer_copy(to, from, len as usize);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
@@ -902,7 +902,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.defer_copy(to, from, a.min(b) as usize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, dst, src);
 }
 
@@ -1028,7 +1028,7 @@ extern "system" fn copy_texture_region(
             )
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
@@ -1235,7 +1235,7 @@ extern "system" fn resolve(
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
 }
 
@@ -1294,7 +1294,7 @@ extern "system" fn clear_rtv(
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, handle, color, count, rects);
 }
 
@@ -1374,7 +1374,7 @@ extern "system" fn clear_dsv(
             )
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
@@ -1394,7 +1394,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             list.defer_move(dst as *mut u8, src as *const u8, len as usize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, dst, src, len);
 }
 
@@ -1412,7 +1412,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     crate::sync_census::note(crate::sync_census::Site::DispatchX, flags, 0, 0, 0);
     #[cfg(any(windows, target_os = "macos"))]
     state::dispatch_x(this, x, y, z, flags);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (this, x, y, z, flags);
         count_dispatch();
@@ -1489,7 +1489,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     }
     #[cfg(any(windows, target_os = "macos"))]
     with_state(this, |_, state| state.set_pipeline(pipeline));
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = this;
 }
 
@@ -1503,7 +1503,7 @@ extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _
     if let Some(list) = host_list(this) {
         list.count_order();
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = this;
 }
 
@@ -1568,7 +1568,7 @@ pub(crate) struct Upload {
     at: usize,
     #[cfg(any(windows, target_os = "macos"))]
     len: usize,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     block: Vec<u8>,
 }
 
@@ -1638,7 +1638,7 @@ impl Upload {
         Some(Upload { at, len: alloc_len })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn new(len: usize) -> Option<Upload> {
         Some(Upload {
             block: vec![0; len],
@@ -1648,7 +1648,7 @@ impl Upload {
     fn start(&self) -> *mut u8 {
         #[cfg(any(windows, target_os = "macos"))]
         return self.at as *mut u8;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         return self.block.as_ptr().cast_mut();
     }
 }
@@ -1738,7 +1738,7 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
     #[cfg(any(windows, target_os = "macos"))]
     with_state(this, |list, s| s.set_depth_bounds(list, min, max));
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, min, max);
 }
 
@@ -1970,7 +1970,7 @@ mod state {
 }
 
 /// Without a host GPU every draw state call is ignored.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod state {
     pub(super) use super::dispatch;
     pub(super) use super::draw;
@@ -2028,7 +2028,7 @@ fn count_masked(list: This) {
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
 /// dispatches, counted per frame for the log.
 /// shortcut: dropped until their shaders translate (decision 0007).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 extern "system" fn draw(_: This) {
     count_draw();
 }
@@ -2130,7 +2130,7 @@ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
@@ -2186,7 +2186,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         list.sync_widened();
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, count);
 }
 
@@ -2371,15 +2371,15 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static METAL_LIST_FUNCTIONS: Table<160> = Table(metal::table(false));
 #[cfg(any(windows, target_os = "macos"))]
 static METAL_NEWER_LIST_FUNCTIONS: Table<160> = Table(metal::table(true));
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 static METAL_LIST_FUNCTIONS: Table<160> = Table(list_table(false));
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 static METAL_NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 fn metal_lists() -> bool {
     #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::on();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 

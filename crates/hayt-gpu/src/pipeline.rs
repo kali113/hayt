@@ -135,7 +135,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         crate::replay::record::container(&full.to_hex()[..16], bytes);
         spill(&shader, full.as_bytes());
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = created;
     shader
 }
@@ -1304,7 +1304,7 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(any(windows, target_os = "macos"))]
     let builder = !code.is_empty() && builder::created_by_builder(code);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = code;
     // Mac (`HAYT_BVH_BUILDER=1`): a builder compute pipeline runs from
     // forms of its own (`builder::forms`); otherwise from the shared shaders.
@@ -1598,10 +1598,10 @@ pub(crate) fn take_pending_skips() -> u64 {
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod no_depth_write;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod once;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod screen;
 #[cfg(all(test, windows, feature = "diagnostics"))]
@@ -1742,7 +1742,7 @@ impl Prebuild {
             library::save(false);
             return Ok(());
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             Err("offline prebuild on macOS requires HAYT_GPU=metal".to_owned())
         }

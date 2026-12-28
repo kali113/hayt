@@ -301,7 +301,7 @@ fn host_lacks_target(format: u32) -> bool {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn host_lacks_target(_: u32) -> bool {
     false
 }
@@ -376,7 +376,7 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
 
 /// Without a host device there is no host copy, so no view needs to
 /// rename its format.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn view_format(_this: This) -> Option<u32> {
     None
 }
@@ -2553,7 +2553,7 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (state, clear);
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),

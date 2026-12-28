@@ -680,7 +680,7 @@ pub(crate) fn prebuilt(key: &str) -> bool {
                 .contains(key)
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
@@ -865,7 +865,7 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if crate::metal::on() {
             save_metal_prebuilt_in(dir);

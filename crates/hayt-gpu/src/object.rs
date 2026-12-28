@@ -74,7 +74,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 /// title's last release has run and the object is being freed. The caller
 /// must know the object's memory is still there (it holds a lock that the
 /// object's destructor takes before the memory goes).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn try_add_ref(this: This) -> bool {
     // SAFETY: `this` is one of our objects, by the caller's contract.
     let refs = &unsafe { &*this }.refs;
@@ -86,7 +86,7 @@ pub(crate) fn try_add_ref(this: This) -> bool {
 
 /// Releases a reference through the object's own table, whatever its kind:
 /// the last one frees it.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn release_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects; slot 2 of every table is its
     // release (see `d3d12_object`).

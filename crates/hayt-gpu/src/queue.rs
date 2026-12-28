@@ -187,7 +187,7 @@ pub(crate) fn pump_held(why: Why) {
     } else {
         pump(&mut held(), why);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = why;
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn pump_held_if_free(why: Why) {
     } else if let Ok(mut held) = HELD.try_lock() {
         pump(&mut held, why);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = why;
 }
 
@@ -554,7 +554,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         // Another queue may wait for this fence.
         pump(&mut held, Why::Signal);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = this;
         crate::fence::set(fence, value);
@@ -581,7 +581,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         held.push(this as usize, Item::FenceWait(fence as usize, value));
         pump(&mut held, Why::Wait);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, value);
     S_OK
 }
@@ -638,7 +638,7 @@ fn system_timestamp() -> u64 {
         unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
         count as u64
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     0
 }
 
@@ -904,7 +904,7 @@ fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
 /// Console-aware variant of [`pick_plane`]. On Series S with two planes,
 /// plane 0 holds the scene (at output resolution) and plane 1 holds the 4K
 /// UI overlay (composited on top when `HAYT_PRESENT_COMPOSITE` is enabled).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn pick_plane_for_console(want: Option<usize>, areas: &[u64], series_s: bool) -> usize {
     if let Some(w) = want
         && w < areas.len()
@@ -983,7 +983,7 @@ extern "system" fn present(
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
@@ -1077,7 +1077,7 @@ extern "system" fn present(
     } else {
         crate::replay::record::present(frame, None, drawn);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (planes, plane_parameters);
     S_OK
 }
@@ -1213,7 +1213,7 @@ extern "system" fn copy_page_mappings(
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = this;
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.

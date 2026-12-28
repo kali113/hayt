@@ -297,7 +297,7 @@ fn line(mode: u8, n: &[u64; N], now: Now, frames: f64) -> String {
 
 /// The line, every five seconds beside the `copies` one; nothing without
 /// the switch.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn log(frames: f64) {
     let mode = mode();
     if mode == 0 {
