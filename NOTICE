@@ -29,6 +29,9 @@ Adapted code
   float operations beside an infinity or NaN constant out of fast math,
   adapted from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later),
   changed for Hayt.
+- crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
+  (one GPU address per title buffer), adapted from Silica
+  (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

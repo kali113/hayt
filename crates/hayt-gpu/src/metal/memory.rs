@@ -981,18 +981,20 @@ fn hash_wrap_run(map: &BTreeMap<usize, Wrap>, start: usize, end: usize) -> Optio
 }
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
-/// Opt-in switch (`HAYT_METAL_CANONICAL_SPANS=1` enables; off by default in
-/// code, enabled by `tools/macos/play-main-mac.sh`): route lookups and GPU
-/// page-table entries inside owned multi-wrap spans through the canonical
-/// owned `MTLBuffer`.
+/// One GPU address per buffer of the title's. A view of all of it over
+/// several wraps used to get a second Metal buffer over them, so the same
+/// memory had two GPU addresses; one canonical owned buffer per span keeps
+/// it at one. On unless `HAYT_METAL_CANONICAL_SPANS=0` (`false`, `off`, `no`).
+/// Read once: route lookups and GPU page-table entries inside owned
+/// multi-wrap spans through the canonical owned `MTLBuffer`.
 pub(crate) fn canonical_spans_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("HAYT_METAL_CANONICAL_SPANS")
+        let on = !std::env::var("HAYT_METAL_CANONICAL_SPANS")
             .ok()
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
-        if on {
-            tracing::info!("HAYT_METAL_CANONICAL_SPANS=1: canonical owned-span routing enabled");
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"));
+        if !on {
+            tracing::info!("HAYT_METAL_CANONICAL_SPANS=0: canonical owned-span routing disabled");
         }
         on
     })
