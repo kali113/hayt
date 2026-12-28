@@ -208,7 +208,7 @@ mod physical_runs;
 #[cfg(any(windows, test))]
 mod ranges;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ray_skip;
 #[cfg(any(windows, test))]
 mod recent;

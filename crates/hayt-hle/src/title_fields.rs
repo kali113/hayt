@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(get(&block, "vrs_enabled"), "0");
         assert_eq!(get(&block, "vehicle_hd_count"), "6");
         assert_eq!(get(&block, "water_quality"), "0");
-        assert_eq!((changed.len(), kept), (43 - 4, 2));
+        assert_eq!((changed.len(), kept), (44 - 4, 2));
         let mut off = before.clone();
         assert!(unsafe { look(off.as_mut_ptr(), super::super::pro_look::settings(false, true), &[]) }.0.is_empty());
         assert_eq!(off, before);

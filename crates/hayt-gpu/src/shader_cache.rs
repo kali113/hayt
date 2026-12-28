@@ -1189,7 +1189,8 @@ pub(crate) fn host_shader_with(
         let made = match made {
             Ok(h) if options.ray_queries && reads_pool(&h) && !positions_pool() => {
                 let hash = blake3::hash(c).to_hex()[..16].to_owned();
-                tracing::info!(hash = %hash, "ray queries: not used for this program: it reads its hits' vertices and there is no positions' pool (HAYT_METAL_RT_POSITIONS_MB)");
+                let program = crate::ray_skip::program_name(c).unwrap_or_default();
+                tracing::info!(hash = %hash, program = %program, "ray queries: not used for this program: it reads its hits' vertices and there is no positions' pool (HAYT_METAL_RT_POSITIONS_MB)");
                 let _ = hayt_shader::emit::queries::last_why();
                 let _ = hayt_shader::emit::queries::last_taken();
                 let plain = hayt_shader::emit::Options { ray_queries: false, ..options };
@@ -1200,14 +1201,17 @@ pub(crate) fn host_shader_with(
         // `HAYT_RAY_QUERIES=1`: which programs trace by their own translation, and why another does not.
         if options.ray_queries {
             let hash = blake3::hash(c).to_hex()[..16].to_owned();
+            let program = crate::ray_skip::program_name(c).unwrap_or_default();
             let slots = hayt_shader::emit::queries::SLOT_STRUCTURE..hayt_shader::emit::queries::SLOT_STRUCTURE + hayt_shader::emit::queries::STRUCTURES;
             let taken = hayt_shader::emit::queries::last_taken();
             match (&made, hayt_shader::emit::queries::last_why()) {
                 (Ok(h), _) if taken || h.root_srvs.iter().any(|s| slots.contains(s)) => {
-                    tracing::info!(hash = %hash, "ray queries: the program's walks are translated as host ray queries")
+                    tracing::info!(hash = %hash, program = %program, "ray queries: the program's walks are translated as host ray queries")
                 }
-                (_, Some(why)) => tracing::info!(hash = %hash, why = %why, "ray queries: not used for this program"),
-                _ => {}
+                (_, Some(why)) => tracing::info!(hash = %hash, program = %program, why = %why, "ray queries: not used for this program"),
+                (Ok(_), None) if program.starts_with("CS_RT") => tracing::info!(hash = %hash, program = %program, "ray queries: no walks of a ray-tracing structure found in this program; translated as before"),
+                (Ok(_), None) => {}
+                (Err(_), None) => tracing::info!(hash = %hash, program = %program, "ray queries: not used for this program: it did not translate"),
             }
         }
         made.map_err(|e| e.to_string())

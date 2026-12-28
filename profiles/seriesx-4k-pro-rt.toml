@@ -1,5 +1,5 @@
 name = "seriesx-4k-pro-rt"
-description = "Series X native 4K (3840x2160) RT with Pro graphics preset (43 raised title settings + full-res RT reflections; 36 GB+ / Apple 9-10)"
+description = "Series X native 4K (3840x2160) RT with Pro graphics preset (44 raised title settings + full-res RT reflections; 36 GB+ / Apple 9-10)"
 
 [intent]
 console = "series-x"
