@@ -835,7 +835,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         m3rt_sub_ns += now_ns() - m3rt_t0; \
         u64 _rv = atomic_fetch_add(&mtl4_rt_m3_val, 1) + 1; \
         [m3rt_cb encodeSignalEvent:mtl4_rt_m3_ev value:_rv]; \
-        [q4 waitForEvent:mtl4_rt_m3_ev value:_rv]; \
+        hg_wait(q4, mtl4_rt_m3_ev, _rv); \
         mtl4_need_queue_bar = 1; \
         u64 _rc_ns = now_ns(); \
         [m3rt_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
@@ -988,7 +988,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (!m3rt_cb || !mtl4_rt_m3_ev || !mtl4_rt_m3_fence) { m3rt_cb = nil; ok = 0; break; }
                     // After all the Metal 4 queue has been given so far (M4_FLUSH_MID_CB just committed it).
                     u64 _sv = atomic_fetch_add(&mtl4_rt_m3_val, 1) + 1;
-                    [q4 signalEvent:mtl4_rt_m3_ev value:_sv];
+                    hg_tell(q4, mtl4_rt_m3_ev, _sv);
                     [m3rt_cb encodeWaitForEvent:mtl4_rt_m3_ev value:_sv];
                     m3rt_used = 0; m3rt_fenced = 0;
                     m3rt_t0 = now_ns(); m3rt_sub_runs++;

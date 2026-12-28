@@ -1088,7 +1088,7 @@ static BOOL present_mtl4_body_impl(
                     if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out && queue
                         && mtl4_wait_sem(mtl4_pres_sem[ip_slot], "present_rs_disp")) {
                         u64 rs_sync = ++mtl4_xval;
-                        [q4 signalEvent:mtl4_xev value:rs_sync];
+                        hg_tell(q4, mtl4_xev, rs_sync);
                         id<MTLCommandBuffer> rcb = [queue commandBuffer];
                         [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
                         if (!rs_layered) {
@@ -1155,7 +1155,7 @@ static BOOL present_mtl4_body_impl(
                             u64 rs_done = ++mtl4_xval;
                             [rcb encodeSignalEvent:mtl4_xev value:rs_done];
                             [rcb commit];
-                            [q4 waitForEvent:mtl4_xev value:rs_done];
+                            hg_wait(q4, mtl4_xev, rs_done);
                             if (made > 0) {
                                 fg_disp_ready = 1;
                                 disp_ip_slot = ip_slot;
