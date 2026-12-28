@@ -29,6 +29,10 @@ hayt-pipeline = { path = "crates/hayt-pipeline" }
 hayt-game = { path = "crates/hayt-game" }
 hayt-ultrawide = { path = "crates/hayt-ultrawide" }
 hayt-deflate = { path = "crates/hayt-deflate" }
+hayt-platform = { path = "crates/hayt-platform" }
+hayt-recomp = { path = "crates/hayt-recomp" }
+hayt-rt = { path = "crates/hayt-rt" }
+hayt-native-loader = { path = "crates/hayt-native-loader" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify parity before updating.
@@ -46,8 +50,8 @@ windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
-# x86-64 instruction decoding, for the loader's search of title code (MIT).
-iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+# x86-64 instruction decoding, for the loader's search of title code and hayt-recomp (MIT).
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 miniz_oxide = "0.9.1"
 # Fast zlib inflate for DirectStorage (`hayt-hle`, Zlib license, pure Rust).
 zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }

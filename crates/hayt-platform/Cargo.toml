@@ -1,0 +1,13 @@
+[package]
+name = "hayt-platform"
+description = "The seam between hayt and the host OS: memory, threads, synchronisation, and macOS CPU/watch helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

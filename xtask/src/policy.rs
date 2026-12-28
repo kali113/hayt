@@ -191,11 +191,15 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // The community config server (a Cloudflare Worker, its schema and its page), only in its own folder.
     let community_source = path.starts_with("tools/community/")
         && matches!(ext.as_deref(), Some("js" | "html" | "sql" | "jsonc"));
+    // The static recompiler's C runtime, headers, and test fixture sources.
+    let recomp_source = path.starts_with("crates/hayt-recomp/")
+        && matches!(ext.as_deref(), Some("c" | "h" | "cpp" | "def"));
     let allowed = path == "tools/macos/prewarm-window.swift"
         || readme_art
         || community_source
         || launcher_source
         || metal_source
+        || recomp_source
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()

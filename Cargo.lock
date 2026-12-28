@@ -439,6 +439,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayt-native-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hayt-pe",
+ "hayt-platform",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "hayt-pe"
 version = "0.1.0"
 dependencies = [
@@ -458,6 +469,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayt-platform"
+version = "0.1.0"
+
+[[package]]
+name = "hayt-recomp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hayt-pe",
+ "iced-x86",
+]
+
+[[package]]
 name = "hayt-replay"
 version = "0.1.0"
 dependencies = [
@@ -469,6 +493,19 @@ dependencies = [
  "tracing",
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "hayt-rt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hayt-core",
+ "hayt-hle",
+ "hayt-loader",
+ "hayt-pe",
+ "hayt-platform",
+ "hayt-recomp",
 ]
 
 [[package]]

@@ -1,0 +1,22 @@
+[package]
+name = "hayt-rt"
+description = "Native arm64 host for statically recompiled title code: maps the image, binds imports to Rust functions, runs exports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hayt-recomp.workspace = true
+hayt-pe.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hayt-core.workspace = true
+hayt-hle.workspace = true
+hayt-loader.workspace = true
+hayt-platform.workspace = true
