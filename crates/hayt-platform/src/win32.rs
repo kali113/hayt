@@ -5,16 +5,19 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
 
 use core::ffi::c_void;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU32;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::mem::{Protect, alloc, decommit, protect, query, release};
+use crate::mem::{Protect, alloc, commit, decommit, page_size, protect, query, release, reserve};
 use crate::sync;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
+pub const MEM_FREE: u32 = 0x1_0000;
 
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
@@ -33,6 +36,86 @@ pub struct MEMORY_BASIC_INFORMATION {
     pub State: u32,
     pub Protect: u32,
     pub Type: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Reservation {
+    len: usize,
+    alloc_protect: u32,
+    /// Sorted, non-overlapping committed ranges `[start, end)` inside this reservation.
+    committed: Vec<(usize, usize)>,
+}
+
+impl Reservation {
+    fn mark_committed(&mut self, start: usize, end: usize) {
+        self.committed.push((start, end));
+        self.committed.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.committed.len());
+        for (s, e) in self.committed.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        self.committed = merged;
+    }
+
+    fn mark_decommitted(&mut self, start: usize, end: usize) {
+        let mut out = Vec::with_capacity(self.committed.len() + 1);
+        for (s, e) in self.committed.drain(..) {
+            if e <= start || s >= end {
+                out.push((s, e));
+            } else {
+                if s < start {
+                    out.push((s, start));
+                }
+                if e > end {
+                    out.push((end, e));
+                }
+            }
+        }
+        self.committed = out;
+    }
+
+    fn is_committed(&self, addr: usize) -> bool {
+        self.committed.iter().any(|&(s, e)| addr >= s && addr < e)
+    }
+}
+
+fn reservations() -> &'static Mutex<BTreeMap<usize, Reservation>> {
+    static TABLE: OnceLock<Mutex<BTreeMap<usize, Reservation>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn find_reservation(table: &BTreeMap<usize, Reservation>, addr: usize) -> Option<(usize, &Reservation)> {
+    let (&base, res) = table.range(..=addr).next_back()?;
+    if addr < base.saturating_add(res.len) {
+        Some((base, res))
+    } else {
+        None
+    }
+}
+
+fn find_reservation_mut(
+    table: &mut BTreeMap<usize, Reservation>,
+    addr: usize,
+) -> Option<(usize, &mut Reservation)> {
+    let (&base, res) = table.range_mut(..=addr).next_back()?;
+    if addr < base.saturating_add(res.len) {
+        Some((base, res))
+    } else {
+        None
+    }
+}
+
+fn round_range(addr: usize, size: usize) -> (usize, usize) {
+    let ps = page_size();
+    let start = addr & !(ps - 1);
+    let end = addr.saturating_add(size).div_ceil(ps).saturating_mul(ps);
+    (start, end)
 }
 
 fn to_protect(p: u32) -> Protect {
@@ -64,19 +147,60 @@ pub unsafe extern "C" fn VirtualAlloc(
     alloc_type: u32,
     fl_protect: u32,
 ) -> *mut c_void {
-    let at = if addr.is_null() {
-        None
-    } else {
-        Some(addr as usize)
-    };
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
+    let ps = page_size();
+    let want_reserve = alloc_type & MEM_RESERVE != 0;
+    let want_commit = alloc_type & MEM_COMMIT != 0;
     let prot = to_protect(fl_protect);
-    if alloc_type & (MEM_RESERVE | MEM_COMMIT) != 0 {
-        // SAFETY: forwarded to `hayt_platform::mem::alloc`.
-        unsafe { alloc(at, size, prot) }.map_or(core::ptr::null_mut(), |p| p.cast())
-    } else if alloc_type & MEM_COMMIT != 0 && !addr.is_null() {
-        // SAFETY: forwarded to `hayt_platform::mem::commit`.
-        unsafe { crate::mem::commit(addr as *mut u8, size, prot) }
-            .map_or(core::ptr::null_mut(), |()| addr as *mut c_void)
+
+    if want_reserve {
+        let at = if addr.is_null() {
+            None
+        } else {
+            Some(addr as usize)
+        };
+        let rounded = size.div_ceil(ps).saturating_mul(ps);
+        let ptr = if want_commit {
+            // SAFETY: fresh anonymous RW/prot region owned by the reservation table.
+            unsafe { alloc(at, rounded, prot) }
+        } else {
+            // SAFETY: fresh anonymous reserved region with NO_ACCESS pages.
+            unsafe { reserve(at, rounded) }
+        };
+        let Ok(p) = ptr else {
+            return core::ptr::null_mut();
+        };
+        let base = p as usize;
+        let committed = if want_commit {
+            vec![(base, base + rounded)]
+        } else {
+            Vec::new()
+        };
+        reservations()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                base,
+                Reservation {
+                    len: rounded,
+                    alloc_protect: fl_protect & 0xff,
+                    committed,
+                },
+            );
+        p.cast()
+    } else if want_commit && !addr.is_null() {
+        let (start, end) = round_range(addr as usize, size);
+        // SAFETY: commits pages within an existing reservation.
+        if unsafe { commit(start as *mut u8, end - start, prot) }.is_err() {
+            return core::ptr::null_mut();
+        }
+        let mut table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, res)) = find_reservation_mut(&mut table, start) {
+            res.mark_committed(start, end);
+        }
+        start as *mut c_void
     } else {
         panic!("hayt-platform::win32::VirtualAlloc: unsupported flags {alloc_type:#x}");
     }
@@ -88,18 +212,33 @@ pub unsafe extern "C" fn VirtualFree(addr: *mut c_void, size: usize, free_type: 
         return 0;
     }
     if free_type & MEM_DECOMMIT != 0 {
-        // SAFETY: forwarded to `hayt_platform::mem::decommit`.
-        i32::from(unsafe { decommit(addr.cast(), size) }.is_ok())
+        let (start, end) = round_range(addr as usize, size);
+        // SAFETY: caller decommits pages inside a live reservation.
+        let ok = unsafe { decommit(start as *mut u8, end - start) }.is_ok();
+        if ok {
+            let mut table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, res)) = find_reservation_mut(&mut table, start) {
+                res.mark_decommitted(start, end);
+            }
+        }
+        i32::from(ok)
     } else if free_type & MEM_RELEASE != 0 {
-        let len = if size != 0 {
+        let key = addr as usize;
+        let tracked = reservations()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        let len = if let Some(res) = tracked {
+            res.len
+        } else if size != 0 {
             size
         } else {
-            query(addr as usize).map_or(0, |r| r.len)
+            query(key).map_or(0, |r| r.len)
         };
         if len == 0 {
             return 0;
         }
-        // SAFETY: forwarded to `hayt_platform::mem::release`.
+        // SAFETY: releases the full tracked reservation range.
         i32::from(unsafe { release(addr.cast(), len) }.is_ok())
     } else {
         panic!("hayt-platform::win32::VirtualFree: unsupported flags {free_type:#x}");
@@ -135,17 +274,68 @@ pub unsafe extern "C" fn VirtualQuery(
     if buf.is_null() || len < core::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
         return 0;
     }
-    let Some(r) = query(addr as usize) else {
+    let a = addr as usize;
+    let table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+    let tracked = find_reservation(&table, a).map(|(b, r)| (b, r.clone()));
+    drop(table);
+
+    let Some(r) = query(a) else {
+        if let Some((base, res)) = tracked {
+            let state = if res.is_committed(a) {
+                MEM_COMMIT
+            } else {
+                MEM_RESERVE
+            };
+            let info = MEMORY_BASIC_INFORMATION {
+                BaseAddress: base as *mut c_void,
+                AllocationBase: base as *mut c_void,
+                AllocationProtect: res.alloc_protect,
+                PartitionId: 0,
+                RegionSize: res.len.saturating_sub(a - base),
+                State: state,
+                Protect: if state == MEM_COMMIT {
+                    res.alloc_protect
+                } else {
+                    0
+                },
+                Type: 0x20000,
+            };
+            // SAFETY: caller supplied writable `buf` of sufficient size.
+            unsafe { buf.write(info) };
+            return core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        }
         return 0;
     };
+
+    let (alloc_base, alloc_protect, state, prot) = if let Some((base, res)) = tracked {
+        let is_comm = res.is_committed(a);
+        (
+            base as *mut c_void,
+            res.alloc_protect,
+            if is_comm { MEM_COMMIT } else { MEM_RESERVE },
+            if is_comm {
+                from_protect(r.protect)
+            } else {
+                0
+            },
+        )
+    } else {
+        (
+            r.base as *mut c_void,
+            from_protect(r.protect),
+            MEM_COMMIT,
+            from_protect(r.protect),
+        )
+    };
+
     let info = MEMORY_BASIC_INFORMATION {
         BaseAddress: r.base as *mut c_void,
-        AllocationBase: r.base as *mut c_void,
-        AllocationProtect: from_protect(r.protect),
+        AllocationBase: alloc_base,
+        AllocationProtect: alloc_protect,
         PartitionId: 0,
         RegionSize: r.len,
-        State: MEM_COMMIT,
-        Protect: from_protect(r.protect),
+        State: state,
+        Protect: prot,
         Type: 0x20000, // MEM_PRIVATE
     };
     // SAFETY: caller supplied writable `buf` of at least `size_of::<MEMORY_BASIC_INFORMATION>()`.
@@ -250,7 +440,54 @@ mod tests {
                 core::mem::size_of::<MEMORY_BASIC_INFORMATION>()
             );
             assert_eq!(mbi.Protect, PAGE_READONLY);
-            assert_eq!(VirtualFree(p, 64 * 1024, MEM_RELEASE), 1);
+            assert_eq!(mbi.State, MEM_COMMIT);
+            assert_eq!(mbi.AllocationBase, p);
+            assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
+        }
+    }
+
+    #[test]
+    fn reserve_partial_commit_protect_query_and_release_size_zero() {
+        let total = 256 * 1024;
+        let second_64k = 64 * 1024;
+        let ps = page_size();
+        // SAFETY: owns the 256 KiB reservation throughout this test.
+        unsafe {
+            let base = VirtualAlloc(core::ptr::null(), total, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let sz = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+            assert_eq!(VirtualQuery(base, &mut mbi, sz), sz);
+            assert_eq!(mbi.AllocationBase, base);
+            assert_eq!(mbi.State, MEM_RESERVE);
+
+            let commit_at = (base as *mut u8).add(second_64k) as *mut c_void;
+            let got = VirtualAlloc(commit_at, 64 * 1024, MEM_COMMIT, PAGE_READWRITE);
+            assert_eq!(got, commit_at);
+
+            (commit_at as *mut u8).write(0x7f);
+            assert_eq!((commit_at as *mut u8).read(), 0x7f);
+
+            let mut old = 0u32;
+            assert_eq!(VirtualProtect(commit_at, ps, PAGE_READONLY, &mut old), 1);
+            assert_eq!(old, PAGE_READWRITE);
+
+            let mut mbi2 = MEMORY_BASIC_INFORMATION::default();
+            assert_eq!(VirtualQuery(commit_at, &mut mbi2, sz), sz);
+            assert_eq!(mbi2.AllocationBase, base);
+            assert_eq!(mbi2.State, MEM_COMMIT);
+            assert_eq!(mbi2.Protect, PAGE_READONLY);
+
+            assert_eq!(VirtualFree(base, 0, MEM_RELEASE), 1);
+
+            // Verify every 64 KiB chunk of the released 256 KiB range is now free.
+            for off in (0..total).step_by(64 * 1024) {
+                let mut mbi_after = MEMORY_BASIC_INFORMATION::default();
+                let addr = (base as *mut u8).add(off) as *const c_void;
+                let r = VirtualQuery(addr, &mut mbi_after, sz);
+                assert_eq!(r, 0, "region at offset {off:#x} is still mapped after MEM_RELEASE");
+            }
         }
     }
 
