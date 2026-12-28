@@ -645,7 +645,9 @@ impl<'a> LowerCtx<'a> {
         let f_to_slice = |s: &mut Self, v: AirV| -> AirV {
             let rint = s.air.declare_fn("air.fast_rint.f32", s.f32_ty, vec![s.f32_ty], 3);
             let r = s.air.emit(ab, s.f32_ty, AirOp::Call { func: rint, args: vec![v] });
-            s.air.emit(ab, s.i32_ty, AirOp::Cast { op: CastOp::FpToUi, v: r })
+            // A slice the title rounds out of range reads as zero, as on D3D;
+            // a bare fptoui of it would be out of range in AIR.
+            s.lower_float_to_int(ab, r, s.i32_ty, true)
         };
 
         // Compute/Vertex/Mesh stages have no implicit screen-space derivatives
@@ -1230,7 +1232,7 @@ impl<'a> LowerCtx<'a> {
                 let s_f = self.val_of(*args.get(5)?)?;
                 let rint = self.air.declare_fn("air.fast_rint.f32", self.f32_ty, vec![self.f32_ty], 3);
                 let r = self.air.emit(ab, self.f32_ty, AirOp::Call { func: rint, args: vec![s_f] });
-                let slice = self.air.emit(ab, self.i32_ty, AirOp::Cast { op: CastOp::FpToUi, v: r });
+                let slice = self.lower_float_to_int(ab, r, self.i32_ty, true);
                 let fn_id = self.air.declare_fn(
                     "air.gather_texture_2d_array.v4f32",
                     self.read_f32_ret,
