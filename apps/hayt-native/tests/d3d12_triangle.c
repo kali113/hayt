@@ -79,6 +79,8 @@ typedef HRESULT (*CreateCommandAllocatorFn)(void *this_ptr, UINT type, const GUI
 typedef HRESULT (*CreateCommandListFn)(void *this_ptr, UINT node_mask, UINT type, void *alloc, void *pso, const GUID *iid, void **out);
 typedef HRESULT (*CreateDescriptorHeapFn)(void *this_ptr, const void *desc, const GUID *iid, void **out);
 typedef void    (*CreateRtvFn)(void *this_ptr, void *resource, const void *desc, UINT64 handle);
+typedef void    (*CreateDsvFn)(void *this_ptr, void *resource, const void *desc, UINT64 handle);
+typedef void    (*ClearDsvFn)(void *this_ptr, UINT64 dsv, UINT flags, float depth, uint8_t stencil, UINT num_rects, const void *rects);
 typedef HRESULT (*CreateCommittedResourceFn)(
     void *this_ptr, const void *heap, UINT heap_flags, const void *desc,
     UINT state, const void *clear, const GUID *iid, void **out);
@@ -316,6 +318,7 @@ void _start(void) {
         SubRaster rast;
         SubU32 topo;
         SubRtFormats rtv;
+        SubU32 dsv;
         SubSample samp;
     } __attribute__((packed)) pso_stream = {
         .vs = { 1, 0, k_vs_dxbc, k_vs_dxbc_len },
@@ -324,6 +327,7 @@ void _start(void) {
         .rast = { 10, 3 /* SOLID */, 1 /* CULL_NONE */, 0, 0, 0.0f, 0.0f, 1, 0, 0, 0, 0 },
         .topo = { 14, 3 /* TRIANGLE */ },
         .rtv = { 15, { 28 /* R8G8B8A8_UNORM */, 0, 0, 0, 0, 0, 0, 0 }, 1 },
+        .dsv = { 16, 40 /* D32_FLOAT */ },
         .samp = { 17, 1, 0, 0 },
     };
     struct {
@@ -338,6 +342,31 @@ void _start(void) {
 
     /* 8. CreateRenderTargetView -> slot 20. */
     ((CreateRtvFn)vtbl_fn(device, 20))(device, rt, 0, rtv_handle);
+
+    /* 8b. Depth buffer (64x64 D32_FLOAT) + DSV heap -> device slots 14, 27, 21. */
+    HeapDesc dsv_hdesc = { 3 /* DSV */, 1, 0, 0 };
+    void *dsv_heap = 0;
+    hr = ((CreateDescriptorHeapFn)vtbl_fn(device, 14))(device, &dsv_hdesc, &IID_ID3D12DescriptorHeap, &dsv_heap);
+    if (hr != 0 || !dsv_heap) {
+        ExitProcess(70);
+    }
+    UINT64 dsv_handle = ((GetCpuHeapStartFn)vtbl_fn(dsv_heap, 9))(dsv_heap);
+    if (!dsv_handle) {
+        ExitProcess(71);
+    }
+    uint32_t ds_desc[14] = {
+        3 /* TEX2D */, 0, 0, 0,
+        64 /* width */, 0, 64 /* height */, 1 | (1 << 16) /* depth|mips */,
+        40 /* D32_FLOAT */, 1 /* sample count */, 0 /* quality */,
+        0x105 /* layout */, 2 /* D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL */, 0
+    };
+    void *ds = 0;
+    hr = ((CreateCommittedResourceFn)vtbl_fn(device, 27))(
+        device, &def_heap, 0, ds_desc, 0x10 /* DEPTH_WRITE */, 0, &IID_ID3D12Resource, &ds);
+    if (hr != 0 || !ds) {
+        ExitProcess(72);
+    }
+    ((CreateDsvFn)vtbl_fn(device, 21))(device, ds, 0, dsv_handle);
 
     /* 9. CreateFence -> slot 36. */
     void *fence = 0;
@@ -424,7 +453,8 @@ void _start(void) {
             }
         }
         ((ClearRtvFn)vtbl_fn(list, 52))(list, rtv_handle, red, 0, 0);
-        ((OmSetRenderTargetsFn)vtbl_fn(list, 50))(list, 1, &rtv_handle, 0, 0);
+        ((ClearDsvFn)vtbl_fn(list, 51))(list, dsv_handle, 1 /* DEPTH */, 1.0f, 0, 0, 0);
+        ((OmSetRenderTargetsFn)vtbl_fn(list, 50))(list, 1, &rtv_handle, 0, &dsv_handle);
         ((RsSetViewportsFn)vtbl_fn(list, 21))(list, 1, vp);
         ((RsSetScissorsFn)vtbl_fn(list, 22))(list, 1, sc);
         ((SetPipelineStateFn)vtbl_fn(list, 25))(list, pso);
@@ -519,6 +549,8 @@ void _start(void) {
 
     /* Release created objects in reverse order. */
     ((ReleaseFn)vtbl_fn(fence, 2))(fence);
+    ((ReleaseFn)vtbl_fn(ds, 2))(ds);
+    ((ReleaseFn)vtbl_fn(dsv_heap, 2))(dsv_heap);
     ((ReleaseFn)vtbl_fn(pso, 2))(pso);
     ((ReleaseFn)vtbl_fn(vb, 2))(vb);
     ((ReleaseFn)vtbl_fn(rb, 2))(rb);

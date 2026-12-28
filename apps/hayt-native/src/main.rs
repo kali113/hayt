@@ -53,7 +53,42 @@ enum Cmd {
     ProofB2,
 }
 
+#[cfg(target_os = "macos")]
+extern "C" fn crash_signal_handler(sig: i32) {
+    unsafe extern "C" {
+        fn backtrace(array: *mut *mut std::ffi::c_void, size: i32) -> i32;
+        fn backtrace_symbols_fd(
+            array: *const *mut std::ffi::c_void,
+            size: i32,
+            fd: i32,
+        );
+        fn _exit(status: i32) -> !;
+    }
+    eprintln!("hayt-native: FATAL SIGNAL {sig}");
+    let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 32];
+    // SAFETY: async-signal-safe frame capture and fd write to stderr.
+    unsafe {
+        let n = backtrace(frames.as_mut_ptr(), frames.len() as i32);
+        backtrace_symbols_fd(frames.as_ptr(), n, 2);
+        _exit(128 + sig);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_crash_handler() {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    // SAFETY: installs crash reporting for SIGBUS (10) and SIGSEGV (11).
+    unsafe {
+        signal(10, crash_signal_handler);
+        signal(11, crash_signal_handler);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    install_crash_handler();
     let cli = Cli::parse();
     let log_file = match &cli.cmd {
         Cmd::Run { log: Some(path), .. } => {
@@ -178,6 +213,26 @@ fn register_com_object(obj: *const std::ffi::c_void, slots: usize) {
 static CLEAR_DSV_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]
+fn safe_read_u64(addr: u64) -> Option<u64> {
+    if addr == 0 || (addr & 7) != 0 || addr < 0x1_0000 {
+        return None;
+    }
+    let mut val = 0u64;
+    let mut read = 0usize;
+    // SAFETY: kernel-checked copy via `mach_vm_read_overwrite`; unreadable pages return 0.
+    let ok = unsafe {
+        hayt_platform::win32::ReadProcessMemory(
+            hayt_platform::win32::GetCurrentProcess(),
+            addr as *const std::ffi::c_void,
+            (&raw mut val).cast(),
+            8,
+            &mut read,
+        )
+    };
+    (ok != 0 && read == 8).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
 fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
     let known = com_table()
         .lock()
@@ -225,44 +280,29 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
 
     // Register vtables of any newly returned child COM object written through an `out` pointer.
     for out_cand in [a3, a2, a4, a5, a6, a7] {
-        // Cheap heuristic only when `ret == 0` (S_OK) and `out_cand` is a valid non-null aligned stack/heap ptr.
-        if ret == 0 && out_cand != 0 && (out_cand & 7) == 0 && out_cand > 0x1_0000 {
-            // SAFETY: probe via `hayt_platform::mem::query` before reading.
-            if hayt_platform::mem::query(out_cand as usize).is_some() {
-                let maybe_obj = unsafe { *(out_cand as *const *const std::ffi::c_void) };
-                if !maybe_obj.is_null()
-                    && ((maybe_obj as usize) & 7) == 0
-                    && hayt_platform::mem::query(maybe_obj as usize).is_some()
+        if ret != 0 {
+            break;
+        }
+        let Some(maybe_obj) = safe_read_u64(out_cand) else { continue };
+        let Some(maybe_vtbl) = safe_read_u64(maybe_obj) else { continue };
+        let Some(first_fn) = safe_read_u64(maybe_vtbl) else { continue };
+        if first_fn <= 0x1_0000 {
+            continue;
+        }
+        let mut n = 0usize;
+        while n < 160 {
+            match safe_read_u64(maybe_vtbl.wrapping_add((n * 8) as u64)) {
+                Some(p) if p != 0 => n += 1,
+                _ => break,
+            }
+        }
+        if n >= 3 {
+            register_com_object(maybe_obj as *const std::ffi::c_void, n);
+            if n >= 128 {
+                if let Some(p51) = safe_read_u64(maybe_vtbl.wrapping_add(51 * 8))
+                    && p51 != 0
                 {
-                    let maybe_vtbl = unsafe { *(maybe_obj as *const *const u64) };
-                    if !maybe_vtbl.is_null()
-                        && ((maybe_vtbl as usize) & 7) == 0
-                        && hayt_platform::mem::query(maybe_vtbl as usize).is_some()
-                    {
-                        let first_fn = unsafe { *maybe_vtbl };
-                        if first_fn > 0x1_0000 {
-                            // Newly created `hayt-gpu` child object: register its vtable slots conservatively.
-                            // IUnknown (3) + ID3D12Object (4) + interface methods; stop at null or 160.
-                            let mut n = 0usize;
-                            while n < 160 {
-                                let p = unsafe { *maybe_vtbl.add(n) };
-                                if p == 0 {
-                                    break;
-                                }
-                                n += 1;
-                            }
-                            if n >= 3 {
-                                register_com_object(maybe_obj, n);
-                                // Record `ClearDepthStencilView` (slot 51) from command list vtables (>= 128 slots).
-                                if n >= 128 {
-                                    let p51 = unsafe { *maybe_vtbl.add(51) };
-                                    if p51 != 0 {
-                                        CLEAR_DSV_FN.store(p51, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    CLEAR_DSV_FN.store(p51, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
