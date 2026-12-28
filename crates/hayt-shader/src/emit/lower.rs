@@ -47,6 +47,7 @@ pub(crate) mod lds_waits;
 mod loops;
 mod mac;
 mod mesh;
+mod nested_image;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -487,6 +488,9 @@ struct Lower<'a> {
     waterfall_compares: Set<Site>,
     waterfall_reads: Set<Value>,
     waterfall_loads: Set<Site>,
+    /// The accesses of waterfall loops taken whose lanes are guarded
+    /// (`resource::nested`).
+    waterfall_guarded: Set<Site>,
     handles: Map<HandleKey, V>,
     /// Handles made in the entry block for descriptors at addresses the
     /// root parameters alone give (table and heap loads with no other
@@ -1202,6 +1206,7 @@ impl<'a> Lower<'a> {
             waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
             waterfall_reads: x.res.waterfall.reads.iter().copied().collect(),
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
+            waterfall_guarded: x.res.waterfall.guarded.iter().copied().collect(),
             handles: Map::default(),
             entry_handles: Map::default(),
             join_handles: Map::default(),

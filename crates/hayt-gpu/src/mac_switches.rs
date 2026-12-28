@@ -1478,6 +1478,13 @@ pub(crate) fn typed_fuse() -> bool {
     *ON.get_or_init(|| setting(std::env::var("HAYT_TYPED_FUSE").ok().as_deref(), false))
 }
 
+/// Whether in a waterfall loop over textures inside one over samplers, every lane the outer loop picked samples its
+/// own texture in one pass, behind that lane's condition (`hayt_shader::emit::Options::guarded_texture_waterfall`).
+/// Always on: the same results, exact or the inner loop stays.
+pub(crate) fn guarded_texture_waterfall() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod shader_clean_tests {
     use super::{shader_clean_passes, shader_clean_passes_with_superopt};

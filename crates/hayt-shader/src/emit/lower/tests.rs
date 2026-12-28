@@ -120,6 +120,18 @@ fn lower_mac(
     wave64: bool,
     mac: super::Mac,
 ) -> Result<Lowered, crate::ShaderError> {
+    lower_more(words, layout, used, wave64, mac, Default::default())
+}
+
+/// [`lower_mac`] with the waterfall loops `more` asks for traced too.
+fn lower_more(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    wave64: bool,
+    mac: super::Mac,
+    more: resource::MoreLoops,
+) -> Result<Lowered, crate::ShaderError> {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
     let native = NativeProgram {
@@ -137,7 +149,7 @@ fn lower_mac(
     };
     let p = ir::build(&native.code, wave64, 256).unwrap();
     let st = structure::structure(&p).unwrap();
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let res = resource::track_with(&p, &native.layout, native.stage, Some(&st), more)?;
     let io = io::raise(&p, &native).unwrap();
     lower(&Parts {
         native: &native,
@@ -611,6 +623,24 @@ fn a_waterfall_loop_that_only_sizes_takes_the_kind_of_the_sampled_one() {
     ];
     let (layout, used) = texture_and_uav_tables();
     lower_wave(&words, layout, used, false).unwrap();
+}
+
+#[test]
+fn a_texture_loop_inside_a_sampler_loop_is_guarded_when_asked() {
+    use crate::resource::nested_tests::NESTED;
+    let (layout, used) = texture_and_uav_tables();
+    let off = lower_more(NESTED, layout.clone(), used.clone(), false, Default::default(), Default::default())
+        .unwrap();
+    let on = lower_more(
+        NESTED,
+        layout,
+        used,
+        false,
+        Default::default(),
+        resource::MoreLoops { nested: true },
+    )
+    .unwrap();
+    assert_ne!(off.dxil, on.dxil, "the sample sits behind its lane's condition");
 }
 
 #[test]

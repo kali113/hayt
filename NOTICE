@@ -50,6 +50,9 @@ Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 fork are GPL-3.0-or-later. See LICENSE.
 Parts of the Pro look's settings and the local shadow denoiser patch are
 adapted from PengVIn (GPL-3.0-or-later).
+- crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
+  inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
+  changed for Hayt.
 
 Included third-party material
 -----------------------------

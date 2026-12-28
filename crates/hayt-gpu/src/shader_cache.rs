@@ -810,6 +810,15 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    // And a guard over a texture sampled inside a sampler's loop; off, nothing.
+    let key = if options.guarded_texture_waterfall {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"guarded texture waterfall 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -958,6 +967,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         meet_together: crate::mac_switches::meet_together(),
         first_lane: crate::mac_switches::first_lane(),
         typed_fuse: crate::mac_switches::typed_fuse(),
+        guarded_texture_waterfall: crate::mac_switches::guarded_texture_waterfall(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HAYT_HALVES_WHOLE_WAVE_LDS`).
@@ -2005,6 +2015,7 @@ mod tests {
             hayt_shader::emit::Options { meet_together: true, ..off },
             hayt_shader::emit::Options { first_lane: true, ..off },
             hayt_shader::emit::Options { typed_fuse: true, ..off },
+            hayt_shader::emit::Options { guarded_texture_waterfall: true, ..off },
             hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::SUPEROPT, ..off },
         ] {
             assert_ne!(translation_build(off), translation_build(on));
