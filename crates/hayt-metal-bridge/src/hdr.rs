@@ -19,6 +19,7 @@ const HDR10: u32 = 12;
 
 /// What the title and the layer were told, decided once.
 #[cfg(any(windows, target_os = "macos"))]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct Hdr {
     nits: [f32; 3],

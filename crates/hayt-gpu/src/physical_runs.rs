@@ -577,7 +577,7 @@ fn stage2_log(frames: f64) {
     let gpu = GPU_ON
         .load(Relaxed)
         .then(crate::alias_physical::take_counts);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let gpu = None;
     tracing::info!(
         "{}",

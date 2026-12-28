@@ -1276,7 +1276,7 @@ impl MetalPipeline {
         }
         #[cfg(any(windows, target_os = "macos"))]
         let depth = if depth_used && !prebuild { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let depth = {
             let _ = (depth_args, depth_used);
             0

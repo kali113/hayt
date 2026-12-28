@@ -978,14 +978,7 @@ pub fn apply(hash: &str, stage: &str, host: &HostShader) -> Option<(HostShader, 
 /// the file cannot take the translation's place.
 fn replaced(host: &HostShader, file: &File, layout_words: Option<u32>) -> Result<HostShader, String> {
     let structures = crate::mac_switches::metal_rt();
-    #[cfg(any(windows, target_os = "macos"))]
     let positions = structures && crate::metal::rt::positions_on();
-    #[cfg(target_os = "macos")]
-    let positions = structures
-        && std::env::var("HAYT_METAL_RT_POSITIONS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .is_some_and(|mb| (1..=4095).contains(&mb));
     #[cfg(not(any(windows, target_os = "macos")))]
     let positions = false;
     replaced_with(host, file, layout_words, structures, positions)

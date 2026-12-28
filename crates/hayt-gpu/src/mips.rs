@@ -1243,7 +1243,7 @@ fn detile(
         return d;
     };
     // Native tests can detile into ordinary memory, but have no GPU to upload to.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut scratch = vec![0u8; total as usize];
     #[cfg(any(windows, target_os = "macos"))]
     let mut made = Vec::with_capacity(parts.len());
@@ -1264,7 +1264,7 @@ fn detile(
             // which nothing else names yet.
             #[cfg(any(windows, target_os = "macos"))]
             let linear = unsafe { std::slice::from_raw_parts_mut(data.add(at as usize), size) };
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let linear = &mut scratch[at as usize..][..size];
             #[cfg(any(windows, test))]
             let banded = if bands::enabled() {
@@ -1615,7 +1615,7 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let (target, over) = (0, 0);
         #[cfg(any(windows, target_os = "macos"))]
         let (target, over) = (
@@ -1870,7 +1870,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 pub fn can_take_loaded(desc: &[u32; 14], size: u64) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::direct::can_take(&mipcard::resource_desc(desc), size);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (desc, size);
         false
@@ -1906,7 +1906,7 @@ pub fn refuse_direct_textures() {
 pub fn is_loaded(handle: u64) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::direct::stands(handle as usize);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = handle;
         false
@@ -1944,7 +1944,7 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     #[cfg(any(windows, target_os = "macos"))]
     return crate::metal::direct::prefix(handle as usize, len);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (handle, len);
         None

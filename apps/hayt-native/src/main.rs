@@ -175,6 +175,9 @@ fn register_com_object(obj: *const std::ffi::c_void, slots: usize) {
 
 /// Calls a registered `hayt-gpu` COM method using the Win64 -> AAPCS64 integer/pointer mapping.
 #[cfg(target_os = "macos")]
+static CLEAR_DSV_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
 fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
     let known = com_table()
         .lock()
@@ -190,9 +193,6 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
         // SAFETY: Win64 shadow space is at [rsp+0x08..0x28); stack args start at [rsp+0x28].
         unsafe { *rsp.add(off_words) }
     };
-    type ComFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
-    // SAFETY: `target` is a verified native `extern "system"` fn pointer from a `hayt-gpu` vtable.
-    let f: ComFn = unsafe { std::mem::transmute(target as usize) };
     let a0 = c.r[hayt_rt::reg::RCX];
     let a1 = c.r[hayt_rt::reg::RDX];
     let a2 = c.r[hayt_rt::reg::R8];
@@ -201,6 +201,22 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
     let a5 = stack(6); // [rsp + 0x30]
     let a6 = stack(7); // [rsp + 0x38]
     let a7 = stack(8); // [rsp + 0x40]
+
+    // `ClearDepthStencilView` (list slot 51) passes `depth: f32` in XMM3 on Win64 -> s0 on AAPCS64.
+    if target == CLEAR_DSV_FN.load(std::sync::atomic::Ordering::Relaxed) && target != 0 {
+        type ClearDsvFn = unsafe extern "C" fn(u64, u64, u32, f32, u8, u32, u64);
+        // SAFETY: verified `clear_dsv` vtable entry.
+        let f: ClearDsvFn = unsafe { std::mem::transmute(target as usize) };
+        let depth = f32::from_le_bytes([c.x[3][0], c.x[3][1], c.x[3][2], c.x[3][3]]);
+        unsafe { f(a0, a1, a2 as u32, depth, a4 as u8, a5 as u32, a6) };
+        c.r[hayt_rt::reg::RAX] = 0;
+        c.r[hayt_rt::reg::RSP] = c.r[hayt_rt::reg::RSP].wrapping_add(8);
+        return Some(());
+    }
+
+    type ComFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    // SAFETY: `target` is a verified native `extern "system"` fn pointer from a `hayt-gpu` vtable.
+    let f: ComFn = unsafe { std::mem::transmute(target as usize) };
     // SAFETY: forwarded straight into `hayt-gpu`'s own COM implementation.
     let ret = unsafe { f(a0, a1, a2, a3, a4, a5, a6, a7) };
     c.r[hayt_rt::reg::RAX] = ret;
@@ -237,6 +253,13 @@ fn try_com_dispatch(cpu: *mut hayt_rt::Cpu, target: u64) -> Option<()> {
                             }
                             if n >= 3 {
                                 register_com_object(maybe_obj, n);
+                                // Record `ClearDepthStencilView` (slot 51) from command list vtables (>= 128 slots).
+                                if n >= 128 {
+                                    let p51 = unsafe { *maybe_vtbl.add(51) };
+                                    if p51 != 0 {
+                                        CLEAR_DSV_FN.store(p51, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
                             }
                         }
                     }

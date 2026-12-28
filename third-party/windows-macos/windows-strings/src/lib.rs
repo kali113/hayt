@@ -42,5 +42,6 @@ mod pwstr;
 pub use pwstr::*;
 
 unsafe extern "C" {
+    #[allow(suspicious_runtime_symbol_definitions)]
     fn strlen(s: PCSTR) -> usize;
 }
