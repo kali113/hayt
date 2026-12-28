@@ -14,6 +14,7 @@
 #include "dualsense.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include "redstone.h"
 #ifdef HAYT_HAVE_FSR4
 #include "hayt_fsr4.h"
 #endif
@@ -107,6 +108,7 @@ static int drain_gpu_shared_enabled(void)
 static id<MTLFence> fence;
 // HAYT_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+static int mfx_redstone_enabled;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;

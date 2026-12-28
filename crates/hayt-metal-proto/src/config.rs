@@ -19,6 +19,21 @@ pub const PRESENT_FILTER_NEAREST: u64 = 0;
 pub const PRESENT_FILTER_LINEAR: u64 = 1;
 pub const PRESENT_FILTER_METALFX: u64 = 2;
 
+/// Frame generation backend encoded in `reserved[0]` low byte (ABI 42 unchanged;
+/// `reserved[2]` and `reserved[3]` are taken).
+pub const FG_KIND_MASK: u64 = 0xff;
+pub const FG_KIND_NONE: u64 = 0;
+pub const FG_KIND_METALFX: u64 = 1;
+pub const FG_KIND_REDSTONE: u64 = 2;
+
+/// Redstone math policy encoded in `reserved[0]` byte 1 (`HardwarePolicy` selects it).
+pub const REDSTONE_MATH_SHIFT: u32 = 8;
+pub const REDSTONE_MATH_MASK: u64 = 0xff;
+pub const REDSTONE_MATH_AUTO: u64 = 0;
+pub const REDSTONE_MATH_M5: u64 = 1;
+pub const REDSTONE_MATH_SIMD: u64 = 2;
+pub const REDSTONE_MATH_SIMD32: u64 = 3;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -128,6 +143,15 @@ impl BridgeConfig {
             get("HAYT_VISUAL_SHOT_DIR").is_some_and(|s| s.starts_with('/'))
                 && get("HAYT_VISUAL_SHOT_TRIGGER").is_some_and(|s| s.starts_with('/')),
         );
+        let fg_raw = get("HAYT_METALFX_FG").map(str::trim);
+        let (fg_enabled, fg_kind) = match fg_raw {
+            Some("0" | "false" | "off" | "OFF" | "") => (0, FG_KIND_NONE),
+            Some(s) if s.eq_ignore_ascii_case("redstone") || s.eq_ignore_ascii_case("amd-redstone") || s == "2" => {
+                (1, FG_KIND_REDSTONE)
+            }
+            Some(_) => (1, FG_KIND_METALFX),
+            None => (1, FG_KIND_METALFX),
+        };
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -140,7 +164,7 @@ impl BridgeConfig {
             mtl4_fg_async_q: flag("HAYT_MTL4_FG_ASYNC_Q", 0),
             mtl4_present_when_done: flag("HAYT_MTL4_PRESENT_WHEN_DONE", 0),
             _reserved_mtl4_stall: 0,
-            fg_enabled: flag("HAYT_METALFX_FG", 1),
+            fg_enabled,
             fg_settle: flag("HAYT_METALFX_FG_SETTLE", 1),
             fg_scene: flag("HAYT_METALFX_FG_SCENE", 1),
             fg_hitch_skip: flag("HAYT_METALFX_FG_HITCH_SKIP", 1),
@@ -163,8 +187,14 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            reserved: [0; 4],
+            reserved: [fg_kind, 0, 0, 0],
         }
+    }
+
+    /// Packs the `HardwarePolicy`-selected Redstone math mode into byte 1 of `reserved[0]`.
+    pub fn set_redstone_math(&mut self, math: u64) {
+        self.reserved[0] = (self.reserved[0] & FG_KIND_MASK)
+            | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -242,6 +272,16 @@ mod tests {
         assert_eq!(cfg.tex_heap_mb, 64);
         assert_eq!(cfg.present_filter, PRESENT_FILTER_METALFX);
         assert_eq!(cfg.visual_shot_enabled, 1);
+        assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_METALFX);
+
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        let mut rs = BridgeConfig::from_env_map(&env);
+        rs.set_redstone_math(REDSTONE_MATH_SIMD);
+        assert_eq!(rs.fg_enabled, 1);
+        assert_eq!(rs.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+        assert_eq!((rs.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+        assert_eq!(rs.reserved[2], 0);
+        assert_eq!(rs.reserved[3], 0);
     }
 
     #[test]

@@ -3819,27 +3819,54 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
                     if (depth_ok && sw >= 64 && sh >= 64
                         && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
-                        id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
+                        int use_rs_snap = mfx_redstone_enabled != 0;
+                        id<MTLComputePipelineState> spso = use_rs_snap
+                            ? redstone_take_program(depth_is_r32f)
+                            : mfx_fg_snap_pipeline(depth_is_r32f);
+                        if (!spso && use_rs_snap) {
+                            use_rs_snap = 0;
+                            spso = mfx_fg_snap_pipeline(depth_is_r32f);
+                        }
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
-                            id<MTLTexture> snap_d = mfx_ensure_private_tex(
-                                &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
-                                sw, sh, MTLPixelFormatR32Float,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                            id<MTLTexture> snap_m = mfx_ensure_private_tex(
-                                &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
-                                sw, sh, motion_tex.pixelFormat,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            id<MTLTexture> snap_d = nil;
+                            id<MTLTexture> snap_m = nil;
+                            if (use_rs_snap) {
+                                int turn = rs_turn = !rs_turn;
+                                rs_depth_no[turn] = ++rs_depth_count;
+                                snap_d = mfx_ensure_private_tex(
+                                    &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],
+                                    sw, sh, MTLPixelFormatR32Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                snap_m = mfx_ensure_private_tex(
+                                    &rs_motion, &rs_motion_w, &rs_motion_h, &rs_motion_fmt, &rs_motion_usage,
+                                    sw, sh, MTLPixelFormatRG16Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            } else {
+                                snap_d = mfx_ensure_private_tex(
+                                    &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
+                                    sw, sh, MTLPixelFormatR32Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                snap_m = mfx_ensure_private_tex(
+                                    &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
+                                    sw, sh, motion_tex.pixelFormat,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            }
                             if (snap_d && snap_m) {
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                float take_sx = fg_mv_scale_custom ? fg_mv_sx : smv_sx;
+                                float take_sy = fg_mv_scale_custom ? fg_mv_sy : smv_sy;
+                                uint32_t depth_rev = (uflags & 0x8ull) != 0 ? 1u : 0u;
                                 struct fg_snap_args sa = {
                                     (uint32_t)sw, (uint32_t)sh,
-                                    fg_mv_scale_custom ? fg_mv_sx : smv_sx,
-                                    fg_mv_scale_custom ? fg_mv_sy : smv_sy,
-                                    (uflags & 0x8ull) != 0 ? 1u : 0u,
+                                    take_sx, take_sy,
+                                    depth_rev,
                                     fg_clean() ? ((env_preserve_motion ? 2u : 1u) | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
                                 };
+                                struct redstone_take ra = use_rs_snap
+                                    ? redstone_take_args((uint32_t)sw, (uint32_t)sh, take_sx, take_sy, cam_near, cam_far, (int)depth_rev)
+                                    : (struct redstone_take){0};
                                 M4_PREP_DISPATCH();
                                 if (ok) {
                                     if (compute_dirty) {
@@ -3853,9 +3880,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     [at_c setTexture:snap_d.gpuResourceID atIndex:2];
                                     [at_c setTexture:snap_m.gpuResourceID atIndex:3];
                                     cb_wrote_fg_snap = 1;
-                                    [at_c setAddress:M4_TLAB(&sa, sizeof(sa)) atIndex:0];
-                                    [ce4 dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
-                                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                    [at_c setAddress:(use_rs_snap ? M4_TLAB(&ra, sizeof(ra)) : M4_TLAB(&sa, sizeof(sa))) atIndex:0];
+                                    if (use_rs_snap) {
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((sw + 7) / 8, (sh + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                    } else {
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                    }
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 1;
                                     if (fg_project_enabled && !fg_project_failed && fg_risk_pso && fg_risk_wanted()) {

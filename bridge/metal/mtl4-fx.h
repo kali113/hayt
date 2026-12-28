@@ -998,7 +998,7 @@ static BOOL present_mtl4_body_impl(
     int disp_bail_hold = 0;
 
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
-    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
+    if (__builtin_expect((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) || mfx_redstone_enabled, 0)) {
         int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
         if (fg_pass_capture_enabled()) {
             if (!has_snap && src && pipeline) has_snap = fg_pass_capture_mtl4(src, q4, frame_id);
@@ -1011,7 +1011,118 @@ static BOOL present_mtl4_body_impl(
         NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
         fg_snap_w = 0;
         fg_snap_h = 0;
-        if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
+        BOOL rs_handled = NO;
+        if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
+            NSUInteger in_w = snap_w, in_h = snap_h;
+            NSUInteger out_w = src.width, out_h = src.height;
+            char rs_why[256] = "";
+            int rs_st = redstone_ready(src.pixelFormat, out_w, out_h, in_w, in_h, rs_why, sizeof rs_why);
+            if (rs_st < 0) {
+                fprintf(stderr, "hayt_metal: AMD Redstone unavailable for %lux%lu (%s); falling back to MetalFX\n",
+                        (unsigned long)out_w, (unsigned long)out_h, rs_why);
+                mfx_redstone_enabled = 0;
+            } else if (rs_st == 0) {
+                rs_handled = YES;
+                drawable_interp = nil;
+            } else {
+                rs_handled = YES;
+                MTLTextureUsage rs_col_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                id<MTLTexture> rs_prev = fg_prev_color;
+                int rs_prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                    && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
+                    && fg_prev_fmt == (u64)src.pixelFormat;
+                if (!rs_prev_ok || !drawable_interp) {
+                    id<MTLTexture> seed = mfx_ensure_private_tex(
+                        &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
+                        out_w, out_h, src.pixelFormat, rs_col_u, nil);
+                    if (seed) {
+                        fg_seed_dst = seed;
+                        fg_seeded_this_frame = 1;
+                        atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
+                        fg_need_reset = 1;
+                        fg_prev_time_ns = now_ns();
+                    }
+                    drawable_interp = nil;
+                } else {
+                    NSMutableArray *rs_retain = [NSMutableArray new];
+                    id<MTLTexture> rs_cur = mfx_ensure_private_tex(
+                        &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
+                        out_w, out_h, src.pixelFormat, rs_col_u, rs_retain);
+                    id<MTLTexture> rs_dst = mfx_ensure_private_tex(
+                        &rs_out, &rs_out_w, &rs_out_h, &rs_out_fmt, &rs_out_usage,
+                        out_w, out_h, src.pixelFormat, rs_col_u | MTLTextureUsageRenderTarget, rs_retain);
+                    int ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+                    if (rs_cur && rs_dst && queue && mtl4_wait_sem(mtl4_pres_sem[ip_slot], "present_rs_disp")) {
+                        u64 rs_sync = ++mtl4_xval;
+                        [q4 signalEvent:mtl4_xev value:rs_sync];
+                        id<MTLCommandBuffer> rcb = [queue commandBuffer];
+                        [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
+                        id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
+                        [rbe copyFromTexture:src toTexture:rs_cur];
+                        [rbe endEncoding];
+                        id<MTLTexture> r_depth = rs_depth[rs_turn];
+                        id<MTLTexture> r_old = (!fg_need_reset && !fg_snap_reset && rs_depth_no[!rs_turn] == rs_depth_used)
+                            ? rs_depth[!rs_turn] : nil;
+                        struct redstone_picture rp = {
+                            .now = rs_cur, .before = rs_prev, .depth = r_depth, .depth_before = r_old,
+                            .motion = rs_motion, .out = rs_dst, .fence = nil,
+                            .fov = fg_snap_fov, .reset = (fg_need_reset || fg_snap_reset),
+                        };
+                        rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
+                                                     1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
+                        char make_why[256] = "";
+                        int made = redstone_make(rcb, &rp, make_why, sizeof make_why);
+                        if (made < 0) {
+                            fprintf(stderr, "hayt_metal: AMD Redstone failed (%s); falling back to MetalFX\n", make_why);
+                            mfx_redstone_enabled = 0;
+                            dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
+                            drawable_interp = nil;
+                        } else {
+                            rs_depth_used = rs_depth_no[rs_turn];
+                            u64 rs_done = ++mtl4_xval;
+                            [rcb encodeSignalEvent:mtl4_xev value:rs_done];
+                            [rcb commit];
+                            [q4 waitForEvent:mtl4_xev value:rs_done];
+                            if (made > 0) {
+                                fg_disp_ready = 1;
+                                disp_ip_slot = ip_slot;
+                                disp_cur_c = rs_cur;
+                                disp_out_c = rs_dst;
+                                disp_prev_c = rs_prev;
+                                disp_depth_tex = r_depth;
+                                disp_motion_tex = rs_motion;
+                                disp_reset_fg = fg_need_reset || fg_snap_reset;
+                                disp_risky = NO;
+                                disp_projected = NO;
+                                disp_settled = NO;
+                                disp_half_dt = fg_ema_dt > 0.0 ? fg_ema_dt * 0.5 : (1.0 / 60.0);
+                                fg_paced_real = 1;
+                                fg_pace_dt = disp_half_dt;
+                                u64 rs_seq = ++fg_interp_count;
+                                if (rs_seq == 1) {
+                                    fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s)\n",
+                                            (unsigned long)in_w, (unsigned long)in_h,
+                                            (unsigned long)out_w, (unsigned long)out_h, redstone_way());
+                                }
+                            } else {
+                                dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
+                                drawable_interp = nil;
+                            }
+                            fg_need_reset = 0;
+                            id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
+                            u64 tmp_u;
+                            tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
+                            tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
+                            tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
+                            tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
+                        }
+                    } else {
+                        drawable_interp = nil;
+                    }
+                }
+            }
+        }
+        if (!rs_handled && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
             BOOL mfx_split = split && !layered; // the settle step puts this HUD on top
