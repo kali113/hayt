@@ -17,6 +17,8 @@ thread_local! {
     static TYPED_FUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `emit::Options::join_reads` for the programs this thread makes (mac).
     static JOIN_READS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// `emit::Options::light_descalar` for the programs this thread makes (mac).
+    static LIGHT_DESCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     pub(crate) static LOST_DISCARD: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -42,6 +44,9 @@ bool_scope!(NoLoopDiscardScope, NO_LOOP_DISCARD);
 bool_scope!(MeetTogetherScope, MEET_TOGETHER);
 bool_scope!(FirstLaneScope, FIRST_LANE);
 bool_scope!(TypedFuseScope, TYPED_FUSE);
+/// Sets `emit::Options::light_descalar` for the programs this thread makes until
+/// it is dropped (mac).
+bool_scope!(LightDescalarScope, LIGHT_DESCALAR);
 
 /// Sets `emit::Options::join_reads` for the programs this thread makes until
 /// it is dropped (mac).
@@ -348,6 +353,8 @@ pub(crate) struct Shader {
     pub typed_fuse: bool,
     /// `emit::Options::join_reads`, from the thread's [`JoinReadsScope`] (mac).
     pub join_reads: u8,
+    /// `emit::Options::light_descalar`, from [`LightDescalarScope`] (mac).
+    pub light_descalar: bool,
     /// Set when lowering emitted a native 64-bit typed texture atomic
     /// (`air_direct` + `native_atomics`), so `emit_with` can re-lower with
     /// locked spinloops if Direct-AIR declines the shader.
@@ -426,6 +433,7 @@ impl Shader {
             first_lane: FIRST_LANE.with(std::cell::Cell::get),
             typed_fuse: TYPED_FUSE.with(std::cell::Cell::get),
             join_reads: JOIN_READS.with(std::cell::Cell::get),
+            light_descalar: LIGHT_DESCALAR.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
             used_hair_order: false,
         }
@@ -931,6 +939,10 @@ impl Shader {
         // Mac (`Options::join_reads`): after the clean-up, before single reads are made again.
         if self.join_reads != 0 {
             self.m.join_reads(self.join_reads);
+        }
+        // Mac (`Options::light_descalar`): after the clean-up, which would undo it.
+        if self.light_descalar && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
+            self.m.light_descalar();
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.

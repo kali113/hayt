@@ -173,6 +173,13 @@ Adapted code
   contribution (https://github.com/sahib453/WinMac/pull/813,
   GPL-3.0-or-later), changed for Hayt's passes, Direct-AIR and
   HardwarePolicy.
+- In crates/hayt-shader/src/emit/bitcode/opt/:
+    light_descalar.rs
+  adapted from HybridMac (GPL-3.0-or-later), Copyright (C) 2026 bobaknabe, and
+  changed for Hayt. Under that project's additional term (GPL version 3,
+  section 7 b):
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

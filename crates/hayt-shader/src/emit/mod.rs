@@ -1021,6 +1021,10 @@ pub struct Options {
     /// branch that comes together again. The same results, where the
     /// converter adds no bounds checks. The shader cache keys on it. Mac.
     pub join_reads: u8,
+    /// In compute loops over light masks that the wave walks together, each lane
+    /// takes its own next light (`bitcode::opt::light_descalar`): the same
+    /// results. The shader cache keys on it. Mac.
+    pub light_descalar: bool,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1773,6 +1777,7 @@ fn emit_pruned(
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
     let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
+    let _light_descalar = shader::LightDescalarScope::new(options.light_descalar);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a
