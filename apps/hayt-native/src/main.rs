@@ -34,6 +34,9 @@ enum Cmd {
         /// Working directory for translated C units and compiled dylib.
         #[arg(long)]
         work_dir: Option<PathBuf>,
+        /// Optional file path to write the run log (in addition to stderr errors).
+        #[arg(long)]
+        log: Option<PathBuf>,
         /// Optional file to read raw bytes from? No: print return value as decimal/hex.
         #[arg(long)]
         quiet: bool,
@@ -51,14 +54,35 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .try_init();
     let cli = Cli::parse();
+    let log_file = match &cli.cmd {
+        Cmd::Run { log: Some(path), .. } => {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("opening log file {}", path.display()))?;
+            Some(std::sync::Mutex::new(f))
+        }
+        _ => None,
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if let Some(file) = log_file {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(file)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
     match cli.cmd {
         Cmd::BridgeCheck => cmd_bridge_check(),
         Cmd::Run {
@@ -66,6 +90,7 @@ fn main() -> Result<()> {
             export,
             arg,
             work_dir,
+            log: _,
             quiet,
         } => cmd_run(&pe, export.as_deref(), &arg, work_dir.as_deref(), quiet),
         Cmd::ProofB => cmd_proof_b(),
