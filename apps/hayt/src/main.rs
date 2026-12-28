@@ -27,6 +27,7 @@ mod mods;
 mod mips;
 #[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
+mod probe_spacing;
 mod replay;
 mod run;
 mod shader;

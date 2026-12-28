@@ -924,6 +924,7 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::cull_area::install(image.base(), image.info().size_of_image as usize) };
     crate::camera_turn::install(image.base(), image.info().size_of_image as usize);
+    crate::probe_spacing::install(image.base(), image.info().size_of_image as usize);
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
