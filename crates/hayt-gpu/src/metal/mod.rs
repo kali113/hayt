@@ -25,7 +25,7 @@ pub(crate) mod queue;
 // `HAYT_METAL_RT`: Metal acceleration structures beside the console's.
 #[cfg(windows)]
 pub(crate) mod rt;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod stream;
 #[cfg(windows)]
 pub(crate) mod texture;
@@ -64,10 +64,8 @@ use bridge::{LayerArgs, PanelArgs, PresentArgs};
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
 pub(crate) use bridge::{DepthArgs, VertexInput, blend_word};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use stream::{Handle, Stream};
-#[cfg(target_os = "macos")]
-pub(crate) type Handle = u64;
 #[cfg(target_os = "macos")]
 pub(crate) type GeometrySizes = [u64; 3];
 
@@ -854,7 +852,7 @@ impl Metal {
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };

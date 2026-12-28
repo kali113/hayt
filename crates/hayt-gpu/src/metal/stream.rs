@@ -9,6 +9,17 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
+/// Wraps a title-memory page table can name.
+pub(crate) const PAGE_IDS: u32 = 1 << 18;
+
+/// View-heap index of a page-table wrap's SRV/UAV pair (or the null pair).
+pub(crate) fn pair_index_of(first: u32, id: Option<u32>) -> u32 {
+    match id {
+        Some(id) if id < PAGE_IDS => first + 2 * id,
+        _ => first + 2 * PAGE_IDS,
+    }
+}
+
 /// Command kinds; tools/macos/build-metal-bridge.sh has the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -1332,7 +1343,7 @@ impl Stream {
                 Fix::Gpu { word } => cur_words[word] != gpu,
                 Fix::Bytes { unit, byte } => read_u64(cur_bytes, unit, byte) != gpu,
                 Fix::PairIndex { unit, byte, first, uav } => {
-                    read_u32(cur_bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
+                    read_u32(cur_bytes, unit, byte) != pair_index_of(first, id) + u32::from(uav)
                 }
                 Fix::WrapOffset { unit, byte } => read_u32(cur_bytes, unit, byte) != wrap_offset as u32,
             };
@@ -1349,7 +1360,7 @@ impl Stream {
                 },
                 // SAFETY: as in `read_u32`.
                 Fix::PairIndex { unit, byte, first, uav } => unsafe {
-                    let value = super::pages::pair_index_of(first, id) + u32::from(uav);
+                    let value = pair_index_of(first, id) + u32::from(uav);
                     bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().write_unaligned(value);
                 },
                 // SAFETY: as in `read_u32`.

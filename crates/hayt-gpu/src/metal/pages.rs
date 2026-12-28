@@ -43,7 +43,7 @@ use super::Handle;
 use crate::descriptor::metal::Slot16;
 
 /// Wraps a table can name.
-pub(crate) const IDS: u32 = 1 << 18;
+pub(crate) const IDS: u32 = super::stream::PAGE_IDS;
 /// Entries a view heap's twin keeps after the title's slots: a pair per
 /// id, then the null pair.
 pub(crate) const PAIR_ENTRIES: u32 = 2 * IDS + 2;
@@ -115,12 +115,7 @@ unsafe impl Sync for Table {}
 
 /// The heap index of wrap `id`'s pair (its raw SRV; the UAV is next) in a
 /// view heap twin whose pairs start at `first`, else of its null pair.
-pub(crate) fn pair_index_of(first: u32, id: Option<u32>) -> u32 {
-    match id {
-        Some(id) if id < IDS => first + 2 * id,
-        _ => first + 2 * IDS,
-    }
-}
+pub(crate) use super::stream::pair_index_of;
 
 impl Table {
     /// Where this table's pairs start in its view heap twin.
