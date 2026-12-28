@@ -124,6 +124,9 @@ use super::*;
 pub(crate) struct Mac {
     /// Native Metal with 32-lane host waves.
     pub native_metal: bool,
+    /// One ballot handed across the halves for every read of the same
+    /// condition in a block (`emit::Options::wave64_ballot_reuse`).
+    pub ballot_reuse: bool,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).

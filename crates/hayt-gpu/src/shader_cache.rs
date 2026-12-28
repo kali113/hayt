@@ -763,6 +763,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.wave64_ballot_reuse {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"wave64 ballot reuse 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.counted_loops {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -946,6 +954,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         lds_waits: crate::mac_switches::lds_waits(),
+        wave64_ballot_reuse: crate::mac_switches::wave64_ballot_reuse(),
         counted_loops: crate::mac_switches::counted_loops(),
         no_loop_discard: crate::mac_switches::no_loop_discard(),
         meet_together: crate::mac_switches::meet_together(),
@@ -1960,6 +1969,7 @@ mod tests {
         let off = hayt_shader::emit::Options::default();
         for on in [
             hayt_shader::emit::Options { lds_waits: true, ..off },
+            hayt_shader::emit::Options { wave64_ballot_reuse: true, ..off },
             hayt_shader::emit::Options { counted_loops: true, ..off },
             hayt_shader::emit::Options { no_loop_discard: true, ..off },
             hayt_shader::emit::Options { meet_together: true, ..off },
