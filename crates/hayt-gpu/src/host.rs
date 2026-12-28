@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR};
@@ -7399,7 +7400,7 @@ extern "system" fn window_proc(
 
 #[cfg(windows)]
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("Hayt");
+    const CLASS: PCWSTR = windows::core::w!("Hayt");
     let title: Vec<_> = crate::window_title().encode_utf16().chain([0]).collect();
     // SAFETY: registers our class once and creates a window of it.
     unsafe {

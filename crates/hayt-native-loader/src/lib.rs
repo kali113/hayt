@@ -11,6 +11,8 @@
 //! `docs/native-host.md` explains the design and the interfaces other
 //! components (the Metal backend, the recompiler) code against.
 
+#![cfg(target_os = "macos")]
+
 #[cfg(not(target_arch = "aarch64"))]
 compile_error!(
     "the macOS host is a native arm64 build only: build without --target x86_64-apple-darwin (Rosetta support was removed, #196)"
