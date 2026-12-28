@@ -608,6 +608,7 @@ pub fn shaders(profile: Option<&Profile>) -> Result<(hayt_core::title_defaults::
         Some(p.section::<sec::Shaders>("shaders")?.map(|s| hayt_core::title_defaults::Defaults {
             uav_size_level0: s.uav_size_level0,
             halves_whole_wave_lds: s.halves_whole_wave_lds,
+            halves_lds_order: s.halves_lds_order,
             no_depth_write: s.no_depth_write,
             texture_back: s.texture_back,
             exposure: s.exposure.map(|e| (e.program, e.step_byte)),
