@@ -98,6 +98,38 @@ pub enum Binding {
     Raw(unsafe extern "C" fn(*mut Cpu)),
 }
 
+/// Maps well-known Windows DLL ordinal imports to their canonical export name.
+pub fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
+    let base = dll.to_ascii_lowercase();
+    match (base.as_str(), ord) {
+        ("ws2_32.dll", 1) => Some("accept"),
+        ("ws2_32.dll", 2) => Some("bind"),
+        ("ws2_32.dll", 3) => Some("closesocket"),
+        ("ws2_32.dll", 4) => Some("connect"),
+        ("ws2_32.dll", 6) => Some("getsockname"),
+        ("ws2_32.dll", 7) => Some("getsockopt"),
+        ("ws2_32.dll", 9) => Some("htons"),
+        ("ws2_32.dll", 10) => Some("ioctlsocket"),
+        ("ws2_32.dll", 11) => Some("inet_addr"),
+        ("ws2_32.dll", 13) => Some("listen"),
+        ("ws2_32.dll", 16) => Some("recv"),
+        ("ws2_32.dll", 17) => Some("recvfrom"),
+        ("ws2_32.dll", 18) => Some("select"),
+        ("ws2_32.dll", 19) => Some("send"),
+        ("ws2_32.dll", 20) => Some("sendto"),
+        ("ws2_32.dll", 21) => Some("setsockopt"),
+        ("ws2_32.dll", 22) => Some("shutdown"),
+        ("ws2_32.dll", 23) => Some("socket"),
+        ("ws2_32.dll", 52) => Some("gethostbyname"),
+        ("ws2_32.dll", 57) => Some("gethostname"),
+        ("ws2_32.dll", 111) => Some("WSAGetLastError"),
+        ("ws2_32.dll", 115) => Some("WSAStartup"),
+        ("ws2_32.dll", 151) => Some("__WSAFDIsSet"),
+        ("gameinput.dll", 1) => Some("GameInputCreate"),
+        _ => None,
+    }
+}
+
 /// An import the host provides, by name (the DLL name is not checked in this prototype).
 pub struct Import {
     pub name: &'static str,
@@ -621,9 +653,14 @@ impl Host {
             for e in &m.entries {
                 let name = match &e.symbol {
                     hayt_pe::ImportSymbol::Name { name, .. } => name.as_str(),
-                    hayt_pe::ImportSymbol::Ordinal(_) => {
-                        missing.push(format!("{}!{}", m.dll, e.symbol));
-                        continue;
+                    hayt_pe::ImportSymbol::Ordinal(ord) => {
+                        match ordinal_name(&m.dll, *ord) {
+                            Some(n) => n,
+                            None => {
+                                missing.push(format!("{}!{}", m.dll, e.symbol));
+                                continue;
+                            }
+                        }
                     }
                 };
                 let Some(imp) = by_name.get(name) else {

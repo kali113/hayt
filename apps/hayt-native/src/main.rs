@@ -35,6 +35,8 @@ mod win32_core_ext;
 #[cfg(target_os = "macos")]
 mod win32_window;
 #[cfg(target_os = "macos")]
+mod ws2_32;
+#[cfg(target_os = "macos")]
 mod xmem;
 
 #[derive(Parser)]
@@ -520,6 +522,7 @@ fn native_imports() -> Vec<hayt_rt::Import> {
     imports.extend(group6_base::imports());
     imports.extend(libhttpclient::imports());
     imports.extend(group6_audio_misc::imports());
+    imports.extend(ws2_32::imports());
     imports.push(hayt_rt::Import {
         name: "GetProcAddress",
         binding: hayt_rt::Binding::Typed(w32_get_proc_address as *const std::ffi::c_void, "ii>i"),
@@ -574,7 +577,8 @@ fn cmd_check_imports(pe_path: &Path) -> Result<()> {
                         hayt_pe::ImportSymbol::Name { name, .. } => {
                             provided.contains(name.as_str())
                         }
-                        hayt_pe::ImportSymbol::Ordinal(_) => false,
+                        hayt_pe::ImportSymbol::Ordinal(ord) => hayt_rt::ordinal_name(&m.dll, *ord)
+                            .is_some_and(|n| provided.contains(n)),
                     };
                     if !ok {
                         missing.push(format!("{kind}: {}!{}", m.dll, entry.symbol));
