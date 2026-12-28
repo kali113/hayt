@@ -31,6 +31,8 @@ Adapted code
   changed for Hayt.
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
+- crates/hayt-gpu/src/descriptor/inline.rs: the placed-view shape table
+  indexed by hash instead of a second copy, adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material

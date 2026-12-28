@@ -162,12 +162,55 @@ impl Hash for ShapeKey {
     }
 }
 
+/// One shard's shapes: by a shape's hash, the number of the first shape that
+/// has it (compared against the slab before it is taken), and the shapes
+/// whose hash another one had first. The shapes themselves as keys took 116
+/// bytes each a second time, looked up at random by every placed view the
+/// title writes.
+struct ShapeIndex {
+    by_hash: FxHashMap<u64, u32>,
+    twins: FxHashMap<ShapeKey, u32>,
+}
+
+impl ShapeIndex {
+    fn new() -> Self {
+        Self {
+            by_hash: FxHashMap::with_hasher(FxBuildHasher),
+            twins: FxHashMap::with_hasher(FxBuildHasher),
+        }
+    }
+
+    fn number(&self, hash: u64, shape: &Shape) -> Option<u32> {
+        self.number_with(hash, shape, |at| shape_get(at as usize) == Some(shape))
+    }
+
+    fn number_with(&self, hash: u64, shape: &Shape, first_is: impl Fn(u32) -> bool) -> Option<u32> {
+        let &at = self.by_hash.get(&hash)?;
+        if first_is(at) {
+            Some(at)
+        } else {
+            self.twins.get(&ShapeKey(*shape)).copied()
+        }
+    }
+
+    /// Records `shape` under `at`; whether its hash was new.
+    fn add(&mut self, hash: u64, shape: Shape, at: u32) -> bool {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.by_hash.entry(hash) {
+            e.insert(at);
+            true
+        } else {
+            self.twins.insert(ShapeKey(shape), at);
+            false
+        }
+    }
+}
+
 #[repr(align(128))]
-struct ShapeShard(RwLock<FxHashMap<ShapeKey, u32>>);
+struct ShapeShard(RwLock<ShapeIndex>);
 
 static SHAPE_SHARDS: LazyLock<Box<[ShapeShard]>> = LazyLock::new(|| {
     (0..SHAPE_SHARD_COUNT)
-        .map(|_| ShapeShard(RwLock::new(FxHashMap::with_hasher(FxBuildHasher))))
+        .map(|_| ShapeShard(RwLock::new(ShapeIndex::new())))
         .collect::<Vec<_>>()
         .into_boxed_slice()
 });
@@ -428,14 +471,13 @@ fn shape_number(shape: Shape) -> Option<u32> {
     }) {
         return Some(id);
     }
-    let key = ShapeKey(shape);
     let shard = &SHAPE_SHARDS[((h ^ (h >> 32)) as usize) & (SHAPE_SHARD_COUNT - 1)];
-    let found = shard.0.read().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+    let found = shard.0.read().unwrap_or_else(|e| e.into_inner()).number(h, &shape);
     let at = match found {
         Some(at) => at,
         None => {
             let mut map = shard.0.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(&at) = map.get(&key) {
+            if let Some(at) = map.number(h, &shape) {
                 at
             } else {
                 let at = claim_shape_id()?;
@@ -467,7 +509,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
                     slab.plain_buf[local >> 6].fetch_or(1u64 << (local & 63), Ordering::Release);
                 }
                 let _ = slab.shapes[id & SHAPE_SLAB_MASK].set(shape);
-                map.insert(key, at);
+                map.add(h, shape, at);
                 at
             }
         }
@@ -546,6 +588,26 @@ pub(super) fn shapes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two shapes with the same hash keep numbers of their own.
+    #[test]
+    fn shapes_with_one_hash_are_told_apart() {
+        let mut s = ShapeIndex::new();
+        let shape = |n: u32| -> Shape { (n % 2 == 0, [n; 14], [n + 1; 14]) };
+        // Hash 7 for the first three, 8 for the others; `first_is` stands in
+        // for the slab: the shape kept under that number is the one asked for.
+        let hash_of = |n: u32| 7 + u64::from(n / 3);
+        for n in 0..6u32 {
+            assert_eq!(s.add(hash_of(n), shape(n), n), n % 3 == 0, "hash new for every third shape");
+        }
+        for n in 0..6u32 {
+            assert_eq!(s.by_hash[&hash_of(n)], n - n % 3);
+            let first_is = |at: u32| at == n;
+            assert_eq!(s.number_with(hash_of(n), &shape(n), first_is), Some(n));
+        }
+        assert_eq!((s.by_hash.len(), s.twins.len()), (2, 4));
+        assert_eq!(s.number_with(9, &shape(0), |_| true), None, "unknown hash");
+    }
 
     /// Constant buffer views are named whole in their records: any address
     /// a program can have, any size below 16 KiB, multiples of 256 bytes up
