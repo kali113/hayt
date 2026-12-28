@@ -983,7 +983,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_PRO_LOOK_FOG", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_PRO_LOOK_FOG", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SKIP_LAUNCHER_BUILD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -2581,7 +2581,7 @@ mod tests {
 
     #[test]
     fn pro_look_fog_raise_follows_strong_hosts_and_respects_overrides() {
-        let strong = HostCaps { gpu_family: 9, ram_gb: 36, macos_major: 27, runtime: WineRuntime::Arm64CrossArch, fsr4_installed: false };
+        let strong = HostCaps { gpu_family: 9, ram_gb: 36, macos_major: 27, runtime: WineRuntime::Arm64CrossArch, fsr4_installed: false, ..Default::default() };
         let mut pro = BTreeMap::new();
         pro.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
         let on = resolve(&ResolveInput { host: strong.clone(), explicit_env: pro.clone(), ..Default::default() });

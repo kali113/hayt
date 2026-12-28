@@ -160,7 +160,7 @@ let visualPolish = [
 // Pro fidelity switches (also enabled by the Series X Pro RT profiles).
 let proGraphics = [
     Option("PRO_LOOK", "Pro graphics preset", "1:On|0:Off",
-           "Raises 38 lighting, shadow, water, hair, volumetric, and texture-tier settings above Series X defaults, plus 5 RT tiers (Ultra BVH/reflections, High GI, RT dynamic/LOD shadows) and full-res RT reflections when ray tracing is on. Never lowers higher overrides."),
+           "Raises 39 lighting, shadow, water, hair, volumetric, and texture-tier settings above Series X defaults, plus 6 RT tiers (Ultra BVH, Ultra reflections, High GI, High RT local shadows, RT dynamic shadows, RT LOD light shadows) and full-res RT reflections when ray tracing is on. Never lowers higher overrides."),
     Option("FULL_REFLECTIONS", "Full-detail RT reflections", "1:On|0:Off",
            "Traces ray-traced reflections at full render resolution for cleaner mirrors and wet surfaces at extra GPU cost. Enabled automatically with Pro graphics preset when ray tracing is on; set Off here to keep half-res reflections with Pro graphics.")
 ]

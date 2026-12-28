@@ -18,6 +18,9 @@ Apple Silicon Macs from 2026 onward. The copyright of upstream authors in the
 parts derived from them is preserved; this release carries no change to their
 licence.
 
+Parts of the Pro look's settings and the local shadow denoiser patch are
+adapted from PengVIn (GPL-3.0-or-later).
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
