@@ -2528,14 +2528,14 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
 
 /// Gives up `this`'s host texture as [`evict`] would (tests); false if it
 /// has none or may not be given up.
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn give_up_now(this: This) -> bool {
     owned(this).is_some_and(|o| give_up(&[o], crate::queue::presented()).0 == 1)
 }
 
 /// `this`'s host texture with the title textures holding it, if it may be
 /// given up (tests: [`evict_among`] over textures of their own).
-#[cfg(all(windows, test))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn owned(this: This) -> Option<Owned> {
     let t = made(resource(this))?;
     candidates().into_iter().find(|(c, _)| std::sync::Arc::ptr_eq(c, &t))
@@ -2815,6 +2815,11 @@ pub(crate) extern "system" fn create_committed(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    if crate::metal::on() && desc.dimension == 1 {
+        let len = memory.layout.size().next_multiple_of(1 << 16);
+        crate::metal::memory::wrap(memory.ptr.as_ptr() as usize, len);
+    }
     hand_out_resource(
         desc,
         heap,
@@ -3291,7 +3296,7 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 
 /// A committed title texture for tests: 2D, `width` x `height`, DXGI
 /// `format`, console layout `layout` (1 linear), one mip.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
     let heap = HeapProperties {
         kind: 1,

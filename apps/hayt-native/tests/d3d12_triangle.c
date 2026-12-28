@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include "rdna2_shaders.h"
 
 typedef int32_t HRESULT;
 typedef uint32_t ULONG;
@@ -45,6 +46,8 @@ static const GUID IID_ID3D12DescriptorHeap =
     { 0x8efb471d, 0x616c, 0x4f49, { 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 } };
 static const GUID IID_ID3D12Resource =
     { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
+static const GUID IID_ID3D12PipelineState =
+    { 0x765a30f3, 0xf624, 0x4c6f, { 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 } };
 
 /* Imports from d3d12_xs.dll and kernel32.dll */
 __declspec(dllimport) HRESULT D3D12XboxCreateDevice(
@@ -56,6 +59,7 @@ __declspec(dllimport) HRESULT D3D12XboxCreateDevice(
 __declspec(dllimport) HANDLE CreateEventW(void *sec, int manual, int initial, const uint16_t *name);
 __declspec(dllimport) UINT WaitForSingleObject(HANDLE h, UINT ms);
 __declspec(dllimport) int CloseHandle(HANDLE h);
+__declspec(dllimport) void Sleep(UINT ms);
 __declspec(dllimport) void ExitProcess(UINT code);
 
 static inline void *vtbl_fn(void *obj, UINT slot) {
@@ -74,9 +78,19 @@ typedef HRESULT (*CreateCommittedResourceFn)(
     void *this_ptr, const void *heap, UINT heap_flags, const void *desc,
     UINT state, const void *clear, const GUID *iid, void **out);
 typedef HRESULT (*CreateFenceFn)(void *this_ptr, UINT64 initial, UINT flags, const GUID *iid, void **out);
+typedef HRESULT (*CreatePipelineStateFn)(void *this_ptr, const void *desc, const GUID *iid, void **out);
 
 typedef UINT64  (*GetCpuHeapStartFn)(void *this_ptr);
+typedef UINT64  (*GetGpuVaFn)(void *this_ptr);
 typedef void    (*ClearRtvFn)(void *this_ptr, UINT64 rtv, const float color[4], UINT num_rects, const void *rects);
+typedef void    (*OmSetRenderTargetsFn)(void *this_ptr, UINT num_rtv, const UINT64 *rtvs, int single_handle, const UINT64 *dsv);
+typedef void    (*RsSetViewportsFn)(void *this_ptr, UINT num, const float *vps);
+typedef void    (*RsSetScissorsFn)(void *this_ptr, UINT num, const int32_t *rects);
+typedef void    (*SetPipelineStateFn)(void *this_ptr, void *pso);
+typedef void    (*IaSetTopologyFn)(void *this_ptr, UINT topo);
+typedef void    (*IaSetVertexBuffersFn)(void *this_ptr, UINT start_slot, UINT num_views, const void *views);
+typedef void    (*SetGraphicsRoot32BitConstantsFn)(void *this_ptr, UINT root_idx, UINT num, const void *data, UINT dest_off);
+typedef void    (*DrawInstancedFn)(void *this_ptr, UINT vert_count, UINT inst_count, UINT start_vert, UINT start_inst);
 typedef void    (*CopyTextureRegionFn)(
     void *this_ptr, const void *dst, UINT x, UINT y, UINT z, const void *src, const void *src_box);
 typedef HRESULT (*MapFn)(void *this_ptr, UINT sub, const void *read_range, void **out_data);
@@ -204,6 +218,112 @@ void _start(void) {
         ExitProcess(25);
     }
 
+    /* 7c. CreateCommittedResource (upload vertex buffer, 4096 bytes) -> slot 27. */
+    HeapProps vb_heap = { 2 /* UPLOAD */, 0, 0, 1, 1 };
+    uint32_t vb_desc[14] = {
+        1 /* BUFFER */, 0, 0, 0,
+        4096 /* width */, 0, 1 /* height */, 1 | (1 << 16) /* depth|mips */,
+        0 /* UNKNOWN */, 1 /* sample count */, 0 /* quality */,
+        1 /* ROW_MAJOR */, 0, 0
+    };
+    void *vb = 0;
+    hr = ((CreateCommittedResourceFn)vtbl_fn(device, 27))(
+        device, &vb_heap, 0, vb_desc, 0xC00 /* GENERIC_READ */, 0, &IID_ID3D12Resource, &vb);
+    if (hr != 0 || !vb) {
+        ExitProcess(30);
+    }
+    float *vb_data = 0;
+    hr = ((MapFn)vtbl_fn(vb, 8))(vb, 0, 0, (void **)&vb_data);
+    if (hr != 0 || !vb_data) {
+        ExitProcess(31);
+    }
+    static const float k_verts[12] = {
+        -0.75f, -0.75f, 0.0f, 1.0f,
+         0.75f, -0.75f, 0.0f, 1.0f,
+        -0.75f,  0.75f, 0.0f, 1.0f,
+    };
+    for (UINT i = 0; i < 12; i++) {
+        vb_data[i] = k_verts[i];
+    }
+    ((UnmapFn)vtbl_fn(vb, 9))(vb, 0, 0);
+    UINT64 vb_gpu = ((GetGpuVaFn)vtbl_fn(vb, 11))(vb);
+
+    /* 7d. CreatePipelineState (stream, device slot 86) with real RDNA2 VS + PS containers. */
+    typedef struct {
+        const char *SemanticName;
+        UINT SemanticIndex;
+        UINT Format;
+        UINT InputSlot;
+        UINT AlignedByteOffset;
+        UINT InputSlotClass;
+        UINT InstanceDataStepRate;
+    } InputElem;
+    InputElem pos_elem = { "POSITION", 0, 2 /* R32G32B32A32_FLOAT */, 0, 0, 0, 0 };
+
+    typedef struct {
+        UINT kind;
+        UINT pad;
+        const void *ptr;
+        uint64_t size;
+    } SubShaderOrLayout;
+    typedef struct {
+        UINT kind;
+        UINT value;
+    } SubU32;
+    typedef struct {
+        UINT kind;
+        UINT formats[8];
+        UINT num_rt;
+    } SubRtFormats;
+    typedef struct {
+        UINT kind;
+        UINT count;
+        UINT quality;
+        UINT pad;
+    } SubSample;
+    typedef struct {
+        UINT kind;
+        UINT fill_mode;
+        UINT cull_mode;
+        int32_t front_ccw;
+        int32_t depth_bias;
+        float depth_bias_clamp;
+        float slope_scaled_depth_bias;
+        int32_t depth_clip_enable;
+        int32_t multisample_enable;
+        int32_t aa_line_enable;
+        UINT forced_sample_count;
+        UINT conservative_raster;
+    } SubRaster;
+    struct {
+        SubShaderOrLayout vs;
+        SubShaderOrLayout ps;
+        SubShaderOrLayout il;
+        SubRaster rast;
+        SubU32 topo;
+        SubRtFormats rtv;
+        SubSample samp;
+    } __attribute__((packed)) pso_stream = {
+        .vs = { 1, 0, k_vs_dxbc, k_vs_dxbc_len },
+        .ps = { 2, 0, k_ps_dxbc, k_ps_dxbc_len },
+        .il = { 12, 0, &pos_elem, 1 },
+        .rast = { 10, 3 /* SOLID */, 1 /* CULL_NONE */, 0, 0, 0.0f, 0.0f, 1, 0, 0, 0, 0 },
+        .topo = { 14, 3 /* TRIANGLE */ },
+        .rtv = { 15, { 28 /* R8G8B8A8_UNORM */, 0, 0, 0, 0, 0, 0, 0 }, 1 },
+        .samp = { 17, 1, 0, 0 },
+    };
+    struct {
+        uint64_t size;
+        const void *stream;
+    } pso_desc = { sizeof(pso_stream), &pso_stream };
+    void *pso = 0;
+    hr = ((CreatePipelineStateFn)vtbl_fn(device, 86))(device, &pso_desc, &IID_ID3D12PipelineState, &pso);
+    if (hr != 0 || !pso) {
+        ExitProcess(32);
+    }
+    /* Hayt compiles Metal PSOs asynchronously on `hayt-pipelines-*` workers; give them a moment. */
+    Sleep(50);
+
     /* 8. CreateRenderTargetView -> slot 20. */
     ((CreateRtvFn)vtbl_fn(device, 20))(device, rt, 0, rtv_handle);
 
@@ -214,9 +334,25 @@ void _start(void) {
         ExitProcess(15);
     }
 
-    /* 10. ClearRenderTargetView (red) -> list slot 52, CopyTextureRegion -> slot 16, Close -> slot 9. */
+    /* 10. Clear -> Draw triangle -> CopyTextureRegion -> Close. */
     float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    float tri[4] = { 0.2f, 0.6f, 0.8f, 1.0f };
     ((ClearRtvFn)vtbl_fn(list, 52))(list, rtv_handle, red, 0, 0);
+    ((OmSetRenderTargetsFn)vtbl_fn(list, 50))(list, 1, &rtv_handle, 0, 0);
+    float vp[6] = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+    ((RsSetViewportsFn)vtbl_fn(list, 21))(list, 1, vp);
+    int32_t sc[4] = { 0, 0, 64, 64 };
+    ((RsSetScissorsFn)vtbl_fn(list, 22))(list, 1, sc);
+    ((SetPipelineStateFn)vtbl_fn(list, 25))(list, pso);
+    ((IaSetTopologyFn)vtbl_fn(list, 20))(list, 4 /* TRIANGLELIST */);
+    struct {
+        UINT64 buffer_location;
+        UINT size_in_bytes;
+        UINT stride_in_bytes;
+    } vbv = { vb_gpu, 48, 16 };
+    ((IaSetVertexBuffersFn)vtbl_fn(list, 48))(list, 0, 1, &vbv);
+    ((SetGraphicsRoot32BitConstantsFn)vtbl_fn(list, 40))(list, 0, 4, tri, 0);
+    ((DrawInstancedFn)vtbl_fn(list, 12))(list, 3, 1, 0, 0);
 
     CopyLocation dst_loc = { 0 };
     dst_loc.resource = rb;
@@ -264,25 +400,54 @@ void _start(void) {
     }
     CloseHandle(ev);
 
-    /* 13. Map readback buffer and check every pixel of 64x64 is [255, 0, 0, 255]. */
+    /* 13. Map readback buffer and check every pixel inside and outside the triangle. */
     uint8_t *mapped = 0;
     hr = ((MapFn)vtbl_fn(rb, 8))(rb, 0, 0, (void **)&mapped);
     if (hr != 0 || !mapped) {
         ExitProcess(26);
     }
+    UINT inside_ok = 0, inside_total = 0;
+    UINT outside_ok = 0, outside_total = 0;
     for (UINT y = 0; y < 64; y++) {
+        float ndc_y = 1.0f - 2.0f * ((float)y + 0.5f) / 64.0f;
         const uint8_t *row = mapped + (UINT64)y * 256;
         for (UINT x = 0; x < 64; x++) {
+            float ndc_x = 2.0f * ((float)x + 0.5f) / 64.0f - 1.0f;
+            float diag = ndc_x + ndc_y;
+            if (diag > -0.0001f && diag < 0.0001f) {
+                continue;
+            }
             const uint8_t *px = row + x * 4;
-            if (px[0] != 255 || px[1] != 0 || px[2] != 0 || px[3] != 255) {
-                ExitProcess(100 + px[0]);
+            int inside = (ndc_x > -0.75f && ndc_y > -0.75f && diag < 0.0f);
+            if (inside) {
+                inside_total++;
+                if (px[0] == 51 && px[1] == 153 && px[2] == 204 && px[3] == 255) {
+                    inside_ok++;
+                }
+            } else {
+                outside_total++;
+                if (px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255) {
+                    outside_ok++;
+                }
             }
         }
     }
     ((UnmapFn)vtbl_fn(rb, 9))(rb, 0, 0);
+    if (inside_total == 0 || outside_total == 0) {
+        ExitProcess(33);
+    }
+    if (inside_ok != inside_total) {
+        const uint8_t *sample = mapped + 40 * 256 + 20 * 4;
+        ExitProcess(100 + (sample[0] == 255 ? 1 : 0) + (sample[1] == 153 ? 2 : 0) + (sample[2] == 204 ? 4 : 0) + (inside_ok > 0 ? 8 : 0) + (sample[0] == 0 ? 16 : 0));
+    }
+    if (outside_ok != outside_total) {
+        ExitProcess(35);
+    }
 
     /* Release created objects in reverse order. */
     ((ReleaseFn)vtbl_fn(fence, 2))(fence);
+    ((ReleaseFn)vtbl_fn(pso, 2))(pso);
+    ((ReleaseFn)vtbl_fn(vb, 2))(vb);
     ((ReleaseFn)vtbl_fn(rb, 2))(rb);
     ((ReleaseFn)vtbl_fn(rt, 2))(rt);
     ((ReleaseFn)vtbl_fn(rtv_heap, 2))(rtv_heap);

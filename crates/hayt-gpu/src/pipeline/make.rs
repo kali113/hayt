@@ -635,6 +635,7 @@ fn work(kind: usize) {
     // Keep non-screen background workers below the title's threads, but leave
     // screen-pass workers (kind == 1) at normal priority on Metal to prevent
     // priority inversion while the render thread waits for a pipeline.
+    #[cfg(windows)]
     if kind == 0 || !crate::metal::on() {
         // SAFETY: a plain call on our own thread.
         unsafe {
@@ -868,7 +869,6 @@ mod tests {
         let shader = Arc::new(Shader {
             stage: "compute",
             hash: "0123456789abcdef".into(),
-            #[cfg(windows)]
             full_hash: [0; 32],
             size: 0,
             container: Mutex::new(Vec::new()),
