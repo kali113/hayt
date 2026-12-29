@@ -145,7 +145,7 @@ run sync-mast-in "$mast_sync" >/dev/null
 
 # Simulated crash: newer save written inside Mast (newer than marker) without sync-mast-out is rescued on next sync-mast-in.
 sleep 1
-save "$mast_sync" slot8 rescued-after-crash 202612291200
+save "$mast_sync" slot8 rescued-after-crash "$(date +%Y%m%d%H%M.%S)"  # Now: a fixed date would grow older than the marker.
 run sync-mast-in "$mast_sync" >/dev/null
 [ "$(cat "$folder/7952987A/saves/0009/slot8/0")" = rescued-after-crash ] || fail "sync-mast-in did not rescue newer Mast save after crash"
 [ ! -e "$folder/.hayt-synced-at" ] || fail "sync-mast-in leaked .hayt-synced-at into shared saves folder"
