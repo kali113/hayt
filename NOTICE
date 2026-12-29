@@ -29,6 +29,10 @@ Adapted code
   programs that get the LDS order, and the per-program key for it, adapted
   from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed
   for Hayt.
+- bridge/metal/bridge-resources.h: minimum anisotropic filtering floor scaled
+  by Apple GPU family while leaving single-sample (1x) samplers untouched,
+  adapted from HybridMac (https://github.com/TheHandsomeShr3k/HybridMac,
+  GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

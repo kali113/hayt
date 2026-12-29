@@ -147,6 +147,14 @@ static NTSTATUS make_texture(void *p)
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
 struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, lod_bias, border, normalized, ok, handle, resource_id; };
+static u64 anisotropy_floor(u64 requested, int family)
+{
+    if (requested <= 1) return 1;
+    u64 clamped = requested > 16 ? 16 : requested;
+    u64 floor = family >= 1010 ? 16 : (family >= 1009 ? 8 : 4);
+    return clamped < floor ? floor : clamped;
+}
+
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -164,7 +172,7 @@ static NTSTATUS make_sampler(void *p)
                 d.reductionMode = (MTLSamplerReductionMode)a->reduction;
             }
         }
-        d.maxAnisotropy = a->anisotropy ? a->anisotropy : 1;
+        d.maxAnisotropy = (NSUInteger)anisotropy_floor(a->anisotropy, gpu_family);
         float lod_min, lod_max;
         uint32_t bits = (uint32_t)a->lod_min;
         memcpy(&lod_min, &bits, 4);
