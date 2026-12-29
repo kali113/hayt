@@ -148,7 +148,7 @@ enum TopCommand {
 
     /// Clean-room standardized benchmarking, visual A/B, and temporal flicker checks.
     Bench {
-        /// Subcommand: run, ab, score, compare, flicker.
+        /// Subcommand: run, ab, score, report, compare, flicker.
         subcommand: String,
         /// Arguments forwarded directly to tools/bench/<subcommand>.py.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -429,12 +429,21 @@ fn find_mast_container_dir(
     rt_exe: Option<&Path>,
     allow_bootstrap: bool,
 ) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
+    find_mast_container_dir_in(mast_fw, rt_exe, allow_bootstrap, &containers_root)
+}
+
+fn find_mast_container_dir_in(
+    mast_fw: &Path,
+    rt_exe: Option<&Path>,
+    allow_bootstrap: bool,
+    containers_root: &Path,
+) -> Option<PathBuf> {
     let mast_bin = mast_cli_bin(mast_fw);
     if !mast_bin.is_file() {
         return None;
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
     if let Some(exe) = rt_exe.filter(|p| p.is_file()) {
         let inspect = |bin: &Path, target: &Path| {
             Command::new(bin)
@@ -443,25 +452,29 @@ fn find_mast_container_dir(
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
-                .and_then(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
+                .map(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
         };
-        let mut cid = inspect(&mast_bin, exe);
-        if cid.is_none() && allow_bootstrap {
-            bootstrap_mast_container(&mast_bin, exe);
-            cid = inspect(&mast_bin, exe);
-        }
-        if let Some(cid) = cid {
-            if let Ok(out) = Command::new(&mast_bin)
-                .args(["containers", "path", &cid])
-                .output()
-                && out.status.success()
-            {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if path.starts_with('/') {
-                    return Some(PathBuf::from(path));
-                }
+        if let Some(mut cid) = inspect(&mast_bin, exe) {
+            if cid.is_none() && allow_bootstrap {
+                bootstrap_mast_container(&mast_bin, exe);
+                cid = inspect(&mast_bin, exe).flatten();
             }
-            return Some(containers_root.join(cid));
+            if let Some(cid) = cid {
+                if let Ok(out) = Command::new(&mast_bin)
+                    .args(["containers", "path", &cid])
+                    .output()
+                    && out.status.success()
+                {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if path.starts_with('/') {
+                        return Some(PathBuf::from(path));
+                    }
+                }
+                return Some(containers_root.join(cid));
+            }
+            // `mast inspect` succeeded and confirmed this executable has no container yet;
+            // do not fall back to `mast containers` and grab an unrelated hayt-rt.exe container.
+            return None;
         }
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
@@ -826,12 +839,25 @@ fn run_native_prewarm(
             let _ = std::fs::create_dir_all(&mc);
             cmd.env("HAYT_METAL_CACHE", &mc);
         }
-        if let Some(fw) = find_mast_framework(repo_root)
-            && let Some(container) = find_mast_container_dir(&fw, None, false)
-        {
-            let mast_cache = container.join("hayt/cache");
-            let _ = std::fs::create_dir_all(&mast_cache);
-            cmd.env("HAYT_CACHE_DIR", &mast_cache);
+        let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+        if let Some(fw) = find_mast_framework(repo_root) {
+            if !no_build && !rt_exe.is_file() {
+                ensure_x86_64_runtime(repo_root, &rt_exe)?;
+            }
+            if let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), true) {
+                let mast_cache = container.join("hayt/cache");
+                let _ = std::fs::create_dir_all(&mast_cache);
+                eprintln!(
+                    "hayt: prewarming Mast shader cache -> {}",
+                    mast_cache.display()
+                );
+                cmd.env("HAYT_CACHE_DIR", &mast_cache);
+            } else {
+                eprintln!(
+                    "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
+                    rt_exe.display()
+                );
+            }
         }
     }
     let status = cmd.status().context("running native offline prewarm")?;
@@ -1492,9 +1518,12 @@ fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<Exit
         "run" => "run_bench.py",
         "ab" => "ab_pr.py",
         "score" => "score_log.py",
+        "report" => "report_bench.py",
         "compare" => "compare_visuals.py",
         "flicker" => "check_burst_flicker.py",
-        other => bail!("unknown bench subcommand '{other}' (expected: run, ab, score, compare, flicker)"),
+        other => bail!(
+            "unknown bench subcommand '{other}' (expected: run, ab, score, report, compare, flicker)"
+        ),
     };
     let path = repo_root.join("tools/bench").join(script);
     if !path.is_file() {
@@ -2308,6 +2337,140 @@ mod tests {
         assert_eq!(parse_mast_inspect_container_id("kind       console program\n"), None);
     }
 
+    #[cfg(unix)]
+    fn write_fake_mast_helper(fw: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let helper = fw.join("Versions/Current/Helpers/mast");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, script).unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_mast_container_dir_prefers_inspected_rt_exe_over_first_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("mast.framework");
+        let containers_root = tmp.path().join("containers");
+        let first = containers_root.join("1111111111111111");
+        let second = containers_root.join("2222222222222222");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let rt_exe = tmp.path().join("hayt-rt.exe");
+        std::fs::write(&rt_exe, "").unwrap();
+
+        let script = format!(
+            "#!/bin/sh\n\
+case \"$1\" in\n\
+  inspect)\n\
+    printf 'kind       console program\\ncontainer  2222222222222222\\n'\n\
+    ;;\n\
+  containers)\n\
+    if [ \"$2\" = \"path\" ] && [ \"$3\" = \"2222222222222222\" ]; then\n\
+      printf '%s\\n' '{}'\n\
+    else\n\
+      printf '1111111111111111  hayt-rt.exe\\n2222222222222222  hayt-rt.exe\\n'\n\
+    fi\n\
+    ;;\n\
+  *)\n\
+    exit 1\n\
+    ;;\n\
+esac\n",
+            second.display()
+        );
+        write_fake_mast_helper(&fw, &script);
+
+        assert_eq!(
+            find_mast_container_dir_in(&fw, Some(&rt_exe), false, &containers_root),
+            Some(second)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_mast_container_dir_bootstraps_unrun_rt_exe_without_stealing_other_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("mast.framework");
+        let containers_root = tmp.path().join("containers");
+        let other = containers_root.join("1111111111111111");
+        let expected = containers_root.join("3333333333333333");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&expected).unwrap();
+        let rt_exe = tmp.path().join("hayt-rt.exe");
+        std::fs::write(&rt_exe, "").unwrap();
+        let marker = tmp.path().join("bootstrapped");
+
+        let script = format!(
+            "#!/bin/sh\n\
+MARKER='{}'\n\
+case \"$1\" in\n\
+  inspect)\n\
+    if [ -f \"$MARKER\" ]; then\n\
+      printf 'kind       console program\\ncontainer  3333333333333333\\n'\n\
+    else\n\
+      printf 'kind       console program\\ncontainer  made at the first launch\\n'\n\
+    fi\n\
+    ;;\n\
+  run)\n\
+    if [ \"$3\" = \"--help\" ]; then\n\
+      : > \"$MARKER\"\n\
+      exit 0\n\
+    fi\n\
+    exit 1\n\
+    ;;\n\
+  containers)\n\
+    if [ \"$2\" = \"path\" ] && [ \"$3\" = \"3333333333333333\" ]; then\n\
+      printf '%s\\n' '{}'\n\
+    else\n\
+      printf '1111111111111111  hayt-rt.exe\\n'\n\
+    fi\n\
+    ;;\n\
+  *)\n\
+    exit 1\n\
+    ;;\n\
+esac\n",
+            marker.display(),
+            expected.display()
+        );
+        write_fake_mast_helper(&fw, &script);
+
+        assert_eq!(
+            find_mast_container_dir_in(&fw, Some(&rt_exe), false, &containers_root),
+            None
+        );
+        assert!(!marker.exists());
+        assert_eq!(
+            find_mast_container_dir_in(&fw, Some(&rt_exe), true, &containers_root),
+            Some(expected)
+        );
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_mast_container_dir_falls_back_to_containers_when_rt_exe_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("mast.framework");
+        let containers_root = tmp.path().join("containers");
+        let first = containers_root.join("1111111111111111");
+        std::fs::create_dir_all(&first).unwrap();
+
+        let script = "#!/bin/sh\n\
+if [ \"$1\" = \"containers\" ]; then\n\
+  printf '1111111111111111  hayt-rt.exe\\n'\n\
+  exit 0\n\
+fi\n\
+exit 1\n";
+        write_fake_mast_helper(&fw, script);
+
+        assert_eq!(
+            find_mast_container_dir_in(&fw, None, false, &containers_root),
+            Some(first)
+        );
+    }
+
     #[test]
     fn mast_run_args_forwards_guest_env_before_program() {
         let root = workspace_root();
@@ -2564,5 +2727,18 @@ TeamIdentifier=ABCDE12345
             resolve_bench_python(None, |_| false),
             OsString::from("python3")
         );
+    }
+
+    #[test]
+    fn bench_report_subcommand_parses_trailing_args() {
+        let parsed = Cli::try_parse_from(["hayt", "bench", "report", "/tmp/run", "--url-only"])
+            .expect("parse hayt bench report");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Bench {
+                ref subcommand,
+                ref args,
+            } if subcommand == "report" && args == &["/tmp/run", "--url-only"]
+        ));
     }
 }

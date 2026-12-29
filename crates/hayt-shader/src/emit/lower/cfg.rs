@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Scratch for one dead-edge proof. A successful check drains the stack.
+/// A tainted condition ends the proof immediately.
+#[derive(Default)]
+struct GuardWalk {
+    stack: Vec<Bool>,
+    seen: Set<Bool>,
+}
+
 impl<'a> Lower<'a> {
     /// Whether no lane that runs the instruction at `site` has been where
     /// `unless` says: a lane that came along such an edge or ran (skipped)
@@ -326,12 +334,14 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut tainted = Set::default();
+        let mut work = vec![(b, n, Map::default(), BTreeSet::from([reg]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<(usize, BTreeSet<Reg>), Map<Value, u32>> = HashMap::new();
         let mut visits = 0;
+        let mut guards = GuardWalk::default();
+        let mut memo = Map::default();
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
             let known: Vec<_> = block
@@ -352,27 +362,27 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
-                    .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
-                    .map(|(&v, &k)| (v, k))
-                    .collect();
-                if agreed.len() == old.len() {
+                // Keep the intersection in the incoming map. As a subset
+                // of old, it is unchanged exactly when the sizes match.
+                env.retain(|v, k| old.get(v) == Some(k));
+                if env.len() == old.len() {
                     continue;
                 }
-                env = agreed;
             }
             at.insert(key, env.clone());
             visits += 1;
             if visits > visits_per_block * p.blocks.len() + 64 {
                 return false;
             }
+            // Conditions already checked here stay safe only while the
+            // incoming constants and the set of tainted values are fixed.
+            guards.seen.clear();
             for (i, inst) in block.insts.iter().enumerate() {
                 if regs.is_empty() {
                     break;
                 }
                 let guard = st.guards[b][i];
-                if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
+                if guard.is_some_and(|g| self.touches(g, &env, &tainted, &mut guards)) {
                     return false;
                 }
                 // The closing branch is the lane's exit, tested below.
@@ -386,6 +396,7 @@ impl<'a> Lower<'a> {
                     if !pure {
                         return false;
                     }
+                    guards.seen.clear();
                     for &(r, w) in &inst.writes {
                         regs.insert(r);
                         tainted.insert(w);
@@ -421,8 +432,9 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
-                    !(no && yes && self.touches(when, &env, &tainted))
+                    memo.clear();
+                    let (no, yes) = self.can_be(when, &env, &mut memo);
+                    !(no && yes && self.touches(when, &env, &tainted, &mut guards))
                         && (!yes || go(taken, env.clone(), regs.clone()))
                         && (!no || go(not_taken, env, regs))
                 }
@@ -436,9 +448,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    pub(super) fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
-        let mut stack = vec![b];
-        let mut seen = HashSet::new();
+    fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>, walk: &mut GuardWalk) -> bool {
+        let GuardWalk { stack, seen } = walk;
+        stack.push(b);
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -470,8 +482,8 @@ impl<'a> Lower<'a> {
     pub(super) fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        memo: &mut Map<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -497,15 +509,15 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// Block defining a value, whether by instruction or phi.
+    pub(super) fn def_block(&self, v: Value) -> Option<usize> {
+        self.inst_at.get(&v).or_else(|| self.phi_at.get(&v)).map(|site| site.0)
+    }
+
     /// The block, instruction index, and instruction writing `v`.
     pub(super) fn def_site(&self, v: Value) -> Option<(usize, usize, &'a Inst)> {
-        let b = *self.def_block.get(&v)?;
-        let (i, inst) = self.x.p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))?;
-        Some((b, i, inst))
+        let &(b, i) = self.inst_at.get(&v)?;
+        Some((b, i, &self.x.p.blocks[b].insts[i]))
     }
 
     /// The instruction writing `v`.
@@ -515,7 +527,7 @@ impl<'a> Lower<'a> {
 
     /// The constant `v` holds, `env` giving phi values: unguarded moves of
     /// unmodified constants.
-    pub(super) fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    pub(super) fn konst(&self, env: &Map<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -544,7 +556,7 @@ impl<'a> Lower<'a> {
         self.konst_operand(env, inst, op)
     }
 
-    pub(super) fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    pub(super) fn konst_operand(&self, env: &Map<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
@@ -558,7 +570,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    pub(super) fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    pub(super) fn compared(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
@@ -833,7 +845,8 @@ impl<'a> Lower<'a> {
     pub(super) fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+        let mut missing = Vec::new();
+        'phis: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             let mut incoming = Vec::new();
@@ -842,6 +855,9 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
+                if read && self.phi_at.contains_key(&arg) {
+                    self.observed_phis.insert(arg);
+                }
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
@@ -863,7 +879,8 @@ impl<'a> Lower<'a> {
                         self.s.m.undef(self.s.t.i32)
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        missing.push((phi.value, "an SCC joined with SGPR values"));
+                        break 'phis;
                     }
                     // A lane mask joined with data at a join every lane
                     // enters along one edge: the register holds the mask's
@@ -874,13 +891,37 @@ impl<'a> Lower<'a> {
                         && (self.x.st.masks.contains_key(&arg) || self.x.st.highs.contains_key(&arg))
                         && self.uniform_join(b) =>
                     {
-                        self.mask_dword(arg).map_err(|w| Stop::Retry(phi.value, w))?
+                        // Omitting this phi could also omit a ballot or a
+                        // cross-half exchange. Rebuild if it fails.
+                        self.observed_phis.insert(phi.value);
+                        match self.mask_dword(arg) {
+                            Ok(x) => x,
+                            Err(why) => {
+                                missing.push((phi.value, why));
+                                break 'phis;
+                            }
+                        }
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        missing.push((phi.value, why));
+                        // A join only forwarded to later joins cannot affect
+                        // the instruction walk, its live edges or an earlier
+                        // live input (including a loop back edge). Propagate
+                        // its failure in order, stopping at the first phi
+                        // whose absence could change any of those decisions.
+                        #[cfg(test)]
+                        if SINGLE_RETRY.get() {
+                            break 'phis;
+                        }
+                        if self.observed_phis.contains(&phi.value) {
+                            break 'phis;
+                        }
+                        self.vals.insert(phi.value, Val::Missing(why));
+                        continue 'phis;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        missing.push((phi.value, "a join of mismatched values"));
+                        break 'phis;
                     }
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
@@ -888,6 +929,11 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // Never emit the provisional module, even if no instruction
+        // observed the failed joins. Rebuild with all of them missing.
+        if !missing.is_empty() {
+            return Err(Stop::Retry(missing));
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

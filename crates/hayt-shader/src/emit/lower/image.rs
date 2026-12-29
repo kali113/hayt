@@ -1240,7 +1240,7 @@ impl<'a> Lower<'a> {
             }
             return Some(never_nan);
         }
-        let Some(&b) = self.def_block.get(&v) else {
+        let Some((b, i, inst)) = self.def_site(v) else {
             // A VGPR no one set reads zero.
             let vgpr = p
                 .inputs
@@ -1249,11 +1249,6 @@ impl<'a> Lower<'a> {
             let io = self.x.io.inputs.iter().any(|i| i.0 == v);
             return (vgpr && !io).then_some(true);
         };
-        let (i, inst) = p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, i)| i.writes.iter().any(|w| w.1 == v))?;
         let Fields::Valu(f) = &inst.fields else {
             return None;
         };

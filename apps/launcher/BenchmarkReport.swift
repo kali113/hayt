@@ -714,15 +714,28 @@ struct BenchmarkReport: Equatable {
 
     // MARK: - Formatting
 
+    var measuredDurationSeconds: Double {
+        Double(measuredWindows * 5)
+    }
+
     var metricsLine: String {
-        String(
-            format: "%.2f avg / %.2f median native FPS (%.1f ms frame, %.1f ms GPU, %.1f ms CPU gap, p10 %.1f, slowest 5s %.1f)",
-            fpsMean, fpsMedian, frameMsMedian, gpuMsMedian, cpuGapMsMedian, fpsP10, fpsMin
+        var extra = ""
+        if let over = over100MsTotal {
+            extra = ", \(over) frames >100 ms"
+        }
+        return String(
+            format: "%.2f avg / %.2f median native FPS (%.1f ms frame, %.1f ms GPU, %.1f ms CPU gap, p10 %.1f, slowest 5s %.1f%@)",
+            fpsMean, fpsMedian, frameMsMedian, gpuMsMedian, cpuGapMsMedian, fpsP10, fpsMin, extra
         )
     }
 
     var stabilityLine: String {
-        var parts = ["\(Self.formatDuration(sessionDurationSeconds)) crash-free"]
+        let measured = measuredDurationSeconds
+        let total = max(sessionDurationSeconds, measured)
+        var parts = ["\(Self.formatDuration(measured)) measured / \(Self.formatDuration(total)) total crash-free"]
+        if let over = over100MsTotal {
+            parts.append("\(over) frames >100 ms")
+        }
         if telemetry.peakProcessTreeBytes > 0 {
             let gb = Double(telemetry.peakProcessTreeBytes) / 1_073_741_824.0
             parts.append(String(format: "%.2f GB peak RAM", gb))
@@ -734,6 +747,13 @@ struct BenchmarkReport: Equatable {
         parts.append("\(hitchesTotal) hitches")
         parts.append(telemetry.powerSource)
         return parts.joined(separator: ", ")
+    }
+
+    static func runtimeAnnotation(for host: String) -> String {
+        if host.contains("arm64-mast") { return " (Zero Wine / Zero Rosetta)" }
+        if host.contains("arm64-crossarch") { return " (ARM64 Wine CrossArch)" }
+        if host.contains("arm64-fex") { return " (ARM64 Wine FEX)" }
+        return ""
     }
 
     var visualsLine: String {
@@ -784,7 +804,7 @@ struct BenchmarkReport: Equatable {
             "- **Source:** \(sourceURLFieldValue)",
         ]
         if let host = manifest?.host {
-            lines.append("- **Runtime / Host:** `\(host)`")
+            lines.append("- **Runtime / Host:** `\(host)`\(Self.runtimeAnnotation(for: host))")
         }
         if let profile = manifest?.profile {
             lines.append("- **Profile:** `\(profile)` (\(profileDropdownValue))")
@@ -799,7 +819,9 @@ struct BenchmarkReport: Equatable {
         lines.append("- \(metricsLine)")
         if let p99 = p99MsMedian {
             let over = over100MsTotal ?? 0
-            lines.append(String(format: "- Frame pacing: p99 %.1f ms, worst %.0f ms, over_100ms=%d, skipped=%d", p99, worstMsMax, over, skippedTotal))
+            lines.append(String(format: "- Frame pacing: p99 %.1f ms, worst %.0f ms, %d frames >100 ms, skipped=%d", p99, worstMsMax, over, skippedTotal))
+        } else if let over = over100MsTotal {
+            lines.append(String(format: "- Frame pacing: worst %.0f ms, %d frames >100 ms, skipped=%d", worstMsMax, over, skippedTotal))
         } else {
             lines.append(String(format: "- Frame pacing: worst %.0f ms, skipped=%d", worstMsMax, skippedTotal))
         }
@@ -842,6 +864,8 @@ struct BenchmarkReport: Equatable {
             resTag,
             fpsMedian
         )
+        // Clean-room policy: omit `track` because upstream dropdown strings embed
+        // third-party port names; the Hayt runtime is documented in `notes`.
         let notesText = String(markdown.prefix(1400))
         components.queryItems = [
             URLQueryItem(name: "template", value: "benchmark_report.yml"),

@@ -564,9 +564,22 @@ fn fast_skip() -> bool {
 }
 
 #[cfg(windows)]
+fn metal_source_region(at: usize) -> (u64, bool) {
+    match crate::metal::memory::wrapped_run_end(at) {
+        Some(end) => (end as u64, true),
+        None => {
+            let (end, ok) = crate::host::source_region(at);
+            (end as u64, ok)
+        }
+    }
+}
+
+#[cfg(windows)]
 thread_local! {
     /// A heap page's bytes, for [`fast_skip`]'s look.
     static PAGE_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    /// Reusable range scratch for `sync()` under Metal.
+    static SYNC_RANGES: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(all(windows, test))]
@@ -626,80 +639,95 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 if told == reports::Told::Use {
                     let reported = reports::take(start);
                     if !reported.is_empty() {
-                        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
-                        let mut reg_end = 0u64;
-                        let mut reg_ok = false;
-                        let mut slots_n = 0u64;
-                        for (first, n) in reported {
-                            let end = (first + n).min(heap.desc.count);
-                            let mut cur = first;
-                            while cur < end {
-                                let at = start + u64::from(cur) * step;
-                                if at >= reg_end {
-                                    let (rend, ok) = crate::host::source_region(at as usize);
-                                    reg_end = rend as u64;
-                                    reg_ok = ok;
+                        SYNC_RANGES.with(|cell| {
+                            let mut ranges = cell.borrow_mut();
+                            ranges.clear();
+                            ranges.reserve(reported.len());
+                            let mut reg_end = 0u64;
+                            let mut reg_ok = false;
+                            let mut slots_n = 0u64;
+                            for (first, n) in reported {
+                                let end = (first + n).min(heap.desc.count);
+                                let mut cur = first;
+                                while cur < end {
+                                    let at = start + u64::from(cur) * step;
+                                    if at >= reg_end {
+                                        let (rend, ok) = metal_source_region(at as usize);
+                                        reg_end = rend;
+                                        reg_ok = ok;
+                                    }
+                                    let seg_end =
+                                        ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
+                                    let next = seg_end.max(cur + 1).min(end);
+                                    if reg_ok && seg_end > cur {
+                                        ranges.push((cur, seg_end));
+                                        slots_n += u64::from(seg_end - cur);
+                                    }
+                                    cur = next;
                                 }
-                                let seg_end =
-                                    ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
-                                let next = seg_end.max(cur + 1).min(end);
-                                if reg_ok && seg_end > cur {
-                                    ranges.push((cur, seg_end));
-                                    slots_n += u64::from(seg_end - cur);
+                            }
+                            if !ranges.is_empty() {
+                                if pool::mast_heap_pool().is_some()
+                                    || (slots_n >= 4096 && ranges.len() >= 4)
+                                {
+                                    twin.sync_batches(&ranges, start, step);
+                                } else {
+                                    twin.sync_ranges(&ranges, start, step);
                                 }
-                                cur = next;
                             }
-                        }
-                        if !ranges.is_empty() {
-                            if pool::mast_heap_pool().is_some()
-                                || (slots_n >= 4096 && ranges.len() >= 4)
-                            {
-                                twin.sync_batches(&ranges, start, step);
-                            } else {
-                                twin.sync_ranges(&ranges, start, step);
+                            ranges.clear();
+                            if ranges.capacity() > 4096 {
+                                ranges.shrink_to(4096);
                             }
-                        }
+                        });
                     }
                 }
                 let need_written = told != reports::Told::Use;
                 if need_written && let Some(written) = &heap.written && !written.clean() {
                     let runs = written.take(start as usize, usize::MAX);
-                    let mut ranges: Vec<(u32, u32)> = Vec::new();
-                    let mut reg_end = 0u64;
-                    let mut reg_ok = false;
-                    for (from, to) in runs {
-                        let (from, to) = (from as u64, to as u64);
-                        let mut at = from;
-                        while at < to {
-                            if at >= reg_end {
-                                let (rend, ok) = crate::host::source_region(at as usize);
-                                reg_end = rend as u64;
-                                reg_ok = ok;
-                            }
-                            let seg_end = reg_end.min(to);
-                            if reg_ok {
-                                let first = (at.max(start) - start) / step;
-                                let last = (seg_end.saturating_sub(start))
-                                    .div_ceil(step)
-                                    .min(u64::from(heap.desc.count));
-                                if first < last {
-                                    let mut c = first as u32;
-                                    let end_u = last as u32;
-                                    while c < end_u {
-                                        let next = (c + 2048).min(end_u);
-                                        ranges.push((c, next));
-                                        c = next;
+                    SYNC_RANGES.with(|cell| {
+                        let mut ranges = cell.borrow_mut();
+                        ranges.clear();
+                        let mut reg_end = 0u64;
+                        let mut reg_ok = false;
+                        for (from, to) in runs {
+                            let (from, to) = (from as u64, to as u64);
+                            let mut at = from;
+                            while at < to {
+                                if at >= reg_end {
+                                    let (rend, ok) = metal_source_region(at as usize);
+                                    reg_end = rend;
+                                    reg_ok = ok;
+                                }
+                                let seg_end = reg_end.min(to);
+                                if reg_ok {
+                                    let first = (at.max(start) - start) / step;
+                                    let last = (seg_end.saturating_sub(start))
+                                        .div_ceil(step)
+                                        .min(u64::from(heap.desc.count));
+                                    if first < last {
+                                        let mut c = first as u32;
+                                        let end_u = last as u32;
+                                        while c < end_u {
+                                            let next = (c + 2048).min(end_u);
+                                            ranges.push((c, next));
+                                            c = next;
+                                        }
                                     }
                                 }
+                                at = seg_end.max(at + 1);
                             }
-                            at = seg_end.max(at + 1);
                         }
-                    }
-                    if ranges.len() >= 4 {
-                        twin.sync_batches(&ranges, start, step);
-                    } else if !ranges.is_empty() {
-                        twin.sync_ranges(&ranges, start, step);
-                    }
+                        if ranges.len() >= 4 {
+                            twin.sync_batches(&ranges, start, step);
+                        } else if !ranges.is_empty() {
+                            twin.sync_ranges(&ranges, start, step);
+                        }
+                        ranges.clear();
+                        if ranges.capacity() > 4096 {
+                            ranges.shrink_to(4096);
+                        }
+                    });
                 }
                 twin.sync_forgotten(start, step);
                 if told != reports::Told::Use && heap.written.is_none() && twin.scan_due(crate::frame::current()) {

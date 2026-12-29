@@ -324,6 +324,18 @@ static NTSTATUS make_pipeline(void *p)
                     MTL4CompilerTaskOptions *opts4 = mtl4_lookup_options(ARCHIVE_KIND_COMPUTE);
                     __block int compiled_slot = 0;
                     __block u64 dirty_after = 0;
+                    // Apple 10 experiment, measured on one 48 GiB M5 Pro.
+                    // A compute miss must fit the compute serializer pool before
+                    // competing with other kinds for the shared service permits.
+                    // Leave archive hits, prebuild and transient retries intact.
+                    static dispatch_semaphore_t compute_admission;
+                    static dispatch_once_t admission_once;
+                    dispatch_once(&admission_once, ^{
+                        if (gpu_family == 1010 && !prebuild_mode() && mtl4_serializers[ARCHIVE_KIND_COMPUTE][0]) {
+                            compute_admission = dispatch_semaphore_create(mtl4_slot_count);
+                        }
+                    });
+                    if (compute_admission) dispatch_semaphore_wait(compute_admission, DISPATCH_TIME_FOREVER);
                     pipeline = compile_with_retry("compute-mtl4", &error, ^id(NSError **e) {
                         int s = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
                         id<MTL4Compiler> comp4 = mtl4_compilers[ARCHIVE_KIND_COMPUTE][s];
@@ -335,6 +347,7 @@ static NTSTATUS make_pipeline(void *p)
                         pthread_rwlock_unlock(&mtl4_slot_rwlock[ARCHIVE_KIND_COMPUTE][s]);
                         return pso;
                     });
+                    if (compute_admission) dispatch_semaphore_signal(compute_admission);
                     if (pipeline) {
                         atomic_fetch_add(&archive_added, 1);
                         if (dirty_after) schedule_mtl4_archive_flush(ARCHIVE_KIND_COMPUTE, compiled_slot, dirty_after);

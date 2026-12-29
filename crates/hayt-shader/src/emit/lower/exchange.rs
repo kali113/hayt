@@ -181,6 +181,7 @@ pub(super) struct Kept {
     met: std::cell::OnceCell<Option<Vec<bool>>>,
     // One Kept belongs to one lower_with call. The program, options and
     // lockstep plan stay fixed even as retries mark more phis missing.
+    pub(super) definitions: std::cell::OnceCell<(Map<Value, Site>, Map<Value, Site>)>,
     pub(super) steps: std::cell::OnceCell<Vec<bool>>,
     pub(super) uniform: std::cell::OnceCell<HashSet<Value>>,
     pub(super) order: std::cell::OnceCell<Option<uav_order::Order>>,

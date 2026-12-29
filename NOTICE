@@ -20,20 +20,51 @@ licence.
 
 Adapted code
 ------------
+- crates/hayt-shader/src/emit/bitcode.rs and the direct AIR lowering: keeping
+  float operations beside an infinity or NaN constant out of fast math,
+  adapted from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later),
+  changed for Hayt.
 - crates/hayt-core/src/title_defaults.rs, crates/hayt-gpu/src/mac_switches.rs
   and crates/hayt-gpu/src/shader_cache.rs: the built-in default list of four
   programs that get the LDS order, and the per-program key for it, adapted
   from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed
   for Hayt.
-- crates/hayt-shader/src/emit/bitcode.rs and the direct AIR lowering: keeping
-  float operations beside an infinity or NaN constant out of fast math,
-  adapted from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later),
-  changed for Hayt.
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
+  (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-gpu/src/descriptor/inline.rs: the placed-view shape table
   indexed by hash instead of a second copy, adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
+  inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
+  changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/bounds.rs: proof that a group-shared
+  memory bounds check always holds, adapted from work by alexesprit
+  (GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/resource/width.rs: the waterfall loops of shaders that
+  only read the width of each lane's own texture, adapted from work by
+  alexesprit (GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/join_reads.rs: reads of neighbouring
+  dwords of a read-only buffer joined into one read, adapted from earlier
+  GPL-3.0-or-later projects (see above), changed for Hayt.
+- crates/hayt-shader/src/emit/lower/exchange.rs: one ballot handed across the
+  halves for every read of a condition in a block, adapted from work by
+  alexesprit (GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/metal/memory.rs: the lazy commit step size
+  (`HAYT_METAL_LAZY_STEP_MB`, 4 MiB on a Mac of 16 GB), adapted from Silica
+  (GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/anti-lag.h, bridge/metal/anti-lag-glue.h and the bridge hooks
+  that feed them (bridge/metal/bridge-preamble.h, bridge-present.h,
+  bridge-submit.h, mtl4-fx.h, mtl4-cmd-submit.h, fg-spacing.h), the anti-lag
+  state in crates/hayt-gpu/src/anti_lag.rs and crates/hayt-gpu/src/list/metal.rs,
+  the input read-ahead in crates/hayt-input/src/gameinput.rs and the DualSense
+  report request in crates/hayt-metal-bridge/src/dualsense.rs, and
+  tools/macos/tests/anti-lag.sh: the anti-lag scheme (holding the title ahead
+  of its look at the controller), adapted from earlier GPL-3.0-or-later
+  projects, changed for Hayt; always on, with no switch.
+- Parts of the Pro look's settings and the local shadow denoiser patch are
+  adapted from PengVIn (GPL-3.0-or-later).
+
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
 The ray-structure path on a Metal 3 queue (`HAYT_MTL4_RT_M3`,
@@ -48,38 +79,6 @@ command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
 Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.
-Parts of the Pro look's settings and the local shadow denoiser patch are
-adapted from PengVIn (GPL-3.0-or-later).
-- crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
-  inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
-  changed for Hayt.
-- crates/hayt-shader/src/emit/bitcode/opt/bounds.rs: proof that a group-shared
-  memory bounds check always holds, adapted from work by alexesprit
-  (GPL-3.0-or-later), changed for Hayt.
-- crates/hayt-shader/src/resource/width.rs: the waterfall loops of shaders that
-  only read the width of each lane's own texture, adapted from work by
-  alexesprit (GPL-3.0-or-later), changed for Hayt.
-- crates/hayt-shader/src/emit/bitcode/opt/join_reads.rs: reads of neighbouring
-  dwords of a read-only buffer joined into one read, adapted from earlier
-  GPL-3.0-or-later projects (see NOTICE), changed for Hayt.
-- crates/hayt-shader/src/emit/lower/exchange.rs: one ballot handed across the
-  halves for every read of a condition in a block, adapted from work by
-  alexesprit (GPL-3.0-or-later), changed for Hayt.
-- crates/hayt-gpu/src/metal/memory.rs: the lazy commit step size
-  (`HAYT_METAL_LAZY_STEP_MB`, 4 MiB on a Mac of 16 GB), adapted from Silica
-  (GPL-3.0-or-later), changed for Hayt.
-- crates/hayt-gpu/src/watch/quiet.rs, crates/hayt-gpu/src/watch/striped.rs:
-  announced writes take stripe locks only where a block is guarded, adapted
-  from Silica (GPL-3.0-or-later), changed for Hayt.
-- bridge/metal/anti-lag.h, bridge/metal/anti-lag-glue.h and the bridge hooks
-  that feed them (bridge/metal/bridge-preamble.h, bridge-present.h,
-  bridge-submit.h, mtl4-fx.h, mtl4-cmd-submit.h, fg-spacing.h), the anti-lag
-  state in crates/hayt-gpu/src/anti_lag.rs and crates/hayt-gpu/src/list/metal.rs,
-  the input read-ahead in crates/hayt-input/src/gameinput.rs and the DualSense
-  report request in crates/hayt-metal-bridge/src/dualsense.rs, and
-  tools/macos/tests/anti-lag.sh: the anti-lag scheme (holding the title ahead
-  of its look at the controller), adapted from earlier GPL-3.0-or-later
-  projects, changed for Hayt; always on, with no switch.
 
 Included third-party material
 -----------------------------

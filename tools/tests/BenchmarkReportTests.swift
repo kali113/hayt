@@ -162,11 +162,17 @@ struct BenchmarkReportTests {
         precondition(report.p99MsMedian != nil && approx(report.p99MsMedian!, 31.5))
 
         // Markdown must never contain local paths or .exe names
+        precondition(report.metricsLine.contains("1 frames >100 ms"), "metricsLine missing >100 ms count: \(report.metricsLine)")
+        precondition(report.stabilityLine.contains("30s measured / 1m 35s total crash-free"), "stabilityLine missing measured/total: \(report.stabilityLine)")
+        precondition(report.stabilityLine.contains("1 frames >100 ms"), "stabilityLine missing >100 ms count: \(report.stabilityLine)")
+
         let md = report.markdown
         precondition(!md.contains("/Users/"), "markdown leaked /Users/: \(md)")
         precondition(!md.contains(".exe"), "markdown leaked .exe: \(md)")
         precondition(md.contains("WARM"))
         precondition(md.contains("hayt-run:"))
+        precondition(md.contains("1 frames >100 ms"), "markdown missing >100 ms format: \(md)")
+        precondition(md.contains("Zero Wine / Zero Rosetta"), "markdown missing runtime annotation: \(md)")
 
         // 5. Long run (>= 30 gameplay windows -> drops first 12 warmup windows)
         var longLines: [String] = [
@@ -202,7 +208,11 @@ struct BenchmarkReportTests {
         precondition(submit!.absoluteString.hasPrefix(BenchmarkReport.defaultSubmitBaseURL))
         precondition(q("template") == "benchmark_report.yml")
         precondition(q("project") == "Hayt")
+        precondition(q("track") == nil, "track must remain un-prefilled under clean-room policy")
         precondition(q("fg_mode")?.contains("Frame Generation OFF") == true)
+        precondition(q("metrics")?.contains("1 frames >100 ms") == true)
+        precondition(q("stability")?.contains("measured /") == true)
+        precondition(q("stability")?.contains("1 frames >100 ms") == true)
         precondition(q("notes")?.contains("/Users/") != true)
 
         let customSubmit = report.submitURL(overrideBase: "https://example.org/issues/new")

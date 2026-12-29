@@ -24,6 +24,11 @@ hayt bench run --repo . --game /path/to/title.exe --bench-dir /path/to/pack \
 hayt bench score /path/to/run-dir
 hayt bench score --compare /path/to/run-a /path/to/run-b
 
+# Generate a clean-room FG-off Markdown report + prefilled benchmark submission URL
+hayt bench report /path/to/run-dir
+hayt bench report /path/to/hayt.log --url-only
+hayt bench report /path/to/run-dir --json --out /tmp/report.json
+
 # Compare visual checkpoints (SSIM, PSNR, 8x8 tile diff, contact sheets, worst-tile zoom)
 hayt bench compare /path/to/run-a /path/to/run-b --out /tmp/visual-diff
 

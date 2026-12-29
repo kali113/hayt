@@ -49,6 +49,60 @@ GPU_MEM_LIMIT_BYTES = 3_000_000_000
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 SPAWN_GPU_MS_RE = re.compile(r"gpu_ms=([0-9.]+)")
 SPAWN_SKIPPED_RE = re.compile(r"skipped=([0-9]+)")
+SPAWN_WORLD_RE = re.compile(
+    r"controls: map / menu state changed map=false playing=true|HAYT_KEYS menu:.*: the world"
+)
+
+
+def parse_spawn_world_entered(line: str) -> bool:
+    """Return True when the log line confirms the game has entered the playable world."""
+    clean = ANSI_RE.sub("", line).strip()
+    return bool(SPAWN_WORLD_RE.search(clean))
+
+
+def resolve_host_saves_dir(support_dir: Path | None = None) -> Path:
+    """Resolve the shared macOS saves folder, mirroring `tools/macos/saves-folder.sh`."""
+    support = (
+        support_dir
+        if support_dir is not None
+        else Path(
+            os.environ.get("HAYT_SUPPORT_DIR")
+            or (Path.home() / "Library/Application Support/Hayt")
+        )
+    )
+    pointer = support / "saves-folder"
+    if pointer.is_file():
+        try:
+            first = pointer.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith("/"):
+                return Path(first)
+        except (OSError, IndexError):
+            pass
+    return support / "Saves"
+
+
+def has_completed_first_run_profile(saves_dir: Path) -> bool:
+    """Return True when `saves_dir` contains title profile data from a completed first run."""
+    if not saves_dir.is_dir():
+        return False
+    return any(
+        any(saves_dir.glob(pattern))
+        for pattern in (
+            "*/storage/settings/settings.xml",
+            "*/saves/*/*/SettingsProfileSettings*",
+            "*/saves/*/*/Player*",
+        )
+    )
+
+
+def seed_scratch_saves(src_saves: Path, dst_saves: Path) -> None:
+    """Copy a read-only snapshot of host saves into a disposable scratch directory."""
+    shutil.copytree(
+        src_saves,
+        dst_saves,
+        ignore=shutil.ignore_patterns("Backups", "temp", ".hayt-synced-at"),
+        dirs_exist_ok=True,
+    )
 
 
 def parse_frame_summary_readiness(line: str) -> tuple[float, int] | None:
@@ -1646,6 +1700,7 @@ def run_spawn_visual_check(
     visual_fg: bool = False,
     cache_dir: Path | None = None,
     ready_fallback_s: float = 120.0,
+    host_saves_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Capture two spaced close-up character spawn shots without teleport mods."""
     shots_dir = run_dir / "visual-shots"
@@ -1660,15 +1715,57 @@ def run_spawn_visual_check(
     except OSError:
         pass
 
+    labels = (("00-spawn-1", 2.0), ("00-spawn-2", 6.0))
+    burst = max(1, min(16, visual_burst))
+    stride = max(1, min(60, visual_burst_stride))
+
+    caller_data_dir = "HAYT_DATA_DIR" in extra_env or bool(os.environ.get("HAYT_DATA_DIR", "").strip())
+    caller_keys = "HAYT_KEYS" in extra_env or bool(os.environ.get("HAYT_KEYS", "").strip())
+    saves_src = host_saves_dir if host_saves_dir is not None else resolve_host_saves_dir()
+    profile_ready = has_completed_first_run_profile(saves_src)
+
+    if not profile_ready and not caller_data_dir and not caller_keys:
+        print(
+            f"[bench-mac] [spawn-shot] no completed first-run profile found under {saves_src}; "
+            "skipping unattended launch (complete the one-time legal/setup screens interactively "
+            "once before using --spawn-shot)",
+            file=sys.stderr,
+            flush=True,
+        )
+        result = {
+            "ok": False,
+            "abort_reason": "spawn_profile_missing",
+            "profile_seeded": False,
+            "world_entered": False,
+            "burst": burst,
+            "stride": stride,
+            "shots": [
+                {
+                    "label": label,
+                    "triggered_utc": None,
+                    "files": [],
+                }
+                for label, _ in labels
+            ],
+        }
+        (shots_dir / "spawn-shots-manifest.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8"
+        )
+        return result
+
     mast_drive_c: Path | None = None
     if runtime == "arm64-mast":
         mast_drive_c = resolve_mast_drive_c(repo)
         if cache_dir is not None:
             sync_mast_cache_in(cache_dir, mast_drive_c)
 
-    proc_env = os.environ.copy()
+    proc_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("BENCHMARK_", "VIRAGE_")) and k != "HAYT_MODS_DIR"
+    }
     for k, v in extra_env.items():
-        if not k.startswith(("BENCHMARK_", "VIRAGE_")):
+        if not k.startswith(("BENCHMARK_", "VIRAGE_")) and k != "HAYT_MODS_DIR":
             proc_env[k] = v
     proc_env["HAYT_METAL_STATS"] = "1"
     proc_env["HAYT_PREWARM"] = "0"
@@ -1677,10 +1774,32 @@ def run_spawn_visual_check(
     proc_env["HAYT_VISUAL_SHOT_TRIGGER"] = str(trigger_path)
     if visual_fg:
         proc_env["HAYT_VISUAL_SHOT_FG"] = "1"
+    if not proc_env.get("HAYT_KEYS", "").strip():
+        proc_env["HAYT_KEYS"] = "menu:Enter"
+    if not proc_env.get("HAYT_HOST_PADS", "").strip():
+        proc_env["HAYT_HOST_PADS"] = "0"
 
-    labels = (("00-spawn-1", 2.0), ("00-spawn-2", 6.0))
-    burst = max(1, min(16, visual_burst))
-    stride = max(1, min(60, visual_burst_stride))
+    scratch_root: Path | None = None
+    profile_seeded = False
+    if not caller_data_dir:
+        proc_env["HAYT_SAVES_FOLDER"] = "0"
+        if runtime == "arm64-mast":
+            assert mast_drive_c is not None
+            safe_spawn_id = re.sub(r"[^A-Za-z0-9_-]+", "-", f"{run_dir.name}-spawn-shot").strip("-") or "spawn-shot"
+            scratch_root = mast_drive_c / "hayt-bench" / safe_spawn_id
+            scratch_saves = scratch_root / "saves"
+            proc_env["HAYT_DATA_DIR"] = f"C:\\hayt-bench\\{safe_spawn_id}\\saves"
+        else:
+            scratch_root = log_dir / "scratch-saves"
+            scratch_saves = scratch_root
+            proc_env["HAYT_DATA_DIR"] = mac_to_wine_z(scratch_saves)
+        if scratch_root.exists():
+            shutil.rmtree(scratch_root, ignore_errors=True)
+        if profile_ready:
+            seed_scratch_saves(saves_src, scratch_saves)
+            profile_seeded = True
+        else:
+            scratch_saves.mkdir(parents=True, exist_ok=True)
 
     def expected_files(label: str) -> list[Path]:
         if burst <= 1:
@@ -1690,13 +1809,15 @@ def run_spawn_visual_check(
     deadline_s = max(60.0, float(startup_timeout))
     fired: dict[str, str] = {}
     captured: dict[str, list[str]] = {}
+    world_entered_at: float | None = None
     world_seen_at: float | None = None
     ready_at: float | None = None
     log_offset = 0
     abort_reason: str | None = None
 
     print(
-        f"[bench-mac] [spawn-shot] launching close-up character check -> {shots_dir}",
+        f"[bench-mac] [spawn-shot] launching close-up character check -> {shots_dir} "
+        f"(profile_seeded={profile_seeded})",
         file=sys.stderr,
         flush=True,
     )
@@ -1723,6 +1844,15 @@ def run_spawn_visual_check(
                             chunk = chunk[: nl + 1]
                             log_offset += len(chunk)
                             for raw in chunk.decode("utf-8", errors="replace").splitlines():
+                                if world_entered_at is None and parse_spawn_world_entered(raw):
+                                    world_entered_at = time.monotonic()
+                                    print(
+                                        f"[bench-mac] [spawn-shot] world entered at +{world_entered_at - t0:.1f}s",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                if world_entered_at is None:
+                                    continue
                                 parsed = parse_frame_summary_readiness(raw)
                                 if parsed is None:
                                     continue
@@ -1746,7 +1876,7 @@ def run_spawn_visual_check(
                                             flush=True,
                                         )
                 now_m = time.monotonic()
-                if world_seen_at is not None and ready_at is None and (now_m - world_seen_at) >= ready_fallback_s:
+                if world_entered_at is not None and ready_at is None and (now_m - world_entered_at) >= ready_fallback_s:
                     ready_at = now_m
                     print(
                         f"[bench-mac] [spawn-shot] triggering after {ready_fallback_s:.0f}s pipeline wait",
@@ -1788,11 +1918,20 @@ def run_spawn_visual_check(
                 time.sleep(0.25)
             else:
                 abort_reason = "spawn_startup_timeout"
+                if world_entered_at is None:
+                    print(
+                        "[bench-mac] [spawn-shot] timed out before entering the playable world "
+                        "(check spawn-shot/hayt.log for stuck menu or first-run prompts)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         except KeyboardInterrupt:
             abort_reason = "keyboard_interrupt"
         finally:
             stop_process_group(proc)
             cleanup_wine_prefix(proc_env, "spawn-shot", game.name, runtime=runtime)
+            if scratch_root is not None:
+                shutil.rmtree(scratch_root, ignore_errors=True)
             try:
                 trigger_path.unlink(missing_ok=True)
                 tmp_trigger.unlink(missing_ok=True)
@@ -1804,6 +1943,8 @@ def run_spawn_visual_check(
     result = {
         "ok": len(captured) == len(labels),
         "abort_reason": abort_reason,
+        "profile_seeded": profile_seeded,
+        "world_entered": world_entered_at is not None,
         "burst": burst,
         "stride": stride,
         "shots": [
@@ -1990,9 +2131,14 @@ def main() -> int:
         help="Capture paired interpolated FG frames (<label>-bN-fg.png) alongside real frames in Metal visual mode",
     )
     ap.add_argument(
+        "--spawn-shot",
+        action="store_true",
+        help="Also capture a 2-frame close-up character spawn shot after the measured pass (opt-in; requires a completed first-run profile)",
+    )
+    ap.add_argument(
         "--no-spawn-shot",
         action="store_true",
-        help="Skip the automatic 2-frame close-up character spawn shot when --visual-shots is set",
+        help="Disable the close-up character spawn shot (default; kept for backwards compatibility)",
     )
     ap.add_argument(
         "--spawn-shot-only",
@@ -2183,8 +2329,8 @@ def main() -> int:
         "runtime": runtime,
         "console": args.console,
         "total_measured_seconds": total_measured_s,
-        "spawn_shot": bool((args.visual_shots or args.spawn_shot_only) and not args.no_spawn_shot),
-        "spawn_shot_only": bool(args.spawn_shot_only),
+        "spawn_shot": bool((args.spawn_shot or args.spawn_shot_only) and not args.no_spawn_shot),
+        "spawn_shot_only": bool(args.spawn_shot_only and not args.no_spawn_shot),
         "cache_policy": cache_policy,
         "passes": [
             {
@@ -2326,7 +2472,7 @@ def main() -> int:
             host_ram = get_host_ram_bytes()
             max_live_gpu_bytes = int(host_ram * 0.80) if host_ram else None
 
-        if args.spawn_shot_only:
+        if args.spawn_shot_only and not args.no_spawn_shot:
             spawn_res = run_spawn_visual_check(
                 hayt_cmd=hayt_cmd,
                 repo=repo,
@@ -2450,7 +2596,7 @@ def main() -> int:
             subprocess.run([sys.executable, str(SCORER), str(run_dir)], check=False)
 
         spawn_ok = True
-        if args.visual_shots and not args.no_spawn_shot and finished and not had_error:
+        if args.spawn_shot and not args.no_spawn_shot and finished and not had_error:
             if not args.skip_gpu_mem_check:
                 used = wait_for_gpu_memory()
                 if used is not None and used >= GPU_MEM_LIMIT_BYTES:

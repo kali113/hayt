@@ -1611,8 +1611,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     M4_GT_OWN(o[8]);
-                    M4_PREP_DISPATCH();
-                    if (!ok) break;
                     int direct = direct_dispatch(o, direct_ind_c);
                     u64 ind_addr = 0;
                     if (direct) {
@@ -1620,19 +1618,33 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         ind_addr = ind_buf ? (ind_buf.gpuAddress + o[2]) : o[1];
                         enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
                             cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, ind_addr);
-                        if (compute_wrote_since_enc && reason != IND_NONE) {
-                            M4_END_CE4();
-                            M4_PREP_DISPATCH();
-                            if (!ok) break;
-                            if (profile_cpu) {
-                                atomic_fetch_add(&ind_direct_splits, 1);
-                                if (reason == IND_SWITCH) atomic_fetch_add(&ind_switch_splits, 1);
+                        if (ce4 && compute_wrote_since_enc && reason != IND_NONE) {
+                            if (clamp_barrier) {
+                                // Coalesce a device-visible dispatch barrier into M4_PREP_DISPATCH()
+                                // instead of closing and reopening the compute encoder.
+                                ce4_bar_disp |= MTLStageDispatch;
+                                ce4_vis_disp = 1;
+                                compute_dirty = 0;
+                                compute_wrote_since_enc = 0;
+                                ind_c_saw_barrier = 0;
+                            } else {
+                                M4_END_CE4();
+                                if (profile_cpu) {
+                                    atomic_fetch_add(&ind_direct_splits, 1);
+                                    if (reason == IND_SWITCH) atomic_fetch_add(&ind_switch_splits, 1);
+                                }
                             }
                         }
+                        M4_PREP_DISPATCH();
+                        if (!ok) break;
                         off = 0;
-                    } else if (clamped_at && clamped_at[k]) {
+                    } else {
+                        M4_PREP_DISPATCH();
+                        if (!ok) break;
+                    }
+                    if (!direct && clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
-                    } else if (scratch && clamped_at) {
+                    } else if (!direct && scratch && clamped_at) {
                         u64 n_jobs = 0, crossed_merged = 0;
                         int crossed_bar = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
