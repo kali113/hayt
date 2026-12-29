@@ -827,6 +827,8 @@ pub(crate) struct Recording {
     active_occlusion: Option<(Handle, u32)>,
     /// When this list was closed and by which thread, for [`crate::anti_lag`].
     recorded: crate::anti_lag::Closed,
+    /// Occlusion query resolves deferred until the current render pass ends.
+    pending_query_resolves: Vec<(Handle, u32, u32, u32, Handle, u64)>,
 }
 
 impl Default for Recording {
@@ -892,6 +894,7 @@ impl Default for Recording {
             discarded_subres: Vec::new(),
             active_occlusion: None,
             recorded: None,
+            pending_query_resolves: Vec::new(),
         }
     }
 }
@@ -1177,6 +1180,20 @@ impl Recording {
         Some(p)
     }
 
+    fn flush_query_resolves(&mut self) {
+        for (heap_buf, kind, first, count, dst, dst_off) in self.pending_query_resolves.drain(..) {
+            self.current.stream.query_resolve(heap_buf, kind, first, count, dst, dst_off);
+        }
+    }
+
+    fn queue_query_resolve(&mut self, heap_buf: Handle, kind: u32, first: u32, count: u32, dst: Handle, dst_off: u64) {
+        if self.pass.is_some() {
+            self.pending_query_resolves.push((heap_buf, kind, first, count, dst, dst_off));
+        } else {
+            self.current.stream.query_resolve(heap_buf, kind, first, count, dst, dst_off);
+        }
+    }
+
     fn end_pass(&mut self) {
         self.pass_kept = false;
         if self.pass.take().is_some() {
@@ -1193,6 +1210,7 @@ impl Recording {
                 }
             }
         }
+        self.flush_query_resolves();
     }
 
     /// Closes the current segment (its pass ended, its stream sealed) into
@@ -6290,6 +6308,11 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
         return;
     }
     with(this, |r| {
+        if r.pending_query_resolves.iter().any(|&(b, _, first, count, _, _)| {
+            b == heap_buf && index >= first && index < first.saturating_add(count)
+        }) {
+            r.end_pass();
+        }
         if let Some((prev_buf, prev_idx)) = r.active_occlusion.take()
             && r.pass.is_some()
         {
@@ -6337,8 +6360,7 @@ extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32
             && place.left as u64 >= byte_len
         {
             with(this, |r| {
-                r.end_pass();
-                r.current.stream.query_resolve(heap_buf, kind, first, count, place.handle, place.offset as u64);
+                r.queue_query_resolve(heap_buf, kind, first, count, place.handle, place.offset as u64);
             });
             return;
         }
@@ -7222,5 +7244,18 @@ mod tests {
             assert_eq!(&buf[..7], &[0xA5u8; 7], "prefix corrupted for dwords={dwords}");
             assert_eq!(buf.len(), 7 + dwords as usize * 4);
         }
+    }
+
+    #[test]
+    fn occlusion_query_resolves_batch_until_end_pass() {
+        let mut r = Recording::default();
+        r.pass = Some(PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) });
+        r.queue_query_resolve(10, 0, 0, 1, 20, 0);
+        r.queue_query_resolve(10, 0, 1, 2, 20, 8);
+        assert!(r.pass.is_some(), "query resolve must not end the active render pass");
+        assert_eq!(r.pending_query_resolves.len(), 2);
+        r.end_pass();
+        assert!(r.pending_query_resolves.is_empty());
+        assert!(r.pass.is_none());
     }
 }
