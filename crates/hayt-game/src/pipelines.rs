@@ -566,12 +566,12 @@ pub fn depth_stencil_desc(c: &[u8; DEPTH]) -> [u8; 0x38] {
 /// Whether the stencil can be written (stencil on, a write mask, and an op
 /// on some face that writes for some pixel).
 fn stencil_writes(c: &[u8; DEPTH]) -> bool {
+    let depth_on = c[0] & 1 != 0;
     let face = |f: &[u8]| {
-        if (f[3] == 1 || f[2] == 1) && (f[3] == 8 || f[0] == 1) {
-            f[1] != 1 && c[0] & 1 != 0 && c[2] != 8
-        } else {
-            true
-        }
+        let can_fail = f[3] != 8 && f[0] != 1;
+        let can_depth_fail = f[3] != 1 && depth_on && c[2] != 8 && f[1] != 1;
+        let can_pass = f[3] != 1 && !(depth_on && c[2] == 1) && f[2] != 1;
+        can_fail || can_depth_fail || can_pass
     };
     c[3] == 1 && c[5] != 0 && (face(&c[6..10]) || face(&c[10..14]))
 }
@@ -783,6 +783,29 @@ mod tests {
         c[0] = 1;
         let d = depth_stencil_desc(&c);
         assert_eq!((d[4], d[0x11]), (1, 0x0F));
+    }
+
+    #[test]
+    fn stencil_writes_only_when_a_reachable_op_can_write() {
+        // StencilFunc NEVER (1): depth-fail op (REPLACE) and pass op (REPLACE)
+        // never run; fail op is KEEP, so stencil cannot be written.
+        let mut c = [0u8; DEPTH];
+        c[..14].copy_from_slice(&[1, 0, 4, 1, 0xFF, 0x0F, 1, 3, 3, 1, 1, 3, 3, 1]);
+        assert_eq!(depth_stencil_desc(&c)[0x11], 0);
+
+        // StencilFunc ALWAYS (8) with DepthEnable=1 and DepthFunc NEVER (1):
+        // pass op (REPLACE) and fail op (REPLACE) never run; depth-fail op is
+        // KEEP, so stencil cannot be written.
+        c[..14].copy_from_slice(&[1, 0, 1, 1, 0xFF, 0x0F, 3, 1, 3, 8, 3, 1, 3, 8]);
+        assert_eq!(depth_stencil_desc(&c)[0x11], 0);
+
+        // Same, but depth-fail op is REPLACE: reachable and writes stencil.
+        c[7] = 3;
+        assert_eq!(depth_stencil_desc(&c)[0x11], 0x0F);
+
+        // StencilFunc NEVER (1) with fail op REPLACE: reachable and writes stencil.
+        c[..14].copy_from_slice(&[1, 0, 4, 1, 0xFF, 0x0F, 3, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(depth_stencil_desc(&c)[0x11], 0x0F);
     }
 
     #[test]
