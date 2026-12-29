@@ -1194,7 +1194,8 @@ impl ResolvedConfig {
         let mut h = blake3::Hasher::new();
         h.update(b"hayt-shader-opts-v1\0");
         for spec in REGISTRY {
-            if spec.affects_shader_cache {
+            // Unset options are left out, so registering one keeps existing caches.
+            if spec.affects_shader_cache && !self.get(spec.key).is_empty() {
                 h.update(spec.key.as_bytes());
                 h.update(b"=");
                 h.update(self.get(spec.key).as_bytes());
@@ -2560,6 +2561,23 @@ mod tests {
         // key (`mac_switches::key`) covers turning it on for one.
         let base = resolve(&ResolveInput::default());
         assert!(!base.env_map().contains_key("HAYT_HALVES_LDS_ORDER"));
+    }
+
+    #[test]
+    fn shader_option_bitmask_skips_unset_options() {
+        let base = resolve(&ResolveInput::default());
+        let mut h = blake3::Hasher::new();
+        h.update(b"hayt-shader-opts-v1\0");
+        for spec in REGISTRY.iter().filter(|s| s.affects_shader_cache && !base.get(s.key).is_empty()) {
+            h.update(format!("{}={}\n", spec.key, base.get(spec.key)).as_bytes());
+        }
+        let only_set = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap());
+        assert_eq!(base.shader_option_bitmask(), only_set);
+
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_MERGE_MESH_ROWS".to_owned(), "1".to_owned());
+        let set = resolve(&ResolveInput { explicit_env: env, ..Default::default() });
+        assert_ne!(base.shader_option_bitmask(), set.shader_option_bitmask());
     }
 
     #[test]
