@@ -181,6 +181,15 @@ int32_t avf_read_sample(
         }
         int64_t ts = avf_100ns(CMSampleBufferGetPresentationTimeStamp(sb));
         int64_t dur = avf_100ns(CMSampleBufferGetDuration(sb));
+        if (dur <= 0) {
+            // Decoded video buffers often carry no duration.
+            float fps = s->track.nominalFrameRate;
+            if (stream_idx == 0 && fps > 0) {
+                dur = (int64_t)(10000000.0 / fps);
+            } else if (stream_idx == 1 && h->audio_rate > 0) {
+                dur = CMSampleBufferGetNumSamples(sb) * 10000000LL / h->audio_rate;
+            }
+        }
         uint8_t *buf = NULL;
         size_t total = 0;
 
