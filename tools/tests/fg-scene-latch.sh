@@ -24,10 +24,17 @@ enum { K_PASS = 1, K_END_PASS = 2, K_DRAW = 3, K_DRAW_INDEXED = 4 };
 
 static id<MTLDevice> device;
 static BOOL mfx_fg_enabled = YES;
+static int mfx_redstone_enabled = 0;
 static BOOL fg_project_enabled = YES;
 static BOOL fg_project_failed = NO;
 static id<MTLComputePipelineState> fg_settle_pso;
 static id<MTLTexture> fg_composite_target;
+static const void *fg_scene_target;
+static id<MTLTexture> fg_scene_layer;
+static BOOL fg_scene_taken, fg_scene_shown;
+static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out;
+static id<MTLComputePipelineState> fg_scene_pso;
+static BOOL fg_scene_failed;
 static int fg_settle_mode(void) { return 1; }
 static BOOL fg_composite_check(const u64 *o, const u64 *w, u64 at, u64 count, void *out)
 {
