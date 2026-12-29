@@ -2627,15 +2627,15 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
     base | atomic_usage(atomic_usage_format(desc, raw), desc.sample_count.max(1), base)
 }
 
-/// mac, `HAYT_METAL_VIEW_USAGE` (0 unless set; not measured on any Apple family yet): which textures are made
-/// without `MTLTextureUsagePixelFormatView`, a usage the GPU's compression of a texture's contents does not go
-/// with. `1`: depth textures with no stencil. `2`: also render targets of a format with one reading (not a
-/// typeless one, not RGB9E5). Such a texture can only be viewed in its own format or its sRGB twin
+/// mac, `HAYT_METAL_VIEW_USAGE` (2 by default; `0` restores pixel-format-view usage everywhere): which textures
+/// are made without `MTLTextureUsagePixelFormatView`, a usage the GPU's compression of a texture's contents
+/// does not go with. `1`: depth textures with no stencil. `2`: also render targets of a format with one reading
+/// (not a typeless one, not RGB9E5). Such a texture can only be viewed in its own format or its sRGB twin
 /// ([`MetalTexture::view`] refuses another view and counts it).
 fn view_usage() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("HAYT_METAL_VIEW_USAGE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        let on = std::env::var("HAYT_METAL_VIEW_USAGE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(2).min(2);
         if on != 0 {
             tracing::info!("HAYT_METAL_VIEW_USAGE={on}: no pixel-format-view usage on depth textures without stencil (1) and typed render targets (2)");
         }
@@ -5922,6 +5922,34 @@ pub(crate) mod tests {
         let r32_tl_depth = mk(39, UNORDERED | DEPTH_FLAG, 1);
         assert_eq!(backing_format(&r32_tl_depth, pixel(&r32_tl_depth)), mtl::R32_FLOAT);
         assert_eq!(usage_for(&r32_tl_depth) & 0x20, 0, "R32_TYPELESS DEPTH UAV");
+    }
+
+    #[test]
+    fn typed_render_targets_and_depth_omit_pixel_format_view_by_default() {
+        let mk = |dxgi: u32, flags: u32| {
+            // SAFETY: `ResourceDesc` is a `#[repr(C)]` struct of plain integer fields.
+            let mut desc: ResourceDesc = unsafe { std::mem::zeroed() };
+            desc.dimension = TEXTURE_2D;
+            desc.width = 64;
+            desc.height = 64;
+            desc.depth_or_array_size = 1;
+            desc.mip_levels = 1;
+            desc.format = dxgi;
+            desc.sample_count = 1;
+            desc.flags = flags;
+            desc
+        };
+        // Typed color render targets omit MTLTextureUsagePixelFormatView (0x10) so lossless compression stays on.
+        assert_eq!(usage_for(&mk(28, RENDER_TARGET)) & 0x10, 0, "R8G8B8A8_UNORM RT");
+        assert_eq!(usage_for(&mk(87, RENDER_TARGET)) & 0x10, 0, "B8G8R8A8_UNORM RT");
+        assert_eq!(usage_for(&mk(10, RENDER_TARGET)) & 0x10, 0, "R16G16B16A16_FLOAT RT");
+        // Depth without stencil omits 0x10.
+        assert_eq!(usage_for(&mk(40, DEPTH_FLAG)) & 0x10, 0, "D32_FLOAT");
+        assert_eq!(usage_for(&mk(55, DEPTH_FLAG)) & 0x10, 0, "D16_UNORM");
+        // UAV, typeless, and RGB9E5 keep 0x10.
+        assert_ne!(usage_for(&mk(28, RENDER_TARGET | UNORDERED)) & 0x10, 0, "RT+UAV keeps view usage");
+        assert_ne!(usage_for(&mk(27, RENDER_TARGET)) & 0x10, 0, "R8G8B8A8_TYPELESS RT keeps view usage");
+        assert_ne!(usage_for(&mk(67, RENDER_TARGET)) & 0x10, 0, "RGB9E5 RT keeps view usage");
     }
 
     #[test]
