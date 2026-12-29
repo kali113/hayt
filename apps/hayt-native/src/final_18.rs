@@ -40,7 +40,15 @@ const MF_E_INVALIDTYPE: i32 = -1072875852;       // 0xC00D36B4
 const MF_E_BUFFERTOOSMALL: i32 = -2147024774;    // 0x8007007A
 const MF_E_UNSUPPORTED_SCHEME: i32 = 0xC00D_36C3_u32 as i32;
 const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = 0xC00D_36C4_u32 as i32;
+const MF_E_INVALIDSTREAMNUMBER: i32 = 0xC00D_36B3_u32 as i32;
+const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9_u32 as i32;
+const MF_E_NOT_INITIALIZED: i32 = 0xC00D_36B6_u32 as i32;
 const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+
+const MF_OBJECT_MEDIASOURCE: u32 = 0;
+const MF_SOURCE_READER_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+const MF_SOURCE_READER_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
+const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
 
 // MF_ATTRIBUTE_TYPE values
 const MF_ATTRIBUTE_UINT32: u32 = 19; // VT_UI4
@@ -70,6 +78,667 @@ const MF_MT_MAJOR_TYPE: [u8; 16] = [
     0x8e, 0xa1, 0xeb, 0x48, 0xc9, 0xf8, 0x87, 0x46,
     0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f,
 ];
+// MF_MT_SUBTYPE {F7E34C9A-42E8-4714-B74B-CB29D72C35E5}
+const MF_MT_SUBTYPE: [u8; 16] = [
+    0x9a, 0x4c, 0xe3, 0xf7, 0xe8, 0x42, 0x14, 0x47,
+    0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5,
+];
+// MF_MT_FRAME_SIZE {1652C33D-D6B2-4012-B834-72030849A37D}
+const MF_MT_FRAME_SIZE: [u8; 16] = [
+    0x3d, 0xc3, 0x52, 0x16, 0xb2, 0xd6, 0x12, 0x40,
+    0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d,
+];
+// MF_MT_AUDIO_NUM_CHANNELS {37E48BF5-645E-4C5B-89DE-ADA9E29B696A}
+const MF_MT_AUDIO_NUM_CHANNELS: [u8; 16] = [
+    0xf5, 0x8b, 0xe4, 0x37, 0x5e, 0x64, 0x5b, 0x4c,
+    0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a,
+];
+// MF_MT_AUDIO_SAMPLES_PER_SECOND {5FAEEAE7-0290-4C31-9E8A-C534F68D9DBA}
+const MF_MT_AUDIO_SAMPLES_PER_SECOND: [u8; 16] = [
+    0xe7, 0xea, 0xae, 0x5f, 0x90, 0x02, 0x31, 0x4c,
+    0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba,
+];
+// MF_MT_AUDIO_BITS_PER_SAMPLE {F2DEB57F-40FA-4764-AA33-ED4F2D1FF669}
+const MF_MT_AUDIO_BITS_PER_SAMPLE: [u8; 16] = [
+    0x7f, 0xb5, 0xde, 0xf2, 0xfa, 0x40, 0x64, 0x47,
+    0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69,
+];
+// MFMediaType_Video {73646976-0000-0010-8000-00AA00389B71}
+const MF_MEDIA_TYPE_VIDEO: [u8; 16] = [
+    0x76, 0x69, 0x64, 0x73, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+// MFMediaType_Audio {73647561-0000-0010-8000-00AA00389B71}
+const MF_MEDIA_TYPE_AUDIO: [u8; 16] = [
+    0x61, 0x75, 0x64, 0x73, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+// MFVideoFormat_ARGB32 {00000015-0000-0010-8000-00AA00389B71} (BGRA bytes on LE)
+const MF_VIDEO_FORMAT_ARGB32: [u8; 16] = [
+    0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+// MFAudioFormat_PCM {00000001-0000-0010-8000-00AA00389B71}
+const MF_AUDIO_FORMAT_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+// {279A808D-AEC7-40C8-9C6B-A6B492C78A66}
+const IID_IMFMEDIASOURCE: [u8; 16] = [
+    0x8d, 0x80, 0x9a, 0x27, 0xc7, 0xae, 0xc8, 0x40,
+    0x9c, 0x6b, 0xa6, 0xb4, 0x92, 0xc7, 0x8a, 0x66,
+];
+// {70AE66F2-C809-4E4F-8915-BDCB406B7993}
+const IID_IMFSOURCEREADER: [u8; 16] = [
+    0xf2, 0x66, 0xae, 0x70, 0x09, 0xc8, 0x4f, 0x4e,
+    0x89, 0x15, 0xbd, 0xcb, 0x40, 0x6b, 0x79, 0x93,
+];
+// {C40A00F2-B93A-4D80-AE8C-5A1C634F58E4}
+const IID_IMFSAMPLE: [u8; 16] = [
+    0xf2, 0x00, 0x0a, 0xc4, 0x3a, 0xb9, 0x80, 0x4d,
+    0xae, 0x8c, 0x5a, 0x1c, 0x63, 0x4f, 0x58, 0xe4,
+];
+// {045FA593-8799-42B8-BC8D-8968C6453507}
+const IID_IMFMEDIABUFFER: [u8; 16] = [
+    0x93, 0xa5, 0x5f, 0x04, 0x99, 0x87, 0xb8, 0x42,
+    0xbc, 0x8d, 0x89, 0x68, 0xc6, 0x45, 0x35, 0x07,
+];
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn avf_open(
+        path: *const core::ffi::c_char,
+        out_w: *mut i32,
+        out_h: *mut i32,
+        out_has_video: *mut i32,
+        out_has_audio: *mut i32,
+        out_audio_rate: *mut i32,
+        out_audio_ch: *mut i32,
+    ) -> *mut c_void;
+    fn avf_read_sample(
+        handle: *mut c_void,
+        stream_idx: i32,
+        out_data: *mut *mut u8,
+        out_len: *mut u32,
+        out_ts_100ns: *mut i64,
+        out_eof: *mut i32,
+    ) -> i32;
+    fn avf_free_buffer(ptr: *mut u8);
+    fn avf_close(handle: *mut c_void);
+}
+
+struct AvfShared {
+    handle: Mutex<*mut c_void>,
+    width: i32,
+    height: i32,
+    has_video: bool,
+    has_audio: bool,
+    audio_rate: i32,
+    audio_channels: i32,
+}
+
+unsafe impl Send for AvfShared {}
+unsafe impl Sync for AvfShared {}
+
+impl Drop for AvfShared {
+    fn drop(&mut self) {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let h = *guard;
+        if !h.is_null() {
+            *guard = core::ptr::null_mut();
+            #[cfg(target_os = "macos")]
+            unsafe {
+                avf_close(h);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct MfMediaBufferObj {
+    vtable: *const *const c_void,
+    ref_count: AtomicU32,
+    data: *mut u8,
+    max_len: u32,
+    cur_len: u32,
+}
+
+extern "C" fn mb_qi(this: *mut MfMediaBufferObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(iid) = (unsafe { read_guid(riid) }) else { return E_INVALIDARG; };
+    if iid == IID_IUNKNOWN || iid == IID_IMFMEDIABUFFER {
+        mb_add_ref(this);
+        unsafe { out.write(this as *mut c_void) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "C" fn mb_add_ref(this: *mut MfMediaBufferObj) -> u32 {
+    if this.is_null() { return 0; }
+    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "C" fn mb_release(this: *mut MfMediaBufferObj) -> u32 {
+    if this.is_null() { return 0; }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe {
+            let b = Box::from_raw(this);
+            if !b.data.is_null() {
+                #[cfg(target_os = "macos")]
+                avf_free_buffer(b.data);
+            }
+        }
+    }
+    prev - 1
+}
+
+extern "C" fn mb_lock(
+    this: *mut MfMediaBufferObj,
+    out_ptr: *mut *mut u8,
+    out_max: *mut u32,
+    out_cur: *mut u32,
+) -> i32 {
+    if out_ptr.is_null() { return E_POINTER; }
+    unsafe {
+        out_ptr.write((*this).data);
+        if !out_max.is_null() { out_max.write((*this).max_len); }
+        if !out_cur.is_null() { out_cur.write((*this).cur_len); }
+    }
+    S_OK
+}
+
+extern "C" fn mb_unlock(_this: *mut MfMediaBufferObj) -> i32 { S_OK }
+
+extern "C" fn mb_get_cur_len(this: *mut MfMediaBufferObj, out: *mut u32) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write((*this).cur_len) };
+    S_OK
+}
+
+extern "C" fn mb_set_cur_len(this: *mut MfMediaBufferObj, len: u32) -> i32 {
+    unsafe {
+        if len > (*this).max_len { return E_INVALIDARG; }
+        (*this).cur_len = len;
+    }
+    S_OK
+}
+
+extern "C" fn mb_get_max_len(this: *mut MfMediaBufferObj, out: *mut u32) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write((*this).max_len) };
+    S_OK
+}
+
+#[repr(C)]
+struct MbVTable([*const c_void; 8]);
+unsafe impl Sync for MbVTable {}
+
+static MB_VTABLE: MbVTable = MbVTable([
+    mb_qi as *const c_void,          // 0 QueryInterface
+    mb_add_ref as *const c_void,     // 1 AddRef
+    mb_release as *const c_void,     // 2 Release
+    mb_lock as *const c_void,        // 3 Lock
+    mb_unlock as *const c_void,      // 4 Unlock
+    mb_get_cur_len as *const c_void, // 5 GetCurrentLength
+    mb_set_cur_len as *const c_void, // 6 SetCurrentLength
+    mb_get_max_len as *const c_void, // 7 GetMaxLength
+]);
+
+#[repr(C)]
+struct MfSampleObj {
+    vtable: *const *const c_void,
+    ref_count: AtomicU32,
+    timestamp_100ns: i64,
+    buffer: *mut MfMediaBufferObj,
+}
+
+extern "C" fn smp_qi(this: *mut MfSampleObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(iid) = (unsafe { read_guid(riid) }) else { return E_INVALIDARG; };
+    if iid == IID_IUNKNOWN || iid == IID_IMFSAMPLE {
+        smp_add_ref(this);
+        unsafe { out.write(this as *mut c_void) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "C" fn smp_add_ref(this: *mut MfSampleObj) -> u32 {
+    if this.is_null() { return 0; }
+    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "C" fn smp_release(this: *mut MfSampleObj) -> u32 {
+    if this.is_null() { return 0; }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe {
+            let s = Box::from_raw(this);
+            if !s.buffer.is_null() {
+                mb_release(s.buffer);
+            }
+        }
+    }
+    prev - 1
+}
+
+extern "C" fn smp_get_time(this: *mut MfSampleObj, out: *mut i64) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write((*this).timestamp_100ns) };
+    S_OK
+}
+
+extern "C" fn smp_set_time(this: *mut MfSampleObj, ts: i64) -> i32 {
+    unsafe { (*this).timestamp_100ns = ts };
+    S_OK
+}
+
+extern "C" fn smp_get_buf_count(this: *mut MfSampleObj, out: *mut u32) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(if (*this).buffer.is_null() { 0 } else { 1 }) };
+    S_OK
+}
+
+extern "C" fn smp_get_buf_by_idx(this: *mut MfSampleObj, idx: u32, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    if idx != 0 || unsafe { (*this).buffer.is_null() } {
+        return E_INVALIDARG;
+    }
+    let b = unsafe { (*this).buffer };
+    mb_add_ref(b);
+    unsafe { out.write(b as *mut c_void) };
+    S_OK
+}
+
+extern "C" fn smp_get_total_len(this: *mut MfSampleObj, out: *mut u32) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    let b = unsafe { (*this).buffer };
+    if b.is_null() {
+        unsafe { out.write(0) };
+        S_OK
+    } else {
+        mb_get_cur_len(b, out)
+    }
+}
+
+#[repr(C)]
+struct SmpVTable([*const c_void; 47]);
+unsafe impl Sync for SmpVTable {}
+
+static SMP_VTABLE: SmpVTable = SmpVTable([
+    smp_qi as *const c_void,           // 0 QueryInterface
+    smp_add_ref as *const c_void,      // 1 AddRef
+    smp_release as *const c_void,      // 2 Release
+    mf_not_impl as *const c_void,      // 3..32 IMFAttributes
+    mf_not_impl as *const c_void,      // 4
+    mf_not_impl as *const c_void,      // 5
+    mf_not_impl as *const c_void,      // 6
+    mf_not_impl as *const c_void,      // 7
+    mf_not_impl as *const c_void,      // 8
+    mf_not_impl as *const c_void,      // 9
+    mf_not_impl as *const c_void,      // 10
+    mf_not_impl as *const c_void,      // 11
+    mf_not_impl as *const c_void,      // 12
+    mf_not_impl as *const c_void,      // 13
+    mf_not_impl as *const c_void,      // 14
+    mf_not_impl as *const c_void,      // 15
+    mf_not_impl as *const c_void,      // 16
+    mf_not_impl as *const c_void,      // 17
+    mf_not_impl as *const c_void,      // 18
+    mf_not_impl as *const c_void,      // 19
+    mf_not_impl as *const c_void,      // 20
+    mf_not_impl as *const c_void,      // 21
+    mf_not_impl as *const c_void,      // 22
+    mf_not_impl as *const c_void,      // 23
+    mf_not_impl as *const c_void,      // 24
+    mf_not_impl as *const c_void,      // 25
+    mf_not_impl as *const c_void,      // 26
+    mf_not_impl as *const c_void,      // 27
+    mf_not_impl as *const c_void,      // 28
+    mf_not_impl as *const c_void,      // 29
+    mf_not_impl as *const c_void,      // 30
+    mf_not_impl as *const c_void,      // 31
+    mf_not_impl as *const c_void,      // 32
+    mf_not_impl as *const c_void,      // 33 GetSampleFlags
+    mf_not_impl as *const c_void,      // 34 SetSampleFlags
+    smp_get_time as *const c_void,     // 35 GetSampleTime
+    smp_set_time as *const c_void,     // 36 SetSampleTime
+    mf_not_impl as *const c_void,      // 37 GetSampleDuration
+    mf_not_impl as *const c_void,      // 38 SetSampleDuration
+    smp_get_buf_count as *const c_void,// 39 GetBufferCount
+    smp_get_buf_by_idx as *const c_void,// 40 GetBufferByIndex
+    smp_get_buf_by_idx as *const c_void,// 41 ConvertToContiguousBuffer (same single buffer)
+    mf_not_impl as *const c_void,      // 42 AddBuffer
+    mf_not_impl as *const c_void,      // 43 RemoveBufferByIndex
+    mf_not_impl as *const c_void,      // 44 RemoveAllBuffers
+    smp_get_total_len as *const c_void,// 45 GetTotalLength
+    mf_not_impl as *const c_void,      // 46 CopyToBuffer
+]);
+
+#[repr(C)]
+struct MfMediaSourceObj {
+    vtable: *const *const c_void,
+    ref_count: AtomicU32,
+    shared: std::sync::Arc<AvfShared>,
+}
+
+extern "C" fn ms_qi(this: *mut MfMediaSourceObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(iid) = (unsafe { read_guid(riid) }) else { return E_INVALIDARG; };
+    if iid == IID_IUNKNOWN || iid == IID_IMFMEDIASOURCE {
+        ms_add_ref(this);
+        unsafe { out.write(this as *mut c_void) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "C" fn ms_add_ref(this: *mut MfMediaSourceObj) -> u32 {
+    if this.is_null() { return 0; }
+    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "C" fn ms_release(this: *mut MfMediaSourceObj) -> u32 {
+    if this.is_null() { return 0; }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this)) };
+    }
+    prev - 1
+}
+
+extern "C" fn ms_shutdown(this: *mut MfMediaSourceObj) -> i32 {
+    if this.is_null() { return E_INVALIDARG; }
+    let shared = unsafe { &(*this).shared };
+    let mut guard = shared.handle.lock().unwrap_or_else(|e| e.into_inner());
+    let h = *guard;
+    if !h.is_null() {
+        *guard = core::ptr::null_mut();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            avf_close(h);
+        }
+    }
+    S_OK
+}
+
+#[repr(C)]
+struct MsVTable([*const c_void; 13]);
+unsafe impl Sync for MsVTable {}
+
+static MS_VTABLE: MsVTable = MsVTable([
+    ms_qi as *const c_void,       // 0 QueryInterface
+    ms_add_ref as *const c_void,  // 1 AddRef
+    ms_release as *const c_void,  // 2 Release
+    mf_not_impl as *const c_void, // 3 GetEvent
+    mf_not_impl as *const c_void, // 4 BeginGetEvent
+    mf_not_impl as *const c_void, // 5 EndGetEvent
+    mf_not_impl as *const c_void, // 6 QueueEvent
+    mf_not_impl as *const c_void, // 7 GetCharacteristics
+    mf_not_impl as *const c_void, // 8 CreatePresentationDescriptor
+    mf_not_impl as *const c_void, // 9 Start
+    mf_not_impl as *const c_void, // 10 Stop
+    mf_not_impl as *const c_void, // 11 Pause
+    ms_shutdown as *const c_void, // 12 Shutdown
+]);
+
+#[repr(C)]
+struct MfSourceReaderObj {
+    vtable: *const *const c_void,
+    ref_count: AtomicU32,
+    shared: std::sync::Arc<AvfShared>,
+    video_selected: std::sync::atomic::AtomicBool,
+    audio_selected: std::sync::atomic::AtomicBool,
+}
+
+fn map_stream_index(shared: &AvfShared, stream_idx: u32) -> Option<i32> {
+    match stream_idx {
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM | 0 if shared.has_video => Some(0),
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM | 1 if shared.has_audio => Some(1),
+        _ => None,
+    }
+}
+
+fn build_stream_media_type(shared: &AvfShared, mapped: i32, out: *mut *mut c_void) -> i32 {
+    let mut mt_ptr: *mut c_void = core::ptr::null_mut();
+    let hr = mf_create_media_type(&mut mt_ptr);
+    if hr != S_OK { return hr; }
+    let mt = mt_ptr as *mut MfAttributesObj;
+    if mapped == 0 {
+        mf_set_guid(mt, MF_MT_MAJOR_TYPE.as_ptr().cast(), MF_MEDIA_TYPE_VIDEO.as_ptr().cast());
+        mf_set_guid(mt, MF_MT_SUBTYPE.as_ptr().cast(), MF_VIDEO_FORMAT_ARGB32.as_ptr().cast());
+        let frame_size = ((shared.width.max(0) as u64) << 32) | (shared.height.max(0) as u64);
+        mf_set_u64(mt, MF_MT_FRAME_SIZE.as_ptr().cast(), frame_size);
+    } else {
+        mf_set_guid(mt, MF_MT_MAJOR_TYPE.as_ptr().cast(), MF_MEDIA_TYPE_AUDIO.as_ptr().cast());
+        mf_set_guid(mt, MF_MT_SUBTYPE.as_ptr().cast(), MF_AUDIO_FORMAT_PCM.as_ptr().cast());
+        mf_set_u32(mt, MF_MT_AUDIO_SAMPLES_PER_SECOND.as_ptr().cast(), shared.audio_rate.max(0) as u32);
+        mf_set_u32(mt, MF_MT_AUDIO_NUM_CHANNELS.as_ptr().cast(), shared.audio_channels.max(0) as u32);
+        mf_set_u32(mt, MF_MT_AUDIO_BITS_PER_SAMPLE.as_ptr().cast(), 16);
+    }
+    unsafe { out.write(mt_ptr) };
+    S_OK
+}
+
+extern "C" fn srr_qi(this: *mut MfSourceReaderObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(iid) = (unsafe { read_guid(riid) }) else { return E_INVALIDARG; };
+    if iid == IID_IUNKNOWN || iid == IID_IMFSOURCEREADER {
+        srr_add_ref(this);
+        unsafe { out.write(this as *mut c_void) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "C" fn srr_add_ref(this: *mut MfSourceReaderObj) -> u32 {
+    if this.is_null() { return 0; }
+    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "C" fn srr_release(this: *mut MfSourceReaderObj) -> u32 {
+    if this.is_null() { return 0; }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this)) };
+    }
+    prev - 1
+}
+
+extern "C" fn srr_get_stream_selection(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    out_sel: *mut i32,
+) -> i32 {
+    if out_sel.is_null() { return E_POINTER; }
+    let r = unsafe { &*this };
+    match map_stream_index(&r.shared, stream_idx) {
+        Some(0) => { unsafe { out_sel.write(i32::from(r.video_selected.load(Ordering::Relaxed))) }; S_OK }
+        Some(_) => { unsafe { out_sel.write(i32::from(r.audio_selected.load(Ordering::Relaxed))) }; S_OK }
+        None => MF_E_INVALIDSTREAMNUMBER,
+    }
+}
+
+extern "C" fn srr_set_stream_selection(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    sel: i32,
+) -> i32 {
+    let r = unsafe { &*this };
+    match map_stream_index(&r.shared, stream_idx) {
+        Some(0) => { r.video_selected.store(sel != 0, Ordering::Relaxed); S_OK }
+        Some(_) => { r.audio_selected.store(sel != 0, Ordering::Relaxed); S_OK }
+        None => MF_E_INVALIDSTREAMNUMBER,
+    }
+}
+
+extern "C" fn srr_get_native_media_type(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    type_idx: u32,
+    out_mt: *mut *mut c_void,
+) -> i32 {
+    if out_mt.is_null() { return E_POINTER; }
+    unsafe { out_mt.write(core::ptr::null_mut()) };
+    let r = unsafe { &*this };
+    let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
+        return MF_E_INVALIDSTREAMNUMBER;
+    };
+    if type_idx != 0 {
+        return MF_E_NO_MORE_TYPES;
+    }
+    build_stream_media_type(&r.shared, mapped, out_mt)
+}
+
+extern "C" fn srr_get_current_media_type(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    out_mt: *mut *mut c_void,
+) -> i32 {
+    if out_mt.is_null() { return E_POINTER; }
+    unsafe { out_mt.write(core::ptr::null_mut()) };
+    let r = unsafe { &*this };
+    let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
+        return MF_E_INVALIDSTREAMNUMBER;
+    };
+    build_stream_media_type(&r.shared, mapped, out_mt)
+}
+
+extern "C" fn srr_set_current_media_type(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    _reserved: *mut u32,
+    _mt: *mut c_void,
+) -> i32 {
+    let r = unsafe { &*this };
+    if map_stream_index(&r.shared, stream_idx).is_none() {
+        return MF_E_INVALIDSTREAMNUMBER;
+    }
+    S_OK
+}
+
+extern "C" fn srr_set_current_position(
+    _this: *mut MfSourceReaderObj,
+    _guid_fmt: *const c_void,
+    _var_pos: *const c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+
+extern "C" fn srr_read_sample(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    _control_flags: u32,
+    out_actual_idx: *mut u32,
+    out_flags: *mut u32,
+    out_ts: *mut i64,
+    out_sample: *mut *mut c_void,
+) -> i32 {
+    if !out_actual_idx.is_null() { unsafe { out_actual_idx.write(0) }; }
+    if !out_flags.is_null() { unsafe { out_flags.write(0) }; }
+    if !out_ts.is_null() { unsafe { out_ts.write(0) }; }
+    if !out_sample.is_null() { unsafe { out_sample.write(core::ptr::null_mut()) }; }
+
+    let r = unsafe { &*this };
+    let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
+        return MF_E_INVALIDSTREAMNUMBER;
+    };
+    if !out_actual_idx.is_null() {
+        unsafe { out_actual_idx.write(mapped as u32) };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = r;
+        return E_NOTIMPL;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let guard = r.shared.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let h = *guard;
+        if h.is_null() {
+            return MF_E_NOT_INITIALIZED;
+        }
+        let mut data: *mut u8 = core::ptr::null_mut();
+        let mut len: u32 = 0;
+        let mut ts: i64 = 0;
+        let mut eof: i32 = 0;
+        let rc = unsafe { avf_read_sample(h, mapped, &mut data, &mut len, &mut ts, &mut eof) };
+        drop(guard);
+
+        if rc == 1 || eof != 0 {
+            if !out_flags.is_null() {
+                unsafe { out_flags.write(MF_SOURCE_READERF_ENDOFSTREAM) };
+            }
+            return S_OK;
+        }
+        if rc != 0 {
+            return E_INVALIDARG;
+        }
+        if !out_ts.is_null() {
+            unsafe { out_ts.write(ts) };
+        }
+        if !out_sample.is_null() {
+            let buf_obj = Box::into_raw(Box::new(MfMediaBufferObj {
+                vtable: MB_VTABLE.0.as_ptr(),
+                ref_count: AtomicU32::new(1),
+                data,
+                max_len: len,
+                cur_len: len,
+            }));
+            crate::register_com_object(buf_obj as *const c_void, 8);
+            let smp_obj = Box::into_raw(Box::new(MfSampleObj {
+                vtable: SMP_VTABLE.0.as_ptr(),
+                ref_count: AtomicU32::new(1),
+                timestamp_100ns: ts,
+                buffer: buf_obj,
+            }));
+            crate::register_com_object(smp_obj as *const c_void, 47);
+            unsafe { out_sample.write(smp_obj as *mut c_void) };
+        } else if !data.is_null() {
+            unsafe { avf_free_buffer(data) };
+        }
+        S_OK
+    }
+}
+
+extern "C" fn srr_flush(_this: *mut MfSourceReaderObj, _stream_idx: u32) -> i32 {
+    S_OK
+}
+
+#[repr(C)]
+struct SrrVTable([*const c_void; 11]);
+unsafe impl Sync for SrrVTable {}
+
+static SRR_VTABLE: SrrVTable = SrrVTable([
+    srr_qi as *const c_void,                   // 0 QueryInterface
+    srr_add_ref as *const c_void,              // 1 AddRef
+    srr_release as *const c_void,              // 2 Release
+    srr_get_stream_selection as *const c_void, // 3 GetStreamSelection
+    srr_set_stream_selection as *const c_void, // 4 SetStreamSelection
+    srr_get_native_media_type as *const c_void,// 5 GetNativeMediaType
+    srr_get_current_media_type as *const c_void,// 6 GetCurrentMediaType
+    srr_set_current_media_type as *const c_void,// 7 SetCurrentMediaType
+    srr_set_current_position as *const c_void, // 8 SetCurrentPosition
+    srr_read_sample as *const c_void,          // 9 ReadSample
+    srr_flush as *const c_void,                // 10 Flush
+]);
 
 #[derive(Clone, PartialEq)]
 enum AttrValue {
@@ -503,26 +1172,35 @@ unsafe fn read_utf16(p: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(slice))
 }
 
-fn check_local_url(url: &str) -> i32 {
+fn resolve_local_path(url: &str) -> Result<String, i32> {
     if url.starts_with(r"\\") || url.starts_with("//") {
-        return MF_E_UNSUPPORTED_SCHEME;
+        return Err(MF_E_UNSUPPORTED_SCHEME);
     }
     let path = if let Some(rest) = url.strip_prefix("file:///") {
-        rest.to_string()
+        let decoded = rest.replace("%20", " ");
+        if decoded.len() >= 2 && decoded.as_bytes()[1] == b':' {
+            decoded.replace('\\', "/")
+        } else {
+            format!("/{decoded}")
+        }
     } else if let Some(rest) = url.strip_prefix("file://") {
-        if rest.starts_with('/') { rest.to_string() } else { return MF_E_UNSUPPORTED_SCHEME; }
+        if rest.starts_with('/') {
+            rest.replace("%20", " ")
+        } else {
+            return Err(MF_E_UNSUPPORTED_SCHEME);
+        }
     } else if let Some((scheme, _)) = url.split_once(':') {
         if scheme.len() > 1 {
-            return MF_E_UNSUPPORTED_SCHEME;
+            return Err(MF_E_UNSUPPORTED_SCHEME);
         }
         url.replace('\\', "/")
     } else {
         url.replace('\\', "/")
     };
     if !std::path::Path::new(&path).exists() {
-        return HRESULT_FILE_NOT_FOUND;
+        return Err(HRESULT_FILE_NOT_FOUND);
     }
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    Ok(path)
 }
 
 extern "C" fn sr_create_from_url(
@@ -538,7 +1216,57 @@ extern "C" fn sr_create_from_url(
     let Some(url_str) = (unsafe { read_utf16(url) }) else {
         return E_INVALIDARG;
     };
-    check_local_url(&url_str)
+    let path = match resolve_local_path(&url_str) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(cpath) = std::ffi::CString::new(path) else {
+            return E_INVALIDARG;
+        };
+        let mut w = 0i32;
+        let mut h = 0i32;
+        let mut has_v = 0i32;
+        let mut has_a = 0i32;
+        let mut rate = 0i32;
+        let mut ch = 0i32;
+        let handle = unsafe {
+            avf_open(cpath.as_ptr(), &mut w, &mut h, &mut has_v, &mut has_a, &mut rate, &mut ch)
+        };
+        if handle.is_null() {
+            return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        }
+        let shared = std::sync::Arc::new(AvfShared {
+            handle: Mutex::new(handle),
+            width: w,
+            height: h,
+            has_video: has_v != 0,
+            has_audio: has_a != 0,
+            audio_rate: rate,
+            audio_channels: ch,
+        });
+        let ms = Box::into_raw(Box::new(MfMediaSourceObj {
+            vtable: MS_VTABLE.0.as_ptr(),
+            ref_count: AtomicU32::new(1),
+            shared,
+        })) as *mut c_void;
+        crate::register_com_object(ms, 13);
+        if !out_type.is_null() {
+            unsafe { out_type.write(MF_OBJECT_MEDIASOURCE) };
+        }
+        if !out_obj.is_null() {
+            unsafe { out_obj.write(ms) };
+        } else {
+            ms_release(ms as *mut MfMediaSourceObj);
+        }
+        S_OK
+    }
 }
 
 extern "C" fn sr_create_from_stream(
@@ -604,7 +1332,21 @@ extern "C" fn mf_create_source_reader(
     if src.is_null() {
         return E_INVALIDARG;
     }
-    E_NOTIMPL
+    let vtbl = unsafe { *(src as *const *const *const c_void) };
+    if vtbl != MS_VTABLE.0.as_ptr() {
+        return E_INVALIDARG;
+    }
+    let ms = unsafe { &*(src as *const MfMediaSourceObj) };
+    let reader = Box::into_raw(Box::new(MfSourceReaderObj {
+        vtable: SRR_VTABLE.0.as_ptr(),
+        ref_count: AtomicU32::new(1),
+        shared: std::sync::Arc::clone(&ms.shared),
+        video_selected: std::sync::atomic::AtomicBool::new(ms.shared.has_video),
+        audio_selected: std::sync::atomic::AtomicBool::new(ms.shared.has_audio),
+    })) as *mut c_void;
+    crate::register_com_object(reader, 11);
+    unsafe { out.write(reader) };
+    S_OK
 }
 
 extern "C" fn dstorage_get_factory_reg(iid: *const c_void, out: *mut *const c_void) -> i32 {
