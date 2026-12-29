@@ -177,11 +177,16 @@ pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
         .filter(|&s| (MIN_SCALE..=MAX_SCALE).contains(&s) && within_max_render(output, s))
 }
 
-/// Nudges a float render scale downward by at most a few pixels when needed
-/// so both truncated width and height are even (required by FSR 4 / Winograd
-/// and half-resolution passes). Scales that already yield even dimensions
+/// Nudges a float render scale by at most a few pixels when needed so both
+/// truncated width and height are even (required by FSR 4 / Winograd and
+/// half-resolution passes), preferring a lower scale but moving up when the
+/// lower limit leaves no even pair. Scales that already yield even dimensions
 /// are returned unchanged.
 pub fn align_even_scale(output: (u32, u32), scale: f32) -> f32 {
+    align_even_scale_within(output, scale, MAX_RENDER)
+}
+
+fn align_even_scale_within(output: (u32, u32), scale: f32, max: (u32, u32)) -> f32 {
     if output.0 == 0 || output.1 == 0 {
         return scale;
     }
@@ -206,7 +211,35 @@ pub fn align_even_scale(output: (u32, u32), scale: f32) -> f32 {
             }
         }
     }
-    scale
+    // No even size at or below the requested scale is allowed (MIN_SCALE);
+    // take the nearest even size above it, still within `max`.
+    let mut best: Option<f32> = None;
+    let consider = |best: &mut Option<f32>, s: f32| {
+        if !s.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&s) {
+            return;
+        }
+        let (cw, ch) = render_size(output, s);
+        if cw >= rw && ch >= rh && cw % 2 == 0 && ch % 2 == 0 && cw <= max.0 && ch <= max.1
+            && best.is_none_or(|b| s < b)
+        {
+            *best = Some(s);
+        }
+    };
+    let start_w = rw.checked_add(rw & 1);
+    let start_h = rh.checked_add(rh & 1);
+    for step in 0..16u32 {
+        if let Some(w) = start_w.and_then(|w| w.checked_add(step * 2)).filter(|&w| w <= max.0) {
+            let base = w as f32 / output.0 as f32;
+            consider(&mut best, base);
+            consider(&mut best, base.next_up());
+        }
+        if let Some(h) = start_h.and_then(|h| h.checked_add(step * 2)).filter(|&h| h <= max.1) {
+            let base = h as f32 / output.1 as f32;
+            consider(&mut best, base);
+            consider(&mut best, base.next_up());
+        }
+    }
+    best.unwrap_or(scale)
 }
 
 /// Resolves `HAYT_RENDER_SIZE` and `HAYT_RENDER_SCALE` into `(scale, render_size)`.
@@ -260,7 +293,7 @@ pub fn clamp_series_x_ffx_scale(scale: f32, output: Option<(u32, u32)>) -> (f32,
     let out = output.unwrap_or(DEFAULT_SERIES_X_OUTPUT);
     let (rw, rh) = render_size(out, scale);
     if rw <= MAX_SERIES_X_FFX_RENDER.0 && rh <= MAX_SERIES_X_FFX_RENDER.1 {
-        let aligned = align_even_scale(out, scale);
+        let aligned = align_even_scale_within(out, scale, MAX_SERIES_X_FFX_RENDER);
         return (aligned, render_size(out, aligned), false);
     }
     let mut clamped = (MAX_SERIES_X_FFX_RENDER.0 as f32 / out.0 as f32)
@@ -276,7 +309,7 @@ pub fn clamp_series_x_ffx_scale(scale: f32, output: Option<(u32, u32)>) -> (f32,
         }
         clamped = next;
     }
-    let clamped = align_even_scale(out, clamped);
+    let clamped = align_even_scale_within(out, clamped, MAX_SERIES_X_FFX_RENDER);
     (clamped, render_size(out, clamped), true)
 }
 
@@ -671,6 +704,18 @@ mod tests {
 
         assert_eq!(clamp_series_x_ffx_scale(0.75, Some((2560, 1440))), (0.75, (1920, 1080), false));
         assert_eq!(clamp_series_x_ffx_scale(1.0, Some((2560, 1440))), (1.0, (2560, 1440), false));
+    }
+
+    #[test]
+    fn minimum_render_scale_still_aligns_both_dimensions_even() {
+        for output in [(1664, 936), (1728, 1080)] {
+            let (scale, dims) = wanted_render_scale(None, Some("0.2"), Some(output), false).unwrap().unwrap();
+            assert_eq!(render_size(output, scale), dims);
+            assert_eq!((dims.0 % 2, dims.1 % 2), (0, 0), "{output:?} at 0.2 gave {dims:?}");
+            let (clamped_scale, clamped_dims, _) = clamp_series_x_ffx_scale(0.2, Some(output));
+            assert_eq!(render_size(output, clamped_scale), clamped_dims);
+            assert_eq!((clamped_dims.0 % 2, clamped_dims.1 % 2), (0, 0), "{output:?} clamped at 0.2 gave {clamped_dims:?}");
+        }
     }
 
     #[test]
