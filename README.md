@@ -48,6 +48,18 @@ open Hayt.app
 # bash "./Build Launcher.command"
 ```
 
+## Saves & Importing
+
+Hayt keeps saves, in-game `F10` settings, and `controls.ini` in a single shared folder outside every runtime container (`~/Library/Application Support/Hayt/Saves`, unless moved under **System → Saves**). Both Mast containers and Native ARM64 Wine prefixes stay synced with it automatically.
+
+- **Automatic import (once per source):** On first launch, Hayt automatically imports from `~/Library/Application Support/WinMac/Saves` (or a custom WinMac saves folder), Mast containers, and Hayt/WinMac Wine prefixes. Source folders are never modified.
+- **Import from another launcher, prefix, or backup anytime:** Open **Hayt.app → System → Saves → Import…** and select a `Saves` folder, a title folder containing `saves/`, a support folder, a Wine prefix / CrossOver bottle, a Mast container, or a project backup folder. `Hayt.app` previews what will happen before copying. You can also run:
+  ```bash
+  sh tools/macos/saves-folder.sh import --preview "/path/to/saves-or-prefix"
+  sh tools/macos/saves-folder.sh import "/path/to/saves-or-prefix"
+  ```
+  Nothing in the source folder is ever modified or deleted; only valid title data (`saves/`, `storage/`, `settings.ini`, and customized `controls.ini`) is copied, and when two copies differ, the newest save is used while every other copy is preserved under a unique folder in `Backups/`.
+
 ## Documentation
 
 | Document | Contents |

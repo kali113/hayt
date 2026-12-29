@@ -33,19 +33,25 @@ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     }
 }
 
-/// The console's two LOD bias fields as one: word 11 is an f32, word 12
-/// bits 19:14 (signed 6-bit, 4 fraction bits) is the secondary bias the
-/// title may write while leaving word 11 zero. The hardware scales the
-/// secondary bias per texture view, which the sampler state cannot carry,
-/// so it is used in full when word 11 is zero.
+/// The console's two LOD bias fields as one: `words[11]` (`primary`) and
+/// `words[12]` (`secondary`) are both `f32` values in `CreateSamplerX`.
+/// The console hardware scales the secondary bias per texture view, which
+/// D3D12 sampler state cannot express, so when `secondary` is finite and
+/// non-zero it is quantized to sixteenths (clamped to `[-3.0, 1.9375]` to
+/// cover render scales below 50%) and added to `primary`. When `secondary`
+/// is zero or non-finite, `primary` is returned unchanged (preserving `-0.0`
+/// bitwise) and clamped to the D3D12 range.
 fn lod_bias(primary: u32, secondary: u32) -> f32 {
     let first = f32::from_bits(primary);
-    if first == 0.0 {
-        let sec = ((secondary >> 14) & 0x3f) as i32;
-        ((sec << 26) >> 26) as f32 / 16.0
+    let other = f32::from_bits(secondary);
+    let combined = if !other.is_finite() || other == 0.0 {
+        if first.is_nan() { 0.0 } else { first }
     } else {
-        first
-    }
+        let base = if first.is_nan() { 0.0 } else { first };
+        let sec = (other * 16.0).round().clamp(-48.0, 31.0) / 16.0;
+        base + sec
+    };
+    combined.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
 /// Sanitizes an LOD bound for D3D12, substituting `fallback` for `NaN` and clamping infinities.
@@ -70,10 +76,8 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     // maximum 2.
     let (mip, mode) = (words[3], words[5]);
     let (anisotropy, compare) = (words[13], words[16]);
-    // The title may put its bias only in the secondary field (word 12
-    // bits 19:14, signed 4-fraction-bit fixed point), leaving word 11 zero;
-    // the console scales the secondary one per texture, which the sampler
-    // state cannot express, and the texture descriptor's scale is not here.
+    // The title writes both primary (word 11) and secondary (word 12) LOD
+    // biases as f32 values; combine them before clamping to D3D12 bounds.
     let bias = lod_bias(words[11], words[12]);
     let linear = |x: u32| u32::from(x == 1 || x == 3);
     let aniso = mag >= 2 || min >= 2;
@@ -308,19 +312,34 @@ mod tests {
     }
 
     #[test]
-    fn secondary_lod_bias_is_used_when_the_first_is_zero() {
-        // -1.585 (log2 1/3) in signed 4-fraction-bit fixed point is -25/16.
-        assert_eq!(lod_bias(0, (-25i32 as u32 & 0x3f) << 14), -1.5625);
-        assert_eq!(lod_bias(0, 12u32 << 14), 0.75);
-        // Word 11 wins when it is set; the secondary field is not added.
-        assert_eq!(lod_bias((-2.0f32).to_bits(), 12u32 << 14), -2.0);
-        // Bits outside 19:14 do not leak into the bias.
-        assert_eq!(lod_bias(0, 0xffff_ffff), -1.0 / 16.0);
+    fn secondary_lod_bias_combines_f32_fields_and_preserves_primary() {
         let mut w = [0u32; 27];
         w[1] = 1;
-        w[12] = (-25i32 as u32 & 0x3f) << 14;
-        assert_eq!(console(&w, true).MipLODBias, -1.5625);
-        w[11] = (-2.0f32).to_bits();
-        assert_eq!(console(&w, true).MipLODBias, -2.0);
+        for (primary, secondary, expected) in [
+            (0.0f32, -1.5f32, -1.5),
+            (0.0, 0.75, 0.75),
+            (0.0, -2.4044, -2.375),
+            (0.0, -3.4, -3.0),
+            (0.0, 2.0, 1.9375),
+            (-0.25, -2.0, -2.25),
+            (1.0, 3.0, 2.9375),
+            (f32::NAN, -4.0, -3.0),
+            (0.5, f32::INFINITY, 0.5),
+            (0.5, f32::NEG_INFINITY, 0.5),
+            (0.5, f32::NAN, 0.5),
+            (15.0, 1.0, D3D12_MIP_LOD_BIAS_MAX),
+            (-15.0, -2.0, D3D12_MIP_LOD_BIAS_MIN),
+        ] {
+            w[11] = primary.to_bits();
+            w[12] = secondary.to_bits();
+            assert_eq!(lod_bias(w[11], w[12]), expected, "primary={primary} secondary={secondary}");
+            assert_eq!(console(&w, true).MipLODBias, expected, "primary={primary} secondary={secondary}");
+        }
+        // Zero secondary leaves primary bitwise unchanged (including -0.0).
+        w[12] = 0.0f32.to_bits();
+        for primary in [-1.5f32, -0.0, 0.5] {
+            w[11] = primary.to_bits();
+            assert_eq!(console(&w, true).MipLODBias.to_bits(), w[11]);
+        }
     }
 }

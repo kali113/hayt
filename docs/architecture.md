@@ -25,6 +25,9 @@
                                          cache_dir
 ```
 
+See [Metal frame generation presentation](metal/PRESENTATION.md) for drawable
+acquisition, queue ordering, and composition texture ownership.
+
 Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files (`hayt translate --cache`) is

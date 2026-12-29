@@ -87,6 +87,8 @@ fn store_shader() -> Arc<Shader> {
             used: native.used,
             format: false,
         })),
+        lean_cache_path: OnceLock::new(),
+        lean_dxil: std::sync::Mutex::new(None),
         options: None,
     })
 }

@@ -1664,15 +1664,28 @@ fn kept_limit_under_pressure(target: u64, cap: Option<u64>, over: u64) -> u64 {
 }
 
 /// `HAYT_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// When unset or unreadable, falls back to `HAYT_METAL_KEPT_MIPS_MB` (treating
+/// `0` there as unset so `run_config`'s default preserves automatic scaling).
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("HAYT_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (HAYT_KEPT_MIPS_MB)");
+        let cap = resolve_kept_cap(
+            std::env::var("HAYT_KEPT_MIPS_MB").ok().as_deref(),
+            std::env::var("HAYT_METAL_KEPT_MIPS_MB").ok().as_deref(),
+        );
+        if let Some((bytes, src)) = cap {
+            tracing::info!(mb = bytes >> 20, source = src, "kept mip levels: no more than this kept");
         }
-        cap
+        cap.map(|(bytes, _)| bytes)
     })
+}
+
+fn resolve_kept_cap(explicit: Option<&str>, metal_policy: Option<&str>) -> Option<(u64, &'static str)> {
+    if let Some(bytes) = parse_kept_cap(explicit) {
+        return Some((bytes, "HAYT_KEPT_MIPS_MB"));
+    }
+    let bytes = parse_kept_cap(metal_policy)?;
+    (bytes > 0).then_some((bytes, "HAYT_METAL_KEPT_MIPS_MB"))
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
@@ -1682,7 +1695,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, kept_limit_under_pressure, parse_kept_cap};
+    use super::{kept_limit, kept_limit_under_pressure, parse_kept_cap, resolve_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1721,6 +1734,28 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn metal_policy_cap_is_used_when_explicit_is_unset_and_zero_means_auto() {
+        assert_eq!(resolve_kept_cap(None, None), None);
+        assert_eq!(resolve_kept_cap(None, Some("0")), None);
+        assert_eq!(
+            resolve_kept_cap(None, Some("4096")),
+            Some((4096 << 20, "HAYT_METAL_KEPT_MIPS_MB"))
+        );
+        assert_eq!(
+            resolve_kept_cap(Some("0"), Some("4096")),
+            Some((0, "HAYT_KEPT_MIPS_MB"))
+        );
+        assert_eq!(
+            resolve_kept_cap(Some("512"), Some("4096")),
+            Some((512 << 20, "HAYT_KEPT_MIPS_MB"))
+        );
+        assert_eq!(
+            resolve_kept_cap(Some("bad"), Some("1024")),
+            Some((1024 << 20, "HAYT_METAL_KEPT_MIPS_MB"))
+        );
     }
 }
 fn trim_on_submission(store: &RwLock<Option<Mips>>, misses: &AtomicU64) {

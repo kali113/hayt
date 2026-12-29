@@ -277,22 +277,28 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 });
             }
-            if wide
-                && self.x.mac.native_atomics
-                && self.x.mac.air_direct
-                && !cache.glc
-                && matches!(op, "umax" | "umin")
-                && matches!(kind, 2 | 4 | 7)
-            {
-                self.s.used_native_tex_atomic64 = true;
-            }
             let native_tex_atomic64 = wide
                 && self.x.mac.native_atomics
                 && self.x.mac.air_direct
                 && !cache.glc
                 && matches!(op, "umax" | "umin")
                 && matches!(kind, 2 | 4 | 7);
-            if wide && self.x.atomic_locks && !native_tex_atomic64 {
+            if native_tex_atomic64 {
+                self.s.used_native_tex_atomic64 = true;
+            }
+            let rog_tex_atomic64 = wide
+                && self.s.pixel
+                && !self.x.mac.native_atomics
+                && self.x.mac.hair_order
+                && self.x.mac.air_direct
+                && !cache.glc
+                && matches!(op, "umax" | "umin")
+                && kind == 2
+                && mac::is_pixel_local_sv_position(&self.s.m, &self.s.inputs, cs[0], cs[1]);
+            if rog_tex_atomic64 {
+                self.s.used_hair_order = true;
+            }
+            if wide && self.x.atomic_locks && !native_tex_atomic64 && !rog_tex_atomic64 {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
                 // The umax reduction, before anything locks and

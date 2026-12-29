@@ -290,57 +290,9 @@ type File = *mut c_void;
 /// `INVALID_HANDLE_VALUE`.
 const NO_HANDLE: Handle = usize::MAX as Handle;
 
-/// `HAYT_SKIP_MOVIES=<names>`: movie files the title is told are not
-/// there, so it goes on without playing them (its intro movies). Names are
-/// file names, case ignored, with `*` for any run of characters and `,`
-/// between them (`intro*.bk2,logo.bk2`); `all` is every Bink movie. Unset
-/// or empty: none. Each Bink movie the title opens is logged once with its
-/// name, to choose from. A title may wait for a movie it cannot open:
-/// leave the switch unset if it does.
+/// `HAYT_SKIP_MOVIES`: delegates loose `.bk2`/`.bik` checks to `crate::movies`.
 fn skipped_movie(path: &[u16]) -> bool {
-    static NAMES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let names = NAMES.get_or_init(|| {
-        let names = std::env::var("HAYT_SKIP_MOVIES").unwrap_or_default();
-        if !names.is_empty() {
-            tracing::info!(names = %names, "HAYT_SKIP_MOVIES: these movies are not played");
-        }
-        names
-    });
-    let path = String::from_utf16_lossy(path);
-    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_lowercase();
-    if !is_movie(&name) {
-        return false;
-    }
-    let skip = skips(names, &name);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&name) {
-        tracing::info!(movie = %name, skipped = skip, "a Bink movie opened (HAYT_SKIP_MOVIES)");
-        seen.push(name);
-    }
-    skip
-}
-
-/// A Bink movie's file name (lower case): Bink 2's `.bk2` or Bink's `.bik`.
-fn is_movie(name: &str) -> bool {
-    name.ends_with(".bk2") || name.ends_with(".bik")
-}
-
-/// Whether the movie `name` (lower case) is one of `names` (as
-/// [`skipped_movie`] reads them).
-fn skips(names: &str, name: &str) -> bool {
-    names.split(',').map(str::trim).filter(|n| !n.is_empty()).any(|n| {
-        n.eq_ignore_ascii_case("all") || matches(n.to_lowercase().as_bytes(), name.as_bytes())
-    })
-}
-
-/// Whether `text` matches `pattern`, where `*` stands for any run of bytes.
-fn matches(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some((b'*', rest)) => (0..=text.len()).any(|i| matches(rest, &text[i..])),
-        Some((c, rest)) => text.first() == Some(c) && matches(rest, &text[1..]),
-    }
+    crate::movies::skipped_loose_file(path)
 }
 
 /// What opening a skipped movie gives: no handle, and "file not found".
@@ -902,16 +854,24 @@ mod tests {
     /// Bink movies are ever skipped, and `all` is every one of them.
     #[test]
     fn movies_are_skipped_by_name() {
-        assert!(is_movie("intro.bk2") && is_movie("logo.bik") && !is_movie("intro.bk2.txt") && !is_movie("world.pak"));
-        assert!(skips("intro*.bk2", "intro_4k.bk2"));
-        assert!(skips(" logo.bk2 , INTRO*.BK2", "intro.bk2"));
-        assert!(skips("*logo*", "studio_logo_a.bk2"));
-        assert!(!skips("intro*.bk2", "credits.bk2"));
-        assert!(!skips("intro.bk2", "intro2.bk2"));
-        assert!(!skips("", "intro.bk2") && !skips(",", "intro.bk2"));
-        assert!(skips("all", "anything.bk2"));
+        use crate::movies::{is_movie_file, parse_config, skipped_loose_file};
+        assert!(
+            is_movie_file("intro.bk2")
+                && is_movie_file("logo.bik")
+                && !is_movie_file("intro.bk2.txt")
+                && !is_movie_file("world.pak")
+        );
+        assert!(parse_config("intro*.bk2").should_skip(Some("intro_4k.bk2"), false));
+        assert!(parse_config(" logo.bk2 , INTRO*.BK2").should_skip(Some("intro.bk2"), false));
+        assert!(parse_config("*logo*").should_skip(Some("studio_logo_a.bk2"), false));
+        assert!(!parse_config("intro*.bk2").should_skip(Some("credits.bk2"), false));
+        assert!(!parse_config("intro.bk2").should_skip(Some("intro2.bk2"), false));
+        assert!(!parse_config("").should_skip(Some("intro.bk2"), false));
+        assert!(!parse_config(",").should_skip(Some("intro.bk2"), false));
+        assert!(parse_config("all").should_skip(Some("anything.bk2"), false));
         // Not a movie: never skipped, whatever the names say.
         let pak = w(r"C:\game\data.pak");
+        assert!(!skipped_loose_file(&pak[..pak.len() - 1]));
         assert!(!skipped_movie(&pak[..pak.len() - 1]));
     }
 

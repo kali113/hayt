@@ -23,6 +23,7 @@ typedef int NTSTATUS;
 static id<MTLDevice> device;
 static struct { void (*on_main_thread)(dispatch_block_t); } *macdrv;
 #pragma clang diagnostic ignored "-Wunused-function"
+static void fg_present_invalidate_surface(void) {}
 #include "hdr.h"
 HEAD
     awk '/^static NSString \*const PRESENT_SOURCE = @/{on=1} on{print; if (/";$/) exit}' "$ROOT/bridge/metal/layer-hud.h"

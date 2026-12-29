@@ -321,6 +321,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
         fprintf(stderr, "hayt_metal: mtl4 failed to create replacement command queue (%s)\n", reason ?: "?");
         return 0;
     }
+    fg_present_stop(NO);
     residency_attach_m4_queue(new_q);
 
     hg_empty(mtl4_queue);
@@ -451,6 +452,7 @@ static void mtl4_check_disp_queue_health_locked(
         fprintf(stderr, "hayt_metal: mtl4 failed to create replacement display queue\n");
         return;
     }
+    fg_present_stop(NO);
     residency_attach_m4_queue(new_dq);
     // The main queue waits for the presents that were on the old display queue.
     u64 dv = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);

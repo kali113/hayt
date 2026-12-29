@@ -106,8 +106,8 @@ static void direct_textures(struct placed_args *a)
         h.label = @"direct textures";
         memset(b.contents, 0, a->size);
         make_resident(h);
-        atomic_fetch_add(&placed_heaps, 1);
-        atomic_fetch_add(&placed_heap_bytes, (long long)h.size);
+        atomic_fetch_add(&direct_tex_heaps, 1);
+        atomic_fetch_add(&direct_tex_heap_bytes, (long long)h.size);
         a->resource_id = b.gpuAddress;
         a->offset = (u64)(uintptr_t)b.contents;
         a->handle = hand_out(b);
@@ -141,8 +141,8 @@ static void direct_released(id object)
 {
     if (![object conformsToProtocol:@protocol(MTLBuffer)]) return;
     id<MTLHeap> h = ((id<MTLBuffer>)object).heap;
-    if (!h || h.type != MTLHeapTypePlacement) return;
+    if (!h || h.type != MTLHeapTypePlacement || ![h.label isEqualToString:@"direct textures"]) return;
     unresident(h);
-    atomic_fetch_sub(&placed_heaps, 1);
-    atomic_fetch_sub(&placed_heap_bytes, (long long)h.size);
+    atomic_fetch_sub(&direct_tex_heaps, 1);
+    atomic_fetch_sub(&direct_tex_heap_bytes, (long long)h.size);
 }

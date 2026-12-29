@@ -496,6 +496,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
     if (iogpu == 5) return 0;
+    fg_present_stop(NO);
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     if (logged < 16) {
@@ -1109,6 +1110,7 @@ static void mtl4_fx_init(void);
 
 static void mtl4_atexit_cleanup(void)
 {
+    fg_present_stop(YES);
     atomic_store(&mtl4_gpu_halted, 1);
     mtl4_wake_all_waiters();
     mtl4_release_residency_on_halt();
@@ -1160,6 +1162,10 @@ static void mtl4_cmd_init(void)
         mtl4_at_c = mtl4_make_arg_table(8, 9, 4, NO); // nine: the search of mfx-calm.h
         mtl4_at_r[0] = mtl4_make_arg_table(31, 0, 0, YES);
         mtl4_at_r[1] = mtl4_make_arg_table(8, 0, 0, NO);
+        if (mtl4_at_r[1]) {
+            id<MTLBuffer> rog = hayt_rog_anchor_get();
+            if (rog) [(id<MTL4ArgumentTable>)mtl4_at_r[1] setAddress:rog.gpuAddress atIndex:5];
+        }
         mtl4_at_r[2] = mtl4_make_arg_table(31, 0, 0, NO);
         mtl4_at_r[3] = mtl4_make_arg_table(31, 0, 0, NO);
         mtl4_at_clear = mtl4_make_arg_table(2, 0, 0, NO);

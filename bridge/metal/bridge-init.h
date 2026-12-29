@@ -160,6 +160,9 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+#include "fg-presenter.h"
+static void disp_presenter_surface_main(void);
+
 static CGSize hud_window_points;
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
@@ -186,8 +189,11 @@ static CGSize fit_layer_main(void)
     static int forced_w = -1, forced_h;
     if (forced_w < 0) { forced_w = 0; const char *e = getenv("HAYT_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
     if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
-    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
+    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize)) {
+        fg_present_invalidate_surface();
         layer.drawableSize = pixels;
+    }
+    disp_presenter_surface_main();
     return layer.drawableSize;
 }
 

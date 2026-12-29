@@ -1,5 +1,24 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-submit.h); included in order by bridge.m.
 #pragma once
+static id<MTLBuffer> hayt_rog_anchor_buf = nil;
+static int hayt_hair_order_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HAYT_HAIR_ORDER");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+static inline id<MTLBuffer> hayt_rog_anchor_get(void)
+{
+    if (!hayt_hair_order_on() || !device) return nil;
+    if (!hayt_rog_anchor_buf) {
+        hayt_rog_anchor_buf = [device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+        if (hayt_rog_anchor_buf) make_resident(hayt_rog_anchor_buf);
+    }
+    return hayt_rog_anchor_buf;
+}
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
@@ -1684,6 +1703,7 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                 if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                 skip_fence_wait = 0;
                 pass_w = o[48];
@@ -2038,6 +2058,7 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                 if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                 skip_fence_wait = 0;
                 END_RENDER
@@ -2071,6 +2092,7 @@ static NTSTATUS submit(void *p)
                     ENC_LABEL(render, 'R')
                     if (!render) { ok = 0; break; }
                     RESET_RENDER_CACHE();
+                    { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                     if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                     skip_fence_wait = 0;
                     [render setRenderPipelineState:cp];

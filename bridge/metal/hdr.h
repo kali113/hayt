@@ -110,6 +110,7 @@ static MTLPixelFormat hdr_present_format(void)
 // HDR10 on the layer, on the main thread, over what make_layer set (the format and the sRGB colour space).
 static void hdr_tag_layer(CAMetalLayer *l)
 {
+    fg_present_invalidate_surface();
     l.pixelFormat = MTLPixelFormatBGR10A2Unorm;
     CGColorSpaceRef pq = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
     if (pq) {

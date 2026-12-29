@@ -118,6 +118,22 @@ static NSString *ir_cache_key(u64 payload, u64 len, int mode, int dual)
 // function, deduplicated in the in-memory `ir_cache`.
 static _Atomic u64 direct_air_ok, direct_air_fail, direct_air_us;
 
+enum { IR_CACHE_LEAN_CAP = 64 };
+
+static int lean_shader_libraries(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HAYT_LEAN_SHADERS");
+        on = e && (!strcmp(e, "1") || !strcmp(e, "libraries")) ? 1 : 0;
+        if (on) {
+            fprintf(stderr, "hayt_metal: HAYT_LEAN_SHADERS: capping in-memory ir_cache to %d libraries\n",
+                    IR_CACHE_LEAN_CAP);
+        }
+    }
+    return on;
+}
+
 static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_output, int dual,
                                      char *err, size_t errlen, NSString **json, struct converted_fn *out_fn)
 {
@@ -143,11 +159,19 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         return nil;
     }
     u64 t0 = now_ns();
+    int lean = lean_shader_libraries();
     NSString *key = ir_cache_key(dxil, len, mode, dual);
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
     os_unfair_lock_lock(&ir_cache_lock);
     NSArray *cached = ir_cache[key];
+    if (cached && lean && ir_cache_order) {
+        NSUInteger idx = [ir_cache_order indexOfObject:key];
+        if (idx != NSNotFound && idx + 1 < ir_cache_order.count) {
+            [ir_cache_order removeObjectAtIndex:idx];
+            [ir_cache_order addObject:key];
+        }
+    }
     os_unfair_lock_unlock(&ir_cache_lock);
     if (cached) {
         library = cached[0];
@@ -166,9 +190,28 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
                      lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }
+        u64 evicted_now = 0;
+        NSUInteger kept_now = 0;
         os_unfair_lock_lock(&ir_cache_lock);
-        ir_cache[key] = @[library, entry, reflected ?: @""];
+        if (!ir_cache[key]) {
+            if (lean) {
+                if (!ir_cache_order) ir_cache_order = [NSMutableArray new];
+                while (ir_cache_order.count >= IR_CACHE_LEAN_CAP) {
+                    NSString *old = ir_cache_order[0];
+                    [ir_cache_order removeObjectAtIndex:0];
+                    [ir_cache removeObjectForKey:old];
+                    evicted_now = atomic_fetch_add(&ir_cache_evicted, 1) + 1;
+                }
+                [ir_cache_order addObject:key];
+            }
+            ir_cache[key] = @[library, entry, reflected ?: @""];
+            kept_now = ir_cache.count;
+        }
         os_unfair_lock_unlock(&ir_cache_lock);
+        if (evicted_now == 1 || (evicted_now > 0 && (evicted_now % 500) == 0)) {
+            fprintf(stderr, "hayt_metal: HAYT_LEAN_SHADERS: ir_cache=%lu cap=%d evicted=%llu\n",
+                    (unsigned long)kept_now, IR_CACHE_LEAN_CAP, (unsigned long long)evicted_now);
+        }
         atomic_fetch_add(&direct_air_ok, 1);
         atomic_fetch_add(&direct_air_us, (now_ns() - t0) / 1000);
     }
@@ -324,14 +367,15 @@ static NTSTATUS make_pipeline(void *p)
                     MTL4CompilerTaskOptions *opts4 = mtl4_lookup_options(ARCHIVE_KIND_COMPUTE);
                     __block int compiled_slot = 0;
                     __block u64 dirty_after = 0;
-                    // Apple 10 experiment, measured on one 48 GiB M5 Pro.
+                    // Apple 10+ compute-miss admission gate (first measured on
+                    // one 48 GiB M5 Pro).
                     // A compute miss must fit the compute serializer pool before
                     // competing with other kinds for the shared service permits.
                     // Leave archive hits, prebuild and transient retries intact.
                     static dispatch_semaphore_t compute_admission;
                     static dispatch_once_t admission_once;
                     dispatch_once(&admission_once, ^{
-                        if (gpu_family == 1010 && !prebuild_mode() && mtl4_serializers[ARCHIVE_KIND_COMPUTE][0]) {
+                        if (gpu_family >= 1010 && !prebuild_mode() && mtl4_serializers[ARCHIVE_KIND_COMPUTE][0]) {
                             compute_admission = dispatch_semaphore_create(mtl4_slot_count);
                         }
                     });

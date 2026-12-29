@@ -330,11 +330,21 @@ fn commit(
 /// The containers under a provider's root, by exact name; containers in
 /// the old one-file-per-blob layout are converted first.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+    inspect_containers(root).0
+}
+
+/// Scans a provider root, returning `(valid_containers, skipped_entries)`.
+fn inspect_containers(root: &Path) -> (Vec<(String, PathBuf)>, Vec<String>) {
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
+        if matches!(file.as_str(), ".DS_Store" | ".hayt-synced-at") {
+            continue;
+        }
         if !path.is_dir() {
+            skipped.push(file);
             continue;
         }
         if file.ends_with(".gone") {
@@ -342,18 +352,57 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         } else if file.contains('~') {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
+            } else {
+                skipped.push(file);
             }
         } else if let Some(name) = decode(&file) {
             match migrate(root, &name, &path) {
                 Ok(dir) => out.push((name, dir)),
                 Err(error) => {
                     tracing::warn!(dir = %path.display(), %error, "could not migrate legacy save");
+                    skipped.push(file);
                 }
             }
+        } else {
+            skipped.push(file);
         }
     }
     out.sort();
-    out
+    skipped.sort();
+    (out, skipped)
+}
+
+/// Lists sibling folders under `saves/` or `saves/<expected_xuid>/` that do
+/// not match the active XUID/SCID path, helping diagnose mismatched save imports.
+fn nearby_other_save_folders(saves: &Path, expected_xuid: &str, expected_scid: &str) -> Vec<String> {
+    let mut nearby = Vec::new();
+    for entry in std::fs::read_dir(saves).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), ".DS_Store" | ".hayt-synced-at")
+            || name.eq_ignore_ascii_case(expected_xuid)
+        {
+            continue;
+        }
+        if entry.path().is_dir() {
+            nearby.push(format!("xuid:{name}"));
+        } else {
+            nearby.push(format!("file:{name}"));
+        }
+    }
+    let xuid_path = saves.join(expected_xuid);
+    for entry in std::fs::read_dir(xuid_path).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), ".DS_Store" | ".hayt-synced-at")
+            || name.eq_ignore_ascii_case(expected_scid)
+        {
+            continue;
+        }
+        if entry.path().is_dir() {
+            nearby.push(format!("scid:{name}"));
+        }
+    }
+    nearby.sort();
+    nearby
 }
 
 /// Moves a container of the old layout (blob files named by encoded name,
@@ -429,12 +478,36 @@ impl Provider {
     /// folder itself, where the other configurations' folders are.
     fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
-        let root = saves
-            .join(format!("{:016X}", xuser::XUID))
-            .join(file_name(config));
+        let xuid_dir = format!("{:016X}", xuser::XUID);
+        let scid_dir = file_name(config);
+        let root = saves.join(&xuid_dir).join(&scid_dir);
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        let (found, skipped) = inspect_containers(&root);
+        let preview_names: Vec<&str> = found.iter().take(8).map(|(n, _)| n.as_str()).collect();
+        tracing::info!(
+            path = %root.display(),
+            count = found.len(),
+            containers = %preview_names.join(", "),
+            "xgamesave: provider opened"
+        );
+        if !skipped.is_empty() {
+            tracing::warn!(
+                path = %root.display(),
+                skipped = %skipped.join(", "),
+                "xgamesave: skipped unreadable save entries"
+            );
+        }
+        if found.is_empty() {
+            let nearby = nearby_other_save_folders(saves, &xuid_dir, &scid_dir);
+            if !nearby.is_empty() {
+                tracing::warn!(
+                    expected = %root.display(),
+                    nearby = %nearby.join(", "),
+                    "xgamesave: 0 containers at expected path, but other folders exist under saves/"
+                );
+            }
+        }
         Ok(Provider { root })
     }
 
@@ -1689,5 +1762,34 @@ mod tests {
         assert_eq!(update(root, "two", &[("b", Some("new b"))]), NO_ACCESS);
         assert_eq!(std::fs::read(slot.join("v1/0")).unwrap(), b"old a");
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn inspect_containers_reports_skipped_and_nearby_other_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path();
+        let xuid = "0009000000000001";
+        let scid = "00000000-0000-0000-0000-00007952987a";
+        let root = saves.join(xuid).join(scid);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(update(&root, "Player", &[("a", Some("ok"))]), S_OK);
+        std::fs::create_dir_all(root.join("foreign.dat")).unwrap();
+        std::fs::create_dir_all(root.join("Broken~0123456789abcdef")).unwrap();
+        std::fs::write(root.join(".DS_Store"), b"").unwrap();
+        std::fs::write(root.join("notes.txt"), b"hi").unwrap();
+
+        let (found, skipped) = inspect_containers(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "Slot");
+        assert_eq!(
+            skipped,
+            vec!["Broken~0123456789abcdef", "foreign.dat", "notes.txt"]
+        );
+
+        std::fs::create_dir_all(saves.join("0009000000000002")).unwrap();
+        std::fs::create_dir_all(saves.join(xuid).join("other-scid")).unwrap();
+        std::fs::write(saves.join(".DS_Store"), b"").unwrap();
+        let nearby = nearby_other_save_folders(saves, xuid, scid);
+        assert_eq!(nearby, vec!["scid:other-scid", "xuid:0009000000000002"]);
     }
 }

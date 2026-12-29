@@ -13,6 +13,8 @@ pub mod mast_native;
 #[cfg(windows)]
 pub mod mouse;
 pub mod overlay;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod pipeline_trace;
 
 #[cfg(windows)]
 pub use bridge::promote_current_thread_qos;

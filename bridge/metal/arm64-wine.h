@@ -113,6 +113,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         render = [commands renderCommandEncoderWithDescriptor:rpass]; \
         ENC_LABEL(render, 'R') \
         if (!render) { ok = 0; break; } \
+        { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; } \
         [render waitForFence:fence beforeStages:ALL_RENDER]; \
         pass_w = so[48]; \
         pass_h = so[49]; \

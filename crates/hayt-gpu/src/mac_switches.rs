@@ -503,6 +503,22 @@ pub(crate) fn native_atomics() -> bool {
     })
 }
 
+/// Whether Direct-AIR uses TBDR raster order group 0 with per-texture fences
+/// for pixel-local 64-bit typed texture `umax`/`umin` atomics when
+/// `HAYT_NATIVE_ATOMICS=0` (Apple GPU families 7 and 8).
+pub(crate) fn hair_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HAYT_HAIR_ORDER").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HAYT_HAIR_ORDER=1: TBDR raster order group OIT enabled for pixel-local 64-bit texture atomics"
+            );
+        }
+        on
+    })
+}
+
 /// Whether exact shorter f16 roundings apply
 /// (`hayt_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
 /// `HAYT_F16_LEAN=1`. Produces the same bits as the default exact forms.

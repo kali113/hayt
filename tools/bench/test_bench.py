@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ab_pr  # noqa: E402
@@ -1065,6 +1066,163 @@ class BenchReportTests(unittest.TestCase):
                     os.environ.pop("HAYT_BENCHMARK_SUBMIT_URL", None)
                 else:
                     os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = old_env
+
+
+    def test_console_inherits_profile_unless_overridden(self) -> None:
+        old_console = os.environ.pop("HAYT_CONSOLE", None)
+        try:
+            with tempfile.TemporaryDirectory(prefix="hayt-console-") as td:
+                tmp = Path(td)
+                repo = tmp / "repo"
+                profiles = repo / "profiles"
+                profiles.mkdir(parents=True)
+                (profiles / "16gb-safe.toml").write_text(
+                    'name = "16gb-safe"\n[intent]\nconsole = "series-s"\n',
+                    encoding="utf-8",
+                )
+                (profiles / "bench-seriesx-1440p-nofg.toml").write_text(
+                    'name = "bench-seriesx-1440p-nofg"\n[intent]\nconsole = "series-x"\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {}, "16gb-safe", repo),
+                    "series-s",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {}, "bench-seriesx-1440p-nofg", repo),
+                    "series-x",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console("series-x", {}, "16gb-safe", repo),
+                    "series-x",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {"HAYT_CONSOLE": "series-x"}, "16gb-safe", repo),
+                    "series-x",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {}, "missing-profile", repo),
+                    "series-s",
+                )
+
+                tracks = tmp / "tracks" / "zones"
+                tracks.mkdir(parents=True)
+                (tmp / "virage.dll").write_bytes(b"MZ")
+                (tmp / "game.exe").write_bytes(b"")
+                (tracks / "demo.toml").write_text(
+                    '[route]\nmotion = "actor"\nstart = [0, 0, 0]\nend = [10, 0, 0]\n\n[[passes]]\nname = "p1"\nseconds = 20\n',
+                    encoding="utf-8",
+                )
+                # Inherit series-s from 16gb-safe without injecting HAYT_CONSOLE.
+                buf = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "run_bench.py",
+                        "--repo", str(repo),
+                        "--game", str(tmp / "game.exe"),
+                        "--mods-dir", str(tmp),
+                        "--tracks-dir", str(tmp / "tracks"),
+                        "--track", "demo",
+                        "--profile", "16gb-safe",
+                        "--dry-run",
+                    ]
+                    with redirect_stdout(buf):
+                        rc = run_bench.main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue().split("\n\nCommand:", 1)[0])
+                self.assertEqual(payload["console"], "series-s")
+                self.assertNotIn("HAYT_CONSOLE", payload["env_overrides"])
+
+                # Explicit --console series-x overrides profile and injects HAYT_CONSOLE.
+                buf2 = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "run_bench.py",
+                        "--repo", str(repo),
+                        "--game", str(tmp / "game.exe"),
+                        "--mods-dir", str(tmp),
+                        "--tracks-dir", str(tmp / "tracks"),
+                        "--track", "demo",
+                        "--profile", "16gb-safe",
+                        "--console", "series-x",
+                        "--dry-run",
+                    ]
+                    with redirect_stdout(buf2):
+                        rc = run_bench.main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                payload2 = json.loads(buf2.getvalue().split("\n\nCommand:", 1)[0])
+                self.assertEqual(payload2["console"], "series-x")
+                self.assertEqual(payload2["env_overrides"]["HAYT_CONSOLE"], "series-x")
+
+                # ab_pr omits --console when console=None and derives summary console from manifest.
+                ab_buf = io.StringIO()
+                with redirect_stdout(ab_buf):
+                    ab_rc = ab_pr.main(["--dry-run", "--profile", "16gb-safe"])
+                self.assertEqual(ab_rc, 0)
+
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd: list[str], check: bool = False) -> mock.MagicMock:
+                    seen_cmds.append(list(cmd))
+                    out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "hayt.log").write_text(
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: profile=16gb-safe intent=aaaa1111 effective=bbbb2222 "
+                        "| console=series-s out=1280x720 up=metalfx/balanced rays=0 fg=0 hdr=0 "
+                        "| host=apple10/16g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0\n"
+                        + _synthetic_summary(5, 22.0, 45.4, 40.0)
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    res = mock.MagicMock()
+                    res.returncode = 0
+                    return res
+
+                ab_out = tmp / "ab-out"
+                with (
+                    mock.patch.object(ab_pr.subprocess, "run", side_effect=fake_run),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    rc = ab_pr.run_interleaved_ab(
+                        repo=repo,
+                        game=tmp / "game.exe",
+                        bench_dir=tmp,
+                        out_dir=ab_out,
+                        arm_a_ref="main",
+                        arm_b_ref="main",
+                        arm_a_env=[],
+                        arm_b_env=[],
+                        profile="16gb-safe",
+                        track="demo",
+                        runtime="arm64-mast",
+                        console=None,
+                        fg="0",
+                        pairs=1,
+                        cooldown=0,
+                        cache_dir=None,
+                        baseline_json=None,
+                        allow_intent_diff=False,
+                        single_checkout=True,
+                        visual_shots=False,
+                        visual_burst=1,
+                        visual_burst_stride=4,
+                        runner=Path("run_bench.py"),
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(seen_cmds), 2)
+                for cmd in seen_cmds:
+                    self.assertNotIn("--console", cmd)
+                summary = json.loads((ab_out / "ab-summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["console"], "series-s")
+        finally:
+            if old_console is not None:
+                os.environ["HAYT_CONSOLE"] = old_console
 
 
 if __name__ == "__main__":

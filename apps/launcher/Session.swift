@@ -75,12 +75,52 @@ final class Session: ObservableObject {
         refreshEffectiveConfig()
     }
 
+    struct PendingSaveImport: Identifiable {
+        let id = UUID()
+        let url: URL
+        let preview: String
+    }
+
     @Published var savesFolder = SavesFolder.current()
+    @Published var savesNotice: String?
+    @Published var pendingSaveImport: PendingSaveImport?
     private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
     /// False when HAYT_SAVES_FOLDER=0, HAYT_DATA_DIR or data_dir in hayt.toml keep saves elsewhere.
     var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
     var savesDefault: Bool {
         savesFolder.resolvingSymlinksInPath() == SavesFolder.defaultFolder(environment: launchEnvironment).resolvingSymlinksInPath()
+    }
+
+    /// Previews a non-destructive save import before asking the user to confirm.
+    func importSavesFolder() {
+        guard !running else { return }
+        savesNotice = nil
+        pendingSaveImport = nil
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Preview Import"
+        panel.message = "Choose a Saves folder, a title folder containing saves/, a Wine prefix / CrossOver bottle, or a Mast container. Nothing in the source folder is modified; differing copies are kept in Backups."
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        let result = SavesFolder.runCapture(root: root, ["import", "--preview", url.path], environment: launchEnvironment)
+        if result.ok {
+            pendingSaveImport = PendingSaveImport(url: url, preview: result.message)
+        } else {
+            error = "Could not import saves.\n\n" + result.message
+        }
+    }
+
+    /// Executes a previously previewed non-destructive save import.
+    func confirmImportSaves() {
+        guard !running, let pending = pendingSaveImport else { return }
+        pendingSaveImport = nil
+        let result = SavesFolder.runCapture(root: root, ["import", pending.url.path], environment: launchEnvironment)
+        if result.ok {
+            savesNotice = result.message.isEmpty ? "Saves imported into your Hayt Saves folder." : result.message
+        } else {
+            error = "Could not import saves.\n\n" + result.message
+        }
+        savesFolder = SavesFolder.current(environment: launchEnvironment)
     }
 
     /// Copies the saves folder into one the player picks (tools/macos/saves-folder.sh set) and uses it from then on.
@@ -102,6 +142,7 @@ final class Session: ObservableObject {
     }
 
     private func moveSaves(_ arguments: [String]) {
+        savesNotice = nil
         if let problem = SavesFolder.run(root: root, arguments, environment: launchEnvironment) {
             error = "Your saves stay where they were.\n\n" + problem
         }

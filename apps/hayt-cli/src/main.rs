@@ -1284,18 +1284,88 @@ fn arm64_wine_runtime_env(
     ]
 }
 
+fn collect_recent_mast_crash_logs(
+    container: &Path,
+    started_at: std::time::SystemTime,
+) -> Vec<(String, PathBuf)> {
+    let cutoff = started_at
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(started_at);
+    let saves_dir = container.join("hayt/saves");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&saves_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let log = path.join("crashes.log");
+        let Ok(meta) = std::fs::metadata(&log) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= cutoff {
+            let title_id = entry.file_name().to_string_lossy().into_owned();
+            out.push((title_id, log));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn report_mast_crash_logs(
+    container: &Path,
+    saves_root: Option<&Path>,
+    started_at: std::time::SystemTime,
+    log_path: Option<&Path>,
+) {
+    for (title_id, container_log) in collect_recent_mast_crash_logs(container, started_at) {
+        let synced_log = saves_root
+            .map(|root| root.join(&title_id).join("crashes.log"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| container_log.clone());
+        let mut summary = format!(
+            "hayt: guest crash log ({title_id}): {}\n",
+            synced_log.display()
+        );
+        if let Ok(text) = std::fs::read_to_string(&container_log) {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = lines.len().saturating_sub(25);
+            for line in &lines[start..] {
+                summary.push_str("  ");
+                summary.push_str(line);
+                summary.push('\n');
+            }
+        }
+        eprint!("{summary}");
+        if let Some(path) = log_path {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+                let _ = file.write_all(summary.as_bytes());
+            }
+        }
+    }
+}
+
 fn sync_mast_saves(
     repo_root: &Path,
     resolved: &ResolvedConfig,
     container: &Path,
     action: &str,
-) {
+) -> Option<PathBuf> {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
-        return;
+        return None;
     }
     let script = repo_root.join("tools/macos/saves-folder.sh");
     if !script.is_file() {
-        return;
+        return None;
     }
     let mast_saves = container.join("hayt/saves");
     match Command::new("sh")
@@ -1305,16 +1375,25 @@ fn sync_mast_saves(
         .current_dir(repo_root)
         .output()
     {
-        Ok(out) if out.status.success() => {}
+        Ok(out) if out.status.success() => {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path))
+            }
+        }
         Ok(out) => {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             eprintln!(
                 "hayt: warning: saves-folder.sh {action} failed ({}): {msg}",
                 out.status
             );
+            None
         }
         Err(err) => {
             eprintln!("hayt: warning: could not run saves-folder.sh {action}: {err}");
+            None
         }
     }
 }
@@ -1845,17 +1924,25 @@ fn main() -> Result<ExitCode> {
                     let _ = std::fs::create_dir_all(c);
                     cmd.env("HAYT_METAL_CACHE", c);
                 }
-                if let Some(log_path) = log {
+                if let Some(log_path) = &log {
                     if let Some(parent) = log_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    let file = std::fs::File::create(&log_path)?;
+                    let file = std::fs::File::create(log_path)?;
                     let err_file = file.try_clone()?;
                     cmd.stdout(file).stderr(err_file);
                 }
+                let mast_started_at = std::time::SystemTime::now();
                 let status = cmd.status().context("launching Mast")?;
                 if let Some(container) = &mast_container {
-                    sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                    let saves_root =
+                        sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                    report_mast_crash_logs(
+                        container,
+                        saves_root.as_deref(),
+                        mast_started_at,
+                        log.as_deref(),
+                    );
                 }
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
@@ -2335,13 +2422,24 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_mast_helper(fw: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::process::Stdio;
         let helper = fw.join("Versions/Current/Helpers/mast");
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        std::fs::write(&helper, script).unwrap();
-        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&helper, perms).unwrap();
+        // Write and chmod in a short-lived child so parallel test forks never
+        // inherit a writable fd to `helper` and trip Linux ETXTBSY on execve.
+        let mut child = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "_"])
+            .arg(&helper)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh to write fake mast helper");
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(script.as_bytes()).expect("write fake mast script");
+        }
+        let status = child.wait().expect("wait for fake mast helper writer");
+        assert!(status.success(), "failed to write fake mast helper: {status}");
     }
 
     #[cfg(unix)]
@@ -2787,5 +2885,31 @@ TeamIdentifier=ABCDE12345
                 ref args,
             } if subcommand == "report" && args == &["/tmp/run", "--url-only"]
         ));
+    }
+
+    #[test]
+    fn collect_recent_mast_crash_logs_filters_empty_and_stale() {
+        let dir = std::env::temp_dir().join(format!("hayt-crashlog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let title_new = dir.join("hayt/saves/7952987A");
+        let title_empty = dir.join("hayt/saves/00000001");
+        let title_old = dir.join("hayt/saves/00000002");
+        std::fs::create_dir_all(&title_new).unwrap();
+        std::fs::create_dir_all(&title_empty).unwrap();
+        std::fs::create_dir_all(&title_old).unwrap();
+
+        std::fs::write(title_old.join("crashes.log"), "old crash").unwrap();
+        std::fs::write(title_empty.join("crashes.log"), "").unwrap();
+        let started_at = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        assert!(collect_recent_mast_crash_logs(&dir, started_at).is_empty());
+
+        std::fs::write(title_new.join("crashes.log"), "Hayt: unhandled exception 0xc0000005\n").unwrap();
+        let now_minus_1 = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let found = collect_recent_mast_crash_logs(&dir, now_minus_1);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|(id, p)| id == "7952987A" && p.ends_with("7952987A/crashes.log")));
+        assert!(!found.iter().any(|(id, _)| id == "00000001"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
