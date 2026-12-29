@@ -69,6 +69,11 @@ Adapted code
   non-opaque geometries, adapted from Florida Driving Sim by
   RobinWithoutBatman (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
   GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/bridge-submit.h: splitting the Metal 3 acceleration structure
+  command encoder when a copy, size query, or top-level build depends on an
+  earlier write in the same encoder, adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later), changed
+  for Hayt.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

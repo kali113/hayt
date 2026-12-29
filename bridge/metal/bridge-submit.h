@@ -60,6 +60,10 @@ static NTSTATUS submit(void *p)
         NSMutableArray *occ_retain = nil;
         // HAYT_METAL_RT: the encoder of a run of structure builds, ended with the run (END_ACCEL), and their scratch.
         id<MTLAccelerationStructureCommandEncoder> accel = nil;
+        int acc_has_blas = 0;
+        int acc_has_tlas = 0;
+        u64 acc_dst[256];
+        int acc_n = 0;
         id<MTLBuffer> rt_scratch = nil;
         u64 rt_scratch_used = 0;
         int rt_scratch_slot = -1;
@@ -185,7 +189,8 @@ static NTSTATUS submit(void *p)
             ENC_LABEL(blit, 'B') \
             if (!skip_fence_wait) [blit waitForFence:fence]; \
             skip_fence_wait = 0; }
-#define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
+#define ACC_RESET() do { acc_has_blas = 0; acc_has_tlas = 0; acc_n = 0; } while (0)
+#define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; ACC_RESET(); }
 // (HAYT_METAL_GPU_TIMES: a structure encoder is timed as a compute encoder is, under the pipeline number GT_ACCEL;
 // the bridge's own kernels under GT_DECODE + pass, GT_POSITIONS and GT_VIEW: GT_OWN marks an encoder for one.)
 #define GT_ACCEL 0xACCE10ull
@@ -226,6 +231,8 @@ static NTSTATUS submit(void *p)
             if (rt_scratch && rt_scratch_used + rt_need > rt_scratch.length) { END_ACCEL rt_scratch_used = 0; } \
             rt_at = rt_scratch_used; rt_scratch_used += rt_need;
         // The builds that follow a build go into its encoder.
+#define ACC_NOTE_DST(h) do { if (acc_n < 256) acc_dst[acc_n++] = (h); } while (0)
+#define ACC_WROTE(h) ({ int _f = (acc_n >= 256); for (int _i = 0; !_f && _i < acc_n; _i++) if (acc_dst[_i] == (h)) _f = 1; _f; })
 #define END_ACCEL_RUN { u64 nk = at + len < a->words ? (w[at + len] & 0xffff) : 0; \
             if (nk != K_BUILD_BOTTOM && nk != K_BUILD_TOP && nk != K_RT_COPY && nk != K_RT_SIZE) { END_ACCEL } }
         // A MetalFX scaler is encoded into a retained command buffer of its own. What was
@@ -2334,6 +2341,7 @@ static NTSTATUS submit(void *p)
             }
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
+                if (accel && (acc_has_tlas || ACC_WROTE(o[0]))) { END_ACCEL ACC_RESET(); }
                 RT_SCRATCH(o[2])
                 GT_ACCEL_KIND((o[1] & 0x100) ? GT_ACCEL + 1 : GT_ACCEL)
                 if (gt_cur) gt_cur->calls++;
@@ -2353,11 +2361,14 @@ static NTSTATUS submit(void *p)
                         options:MTLAccelerationStructureRefitOptionVertexData];
                 else
                     [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                ACC_NOTE_DST(o[0]);
+                acc_has_blas = 1;
                 END_ACCEL_RUN
                 break;
             }
             case K_BUILD_TOP: {
                 if (len != 9 || !o[0] || !o[3] || !o[5] || !rt_scratch) { ok = 0; break; }
+                if (accel && (acc_has_blas || ACC_WROTE(o[0]))) { END_ACCEL ACC_RESET(); }
                 RT_SCRATCH(o[2])
                 GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
@@ -2366,6 +2377,8 @@ static NTSTATUS submit(void *p)
                     [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 else
                     [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                ACC_NOTE_DST(o[0]);
+                acc_has_tlas = 1;
                 END_ACCEL_RUN
                 break;
             }
@@ -2437,9 +2450,12 @@ static NTSTATUS submit(void *p)
             }
             case K_RT_COPY: {
                 if (len != 4 || !o[0] || !o[1] || o[0] == o[1]) { ok = 0; break; }
+                if (accel && (acc_has_tlas || ACC_WROTE(o[0]) || ACC_WROTE(o[1]))) { END_ACCEL ACC_RESET(); }
                 ACCEL
                 if (o[2]) [accel copyAndCompactAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
                 else [accel copyAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
+                ACC_NOTE_DST(o[0]);
+                acc_has_blas = 1;
                 END_ACCEL_RUN
                 break;
             }
@@ -2493,6 +2509,7 @@ static NTSTATUS submit(void *p)
             }
             case K_RT_SIZE: {
                 if (len != 4 || !o[0] || !o[1] || o[2] % 4 || o[2] + 4 > ((id<MTLBuffer>)OBJ(o[1])).length) { ok = 0; break; }
+                if (accel && ACC_WROTE(o[0])) { END_ACCEL ACC_RESET(); }
                 ACCEL
                 [accel writeCompactedAccelerationStructureSize:OBJ(o[0]) toBuffer:OBJ(o[1]) offset:o[2] sizeDataType:MTLDataTypeUInt];
                 END_ACCEL_RUN
