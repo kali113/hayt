@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::mem::{
-    PagePool, Protect, alloc, commit, decommit, footprint, page_size, protect, query, release,
-    reserve, reserve_in,
+    PagePool, Protect, alloc, commit, decommit, footprint, next_region, page_size, protect, query,
+    release, reserve, reserve_in,
 };
 use crate::sync;
 
@@ -472,7 +472,9 @@ pub unsafe extern "C" fn VirtualQuery(
     let tracked = find_reservation(&table, a).map(|(b, r)| (b, r.clone()));
     drop(table);
 
-    let Some(r) = query(a) else {
+    let next = next_region(a);
+    let r_opt = next.filter(|r| r.base <= a);
+    let Some(r) = r_opt else {
         if let Some((base, res)) = tracked {
             let state = if res.is_committed(a) {
                 MEM_COMMIT
@@ -497,7 +499,20 @@ pub unsafe extern "C" fn VirtualQuery(
             unsafe { buf.write(info) };
             return core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
         }
-        return 0;
+        let end = next.map_or(1usize << 47, |nr| nr.base).max(a);
+        let info = MEMORY_BASIC_INFORMATION {
+            BaseAddress: a as *mut c_void,
+            AllocationBase: core::ptr::null_mut(),
+            AllocationProtect: 0,
+            PartitionId: 0,
+            RegionSize: end.saturating_sub(a),
+            State: MEM_FREE,
+            Protect: PAGE_NOACCESS,
+            Type: 0,
+        };
+        // SAFETY: caller supplied writable `buf` of sufficient size.
+        unsafe { buf.write(info) };
+        return core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
     };
 
     let (alloc_base, alloc_protect, state, prot) = if let Some((base, res)) = tracked {
@@ -513,11 +528,12 @@ pub unsafe extern "C" fn VirtualQuery(
             },
         )
     } else {
+        let is_none = r.protect == Protect::NO_ACCESS;
         (
             r.base as *mut c_void,
             from_protect(r.protect),
-            MEM_COMMIT,
-            from_protect(r.protect),
+            if is_none { MEM_RESERVE } else { MEM_COMMIT },
+            if is_none { 0 } else { from_protect(r.protect) },
         )
     };
 
@@ -840,6 +856,12 @@ pub unsafe extern "C" fn MapViewOfFile3(
         };
     };
     let preserve = (allocation_type & MEM_REPLACE_PLACEHOLDER) != 0;
+    {
+        let mut table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_b, res)) = find_reservation_mut(&mut table, ptr as usize) {
+            res.mark_committed(ptr as usize, (ptr as usize).saturating_add(len));
+        }
+    }
     mapped_views()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -888,6 +910,12 @@ pub unsafe extern "C" fn UnmapViewOfFile2(
         return 0;
     };
     if unmap_flags & MEM_PRESERVE_PLACEHOLDER != 0 || v.preserve_placeholder {
+        {
+            let mut table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_b, res)) = find_reservation_mut(&mut table, key) {
+                res.mark_decommitted(key, key.saturating_add(v.len));
+            }
+        }
         // SAFETY: replaces view back with NO_ACCESS placeholder pages.
         i32::from(unsafe { decommit(base_address.Value.cast(), v.len) }.is_ok())
     } else {
