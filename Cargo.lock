@@ -424,8 +424,10 @@ dependencies = [
 name = "hayt-metal-bridge"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "hayt-core",
  "hayt-metal-proto",
+ "hayt-shader",
  "tracing",
  "windows-sys",
 ]

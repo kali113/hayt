@@ -405,6 +405,8 @@ static void unresident(id<MTLAllocation> a) { (void)a; }
 static void say_memory(const char *w) { (void)w; }
 static id<MTLCommandQueue> queue;
 static id<MTLFence> fence;
+static unsigned present_stops;
+static BOOL fg_present_stop(BOOL failed) { assert(!failed); present_stops++; return YES; }
 OBJC
 sed -n '1,/^static int mtl4_wait_sem(/ { /^static int mtl4_wait_sem(/!p; }' "$ROOT/bridge/metal/mtl4-cmd-state.h"
 cat <<'OBJC'
@@ -419,6 +421,7 @@ int main(void) {
             atomic_store(&mtl4_queue_gen, 2);
             atomic_store(&mtl4_recover_pending, 0);
             assert(mtl4_note_fault_gen("submit", 99, 1, revoked) == 0);
+            assert(present_stops == 0);
             assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 0);
             // Preempted gen=1 token written after replacement to gen=2 must be discarded.
             mtl4_arm_recover(&mtl4_recover_pending, 1, 2);
@@ -426,17 +429,20 @@ int main(void) {
             // Stale gen=1 token must not block current gen=2 callback from arming recovery.
             mtl4_arm_recover(&mtl4_recover_pending, 1, 2);
             assert(mtl4_note_fault_gen("submit", 101, 2, revoked) == 0);
+            assert(present_stops == 1);
             assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 2);
 
             // Same isolation for display queue callbacks and pending tokens.
             atomic_store(&mtl4_disp_gen, 2);
             atomic_store(&mtl4_disp_recover_pending, 0);
             assert(mtl4_note_fault_gen("present_real", 10, 1, revoked) == 0);
+            assert(present_stops == 1);
             assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 0);
             mtl4_arm_recover(&mtl4_disp_recover_pending, 1, 2);
             assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 0);
             mtl4_arm_recover(&mtl4_disp_recover_pending, 1, 2);
             assert(mtl4_note_fault_gen("present_real", 11, 2, revoked) == 0);
+            assert(present_stops == 2);
             assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 2);
             // iogpu == 14 is treated as a fatal GPU fault: arms sev=2 recovery while under
             // the replacement limit, and halts submissions once the limit is reached.

@@ -116,12 +116,22 @@ mast_has_disable_lib_val() {
     Helpers/mast-host.app; do
     helper="$fw/$rel"
     [[ -d $helper ]] || continue
-    ent="$(codesign -d --entitlements :- "$helper" 2>/dev/null || true)"
+    ent="$(codesign -d --entitlements - "$helper" 2>/dev/null || true)"
     if python3 - "$ent" <<'PY'
 import sys
+key = "com.apple.security.cs.disable-library-validation"
 t = sys.argv[1]
-i = t.find("com.apple.security.cs.disable-library-validation")
-sys.exit(0 if i >= 0 and any("<true/>" in line for line in t[i:].splitlines()[:3]) else 1)
+i = t.find(key)
+if i < 0:
+    sys.exit(1)
+for idx, line in enumerate(t[i + len(key):].splitlines()[:4]):
+    if idx > 0 and ("<key>" in line or "[Key]" in line):
+        sys.exit(1)
+    if "<false/>" in line or "[Bool] false" in line:
+        sys.exit(1)
+    if "<true/>" in line or "[Bool] true" in line:
+        sys.exit(0)
+sys.exit(1)
 PY
     then
       return 0

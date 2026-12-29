@@ -42,6 +42,7 @@ static NTSTATUS panel(void *p)
             int was = mfx_fg_enabled;
             mfx_fg_enabled = want && mfx_fg_ok;
             if (was != mfx_fg_enabled) {
+                fg_present_stop(NO);
                 // A history starts over; turned off, the snapshots of the frame in hand are not used.
                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
@@ -700,12 +701,26 @@ static NTSTATUS present(void *p)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
-        u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        a->waited_ns = now_ns() - asked;
+        BOOL use_mtl4 = mtl4_cmd_active() && mtl4_fx_enabled()
+            && !replay_request(a->frame) && !frame_levels_on();
+        HaytFGPresent *job = nil;
+        BOOL drop = NO;
+        if (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available())
+            job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
+        // Let already-committed copies schedule their presents before any
+        // inline frame on a different GPU queue can overtake them.
+        if (drop || (!job && !fg_present_stop(NO))) {
+            a->cpu_ns = now_ns() - start;
+            al_drop(a->frame);
+            if (before_fg) pace_frame(a->frame, a->pipes_left, 0, 0, 0);
+            return 0;
+        }
+        id<CAMetalDrawable> drawable_interp = (!job && want_fg) ? [layer nextDrawable] : nil;
+        u64 before_real = !job && before_fg && want_fg ? now_ns() : before_fg;
+        id<CAMetalDrawable> drawable = job ? nil : [layer nextDrawable];
+        a->waited_ns = job ? 0 : now_ns() - asked;
         al_got(a->frame, asked, asked + a->waited_ns);
-        if (a->waited_ns > 100000000ULL || !drawable) {
+        if (!job && (a->waited_ns > 100000000ULL || !drawable)) {
             static dispatch_once_t slow_stats_once;
             static int slow_stats_on;
             static _Atomic u64 slow_draw_logs;
@@ -737,12 +752,12 @@ static NTSTATUS present(void *p)
                         occ, vis, key);
             }
         }
-        u64 real_ns = asked + a->waited_ns - before_real;
+        u64 real_ns = job ? 0 : asked + a->waited_ns - before_real;
         if (!drawable && drawable_interp && fg_drawable_fallback()) {
             drawable = drawable_interp;
             drawable_interp = nil;
         }
-        if (!drawable) {
+        if (!job && !drawable) {
             al_drop(a->frame);
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
@@ -762,7 +777,7 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        id<MTLTexture> target = drawable.texture;
+        id<MTLTexture> target = job ? job->picture[FG_PRESENT_REAL] : drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
         NSUInteger picture_w = picture.width, picture_h = picture.height;
@@ -787,10 +802,15 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
-        if (mtl4_cmd_active() && mtl4_fx_enabled()
-            && !replay_request(a->frame) && !frame_levels_on()) {
-            if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
-                                  pipeline, start, before_fg, before_real, real_ns)) {
+        if (use_mtl4) {
+            BOOL handled = present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
+                                             pipeline, start, before_fg, before_real, real_ns, job, want_fg);
+            if (job) fg_present_producer_done(job);
+            if (handled) return 0;
+            if (job) {
+                al_drop(a->frame);
+                fg_present_stop(NO);
+                pthread_mutex_unlock(&submit_lock);
                 return 0;
             }
         }

@@ -26,6 +26,7 @@ static void note_present_error(NSError *error)
     if (!access_revoked(error)) return;
     const char *v = getenv("HAYT_METAL_REVOKE_GUARD");
     if (!v || strcmp(v, "1") != 0) return;
+    fg_present_stop(YES);
     if (!atomic_exchange(&present_revoked, 1))
         fprintf(stderr, "hayt_metal: macOS revoked GPU access. Presentation stopped. "
                         "Audio and input may continue. Close the game and restart it.\n");

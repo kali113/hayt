@@ -10,6 +10,7 @@ trap 'rm -rf "$TMP"' EXIT
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <assert.h>
+static BOOL fg_present_stop(BOOL failed) { (void)failed; return YES; }
 #include "command-errors.h"
 
 static NSError *failure(NSInteger code)

@@ -7,6 +7,8 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
+#[cfg(windows)]
+use crate::shader_cache::capture;
 pub(crate) use hayt_metal_bridge::bridge;
 #[cfg(windows)]
 pub(crate) mod direct;
@@ -668,8 +670,14 @@ impl Metal {
             build_us: 0,
             err: [0; 256],
         };
+        #[cfg(windows)]
+        let recording = capture::pipeline(a.kind);
         // SAFETY: the entry's struct; `dxil` outlives the call.
         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        #[cfg(windows)]
+        if let Some(recording) = recording {
+            recording.compute(&a, dxil);
+        }
         note_not_cached(a.ok);
         if a.ok != 1 {
             return Err(bridge::text(&a.err));
@@ -806,8 +814,18 @@ impl Metal {
         let mesh = matches!(first, Program::Mesh(_));
         let mut a = render_args(first, fragment, targets, inputs);
         a.kind |= cached_kind();
+        #[cfg(windows)]
+        let recording = capture::pipeline(a.kind);
         // SAFETY: the entry's struct; the containers outlive the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        #[cfg(windows)]
+        if let Some(recording) = recording {
+            let (program, geometry) = match first {
+                Program::Vertex(v) | Program::Mesh(v) => (v, &[][..]),
+                Program::Geometry { vertex, geometry } => (vertex, geometry),
+            };
+            recording.graphics(&a, [program, geometry, fragment.unwrap_or_default()]);
+        }
         note_not_cached(a.ok);
         if a.ok != 1 {
             return Err(bridge::text(&a.err));
@@ -852,8 +870,14 @@ impl Metal {
             build_us: 0,
             err: [0; 256],
         };
+        #[cfg(windows)]
+        let recording = capture::pipeline(a.kind);
         // SAFETY: the entry's struct; the container outlives the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        #[cfg(windows)]
+        if let Some(recording) = recording {
+            recording.graphics(&a, [first, &[], &[]]);
+        }
         if a.ok != 1 {
             return Err(bridge::text(&a.err));
         }

@@ -116,3 +116,43 @@ fn the_clean_up_option_reaches_the_translation() {
         (None, None)
     );
 }
+
+#[test]
+fn effective_shader_clean_masks_join_only_for_direct_air_bounds_check() {
+    use super::bitcode::opt::NEED;
+    let full = clean::ALL | clean::SUPEROPT;
+    assert_ne!(full & clean::JOIN, 0);
+    assert_ne!(full & NEED, 0);
+
+    // Direct-AIR + bounds checking drops JOIN (512) while keeping NEED, FLAT, SUPEROPT, etc.
+    let bounded = super::effective_shader_clean(Options {
+        air_direct: true,
+        air_bounds_check: true,
+        shader_clean: full,
+        ..Default::default()
+    });
+    assert_eq!(bounded, full & !clean::JOIN);
+    assert_ne!(bounded & NEED, 0);
+    assert_ne!(bounded & clean::FLAT, 0);
+    assert_ne!(bounded & clean::SUPEROPT, 0);
+
+    // Default Apple 9/10 (bounds off) and non-Direct-AIR paths stay untouched.
+    assert_eq!(
+        super::effective_shader_clean(Options {
+            air_direct: true,
+            air_bounds_check: false,
+            shader_clean: full,
+            ..Default::default()
+        }),
+        full
+    );
+    assert_eq!(
+        super::effective_shader_clean(Options {
+            air_direct: false,
+            air_bounds_check: true,
+            shader_clean: full,
+            ..Default::default()
+        }),
+        full
+    );
+}

@@ -882,6 +882,36 @@ def marker_path_for(cache_dir: Path | None, log_root: Path) -> Path:
     return log_root / ".bench-warm-default.json"
 
 
+def resolve_effective_console(
+    explicit_console: str | None,
+    extra_env: dict[str, str],
+    profile: str,
+    repo: Path,
+) -> str:
+    """Resolve the console mode matching `run_config` precedence."""
+    valid = ("series-s", "series-x")
+    if explicit_console in valid:
+        return explicit_console
+    env_override = extra_env.get("HAYT_CONSOLE")
+    if env_override in valid:
+        return env_override
+    proc_env = os.environ.get("HAYT_CONSOLE")
+    if proc_env in valid:
+        return proc_env
+    profile_path = Path(profile)
+    if not profile_path.is_file():
+        profile_path = repo / "profiles" / f"{profile.removesuffix('.toml')}.toml"
+    if profile_path.is_file():
+        try:
+            data = tomllib.loads(profile_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+        prof_console = data.get("intent", {}).get("console") if isinstance(data, dict) else None
+        if prof_console in valid:
+            return prof_console
+    return "series-s"
+
+
 def build_warm_key(
     track_path: Path,
     console: str,
@@ -2027,7 +2057,12 @@ def main() -> int:
         default="bench-seriesx-1440p-nofg",
         help="Declarative profile under profiles/*.toml (default: bench-seriesx-1440p-nofg)",
     )
-    ap.add_argument("--console", choices=("series-s", "series-x"), default="series-x")
+    ap.add_argument(
+        "--console",
+        choices=("series-s", "series-x"),
+        default=None,
+        help="Override HAYT_CONSOLE (default: inherit from --profile)",
+    )
     ap.add_argument("--fg", choices=("0", "1"), default="0", help="HAYT_METALFX_FG (default: 0 for clean A/B)")
     ap.add_argument("--rays", choices=("0", "1", "compute"), help="Optional RAYS override")
     ap.add_argument("--cache-dir", type=Path, help="Explicit HAYT_CACHE_DIR for shader/pipeline caches")
@@ -2193,7 +2228,8 @@ def main() -> int:
     runtime = resolve_runtime(args.runtime, repo)
     extra_env: dict[str, str] = {}
     extra_env["HAYT_PROFILE"] = args.profile
-    extra_env["HAYT_CONSOLE"] = args.console
+    if args.console is not None:
+        extra_env["HAYT_CONSOLE"] = args.console
     extra_env["HAYT_METALFX_FG"] = args.fg
     extra_env["HAYT_METAL_STATS"] = "1"
     extra_env["HAYT_PREWARM"] = "0"
@@ -2213,6 +2249,8 @@ def main() -> int:
             ap.error(f"--env expects KEY=VAL, got: {item}")
         k, v = item.split("=", 1)
         extra_env[k] = v
+
+    effective_console = resolve_effective_console(args.console, extra_env, args.profile, repo)
 
     if args.clone_cache is not None and args.cache_dir is not None:
         ap.error("--clone-cache cannot be combined with --cache-dir")
@@ -2273,7 +2311,7 @@ def main() -> int:
     markers_db = load_warm_markers(marker_file)
     warm_key, _warm_key_payload = build_warm_key(
         track_path=track_path,
-        console=args.console,
+        console=effective_console,
         rays=rays_eff,
         hayt_metal4=metal4_eff,
         runtime=runtime,
@@ -2327,7 +2365,7 @@ def main() -> int:
         "repo_sha": repo_sha,
         "game": str(game),
         "runtime": runtime,
-        "console": args.console,
+        "console": effective_console,
         "total_measured_seconds": total_measured_s,
         "spawn_shot": bool((args.spawn_shot or args.spawn_shot_only) and not args.no_spawn_shot),
         "spawn_shot_only": bool(args.spawn_shot_only and not args.no_spawn_shot),
@@ -2395,7 +2433,7 @@ def main() -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
         print(
             f"[bench-mac] track={args.track} passes={len(passes)} measured={total_measured_s}s "
-            f"runtime={runtime} console={args.console} sha={repo_sha} "
+            f"runtime={runtime} console={effective_console} sha={repo_sha} "
             f"prewarm={args.prewarm} ({prewarm_reason}) warmup={args.warmup}",
             file=sys.stderr,
         )
@@ -2450,7 +2488,7 @@ def main() -> int:
         # Recompute warm key after any offline prewarm so newly populated shader dirs are seen.
         warm_key, _warm_key_payload = build_warm_key(
             track_path=track_path,
-            console=args.console,
+            console=effective_console,
             rays=rays_eff,
             hayt_metal4=metal4_eff,
             runtime=runtime,
@@ -2627,7 +2665,7 @@ def main() -> int:
         if finished and not had_error and is_warm:
             post_key, post_payload = build_warm_key(
                 track_path=track_path,
-                console=args.console,
+                console=effective_console,
                 rays=rays_eff,
                 hayt_metal4=metal4_eff,
                 runtime=runtime,

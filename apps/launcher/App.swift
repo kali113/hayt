@@ -184,6 +184,10 @@ struct Launcher: View {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
         } message: { Text("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.") }
+        .alert("Import saves?", isPresented: Binding(get: { s.pendingSaveImport != nil }, set: { if !$0 { s.pendingSaveImport = nil } })) {
+            Button("Cancel", role: .cancel) { s.pendingSaveImport = nil }
+            Button("Import") { s.confirmImportSaves() }
+        } message: { Text(s.pendingSaveImport?.preview ?? "") }
     }
 
     var sidebar: some View {
@@ -560,11 +564,21 @@ struct Launcher: View {
                         try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(s.savesFolder)
                     }
+                    Button("Import…") { s.importSavesFolder() }.disabled(s.running || !s.savesShared)
                     if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
                     Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
                 }
+                if let notice = s.savesNotice {
+                    HStack {
+                        Text(notice).font(.callout)
+                        Spacer()
+                        Button("OK") { s.savesNotice = nil }.buttonStyle(.link)
+                    }
+                    .padding(10)
+                    .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
                 Text(s.savesShared
-                     ? "Saves, in-game settings and controls for Hayt, imported from WinMac, Mast containers and Wine prefixes. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     ? "Saves, in-game settings and controls for Hayt, auto-imported once from WinMac, Mast containers and Wine prefixes. Use Import… to pull saves anytime from other launchers, older prefixes or backups—nothing in the source folder is modified, and differing copies are kept in Backups."
                      : "HAYT_DATA_DIR, HAYT_SAVES_FOLDER=0 or data_dir in hayt.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }

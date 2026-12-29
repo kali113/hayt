@@ -112,11 +112,25 @@ static u64 shown;
 static void show(CAMetalLayer *layer, id<MTLRenderPipelineState> pipe, id<MTLTexture> src) API_AVAILABLE(macos(26.0))
 {
     @autoreleasepool {
-        id<CAMetalDrawable> made = [layer nextDrawable], real = [layer nextDrawable];
-        assert(made && real);
         struct present_args a = {.texture = (u64)(uintptr_t)(__bridge void *)src, .frame = ++shown, .pq = 1};
+        HaytFGPresent *job = nil;
+        if (getenv("HAYT_TEST_DEFERRED")) {
+            BOOL drop = NO;
+            job = fg_present_acquire(layer, layer.pixelFormat, shown, YES, NO, &drop);
+            assert(job && !drop);
+        }
+        id<CAMetalDrawable> made = job ? nil : [layer nextDrawable];
+        id<CAMetalDrawable> real = job ? nil : [layer nextDrawable];
+        assert(job || (made && real));
+        id<MTLTexture> target = job ? job->picture[FG_PRESENT_REAL] : real.texture;
         pthread_mutex_lock(&submit_lock);
-        assert(present_mtl4_body_impl(&a, real, made, real.texture, NO, (MTLViewport){0, 0, W, H, 0, 1}, pipe, now_ns(), 0, 0, 0));
+        assert(present_mtl4_body_impl(&a, real, made, target, NO, (MTLViewport){0, 0, W, H, 0, 1},
+                                      pipe, now_ns(), 0, 0, 0, job, YES));
+        if (job) {
+            fg_present_producer_done(job);
+            assert(dispatch_group_wait(job->users, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+            assert(!fg_present_failed);
+        }
         assert(a.ok);
     }
 }
@@ -256,6 +270,13 @@ int main(int argc, char **argv)
         layer.pixelFormat = MTLPixelFormatBGR10A2Unorm;
         layer.drawableSize = CGSizeMake(W, H);
         layer.maximumDrawableCount = 3;
+        if (getenv("HAYT_TEST_DEFERRED")) {
+            // This layer is deliberately headless. The separate window harness
+            // validates eligibility and actual fixed-refresh presentation.
+            fg_present_surface = (struct fg_present_surface){
+                .width = W, .height = H, .format = layer.pixelFormat, .refresh_ns = 16666667, .supported = YES,
+            };
+        }
         [(id<MTL4CommandQueue>)mtl4_disp_queue addResidencySet:layer.residencySet];
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:
@@ -357,6 +378,8 @@ if grep -q 'Frame Generation active' "$tmp/log"; then
     grep -q 'FG settle active.*HUD kept still' "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
     grep -q 'FG HUD pass not found' "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
     ! grep -q 'FG scene: frames are made without the HUD' "$tmp/log"
+    HAYT_TEST_DEFERRED=1 run 1 "${1:-}"
+    grep -q 'deferred FG presenter active' "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
     HAYT_TEST_PASSES=1 run 1 "${1:-}"
     grep -q 'FG scene: frames are made without the HUD' "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 fi

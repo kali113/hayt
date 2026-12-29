@@ -1617,14 +1617,17 @@ impl Recording {
         }
         let Some(twin) = self.view_twin() else { return };
         if !twin.has_structures() {
+            twin.ensure_null_structure_slot();
+            twin.clear_structure_cache_if_empty();
             return;
         }
         let epoch = (std::ptr::from_ref(twin) as usize, crate::metal::rt::top_gen(), twin.structure_epoch());
         if self.current.heap_structures_epoch == Some(epoch) {
             return;
         }
-        twin.refresh_structures(&mut self.current.structures);
-        self.current.heap_structures_epoch = Some(epoch);
+        if let Some((refreshed_top, refreshed_ep)) = twin.refresh_structures(&mut self.current.structures) {
+            self.current.heap_structures_epoch = Some((std::ptr::from_ref(twin) as usize, refreshed_top, refreshed_ep));
+        }
     }
 
     /// The view and sampler heaps' Metal twins; with no view heap bound,

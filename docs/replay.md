@@ -1,7 +1,8 @@
 # Recording a frame and running it again
 
 For synthetic presentation and compute fixtures on macOS, see
-[Offline Metal replay](frame-replay.md). The two tools use different file formats.
+[Offline Metal replay](frame-replay.md). For compiler and pipeline creation
+workloads under Wine and Mast, see [Shader replay](shader-replay.md).
 
 Hayt can write down one frame of the D3D12 work its host layer sends
 (with the memory that work reads) in a run of a title, and run that frame

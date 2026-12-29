@@ -143,6 +143,9 @@ pub(crate) struct Lowered {
     /// True if lowering emitted a native 64-bit typed texture atomic
     /// (`air_direct` + `native_atomics`).
     pub used_native_tex_atomic64: bool,
+    /// True if lowering emitted a TBDR raster-order-group 64-bit typed texture
+    /// atomic (`air_direct` + `hair_order` + `!native_atomics`).
+    pub used_hair_order: bool,
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`).
     pub host_reads: Vec<Vec<u32>>,
@@ -1749,6 +1752,7 @@ impl<'a> Lower<'a> {
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
             used_native_tex_atomic64: self.s.used_native_tex_atomic64,
+            used_hair_order: self.s.used_hair_order,
             host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,

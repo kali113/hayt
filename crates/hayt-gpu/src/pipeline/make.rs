@@ -847,6 +847,8 @@ mod tests {
                 size: 0,
                 container: Mutex::new(Vec::new()),
                 translated: OnceLock::new(),
+                lean_cache_path: OnceLock::new(),
+                lean_dxil: Mutex::new(None),
                 spilled: OnceLock::new(),
                 options: None,
             })
@@ -873,6 +875,8 @@ mod tests {
             size: 0,
             container: Mutex::new(Vec::new()),
             translated: OnceLock::new(),
+            lean_cache_path: OnceLock::new(),
+            lean_dxil: Mutex::new(None),
             spilled: OnceLock::new(),
             options: None,
         });

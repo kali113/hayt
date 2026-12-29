@@ -255,7 +255,25 @@ impl std::hash::Hasher for KeyHasher {
 
 type KeyMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<KeyHasher>>;
 type U32Map<V> = HashMap<u32, V, std::hash::BuildHasherDefault<KeyHasher>>;
+type U32Set = std::collections::HashSet<u32, std::hash::BuildHasherDefault<KeyHasher>>;
 type PtrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+#[derive(Default)]
+struct StructureSlots {
+    by_slot: U32Map<(u64, u64)>,
+    by_va: KeyMap<U32Set>,
+    va_headers: KeyMap<u64>,
+    va_headers_top_gen: u64,
+    dirty_slots: Vec<u32>,
+}
+
+#[derive(Default)]
+struct StructureRefreshCache {
+    ready: bool,
+    top_gen: u64,
+    structure_epoch: u64,
+    kept: Vec<crate::metal::rt::Kept>,
+}
 
 struct BufferShard {
     epoch: u64,
@@ -1030,14 +1048,22 @@ pub(crate) struct MetalHeap {
     attached_count: AtomicU32,
     /// Lock-free bitset mirroring keys in `StripeState::typed_slots` so non-typed slots skip map access.
     typed_bits: Box<[AtomicU64]>,
-    /// Slots holding a dimension-11 ray-tracing acceleration structure SRV (`slot -> (title_va, last_gpu)`).
-    structure_slots: RwLock<HashMap<u32, (u64, u64)>>,
-    /// Lock-free bitset mirroring keys in `structure_slots`.
+    /// Slots holding a dimension-11 ray-tracing acceleration structure SRV,
+    /// indexed by slot and title VA for incremental epoch refreshes.
+    structure_slots: RwLock<StructureSlots>,
+    /// Lock-free bitset mirroring keys in `structure_slots.by_slot`.
     structure_bits: Box<[AtomicU64]>,
     /// Number of active RTAS SRV slots (fast-path skip when zero).
     structure_count: AtomicU32,
-    /// Bumped whenever an RTAS SRV slot is inserted or its `(title_va, last_gpu)` changes.
+    /// Bumped whenever an RTAS SRV slot needs refresh or a tracked VA disappears.
     structure_epoch: AtomicU64,
+    /// Serializes cache-miss refreshes across recording threads.
+    /// Never acquired while holding `slot_locks`, `structure_slots`, or `BUILDING`.
+    structure_refresh: Mutex<()>,
+    /// Leaf-locked snapshot of the latest refreshed `(top_gen, structure_epoch)` and `Kept` guards.
+    structure_cache: RwLock<StructureRefreshCache>,
+    /// Fast flag indicating whether `structure_cache.kept` is non-empty.
+    structure_cache_nonempty: std::sync::atomic::AtomicBool,
     /// Empty TLAS header GPU address last written to `NULL_STRUCTURE_VIEW` (0 if uninitialized).
     null_structure_gpu: AtomicU64,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
@@ -1238,10 +1264,13 @@ impl MetalHeap {
             attached_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             attached_count: AtomicU32::new(0),
             typed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            structure_slots: RwLock::new(HashMap::new()),
+            structure_slots: RwLock::new(StructureSlots::default()),
             structure_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             structure_count: AtomicU32::new(0),
             structure_epoch: AtomicU64::new(0),
+            structure_refresh: Mutex::new(()),
+            structure_cache: RwLock::new(StructureRefreshCache::default()),
+            structure_cache_nonempty: std::sync::atomic::AtomicBool::new(false),
             null_structure_gpu: AtomicU64::new(0),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             slot_mip_idents: if sampler { Box::default() } else { zeroed_slots(count as usize) },
@@ -1409,26 +1438,58 @@ impl MetalHeap {
         let idx_u = index as usize;
         let Some(word) = self.structure_bits.get(idx_u >> 6) else { return };
         let bit = 1u64 << (idx_u & 63);
+        let loc = match loc {
+            Some((0, gpu)) if gpu != 0 => None,
+            other => other,
+        };
         if loc.is_none() && (word.load(Ordering::Relaxed) & bit) == 0 {
             return;
         }
-        let mut map = self.structure_slots.write().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self.structure_slots.write().unwrap_or_else(|e| e.into_inner());
         match loc {
-            Some(state) => {
-                let prev = map.insert(index, state);
+            Some((va, gpu)) => {
+                let prev = slots.by_slot.insert(index, (va, gpu));
                 if prev.is_none() {
                     self.mark_special(idx_u);
                     word.fetch_or(bit, Ordering::Release);
                     self.structure_count.fetch_add(1, Ordering::Release);
                 }
-                if prev != Some(state) {
-                    self.structure_epoch.fetch_add(1, Ordering::Release);
+                if let Some((old_va, _)) = prev
+                    && old_va != va
+                {
+                    if let Some(set) = slots.by_va.get_mut(&old_va) {
+                        set.remove(&index);
+                        if set.is_empty() {
+                            slots.by_va.remove(&old_va);
+                            slots.va_headers.remove(&old_va);
+                            self.structure_epoch.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+                slots.by_va.entry(va).or_default().insert(index);
+                if prev != Some((va, gpu)) {
+                    let cur_top_gen = crate::metal::rt::top_gen();
+                    let already_fresh = va != 0
+                        && slots.va_headers_top_gen == cur_top_gen
+                        && slots.va_headers.get(&va) == Some(&gpu);
+                    if !already_fresh {
+                        slots.dirty_slots.push(index);
+                        self.structure_epoch.fetch_add(1, Ordering::Release);
+                    }
                 }
             }
             None => {
-                if map.remove(&index).is_some() {
+                if let Some((old_va, _)) = slots.by_slot.remove(&index) {
                     word.fetch_and(!bit, Ordering::Release);
                     self.structure_count.fetch_sub(1, Ordering::Release);
+                    if let Some(set) = slots.by_va.get_mut(&old_va) {
+                        set.remove(&index);
+                        if set.is_empty() {
+                            slots.by_va.remove(&old_va);
+                            slots.va_headers.remove(&old_va);
+                            self.structure_epoch.fetch_add(1, Ordering::Release);
+                        }
+                    }
                 }
             }
         }
@@ -1442,77 +1503,210 @@ impl MetalHeap {
         self.structure_epoch.load(Ordering::Acquire)
     }
 
-    /// Refreshes active dimension-11 RTAS SRV slots and `NULL_STRUCTURE_VIEW`
-    /// to their current Metal TLAS headers (or the empty top level). Slot
-    /// writes go through `slot_locks` and `set_slot(..., late=true)` so a
-    /// recycled slot overwritten by `write_view_in_stripe` is always ordered
-    /// after any queued RTAS `K_COPY` in `LATE`. Call only with no descriptor-
-    /// heap locks held because `rt::empty_header` may submit the one-time
-    /// empty TLAS build.
-    pub(crate) fn refresh_structures(&self, kept: &mut Vec<crate::metal::rt::Kept>) {
-        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return };
+    /// Initializes `NULL_STRUCTURE_VIEW` once with the empty TLAS header and returns it.
+    pub(crate) fn ensure_null_structure_slot(&self) -> Option<u64> {
+        let cached = self.null_structure_gpu.load(Ordering::Acquire);
+        if cached != 0 {
+            return Some(cached);
+        }
+        let empty_gpu = crate::metal::rt::empty_header()?;
         let null_slot = hayt_shader::emit::NULL_STRUCTURE_VIEW;
-        if self.null_structure_gpu.load(Ordering::Acquire) != empty_gpu {
-            if (null_slot as usize) < self.entries_count {
-                // SAFETY: inside our committed buffer half above all title slots.
-                unsafe {
-                    write_slot16(self.buf_entries.add(null_slot as usize), empty_gpu, 0);
-                }
-                self.null_structure_gpu.store(empty_gpu, Ordering::Release);
+        if self.null_structure_gpu.load(Ordering::Acquire) != empty_gpu
+            && (null_slot as usize) < self.entries_count
+        {
+            // SAFETY: inside our committed buffer half above all title slots.
+            unsafe {
+                write_slot16(self.buf_entries.add(null_slot as usize), empty_gpu, 0);
+            }
+            self.null_structure_gpu.store(empty_gpu, Ordering::Release);
+        }
+        Some(empty_gpu)
+    }
+
+    /// Drops retained `Kept` guards from `structure_cache` once no RTAS SRV slots remain.
+    pub(crate) fn clear_structure_cache_if_empty(&self) {
+        if !self.has_structures() && self.structure_cache_nonempty.load(Ordering::Relaxed) {
+            let mut cache = self.structure_cache.write().unwrap_or_else(|e| e.into_inner());
+            if !self.has_structures() {
+                cache.kept.clear();
+                cache.ready = false;
+                self.structure_cache_nonempty.store(false, Ordering::Relaxed);
             }
         }
-        let snapshot: Vec<(u32, u64, u64)> = {
-            let map = self.structure_slots.read().unwrap_or_else(|e| e.into_inner());
-            map.iter().map(|(&slot, &(va, last_gpu))| (slot, va, last_gpu)).collect()
-        };
-        if snapshot.is_empty() {
-            return;
+    }
+
+    /// Refreshes active dimension-11 RTAS SRV slots and `NULL_STRUCTURE_VIEW`
+    /// to their current Metal TLAS headers (or the empty top level). Shares the
+    /// resolved `(top_gen, structure_epoch)` snapshot and `Kept` guards across
+    /// recording threads so only one thread scans on each change. Call only with
+    /// no descriptor-heap locks held because `rt::empty_header` may submit the
+    /// one-time empty TLAS build.
+    pub(crate) fn refresh_structures(&self, kept: &mut Vec<crate::metal::rt::Kept>) -> Option<(u64, u64)> {
+        let empty_gpu = self.ensure_null_structure_slot()?;
+        if !self.has_structures() {
+            self.clear_structure_cache_if_empty();
+            return Some((crate::metal::rt::top_gen(), self.structure_epoch()));
         }
-        let mut resolved: HashMap<u64, u64> = HashMap::new();
-        let mut updates: Vec<(u32, u64, u64)> = Vec::new();
-        for (slot, title_va, last_gpu) in snapshot {
+        let cur_top = crate::metal::rt::top_gen();
+        let cur_ep = self.structure_epoch();
+        {
+            let cache = self.structure_cache.read().unwrap_or_else(|e| e.into_inner());
+            if cache.ready && cache.top_gen == cur_top && cache.structure_epoch == cur_ep {
+                kept.extend(cache.kept.iter().cloned());
+                return Some((cur_top, cur_ep));
+            }
+        }
+        let _refresh = self.structure_refresh.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_top = crate::metal::rt::top_gen();
+        let cur_ep = self.structure_epoch();
+        {
+            let cache = self.structure_cache.read().unwrap_or_else(|e| e.into_inner());
+            if cache.ready && cache.top_gen == cur_top && cache.structure_epoch == cur_ep {
+                kept.extend(cache.kept.iter().cloned());
+                return Some((cur_top, cur_ep));
+            }
+        }
+        if !self.has_structures() {
+            self.clear_structure_cache_if_empty();
+            return Some((cur_top, cur_ep));
+        }
+        let (snap_ep, top_gen, unique_vas): (u64, u64, Vec<u64>) = {
+            let slots = self.structure_slots.read().unwrap_or_else(|e| e.into_inner());
+            let ep = self.structure_epoch();
+            let tg = crate::metal::rt::top_gen();
+            let vas = slots.by_va.keys().copied().collect();
+            (ep, tg, vas)
+        };
+        let mut resolved: KeyMap<u64> = KeyMap::default();
+        resolved.reserve(unique_vas.len());
+        let mut new_kept: Vec<crate::metal::rt::Kept> = Vec::new();
+        for title_va in unique_vas {
             let desired_gpu = if title_va == 0 {
                 empty_gpu
             } else {
-                *resolved.entry(title_va).or_insert_with(|| match crate::metal::rt::top_for_heap(title_va) {
+                match crate::metal::rt::top_for_heap(title_va) {
                     Some((header, k)) => {
-                        kept.push(k);
+                        new_kept.push(k);
                         header
                     }
                     None => empty_gpu,
-                })
+                }
             };
-            if desired_gpu != last_gpu {
-                updates.push((slot, title_va, desired_gpu));
-            }
+            resolved.insert(title_va, desired_gpu);
         }
-        if updates.is_empty() {
-            return;
-        }
-        let mut grouped: std::collections::BTreeMap<usize, Vec<(u32, u64, u64)>> = std::collections::BTreeMap::new();
-        for item in updates {
-            let stripe_idx = (item.0 as usize >> 8) & (SLOT_LOCKS - 1);
-            grouped.entry(stripe_idx).or_default().push(item);
-        }
-        for (stripe_idx, items) in grouped {
-            let _stripe = self.slot_locks[stripe_idx].lock().unwrap_or_else(|e| e.into_inner());
-            let mut to_set: Vec<(u32, u64)> = Vec::new();
-            {
-                let mut map = self.structure_slots.write().unwrap_or_else(|e| e.into_inner());
-                for (slot, expected_va, desired_gpu) in items {
-                    if let Some((va, last_gpu)) = map.get_mut(&slot)
-                        && *va == expected_va
-                        && *last_gpu != desired_gpu
-                    {
-                        *last_gpu = desired_gpu;
-                        to_set.push((slot, desired_gpu));
+        let mut updates: Vec<(u32, u64, u64)> = Vec::new();
+        {
+            let mut slots = self.structure_slots.write().unwrap_or_else(|e| e.into_inner());
+            for (&va, &desired_gpu) in &resolved {
+                let va_stale = va == 0
+                    || slots.va_headers_top_gen != top_gen
+                    || slots.va_headers.get(&va) != Some(&desired_gpu);
+                if va_stale && let Some(set) = slots.by_va.get(&va) {
+                    for &slot in set {
+                        if let Some(&(s_va, last_gpu)) = slots.by_slot.get(&slot)
+                            && s_va == va
+                            && last_gpu != desired_gpu
+                        {
+                            updates.push((slot, va, desired_gpu));
+                        }
                     }
                 }
             }
-            for (slot, desired_gpu) in to_set {
-                self.set_slot(slot, Entry { gpu: desired_gpu, view: 0, metadata: 0 }, None, true, None);
+            let dirty = std::mem::take(&mut slots.dirty_slots);
+            let mut requeue_dirty = Vec::new();
+            for slot in dirty {
+                if let Some(&(va, last_gpu)) = slots.by_slot.get(&slot) {
+                    if let Some(&desired_gpu) = resolved.get(&va) {
+                        if last_gpu != desired_gpu {
+                            updates.push((slot, va, desired_gpu));
+                        }
+                    } else {
+                        requeue_dirty.push(slot);
+                    }
+                }
+            }
+            if !requeue_dirty.is_empty() {
+                slots.dirty_slots = requeue_dirty;
+                self.structure_epoch.fetch_add(1, Ordering::Release);
             }
         }
+        if !updates.is_empty() {
+            updates.sort_unstable_by_key(|&(slot, _, _)| ((slot as usize >> 8) & (SLOT_LOCKS - 1), slot));
+            updates.dedup_by_key(|u| u.0);
+            let mut pos = 0usize;
+            while pos < updates.len() {
+                let stripe_idx = (updates[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
+                let mut end = pos + 1;
+                while end < updates.len() && ((updates[end].0 as usize >> 8) & (SLOT_LOCKS - 1)) == stripe_idx {
+                    end += 1;
+                }
+                let _stripe = self.slot_locks[stripe_idx].lock().unwrap_or_else(|e| e.into_inner());
+                let mut to_set: Vec<(u32, u64)> = Vec::new();
+                {
+                    let mut slots = self.structure_slots.write().unwrap_or_else(|e| e.into_inner());
+                    for &(slot, expected_va, desired_gpu) in &updates[pos..end] {
+                        let should_set = match slots.by_slot.get_mut(&slot) {
+                            Some((va, last_gpu)) if *va == expected_va && *last_gpu != desired_gpu => {
+                                if expected_va == 0 && desired_gpu == empty_gpu {
+                                    true
+                                } else {
+                                    *last_gpu = desired_gpu;
+                                    true
+                                }
+                            }
+                            _ => false,
+                        };
+                        if should_set {
+                            if expected_va == 0 && desired_gpu == empty_gpu {
+                                slots.by_slot.remove(&slot);
+                                if let Some(word) = self.structure_bits.get((slot as usize) >> 6) {
+                                    word.fetch_and(!(1u64 << (slot & 63)), Ordering::Release);
+                                }
+                                self.structure_count.fetch_sub(1, Ordering::Release);
+                                if let Some(set) = slots.by_va.get_mut(&0) {
+                                    set.remove(&slot);
+                                    if set.is_empty() {
+                                        slots.by_va.remove(&0);
+                                        slots.va_headers.remove(&0);
+                                    }
+                                }
+                            }
+                            to_set.push((slot, desired_gpu));
+                        }
+                    }
+                }
+                for (slot, desired_gpu) in to_set {
+                    self.set_slot(slot, Entry { gpu: desired_gpu, view: 0, metadata: 0 }, None, true, None);
+                }
+                pos = end;
+            }
+        }
+        {
+            let mut slots = self.structure_slots.write().unwrap_or_else(|e| e.into_inner());
+            let slots = &mut *slots;
+            let by_va = &slots.by_va;
+            slots.va_headers.retain(|va, _| by_va.contains_key(va));
+            for (&va, &desired_gpu) in &resolved {
+                if va != 0 && slots.by_va.contains_key(&va) {
+                    slots.va_headers.insert(va, desired_gpu);
+                }
+            }
+            if slots.dirty_slots.is_empty()
+                && slots.by_va.keys().all(|&va| va == 0 || slots.va_headers.contains_key(&va))
+            {
+                slots.va_headers_top_gen = top_gen;
+            }
+        }
+        {
+            let mut cache = self.structure_cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.ready = true;
+            cache.top_gen = top_gen;
+            cache.structure_epoch = snap_ep;
+            cache.kept = new_kept;
+            self.structure_cache_nonempty.store(!cache.kept.is_empty(), Ordering::Relaxed);
+            kept.extend(cache.kept.iter().cloned());
+        }
+        Some((top_gen, snap_ep))
     }
 
     /// Read-only slice getters for grouped `list::metal::collect_tables`.
@@ -2548,7 +2742,11 @@ impl MetalHeap {
         if typed_new.is_some() || (self.typed_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
             self.set_typed_slot_in_stripe(stripe, index, typed_new, drops);
         }
-        let struct_new = meta.structure.map(|va| (va, entry.gpu));
+        let struct_new = match meta.structure {
+            Some(0) if entry.gpu != 0 && !keep => None,
+            Some(va) => Some((va, entry.gpu)),
+            None => None,
+        };
         if struct_new.is_some() || self.structure_bits.get(idx_u >> 6).is_some_and(|w| (w.load(Ordering::Relaxed) & bit) != 0) {
             self.set_structure_slot(index, struct_new);
         }
@@ -8285,6 +8483,60 @@ mod tests {
             drop(st);
         }
         assert_eq!(unsafe { heap.read_slot(slot as usize) }, tex_entry);
+    }
+
+    #[test]
+    fn rtas_zero_va_with_empty_header_is_not_tracked() {
+        let Some(heap) = MetalHeap::new(false, 16) else { return };
+        let slot = 4u32;
+        let ep0 = heap.structure_epoch();
+        heap.set_structure_slot(slot, Some((0, 0xABCD_0000)));
+        assert!(!heap.has_structures());
+        assert_eq!(heap.structure_epoch(), ep0);
+
+        // Tracking a real VA adds it; overwriting with (0, non_zero_gpu) removes it cleanly.
+        heap.set_structure_slot(slot, Some((0x2_0000_0000, 0x1111_0000)));
+        assert!(heap.has_structures());
+        heap.set_structure_slot(slot, Some((0, 0xABCD_0000)));
+        assert!(!heap.has_structures());
+    }
+
+    #[test]
+    fn rtas_va_headers_fast_path_skips_epoch_bump_and_caches_refresh() {
+        let Some(heap) = MetalHeap::new(false, 16) else { return };
+        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return };
+        let va = 0x3_0000_0000u64;
+
+        heap.set_structure_slot(1, Some((va, 0)));
+        assert!(heap.has_structures());
+        let mut kept = Vec::new();
+        let first = heap.refresh_structures(&mut kept);
+        assert!(first.is_some());
+
+        // Duplicate VA with the already-resolved header at the same top_gen must not bump structure_epoch.
+        let ep_after = heap.structure_epoch();
+        let resolved_gpu = heap
+            .structure_slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .va_headers
+            .get(&va)
+            .copied()
+            .unwrap_or(empty_gpu);
+        heap.set_structure_slot(2, Some((va, resolved_gpu)));
+        assert_eq!(heap.structure_epoch(), ep_after);
+
+        // Second refresh hits the cache cleanly.
+        let second = heap.refresh_structures(&mut kept);
+        assert_eq!(second, first);
+
+        // Removing all slots clears cache state without retaining entries.
+        heap.set_structure_slot(1, None);
+        heap.set_structure_slot(2, None);
+        assert!(!heap.has_structures());
+        heap.clear_structure_cache_if_empty();
+        assert!(!heap.structure_cache.read().unwrap_or_else(|e| e.into_inner()).ready);
+        assert!(!heap.structure_cache_nonempty.load(Ordering::Relaxed));
     }
 
     #[test]

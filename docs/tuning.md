@@ -29,7 +29,7 @@ In the launcher’s **Advanced** tab, search for `HAYT_SKIP_CPU_CHECK`, enable i
 
 The launchers press Enter on the first screens (20, 30 and 40 s in) so a start reaches the menu by itself. `HAYT_KEYS=` (empty) turns that off.
 
-Intro movies: `HAYT_SKIP_MOVIES=all` tells the game its Bink movies are not there, so it goes on without them. A list of file names picks some (`HAYT_SKIP_MOVIES=intro*.bk2,logo.bk2`; `*` is any run of letters, case is ignored). Each movie the game opens is logged once with its name (`a Bink movie opened`), so a `play-logged.sh` log shows which to list. Off by default: a game may wait for a movie it cannot open. If a start hangs at a black screen with it on, unset it.
+Intro movies: `HAYT_SKIP_MOVIES=intro` skips movies opened before the 3D world starts rendering while keeping in-game movies. `HAYT_SKIP_MOVIES=all` skips every movie, and a comma-separated list selects names (`HAYT_SKIP_MOVIES=intro*.bk2,logo.bk2`; `*` matches any run of characters, case is ignored). `HAYT_SKIP_MOVIES=log` logs movie opens without skipping. By default, hooked `Bink2Scarlett.dll` movies use fast-finish mode (open muted, report ready immediately, and jump once to the final frame) so titles that wait for playback end do not hang on a black screen; loose `.bk2`/`.bik` files still skip as not found when Bink2 is not hooked. Prefix a rule with `fast:` (for example `fast:intro`) to disable loose-file skipping, or `fail:` (for example `fail:intro`) to opt into returning `NULL` from `BinkOpen*`. Off by default.
 
 ---
 
@@ -460,7 +460,8 @@ If memory is tight or textures turn to coloured noise:
 | `HAYT_METAL_STATS` | unset | Set to `1` for five-second Rust-side `metal cpu breakdown` lines alongside `metal frame summary` (leaving `metal frame summary` unchanged): per-frame queue CPU phases (`exec`, `bitmap_ms`, `sync_ms`, `sub_ms`, `shadow_ms`, `up_full_ms`, `up_un_ms`, `resolve_ms`, `comp_ms`, `reap_ms`, `sub_wait_ms`, `present_wait_ms`) and per-window frame-time percentiles (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, `over_100ms`), plus write-watch `take_many` and placed-view cache sweep timing. Summarized by `BUCKETS=1 tools/macos/score-bench.sh` (or `--buckets`). Zero overhead when unset. |
 | `HAYT_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |
 | `HAYT_METAL_CANONICAL_SPANS` | on | Owned multi-wrap spans over physical-heap slices (`wrap_slice` constituents) are always canonicalized (with a one-time resource-alias barrier on transition) to prevent Apple Silicon L2 cache incoherency between split Metal buffers. Setting `=1` extends canonicalization to `HAYT_METAL_LAZY_RESIDENCY` 32 MiB commit-step spans (which previously showed 1-frame 64×64 black squares on water). |
-| `HAYT_METAL_LAZY_STEP_MB` | 32 (4 on a Mac of 16 GB, `HardwarePolicy` `ram-16gb`) | The size of `HAYT_METAL_LAZY_RESIDENCY` steps in MiB, a power of two up to 32. A step is wired whole from its first use, with the pages the title never wrote; on a Mac of 16 GB 4 MiB steps wired 0.6 to 0.9 GiB less while driving, elsewhere 32 MiB as before. |
+| `HAYT_METAL_LAZY_STEP_MB` | `4` | Step size in MiB (`1..=64`) used by `HAYT_METAL_LAZY_RESIDENCY` when splitting large title commits (`>=64 MiB`). Default `4` MiB across all RAM tiers and Apple GPU families 7–10; smaller steps reduce wired resident memory for sparsely touched commits. |
+| `HAYT_METAL_ALIAS_LAZY` | `0` | Splits the alias pool's physical pages into 1 MiB sections wired only on use (`HAYT_METAL_ALIAS_SHARE=1`). Measured on Apple family 10 (16 GB Series S, `~150–200 MiB` lower residency) and Apple family 9 (Series X, `~300–400 MiB` lower early/mid residency) with extra residency allocations; off by default. |
 | `HAYT_WATCH_QUIET` | on | A write announced to the write watch (DirectStorage announces each piece it streams) takes the locks of its 4 MiB stripes only where a block is guarded or another thread holds a stripe: measured 2.6 ms less lock waiting a frame, all threads together. `0`: always locked. |
 | `HAYT_SINGLE_FLIGHT_SPANS` | off | `1` deduplicates overlapping multi-wrap Metal span creation and drops `WRAPS.read()` across `wrap_writable` so streaming unmaps do not convoy behind Metal buffer wrapping. Applies to Apple families 7–10 (unmeasured on Apple family 10). |
 | `HAYT_CPU_WRITE_DRAIN` | off | `1` tracks and drains (or cancels after bounded deadlines) overlapping pending and held Metal CPU completion writes before unmapping/remapping title memory. Off by default to avoid extra waits and tracking overhead on streaming unmaps. Applies to Apple families 7–10 (unmeasured on Apple family 10). |
@@ -877,9 +878,21 @@ All switches below are shader-cache-neutral (no retranslation required).
     9/10), Direct-AIR omits redundant per-access `ptrtoint` + 2-block heap
     buffer bounds-check diamonds so large fragment shaders compile cleanly and
     fast without triggering backend CFG bloat. On Apple 7/8
-    (`HAYT_METAL_BOUNDS=1`), bounds checks stay enabled with a conservative
-    fragment basic-block guard (`> 700` blocks falls back to
-    `libmetalirconverter`).
+    (`HAYT_METAL_BOUNDS=1`), bounds checks stay enabled using a single
+    `CondBr` diamond per `rawBufferLoad` (clamping partial-straddle OOB lanes
+    to the valid first lane and selecting zero) with full Direct-AIR coverage;
+    `effective_shader_clean` also masks out `clean::JOIN` (`512`) under
+    `HAYT_METAL_BOUNDS=1` to avoid an AGX LLVM backend crash when `JOIN` and
+    `NEED` combine with per-load bounds diamonds (default `HAYT_METAL_BOUNDS=0`
+    keeps `JOIN` enabled).
+  - `HAYT_HAIR_ORDER` (`1` by default on Apple GPU families 7/8, `0` on Apple
+    9+ where hardware 64-bit texture atomics are active): replaces software
+    lock loops for pixel-local 64-bit `umax`/`umin` atomics on 2D `RG32Uint`
+    UAVs with TBDR `raster_order_group(0)` anchored at fragment `buffer(5)`
+    and `air.fence_texture_2d` before read and after write. Non-pixel-local
+    coordinates, `glc` returning atomics, compute stages, MSAA passes, and
+    layered (`SV_RenderTargetArrayIndex`) pipelines fall back cleanly to
+    software lock loops.
   - Emits standard LLVM VERSION=2 parameter attribute groups (`nounwind`,
     `convergent nounwind`, `nounwind memory(none)`,
     `nounwind memory(argmem: read)`, `convergent nounwind memory(argmem: read)`)

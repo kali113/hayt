@@ -76,6 +76,14 @@ pub(crate) struct Shader {
     spilled: OnceLock<[u8; 32]>,
     #[cfg(any(windows, target_os = "macos"))]
     translated: OnceLock<Option<Translated>>,
+    /// On-disk shader cache path for releasing/reloading `HostShader::dxil`
+    /// under `HAYT_LEAN_SHADERS`.
+    #[cfg(any(windows, target_os = "macos"))]
+    lean_cache_path: OnceLock<std::path::PathBuf>,
+    /// Translated `dxil` bytes held between translation and PSO completion
+    /// under `HAYT_LEAN_SHADERS`.
+    #[cfg(any(windows, target_os = "macos"))]
+    lean_dxil: Mutex<Option<Vec<u8>>>,
     /// How it is translated, if not as this run's settings say: the BVH
     /// builder's own forms under `HAYT_BVH_BUILDER=1` ([`builder`]).
     #[cfg(any(windows, target_os = "macos"))]
@@ -234,6 +242,10 @@ impl Shader {
             #[cfg(any(windows, target_os = "macos"))]
             translated: OnceLock::new(),
             #[cfg(any(windows, target_os = "macos"))]
+            lean_cache_path: OnceLock::new(),
+            #[cfg(any(windows, target_os = "macos"))]
+            lean_dxil: Mutex::new(None),
+            #[cfg(any(windows, target_os = "macos"))]
             options: None,
         }
     }
@@ -268,6 +280,37 @@ pub(crate) struct Translated {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+const LEAN_DXIL_CAP: usize = 64;
+#[cfg(any(windows, target_os = "macos"))]
+static LEAN_DXIL_LRU: Mutex<std::collections::VecDeque<std::sync::Weak<Shader>>> =
+    Mutex::new(std::collections::VecDeque::new());
+#[cfg(any(windows, target_os = "macos"))]
+static LEAN_RELEASED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(windows, target_os = "macos"))]
+static LEAN_RELEASED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(windows, target_os = "macos"))]
+static LEAN_RELOAD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether translated `dxil` payloads are released after PSO creation and
+/// reloaded from the on-disk shader cache only when needed again
+/// (`HAYT_LEAN_SHADERS=1` or `programs`).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn lean_programs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("HAYT_LEAN_SHADERS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "programs"));
+        if on {
+            tracing::info!(
+                "HAYT_LEAN_SHADERS: releasing translated shader dxil bytes after pipeline creation"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 impl Shader {
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
@@ -275,7 +318,7 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
-                let (done, cached) = {
+                let (mut done, cached, cache_path) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     if container.is_empty()
                         && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
@@ -285,28 +328,31 @@ impl Shader {
                     let _ = hayt_shader::emit::code_table_loads();
                     let _ = hayt_shader::emit::halves_order_sites();
                     let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
-                    let done = translate(self.stage, &container, options);
-                    note_code_table_loads(&self.hash, &done);
-                    note_halves_order(&self.hash, &done);
+                    let (done, cached, cache_path) = translate_with_path(self.stage, &container, options);
+                    note_code_table_loads(&self.hash, &(done.as_ref().map(|_| ()).map_err(|e| e.clone()), cached));
+                    note_halves_order(&self.hash, &(done.as_ref().map(|_| ()).map_err(|e| e.clone()), cached));
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
-                    let keep_link = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
+                    let keep_link = link_mesh_outputs() && done.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
                                 && hayt_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     });
-                    let keep_atomic64 = done.0.as_ref().is_ok_and(|t| {
+                    let keep_atomic64 = done.as_ref().is_ok_and(|t| {
                         hayt_shader::emit::uses_atomic64_typed(&t.host.dxil)
                     });
                     // Keep pixel and vertex containers under Direct-AIR so dual-source
                     // blend re-translation and fused geometry mesh lowering can read them.
                     let keep_air = crate::mac_switches::air_direct()
                         && (self.stage == "pixel" || self.stage == "vertex");
-                    if !keep_link && !keep_atomic64 && !keep_air && !metal::keep_glass_source(self) {
+                    // Spilled containers are already safely on disk and reload in raw_container().
+                    if self.spilled.get().is_some()
+                        || (!keep_link && !keep_atomic64 && !keep_air && !metal::keep_glass_source(self))
+                    {
                         *container = Vec::new();
                     }
-                    done
+                    (done, cached, cache_path)
                 };
                 let ms = started.elapsed().as_millis() as u64;
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
@@ -366,9 +412,98 @@ impl Shader {
                         crate::shader_replace::untranslated(&self.hash, self.stage);
                     }
                 }
+                if lean_programs()
+                    && let Ok(t) = done.as_mut()
+                    && !t.host.dxil.is_empty()
+                    && let Some(path) = cache_path
+                {
+                    let _ = self.lean_cache_path.set(path);
+                    let dxil = std::mem::take(&mut t.host.dxil);
+                    *self.lean_dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(dxil);
+                }
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// Returns the translated `dxil` bytes, borrowing directly when retained or
+    /// transparently reloading from the on-disk shader cache under
+    /// `HAYT_LEAN_SHADERS`.
+    pub(crate) fn dxil(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let t = self.translated()?;
+        if !t.host.dxil.is_empty() {
+            return Some(std::borrow::Cow::Borrowed(&t.host.dxil));
+        }
+        {
+            let guard = self.lean_dxil.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.as_deref() {
+                return Some(std::borrow::Cow::Owned(bytes.to_vec()));
+            }
+        }
+        let path = self.lean_cache_path.get()?;
+        let bytes = crate::shader_cache::read_cached_dxil(path)?;
+        let reloads = LEAN_RELOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if reloads == 1 || reloads % 50 == 0 {
+            let released = LEAN_RELEASED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+            let mb = LEAN_RELEASED_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_048_576.0;
+            tracing::info!(
+                released,
+                released_mb = format_args!("{mb:.1}"),
+                reloads,
+                "HAYT_LEAN_SHADERS stats"
+            );
+        }
+        Some(std::borrow::Cow::Owned(bytes))
+    }
+
+    /// Releases the temporary translated `dxil` buffer immediately once backed
+    /// by `lean_cache_path`.
+    fn drop_dxil_now(&self) {
+        if self.lean_cache_path.get().is_none() {
+            return;
+        }
+        let taken = self.lean_dxil.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(bytes) = taken {
+            let n = LEAN_RELEASED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let total_b = LEAN_RELEASED_BYTES.fetch_add(
+                bytes.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            ) + bytes.len() as u64;
+            if n == 1 || n % 500 == 0 {
+                let reloads = LEAN_RELOAD_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    released = n,
+                    released_mb = format_args!("{:.1}", total_b as f64 / 1_048_576.0),
+                    reloads,
+                    "HAYT_LEAN_SHADERS stats"
+                );
+            }
+        }
+    }
+
+    /// Marks `shader`'s temporary translated `dxil` buffer as recently used in
+    /// the bounded [`LEAN_DXIL_CAP`]-entry LRU, releasing the oldest evicted
+    /// entries after releasing the LRU lock.
+    pub(crate) fn release_dxil(shader: &Arc<Shader>) {
+        if shader.lean_cache_path.get().is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(shader);
+        let evicted: Vec<Arc<Shader>> = {
+            let mut lru = LEAN_DXIL_LRU.lock().unwrap_or_else(|e| e.into_inner());
+            lru.retain(|w| w.strong_count() > 0 && !std::sync::Weak::ptr_eq(w, &weak));
+            lru.push_back(weak);
+            let mut out = Vec::new();
+            while lru.len() > LEAN_DXIL_CAP {
+                if let Some(old) = lru.pop_front().and_then(|w| w.upgrade()) {
+                    out.push(old);
+                }
+            }
+            out
+        };
+        for old in evicted {
+            old.drop_dxil_now();
+        }
     }
 
     /// Returns the raw shader container bytes, reloading from `SPILL_DIR` if spilled.
@@ -410,6 +545,8 @@ impl Shader {
             container: Mutex::new(raw),
             spilled: OnceLock::new(),
             translated: OnceLock::new(),
+            lean_cache_path: OnceLock::new(),
+            lean_dxil: Mutex::new(None),
             options: Some(options),
         };
         let _ = replaced.translated.set(Some(tr));
@@ -424,7 +561,7 @@ impl Shader {
 #[cfg(any(windows, target_os = "macos"))]
 fn note_code_table_loads(
     hash: &impl std::fmt::Display,
-    done: &(Result<Translated, String>, bool),
+    done: &(Result<(), String>, bool),
 ) {
     let loads = hayt_shader::emit::code_table_loads();
     if loads > 0 {
@@ -447,7 +584,7 @@ fn note_code_table_loads(
 /// `unordered`: loads in divergent code no barrier can order. Addresses are
 /// not looked at, so it is an upper bound on the programs that race.
 #[cfg(any(windows, target_os = "macos"))]
-fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
+fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<(), String>, bool)) {
     if let Some([barriers, unordered]) = hayt_shader::emit::halves_order_sites() {
         tracing::info!(
             hash = %hash,
@@ -585,6 +722,21 @@ fn ray_clean_options(_stage: &str, _container: &[u8]) -> Option<hayt_shader::emi
     None
 }
 
+/// The translation, whether it came from the cache, and its cache path when
+/// backed by the on-disk shader cache.
+#[cfg(any(windows, target_os = "macos"))]
+fn translate_with_path(
+    stage: &str,
+    container: &[u8],
+    options: Option<hayt_shader::emit::Options>,
+) -> (Result<Translated, String>, bool, Option<std::path::PathBuf>) {
+    let opts = options
+        .or_else(|| ray_clean_options(stage, container))
+        .unwrap_or_else(crate::shader_cache::runtime_options);
+    let (host, cached, path) = crate::shader_cache::host_shader_with_path(container, opts);
+    (host.and_then(|host| with_resources(container, host)), cached, path)
+}
+
 /// The translation, and whether it came from the cache.
 #[cfg(any(windows, target_os = "macos"))]
 fn translate(
@@ -592,11 +744,8 @@ fn translate(
     container: &[u8],
     options: Option<hayt_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options.or_else(|| ray_clean_options(stage, container)) {
-        Some(options) => crate::shader_cache::host_shader_with(container, options),
-        None => crate::shader_cache::host_shader(container),
-    };
-    (host.and_then(|host| with_resources(container, host)), cached)
+    let (res, cached, _) = translate_with_path(stage, container, options);
+    (res, cached)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -780,6 +929,8 @@ impl Shader {
             container: Mutex::new(Vec::new()),
             spilled: OnceLock::new(),
             translated: cell,
+            lean_cache_path: OnceLock::new(),
+            lean_dxil: Mutex::new(None),
             options: self.options,
         })
     }
@@ -2033,6 +2184,70 @@ mod tests {
         assert!(s.translated().is_none());
         assert!(s.container.lock().unwrap().is_empty());
         assert_eq!(s.size, 3);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn lean_dxil_releases_and_reloads_from_cache() {
+        let dir = std::env::temp_dir().join(format!("hayt-lean-dxil-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("shader.bin");
+        let payload = b"DXBC-test-payload-1234".to_vec();
+        // Minimal valid VSH2 entry: magic + stage(0) + dxil_len + dxil.
+        let mut entry = b"VSH2".to_vec();
+        entry.extend(0u32.to_le_bytes());
+        entry.extend((payload.len() as u32).to_le_bytes());
+        entry.extend(&payload);
+        std::fs::write(&path, &entry).unwrap();
+
+        let make_shader = || {
+            let s = Arc::new(Shader::new("pixel", b"raw"));
+            let host = hayt_shader::emit::HostShader {
+                stage: hayt_shader::HwStage::Ps,
+                dxil: Vec::new(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_srv_bytes: Vec::new(),
+                memory: false,
+                memory_writes: false,
+                view_addresses: false,
+                heap: false,
+                heap_writes: false,
+                view_marks: false,
+                host_reads: std::sync::Arc::default(),
+            };
+            let _ = s.translated.set(Some(Translated {
+                host,
+                used: Vec::new(),
+                format: false,
+            }));
+            let _ = s.lean_cache_path.set(path.clone());
+            *s.lean_dxil.lock().unwrap() = Some(payload.clone());
+            s
+        };
+
+        // Direct drop clears in-memory buffer and reloads identical bytes from cache.
+        let direct = make_shader();
+        assert_eq!(direct.dxil().as_deref(), Some(payload.as_slice()));
+        direct.drop_dxil_now();
+        assert!(direct.lean_dxil.lock().unwrap().is_none());
+        assert_eq!(direct.dxil().as_deref(), Some(payload.as_slice()));
+
+        // Bounded LRU keeps the newest LEAN_DXIL_CAP shaders and evicts the oldest.
+        let shaders: Vec<Arc<Shader>> = (0..=LEAN_DXIL_CAP).map(|_| make_shader()).collect();
+        for s in &shaders {
+            Shader::release_dxil(s);
+        }
+        assert!(shaders[0].lean_dxil.lock().unwrap().is_none());
+        assert_eq!(shaders[0].dxil().as_deref(), Some(payload.as_slice()));
+        for s in &shaders[1..] {
+            assert!(s.lean_dxil.lock().unwrap().is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The stream layout the title builds: root

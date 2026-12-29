@@ -352,6 +352,9 @@ pub(crate) struct Shader {
     /// (`air_direct` + `native_atomics`), so `emit_with` can re-lower with
     /// locked spinloops if Direct-AIR declines the shader.
     pub used_native_tex_atomic64: bool,
+    /// Set when lowering emitted a TBDR raster-order-group 64-bit typed texture
+    /// atomic (`air_direct` + `hair_order` + `!native_atomics`).
+    pub used_hair_order: bool,
 }
 
 impl Shader {
@@ -424,6 +427,7 @@ impl Shader {
             typed_fuse: TYPED_FUSE.with(std::cell::Cell::get),
             join_reads: JOIN_READS.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
+            used_hair_order: false,
         }
     }
 
@@ -1339,6 +1343,7 @@ impl Shader {
                     threads: self.threads,
                     early_depth: (self.flags & flags::EARLY_DEPTH_STENCIL) != 0,
                     dual_source,
+                    hair_order: self.used_hair_order,
                 };
                 super::air::emit_graphics_hair(&self.m, &spec, &slots, air_bounds_check)
             }

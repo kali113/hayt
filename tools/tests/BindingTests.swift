@@ -56,6 +56,19 @@ struct BindingTests {
         precondition(reset.customized.isEmpty && reset.values["pad_b"] == "NONE" && reset.values["jump"] == "B")
         precondition(reset.original == "sensitivity = 2\n; jump = X\n; look_behind = n\npad_b = none\n; aim_key = mouse2\n")
         precondition(!SavesFolder.used(by: ["HAYT_DATA_DIR": "Z:\\saves"], root: root))
+        let isoEnv = ["HOME": prefix.path, "HAYT_SUPPORT_DIR": prefix.path]
+        let pathRes = SavesFolder.runCapture(root: root, ["path"], environment: isoEnv)
+        precondition(pathRes.ok && pathRes.message == prefix.appendingPathComponent("Saves").path, "unexpected pathRes: \(pathRes)")
+        let importSrc = prefix.appendingPathComponent("ExtSaves/7952987A/saves/0009/slot1")
+        try FileManager.default.createDirectory(at: importSrc, withIntermediateDirectories: true)
+        try "hello".write(to: importSrc.appendingPathComponent("0"), atomically: true, encoding: .utf8)
+        let previewRes = SavesFolder.runCapture(root: root, ["import", "--preview", prefix.appendingPathComponent("ExtSaves").path], environment: isoEnv)
+        precondition(previewRes.ok && previewRes.message.contains("7952987A"), "unexpected previewRes: \(previewRes)")
+        precondition(!FileManager.default.fileExists(atPath: prefix.appendingPathComponent("Saves/7952987A").path), "preview must be read-only")
+        let importRes = SavesFolder.runCapture(root: root, ["import", prefix.appendingPathComponent("ExtSaves").path], environment: isoEnv)
+        precondition(importRes.ok && importRes.message.contains("Imported saves"), "unexpected importRes: \(importRes)")
+        let badRes = SavesFolder.runCapture(root: root, ["import", prefix.appendingPathComponent("missing-dir").path], environment: isoEnv)
+        precondition(!badRes.ok && !badRes.message.isEmpty, "expected import failure on missing dir")
         print("Binding editor tests passed")
     }
 }

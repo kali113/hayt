@@ -25,14 +25,16 @@ struct window_display_args {
 };
 _Static_assert(sizeof(struct display_screen) == 184 && sizeof(struct window_display_args) == 10 * 8 + 8 * 184,
                "window_display_args");
-static _Atomic int disp_seen, disp_native, disp_capable, disp_observing, disp_watching;
+static _Atomic int disp_seen, disp_native, disp_capable, disp_watching;
 static _Atomic u64 disp_busy_until, disp_epoch;
 static _Atomic int refit_now;
 static int disp_bars_set, disp_bars_wanted;
 static NSApplicationPresentationOptions disp_bars_prev;
 static __weak NSWindow *disp_window;
+static __weak NSWindow *disp_observed_window;
+static NSMutableArray *disp_window_observers; // Main thread only.
 
-static NSWindow *disp_window_for_layer_main(void)
+static NSWindow *disp_owned_window_main(void)
 {
     if (metal_view) {
         NSView *v = (__bridge NSView *)metal_view;
@@ -48,7 +50,12 @@ static NSWindow *disp_window_for_layer_main(void)
             cur = cur.superlayer;
         }
     }
-    return disp_window ?: NSApp.mainWindow ?: NSApp.keyWindow;
+    return nil;
+}
+
+static NSWindow *disp_window_for_layer_main(void)
+{
+    return disp_owned_window_main() ?: disp_window ?: NSApp.mainWindow ?: NSApp.keyWindow;
 }
 
 static void disp_look_main(NSWindow *w)
@@ -74,14 +81,27 @@ static void disp_bars_main(int hide, NSWindow *w);
 // A transition counts as running until AppKit says it ended, or 4 s at most (a refused one sends no notification).
 static void disp_busy_main(int on)
 {
-    atomic_store(&disp_busy_until, on ? now_ns() + 4000000000ull : 0);
+    fg_present_invalidate_surface();
+    const u64 timeout = 4 * NSEC_PER_SEC;
+    u64 until = on ? now_ns() + timeout : 0;
+    atomic_store(&disp_busy_until, until);
+    if (on) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeout), dispatch_get_main_queue(), ^{
+            // A refused transition may never send the corresponding end notification.
+            if (atomic_load(&disp_busy_until) == until) atomic_store(&refit_now, 1);
+        });
+    }
 }
 
 static void disp_observe_main(NSWindow *w)
 {
-    if (!w || atomic_exchange(&disp_observing, 1)) return;
-    __weak NSWindow *weak = w;
+    if (!w || w == disp_observed_window) return;
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    for (id observer in disp_window_observers) [nc removeObserver:observer];
+    disp_window_observers = [NSMutableArray new];
+    disp_observed_window = w;
+    disp_busy_main(0);
+    __weak NSWindow *weak = w;
     NSOperationQueue *main = NSOperationQueue.mainQueue;
     void (^start)(NSNotification *) = ^(__unused NSNotification *n) { disp_busy_main(1); };
     void (^end)(NSNotification *) = ^(__unused NSNotification *n) {
@@ -91,16 +111,39 @@ static void disp_observe_main(NSWindow *w)
         fprintf(stderr, "hayt_metal: display: full screen %s\n", atomic_load(&disp_native) ? "entered" : "left");
     };
     void (^moved)(NSNotification *) = ^(__unused NSNotification *n) {
+        fg_present_invalidate_surface();
         disp_look_main(weak);
         atomic_store(&refit_now, 1);
     };
-    [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:w queue:main usingBlock:start];
-    [nc addObserverForName:NSWindowWillExitFullScreenNotification object:w queue:main usingBlock:start];
-    [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:w queue:main usingBlock:end];
-    [nc addObserverForName:NSWindowDidExitFullScreenNotification object:w queue:main usingBlock:end];
-    [nc addObserverForName:NSWindowDidResizeNotification object:w queue:main usingBlock:moved];
-    [nc addObserverForName:NSWindowDidChangeScreenNotification object:w queue:main usingBlock:moved];
-    [nc addObserverForName:NSWindowDidChangeBackingPropertiesNotification object:w queue:main usingBlock:moved];
+    void (^closed)(NSNotification *) = ^(__unused NSNotification *n) {
+        fg_present_invalidate_surface();
+        fg_present_stop(NO);
+    };
+    [@{
+        NSWindowWillEnterFullScreenNotification: start,
+        NSWindowWillExitFullScreenNotification: start,
+        NSWindowDidEnterFullScreenNotification: end,
+        NSWindowDidExitFullScreenNotification: end,
+        NSWindowWillCloseNotification: closed,
+        NSWindowDidResizeNotification: moved,
+        NSWindowDidChangeScreenNotification: moved,
+        NSWindowDidChangeBackingPropertiesNotification: moved,
+        NSWindowDidChangeOcclusionStateNotification: moved,
+        NSWindowDidResignKeyNotification: moved,
+        NSWindowDidBecomeKeyNotification: moved,
+        NSWindowDidMiniaturizeNotification: moved,
+        NSWindowDidDeminiaturizeNotification: moved,
+    } enumerateKeysAndObjectsUsingBlock:^(NSNotificationName name, void (^handler)(NSNotification *), BOOL *stop) {
+        [disp_window_observers addObject:[nc addObserverForName:name object:w queue:main usingBlock:handler]];
+    }];
+}
+
+static void disp_presenter_surface_main(void)
+{
+    NSWindow *window = disp_owned_window_main();
+    if (window) disp_observe_main(window);
+    fg_present_update_surface(layer, window,
+                              now_ns() < atomic_load(&disp_busy_until));
 }
 
 #include "display-watch.h"

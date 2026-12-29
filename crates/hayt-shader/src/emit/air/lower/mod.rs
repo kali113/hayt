@@ -47,6 +47,7 @@ pub(super) struct StageUsage {
     pub top_ab: bool,
     pub res_heap: bool,
     pub smp_heap: bool,
+    pub rog_anchor: bool,
 }
 
 impl StageUsage {
@@ -121,6 +122,7 @@ pub(super) struct LowerCtx<'a> {
     pub(super) fast_math: u64,
     pub(super) bounds_check: bool,
     pub(super) entry_ab: usize,
+    pub(super) cur_dx_bb: usize,
 
     // Per-function hoisted base pointers & descriptor/constant caches
     pub(super) top_ab_i8: Option<AirV>,
@@ -460,14 +462,45 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// Emits `ptr_ok && off64 < (off64 + bytes) && (off64 + bytes) <= sz` (u64).
-    pub(super) fn emit_buf_in_bounds(&mut self, ab: usize, off64: AirV, bytes: i64, sz: AirV, ptr_ok: AirV) -> AirV {
+    /// Computes `base64 + delta` (u64 byte offset), folding constant bases and skipping `+ 0`.
+    pub(super) fn emit_buf_offset(&mut self, ab: usize, base64: AirV, delta: i64) -> AirV {
+        if delta == 0 {
+            return base64;
+        }
+        if let Some(c) = self.air.const_int(base64)
+            && let Some(sum) = (c as u64).checked_add(delta as u64)
+        {
+            return self.air.c_i64(sum as i64);
+        }
+        let ck = self.air.c_i64(delta);
+        self.air.emit(ab, self.i64_ty, AirOp::Bin { op: BinOp::Add, a: base64, b: ck, fast_math: 0 })
+    }
+
+    /// Emits `off64 < (off64 + bytes) && (off64 + bytes) <= sz` (u64), folding constant offsets.
+    pub(super) fn emit_buf_range_ok(&mut self, ab: usize, off64: AirV, bytes: i64, sz: AirV) -> AirV {
+        if let Some(c) = self.air.const_int(off64) {
+            return match (c as u64).checked_add(bytes as u64) {
+                Some(end_u64) => {
+                    let end = self.air.c_i64(end_u64 as i64);
+                    self.air.emit(ab, self.i1_ty, AirOp::Cmp { pred: 37, a: end, b: sz }) // ICMP_ULE
+                }
+                None => self.air.c_i1(false),
+            };
+        }
         let cb = self.air.c_i64(bytes);
         let end = self.air.emit(ab, self.i64_ty, AirOp::Bin { op: BinOp::Add, a: off64, b: cb, fast_math: 0 });
         let no_wrap = self.air.emit(ab, self.i1_ty, AirOp::Cmp { pred: 36, a: off64, b: end }); // ICMP_ULT
         let in_rng = self.air.emit(ab, self.i1_ty, AirOp::Cmp { pred: 37, a: end, b: sz }); // ICMP_ULE
-        let c1 = self.air.emit(ab, self.i1_ty, AirOp::Bin { op: BinOp::And, a: no_wrap, b: in_rng, fast_math: 0 });
-        self.air.emit(ab, self.i1_ty, AirOp::Bin { op: BinOp::And, a: ptr_ok, b: c1, fast_math: 0 })
+        self.air.emit(ab, self.i1_ty, AirOp::Bin { op: BinOp::And, a: no_wrap, b: in_rng, fast_math: 0 })
+    }
+
+    /// Emits `ptr_ok && off64 < (off64 + bytes) && (off64 + bytes) <= sz` (u64).
+    pub(super) fn emit_buf_in_bounds(&mut self, ab: usize, off64: AirV, bytes: i64, sz: AirV, ptr_ok: AirV) -> AirV {
+        let range_ok = self.emit_buf_range_ok(ab, off64, bytes, sz);
+        if self.air.const_int(range_ok) == Some(0) {
+            return range_ok;
+        }
+        self.air.emit(ab, self.i1_ty, AirOp::Bin { op: BinOp::And, a: ptr_ok, b: range_ok, fast_math: 0 })
     }
 }
 
@@ -591,6 +624,9 @@ fn lower_module_impl(
                         }
                     }
                     n if n.starts_with("dx.op.deriv") => usage.quad = true,
+                    "dx.op.atomicBinOp.i64" if gfx_spec.is_some_and(|s| s.stage == StageKind::Fragment && s.hair_order) => {
+                        usage.rog_anchor = true;
+                    }
                     _ => {}
                 }
             }
@@ -778,6 +814,7 @@ fn lower_module_impl(
         fast_math,
         bounds_check,
         entry_ab,
+        cur_dx_bb: 0,
         top_ab_i8: None,
         res_heap_i8: None,
         tex_heap_i8: None,
@@ -908,6 +945,7 @@ fn lower_module_impl(
 
     // Main instruction lowering pass.
     for &dx_bi in &plan.layout {
+        ctx.cur_dx_bb = dx_bi;
         let orig_ab = bb_map[dx_bi]?;
         let mut ab = orig_ab;
         for &ii in &dx_blocks[dx_bi].body {
@@ -997,11 +1035,6 @@ fn lower_module_impl(
         if ctx.gfx.as_ref().is_some_and(|g| !g.mesh_pending.is_empty()) {
             // Incomplete mesh vertex output write (e.g. partial branch store); fall back safely.
             super::set_why("mesh_incomplete_vout");
-            return None;
-        }
-        if bounds_check && spec.stage == StageKind::Fragment && ctx.air.blocks.len() > 700 {
-            // Protect Apple 7/8 (`HAYT_METAL_BOUNDS=1`) from MTLCompilerService diamond-CFG crashes.
-            super::set_why("frag_blocks_gt_700");
             return None;
         }
         let extra_json = ctx.gfx.as_ref().map_or_else(String::new, |g| g.extra_json.clone());
@@ -1681,18 +1714,32 @@ pub(super) fn lower_one_inst(
                                 };
                                 let dxil_al = args.get(5).and_then(|&v| ctx.const_u32(v)).filter(|&a| a.is_power_of_two());
                                 let base_al = dxil_al.map_or(elem_align, |a| a.trailing_zeros().min(4) as u8);
-                                let idx = ctx.val_of(*args.get(2)?)?;
-                                let idx64 = ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: idx });
+                                let idx64 = match ctx.const_u32(*args.get(2)?) {
+                                    Some(c) => ctx.air.c_i64(i64::from(c)),
+                                    None => {
+                                        let idx = ctx.val_of(*args.get(2)?)?;
+                                        ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: idx })
+                                    }
+                                };
                                 let base64 = if ctx.is_undef(*args.get(3)?) {
                                     idx64
                                 } else if let Handle::Heap { kind: 12, stride, .. } = h
                                     && stride > 0
                                 {
-                                    let eo = ctx.val_of(*args.get(3)?)?;
-                                    let eo64 = ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: eo });
-                                    let st64 = ctx.air.c_i64(i64::from(stride));
-                                    let mul = ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Mul, a: idx64, b: st64, fast_math: 0 });
-                                    ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: mul, b: eo64, fast_math: 0 })
+                                    if let (Some(idx_c), Some(eo_c)) = (ctx.const_u32(*args.get(2)?), ctx.const_u32(*args.get(3)?)) {
+                                        ctx.air.c_i64((u64::from(idx_c) * u64::from(stride) + u64::from(eo_c)) as i64)
+                                    } else {
+                                        let eo64 = match ctx.const_u32(*args.get(3)?) {
+                                            Some(c) => ctx.air.c_i64(i64::from(c)),
+                                            None => {
+                                                let eo = ctx.val_of(*args.get(3)?)?;
+                                                ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: eo })
+                                            }
+                                        };
+                                        let st64 = ctx.air.c_i64(i64::from(stride));
+                                        let mul = ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Mul, a: idx64, b: st64, fast_math: 0 });
+                                        ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: mul, b: eo64, fast_math: 0 })
+                                    }
                                 } else {
                                     super::set_why(format!("rawbuf_load_eo:{h:?}"));
                                     return None;
@@ -1700,18 +1747,80 @@ pub(super) fn lower_one_inst(
                                 let mask = ctx.const_u32(*args.get(4)?)? as u8;
                                 let (ptr_b, buf_bounds) = ctx.resolve_buf_ptr(h)?;
                                 let mut fields = Vec::with_capacity(5);
-                                if buf_bounds.is_none()
-                                    && let Some((start, count)) = contiguous_mask_run(mask)
+                                if let Some((sz, ptr_ok)) = buf_bounds {
+                                    // Emit a single CondBr diamond per rawBufferLoad; higher active lanes
+                                    // clamp OOB offsets back to the proven-valid first_off and select zero.
+                                    if let Some(first_k) = (0..4usize).find(|&k| (mask & (1 << k)) != 0) {
+                                        let first_off = ctx.emit_buf_offset(ab, base64, (first_k as i64) * elem_bytes);
+                                        let first_al = if first_k == 0 {
+                                            base_al
+                                        } else {
+                                            base_al.min(((first_k as u32) * (elem_bytes as u32)).trailing_zeros() as u8)
+                                        };
+                                        let cond = ctx.emit_buf_in_bounds(ab, first_off, elem_bytes, sz, ptr_ok);
+                                        let ok_ab = ctx.air.add_block_after(ab);
+                                        let cont_ab = ctx.air.add_block_after(ab);
+                                        ctx.air.terminate(ab, AirTerm::CondBr(cond, ok_ab, cont_ab));
+                                        let zero = match n {
+                                            "dx.op.rawBufferLoad.f32" => ctx.air.c_f32(0),
+                                            "dx.op.rawBufferLoad.f16" => ctx.air.c_f16(0),
+                                            "dx.op.rawBufferLoad.i64" => ctx.air.c_i64(0),
+                                            "dx.op.rawBufferLoad.i16" => ctx.air.c_i16(0),
+                                            _ => ctx.air.c_i32(0),
+                                        };
+                                        let mut ok_vals: [Option<AirV>; 4] = [None; 4];
+                                        for k in 0..4usize {
+                                            if (mask & (1 << k)) == 0 {
+                                                continue;
+                                            }
+                                            if k == first_k {
+                                                let p_i8 = if ctx.air.const_int(first_off) == Some(0) {
+                                                    ptr_b
+                                                } else {
+                                                    ctx.air.emit(ok_ab, ctx.i8_p1, AirOp::Gep { inbounds: false, pointee: ctx.i8_ty, ptr: ptr_b, indices: vec![first_off] })
+                                                };
+                                                let p_el = ctx.air.emit(ok_ab, elem_p1, AirOp::Cast { op: CastOp::Bitcast, v: p_i8 });
+                                                let loaded = ctx.air.emit(ok_ab, elem_ty, AirOp::Load { ptr: p_el, align_log2: first_al, volatile: false });
+                                                ok_vals[k] = Some(loaded);
+                                            } else {
+                                                let off_k = ctx.emit_buf_offset(ok_ab, base64, (k as i64) * elem_bytes);
+                                                let lane_al = base_al
+                                                    .min(((k as u32) * (elem_bytes as u32)).trailing_zeros() as u8)
+                                                    .min(first_al);
+                                                let ok_k = ctx.emit_buf_range_ok(ok_ab, off_k, elem_bytes, sz);
+                                                let val = if ctx.air.const_int(ok_k) == Some(0) {
+                                                    zero
+                                                } else {
+                                                    let safe_off_k = ctx.air.emit(ok_ab, ctx.i64_ty, AirOp::Select { cond: ok_k, t: off_k, f: first_off });
+                                                    let p_i8 = ctx.air.emit(ok_ab, ctx.i8_p1, AirOp::Gep { inbounds: false, pointee: ctx.i8_ty, ptr: ptr_b, indices: vec![safe_off_k] });
+                                                    let p_el = ctx.air.emit(ok_ab, elem_p1, AirOp::Cast { op: CastOp::Bitcast, v: p_i8 });
+                                                    let loaded = ctx.air.emit(ok_ab, elem_ty, AirOp::Load { ptr: p_el, align_log2: lane_al, volatile: false });
+                                                    ctx.air.emit(ok_ab, elem_ty, AirOp::Select { cond: ok_k, t: loaded, f: zero })
+                                                };
+                                                ok_vals[k] = Some(val);
+                                            }
+                                        }
+                                        ctx.air.terminate(ok_ab, AirTerm::Br(cont_ab));
+                                        for slot in ok_vals {
+                                            if let Some(val) = slot {
+                                                let phi = ctx.air.emit(cont_ab, elem_ty, AirOp::Phi(vec![(val, ok_ab), (zero, ab)]));
+                                                fields.push(phi);
+                                            } else {
+                                                fields.push(ctx.air.c_undef(elem_ty));
+                                            }
+                                        }
+                                        ab = cont_ab;
+                                    } else {
+                                        for _ in 0..4usize {
+                                            fields.push(ctx.air.c_undef(elem_ty));
+                                        }
+                                    }
+                                } else if let Some((start, count)) = contiguous_mask_run(mask)
                                     && (count as i64) * elem_bytes <= 16
                                 {
                                     let vec_ty = ctx.air.vec(count as u32, elem_ty);
                                     let vec_p1 = ctx.air.ptr(vec_ty, 1);
-                                    let off = if start == 0 {
-                                        base64
-                                    } else {
-                                        let ck = ctx.air.c_i64((start as i64) * elem_bytes);
-                                        ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: base64, b: ck, fast_math: 0 })
-                                    };
+                                    let off = ctx.emit_buf_offset(ab, base64, (start as i64) * elem_bytes);
                                     let vec_al = if start == 0 {
                                         base_al
                                     } else {
@@ -1738,50 +1847,19 @@ pub(super) fn lower_one_inst(
                                             fields.push(ctx.air.c_undef(elem_ty));
                                             continue;
                                         }
-                                        let off = if k == 0 {
-                                            base64
-                                        } else {
-                                            let ck = ctx.air.c_i64((k as i64) * elem_bytes);
-                                            ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: base64, b: ck, fast_math: 0 })
-                                        };
+                                        let off = ctx.emit_buf_offset(ab, base64, (k as i64) * elem_bytes);
                                         let lane_al = if k == 0 {
                                             base_al
                                         } else {
                                             base_al.min(((k as u32) * (elem_bytes as u32)).trailing_zeros() as u8)
                                         };
-                                        let val = if let Some((sz, ptr_ok)) = buf_bounds {
-                                            let cond = ctx.emit_buf_in_bounds(ab, off, elem_bytes, sz, ptr_ok);
-                                            let ok_ab = ctx.air.add_block_after(ab);
-                                            let cont_ab = ctx.air.add_block_after(ab);
-                                            ctx.air.terminate(ab, AirTerm::CondBr(cond, ok_ab, cont_ab));
-                                            let p_i8 = if ctx.air.const_int(off) == Some(0) {
-                                                ptr_b
-                                            } else {
-                                                ctx.air.emit(ok_ab, ctx.i8_p1, AirOp::Gep { inbounds: false, pointee: ctx.i8_ty, ptr: ptr_b, indices: vec![off] })
-                                            };
-                                            let p_el = ctx.air.emit(ok_ab, elem_p1, AirOp::Cast { op: CastOp::Bitcast, v: p_i8 });
-                                            let loaded = ctx.air.emit(ok_ab, elem_ty, AirOp::Load { ptr: p_el, align_log2: lane_al, volatile: false });
-                                            ctx.air.terminate(ok_ab, AirTerm::Br(cont_ab));
-                                            let zero = match n {
-                                                "dx.op.rawBufferLoad.f32" => ctx.air.c_f32(0),
-                                                "dx.op.rawBufferLoad.f16" => ctx.air.c_f16(0),
-                                                "dx.op.rawBufferLoad.i64" => ctx.air.c_i64(0),
-                                                "dx.op.rawBufferLoad.i16" => ctx.air.c_i16(0),
-                                                _ => ctx.air.c_i32(0),
-                                            };
-                                            let phi = ctx.air.emit(cont_ab, elem_ty, AirOp::Phi(vec![(loaded, ok_ab), (zero, ab)]));
-                                            ab = cont_ab;
-                                            phi
+                                        let p_i8 = if ctx.air.const_int(off) == Some(0) {
+                                            ptr_b
                                         } else {
-                                            let p_i8 = if ctx.air.const_int(off) == Some(0) {
-                                                ptr_b
-                                            } else {
-                                                ctx.air.emit(ab, ctx.i8_p1, AirOp::Gep { inbounds: false, pointee: ctx.i8_ty, ptr: ptr_b, indices: vec![off] })
-                                            };
-                                            let p_el = ctx.air.emit(ab, elem_p1, AirOp::Cast { op: CastOp::Bitcast, v: p_i8 });
-                                            ctx.air.emit(ab, elem_ty, AirOp::Load { ptr: p_el, align_log2: lane_al, volatile: false })
+                                            ctx.air.emit(ab, ctx.i8_p1, AirOp::Gep { inbounds: false, pointee: ctx.i8_ty, ptr: ptr_b, indices: vec![off] })
                                         };
-                                        fields.push(val);
+                                        let p_el = ctx.air.emit(ab, elem_p1, AirOp::Cast { op: CastOp::Bitcast, v: p_i8 });
+                                        fields.push(ctx.air.emit(ab, elem_ty, AirOp::Load { ptr: p_el, align_log2: lane_al, volatile: false }));
                                     }
                                 }
                                 fields.push(ctx.air.c_i32(0));
@@ -1806,18 +1884,32 @@ pub(super) fn lower_one_inst(
                                 };
                                 let dxil_al = args.get(9).and_then(|&v| ctx.const_u32(v)).filter(|&a| a.is_power_of_two());
                                 let base_al = dxil_al.map_or(elem_align, |a| a.trailing_zeros().min(4) as u8);
-                                let idx = ctx.val_of(*args.get(2)?)?;
-                                let idx64 = ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: idx });
+                                let idx64 = match ctx.const_u32(*args.get(2)?) {
+                                    Some(c) => ctx.air.c_i64(i64::from(c)),
+                                    None => {
+                                        let idx = ctx.val_of(*args.get(2)?)?;
+                                        ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: idx })
+                                    }
+                                };
                                 let base64 = if ctx.is_undef(*args.get(3)?) {
                                     idx64
                                 } else if let Handle::Heap { kind: 12, stride, .. } = h
                                     && stride > 0
                                 {
-                                    let eo = ctx.val_of(*args.get(3)?)?;
-                                    let eo64 = ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: eo });
-                                    let st64 = ctx.air.c_i64(i64::from(stride));
-                                    let mul = ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Mul, a: idx64, b: st64, fast_math: 0 });
-                                    ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: mul, b: eo64, fast_math: 0 })
+                                    if let (Some(idx_c), Some(eo_c)) = (ctx.const_u32(*args.get(2)?), ctx.const_u32(*args.get(3)?)) {
+                                        ctx.air.c_i64((u64::from(idx_c) * u64::from(stride) + u64::from(eo_c)) as i64)
+                                    } else {
+                                        let eo64 = match ctx.const_u32(*args.get(3)?) {
+                                            Some(c) => ctx.air.c_i64(i64::from(c)),
+                                            None => {
+                                                let eo = ctx.val_of(*args.get(3)?)?;
+                                                ctx.air.emit(ab, ctx.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: eo })
+                                            }
+                                        };
+                                        let st64 = ctx.air.c_i64(i64::from(stride));
+                                        let mul = ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Mul, a: idx64, b: st64, fast_math: 0 });
+                                        ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: mul, b: eo64, fast_math: 0 })
+                                    }
                                 } else {
                                     super::set_why(format!("rawbuf_load_eo:{h:?}"));
                                     return None;
@@ -1836,12 +1928,7 @@ pub(super) fn lower_one_inst(
                                         let lane = ctx.air.c_i32(j as i32);
                                         vec_v = ctx.air.emit(ab, vec_ty, AirOp::InsertElement { vec: vec_v, elt: v, idx: lane });
                                     }
-                                    let off = if start == 0 {
-                                        base64
-                                    } else {
-                                        let ck = ctx.air.c_i64((start as i64) * elem_bytes);
-                                        ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: base64, b: ck, fast_math: 0 })
-                                    };
+                                    let off = ctx.emit_buf_offset(ab, base64, (start as i64) * elem_bytes);
                                     let vec_al = if start == 0 {
                                         base_al
                                     } else {
@@ -1860,12 +1947,7 @@ pub(super) fn lower_one_inst(
                                             continue;
                                         }
                                         let v = ctx.val_of(*args.get(4 + k)?)?;
-                                        let off = if k == 0 {
-                                            base64
-                                        } else {
-                                            let ck = ctx.air.c_i64((k as i64) * elem_bytes);
-                                            ctx.air.emit(ab, ctx.i64_ty, AirOp::Bin { op: BinOp::Add, a: base64, b: ck, fast_math: 0 })
-                                        };
+                                        let off = ctx.emit_buf_offset(ab, base64, (k as i64) * elem_bytes);
                                         let lane_al = if k == 0 {
                                             base_al
                                         } else {
@@ -1977,7 +2059,13 @@ pub(super) fn lower_one_inst(
                                 }
                                 let h = ctx.handle_of(*args.get(1)?)?;
                                 if matches!(h, Handle::Heap { kind: 1 | 2 | 4 | 6 | 7, uav: true, .. }) {
-                                    ctx.lower_tex_atomic_u64(ab, h, atom_op, args)?;
+                                    if ctx.gfx.as_ref().is_some_and(|g| g.stage == StageKind::Fragment && g.arg_rog_anchor.is_some())
+                                        && matches!(h, Handle::Heap { kind: 2, uav: true, .. })
+                                    {
+                                        ctx.lower_tex_atomic_u64_rog(&mut ab, h, atom_op, args)?;
+                                    } else {
+                                        ctx.lower_tex_atomic_u64(ab, h, atom_op, args)?;
+                                    }
                                     MappedVal::Val(ctx.air.c_i64(0))
                                 } else {
                                     if !matches!(h, Handle::RootBuf { .. } | Handle::Heap { kind: 11, .. }) {
@@ -3135,6 +3223,132 @@ mod tests {
         std::fs::write(dir.join("b1_view_ends.metallib"), super::super::metallib::build_mtlb(&b1_ve_bc, "main")).unwrap();
         let b1_ca_bc = build_b1_cube_array_module();
         std::fs::write(dir.join("b1_cube_array.metallib"), super::super::metallib::build_mtlb(&b1_ca_bc, "main")).unwrap();
+        let bv4_bc = build_bounds_vec4_load_module();
+        std::fs::write(dir.join("bounds_vec4_load.metallib"), super::super::metallib::build_mtlb(&bv4_bc, "main")).unwrap();
+
+        // Apple 7/8 OIT TBDR raster-order-group 64-bit umax stress fixture.
+        let (rog_vs_bc, rog_ps_bc) = build_rog_64layer_modules();
+        std::fs::write(dir.join("rog_64layer_vs.metallib"), super::super::metallib::build_mtlb_for(&rog_vs_bc, "main", super::super::metallib::StageKind::Vertex)).unwrap();
+        std::fs::write(dir.join("rog_64layer_ps.metallib"), super::super::metallib::build_mtlb_for(&rog_ps_bc, "main", super::super::metallib::StageKind::Fragment)).unwrap();
+    }
+
+    fn build_rog_64layer_modules() -> (Vec<u8>, Vec<u8>) {
+        use crate::emit::container::SigElement;
+        use super::super::metallib::StageKind;
+        let mk_sig = |name: &str, index: u32, kind: u8, comp: u8, cols: u8, interp: u8| SigElement {
+            name: name.to_owned(), index, kind, comp, interp, row: Some(index), col: 0, cols, usage: (1u8 << cols) - 1, half: false,
+        };
+
+        // VS: fullscreen triangle from SV_VertexID, passing SV_InstanceID as flat uint user varying `layer`.
+        let mut vs = DxModule::default();
+        let i32t = vs.int(32);
+        let f32t = vs.float();
+        let i8t = vs.int(8);
+        let void_t = vs.void();
+        let bb = vs.new_block();
+        let li_ty = vs.func_ty(i32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let li_f = vs.function("dx.op.loadInput.i32", li_ty, Some(Attr::ReadNone), false);
+        let so_ty = vs.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+        let so_f = vs.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+        let soi_ty = vs.func_ty(void_t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let soi_f = vs.function("dx.op.storeOutput.i32", soi_ty, Some(Attr::NoUnwind), false);
+        let c0 = vs.i32(0);
+        let c1 = vs.i32(1);
+        let c2 = vs.i32(2);
+        let c4 = vs.i32(4);
+        let c5 = vs.i32(5);
+        let b0 = vs.i8(0);
+        let b1 = vs.i8(1);
+        let b2 = vs.i8(2);
+        let b3 = vs.i8(3);
+        let iu = vs.undef(i32t);
+        let vid = vs.call(bb, li_f, vec![c4, c0, c0, b0, iu]);
+        let iid = vs.call(bb, li_f, vec![c4, c1, c0, b0, iu]);
+        // x = (vid == 2) ? 3.0 : -1.0, y = (vid == 1) ? 3.0 : -1.0
+        let is2 = vs.cmp(bb, 32, vid, c2);
+        let is1 = vs.cmp(bb, 32, vid, c1);
+        let fm1 = vs.f32((-1.0f32).to_bits());
+        let f3 = vs.f32(3.0f32.to_bits());
+        let f0 = vs.f32(0.0f32.to_bits());
+        let f1 = vs.f32(1.0f32.to_bits());
+        let px = vs.select(bb, is2, f3, fm1);
+        let py = vs.select(bb, is1, f3, fm1);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b0, px]);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b1, py]);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b2, f0]);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b3, f1]);
+        let _ = vs.call(bb, soi_f, vec![c5, c1, c0, b0, iid]);
+        vs.terminate(bb, Term::Ret);
+        let vs_in = [mk_sig("SV_VertexID", 0, 1, 5, 1, 0), mk_sig("SV_InstanceID", 0, 2, 5, 1, 0)];
+        let vs_out = [mk_sig("SV_Position", 0, 3, 9, 4, 0), mk_sig("TEXCOORD", 0, 0, 5, 1, 1)];
+        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        let vs_bc = lower_graphics_module(&vs, &vs_spec, &[]).expect("lower rog vs").0;
+
+        // PS: computes deterministic non-monotonic 64-bit value from (x, y, layer) and writes RG32Uint UAV slot 0 via ROG umax.
+        let mut ps = DxModule::default();
+        let i32t = ps.int(32);
+        let i64t = ps.int(64);
+        let f32t = ps.float();
+        let i8t = ps.int(8);
+        let i1t = ps.int(1);
+        let i8p = ps.ptr(i8t);
+        let handle_t = ps.named_struct("dx.types.Handle", vec![i8p]);
+        let prop_t = ps.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bb = ps.new_block();
+        let lif_ty = ps.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let lif_f = ps.function("dx.op.loadInput.f32", lif_ty, Some(Attr::ReadNone), false);
+        let lii_ty = ps.func_ty(i32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let lii_f = ps.function("dx.op.loadInput.i32", lii_ty, Some(Attr::ReadNone), false);
+        let fh_ty = ps.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let fh_f = ps.function("dx.op.createHandleFromHeap", fh_ty, Some(Attr::ReadNone), false);
+        let ah_ty = ps.func_ty(handle_t, vec![i32t, handle_t, prop_t]);
+        let ah_f = ps.function("dx.op.annotateHandle", ah_ty, Some(Attr::ReadNone), false);
+        let ab64_ty = ps.func_ty(i64t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i64t]);
+        let ab64_f = ps.function("dx.op.atomicBinOp.i64", ab64_ty, Some(Attr::NoUnwind), false);
+        let c0 = ps.i32(0);
+        let c1 = ps.i32(1);
+        let c4 = ps.i32(4);
+        let c7 = ps.i32(7);
+        let c64 = ps.i32(64);
+        let c78 = ps.i32(78);
+        let c216 = ps.i32(216);
+        let c218 = ps.i32(218);
+        let b0 = ps.i8(0);
+        let b1 = ps.i8(1);
+        let f_false = ps.bool(false);
+        let iu = ps.undef(i32t);
+        let fx = ps.call(bb, lif_f, vec![c4, c0, c0, b0, iu]);
+        let fy = ps.call(bb, lif_f, vec![c4, c0, c0, b1, iu]);
+        let px = ps.cast(bb, Cast::FpToUi, fx, i32t);
+        let py = ps.cast(bb, Cast::FpToUi, fy, i32t);
+        let layer = ps.call(bb, lii_f, vec![c4, c1, c0, b0, iu]);
+        // Non-monotonic hash across layers so any race loses the true max.
+        let k_mul = ps.i32(0x45d9_f3bu32);
+        let k_add = ps.i32(17);
+        let k_phi = ps.i32(0x9e37_79b9u32);
+        let k32 = ps.int_const(i64t, 32);
+        let py64 = ps.bin(bb, Bin::Mul, py, c64);
+        let pxy = ps.bin(bb, Bin::Add, px, py64);
+        let mixed = ps.bin(bb, Bin::Xor, pxy, layer);
+        let mixed_add = ps.bin(bb, Bin::Add, mixed, k_add);
+        let hi32 = ps.bin(bb, Bin::Mul, mixed_add, k_mul);
+        let l_phi = ps.bin(bb, Bin::Mul, layer, k_phi);
+        let lo32 = ps.bin(bb, Bin::Xor, l_phi, pxy);
+        let hi_z = ps.cast(bb, Cast::ZExt, hi32, i64t);
+        let hi64 = ps.bin(bb, Bin::Shl, hi_z, k32);
+        let lo64 = ps.cast(bb, Cast::ZExt, lo32, i64t);
+        let cand = ps.bin(bb, Bin::Or, hi64, lo64);
+        let raw_h = ps.call(bb, fh_f, vec![c218, c0, f_false, f_false]);
+        let prop0 = ps.i32(2 | 0x1000);
+        let prop1 = ps.i32(0x409);
+        let props = ps.aggregate(prop_t, &[prop0, prop1]); // Texture2D UAV
+        let h = ps.call(bb, ah_f, vec![c216, raw_h, props]);
+        let _ = ps.call(bb, ab64_f, vec![c78, h, c7, px, py, iu, cand]);
+        ps.terminate(bb, Term::Ret);
+        let ps_in = [mk_sig("SV_Position", 0, 3, 9, 4, 0), mk_sig("TEXCOORD", 0, 0, 5, 1, 1)];
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: true };
+        let ps_bc = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower rog ps").0;
+        (vs_bc, ps_bc)
     }
 
     fn build_ps_ff_pad_module() -> Vec<u8> {
@@ -3168,7 +3382,7 @@ mod tests {
         // DXIL declares SV_IsFrontFace with comp=5 (uint) and 2-col SV_Target.
         let ps_in = [mk_sig("SV_IsFrontFace", 0, 13, 5, 1)];
         let ps_out = [mk_sig("SV_Target", 0, 16, 9, 2)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS ff+pad").0
     }
 
@@ -3238,7 +3452,7 @@ mod tests {
             mk_sig("COLOR", 0, 0, 9, 4),
             mk_sig("TEXCOORD", 0, 0, 9, 2),
         ];
-        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (vs_bc, _) = lower_graphics_module(&vs, &vs_spec, &[]).expect("lower VS");
 
         // PS: reads color0, texcoord0, and SV_Position.w (inverted from Metal's 1/w -> 2.0).
@@ -3278,7 +3492,7 @@ mod tests {
             mk_sig("SV_Position", 0, 3, 9, 4),
         ];
         let ps_out = [mk_sig("SV_Target", 0, 16, 9, 4)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: true, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: true, dual_source: false, hair_order: false };
         let (ps_bc, _) = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS");
 
         // MS: 1 thread emits 3 vertices + 1 fullscreen triangle at clip w=2 with
@@ -3343,6 +3557,7 @@ mod tests {
             threads: Some([1, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         let (ms_bc, ms_json) = lower_graphics_module(&ms, &ms_spec, &[]).expect("lower MS");
         (vs_bc, ps_bc, ms_bc, ms_json)
@@ -3447,7 +3662,7 @@ mod tests {
             mk_sig("SV_Position", 0, 3, 9, 4, 0, false),
             mk_sig("SV_ClipDistance", 0, 6, 9, 2, 2, true),
         ];
-        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &[], outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &[], outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (vs_bc, _) = lower_graphics_module(&vs, &vs_spec, &[]).expect("lower VS clip");
         if let Some(ll) = verify_and_dis("vs-clip", &vs_bc) {
             assert!(ll.contains("[2 x float]"), "VS clip missing [2 x float]:\n{ll}");
@@ -3493,7 +3708,7 @@ mod tests {
             mk_sig("SV_ClipDistance", 0, 6, 9, 1, 2, false),
         ];
         let ps_out = [mk_sig("SV_DepthLessEqual", 0, 19, 9, 1, 0, false)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (ps_bc, _) = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS ext");
         if let Some(ll) = verify_and_dis("ps-ext", &ps_bc) {
             assert!(ll.contains("air.barycentric_coord"), "PS missing barycentric_coord:\n{ll}");
@@ -3514,7 +3729,7 @@ mod tests {
         let tr = ps_void.bool(true);
         let _ = ps_void.call(bb, d_f, vec![c82, tr]);
         ps_void.terminate(bb, Term::Ret);
-        let psv_spec = GfxSpec { stage: StageKind::Fragment, inputs: &[], outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let psv_spec = GfxSpec { stage: StageKind::Fragment, inputs: &[], outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (psv_bc, _) = lower_graphics_module(&ps_void, &psv_spec, &[]).expect("lower void PS");
         if let Some(ll) = verify_and_dis("ps-void", &psv_bc) {
             assert!(ll.contains("define void @main("), "void PS should return void:\n{ll}");
@@ -3567,6 +3782,7 @@ mod tests {
             threads: Some([1, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         let (ms_bc, _) = lower_graphics_module(&ms, &ms_spec, &[]).expect("lower MS ext");
         if let Some(ll) = verify_and_dis("ms-ext", &ms_bc) {
@@ -3610,7 +3826,7 @@ mod tests {
         ps_ff.terminate(bb, Term::Ret);
         let ps_ff_in = [mk_sig("SV_IsFrontFace", 0, 13, 5, 1, 0, false)];
         let ps_ff_out = [mk_sig("SV_Target", 0, 16, 9, 2, 0, false)];
-        let ps_ff_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_ff_in, outputs: &ps_ff_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_ff_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_ff_in, outputs: &ps_ff_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (ps_ff_bc, _) = lower_graphics_module(&ps_ff, &ps_ff_spec, &[]).expect("lower PS ff+pad+bar");
         if let Some(ll) = verify_and_dis("ps-ff-pad-bar", &ps_ff_bc) {
             assert!(ll.contains("i1 %0"), "SV_IsFrontFace param should be i1:\n{ll}");
@@ -3637,6 +3853,7 @@ mod tests {
             threads: Some([128, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         assert!(lower_graphics_module(&ms, &big_ms_spec, &[]).is_none(), "oversized >32KB mesh should return None");
 
@@ -4015,6 +4232,7 @@ mod tests {
             threads: Some([1, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         lower_graphics_module(&ms, &ms_spec, &[]).expect("lower MS tid").0
     }
@@ -4201,7 +4419,7 @@ mod tests {
         ps.terminate(bb, Term::Ret);
 
         let ps_in = [SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 0xf, half: false }];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("lower m7 frag tex atomic64").0
     }
 
@@ -4835,7 +5053,7 @@ mod tests {
             mk_sig("SV_Target", 0, 16, 9, 4),
             mk_sig("SV_Target", 1, 16, 9, 4),
         ];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: true };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: true, hair_order: false };
         let slots = vec![TopAbSlot::StaticSamplersTable { byte_offset: 0 }];
         lower_graphics_module_opts(&ps, &ps_spec, &slots, false).expect("lower c2 frag lod+dual").0
     }
@@ -5249,7 +5467,7 @@ mod tests {
             SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: true },
             SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(2), col: 0, cols: 3, usage: 7, half: true },
         ];
-        let ms_spec = GfxSpec { stage: super::super::metallib::StageKind::Mesh, inputs: &[], outputs: &ms_out, prims: &[], mesh: Some(crate::emit::shader::Mesh { max_vertices: 3, max_primitives: 1, topology: 2 }), threads: Some([1, 1, 1]), early_depth: false, dual_source: false };
+        let ms_spec = GfxSpec { stage: super::super::metallib::StageKind::Mesh, inputs: &[], outputs: &ms_out, prims: &[], mesh: Some(crate::emit::shader::Mesh { max_vertices: 3, max_primitives: 1, topology: 2 }), threads: Some([1, 1, 1]), early_depth: false, dual_source: false, hair_order: false };
         let ms_bc = lower_graphics_module_opts(&ms, &ms_spec, &[], false).expect("d1 ms half").0;
 
         // PS: COLOR0 (half4) + TEXCOORD0 (half3) -> SV_Target0 (half4) = (col.r, uv.g, uv.b, col.a)
@@ -5285,7 +5503,7 @@ mod tests {
             SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 3, usage: 7, half: true },
         ];
         let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: true }];
-        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let ps_bc = lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("d1 ms ps half").0;
         (ms_bc, ps_bc)
     }
@@ -5342,7 +5560,7 @@ mod tests {
             SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false },
             SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: true },
         ];
-        let vs_spec = GfxSpec { stage: super::super::metallib::StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let vs_spec = GfxSpec { stage: super::super::metallib::StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let vs_bc = lower_graphics_module_opts(&vs, &vs_spec, &[], false).expect("d1 vs half").0;
 
         // PS: COLOR0 (half4) -> SV_Target0 (half4)
@@ -5368,7 +5586,7 @@ mod tests {
         ps.terminate(bbp, DxTerm::Ret);
         let ps_in = [SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: true }];
         let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: true }];
-        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let ps_bc = lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("d1 ps half").0;
         (vs_bc, ps_bc)
     }
@@ -5683,7 +5901,7 @@ mod tests {
                     vec![SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
                 )
             };
-            let spec = GfxSpec { stage, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+            let spec = GfxSpec { stage, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
             lower_graphics_module_opts(&m, &spec, &[], false).expect("stage lowers").0
         };
 
@@ -5740,7 +5958,6 @@ mod tests {
 
         let c0 = m.i32(0);
         let c1 = m.i32(1);
-        let c4 = m.i32(4);
         let c93 = m.i32(93);
         let c140 = m.i32(140);
         let c217 = m.i32(217);
@@ -5892,5 +6109,240 @@ mod tests {
         assert!(txt.contains("@air.quad_shuffle.u.i32(i32 %") && txt.contains(", i16 3)"), "constant quad lane should fold to 3:\n{txt}");
         assert!(txt.contains("and i32 %") && txt.contains(", 3\n"), "quad lane mask should be 3:\n{txt}");
         assert!(txt.contains("trunc i32") && txt.contains("to i16"), "masked lane should narrow to i16:\n{txt}");
+    }
+
+    fn build_bounds_vec4_load_module() -> Vec<u8> {
+        let mut m = DxModule::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_ret_f = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let ch_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let ch_f = m.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        let ann_f = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let mk_h_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = m.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+        let ld_ty = m.func_ty(res_ret_f, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let ld_f = m.function("dx.op.rawBufferLoad.f32", ld_ty, Some(Attr::ReadOnly), false);
+        let st_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]);
+        let st_f = m.function("dx.op.rawBufferStore.f32", st_ty, Some(Attr::NoUnwind), false);
+        let (c0, c1, c2, c3, c4, c11, c12) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4), m.i32(11), m.i32(12));
+        let (c139, c140, c216, c217, c218) = (m.i32(139), m.i32(140), m.i32(216), m.i32(217), m.i32(218));
+        let (c1_i8, cf_i8, fl, iu) = (m.i8(1), m.i8(0xf), m.bool(false), m.undef(i32t));
+        let p_buf = m.aggregate(props_t, &[c11, c0]);
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let h_uav = m.call(bb, mk_h, vec![c217, uav_bind, c0, fl]);
+        for (slot, off, dst) in [(c0, c0, m.i32(0)), (c1, c0, m.i32(16)), (c2, c12, m.i32(32)), (c3, c0, m.i32(48))] {
+            let rh = m.call(bb, ch_f, vec![c218, slot, fl, fl]);
+            let hs = m.call(bb, ann_f, vec![c216, rh, p_buf]);
+            let ld = m.call(bb, ld_f, vec![c139, hs, off, iu, cf_i8, c4]);
+            let x0 = m.extract(bb, ld, 0);
+            let x1 = m.extract(bb, ld, 1);
+            let x2 = m.extract(bb, ld, 2);
+            let x3 = m.extract(bb, ld, 3);
+            let _ = m.call(bb, st_f, vec![c140, h_uav, dst, iu, x0, x1, x2, x3, cf_i8, c4]);
+        }
+        m.terminate(bb, Term::Ret);
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        lower_compute_module(&m, [1, 1, 1], &slots).expect("lower bounds vec4 load")
+    }
+
+    fn verify_and_dis_bc(tag: &str, bc: &[u8]) -> Option<String> {
+        let opt = "/opt/homebrew/opt/llvm/bin/opt";
+        let dis = "/opt/homebrew/opt/llvm/bin/llvm-dis";
+        if !std::path::Path::new(opt).exists() || !std::path::Path::new(dis).exists() {
+            return None;
+        }
+        let tmp = std::env::temp_dir().join(format!("hayt-air-bounds-{tag}.bc"));
+        std::fs::write(&tmp, bc).unwrap();
+        let v = std::process::Command::new(opt)
+            .args(["-mtriple=aarch64-apple-macosx", "-passes=verify", "-disable-output"])
+            .arg(&tmp)
+            .output()
+            .unwrap();
+        assert!(v.status.success(), "opt verify {tag} failed: {}", String::from_utf8_lossy(&v.stderr));
+        let d = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(d.status.success());
+        Some(String::from_utf8_lossy(&d.stdout).into_owned())
+    }
+
+    #[test]
+    fn bounds_check_multi_lane_raw_load_uses_single_diamond_and_folds_offsets() {
+        let mut m = DxModule::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_ret_f = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let res_ret_i = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let ch_ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let ch_f = m.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        let ann_f = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let mk_h_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = m.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+        let ldf_ty = m.func_ty(res_ret_f, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let ldf_f = m.function("dx.op.rawBufferLoad.f32", ldf_ty, Some(Attr::ReadOnly), false);
+        let ldi_ty = m.func_ty(res_ret_i, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let ldi_f = m.function("dx.op.rawBufferLoad.i32", ldi_ty, Some(Attr::ReadOnly), false);
+        let st_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let st_f = m.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+        let (c0, c1, c4, c11, c68) = (m.i32(0), m.i32(1), m.i32(4), m.i32(11), m.i32(68));
+        let (c93, c139, c140, c216, c217, c218) = (m.i32(93), m.i32(139), m.i32(140), m.i32(216), m.i32(217), m.i32(218));
+        let (c1_i8, cf_i8, ca_i8, fl, iu) = (m.i8(1), m.i8(0xf), m.i8(0b1010), m.bool(false), m.undef(i32t));
+        let tid = m.call(bb, tid_f, vec![c93, c0]);
+        let rh = m.call(bb, ch_f, vec![c218, c0, fl, fl]);
+        let p_buf = m.aggregate(props_t, &[c11, c0]);
+        let hs = m.call(bb, ann_f, vec![c216, rh, p_buf]);
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let h_uav = m.call(bb, mk_h, vec![c217, uav_bind, c0, fl]);
+        let ld1 = m.call(bb, ldf_f, vec![c139, hs, c68, iu, cf_i8, c4]);
+        let f0 = m.extract(bb, ld1, 0);
+        let f1 = m.extract(bb, ld1, 1);
+        let f2 = m.extract(bb, ld1, 2);
+        let f3 = m.extract(bb, ld1, 3);
+        let s0 = m.bin(bb, Bin::Add, f0, f1);
+        let s1 = m.bin(bb, Bin::Add, f2, f3);
+        let sum = m.bin(bb, Bin::Add, s0, s1);
+        let sum_i = m.cast(bb, Cast::Bitcast, sum, i32t);
+        let ld2 = m.call(bb, ldi_f, vec![c139, hs, tid, iu, ca_i8, c4]);
+        let i1v = m.extract(bb, ld2, 1);
+        let i3v = m.extract(bb, ld2, 3);
+        let xr = m.bin(bb, Bin::Xor, i1v, i3v);
+        let out = m.bin(bb, Bin::Xor, sum_i, xr);
+        let _ = m.call(bb, st_f, vec![c140, h_uav, c0, iu, out, iu, iu, iu, c1_i8, c4]);
+        m.terminate(bb, Term::Ret);
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let bc = lower_compute_module(&m, [1, 1, 1], &slots).expect("lower coalesced bounds");
+        if let Some(ll) = verify_and_dis_bc("single-diamond", &bc) {
+            let br_count = ll.matches("br i1 ").count();
+            assert_eq!(br_count, 2, "expected 1 CondBr diamond per rawBufferLoad (2 total), got {br_count}:\n{ll}");
+            assert!(ll.contains("select i1 "), "expected select i1 for higher lanes:\n{ll}");
+            assert!(!ll.contains("add i64 68, 4"), "constant offset 68 + 4 should be folded:\n{ll}");
+            assert!(ll.contains("i64 72"), "expected folded constant offset 72:\n{ll}");
+        }
+        let bv4 = build_bounds_vec4_load_module();
+        let _ = verify_and_dis_bc("vec4-fixture", &bv4);
+    }
+
+    #[test]
+    fn bounds_check_large_fragment_and_mesh_split_vout_emit_hair() {
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::Mesh;
+        use super::super::metallib::StageKind;
+
+        // 1. Large fragment shader (>400 heap rawBufferLoads -> >800 AIR blocks under bounds_check=true).
+        let mut ps = DxModule::default();
+        let i32t = ps.int(32);
+        let i8t = ps.int(8);
+        let i1t = ps.int(1);
+        let f32t = ps.float();
+        let i8p = ps.ptr(i8t);
+        let handle_t = ps.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = ps.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret_f = ps.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let void_t = ps.void();
+        let bb = ps.new_block();
+        let li_ty = ps.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let li_f = ps.function("dx.op.loadInput.f32", li_ty, Some(Attr::ReadNone), false);
+        let ch_ty = ps.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let ch_f = ps.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadNone), false);
+        let ann_ty = ps.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        let ann_f = ps.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let ld_ty = ps.func_ty(res_ret_f, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let ld_f = ps.function("dx.op.rawBufferLoad.f32", ld_ty, Some(Attr::ReadOnly), false);
+        let so_ty = ps.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+        let so_f = ps.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+        let (c0, c4, c5, c11, c139, c216, c218) = (ps.i32(0), ps.i32(4), ps.i32(5), ps.i32(11), ps.i32(139), ps.i32(216), ps.i32(218));
+        let (c0_i8, c1_i8, fl, iu) = (ps.i8(0), ps.i8(1), ps.bool(false), ps.undef(i32t));
+        let mut acc = ps.call(bb, li_f, vec![c4, c0, c0, c0_i8, iu]);
+        let rh = ps.call(bb, ch_f, vec![c218, c0, fl, fl]);
+        let p_buf = ps.aggregate(props_t, &[c11, c0]);
+        let hs = ps.call(bb, ann_f, vec![c216, rh, p_buf]);
+        for i in 0..410u32 {
+            let off = ps.i32(i * 4);
+            let ld = ps.call(bb, ld_f, vec![c139, hs, off, iu, c1_i8, c4]);
+            let v = ps.extract(bb, ld, 0);
+            acc = ps.bin(bb, Bin::Add, acc, v);
+        }
+        for col in 0..4u8 {
+            let ci = ps.i8(col);
+            let _ = ps.call(bb, so_f, vec![c5, c0, c0, ci, acc]);
+        }
+        ps.terminate(bb, DxTerm::Ret);
+        let ps_in = [SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        let (ps_bc, _) = lower_graphics_module_opts(&ps, &ps_spec, &[], true).expect("large bounds-checked fragment must emit HAIR");
+        let _ = verify_and_dis_bc("large-frag", &ps_bc);
+
+        // 2. Mesh shader interleaving a bounds-checked heap load between storeVertexOutput columns.
+        let mut ms = DxModule::default();
+        let i32t = ms.int(32);
+        let i8t = ms.int(8);
+        let i1t = ms.int(1);
+        let f32t = ms.float();
+        let i8p = ms.ptr(i8t);
+        let handle_t = ms.named_struct("dx.types.Handle", vec![i8p]);
+        let props_t = ms.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret_f = ms.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let void_t = ms.void();
+        let bb = ms.new_block();
+        let smc_ty = ms.func_ty(void_t, vec![i32t, i32t, i32t]);
+        let smc_f = ms.function("dx.op.setMeshOutputCounts", smc_ty, Some(Attr::NoUnwind), false);
+        let ch_ty = ms.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let ch_f = ms.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadNone), false);
+        let ann_ty = ms.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        let ann_f = ms.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let ld_ty = ms.func_ty(res_ret_f, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let ld_f = ms.function("dx.op.rawBufferLoad.f32", ld_ty, Some(Attr::ReadOnly), false);
+        let svo_ty = ms.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
+        let svo_f = ms.function("dx.op.storeVertexOutput.f32", svo_ty, Some(Attr::NoUnwind), false);
+        let (c0, c1, c3, c4, c11, c139) = (ms.i32(0), ms.i32(1), ms.i32(3), ms.i32(4), ms.i32(11), ms.i32(139));
+        let (c168, c171, c216, c218) = (ms.i32(168), ms.i32(171), ms.i32(216), ms.i32(218));
+        let (c0_i8, c1_i8, c2_i8, c3_i8, fl, iu) = (ms.i8(0), ms.i8(1), ms.i8(2), ms.i8(3), ms.bool(false), ms.undef(i32t));
+        let f1 = ms.f32(1.0f32.to_bits());
+        let _ = ms.call(bb, smc_f, vec![c168, c3, c1]);
+        let _ = ms.call(bb, svo_f, vec![c171, c0, c0, c0_i8, f1, c0]);
+        let rh = ms.call(bb, ch_f, vec![c218, c0, fl, fl]);
+        let p_buf = ms.aggregate(props_t, &[c11, c0]);
+        let hs = ms.call(bb, ann_f, vec![c216, rh, p_buf]);
+        let ld = ms.call(bb, ld_f, vec![c139, hs, c0, iu, c1_i8, c4]);
+        let v = ms.extract(bb, ld, 0);
+        let _ = ms.call(bb, svo_f, vec![c171, c0, c0, c1_i8, v, c0]);
+        let _ = ms.call(bb, svo_f, vec![c171, c0, c0, c2_i8, f1, c0]);
+        let _ = ms.call(bb, svo_f, vec![c171, c0, c0, c3_i8, f1, c0]);
+        ms.terminate(bb, DxTerm::Ret);
+        let ms_out = [SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ms_spec = GfxSpec {
+            stage: StageKind::Mesh,
+            inputs: &[],
+            outputs: &ms_out,
+            prims: &[],
+            mesh: Some(Mesh { max_vertices: 3, max_primitives: 1, topology: 2 }),
+            threads: Some([1, 1, 1]),
+            early_depth: false,
+            dual_source: false,
+            hair_order: false,
+        };
+        let (ms_bc, _) = lower_graphics_module_opts(&ms, &ms_spec, &[], true).expect("mesh split vout must emit HAIR");
+        let _ = verify_and_dis_bc("mesh-split-vout", &ms_bc);
     }
 }

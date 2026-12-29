@@ -1448,6 +1448,99 @@ impl<'a> LowerCtx<'a> {
         self.air.emit(ab, self.v4i32_ty, AirOp::InsertElement { vec: z, elt: val, idx: c0 })
     }
 
+    /// Lowers non-fetch 64-bit unsigned `min`/`max` (`atom_op` 6/7) on 2D `RG32Uint` UAV
+    /// textures in a fragment shader using TBDR raster order group 0 anchored by `rog_anchor`
+    /// (`buffer(5)`), replacing software spinlocks on Apple GPU families 7 and 8.
+    pub(super) fn lower_tex_atomic_u64_rog(
+        &mut self,
+        ab: &mut usize,
+        h: Handle,
+        atom_op: u32,
+        args: &[DxV],
+    ) -> Option<()> {
+        let Handle::Heap { kind: 2, uav: true, .. } = h else {
+            super::super::set_why("tex_atomic64_rog_not_2d_uav");
+            return None;
+        };
+        if !self.is_undef(*args.get(5)?) {
+            super::super::set_why("tex_atomic64_rog_has_c2");
+            return None;
+        }
+        let cmp_pred = match atom_op {
+            6 => 36u8, // ult
+            7 => 34u8, // ugt
+            _ => {
+                super::super::set_why(format!("tex_atomic64_rog_op:{atom_op}"));
+                return None;
+            }
+        };
+        let rog_ptr = self.gfx.as_ref()?.arg_rog_anchor?;
+        let tex = self.resolve_tex_ptr(h, self.tex2d_p)?;
+        let cx = self.val_of(*args.get(3)?)?;
+        let cy = self.val_of(*args.get(4)?)?;
+        let cand = self.val_of(*args.get(6)?)?;
+        let c0 = self.air.c_i32(0);
+        let c1 = self.air.c_i32(1);
+        let c3 = self.air.c_i32(3); // access::read_write
+        let k32 = self.air.c_i64(32);
+
+        // Volatile store to the ROG-tagged buffer anchors hardware per-pixel serialization
+        // across overlapping primitives in the same render pass. AGX's texture L1 cache is
+        // NOT flushed/invalidated by `air.atomic.fence`, so `air.fence_texture_2d` MUST be
+        // emitted both before the read and after the write inside the ROG bracket.
+        let tex_fence_fn = self.air.declare_fn(
+            "air.fence_texture_2d",
+            self.void_ty,
+            vec![self.tex2d_p],
+            1, // { nounwind } — side-effecting, safe in divergent branch
+        );
+        self.air.emit(*ab, self.void_ty, AirOp::Store { ptr: rog_ptr, val: c0, align_log2: 2, volatile: true });
+        self.air.emit(*ab, self.void_ty, AirOp::Call { func: tex_fence_fn, args: vec![tex] });
+
+        let coord = self.mk_v2i32(*ab, cx, cy);
+        let rd_fn = self.air.declare_fn(
+            "air.read_texture_2d.u.v4i32",
+            self.read_i32_ret,
+            vec![self.tex2d_p, self.v2i32_ty, self.i32_ty, self.i32_ty],
+            4,
+        );
+        let res = self.air.emit(*ab, self.read_i32_ret, AirOp::Call { func: rd_fn, args: vec![tex, coord, c0, c3] });
+        let vec = self.air.emit(*ab, self.v4i32_ty, AirOp::ExtractValue { agg: res, idx: 0 });
+        let old_lo = self.air.emit(*ab, self.i32_ty, AirOp::ExtractElement { vec, idx: c0 });
+        let old_hi = self.air.emit(*ab, self.i32_ty, AirOp::ExtractElement { vec, idx: c1 });
+        let lo64 = self.air.emit(*ab, self.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: old_lo });
+        let hi64 = self.air.emit(*ab, self.i64_ty, AirOp::Cast { op: CastOp::ZExt, v: old_hi });
+        let hi_sh = self.air.emit(*ab, self.i64_ty, AirOp::Bin { op: BinOp::Shl, a: hi64, b: k32, fast_math: 0 });
+        let prev = self.air.emit(*ab, self.i64_ty, AirOp::Bin { op: BinOp::Or, a: lo64, b: hi_sh, fast_math: 0 });
+        let take = self.air.emit(*ab, self.i1_ty, AirOp::Cmp { pred: cmp_pred, a: cand, b: prev });
+
+        let wr_ab = self.air.add_block_after(*ab);
+        let cont_ab = self.air.add_block_after(wr_ab);
+        self.air.terminate(*ab, super::AirTerm::CondBr(take, wr_ab, cont_ab));
+
+        let cand_lo = self.air.emit(wr_ab, self.i32_ty, AirOp::Cast { op: CastOp::Trunc, v: cand });
+        let cand_hi64 = self.air.emit(wr_ab, self.i64_ty, AirOp::Bin { op: BinOp::LShr, a: cand, b: k32, fast_math: 0 });
+        let cand_hi = self.air.emit(wr_ab, self.i32_ty, AirOp::Cast { op: CastOp::Trunc, v: cand_hi64 });
+        let z4 = self.air.c_zero(self.v4i32_ty);
+        let v_lo = self.air.emit(wr_ab, self.v4i32_ty, AirOp::InsertElement { vec: z4, elt: cand_lo, idx: c0 });
+        let v_out = self.air.emit(wr_ab, self.v4i32_ty, AirOp::InsertElement { vec: v_lo, elt: cand_hi, idx: c1 });
+        let wr_fn = self.air.declare_fn(
+            "air.write_texture_2d.u.v4i32",
+            self.void_ty,
+            vec![self.tex2d_p, self.v2i32_ty, self.v4i32_ty, self.i32_ty, self.i32_ty],
+            6,
+        );
+        self.air.emit(wr_ab, self.void_ty, AirOp::Call { func: wr_fn, args: vec![tex, coord, v_out, c0, c3] });
+        self.air.emit(wr_ab, self.void_ty, AirOp::Call { func: tex_fence_fn, args: vec![tex] });
+        self.air.terminate(wr_ab, super::AirTerm::Br(cont_ab));
+
+        // Trailing volatile store keeps the ROG critical section open through the write & fence.
+        self.air.emit(cont_ab, self.void_ty, AirOp::Store { ptr: rog_ptr, val: c0, align_log2: 2, volatile: true });
+
+        *ab = cont_ab;
+        Some(())
+    }
+
     /// Lowers non-fetch 64-bit unsigned `min`/`max` (`atom_op` 6/7) on 2D, 2D-array,
     /// and 3D `RG32Uint` UAV textures to native AIR 2.7 `air.atomic_{min,max}_explicit_texture_*.u.v4i64`.
     pub(super) fn lower_tex_atomic_u64(

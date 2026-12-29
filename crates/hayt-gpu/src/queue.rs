@@ -655,6 +655,12 @@ pub(crate) fn presented() -> u64 {
 /// never pairs one frame's number with another frame's draws.
 static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 const LAST_FRAME_DRAWS: u64 = (1 << 24) - 1;
+/// Once a presented frame exceeds this draw count, the title has entered the
+/// 3D world (matching `gameinput_menu`'s `LIMIT = 50`; boot and start screens
+/// draw at most ~13). Latched for `HAYT_SKIP_MOVIES=intro`.
+#[cfg(windows)]
+const WORLD_ENTERED_DRAWS: u64 = 50;
+static WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 
 /// mac: notes frame `frame`'s draws (`drawn`: the host's draws so far).
 #[cfg(windows)]
@@ -662,6 +668,9 @@ fn note_last_frame(frame: u64, drawn: u64) {
     static DRAWN: AtomicU64 = AtomicU64::new(0);
     let draws = drawn.saturating_sub(DRAWN.swap(drawn, Ordering::Relaxed));
     LAST_FRAME.store((frame << 24) | draws.min(LAST_FRAME_DRAWS), Ordering::Relaxed);
+    if draws > WORLD_ENTERED_DRAWS {
+        WORLD_ENTERED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// mac: frames the title presented so far and the draws the last of them
@@ -670,6 +679,11 @@ fn note_last_frame(frame: u64, drawn: u64) {
 pub fn last_presented() -> (u64, u64) {
     let word = LAST_FRAME.load(Ordering::Relaxed);
     (word >> 24, word & LAST_FRAME_DRAWS)
+}
+
+/// Whether a presented frame has exceeded the world draw threshold.
+pub fn world_entered() -> bool {
+    WORLD_ENTERED.load(Ordering::Relaxed)
 }
 
 /// Every plane's resources. Only the start of a plane description is

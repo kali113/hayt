@@ -886,6 +886,9 @@ pub fn run(
             crate::hooks::bvh_memory(image.base());
         }
     }
+    if hayt_hle::movies::wanted() {
+        bink_movies(&image)?;
+    }
     if !custom_render_scale {
         crate::hooks::render_mode(image.base(), image.info().size_of_image as usize);
     }
@@ -1343,6 +1346,67 @@ fn bvh_builder(image: &hayt_loader::LoadedImage) -> Result<()> {
     }
     bvh::now_hooked(console);
     println!("metal rt       the structure builder's four calls are observed (HAYT_METAL_RT=1)");
+    Ok(())
+}
+
+/// Hooks `Bink2Scarlett.dll` imports via exact symbol matching when
+/// `HAYT_SKIP_MOVIES` is active, covering archive-streamed movies that bypass
+/// loose `.bk2`/`.bik` file opens.
+#[cfg(windows)]
+fn bink_movies(image: &hayt_loader::LoadedImage) -> Result<()> {
+    use hayt_hle::movies;
+    const DLL: &str = "bink2scarlett";
+    let open_with_options = image
+        .hook_import_exact(
+            DLL,
+            "BinkOpenWithOptions",
+            movies::bink_open_with_options as *const () as usize,
+        )?
+        .unwrap_or(0);
+    let open = image
+        .hook_import_exact(DLL, "BinkOpen", movies::bink_open as *const () as usize)?
+        .unwrap_or(0);
+    if open_with_options == 0 && open == 0 {
+        tracing::debug!(
+            "hook: no Bink2Scarlett.dll open imports; HAYT_SKIP_MOVIES applies to loose files only"
+        );
+        return Ok(());
+    }
+    let (mut close, mut wait, mut next_frame, mut goto, mut set_volume) = (0, 0, 0, 0, 0);
+    if movies::fast_finish() {
+        close = image
+            .hook_import_exact(DLL, "BinkClose", movies::bink_close as *const () as usize)?
+            .unwrap_or(0);
+        wait = image
+            .hook_import_exact(DLL, "BinkWait", movies::bink_wait as *const () as usize)?
+            .unwrap_or(0);
+        next_frame = image
+            .hook_import_exact(
+                DLL,
+                "BinkNextFrame",
+                movies::bink_next_frame as *const () as usize,
+            )?
+            .unwrap_or(0);
+        goto = image
+            .bound_import_exact(DLL, "BinkGoto")
+            .map_or(0, |(_, addr)| addr);
+        set_volume = image
+            .bound_import_exact(DLL, "BinkSetVolume")
+            .map_or(0, |(_, addr)| addr);
+    }
+    movies::set_bink_originals(movies::BinkOriginals {
+        open_with_options,
+        open,
+        close,
+        wait,
+        next_frame,
+        goto,
+        set_volume,
+    });
+    println!(
+        "movies         Bink2Scarlett.dll hooked (HAYT_SKIP_MOVIES={})",
+        movies::raw_value()
+    );
     Ok(())
 }
 

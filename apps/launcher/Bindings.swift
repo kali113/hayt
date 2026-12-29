@@ -49,6 +49,29 @@ enum SavesFolder {
         let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return message.isEmpty ? "The saves folder could not be changed (exit \(p.terminationStatus))." : message
     }
+
+    /// Runs tools/macos/saves-folder.sh and returns stdout (on success) or stderr (on failure).
+    static func runCapture(root: URL, _ arguments: [String], environment: [String: String]? = nil) -> (ok: Bool, message: String) {
+        let p = Process()
+        let out = Pipe()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [root.appendingPathComponent("tools/macos/saves-folder.sh").path] + arguments
+        if let environment { p.environment = environment }
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return (false, error.localizedDescription) }
+        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let stdoutText = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stderrText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.terminationStatus == 0 {
+            return (true, stdoutText)
+        }
+        return (false, stderrText.isEmpty ? "The saves operation failed (exit \(p.terminationStatus))." : stderrText)
+    }
 }
 
 struct Bindings {

@@ -501,6 +501,8 @@ pub(crate) fn lower_fused_geom_mesh(
         top_ab_idx,
         res_heap_idx,
         smp_heap_idx,
+        rog_anchor_idx: None,
+        arg_rog_anchor: None,
         vid_idx: None,
         iid_idx: None,
         bv_idx: None,
@@ -541,6 +543,7 @@ pub(crate) fn lower_fused_geom_mesh(
         fast_math,
         bounds_check,
         entry_ab: vs_entry_ab, // hoisted loads live inside `active` branch
+        cur_dx_bb: 0,
         top_ab_i8: None,
         res_heap_i8: None,
         tex_heap_i8: None,
@@ -628,6 +631,7 @@ pub(crate) fn lower_fused_geom_mesh(
 
     let mut bb_exit: Vec<usize> = (0..ctx.air.blocks.len()).collect();
     for &dx_bi in &plan.layout {
+        ctx.cur_dx_bb = dx_bi;
         let orig_ab = bb_map[dx_bi]?;
         let mut ab = orig_ab;
         for &ii in &dx_blocks[dx_bi].body {

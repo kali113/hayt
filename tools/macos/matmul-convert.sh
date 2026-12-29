@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
         if (!device || argc!=2) return 1;
-        for (gpu_family=1010; gpu_family>1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
+        for (gpu_family=1011; gpu_family>1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
         char reason[512]={};
         if (!load_converter(reason,sizeof reason)) { fprintf(stderr,"%s\n",reason); return 1; }
         NSData *data=NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;

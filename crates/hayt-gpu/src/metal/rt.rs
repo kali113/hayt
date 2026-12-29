@@ -529,6 +529,7 @@ impl Built {
 
 /// What a list's commands name, kept until the list has run.
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) enum Kept {
     /// A structure the list traces, or reads (a copy's source).
     Built(Arc<Built>),

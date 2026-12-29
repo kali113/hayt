@@ -168,6 +168,14 @@ struct LauncherTests {
         precondition(Settings.mastBridgesInstalled(root: repo))
 
         // 5c. Local target/mast enables external bridge support, and Mast-only FSR 4 bridge satisfies fsrInstalled
+        precondition(Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<true/>\n</dict>"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n</dict>"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>"))
+        precondition(Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] true\n"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] false\n"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.allow-jit\n\t[Value]\n\t\t[Bool] true\n"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] false\n\t[Key] com.apple.security.cs.allow-jit\n\t[Value]\n\t\t[Bool] true\n"))
         precondition(!Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
         let fakeMastHelper = repo.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast")
         try fm.createDirectory(at: fakeMastHelper.deletingLastPathComponent(), withIntermediateDirectories: true)

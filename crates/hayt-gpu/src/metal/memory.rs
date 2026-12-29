@@ -221,22 +221,23 @@ pub(crate) fn lazy_sections() -> [u64; 4] {
     n
 }
 
-const LAZY_STEP: usize = 32 << 20;
+const LAZY_STEP: usize = 4 << 20;
 const LAZY_MIN: usize = 64 << 20;
-/// The step size (`HAYT_METAL_LAZY_STEP_MB`, a power of two up to [`LAZY_STEP`];
-/// default 32, and 4 on a Mac of 16 GB by hardware policy): a step is wired
-/// whole from its first use, with the pages the title never wrote, so smaller
-/// steps wire less of them and make more buffers.
-fn lazy_step() -> usize {
-    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+
+/// mac (`HAYT_METAL_LAZY_STEP_MB`): step size in bytes for splitting large
+/// title commits under `HAYT_METAL_LAZY_RESIDENCY`, clamped to `1..=64` MiB
+/// (default `4` MiB across all RAM tiers and Apple GPU families 7–10).
+pub(crate) fn lazy_step() -> usize {
+    static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
         let mb = std::env::var("HAYT_METAL_LAZY_STEP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(32, |v| v.clamp(1, 32));
-        // A power of two: the largest not above `mb`.
-        let step = 1usize << (usize::BITS - 1 - mb.leading_zeros());
-        step << 20
+            .filter(|&n| n > 0)
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(LAZY_STEP >> 20);
+        tracing::info!(step_mb = mb, "HAYT_METAL_LAZY_STEP_MB: lazy commit step size");
+        mb << 20
     })
 }
 /// Steps wrapped without residency (count), those made resident since
@@ -2079,8 +2080,8 @@ pub(crate) fn wrap(at: usize, len: usize) {
     // mac: a large commit of the title's as steps that are resident once
     // used (`lazy_residency`).
     if who == 0 && len >= LAZY_MIN && lazy_residency() {
-        SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
         let step = lazy_step();
+        SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
         for from in (at..at + len).step_by(step) {
             wrap_range(m, from, (at + len - from).min(step), who, true);
         }
