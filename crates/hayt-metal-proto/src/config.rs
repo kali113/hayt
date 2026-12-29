@@ -124,7 +124,14 @@ impl BridgeConfig {
     pub fn from_env_map(env: &BTreeMap<String, String>) -> Self {
         let get = |k: &str| env.get(k).map(String::as_str);
         let flag = |k: &str, def: u64| match get(k).map(str::trim) {
-            Some("0" | "false" | "off" | "OFF" | "") => 0,
+            Some(v)
+                if v.is_empty()
+                    || v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off") =>
+            {
+                0
+            }
             Some(_) => 1,
             None => def,
         };
@@ -316,6 +323,22 @@ mod tests {
             env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), raw.to_owned());
             assert_eq!(BridgeConfig::from_env_map(&env).reserved[3], 0, "lean for {raw:?}");
         }
+    }
+
+    #[test]
+    fn bridge_config_flags_match_case_insensitive_false_values() {
+        // `ResolvedConfig::get_bool` treats "false"/"off" in any ASCII case
+        // as off; the bridge's flags must agree.
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_HDR".to_owned(), "False".to_owned());
+        env.insert("HAYT_METALFX_FG".to_owned(), "Off".to_owned());
+        env.insert("HAYT_METAL4_CMD".to_owned(), "FALSE".to_owned());
+        env.insert("HAYT_MTL4_FX".to_owned(), "oFf".to_owned());
+        let cfg = BridgeConfig::from_env_map(&env);
+        assert_eq!(cfg.hdr_enabled, 0);
+        assert_eq!(cfg.fg_enabled, 0);
+        assert_eq!(cfg.metal4_cmd, 0);
+        assert_eq!(cfg.mtl4_fx, 0);
     }
 
     #[test]
