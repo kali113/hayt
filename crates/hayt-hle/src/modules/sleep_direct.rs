@@ -21,7 +21,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 // Only the Windows export table names them (module() below).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::{HleModule, hle_export};
 
 /// The switch.
@@ -85,7 +85,7 @@ pub(crate) fn action(mode: Mode, audio: bool, ms: u32) -> Action {
 }
 
 /// `Sleep(ms)` for the title: the host's, or the one without the yield.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sleep(ms: u32) {
     use windows_sys::Win32::System::Threading::{CreateEventW, Sleep, WaitForSingleObject};
     match action(mode(), AUDIO.with(Cell::get), ms) {
@@ -107,12 +107,12 @@ pub(crate) fn sleep(ms: u32) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 extern "system" fn Sleep(ms: u32) {
     sleep(ms);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "sleep_direct",

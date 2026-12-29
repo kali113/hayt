@@ -38,6 +38,9 @@ const E_INVALIDARG: i32 = -2147024809;  // 0x80070057
 const MF_E_ATTRIBUTENOTFOUND: i32 = -1072875802; // 0xC00D36E6
 const MF_E_INVALIDTYPE: i32 = -1072875852;       // 0xC00D36B4
 const MF_E_BUFFERTOOSMALL: i32 = -2147024774;    // 0x8007007A
+const MF_E_UNSUPPORTED_SCHEME: i32 = 0xC00D_36C3_u32 as i32;
+const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = 0xC00D_36C4_u32 as i32;
+const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
 // MF_ATTRIBUTE_TYPE values
 const MF_ATTRIBUTE_UINT32: u32 = 19; // VT_UI4
@@ -446,20 +449,160 @@ extern "C" fn game_input_create_reg(out: *mut *const c_void) -> i32 {
     hr
 }
 
-extern "C" fn mf_create_source_resolver(out: *mut *mut c_void) -> i32 {
-    if !out.is_null() {
-        unsafe { out.write(core::ptr::null_mut()) };
+// {FBE5A32D-A497-4B61-BB85-97B1A848A6E3}
+const IID_IMFSOURCERESOLVER: [u8; 16] = [
+    0x2d, 0xa3, 0xe5, 0xfb, 0x97, 0xa4, 0x61, 0x4b,
+    0xbb, 0x85, 0x97, 0xb1, 0xa8, 0x48, 0xa6, 0xe3,
+];
+
+#[repr(C)]
+struct MfSourceResolverObj {
+    vtable: *const *const c_void,
+    ref_count: AtomicU32,
+}
+
+extern "C" fn sr_qi(this: *mut MfSourceResolverObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
     }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(iid) = (unsafe { read_guid(riid) }) else {
+        return E_INVALIDARG;
+    };
+    if iid == IID_IUNKNOWN || iid == IID_IMFSOURCERESOLVER {
+        sr_add_ref(this);
+        unsafe { out.write(this as *mut c_void) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "C" fn sr_add_ref(this: *mut MfSourceResolverObj) -> u32 {
+    if this.is_null() { return 0; }
+    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "C" fn sr_release(this: *mut MfSourceResolverObj) -> u32 {
+    if this.is_null() { return 0; }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this)) };
+    }
+    prev - 1
+}
+
+unsafe fn read_utf16(p: *const u16) -> Option<String> {
+    if p.is_null() { return None; }
+    let mut len = 0usize;
+    while unsafe { p.add(len).read_unaligned() } != 0 && len < 4096 {
+        len += 1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(p, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn check_local_url(url: &str) -> i32 {
+    if url.starts_with(r"\\") || url.starts_with("//") {
+        return MF_E_UNSUPPORTED_SCHEME;
+    }
+    let path = if let Some(rest) = url.strip_prefix("file:///") {
+        rest.to_string()
+    } else if let Some(rest) = url.strip_prefix("file://") {
+        if rest.starts_with('/') { rest.to_string() } else { return MF_E_UNSUPPORTED_SCHEME; }
+    } else if let Some((scheme, _)) = url.split_once(':') {
+        if scheme.len() > 1 {
+            return MF_E_UNSUPPORTED_SCHEME;
+        }
+        url.replace('\\', "/")
+    } else {
+        url.replace('\\', "/")
+    };
+    if !std::path::Path::new(&path).exists() {
+        return HRESULT_FILE_NOT_FOUND;
+    }
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+}
+
+extern "C" fn sr_create_from_url(
+    _this: *mut MfSourceResolverObj,
+    url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    out_type: *mut u32,
+    out_obj: *mut *mut c_void,
+) -> i32 {
+    if !out_type.is_null() { unsafe { out_type.write(0) }; }
+    if !out_obj.is_null() { unsafe { out_obj.write(core::ptr::null_mut()) }; }
+    let Some(url_str) = (unsafe { read_utf16(url) }) else {
+        return E_INVALIDARG;
+    };
+    check_local_url(&url_str)
+}
+
+extern "C" fn sr_create_from_stream(
+    _this: *mut MfSourceResolverObj,
+    stream: *mut c_void,
+    _url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    out_type: *mut u32,
+    out_obj: *mut *mut c_void,
+) -> i32 {
+    if !out_type.is_null() { unsafe { out_type.write(0) }; }
+    if !out_obj.is_null() { unsafe { out_obj.write(core::ptr::null_mut()) }; }
+    if stream.is_null() {
+        return E_INVALIDARG;
+    }
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+}
+
+extern "C" fn sr_cancel(_this: *mut MfSourceResolverObj, _cookie: *mut c_void) -> i32 {
     E_NOTIMPL
 }
 
+#[repr(C)]
+struct SrVTable([*const c_void; 10]);
+unsafe impl Sync for SrVTable {}
+
+static SR_VTABLE: SrVTable = SrVTable([
+    sr_qi as *const c_void,                 // 0 QueryInterface
+    sr_add_ref as *const c_void,            // 1 AddRef
+    sr_release as *const c_void,            // 2 Release
+    sr_create_from_url as *const c_void,    // 3 CreateObjectFromURL
+    sr_create_from_stream as *const c_void, // 4 CreateObjectFromByteStream
+    mf_not_impl as *const c_void,           // 5 BeginCreateObjectFromURL
+    mf_not_impl as *const c_void,           // 6 EndCreateObjectFromURL
+    mf_not_impl as *const c_void,           // 7 BeginCreateObjectFromByteStream
+    mf_not_impl as *const c_void,           // 8 EndCreateObjectFromByteStream
+    sr_cancel as *const c_void,             // 9 CancelObjectCreation
+]);
+
+extern "C" fn mf_create_source_resolver(out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let obj = Box::into_raw(Box::new(MfSourceResolverObj {
+        vtable: SR_VTABLE.0.as_ptr(),
+        ref_count: AtomicU32::new(1),
+    })) as *mut c_void;
+    crate::register_com_object(obj, 10);
+    unsafe { out.write(obj) };
+    S_OK
+}
+
 extern "C" fn mf_create_source_reader(
-    _src: *mut c_void,
+    src: *mut c_void,
     _attrs: *mut c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    if !out.is_null() {
-        unsafe { out.write(core::ptr::null_mut()) };
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { out.write(core::ptr::null_mut()) };
+    if src.is_null() {
+        return E_INVALIDARG;
     }
     E_NOTIMPL
 }
