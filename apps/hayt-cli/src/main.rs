@@ -948,17 +948,13 @@ fn mast_guest_env(
 
     let needs_win_path = |key: &str, m: &BTreeMap<String, String>| {
         m.get(key)
-            .map(|v| v.trim().is_empty() || v.trim().starts_with('/'))
+            .map(|v| {
+                let t = v.trim();
+                t.is_empty() || t.starts_with('/') || t.starts_with("Z:") || t.starts_with("z:")
+            })
             .unwrap_or(true)
     };
-    let game_dir_needs_mast_root = env
-        .get("HAYT_GAME_DIR")
-        .map(|v| {
-            let t = v.trim();
-            t.is_empty() || t.starts_with('/') || t.starts_with("Z:") || t.starts_with("z:")
-        })
-        .unwrap_or(true);
-    if game_dir_needs_mast_root {
+    if needs_win_path("HAYT_GAME_DIR", &env) {
         env.insert("HAYT_GAME_DIR".to_owned(), r"E:\".to_owned());
     }
     if needs_win_path("HAYT_CACHE_DIR", &env) {
@@ -2596,6 +2592,57 @@ exit 1\n";
         .unwrap();
         let guest_env_e = mast_guest_env(&resolved_e, []);
         assert_eq!(guest_env_e["HAYT_GAME_DIR"], r"E:\sub");
+    }
+
+    #[test]
+    fn mast_guest_env_rewrites_wine_z_cache_data_and_controls_paths() {
+        let root = workspace_root();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HAYT_CACHE_DIR".to_owned(), r"Z:\Users\tester\cache".to_owned());
+        overrides.insert("HAYT_DATA_DIR".to_owned(), r"z:\Users\tester\saves".to_owned());
+        overrides.insert(
+            "HAYT_CONTROLS_FILE".to_owned(),
+            r"Z:\Users\tester\saves\controls.ini".to_owned(),
+        );
+        let resolved = resolve_cli_config(
+            &root,
+            "",
+            Some("runtime=arm64-mast"),
+            None,
+            overrides,
+            &[],
+            false,
+        )
+        .unwrap();
+        let guest_env = mast_guest_env(&resolved, []);
+        assert_eq!(guest_env["HAYT_CACHE_DIR"], r"C:\hayt\cache");
+        assert_eq!(guest_env["HAYT_DATA_DIR"], r"C:\hayt\saves");
+        assert_eq!(
+            guest_env["HAYT_CONTROLS_FILE"],
+            r"C:\hayt\saves\controls.ini"
+        );
+
+        let mut c_ov = BTreeMap::new();
+        c_ov.insert("HAYT_CACHE_DIR".to_owned(), r"C:\custom\cache".to_owned());
+        c_ov.insert("HAYT_DATA_DIR".to_owned(), r"C:\custom\saves".to_owned());
+        c_ov.insert(
+            "HAYT_CONTROLS_FILE".to_owned(),
+            r"E:\controls.ini".to_owned(),
+        );
+        let resolved_c = resolve_cli_config(
+            &root,
+            "",
+            Some("runtime=arm64-mast"),
+            None,
+            c_ov,
+            &[],
+            false,
+        )
+        .unwrap();
+        let guest_env_c = mast_guest_env(&resolved_c, []);
+        assert_eq!(guest_env_c["HAYT_CACHE_DIR"], r"C:\custom\cache");
+        assert_eq!(guest_env_c["HAYT_DATA_DIR"], r"C:\custom\saves");
+        assert_eq!(guest_env_c["HAYT_CONTROLS_FILE"], r"E:\controls.ini");
     }
 
     #[test]
