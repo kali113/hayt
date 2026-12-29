@@ -29,6 +29,11 @@ Adapted code
   programs that get the LDS order, and the per-program key for it, adapted
   from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed
   for Hayt.
+- crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
+  dynamic bottom-level acceleration structures and skipping in-place refits for
+  non-opaque geometries, adapted with permission from Florida Driving Sim by
+  RobinWithoutBatman (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

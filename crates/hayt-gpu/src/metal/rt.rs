@@ -2233,13 +2233,24 @@ fn size_reuse() -> bool {
     *ON.get_or_init(|| !std::env::var("HAYT_METAL_RT_REUSE_SIZES").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Default periodic clean rebuild interval for refitted dynamic bottom levels,
+/// staggered by address so deformed AABBs do not bloat across many refits.
+const DEFAULT_REFRESH_EVERY: u32 = 16;
+
 fn refresh_interval() -> u32 {
     if test_switch(1) {
         return u32::from(test_switch(8));
     }
     static EVERY: OnceLock<u32> = OnceLock::new();
     *EVERY.get_or_init(|| std::env::var("HAYT_METAL_RT_REBUILD_EVERY").ok()
-        .and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_REFRESH_EVERY))
+}
+
+/// Whether a dynamic bottom-level geometry set may be refitted in place.
+/// Non-opaque geometries (word 8 == 0, e.g. foliage/hair/fences) are clean-built
+/// instead to avoid severe traversal cliffs after repeated refits.
+fn blas_allows_refit(words: &[RtGeometry]) -> bool {
+    words.iter().all(|w| w[8] != 0)
 }
 
 /// Spread the first rebuild over the interval, then rebuild every N eligible
@@ -2543,9 +2554,11 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             None
         };
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
-        // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
+        // Stage 3: an update where the structure stands, built to be refitted, of the same opaque geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
-        let eligible = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let eligible = job.flags & 0x20 != 0
+            && (job.top || blas_allows_refit(&words))
+            && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
         let previous = standing.as_ref().map_or(0, |s| s.updates);
         let refresh = eligible && refresh_due(job.dest, previous, refresh_interval());
         let refit = eligible && !refresh;
@@ -3869,5 +3882,21 @@ mod tests {
         assert_eq!(imm_big.len(), 4 + 6);
         assert_eq!(imm_big[0].dest, 0x20000);
         assert_eq!(imm_big[4].dest, 0x20000 + 4 * 0x100);
+    }
+
+    #[test]
+    fn non_opaque_blas_skips_in_place_refit_and_refresh_defaults_to_16() {
+        let mut opaque: RtGeometry = [0; 13];
+        opaque[8] = 1;
+        let mut non_opaque: RtGeometry = [0; 13];
+        non_opaque[8] = 0;
+
+        assert!(blas_allows_refit(&[opaque]));
+        assert!(!blas_allows_refit(&[non_opaque]));
+        assert!(!blas_allows_refit(&[opaque, non_opaque]));
+        assert_eq!(DEFAULT_REFRESH_EVERY, 16);
+        assert_eq!(refresh_interval(), 16);
+        let due_count = (0..16u32).filter(|&prev| refresh_due(0x1000, prev, DEFAULT_REFRESH_EVERY)).count();
+        assert_eq!(due_count, 1, "periodic clean rebuild triggers once every 16 updates");
     }
 }
