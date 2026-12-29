@@ -1764,6 +1764,35 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 set(&mut entries, "HAYT_ALPHA_LIGHT", "", ValueSource::HardwarePolicy("rays-rt"));
             }
         }
+        "compute" => {
+            // The title's own ray programs run as translated compute: its structure
+            // builder stays enabled (so HAYT_METAL_RT's hardware default must not
+            // suppress it), and the stand-ins stay off.
+            for (key, val) in [
+                ("HAYT_BVH_BUILDER", "1"),
+                ("HAYT_STRUCTURE_VIEWS", "1"),
+                ("HAYT_BVH_BRANCH", "3"),
+                ("HAYT_RAY_SKIP", "0"),
+                ("HAYT_AMBIENT", ""),
+                ("HAYT_ALPHA_LIGHT", ""),
+            ] {
+                if not_explicit(&entries, key) {
+                    set(&mut entries, key, val, ValueSource::HardwarePolicy("rays-compute"));
+                }
+            }
+            if not_explicit(&entries, "HAYT_METAL_RT") {
+                set(&mut entries, "HAYT_METAL_RT", "", ValueSource::HardwarePolicy("rays-compute"));
+            } else if entries
+                .get("HAYT_METAL_RT")
+                .is_some_and(|e| !e.value.trim().is_empty())
+            {
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_METAL_RT".to_owned(),
+                    message: "HAYT_RAYS=compute runs the title's own structure builder; unset HAYT_METAL_RT to keep it".to_owned(),
+                });
+            }
+        }
         "0" | "off" | "" => {
             for (key, val) in [
                 ("HAYT_AMBIENT", "estimate"),
@@ -2434,6 +2463,44 @@ mod tests {
         assert_eq!(off.get("HAYT_RAY_SKIP"), "activate,shadow");
         assert_eq!(off.get("HAYT_METAL_AMBIENT_RECIP"), "1");
         assert_eq!(off.get("HAYT_METAL_RT_FREE"), "");
+    }
+
+    #[test]
+    fn compute_rays_mode_derives_builder_views_and_clears_hardware_rt_default() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_RAYS".to_owned(), "compute".to_owned());
+        let compute = resolve(&ResolveInput {
+            host: HostCaps::default(),
+            explicit_env: env.clone(),
+            ..Default::default()
+        });
+        assert_eq!(compute.get("HAYT_BVH_BUILDER"), "1");
+        assert_eq!(compute.get("HAYT_STRUCTURE_VIEWS"), "1");
+        assert_eq!(compute.get("HAYT_BVH_BRANCH"), "3");
+        assert_eq!(compute.get("HAYT_RAY_SKIP"), "0");
+        assert_eq!(compute.get("HAYT_AMBIENT"), "");
+        assert_eq!(compute.get("HAYT_ALPHA_LIGHT"), "");
+        assert_eq!(compute.get("HAYT_METAL_RT"), "");
+        assert!(!compute.env_map().contains_key("HAYT_METAL_RT"));
+
+        let mut explicit_env = env;
+        explicit_env.insert("HAYT_BVH_BRANCH".to_owned(), "2".to_owned());
+        explicit_env.insert("HAYT_METAL_RT".to_owned(), "1".to_owned());
+        let overridden = resolve(&ResolveInput {
+            host: HostCaps::default(),
+            explicit_env,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_BVH_BRANCH"), "2");
+        assert_eq!(overridden.get("HAYT_METAL_RT"), "1");
+        assert!(
+            overridden
+                .diagnostics
+                .iter()
+                .any(|d| d.key == "HAYT_METAL_RT" && d.severity == DiagnosticSeverity::Warning),
+            "explicit HAYT_METAL_RT with compute rays should warn: {:?}",
+            overridden.diagnostics
+        );
     }
 
     #[test]
