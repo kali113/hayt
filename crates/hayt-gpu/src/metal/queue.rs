@@ -1541,7 +1541,7 @@ fn workers() {
             promote_queue_thread("hayt metal submit");
             let mut scratch = Vec::new();
             loop {
-                let job = {
+                let (job, joined) = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     let wait_start = (q.is_empty() && stats_timing_on()).then(std::time::Instant::now);
                     while q.is_empty() {
@@ -1603,7 +1603,7 @@ fn workers() {
                             owed.staging.extend(next_owed.staging);
                         }
                     }
-                    job
+                    (job, joined)
                 };
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed, .. } => {

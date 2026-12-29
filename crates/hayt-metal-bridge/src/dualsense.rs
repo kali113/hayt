@@ -236,8 +236,7 @@ pub fn fresh() {
 pub fn poll() -> Option<Sample> {
     let bridge = crate::bridge::active()?;
     let fresh = FRESH.swap(false, Ordering::AcqRel);
-    let mut pad = Sample::default();
-    let send = |sample: &mut Sample| {
+    poll_with(|sample: &mut Sample| {
         if fresh && sample.op == 0 {
             // An earlier bridge leaves an unknown op untouched: then the poll goes out as op 0.
             sample.op = 14;
@@ -249,17 +248,11 @@ pub fn poll() -> Option<Sample> {
             return ok;
         }
         bridge.dualsense_sample(sample)
-    };
-    poll_with_send(send, &mut pad)
+    })
 }
 
 #[cfg(any(windows, test))]
-fn poll_with(send: impl FnMut(&mut Sample) -> bool) -> Option<Sample> {
-    poll_with_send(send, &mut Sample::default())
-}
-
-#[cfg(any(windows, test))]
-fn poll_with_send(mut send: impl FnMut(&mut Sample) -> bool, pad: &mut Sample) -> Option<Sample> {
+fn poll_with(mut send: impl FnMut(&mut Sample) -> bool) -> Option<Sample> {
     static SUPPORTED: AtomicBool = AtomicBool::new(false);
     if CHANGED.load(Ordering::Acquire) != 0 {
         let changes = CHANGED.swap(0, Ordering::Acquire);

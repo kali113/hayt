@@ -224,6 +224,7 @@ mod tests {
             id: 0xb000_0000 + n * 64,
             size: 0,
             submitted: std::sync::atomic::AtomicBool::new(true),
+            mutated_epoch: AtomicU64::new(0),
         });
         std::mem::forget(object.clone());
         object
@@ -247,6 +248,8 @@ mod tests {
             updates: 0,
             places: None,
             compacted: None,
+            compacted_from_refit: false,
+            tlas_hash: None,
         });
         std::mem::forget(built.clone());
         built

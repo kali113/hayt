@@ -95,10 +95,6 @@ fn stub() -> Vec<u8> {
     code
 }
 
-fn wanted(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on" | "true" | "yes"))
-}
-
 /// Compares the code around the wait and puts the stub in its place.
 ///
 /// # Safety

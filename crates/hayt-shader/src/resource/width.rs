@@ -22,9 +22,9 @@
 //!
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 
-use super::{Resources, Role, Site, Source, Tracer, Waterfall};
+use super::{Resources, Role, Source, Tracer, Waterfall};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Reg, Value};
+use crate::ir::Reg;
 use crate::native::RootType;
 
 const LOOP: [&str; 6] = [

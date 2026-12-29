@@ -152,7 +152,7 @@ impl BridgeConfig {
         );
         let fg_raw = get("HAYT_METALFX_FG").map(str::trim);
         let (fg_enabled, fg_kind) = match fg_raw {
-            Some("0" | "false" | "off" | "OFF" | "") => (0, FG_KIND_NONE),
+            Some(_) if flag("HAYT_METALFX_FG", 1) == 0 => (0, FG_KIND_NONE),
             Some(s) if s.eq_ignore_ascii_case("redstone") || s.eq_ignore_ascii_case("amd-redstone") || s == "2" => {
                 (1, FG_KIND_REDSTONE)
             }

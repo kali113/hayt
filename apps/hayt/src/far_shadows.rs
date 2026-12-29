@@ -96,6 +96,7 @@ mod site {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::far_shadows::FACTOR_VALUE;
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
