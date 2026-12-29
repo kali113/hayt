@@ -19,6 +19,83 @@ typedef struct {
     int32_t audio_channels;
 } AvfHandle;
 
+static int32_t avf_setup_reader(AvfHandle *h, CMTime start) {
+    NSError *err = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:h->asset error:&err];
+    if (!reader || err) return -1;
+    if (CMTIME_IS_VALID(start) && CMTimeCompare(start, kCMTimeZero) > 0) {
+        reader.timeRange = CMTimeRangeMake(start, kCMTimePositiveInfinity);
+    }
+
+    AVAssetReaderTrackOutput *vo = nil;
+    int32_t has_v = 0;
+    NSArray<AVAssetTrack *> *videoTracks = [h->asset tracksWithMediaType:AVMediaTypeVideo];
+    if (videoTracks.count > 0) {
+        AVAssetTrack *vt = videoTracks.firstObject;
+        CGSize sz = vt.naturalSize;
+        CGAffineTransform t = vt.preferredTransform;
+        CGSize disp = CGSizeApplyAffineTransform(sz, t);
+        h->width = (int32_t)fabs(disp.width);
+        h->height = (int32_t)fabs(disp.height);
+        NSDictionary *settings = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
+        };
+        AVAssetReaderTrackOutput *cand =
+            [[AVAssetReaderTrackOutput alloc] initWithTrack:vt outputSettings:settings];
+        cand.alwaysCopiesSampleData = YES;
+        if ([reader canAddOutput:cand]) {
+            [reader addOutput:cand];
+            vo = cand;
+            has_v = 1;
+        }
+    }
+
+    AVAssetReaderTrackOutput *ao = nil;
+    int32_t has_a = 0;
+    NSArray<AVAssetTrack *> *audioTracks = [h->asset tracksWithMediaType:AVMediaTypeAudio];
+    if (audioTracks.count > 0) {
+        AVAssetTrack *at = audioTracks.firstObject;
+        NSDictionary *aSettings = @{
+            AVFormatIDKey: @(kAudioFormatLinearPCM),
+            AVLinearPCMBitDepthKey: @16,
+            AVLinearPCMIsFloatKey: @NO,
+            AVLinearPCMIsBigEndianKey: @NO,
+            AVLinearPCMIsNonInterleaved: @NO,
+        };
+        AVAssetReaderTrackOutput *cand =
+            [[AVAssetReaderTrackOutput alloc] initWithTrack:at outputSettings:aSettings];
+        cand.alwaysCopiesSampleData = YES;
+        if ([reader canAddOutput:cand]) {
+            [reader addOutput:cand];
+            ao = cand;
+            has_a = 1;
+            NSArray *fmts = at.formatDescriptions;
+            if (fmts.count > 0) {
+                CMAudioFormatDescriptionRef fd = (__bridge CMAudioFormatDescriptionRef)fmts.firstObject;
+                const AudioStreamBasicDescription *asbd =
+                    CMAudioFormatDescriptionGetStreamBasicDescription(fd);
+                if (asbd) {
+                    h->audio_rate = (int32_t)asbd->mSampleRate;
+                    h->audio_channels = (int32_t)asbd->mChannelsPerFrame;
+                }
+            }
+        }
+    }
+
+    if (!has_v && !has_a) return -1;
+    if (![reader startReading]) return -1;
+
+    if (h->reader) {
+        [h->reader cancelReading];
+    }
+    h->reader = reader;
+    h->video_out = vo;
+    h->audio_out = ao;
+    h->has_video = has_v;
+    h->has_audio = has_a;
+    return 0;
+}
+
 void *avf_open(
     const char *path,
     int32_t *out_w,
@@ -36,71 +113,12 @@ void *avf_open(
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
         if (!asset) return NULL;
 
-        NSError *err = nil;
-        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
-        if (!reader || err) return NULL;
-
         AvfHandle *h = (AvfHandle *)calloc(1, sizeof(AvfHandle));
         if (!h) return NULL;
         h->asset = asset;
-        h->reader = reader;
 
-        NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-        if (videoTracks.count > 0) {
-            AVAssetTrack *vt = videoTracks.firstObject;
-            CGSize sz = vt.naturalSize;
-            CGAffineTransform t = vt.preferredTransform;
-            CGSize disp = CGSizeApplyAffineTransform(sz, t);
-            h->width = (int32_t)fabs(disp.width);
-            h->height = (int32_t)fabs(disp.height);
-            NSDictionary *settings = @{
-                (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
-            };
-            AVAssetReaderTrackOutput *vo =
-                [[AVAssetReaderTrackOutput alloc] initWithTrack:vt outputSettings:settings];
-            vo.alwaysCopiesSampleData = YES;
-            if ([reader canAddOutput:vo]) {
-                [reader addOutput:vo];
-                h->video_out = vo;
-                h->has_video = 1;
-            }
-        }
-
-        NSArray<AVAssetTrack *> *audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        if (audioTracks.count > 0) {
-            AVAssetTrack *at = audioTracks.firstObject;
-            NSDictionary *aSettings = @{
-                AVFormatIDKey: @(kAudioFormatLinearPCM),
-                AVLinearPCMBitDepthKey: @16,
-                AVLinearPCMIsFloatKey: @NO,
-                AVLinearPCMIsBigEndianKey: @NO,
-                AVLinearPCMIsNonInterleaved: @NO,
-            };
-            AVAssetReaderTrackOutput *ao =
-                [[AVAssetReaderTrackOutput alloc] initWithTrack:at outputSettings:aSettings];
-            ao.alwaysCopiesSampleData = YES;
-            if ([reader canAddOutput:ao]) {
-                [reader addOutput:ao];
-                h->audio_out = ao;
-                h->has_audio = 1;
-                NSArray *fmts = at.formatDescriptions;
-                if (fmts.count > 0) {
-                    CMAudioFormatDescriptionRef fd = (__bridge CMAudioFormatDescriptionRef)fmts.firstObject;
-                    const AudioStreamBasicDescription *asbd =
-                        CMAudioFormatDescriptionGetStreamBasicDescription(fd);
-                    if (asbd) {
-                        h->audio_rate = (int32_t)asbd->mSampleRate;
-                        h->audio_channels = (int32_t)asbd->mChannelsPerFrame;
-                    }
-                }
-            }
-        }
-
-        if (!h->has_video && !h->has_audio) {
-            free(h);
-            return NULL;
-        }
-        if (![reader startReading]) {
+        if (avf_setup_reader(h, kCMTimeZero) != 0) {
+            h->asset = nil;
             free(h);
             return NULL;
         }
@@ -112,6 +130,15 @@ void *avf_open(
         if (out_audio_rate) *out_audio_rate = h->audio_rate;
         if (out_audio_ch) *out_audio_ch = h->audio_channels;
         return h;
+    }
+}
+
+int32_t avf_seek(void *handle, int64_t pos_100ns) {
+    if (!handle || pos_100ns < 0) return -1;
+    AvfHandle *h = (AvfHandle *)handle;
+    @autoreleasepool {
+        CMTime start = CMTimeMake(pos_100ns, 10000000);
+        return avf_setup_reader(h, start);
     }
 }
 

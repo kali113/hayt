@@ -15,6 +15,8 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    // Native host shim and small hand-written test sources.
+    "c", "cpp", "h", "m", "s", "def",
     // Measuring scripts (tools/macos).
     "py",
     // Source patches applied to the Wine Hayt runs on (tools/macos/patches).

@@ -165,6 +165,7 @@ unsafe extern "C" {
     ) -> i32;
     fn avf_free_buffer(ptr: *mut u8);
     fn avf_close(handle: *mut c_void);
+    fn avf_seek(handle: *mut c_void, pos_100ns: i64) -> i32;
 }
 
 struct AvfShared {
@@ -633,11 +634,40 @@ extern "C" fn srr_set_current_media_type(
 }
 
 extern "C" fn srr_set_current_position(
-    _this: *mut MfSourceReaderObj,
+    this: *mut MfSourceReaderObj,
     _guid_fmt: *const c_void,
-    _var_pos: *const c_void,
+    var_pos: *const c_void,
 ) -> i32 {
-    E_NOTIMPL
+    if this.is_null() || var_pos.is_null() {
+        return E_POINTER;
+    }
+    // PROPVARIANT: u16 vt at offset 0 (VT_I8 = 20), i64 hVal at offset 8.
+    let vt = unsafe { (var_pos as *const u16).read_unaligned() };
+    if vt != 20 {
+        return E_INVALIDARG;
+    }
+    let pos_100ns = unsafe { (var_pos as *const u8).add(8).cast::<i64>().read_unaligned() };
+    if pos_100ns < 0 {
+        return E_INVALIDARG;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pos_100ns;
+        return E_NOTIMPL;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let r = unsafe { &*this };
+        let guard = r.shared.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let h = *guard;
+        if h.is_null() {
+            return MF_E_NOT_INITIALIZED;
+        }
+        if unsafe { avf_seek(h, pos_100ns) } != 0 {
+            return E_INVALIDARG;
+        }
+        S_OK
+    }
 }
 
 extern "C" fn srr_read_sample(
@@ -1286,6 +1316,211 @@ extern "C" fn sr_create_from_stream(
     MF_E_UNSUPPORTED_BYTESTREAM_TYPE
 }
 
+// {AC6B7889-0740-4D51-8619-905994A55CC6}
+const IID_IMFASYNCRESULT: [u8; 16] = [
+    0x89, 0x78, 0x6b, 0xac, 0x40, 0x07, 0x51, 0x4d,
+    0x86, 0x19, 0x90, 0x59, 0x94, 0xa5, 0x5c, 0xc6,
+];
+
+#[repr(C)]
+struct MfAsyncResultObj {
+    vtable: *const *const c_void,
+    ref_count: AtomicU32,
+    state: *mut c_void,
+    status: i32,
+    obj_type: u32,
+    media_source: *mut c_void,
+}
+
+unsafe fn com_add_ref_raw(obj: *mut c_void) {
+    if obj.is_null() { return; }
+    let vtbl = unsafe { *(obj as *const *const *const c_void) };
+    let add_ref = unsafe { *vtbl.add(1) } as u64;
+    if add_ref != 0 {
+        let _ = hayt_rt::call_guest(add_ref, &[obj as u64], 0);
+    }
+}
+
+unsafe fn com_release_raw(obj: *mut c_void) {
+    if obj.is_null() { return; }
+    let vtbl = unsafe { *(obj as *const *const *const c_void) };
+    let rel = unsafe { *vtbl.add(2) } as u64;
+    if rel != 0 {
+        let _ = hayt_rt::call_guest(rel, &[obj as u64], 0);
+    }
+}
+
+extern "C" fn ar_qi(this: *mut MfAsyncResultObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(iid) = (unsafe { read_guid(riid) }) else { return E_INVALIDARG };
+    if iid == IID_IUNKNOWN || iid == IID_IMFASYNCRESULT {
+        ar_add_ref(this);
+        unsafe { out.write(this as *mut c_void) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "C" fn ar_add_ref(this: *mut MfAsyncResultObj) -> u32 {
+    if this.is_null() { return 0; }
+    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+extern "C" fn ar_release(this: *mut MfAsyncResultObj) -> u32 {
+    if this.is_null() { return 0; }
+    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let obj = unsafe { Box::from_raw(this) };
+        if !obj.media_source.is_null() {
+            ms_release(obj.media_source as *mut MfMediaSourceObj);
+        }
+        if !obj.state.is_null() {
+            unsafe { com_release_raw(obj.state) };
+        }
+    }
+    prev - 1
+}
+
+extern "C" fn ar_get_state(this: *mut MfAsyncResultObj, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    let s = unsafe { (*this).state };
+    if !s.is_null() {
+        unsafe { com_add_ref_raw(s) };
+    }
+    unsafe { out.write(s) };
+    S_OK
+}
+
+extern "C" fn ar_get_status(this: *mut MfAsyncResultObj) -> i32 {
+    unsafe { (*this).status }
+}
+
+extern "C" fn ar_set_status(this: *mut MfAsyncResultObj, status: i32) -> i32 {
+    unsafe { (*this).status = status };
+    S_OK
+}
+
+extern "C" fn ar_get_object(this: *mut MfAsyncResultObj, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    let ms = unsafe { (*this).media_source };
+    if ms.is_null() {
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_POINTER;
+    }
+    ms_add_ref(ms as *mut MfMediaSourceObj);
+    unsafe { out.write(ms) };
+    S_OK
+}
+
+extern "C" fn ar_get_state_no_add_ref(this: *mut MfAsyncResultObj) -> *mut c_void {
+    unsafe { (*this).state }
+}
+
+#[repr(C)]
+struct ArVTable([*const c_void; 8]);
+unsafe impl Sync for ArVTable {}
+
+static AR_VTABLE: ArVTable = ArVTable([
+    ar_qi as *const c_void,                 // 0 QueryInterface
+    ar_add_ref as *const c_void,            // 1 AddRef
+    ar_release as *const c_void,            // 2 Release
+    ar_get_state as *const c_void,          // 3 GetState
+    ar_get_status as *const c_void,         // 4 GetStatus
+    ar_set_status as *const c_void,         // 5 SetStatus
+    ar_get_object as *const c_void,         // 6 GetObject
+    ar_get_state_no_add_ref as *const c_void,// 7 GetStateNoAddRef
+]);
+
+extern "C" fn sr_begin_create_from_url(
+    this: *mut MfSourceResolverObj,
+    url: *const u16,
+    flags: u32,
+    props: *mut c_void,
+    cancel_cookie: *mut *mut c_void,
+    callback: *mut c_void,
+    state: *mut c_void,
+) -> i32 {
+    if !cancel_cookie.is_null() {
+        unsafe { cancel_cookie.write(core::ptr::null_mut()) };
+    }
+    if callback.is_null() {
+        return E_POINTER;
+    }
+    let Some(url_str) = (unsafe { read_utf16(url) }) else {
+        return E_INVALIDARG;
+    };
+    let path = match resolve_local_path(&url_str) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
+    if !state.is_null() {
+        unsafe { com_add_ref_raw(state) };
+    }
+    let ar = Box::into_raw(Box::new(MfAsyncResultObj {
+        vtable: AR_VTABLE.0.as_ptr(),
+        ref_count: AtomicU32::new(1),
+        state,
+        status: S_OK,
+        obj_type: 0,
+        media_source: core::ptr::null_mut(),
+    }));
+    crate::register_com_object(ar as *const c_void, 8);
+    let mut obj_type = 0u32;
+    let mut ms: *mut c_void = core::ptr::null_mut();
+    let hr = sr_create_from_url(this, url, flags, props, &mut obj_type, &mut ms);
+    let _ = path;
+    unsafe {
+        (*ar).status = hr;
+        (*ar).obj_type = obj_type;
+        (*ar).media_source = ms;
+    }
+    // IMFAsyncCallback vtable: 0 QI, 1 AddRef, 2 Release, 3 GetParameters, 4 Invoke
+    let cb_vtbl = unsafe { *(callback as *const *const *const c_void) };
+    let invoke_fn = unsafe { *cb_vtbl.add(4) } as u64;
+    if invoke_fn != 0 {
+        let _ = hayt_rt::call_guest(invoke_fn, &[callback as u64, ar as u64], 0);
+    }
+    ar_release(ar);
+    S_OK
+}
+
+extern "C" fn sr_end_create_from_url(
+    _this: *mut MfSourceResolverObj,
+    result: *mut c_void,
+    out_type: *mut u32,
+    out_obj: *mut *mut c_void,
+) -> i32 {
+    if !out_type.is_null() { unsafe { out_type.write(0) }; }
+    if !out_obj.is_null() { unsafe { out_obj.write(core::ptr::null_mut()) }; }
+    if result.is_null() {
+        return E_POINTER;
+    }
+    let vtbl = unsafe { *(result as *const *const *const c_void) };
+    if vtbl != AR_VTABLE.0.as_ptr() {
+        return E_INVALIDARG;
+    }
+    let ar = unsafe { &*(result as *const MfAsyncResultObj) };
+    if ar.status != S_OK {
+        return ar.status;
+    }
+    if ar.media_source.is_null() {
+        return E_POINTER;
+    }
+    ms_add_ref(ar.media_source as *mut MfMediaSourceObj);
+    if !out_type.is_null() {
+        unsafe { out_type.write(ar.obj_type) };
+    }
+    if !out_obj.is_null() {
+        unsafe { out_obj.write(ar.media_source) };
+    } else {
+        ms_release(ar.media_source as *mut MfMediaSourceObj);
+    }
+    S_OK
+}
+
 extern "C" fn sr_cancel(_this: *mut MfSourceResolverObj, _cookie: *mut c_void) -> i32 {
     E_NOTIMPL
 }
@@ -1295,16 +1530,16 @@ struct SrVTable([*const c_void; 10]);
 unsafe impl Sync for SrVTable {}
 
 static SR_VTABLE: SrVTable = SrVTable([
-    sr_qi as *const c_void,                 // 0 QueryInterface
-    sr_add_ref as *const c_void,            // 1 AddRef
-    sr_release as *const c_void,            // 2 Release
-    sr_create_from_url as *const c_void,    // 3 CreateObjectFromURL
-    sr_create_from_stream as *const c_void, // 4 CreateObjectFromByteStream
-    mf_not_impl as *const c_void,           // 5 BeginCreateObjectFromURL
-    mf_not_impl as *const c_void,           // 6 EndCreateObjectFromURL
-    mf_not_impl as *const c_void,           // 7 BeginCreateObjectFromByteStream
-    mf_not_impl as *const c_void,           // 8 EndCreateObjectFromByteStream
-    sr_cancel as *const c_void,             // 9 CancelObjectCreation
+    sr_qi as *const c_void,                  // 0 QueryInterface
+    sr_add_ref as *const c_void,             // 1 AddRef
+    sr_release as *const c_void,             // 2 Release
+    sr_create_from_url as *const c_void,     // 3 CreateObjectFromURL
+    sr_create_from_stream as *const c_void,  // 4 CreateObjectFromByteStream
+    sr_begin_create_from_url as *const c_void,// 5 BeginCreateObjectFromURL
+    sr_end_create_from_url as *const c_void, // 6 EndCreateObjectFromURL
+    mf_not_impl as *const c_void,            // 7 BeginCreateObjectFromByteStream
+    mf_not_impl as *const c_void,            // 8 EndCreateObjectFromByteStream
+    sr_cancel as *const c_void,              // 9 CancelObjectCreation
 ]);
 
 extern "C" fn mf_create_source_resolver(out: *mut *mut c_void) -> i32 {

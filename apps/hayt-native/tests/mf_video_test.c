@@ -39,12 +39,60 @@ typedef HRESULT (__stdcall *FnGetNativeMediaType)(
     ComObj *self, DWORD streamIdx, DWORD typeIdx, ComObj **outMt);
 typedef HRESULT (__stdcall *FnGetUINT32)(ComObj *self, const GUID *key, DWORD *out);
 typedef HRESULT (__stdcall *FnGetUINT64)(ComObj *self, const GUID *key, uint64_t *out);
+typedef HRESULT (__stdcall *FnSetCurrentPosition)(
+    ComObj *self, const GUID *guidFmt, const void *varPos);
+typedef HRESULT (__stdcall *FnBeginCreateObjectFromURL)(
+    ComObj *self, const uint16_t *url, DWORD flags, void *props,
+    ComObj **outCancel, ComObj *callback, ComObj *state);
+typedef HRESULT (__stdcall *FnEndCreateObjectFromURL)(
+    ComObj *self, ComObj *result, DWORD *outType, ComObj **outObj);
 typedef HRESULT (__stdcall *FnReadSample)(
     ComObj *self, DWORD streamIdx, DWORD ctrlFlags,
     DWORD *outActualIdx, DWORD *outFlags, LONGLONG *outTs, ComObj **outSample);
 typedef HRESULT (__stdcall *FnGetBufferByIndex)(ComObj *self, DWORD idx, ComObj **outBuf);
 typedef HRESULT (__stdcall *FnLock)(ComObj *self, uint8_t **outPtr, DWORD *outMax, DWORD *outCur);
 typedef HRESULT (__stdcall *FnUnlock)(ComObj *self);
+
+static const GUID kGUID_NULL = { 0, 0, 0, {0} };
+
+typedef struct {
+    uint16_t vt;
+    uint16_t r1, r2, r3;
+    int64_t hVal;
+} PropVarI8;
+
+static int g_async_invoked = 0;
+static DWORD g_async_obj_type = 99;
+static ComObj *g_async_source = NULL;
+static ComObj *g_async_resolver = NULL;
+
+static HRESULT __stdcall cb_qi(ComObj *self, const GUID *riid, void **out) {
+    (void)riid;
+    *out = self;
+    return S_OK;
+}
+static ULONG __stdcall cb_add_ref(ComObj *self) { (void)self; return 1; }
+static ULONG __stdcall cb_release(ComObj *self) { (void)self; return 1; }
+static HRESULT __stdcall cb_get_params(ComObj *self, DWORD *flags, DWORD *queue) {
+    (void)self; (void)flags; (void)queue;
+    return S_OK;
+}
+static HRESULT __stdcall cb_invoke(ComObj *self, ComObj *asyncResult) {
+    (void)self;
+    FnEndCreateObjectFromURL endUrl = (FnEndCreateObjectFromURL)g_async_resolver->vtbl[6];
+    HRESULT hr = endUrl(g_async_resolver, asyncResult, &g_async_obj_type, &g_async_source);
+    if (hr == S_OK && g_async_source) {
+        g_async_invoked = 1;
+    }
+    return hr;
+}
+static void *g_cb_vtbl[5] = {
+    (void *)cb_qi,
+    (void *)cb_add_ref,
+    (void *)cb_release,
+    (void *)cb_get_params,
+    (void *)cb_invoke,
+};
 
 // UTF-16LE literal helper for /tmp/hayt_test_video.mp4
 static const uint16_t kVideoPath[] = {
@@ -154,8 +202,51 @@ int main(void) {
     }
     if (audioSamples < 1) return 22;
 
+    // Test SetCurrentPosition: seek to 0.2s (2,000,000 100ns units).
+    FnSetCurrentPosition setPos = (FnSetCurrentPosition)reader->vtbl[8];
+    PropVarI8 seekPos = { 20 /*VT_I8*/, 0, 0, 0, 2000000LL };
+    if (setPos(reader, &kGUID_NULL, &seekPos) != S_OK) return 23;
+    {
+        DWORD actualIdx = 99, flags = 0;
+        LONGLONG ts = -1;
+        ComObj *sample = NULL;
+        if (readSample(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                       &actualIdx, &flags, &ts, &sample) != S_OK) return 24;
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) || !sample) return 25;
+        if (ts < 1500000LL) return 26;
+        ((FnRelease)sample->vtbl[2])(sample);
+    }
+
+    // Seek back to 0 and verify timestamp returns near 0.
+    seekPos.hVal = 0;
+    if (setPos(reader, &kGUID_NULL, &seekPos) != S_OK) return 27;
+    {
+        DWORD actualIdx = 99, flags = 0;
+        LONGLONG ts = -1;
+        ComObj *sample = NULL;
+        if (readSample(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                       &actualIdx, &flags, &ts, &sample) != S_OK) return 28;
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) || !sample) return 29;
+        if (ts > 1000000LL) return 30;
+        ((FnRelease)sample->vtbl[2])(sample);
+    }
+
     ((FnRelease)reader->vtbl[2])(reader);
     ((FnRelease)source->vtbl[2])(source);
+
+    // Test async BeginCreateObjectFromURL + EndCreateObjectFromURL via callback.
+    ComObj asyncCb = { g_cb_vtbl };
+    g_async_resolver = resolver;
+    g_async_invoked = 0;
+    g_async_obj_type = 99;
+    g_async_source = NULL;
+    FnBeginCreateObjectFromURL beginUrl = (FnBeginCreateObjectFromURL)resolver->vtbl[5];
+    if (beginUrl(resolver, kVideoPath, 1 /*MF_RESOLUTION_MEDIASOURCE*/, NULL, NULL, &asyncCb, NULL) != S_OK) {
+        return 31;
+    }
+    if (!g_async_invoked || g_async_obj_type != 0 || !g_async_source) return 32;
+    ((FnRelease)g_async_source->vtbl[2])(g_async_source);
+
     ((FnRelease)resolver->vtbl[2])(resolver);
     return 0;
 }
