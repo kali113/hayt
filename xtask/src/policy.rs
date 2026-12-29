@@ -15,8 +15,6 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    // Native host shim and small hand-written test sources.
-    "c", "cpp", "h", "m", "s", "def",
     // Measuring scripts (tools/macos).
     "py",
     // Source patches applied to the Wine Hayt runs on (tools/macos/patches).
@@ -200,12 +198,17 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // The static recompiler's C runtime, headers, and test fixture sources.
     let recomp_source = path.starts_with("crates/hayt-recomp/")
         && matches!(ext.as_deref(), Some("c" | "h" | "cpp" | "def"));
+    // The native ARM64 host's Objective-C shim and its hand-written test programs.
+    let native_source = path == "apps/hayt-native/src/avf_media.m"
+        || (path.starts_with("apps/hayt-native/tests/")
+            && matches!(ext.as_deref(), Some("c" | "cpp" | "h" | "s" | "def")));
     let allowed = path == "tools/macos/prewarm-window.swift"
         || readme_art
         || community_source
         || launcher_source
         || metal_source
         || recomp_source
+        || native_source
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -415,6 +418,16 @@ mod tests {
             !check("tools/metal/x.m", b"MZ\x90\0").is_empty(),
             "magic still wins"
         );
+    }
+
+    #[test]
+    fn native_host_sources_pass_only_in_their_folders() {
+        assert!(check("apps/hayt-native/src/avf_media.m", b"int x;\n").is_empty());
+        assert!(check("apps/hayt-native/tests/t.c", b"int x;\n").is_empty());
+        assert!(check("apps/hayt-native/tests/t.def", b"EXPORTS\n").is_empty());
+        assert!(!check("apps/hayt-native/src/other.c", b"int x;\n").is_empty());
+        assert!(!check("crates/x/src/t.h", b"int x;\n").is_empty());
+        assert!(!check("docs/t.s", b"nop\n").is_empty());
     }
 
     #[test]

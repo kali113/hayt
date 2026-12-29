@@ -138,7 +138,7 @@ def make_dxbc(parts) -> bytes:
 def fmt_c_array(name: str, data: bytes) -> str:
     lines = [f"static const unsigned char {name}[] = {{"]
     for i in range(0, len(data), 16):
-        chunk = ", ".join(f"{b:3d}" for b in data[i : i + 16])
+        chunk = ", ".join(f"0x{b:02x}" for b in data[i : i + 16])
         lines.append(f"    {chunk},")
     lines.append("};")
     lines.append(f"static const unsigned int {name}_len = {len(data)};")

@@ -264,6 +264,7 @@ dependencies = [
  "hayt-core",
  "hayt-formats",
  "hayt-metal-bridge",
+ "hayt-platform",
  "opus-pure",
  "tempfile",
  "tracing",
@@ -371,6 +372,7 @@ dependencies = [
  "hayt-loader",
  "hayt-metal-bridge",
  "hayt-pe",
+ "hayt-platform",
  "hayt-replay",
  "miniz_oxide",
  "opus-pure",
@@ -446,6 +448,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "cc",
  "clap",
  "hayt-audio",
  "hayt-core",

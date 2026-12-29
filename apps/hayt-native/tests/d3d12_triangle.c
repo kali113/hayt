@@ -9,6 +9,9 @@
  *   4. Record ClearRenderTargetView -> ResourceBarrier -> CopyTextureRegion -> Close.
  *   5. Execute on the queue, signal fence, wait, map readback, verify every pixel.
  *
+ * The shader header is generated, not committed:
+ *   python3 gen_rdna2_shaders.py
+ *
  * Compiled with:
  *   x86_64-w64-mingw32-dlltool -d d3d12_xs.def -l libd3d12_xs.a
  *   x86_64-w64-mingw32-gcc -O2 -nostdlib -e _start -Wl,--subsystem,console \

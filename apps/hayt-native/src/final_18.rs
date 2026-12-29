@@ -21,7 +21,7 @@
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 
 use hayt_audio::{apu, dsp};
 use hayt_gpu::device;
@@ -43,6 +43,40 @@ const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = 0xC00D_36C4_u32 as i32;
 const MF_E_INVALIDSTREAMNUMBER: i32 = 0xC00D_36B3_u32 as i32;
 const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9_u32 as i32;
 const MF_E_NOT_INITIALIZED: i32 = 0xC00D_36B6_u32 as i32;
+const MF_VIDEO_FORMAT_NV12: [u8; 16] = [
+    0x4e, 0x56, 0x31, 0x32, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const MF_VIDEO_FORMAT_RGB32: [u8; 16] = [
+    0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const MF_AUDIO_FORMAT_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const MF_MT_DEFAULT_STRIDE: [u8; 16] = [
+    0x48, 0x4e, 0x4b, 0x64, 0x02, 0x1e, 0x16, 0x45,
+    0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6,
+];
+const MF_MT_AUDIO_BLOCK_ALIGNMENT: [u8; 16] = [
+    0x30, 0xe2, 0x2d, 0x32, 0xeb, 0x9e, 0xbd, 0x43,
+    0xab, 0x7a, 0xff, 0x41, 0x22, 0x51, 0x54, 0x1d,
+];
+const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: [u8; 16] = [
+    0xc8, 0x75, 0xab, 0x1a, 0xef, 0xcf, 0x1c, 0x45,
+    0xab, 0x95, 0xac, 0x03, 0x4b, 0x8e, 0x17, 0x31,
+];
+const MF_PD_DURATION: [u8; 16] = [
+    0x33, 0x0d, 0x99, 0x6c, 0x8e, 0xbb, 0x7a, 0x47,
+    0x85, 0x98, 0x0d, 0x5d, 0x96, 0xfc, 0xd8, 0x8a,
+];
+const MF_SOURCE_READER_ALL_STREAMS: u32 = 0xFFFF_FFFE;
+const MF_SOURCE_READER_ANY_STREAM: u32 = 0xFFFF_FFFE;
+const MF_SOURCE_READER_MEDIASOURCE: u32 = 0xFFFF_FFFF;
+const MF_E_UNSUPPORTED_SERVICE: i32 = 0xC00D_36BA_u32 as i32;
+const MF_E_OPERATION_CANCELLED: i32 = 0xC00D_36ED_u32 as i32;
+const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
 const MF_OBJECT_MEDIASOURCE: u32 = 0;
@@ -154,6 +188,7 @@ unsafe extern "C" {
         out_has_audio: *mut i32,
         out_audio_rate: *mut i32,
         out_audio_ch: *mut i32,
+        out_duration_100ns: *mut i64,
     ) -> *mut c_void;
     fn avf_read_sample(
         handle: *mut c_void,
@@ -161,8 +196,9 @@ unsafe extern "C" {
         out_data: *mut *mut u8,
         out_len: *mut u32,
         out_ts_100ns: *mut i64,
-        out_eof: *mut i32,
+        out_dur_100ns: *mut i64,
     ) -> i32;
+    fn avf_set_format(handle: *mut c_void, stream_idx: i32, format: i32) -> i32;
     fn avf_free_buffer(ptr: *mut u8);
     fn avf_close(handle: *mut c_void);
     fn avf_seek(handle: *mut c_void, pos_100ns: i64) -> i32;
@@ -176,6 +212,15 @@ struct AvfShared {
     has_audio: bool,
     audio_rate: i32,
     audio_channels: i32,
+    duration_100ns: i64,
+    /// Video: 0 BGRA, 1 NV12. Audio: 0 int16, 1 float32.
+    video_format: AtomicU32,
+    audio_format: AtomicU32,
+    /// Where each stream is, to pick one for "any stream".
+    video_next: AtomicI64,
+    audio_next: AtomicI64,
+    /// The copy of a byte stream, deleted with the source.
+    _temp: Option<tempfile::TempPath>,
 }
 
 unsafe impl Send for AvfShared {}
@@ -295,6 +340,7 @@ struct MfSampleObj {
     vtable: *const *const c_void,
     ref_count: AtomicU32,
     timestamp_100ns: i64,
+    duration_100ns: i64,
     buffer: *mut MfMediaBufferObj,
 }
 
@@ -340,6 +386,21 @@ extern "C" fn smp_get_time(this: *mut MfSampleObj, out: *mut i64) -> i32 {
 extern "C" fn smp_set_time(this: *mut MfSampleObj, ts: i64) -> i32 {
     unsafe { (*this).timestamp_100ns = ts };
     S_OK
+}
+
+extern "C" fn smp_get_duration(this: *mut MfSampleObj, out: *mut i64) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write((*this).duration_100ns) };
+    S_OK
+}
+
+extern "C" fn smp_set_duration(this: *mut MfSampleObj, duration: i64) -> i32 {
+    unsafe { (*this).duration_100ns = duration };
+    S_OK
+}
+
+extern "C" fn smp_contiguous(this: *mut MfSampleObj, out: *mut *mut c_void) -> i32 {
+    smp_get_buf_by_idx(this, 0, out)
 }
 
 extern "C" fn smp_get_buf_count(this: *mut MfSampleObj, out: *mut u32) -> i32 {
@@ -413,11 +474,11 @@ static SMP_VTABLE: SmpVTable = SmpVTable([
     mf_not_impl as *const c_void,      // 34 SetSampleFlags
     smp_get_time as *const c_void,     // 35 GetSampleTime
     smp_set_time as *const c_void,     // 36 SetSampleTime
-    mf_not_impl as *const c_void,      // 37 GetSampleDuration
-    mf_not_impl as *const c_void,      // 38 SetSampleDuration
+    smp_get_duration as *const c_void, // 37 GetSampleDuration
+    smp_set_duration as *const c_void, // 38 SetSampleDuration
     smp_get_buf_count as *const c_void,// 39 GetBufferCount
     smp_get_buf_by_idx as *const c_void,// 40 GetBufferByIndex
-    smp_get_buf_by_idx as *const c_void,// 41 ConvertToContiguousBuffer (same single buffer)
+    smp_contiguous as *const c_void,   // 41 ConvertToContiguousBuffer (the single buffer)
     mf_not_impl as *const c_void,      // 42 AddBuffer
     mf_not_impl as *const c_void,      // 43 RemoveBufferByIndex
     mf_not_impl as *const c_void,      // 44 RemoveAllBuffers
@@ -475,6 +536,13 @@ extern "C" fn ms_shutdown(this: *mut MfMediaSourceObj) -> i32 {
     S_OK
 }
 
+extern "C" fn ms_get_characteristics(_this: *mut MfMediaSourceObj, out: *mut u32) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    // MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE
+    unsafe { out.write(0x2 | 0x4) };
+    S_OK
+}
+
 #[repr(C)]
 struct MsVTable([*const c_void; 13]);
 unsafe impl Sync for MsVTable {}
@@ -487,7 +555,7 @@ static MS_VTABLE: MsVTable = MsVTable([
     mf_not_impl as *const c_void, // 4 BeginGetEvent
     mf_not_impl as *const c_void, // 5 EndGetEvent
     mf_not_impl as *const c_void, // 6 QueueEvent
-    mf_not_impl as *const c_void, // 7 GetCharacteristics
+    ms_get_characteristics as *const c_void, // 7 GetCharacteristics
     mf_not_impl as *const c_void, // 8 CreatePresentationDescriptor
     mf_not_impl as *const c_void, // 9 Start
     mf_not_impl as *const c_void, // 10 Stop
@@ -500,14 +568,21 @@ struct MfSourceReaderObj {
     vtable: *const *const c_void,
     ref_count: AtomicU32,
     shared: std::sync::Arc<AvfShared>,
-    video_selected: std::sync::atomic::AtomicBool,
-    audio_selected: std::sync::atomic::AtomicBool,
+    video_selected: AtomicBool,
+    audio_selected: AtomicBool,
+    video_ended: AtomicBool,
+    audio_ended: AtomicBool,
 }
 
+/// Our stream number (0 video, 1 audio) for a reader stream index. Streams are numbered from 0 as the file has
+/// them, so the audio of an audio-only file is stream 0.
 fn map_stream_index(shared: &AvfShared, stream_idx: u32) -> Option<i32> {
     match stream_idx {
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM | 0 if shared.has_video => Some(0),
-        MF_SOURCE_READER_FIRST_AUDIO_STREAM | 1 if shared.has_audio => Some(1),
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM if shared.has_video => Some(0),
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM if shared.has_audio => Some(1),
+        0 if shared.has_video => Some(0),
+        0 if shared.has_audio => Some(1),
+        1 if shared.has_video && shared.has_audio => Some(1),
         _ => None,
     }
 }
@@ -517,20 +592,81 @@ fn build_stream_media_type(shared: &AvfShared, mapped: i32, out: *mut *mut c_voi
     let hr = mf_create_media_type(&mut mt_ptr);
     if hr != S_OK { return hr; }
     let mt = mt_ptr as *mut MfAttributesObj;
+    let guid = |key: &[u8; 16], val: &[u8; 16]| {
+        mf_set_guid(mt, key.as_ptr().cast(), val.as_ptr().cast());
+    };
+    let num = |key: &[u8; 16], val: u32| {
+        mf_set_u32(mt, key.as_ptr().cast(), val);
+    };
     if mapped == 0 {
-        mf_set_guid(mt, MF_MT_MAJOR_TYPE.as_ptr().cast(), MF_MEDIA_TYPE_VIDEO.as_ptr().cast());
-        mf_set_guid(mt, MF_MT_SUBTYPE.as_ptr().cast(), MF_VIDEO_FORMAT_ARGB32.as_ptr().cast());
-        let frame_size = ((shared.width.max(0) as u64) << 32) | (shared.height.max(0) as u64);
+        let nv12 = shared.video_format.load(Ordering::Relaxed) == 1;
+        let width = shared.width.max(0) as u32;
+        guid(&MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+        guid(&MF_MT_SUBTYPE, if nv12 { &MF_VIDEO_FORMAT_NV12 } else { &MF_VIDEO_FORMAT_ARGB32 });
+        let frame_size = (u64::from(width) << 32) | (shared.height.max(0) as u64);
         mf_set_u64(mt, MF_MT_FRAME_SIZE.as_ptr().cast(), frame_size);
+        num(&MF_MT_DEFAULT_STRIDE, if nv12 { width } else { width * 4 });
     } else {
-        mf_set_guid(mt, MF_MT_MAJOR_TYPE.as_ptr().cast(), MF_MEDIA_TYPE_AUDIO.as_ptr().cast());
-        mf_set_guid(mt, MF_MT_SUBTYPE.as_ptr().cast(), MF_AUDIO_FORMAT_PCM.as_ptr().cast());
-        mf_set_u32(mt, MF_MT_AUDIO_SAMPLES_PER_SECOND.as_ptr().cast(), shared.audio_rate.max(0) as u32);
-        mf_set_u32(mt, MF_MT_AUDIO_NUM_CHANNELS.as_ptr().cast(), shared.audio_channels.max(0) as u32);
-        mf_set_u32(mt, MF_MT_AUDIO_BITS_PER_SAMPLE.as_ptr().cast(), 16);
+        let float = shared.audio_format.load(Ordering::Relaxed) == 1;
+        let rate = shared.audio_rate.max(0) as u32;
+        let channels = shared.audio_channels.max(0) as u32;
+        let bits = if float { 32 } else { 16 };
+        guid(&MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO);
+        guid(&MF_MT_SUBTYPE, if float { &MF_AUDIO_FORMAT_FLOAT } else { &MF_AUDIO_FORMAT_PCM });
+        num(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        num(&MF_MT_AUDIO_NUM_CHANNELS, channels);
+        num(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+        num(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * bits / 8);
+        num(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels * bits / 8);
     }
     unsafe { out.write(mt_ptr) };
     S_OK
+}
+
+/// The output format a requested media type asks for. Anything we would not actually deliver is refused.
+fn requested_format(shared: &AvfShared, mapped: i32, mt: *mut c_void) -> Result<i32, i32> {
+    if mt.is_null() {
+        return Err(E_POINTER);
+    }
+    // SAFETY: a COM object starts with its vtable pointer; only our own attribute objects are read further.
+    if unsafe { *(mt as *const *const *const c_void) } != MF_VTABLE.0.as_ptr() {
+        return Err(E_INVALIDARG);
+    }
+    let map = unsafe { lock_map(mt as *mut MfAttributesObj) };
+    let guid = |key: &[u8; 16]| match map.get(key) {
+        Some(AttrValue::Guid(g)) => Some(*g),
+        _ => None,
+    };
+    let differs = |key: &[u8; 16], have: u32| matches!(map.get(key), Some(AttrValue::U32(v)) if *v != have);
+    let major = if mapped == 0 { MF_MEDIA_TYPE_VIDEO } else { MF_MEDIA_TYPE_AUDIO };
+    if guid(&MF_MT_MAJOR_TYPE).is_some_and(|g| g != major) {
+        return Err(MF_E_INVALIDTYPE);
+    }
+    let subtype = guid(&MF_MT_SUBTYPE);
+    let format = if mapped == 0 {
+        match subtype {
+            None => shared.video_format.load(Ordering::Relaxed) as i32,
+            Some(g) if g == MF_VIDEO_FORMAT_ARGB32 || g == MF_VIDEO_FORMAT_RGB32 => 0,
+            Some(g) if g == MF_VIDEO_FORMAT_NV12 => 1,
+            Some(_) => return Err(MF_E_INVALIDTYPE),
+        }
+    } else {
+        let format = match subtype {
+            None => shared.audio_format.load(Ordering::Relaxed) as i32,
+            Some(g) if g == MF_AUDIO_FORMAT_PCM => 0,
+            Some(g) if g == MF_AUDIO_FORMAT_FLOAT => 1,
+            Some(_) => return Err(MF_E_INVALIDTYPE),
+        };
+        // No resampling or downmix here.
+        if differs(&MF_MT_AUDIO_SAMPLES_PER_SECOND, shared.audio_rate as u32)
+            || differs(&MF_MT_AUDIO_NUM_CHANNELS, shared.audio_channels as u32)
+            || differs(&MF_MT_AUDIO_BITS_PER_SAMPLE, if format == 1 { 32 } else { 16 })
+        {
+            return Err(MF_E_INVALIDTYPE);
+        }
+        format
+    };
+    Ok(format)
 }
 
 extern "C" fn srr_qi(this: *mut MfSourceReaderObj, riid: *const c_void, out: *mut *mut c_void) -> i32 {
@@ -581,6 +717,11 @@ extern "C" fn srr_set_stream_selection(
     sel: i32,
 ) -> i32 {
     let r = unsafe { &*this };
+    if stream_idx == MF_SOURCE_READER_ALL_STREAMS {
+        r.video_selected.store(sel != 0 && r.shared.has_video, Ordering::Relaxed);
+        r.audio_selected.store(sel != 0 && r.shared.has_audio, Ordering::Relaxed);
+        return S_OK;
+    }
     match map_stream_index(&r.shared, stream_idx) {
         Some(0) => { r.video_selected.store(sel != 0, Ordering::Relaxed); S_OK }
         Some(_) => { r.audio_selected.store(sel != 0, Ordering::Relaxed); S_OK }
@@ -624,12 +765,26 @@ extern "C" fn srr_set_current_media_type(
     this: *mut MfSourceReaderObj,
     stream_idx: u32,
     _reserved: *mut u32,
-    _mt: *mut c_void,
+    mt: *mut c_void,
 ) -> i32 {
     let r = unsafe { &*this };
-    if map_stream_index(&r.shared, stream_idx).is_none() {
+    let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
         return MF_E_INVALIDSTREAMNUMBER;
+    };
+    let format = match requested_format(&r.shared, mapped, mt) {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    let guard = r.shared.handle.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_null() {
+        return MF_E_NOT_INITIALIZED;
     }
+    #[cfg(target_os = "macos")]
+    if unsafe { avf_set_format(*guard, mapped, format) } != 0 {
+        return MF_E_INVALIDTYPE;
+    }
+    let slot = if mapped == 0 { &r.shared.video_format } else { &r.shared.audio_format };
+    slot.store(format as u32, Ordering::Relaxed);
     S_OK
 }
 
@@ -666,6 +821,10 @@ extern "C" fn srr_set_current_position(
         if unsafe { avf_seek(h, pos_100ns) } != 0 {
             return E_INVALIDARG;
         }
+        r.shared.video_next.store(pos_100ns, Ordering::Relaxed);
+        r.shared.audio_next.store(pos_100ns, Ordering::Relaxed);
+        r.video_ended.store(false, Ordering::Relaxed);
+        r.audio_ended.store(false, Ordering::Relaxed);
         S_OK
     }
 }
@@ -685,11 +844,21 @@ extern "C" fn srr_read_sample(
     if !out_sample.is_null() { unsafe { out_sample.write(core::ptr::null_mut()) }; }
 
     let r = unsafe { &*this };
-    let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
-        return MF_E_INVALIDSTREAMNUMBER;
+    let mapped = if stream_idx == MF_SOURCE_READER_ANY_STREAM {
+        // The selected stream that is furthest behind and not at its end.
+        let video = r.video_selected.load(Ordering::Relaxed) && !r.video_ended.load(Ordering::Relaxed);
+        let audio = r.audio_selected.load(Ordering::Relaxed) && !r.audio_ended.load(Ordering::Relaxed);
+        let behind = r.shared.video_next.load(Ordering::Relaxed) <= r.shared.audio_next.load(Ordering::Relaxed);
+        i32::from(r.shared.has_audio && (!r.shared.has_video || (audio && (!video || !behind))))
+    } else {
+        match map_stream_index(&r.shared, stream_idx) {
+            Some(m) => m,
+            None => return MF_E_INVALIDSTREAMNUMBER,
+        }
     };
     if !out_actual_idx.is_null() {
-        unsafe { out_actual_idx.write(mapped as u32) };
+        let actual = if r.shared.has_video { mapped as u32 } else { 0 };
+        unsafe { out_actual_idx.write(actual) };
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -708,11 +877,17 @@ extern "C" fn srr_read_sample(
         let mut data: *mut u8 = core::ptr::null_mut();
         let mut len: u32 = 0;
         let mut ts: i64 = 0;
-        let mut eof: i32 = 0;
-        let rc = unsafe { avf_read_sample(h, mapped, &mut data, &mut len, &mut ts, &mut eof) };
+        let mut duration: i64 = 0;
+        let rc = unsafe { avf_read_sample(h, mapped, &mut data, &mut len, &mut ts, &mut duration) };
+        if rc == 0 {
+            let next = if mapped == 0 { &r.shared.video_next } else { &r.shared.audio_next };
+            next.store(ts + duration, Ordering::Relaxed);
+        }
         drop(guard);
 
-        if rc == 1 || eof != 0 {
+        if rc == 1 {
+            let ended = if mapped == 0 { &r.video_ended } else { &r.audio_ended };
+            ended.store(true, Ordering::Relaxed);
             if !out_flags.is_null() {
                 unsafe { out_flags.write(MF_SOURCE_READERF_ENDOFSTREAM) };
             }
@@ -737,6 +912,7 @@ extern "C" fn srr_read_sample(
                 vtable: SMP_VTABLE.0.as_ptr(),
                 ref_count: AtomicU32::new(1),
                 timestamp_100ns: ts,
+                duration_100ns: duration,
                 buffer: buf_obj,
             }));
             crate::register_com_object(smp_obj as *const c_void, 47);
@@ -752,8 +928,40 @@ extern "C" fn srr_flush(_this: *mut MfSourceReaderObj, _stream_idx: u32) -> i32 
     S_OK
 }
 
+extern "C" fn srr_get_service_for_stream(
+    _this: *mut MfSourceReaderObj,
+    _stream_idx: u32,
+    _service: *const c_void,
+    _iid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() { unsafe { out.write(core::ptr::null_mut()) }; }
+    MF_E_UNSUPPORTED_SERVICE
+}
+
+extern "C" fn srr_get_presentation_attribute(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    key: *const c_void,
+    out_var: *mut u8,
+) -> i32 {
+    if out_var.is_null() { return E_POINTER; }
+    let Some(key) = (unsafe { read_guid(key) }) else { return E_INVALIDARG; };
+    if stream_idx != MF_SOURCE_READER_MEDIASOURCE || key != MF_PD_DURATION {
+        return MF_E_ATTRIBUTENOTFOUND;
+    }
+    let duration = unsafe { &*this }.shared.duration_100ns.max(0) as u64;
+    // PROPVARIANT: 24 bytes, u16 vt at 0 (VT_UI8 = 21), the value at 8.
+    unsafe {
+        out_var.write_bytes(0, 24);
+        out_var.cast::<u16>().write_unaligned(21);
+        out_var.add(8).cast::<u64>().write_unaligned(duration);
+    }
+    S_OK
+}
+
 #[repr(C)]
-struct SrrVTable([*const c_void; 11]);
+struct SrrVTable([*const c_void; 13]);
 unsafe impl Sync for SrrVTable {}
 
 static SRR_VTABLE: SrrVTable = SrrVTable([
@@ -768,6 +976,8 @@ static SRR_VTABLE: SrrVTable = SrrVTable([
     srr_set_current_position as *const c_void, // 8 SetCurrentPosition
     srr_read_sample as *const c_void,          // 9 ReadSample
     srr_flush as *const c_void,                // 10 Flush
+    srr_get_service_for_stream as *const c_void, // 11 GetServiceForStream
+    srr_get_presentation_attribute as *const c_void, // 12 GetPresentationAttribute
 ]);
 
 #[derive(Clone, PartialEq)]
@@ -1246,13 +1456,22 @@ extern "C" fn sr_create_from_url(
     let Some(url_str) = (unsafe { read_utf16(url) }) else {
         return E_INVALIDARG;
     };
-    let path = match resolve_local_path(&url_str) {
-        Ok(p) => p,
-        Err(hr) => return hr,
-    };
+    match resolve_local_path(&url_str) {
+        Ok(path) => open_media_source(path, None, out_type, out_obj),
+        Err(hr) => hr,
+    }
+}
+
+/// A media source over a local file; `temp` is that file when it is our copy of a byte stream.
+fn open_media_source(
+    path: String,
+    temp: Option<tempfile::TempPath>,
+    out_type: *mut u32,
+    out_obj: *mut *mut c_void,
+) -> i32 {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = path;
+        let _ = (path, temp, out_type, out_obj);
         return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     }
     #[cfg(target_os = "macos")]
@@ -1266,8 +1485,9 @@ extern "C" fn sr_create_from_url(
         let mut has_a = 0i32;
         let mut rate = 0i32;
         let mut ch = 0i32;
+        let mut duration = 0i64;
         let handle = unsafe {
-            avf_open(cpath.as_ptr(), &mut w, &mut h, &mut has_v, &mut has_a, &mut rate, &mut ch)
+            avf_open(cpath.as_ptr(), &mut w, &mut h, &mut has_v, &mut has_a, &mut rate, &mut ch, &mut duration)
         };
         if handle.is_null() {
             return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
@@ -1280,6 +1500,12 @@ extern "C" fn sr_create_from_url(
             has_audio: has_a != 0,
             audio_rate: rate,
             audio_channels: ch,
+            duration_100ns: duration,
+            video_format: AtomicU32::new(0),
+            audio_format: AtomicU32::new(0),
+            video_next: AtomicI64::new(0),
+            audio_next: AtomicI64::new(0),
+            _temp: temp,
         });
         let ms = Box::into_raw(Box::new(MfMediaSourceObj {
             vtable: MS_VTABLE.0.as_ptr(),
@@ -1299,6 +1525,50 @@ extern "C" fn sr_create_from_url(
     }
 }
 
+/// The file type AVFoundation needs in the name, from the first bytes.
+fn media_extension(head: &[u8]) -> &'static str {
+    match head {
+        [_, _, _, _, b'f', b't', b'y', b'p', b'q', b't', ..] => ".mov",
+        [_, _, _, _, b'f', b't', b'y', b'p', b'M', b'4', b'A', ..] => ".m4a",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => ".wav",
+        [b'I', b'D', b'3', ..] | [0xFF, 0xFB, ..] => ".mp3",
+        _ => ".mp4",
+    }
+}
+
+/// Copies a guest `IMFByteStream` from its start into a temporary file: AVFoundation reads files.
+fn copy_byte_stream(stream: *mut c_void) -> Result<tempfile::TempPath, i32> {
+    use std::io::Write;
+    // SAFETY: a COM object starts with its vtable pointer; IMFByteStream has 18 entries.
+    let vtbl = unsafe { *(stream as *const *const u64) };
+    let method = |slot: usize| unsafe { *vtbl.add(slot) };
+    // SetCurrentPosition(0). A stream that cannot seek is read from where it is.
+    let _ = hayt_rt::call_guest(method(7), &[stream as u64, 0], 0);
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut file: Option<tempfile::NamedTempFile> = None;
+    loop {
+        let mut read = 0u32;
+        // Read(pb, cb, pcbRead)
+        let args = [stream as u64, chunk.as_mut_ptr() as u64, chunk.len() as u64, (&raw mut read) as u64];
+        let (hr, _) = hayt_rt::call_guest(method(9), &args, 0);
+        if (hr as i32) < 0 {
+            return Err(hr as i32);
+        }
+        if read == 0 {
+            break;
+        }
+        let Some(data) = chunk.get(..read as usize) else { return Err(E_INVALIDARG); };
+        if file.is_none() {
+            let new = tempfile::Builder::new().suffix(media_extension(data)).tempfile();
+            file = Some(new.map_err(|_| E_FAIL)?);
+        }
+        if let Some(f) = file.as_mut() {
+            f.write_all(data).map_err(|_| E_FAIL)?;
+        }
+    }
+    file.map(tempfile::NamedTempFile::into_temp_path).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+}
+
 extern "C" fn sr_create_from_stream(
     _this: *mut MfSourceResolverObj,
     stream: *mut c_void,
@@ -1313,7 +1583,13 @@ extern "C" fn sr_create_from_stream(
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    match copy_byte_stream(stream) {
+        Ok(temp) => {
+            let Some(path) = temp.to_str().map(str::to_owned) else { return E_FAIL; };
+            open_media_source(path, Some(temp), out_type, out_obj)
+        }
+        Err(hr) => hr,
+    }
 }
 
 // {AC6B7889-0740-4D51-8619-905994A55CC6}
@@ -1327,7 +1603,8 @@ struct MfAsyncResultObj {
     vtable: *const *const c_void,
     ref_count: AtomicU32,
     state: *mut c_void,
-    status: i32,
+    status: AtomicI32,
+    cancelled: AtomicBool,
     obj_type: u32,
     media_source: *mut c_void,
 }
@@ -1395,11 +1672,11 @@ extern "C" fn ar_get_state(this: *mut MfAsyncResultObj, out: *mut *mut c_void) -
 }
 
 extern "C" fn ar_get_status(this: *mut MfAsyncResultObj) -> i32 {
-    unsafe { (*this).status }
+    unsafe { (*this).status.load(Ordering::Acquire) }
 }
 
 extern "C" fn ar_set_status(this: *mut MfAsyncResultObj, status: i32) -> i32 {
-    unsafe { (*this).status = status };
+    unsafe { (*this).status.store(status, Ordering::Release) };
     S_OK
 }
 
@@ -1434,11 +1711,67 @@ static AR_VTABLE: ArVTable = ArVTable([
     ar_get_state_no_add_ref as *const c_void,// 7 GetStateNoAddRef
 ]);
 
+/// Runs `open` on its own thread and then calls the callback's `Invoke`, as a `Begin...` call does.
+fn begin_create(
+    cancel_cookie: *mut *mut c_void,
+    callback: *mut c_void,
+    state: *mut c_void,
+    open: impl FnOnce(*mut u32, *mut *mut c_void) -> i32 + Send + 'static,
+) -> i32 {
+    if !state.is_null() {
+        unsafe { com_add_ref_raw(state) };
+    }
+    unsafe { com_add_ref_raw(callback) };
+    let ar = Box::into_raw(Box::new(MfAsyncResultObj {
+        vtable: AR_VTABLE.0.as_ptr(),
+        ref_count: AtomicU32::new(1),
+        state,
+        status: AtomicI32::new(S_OK),
+        cancelled: AtomicBool::new(false),
+        obj_type: 0,
+        media_source: core::ptr::null_mut(),
+    }));
+    crate::register_com_object(ar as *const c_void, 8);
+    if !cancel_cookie.is_null() {
+        ar_add_ref(ar);
+        unsafe { cancel_cookie.write(ar.cast()) };
+    }
+    let (ar, callback) = (ar as usize, callback as usize);
+    std::thread::spawn(move || {
+        let ar = ar as *mut MfAsyncResultObj;
+        let mut obj_type = 0u32;
+        let mut ms: *mut c_void = core::ptr::null_mut();
+        let mut hr = open(&mut obj_type, &mut ms);
+        // SAFETY: this thread holds a reference and is the only writer before `Invoke`.
+        unsafe {
+            if (*ar).cancelled.load(Ordering::Acquire) {
+                if !ms.is_null() {
+                    ms_release(ms as *mut MfMediaSourceObj);
+                    ms = core::ptr::null_mut();
+                }
+                hr = MF_E_OPERATION_CANCELLED;
+            }
+            (*ar).obj_type = obj_type;
+            (*ar).media_source = ms;
+            (*ar).status.store(hr, Ordering::Release);
+        }
+        // IMFAsyncCallback vtable: 0 QI, 1 AddRef, 2 Release, 3 GetParameters, 4 Invoke
+        let cb_vtbl = unsafe { *(callback as *const *const u64) };
+        let invoke = unsafe { *cb_vtbl.add(4) };
+        if invoke != 0 {
+            let _ = hayt_rt::call_guest(invoke, &[callback as u64, ar as u64], 0);
+        }
+        unsafe { com_release_raw(callback as *mut c_void) };
+        ar_release(ar);
+    });
+    S_OK
+}
+
 extern "C" fn sr_begin_create_from_url(
-    this: *mut MfSourceResolverObj,
+    _this: *mut MfSourceResolverObj,
     url: *const u16,
-    flags: u32,
-    props: *mut c_void,
+    _flags: u32,
+    _props: *mut c_void,
     cancel_cookie: *mut *mut c_void,
     callback: *mut c_void,
     state: *mut c_void,
@@ -1456,35 +1789,36 @@ extern "C" fn sr_begin_create_from_url(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    if !state.is_null() {
-        unsafe { com_add_ref_raw(state) };
+    begin_create(cancel_cookie, callback, state, move |t, o| open_media_source(path, None, t, o))
+}
+
+extern "C" fn sr_begin_create_from_stream(
+    this: *mut MfSourceResolverObj,
+    stream: *mut c_void,
+    _url: *const u16,
+    _flags: u32,
+    _props: *mut c_void,
+    cancel_cookie: *mut *mut c_void,
+    callback: *mut c_void,
+    state: *mut c_void,
+) -> i32 {
+    if !cancel_cookie.is_null() {
+        unsafe { cancel_cookie.write(core::ptr::null_mut()) };
     }
-    let ar = Box::into_raw(Box::new(MfAsyncResultObj {
-        vtable: AR_VTABLE.0.as_ptr(),
-        ref_count: AtomicU32::new(1),
-        state,
-        status: S_OK,
-        obj_type: 0,
-        media_source: core::ptr::null_mut(),
-    }));
-    crate::register_com_object(ar as *const c_void, 8);
-    let mut obj_type = 0u32;
-    let mut ms: *mut c_void = core::ptr::null_mut();
-    let hr = sr_create_from_url(this, url, flags, props, &mut obj_type, &mut ms);
-    let _ = path;
-    unsafe {
-        (*ar).status = hr;
-        (*ar).obj_type = obj_type;
-        (*ar).media_source = ms;
+    if callback.is_null() {
+        return E_POINTER;
     }
-    // IMFAsyncCallback vtable: 0 QI, 1 AddRef, 2 Release, 3 GetParameters, 4 Invoke
-    let cb_vtbl = unsafe { *(callback as *const *const *const c_void) };
-    let invoke_fn = unsafe { *cb_vtbl.add(4) } as u64;
-    if invoke_fn != 0 {
-        let _ = hayt_rt::call_guest(invoke_fn, &[callback as u64, ar as u64], 0);
+    if stream.is_null() {
+        return E_INVALIDARG;
     }
-    ar_release(ar);
-    S_OK
+    unsafe { com_add_ref_raw(stream) };
+    let (this, stream_addr) = (this as usize, stream as usize);
+    begin_create(cancel_cookie, callback, state, move |t, o| {
+        let stream = stream_addr as *mut c_void;
+        let hr = sr_create_from_stream(this as *mut _, stream, core::ptr::null(), 0, core::ptr::null_mut(), t, o);
+        unsafe { com_release_raw(stream) };
+        hr
+    })
 }
 
 extern "C" fn sr_end_create_from_url(
@@ -1503,8 +1837,9 @@ extern "C" fn sr_end_create_from_url(
         return E_INVALIDARG;
     }
     let ar = unsafe { &*(result as *const MfAsyncResultObj) };
-    if ar.status != S_OK {
-        return ar.status;
+    let status = ar.status.load(Ordering::Acquire);
+    if status != S_OK {
+        return status;
     }
     if ar.media_source.is_null() {
         return E_POINTER;
@@ -1521,8 +1856,16 @@ extern "C" fn sr_end_create_from_url(
     S_OK
 }
 
-extern "C" fn sr_cancel(_this: *mut MfSourceResolverObj, _cookie: *mut c_void) -> i32 {
-    E_NOTIMPL
+extern "C" fn sr_cancel(_this: *mut MfSourceResolverObj, cookie: *mut c_void) -> i32 {
+    if cookie.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the cookie is a COM object; only our own result objects are read further.
+    if unsafe { *(cookie as *const *const *const c_void) } != AR_VTABLE.0.as_ptr() {
+        return E_INVALIDARG;
+    }
+    unsafe { &*(cookie as *const MfAsyncResultObj) }.cancelled.store(true, Ordering::Release);
+    S_OK
 }
 
 #[repr(C)]
@@ -1537,8 +1880,8 @@ static SR_VTABLE: SrVTable = SrVTable([
     sr_create_from_stream as *const c_void,  // 4 CreateObjectFromByteStream
     sr_begin_create_from_url as *const c_void,// 5 BeginCreateObjectFromURL
     sr_end_create_from_url as *const c_void, // 6 EndCreateObjectFromURL
-    mf_not_impl as *const c_void,            // 7 BeginCreateObjectFromByteStream
-    mf_not_impl as *const c_void,            // 8 EndCreateObjectFromByteStream
+    sr_begin_create_from_stream as *const c_void, // 7 BeginCreateObjectFromByteStream
+    sr_end_create_from_url as *const c_void, // 8 EndCreateObjectFromByteStream
     sr_cancel as *const c_void,              // 9 CancelObjectCreation
 ]);
 
@@ -1576,10 +1919,12 @@ extern "C" fn mf_create_source_reader(
         vtable: SRR_VTABLE.0.as_ptr(),
         ref_count: AtomicU32::new(1),
         shared: std::sync::Arc::clone(&ms.shared),
-        video_selected: std::sync::atomic::AtomicBool::new(ms.shared.has_video),
-        audio_selected: std::sync::atomic::AtomicBool::new(ms.shared.has_audio),
+        video_selected: AtomicBool::new(ms.shared.has_video),
+        audio_selected: AtomicBool::new(ms.shared.has_audio),
+        video_ended: AtomicBool::new(false),
+        audio_ended: AtomicBool::new(false),
     })) as *mut c_void;
-    crate::register_com_object(reader, 11);
+    crate::register_com_object(reader, 13);
     unsafe { out.write(reader) };
     S_OK
 }

@@ -85,3 +85,5 @@ HANDOFF.md
 # Game logs and memory records from the Mac tools (bench-native.sh, memwatch.sh): they come from the game.
 /bench-logs/
 /Hayt.app/
+# Written by gen_rdna2_shaders.py
+apps/hayt-native/tests/rdna2_shaders.h
