@@ -64,6 +64,11 @@ Adapted code
   projects, changed for Hayt; always on, with no switch.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
+- crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
+  dynamic bottom-level acceleration structures and skipping in-place refits for
+  non-opaque geometries, adapted from Florida Driving Sim by
+  RobinWithoutBatman (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
