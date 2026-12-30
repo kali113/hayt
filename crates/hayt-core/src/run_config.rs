@@ -869,6 +869,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_KEPT_MIPS_MB", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_KEPT_MIPS_MOST_MB", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RT_ROOM", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_KEPT_MIPS_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_MB", category: SettingCategory::HardwarePolicy, default_value: "512", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
@@ -2364,6 +2365,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
     }
 
+    // 40 MiB more: not for the small ones.
+    if h.ram_gb >= 24 {
+        set(&mut entries, "HAYT_RT_ROOM", "1", ValueSource::HardwarePolicy("ram-24gb+"));
+    }
     if h.ram_gb <= 18 {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-16gb"));
@@ -3324,6 +3329,7 @@ mod tests {
                             resolved.get("HAYT_METAL_KEPT_MIPS_MOST_MB"),
                             if (17..36).contains(&ram_gb) { "2048" } else { "0" }
                         );
+                        assert_eq!(resolved.get("HAYT_RT_ROOM"), if ram_gb >= 24 { "1" } else { "0" });
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
                         // Invariant 9: ARM64 audio pacing is always active

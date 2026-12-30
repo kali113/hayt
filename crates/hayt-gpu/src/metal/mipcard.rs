@@ -33,6 +33,8 @@ use hayt_formats::texture::{Dimension, Layout};
 #[cfg(windows)]
 use super::Stream;
 #[cfg(windows)]
+use super::once::Once;
+#[cfg(windows)]
 use super::texture::{MetalTexture, Staging};
 #[cfg(windows)]
 use crate::mips::Op;
@@ -162,6 +164,18 @@ impl Hosted {
     /// Whether it holds title level `level` of slice `slice`.
     pub(crate) fn holds(&self, level: u32, slice: u32) -> bool {
         level >= self.first && level < self.mips && slice < self.slices
+    }
+
+    /// The title level its texture's first one is.
+    #[cfg(windows)]
+    pub(crate) fn first(&self) -> u32 {
+        self.first
+    }
+
+    /// The texels of title level `level` as a change takes it over from the texture before it.
+    #[cfg(windows)]
+    pub(crate) fn kept_size(&self, level: u32) -> [u32; 3] {
+        self.texels(level, self.depth >> level)
     }
 
     /// The texels of title level `level`, `depth` slices deep.
@@ -454,21 +468,16 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
     let mut remade = 0u64;
     for op in ops {
         match op {
-            Op::Upload { into, buffer, staging: memory, pieces } => {
-                if let Some(t) = into.texture() {
-                    for p in &pieces {
-                        stream.upload(buffer, p.offset, p.row, p.image, t.handle, p.level - into.first, p.slice, [0; 3], p.size);
-                    }
-                }
+            Op::Upload { into, buffer, staging: mut memory, pieces } => {
+                let once = Once::Levels { into, buffer, pieces };
+                once.record(stream, false);
+                memory.once(once);
                 staging.push(memory);
             }
             Op::Copy { from, into, pieces } => {
-                if let (Some(a), Some(b)) = (from.texture(), into.texture()) {
-                    for (level, slice) in pieces {
-                        let size = into.texels(level, into.depth >> level);
-                        stream.copy_texture((a.handle, level - from.first, slice), [0; 3], size, (b.handle, level - into.first, slice), [0; 3]);
-                    }
-                }
+                let once = Once::Kept { from, into, pieces };
+                once.record(stream, false);
+                staging.push(Staging::only(once));
             }
             Op::Shows { handle, first, hosted } => {
                 // Made here if no read needed it (a change of kept levels

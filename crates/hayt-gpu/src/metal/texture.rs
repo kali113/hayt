@@ -3602,6 +3602,8 @@ impl Drop for StagingChunk {
 struct StagingBatch {
     done: Vec<StagingChunk>,
     current: Option<(StagingChunk, usize)>,
+    /// The title's textures uploaded from it.
+    fed: Vec<std::sync::Weak<MetalTexture>>,
 }
 
 impl StagingBatch {
@@ -3639,7 +3641,7 @@ impl StagingBatch {
                 self.done.push(chunk);
             }
         }
-        (!self.done.is_empty()).then_some(Staging { _chunks: self.done, _late: None, _page_patches: None })
+        (!self.done.is_empty()).then(|| Staging { fed: self.fed, ..Staging::of(self.done) })
     }
 }
 
@@ -3652,6 +3654,10 @@ pub(crate) struct Staging {
     _late: Option<crate::descriptor::metal::Published>,
     /// GPU-ordered page-table patches written from this staging memory.
     _page_patches: Option<super::pages::PagePatchPublished>,
+    /// The commands that read it and that nobody else will bring again ([`super::once`]), in order.
+    once: Vec<super::once::Once>,
+    /// The title's textures uploaded from it: uploaded anew if the GPU may have lost that.
+    fed: Vec<std::sync::Weak<MetalTexture>>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
@@ -3664,10 +3670,34 @@ pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
     let raw = chunk.raw();
     let (handle, at) = (raw.handle, raw.at);
-    Some((handle, at, Staging { _chunks: vec![chunk], _late: None, _page_patches: None }))
+    Some((handle, at, Staging::of(vec![chunk])))
 }
 
 impl Staging {
+    fn of(chunks: Vec<StagingChunk>) -> Self {
+        Self { _chunks: chunks, _late: None, _page_patches: None, once: Vec::new(), fed: Vec::new() }
+    }
+
+    /// No memory, only commands to bring again should they be lost.
+    pub(crate) fn only(once: super::once::Once) -> Self {
+        Self { once: vec![once], ..Self::of(Vec::new()) }
+    }
+
+    /// Keeps `once` until the GPU ran it, to be brought again should it be lost.
+    pub(crate) fn once(&mut self, once: super::once::Once) {
+        self.once.push(once);
+    }
+
+    /// The commands kept in it.
+    pub(crate) fn kept(&self) -> &[super::once::Once] {
+        &self.once
+    }
+
+    /// The title's textures uploaded from it.
+    pub(crate) fn fed(&self) -> &[std::sync::Weak<MetalTexture>] {
+        &self.fed
+    }
+
     /// Keeps `late` until the GPU ran what reads this memory.
     pub(crate) fn keep(&mut self, late: crate::descriptor::metal::Published) {
         self._late = Some(late);
@@ -4659,13 +4689,16 @@ impl MetalTexture {
     /// uploads all mip levels for this copy pass without permanently pinning
     /// `min_viewed_mip` to `0`, and promotes recurring unwatched copies to
     /// full-chain tracking once.
-    pub(crate) fn refresh_now(&self, frame: u64, stream: &mut Stream) -> Option<Staging> {
+    pub(crate) fn refresh_now(self: &Arc<Self>, frame: u64, stream: &mut Stream) -> Option<Staging> {
         let hygiene = mip_hygiene_on();
         let (tracked, tried, unwatched_from, viewed_mip, copy, zero, sum) =
             self.take_refresh_now_with(frame, hygiene)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, hygiene, unwatched_from, viewed_mip, &copy, &zero, sum, &mut cmds, &mut batch);
+        if !cmds.is_empty() {
+            batch.fed.push(Arc::downgrade(self));
+        }
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -4813,7 +4846,31 @@ impl MetalTexture {
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
+        let before = cmds.len();
         self.detile_dirty_inner(dw.tracked, dw.tried, false, None, dw.viewed_mip, &dw.copy, &dw.zero, dw.sum, cmds, batch);
+        if cmds.len() > before {
+            batch.fed.push(Arc::downgrade(&dw.tex));
+        }
+    }
+
+    /// Whether lists of the title's wrote it.
+    pub(crate) fn is_gpu_written(&self) -> bool {
+        self.gpu_written.load(Ordering::Relaxed)
+    }
+
+    /// An upload of it may have been lost: all its levels that were uploaded are uploaded again before the next submission, as
+    /// levels are that a view newly shows. Until now it counted as holding what its memory does, so that only a write there
+    /// would have brought them. False for one the GPU writes.
+    pub(crate) fn upload_anew(self: &Arc<Self>) -> bool {
+        if self.target || self.card || self.is_gpu_written() {
+            return false;
+        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).hashes.fill(0);
+        self.needs_mip_upload.store(true, Ordering::Release);
+        self.checked.store(u64::MAX, Ordering::Relaxed);
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(self.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

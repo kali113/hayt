@@ -39,6 +39,7 @@ mod probe_spacing;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ray_scene;
 mod replay;
+mod rt_room;
 mod run;
 mod shader;
 #[cfg_attr(not(windows), allow(dead_code))]

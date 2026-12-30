@@ -165,6 +165,8 @@ mod metal {
     #[allow(dead_code)]
     pub(crate) mod format;
     pub(crate) mod mipcard;
+    #[cfg(test)]
+    mod once;
 }
 // Streamed mip levels on the card only, under handles (`HAYT_MIPS_ON_CARD`).
 pub mod mips;
