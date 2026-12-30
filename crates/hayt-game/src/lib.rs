@@ -9,6 +9,9 @@ pub mod cityhash;
 pub mod gi_ultra;
 pub mod handle_table;
 pub mod hooks;
+// What the byte-patched modules share.
+#[cfg(any(windows, test))]
+mod image;
 // The title functions of mip streaming that name memory (`HAYT_MIPS_ON_CARD`).
 pub mod mips;
 #[cfg(any(windows, test))]
@@ -24,7 +27,14 @@ pub mod prompts;
 pub mod profile;
 #[cfg(windows)]
 pub mod rain;
+// Ray-traced reflections: cars and people from farther away, and nothing dropping in and out at the edge.
+#[cfg(windows)]
+pub mod rt_far_objects;
+#[cfg(windows)]
+pub mod rt_steady_objects;
 pub mod sgd5;
+#[cfg(windows)]
+pub mod shadow_map;
 pub mod shaderpack;
 pub mod spin_fixes;
 pub mod subrender;

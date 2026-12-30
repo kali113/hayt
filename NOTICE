@@ -187,6 +187,12 @@ Adapted code
   GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
+- crates/hayt-game/src/shadow_map.rs, rt_far_objects.rs and
+  rt_steady_objects.rs: adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), from its
+  engine/csm_tuning.rs, far_objects.rs and steady_reflections.rs; the
+  full-size shadow map came to Tequila from Peacerabbit's
+  lmb-sun-shadow-fix (GPL-3.0-or-later). Changed for Hayt.
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
   title's own crashes, changed for Hayt. The load workers' phase, the early
   constants upload and the entity scan's bounds are adapted from clancy by

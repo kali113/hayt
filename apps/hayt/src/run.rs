@@ -879,6 +879,15 @@ pub fn run(
         image.info().size_of_image as usize,
         hayt_game::weather::installed(),
     );
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { hayt_game::shadow_map::install(image.base()) };
+    if hayt_hle::bvh::wanted() {
+        // SAFETY: the same.
+        unsafe {
+            hayt_game::rt_far_objects::install(image.base());
+            hayt_game::rt_steady_objects::install(image.base());
+        }
+    }
     // mac (`HAYT_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if hayt_hle::bvh::wanted() {
