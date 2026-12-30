@@ -326,7 +326,9 @@ static const char *AMBIENT_SOURCE =
     "        for (uint i = 0; i < BLOCKS; i++) {\n"
     "            float3 d = cells[BLOCK_AT + 2u * i].xyz - q;\n"
     "            float dd = dot(d, d) + soft;\n"
-    "            shut += max(dot(d, up), 0.0f) * max(-dot(d, cells[BLOCK_AT + 2u * i + 1u].xyz), 0.0f) / (dd * dd);\n"
+    // A block has one depth for all it covers, and in a tree that is now a leaf close by, now the sky behind it. Taken for a
+    // wall of that size, a single leaf shut off most of the sky in one picture and not in the next: at most a twentieth now.
+    "            shut += min(max(dot(d, up), 0.0f) * max(-dot(d, cells[BLOCK_AT + 2u * i + 1u].xyz), 0.0f) / (dd * dd), 0.05f);\n"
     "        }\n"
     "    }\n"
     "    ((device float *)points)[SHUT_AT + at.y * PX + at.x] = min(shut, 1.0f);\n"
