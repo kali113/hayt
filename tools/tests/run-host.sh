@@ -147,6 +147,7 @@ for test_script in \
     tools/tests/direct-textures.sh \
     tools/tests/barrier-chains.sh \
     tools/tests/slot-room.sh \
+    tools/tests/fg-size.sh \
     tools/tests/draw-runs.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \

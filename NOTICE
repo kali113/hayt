@@ -236,6 +236,10 @@ fork are GPL-3.0-or-later. See LICENSE.
   LGPL-2.1-or-later like Wine): at most 32 unread controller reports, taken
   unchanged from the same fork (commit 1e50922 by MarvinCdr, after WinMac's
   pull request #695).
+- tools/metal/fg-projection/projected.h (`fg_project_size`): the rule for the
+  sizes whose generated frames are cleaned, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 9906633 by sahib453 and 2cf6f9d
+  by Coderunner07, GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------
