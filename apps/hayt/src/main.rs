@@ -45,6 +45,7 @@ mod run;
 mod shader;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod steady_areas;
+mod steady_reflections;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sun_map;
 #[cfg(windows)]

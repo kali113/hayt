@@ -974,6 +974,12 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::steady_areas::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on in this A/B branch, with rays: objects at the edge of the ray-traced scene stay in it.
+    #[cfg(windows)]
+    if !hayt_gpu::pro_look::no_ray_finds() || hayt_hle::bvh::wanted() {
+        // SAFETY: mapped title image; no title thread runs yet.
+        unsafe { crate::steady_reflections::install(image.base(), image.info().size_of_image as usize) };
+    }
     // Always-on in this A/B branch: hair takes the sun's shadow with the title's hair programs.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

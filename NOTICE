@@ -222,6 +222,10 @@ Adapted code
   (https://github.com/mathiash98/vodka-macos, commit 0ed456f), changed for
   Hayt: always on with rays, without the mean of eight cache cells for a
   ray's hit.
+- apps/hayt/src/steady_reflections.rs: objects at the edge of the ray-traced
+  scene that stay in the reflections, adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt's
+  loader and both guest architectures.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
