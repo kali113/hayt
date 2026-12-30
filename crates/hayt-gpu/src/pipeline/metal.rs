@@ -1004,7 +1004,8 @@ impl MetalPipeline {
                 return refuse(2, "missing direct AIR compute shader", shaders);
             };
             let final_res = m.compute_pipeline(hair);
-            let heap_ray_queries = host[0].0.heap && host[0].0.uses_ray_queries();
+            // (Asked of the container: `host`'s own is empty once a lean shader has set it aside.)
+            let heap_ray_queries = host[0].0.heap && hayt_shader::emit::asks_ray_queries(&cs_dxil) == Some(true);
             let structure_slots = hayt_shader::emit::queries::SLOT_STRUCTURE
                 ..hayt_shader::emit::queries::SLOT_STRUCTURE + hayt_shader::emit::queries::STRUCTURES;
             let heap_only_rtas = heap_ray_queries && !host[0].0.root_srvs.iter().any(|s| structure_slots.contains(s));

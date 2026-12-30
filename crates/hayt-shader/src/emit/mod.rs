@@ -731,17 +731,17 @@ impl HostShader {
     /// Whether this shader's `SFI0` feature flags include
     /// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` (`shader::flags::RAY_QUERIES`).
     pub fn uses_ray_queries(&self) -> bool {
-        const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
-        let Ok(c) = Container::parse(&self.dxil) else {
-            return false;
-        };
-        c.part(FourCC::SFI0)
-            .and_then(|p| p.data.get(..8))
-            .is_some_and(|b| {
-                let flags = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                flags & SFI0_RAYTRACING_TIER_1_1 != 0
-            })
+        asks_ray_queries(&self.dxil).unwrap_or(false)
     }
+}
+
+/// [`HostShader::uses_ray_queries`] of a container; `None` if it cannot be told (no container: a lean shader's
+/// has been set aside, or no flags in it).
+pub fn asks_ray_queries(dxil: &[u8]) -> Option<bool> {
+    const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+    let c = Container::parse(dxil).ok()?;
+    let b = c.part(FourCC::SFI0)?.data.get(..8)?;
+    Some(u64::from_le_bytes(b.try_into().ok()?) & SFI0_RAYTRACING_TIER_1_1 != 0)
 }
 
 /// Whether DXBC `dxbc`'s `SFI0` feature flags include
