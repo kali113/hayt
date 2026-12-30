@@ -216,6 +216,12 @@ fork are GPL-3.0-or-later. See LICENSE.
   GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
   path. Its authors measured their version on one chip only (M3 Pro).
 
+- crates/hayt-shader/src/emit/lower/first_active.rs and
+  first_active_tests.rs (`HAYT_FIRST_ACTIVE_LANE`): the first active lane of a
+  narrowed EXEC, from WinMac PR #721 (https://github.com/sahib453/WinMac,
+  GPL-3.0-or-later) by way of florida-driving-sim (GPL-3.0-or-later), changed
+  for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

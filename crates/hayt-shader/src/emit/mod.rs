@@ -296,6 +296,8 @@ mod f64_tests;
 #[cfg(test)]
 mod fast_math_tests;
 #[cfg(test)]
+mod first_active_tests;
+#[cfg(test)]
 mod f16_const_tests;
 #[cfg(test)]
 mod f16_host_tests;
@@ -1102,6 +1104,10 @@ pub struct Options {
     /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
     /// it. Mac.
     pub uniform_first: bool,
+    /// `v_readfirstlane_b32` where a 32-lane compute program narrowed `EXEC`
+    /// without a branch reads the first active lane, not the host's first
+    /// lane ([`lower::first_active`], `HAYT_FIRST_ACTIVE_LANE`).
+    pub first_active: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -2047,6 +2053,7 @@ fn emit_form_with_fused(
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             uniform_first: options.uniform_first,
+            first_active: options.first_active,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,

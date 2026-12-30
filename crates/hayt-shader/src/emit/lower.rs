@@ -35,6 +35,7 @@ pub use cube_array::reads_cube_array;
 mod pages;
 mod exchange;
 mod f16_lean;
+mod first_active;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
@@ -1257,7 +1258,7 @@ impl<'a> Lower<'a> {
             level: 0,
             alike: if halves {
                 uniform().clone()
-            } else if x.mac.uniform_first {
+            } else if x.mac.uniform_first || x.mac.first_active {
                 halves::lane_uniform_with(x, None)
             } else {
                 HashSet::new()

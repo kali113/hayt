@@ -50,6 +50,7 @@ const ORDER: Mac = Mac {
     frame_seconds_at: None,
     uniform_strict: false,
     uniform_first: false,
+    first_active: false,
     halves_order: false,
     fast_math: false,
     fast_first: false,
