@@ -62,6 +62,8 @@ pub enum Call {
     WindowDisplay = 32,
     /// Always-on anti-lag (entry 33).
     AntiLag = 33,
+    /// macOS does not read ahead in an open file (entry 34).
+    ReadAheadOff = 34,
 }
 
 /// `anti_lag`'s (index 33, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is
@@ -817,6 +819,24 @@ impl Bridge {
         // SAFETY: `WindowDisplayArgs` matches entry 32 ops 1 and 2, which require no layer.
         unsafe { bridge.call(Call::WindowDisplay, &mut *a) };
         (a.ok != 0).then_some(*a)
+    }
+
+    /// Runs entry 34 (`read_ahead_off`): macOS no longer reads ahead in the open file `handle`, whose own name is
+    /// `name`. Loads the bridge if needed without initializing Metal. Whether the file was marked.
+    pub fn read_ahead_off(handle: usize, name: &str) -> bool {
+        #[repr(C)]
+        struct Args {
+            handle: u64,
+            name: u64,
+            ok: u64,
+        }
+        let (Ok(bridge), Ok(name)) = (Bridge::shared_or_load(), std::ffi::CString::new(name)) else {
+            return false;
+        };
+        let mut a = Args { handle: handle as u64, name: name.as_ptr() as u64, ok: 0 };
+        // SAFETY: `Args` matches entry 34 (`struct read_ahead_args`); `name` outlives the call.
+        unsafe { bridge.call(Call::ReadAheadOff, &mut a) };
+        a.ok != 0
     }
 }
 

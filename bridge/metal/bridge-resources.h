@@ -629,6 +629,8 @@ static NTSTATUS configure_ct(void *p)
     return 0;
 }
 
+#include "read-ahead.h"
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -664,6 +666,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     configure_ct,
     window_display,
     anti_lag,
+    read_ahead_off,
 };
 
 static int32_t hayt_mast_metal_call(uint32_t code, void *args)

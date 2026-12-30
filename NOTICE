@@ -222,6 +222,12 @@ fork are GPL-3.0-or-later. See LICENSE.
   GPL-3.0-or-later) by way of florida-driving-sim (GPL-3.0-or-later), changed
   for Hayt.
 
+- bridge/metal/read-ahead.h and crates/hayt-hle/src/read_ahead.rs
+  (`HAYT_NO_READ_AHEAD`): no macOS read-ahead in the title's archives, from
+  WinMac PR #826 by Gabom4 (https://github.com/sahib453/WinMac,
+  GPL-3.0-or-later) and florida-driving-sim (GPL-3.0-or-later), changed for
+  Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

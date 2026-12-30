@@ -317,7 +317,7 @@ pub extern "system" fn CreateFileW(
     if !path.is_null() && skipped_movie(title_path(path)) {
         return no_movie();
     }
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -325,7 +325,11 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    if !path.is_null() {
+        crate::read_ahead::opened(title_path(path), access, disposition, handle);
+    }
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -339,7 +343,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -347,7 +351,9 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            crate::read_ahead::opened(&p, access, disposition, handle);
+            handle
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -375,13 +381,17 @@ pub extern "system" fn CreateFile2(
     if !path.is_null() && skipped_movie(title_path(path)) {
         return no_movie();
     }
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    if !path.is_null() {
+        crate::read_ahead::opened(title_path(path), access, disposition, handle);
+    }
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
