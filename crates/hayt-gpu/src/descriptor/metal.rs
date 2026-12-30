@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 use super::{VIEW_TAG, View, view_at};
 
 mod batches;
+use crate::kept_by_wrap::{OfWrap, Shard};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
@@ -174,8 +175,8 @@ struct CachedMetalView {
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
 }
 
-/// Compact buffer view entry kept per thread while the wraps' move epoch is
-/// unchanged (no texture, depth, owner, mip, or sampler fields).
+/// Compact buffer view entry kept per thread until its own wrap goes
+/// (no texture, depth, owner, mip, or sampler fields).
 #[derive(Clone)]
 struct CachedBufferView {
     entry: Entry,
@@ -203,9 +204,9 @@ struct ResolvedCachedView {
 }
 
 /// mac: `HAYT_METAL_BUFFER_CACHE=1` (off unless set): entries of buffer views (constant, table and placed) are
-/// kept by record while the wraps' move epoch (`crate::metal::memory::move_epoch`) stays where it was when they
-/// were made: a heap sync made the same buffer view record ~25,000 times a frame in the city, for slots the title
-/// copies it to (76 % of buffer entries made had been made that frame, 12 % 1-3 frames before). A slot written
+/// kept by record until their own wrap goes or its memory gets another buffer (`crate::metal::memory::gone_stamp`;
+/// they went whenever any wrap moved, several times a frame while the world streams): a heap sync made the same buffer view record ~25,000 times a
+/// frame in the city, for slots the title copies it to (76 % of buffer entries made had been made that frame, 12 % 1-3 frames before). A slot written
 /// from one pins its wrap, names its range and notes its use as a making does. Not kept: views cut short, typed
 /// views of shadows (their slots count their shadows), and any with a texture. Kept per thread: the recording
 /// threads write the same hot records, and a shared cache's lock on them cost as much as the making it saved.
@@ -216,16 +217,11 @@ fn buffer_cache_on() -> bool {
     *ON.get_or_init(|| {
         let on = crate::switch::on("HAYT_METAL_BUFFER_CACHE");
         if on {
-            tracing::info!("HAYT_METAL_BUFFER_CACHE=1: buffer view entries are kept by record while no wrap moves");
+            tracing::info!("HAYT_METAL_BUFFER_CACHE=1: buffer view entries are kept by record until their own wrap goes");
         }
         on
     })
 }
-
-/// Kept buffer entries per generation in a thread's 2-generation cache.
-/// On `active` overflow, `active` rotates into `prev` so hot persistent views
-/// promote back without cold-cliff eviction.
-const BUFFER_CACHE_GEN_CAP: usize = 16384;
 
 /// A hasher for record keys (64 bits already spread over generation and index): one multiply.
 #[derive(Default)]
@@ -275,51 +271,20 @@ struct StructureRefreshCache {
     kept: Vec<crate::metal::rt::Kept>,
 }
 
-struct BufferShard {
-    epoch: u64,
-    active: KeyMap<CachedBufferView>,
-    prev: KeyMap<CachedBufferView>,
+impl OfWrap for CachedBufferView {
+    fn wrap_id(&self) -> u64 {
+        self.wrap_id
+    }
 }
 
-impl BufferShard {
-    #[inline]
-    fn new(epoch: u64) -> Self {
-        Self {
-            epoch,
-            active: KeyMap::default(),
-            prev: KeyMap::default(),
-        }
-    }
+type BufferShard = Shard<CachedBufferView, std::hash::BuildHasherDefault<KeyHasher>>;
 
-    #[inline]
-    fn clear_epoch(&mut self, epoch: u64) {
-        if !self.active.is_empty() || !self.prev.is_empty() {
-            BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
-        }
-        self.active.clear();
-        self.prev.clear();
-        self.epoch = epoch;
-    }
-
-    /// Looks up `key`, returning `(entry, from_prev)`.
-    #[inline]
-    fn get_with_gen(&self, key: &u64) -> Option<(&CachedBufferView, bool)> {
-        if let Some(v) = self.active.get(key) {
-            return Some((v, false));
-        }
-        if self.prev.is_empty() {
-            return None;
-        }
-        self.prev.get(key).map(|v| (v, true))
-    }
-
-    #[inline]
-    fn insert(&mut self, key: u64, val: CachedBufferView) {
-        if self.active.len() >= BUFFER_CACHE_GEN_CAP {
-            std::mem::swap(&mut self.active, &mut self.prev);
-            self.active.clear();
-        }
-        self.active.insert(key, val);
+/// Learns which wraps went since the shard was last held against them.
+#[cold]
+#[inline(never)]
+fn catch_up(shard: &mut BufferShard) {
+    if !shard.catch_up(crate::metal::memory::gone_wraps()) {
+        BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -333,7 +298,7 @@ thread_local! {
     static CACHE_STATS: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
-/// Slots written from a kept buffer entry, and thread caches emptied because the epoch moved or the cap was reached.
+/// Slots written from a kept buffer entry, and thread caches emptied because memory got another buffer.
 static BUFFER_HITS: AtomicU64 = AtomicU64::new(0);
 static BUFFER_CLEARS: AtomicU64 = AtomicU64::new(0);
 
@@ -376,11 +341,10 @@ fn with_buffer_cache<R>(
     BUFFER_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let shard = c.as_mut()?;
-        if shard.epoch != now {
-            shard.clear_epoch(now);
-            return None;
+        if shard.stamp() != now {
+            catch_up(shard);
         }
-        let (cached, _) = shard.get_with_gen(&key)?;
+        let (cached, _) = shard.get(&key)?;
         Some(f(cached))
     })
 }
@@ -392,16 +356,15 @@ fn insert_buffer_cache_into(
     if entries.is_empty() {
         return;
     }
-    let now = crate::metal::memory::move_epoch();
-    let shard = bc.get_or_insert_with(|| BufferShard::new(now));
-    for (key, epoch, e) in entries.drain(..) {
-        if epoch != now {
-            continue;
+    let shard = bc.get_or_insert_with(|| BufferShard::new(crate::metal::memory::gone_stamp()));
+    if shard.stamp() != crate::metal::memory::gone_stamp() {
+        catch_up(shard);
+    }
+    for (key, stamp, e) in entries.drain(..) {
+        // Made before a wrap went: it may be that wrap's.
+        if stamp == shard.stamp() {
+            shard.insert(key, e);
         }
-        if shard.epoch != now {
-            shard.clear_epoch(now);
-        }
-        shard.insert(key, e);
     }
 }
 
@@ -420,7 +383,7 @@ pub(crate) fn buffer_cache_log(frames: f64) {
     let hits = BUFFER_HITS.swap(0, Ordering::Relaxed);
     let clears = BUFFER_CLEARS.swap(0, Ordering::Relaxed);
     tracing::info!(
-        "metal buffer cache: {:.0} slots a frame written from a kept buffer entry; {:.1} thread caches emptied a frame (a wrap moved or full)",
+        "metal buffer cache: {:.0} slots a frame written from a kept buffer entry; {:.1} thread caches emptied a frame (memory got another buffer)",
         hits as f64 / frames.max(1.0),
         clears as f64 / frames.max(1.0)
     );
@@ -2101,15 +2064,15 @@ impl MetalHeap {
             {
                 let t = SyncTimer::start_if(timed, 5);
                 let _building = crate::metal::memory::BUILDING.read();
-                let move_epoch = if buf_cache { crate::metal::memory::move_epoch() } else { 0 };
+                let gone_stamp = if buf_cache { crate::metal::memory::gone_stamp() } else { 0 };
                 let wrap_epoch_before = crate::metal::memory::wrap_epoch();
                 drop(t);
                 let mut run_stripes = |bc: &mut Option<BufferShard>| {
                     if buf_cache
                         && let Some(s) = bc.as_mut()
-                        && s.epoch != move_epoch
+                        && s.stamp() != gone_stamp
                     {
-                        s.clear_epoch(move_epoch);
+                        catch_up(s);
                     }
                     let mut pos = 0usize;
                     while pos < changed.len() {
@@ -2151,7 +2114,7 @@ impl MetalHeap {
                                         && !super::inline::is_placed_buffer(i, generation));
                                 if may_be_buffer
                                     && let Some(s) = shard
-                                    && let Some((cached, from_prev)) = s.get_with_gen(&expected)
+                                    && let Some((cached, from_prev)) = s.get(&expected)
                                     && self.write_cached_buffer_in_stripe(
                                         &mut stripe,
                                         idx,
@@ -2168,7 +2131,7 @@ impl MetalHeap {
                                     )
                                 {
                                     if from_prev {
-                                        buf_inserts.push((expected, move_epoch, cached.clone()));
+                                        buf_inserts.push((expected, gone_stamp, cached.clone()));
                                     }
                                     local_buf_hits += 1;
                                     continue;
@@ -2181,7 +2144,7 @@ impl MetalHeap {
                                         i,
                                         generation,
                                         buf_cache,
-                                        move_epoch,
+                                        gone_stamp,
                                         wrap_epoch_before,
                                         desc_as_data,
                                         collecting_pins,
@@ -2534,7 +2497,7 @@ impl MetalHeap {
         let mut old_tex = None;
         let mut meta = SlotMeta::default();
         let epoch_before = crate::metal::memory::wrap_epoch();
-        let move_before = crate::metal::memory::move_epoch();
+        let stamp_before = crate::metal::memory::gone_stamp();
         // The slot stops showing its texture before the new entry is made, so
         // that a texture this slot alone showed from a finer level can be
         // made smaller for it (`HAYT_METAL_TEX_VIEW_LEVELS`).
@@ -2649,7 +2612,7 @@ impl MetalHeap {
         {
             buf_inserts.push((
                 key,
-                move_before,
+                stamp_before,
                 CachedBufferView {
                     entry,
                     null_view,
@@ -2947,7 +2910,7 @@ impl MetalHeap {
         cache: bool,
         buf_cache: bool,
         frame: u64,
-        move_epoch: u64,
+        gone_stamp: u64,
         cache_hit: &mut ResolvedCachedView,
         drops: &mut BatchDrops,
         noted: &mut Vec<(u64, u32)>,
@@ -2960,7 +2923,7 @@ impl MetalHeap {
         let mut last_chunk_wrap: ([(u32, u64); 4], usize) = ([(u32::MAX, 0); 4], 0);
         let collecting_pins = crate::metal::memory::is_collecting();
         if buf_cache
-            && with_buffer_cache(key, move_epoch, |cached| {
+            && with_buffer_cache(key, gone_stamp, |cached| {
                 self.write_cached_buffer_in_stripe(
                     stripe,
                     index,
@@ -3120,7 +3083,7 @@ impl MetalHeap {
         i: u32,
         generation: u32,
         buf_cache: bool,
-        move_epoch: u64,
+        gone_stamp: u64,
         epoch_before: u64,
         desc_as_data: bool,
         collecting_pins: bool,
@@ -3198,7 +3161,7 @@ impl MetalHeap {
             stand_cache[sk] = id;
             id
         };
-        let (entry, wrap_id, wrap_handle, missed_va) = match wrap_ring.translate(va, size) {
+        let (entry, wrap_id, wrap_handle, missed_va, whole) = match wrap_ring.translate(va, size) {
             Some(p) => {
                 if collecting_pins && !last_pinned.0.contains(&p.handle) {
                     last_pinned.0[last_pinned.1 & 3] = p.handle;
@@ -3215,9 +3178,9 @@ impl MetalHeap {
                     view: stand,
                     metadata: size.min(p.left as u64).min(u64::from(u32::MAX)),
                 };
-                (entry, p.wrap_id, p.handle, missed)
+                (entry, p.wrap_id, p.handle, missed, p.left as u64 >= size)
             }
-            None => (Entry { gpu: 0, view: stand, metadata: 0 }, 0, 0, va),
+            None => (Entry { gpu: 0, view: stand, metadata: 0 }, 0, 0, va, false),
         };
         if let Some(at) = kinds_at {
             MAKE_N[make_kind_idx].fetch_add(1, Ordering::Relaxed);
@@ -3253,10 +3216,10 @@ impl MetalHeap {
                     && crate::metal::memory::translate(missed_va, 1).is_some()
             });
         }
-        if buf_cache && wrap_id != 0 && missed_va == 0 && wrap_handle != 0 {
+        if buf_cache && wrap_id != 0 && whole && missed_va == 0 && wrap_handle != 0 {
             buf_inserts.push((
                 key,
-                move_epoch,
+                gone_stamp,
                 CachedBufferView {
                     entry,
                     null_view: stand,
@@ -3688,7 +3651,7 @@ impl MetalHeap {
         let mut local_view_misses = 0u64;
         {
             let _building = crate::metal::memory::BUILDING.read();
-            let move_epoch = if buf_cache { crate::metal::memory::move_epoch() } else { 0 };
+            let gone_stamp = if buf_cache { crate::metal::memory::gone_stamp() } else { 0 };
             let mut stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
             // SAFETY: the caller passes a descriptor slot in title memory.
@@ -3709,7 +3672,7 @@ impl MetalHeap {
                 cache,
                 buf_cache,
                 frame,
-                move_epoch,
+                gone_stamp,
                 &mut cache_hit,
                 &mut drops,
                 &mut noted,
@@ -3731,7 +3694,7 @@ impl MetalHeap {
                     i,
                     generation,
                     buf_cache,
-                    move_epoch,
+                    gone_stamp,
                     crate::metal::memory::wrap_epoch(),
                     crate::shader_cache::descriptor_as_data(),
                     crate::metal::memory::is_collecting(),
@@ -5385,6 +5348,8 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             meta.wrap_id = p.wrap_id;
             meta.wrap_handle = p.handle;
             meta.named = (at + offset, size);
+            // An entry cut at its wrap's end may be made longer once another wrap arrives: not kept.
+            meta.no_cache |= (p.left as u64) < size;
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: the slot is made again when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -6664,6 +6629,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
             meta.wrap_handle = p.handle;
             meta.named = (address, size);
             meta.null_view = view;
+            meta.no_cache |= (p.left as u64) < size;
             if (p.left as u64) < size {
                 // Cut short: the slot is made again when the rest arrives.
                 meta.missed_va = cut_waits_on(address, size);
@@ -7119,87 +7085,6 @@ mod tests {
         crate::metal::memory::unwrap(at as usize, 1 << 16);
         // SAFETY: our allocation, no longer wrapped.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
-    }
-
-    /// An amortized shard is swept again only after
-    /// it grows past where its last sweep left it, still drops dead owners
-    /// then, and is still cleared past twice the cap.
-    /// mac: a kept buffer entry is found by its record while the wraps' move epoch is the one it was made in, and
-    /// one made in another epoch is not kept.
-    #[test]
-    fn buffer_entries_are_kept_only_within_their_move_epoch() {
-        let entry = |gpu: u64| CachedBufferView {
-            entry: Entry { gpu, view: 3, metadata: 256 },
-            null_view: 3,
-            wrap_id: 42,
-            handle: 9,
-            named: (0x1000, 256),
-            typed_view: None,
-            words: [1, 2, 3, 4],
-            stride_val: 16,
-        };
-        let key = 0x7_dead_beef_u64 << 8;
-        // Other tests may move the epoch meanwhile: try again then.
-        let mut found = None;
-        for _ in 0..16 {
-            let now = crate::metal::memory::move_epoch();
-            insert_buffer_cache(&mut vec![(key, now, entry(0xabc0))]);
-            found = with_buffer_cache(key, now, |c| {
-                (c.entry.gpu, c.words, c.stride_val, c.wrap_id, c.handle, c.named)
-            });
-            if crate::metal::memory::move_epoch() == now {
-                break;
-            }
-        }
-        let hit = found.expect("kept within its epoch");
-        assert_eq!(hit, (0xabc0, [1, 2, 3, 4], 16, 42, 9, (0x1000, 256)));
-        let other = key + 1;
-        let now = crate::metal::memory::move_epoch();
-        let stale = now.wrapping_sub(1);
-        insert_buffer_cache(&mut vec![(other, stale, entry(0xdef0))]);
-        assert!(
-            with_buffer_cache(other, now, |_| ()).is_none(),
-            "an entry of another epoch is not kept"
-        );
-    }
-
-    #[test]
-    fn buffer_cache_clears_on_epoch_change_and_rotates_on_cap() {
-        let mk = |gpu: u64| CachedBufferView {
-            entry: Entry { gpu, view: 1, metadata: 64 },
-            null_view: 1,
-            wrap_id: 7,
-            handle: 3,
-            named: (0x2000, 64),
-            typed_view: None,
-            words: [0; 4],
-            stride_val: 4,
-        };
-        let now = crate::metal::memory::move_epoch();
-        let mut bc: Option<BufferShard> = None;
-        insert_buffer_cache_into(&mut bc, &mut vec![(1, now, mk(0x100)), (2, now, mk(0x200))]);
-        assert_eq!(bc.as_ref().unwrap().active.len(), 2);
-        assert_eq!(bc.as_ref().unwrap().prev.len(), 0);
-        // Reaching BUFFER_CACHE_GEN_CAP rotates active into prev instead of wiping cold.
-        let mut fill: Vec<_> = (3..=BUFFER_CACHE_GEN_CAP as u64 + 1)
-            .map(|k| (k, now, mk(0x1000 + k)))
-            .collect();
-        insert_buffer_cache_into(&mut bc, &mut fill);
-        let shard = bc.as_ref().unwrap();
-        assert_eq!(shard.active.len(), 1, "active rotated into prev before inserting newest entry");
-        assert_eq!(shard.prev.len(), BUFFER_CACHE_GEN_CAP);
-        assert!(matches!(shard.get_with_gen(&1), Some((v, true)) if v.entry.gpu == 0x100));
-        let newest = BUFFER_CACHE_GEN_CAP as u64 + 1;
-        assert!(matches!(shard.get_with_gen(&newest), Some((v, false)) if v.entry.gpu == 0x1000 + newest));
-        // Epoch bump clears both generations cleanly.
-        bc.as_mut().unwrap().epoch = now.wrapping_sub(1);
-        insert_buffer_cache_into(&mut bc, &mut vec![(99, now, mk(0x999))]);
-        let shard = bc.as_ref().unwrap();
-        assert_eq!(shard.epoch, now);
-        assert_eq!(shard.active.len(), 1);
-        assert_eq!(shard.prev.len(), 0);
-        assert!(matches!(shard.get_with_gen(&99), Some((v, false)) if v.entry.gpu == 0x999));
-        assert!(shard.get_with_gen(&1).is_none());
     }
 
     #[test]
