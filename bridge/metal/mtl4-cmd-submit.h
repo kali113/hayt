@@ -20,6 +20,7 @@
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
 #include "barrier-chains.h"
+#include "slot-room.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -565,15 +566,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
+        size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
+        if (want_tlab < (1u << 20)) want_tlab = (1u << 20);
+        slot_room(slot, want_tlab);
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot];
         id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot];
         [alloc reset];
         [cb4 beginCommandBufferWithAllocator:alloc];
         int cb_open = 1, mid_committed = 0;
 
-        // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
-        size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
-        if (want_tlab < (1u << 20)) want_tlab = (1u << 20);
         if (!mtl4_tlab_buf[slot] || mtl4_tlab_cap[slot] < want_tlab) {
             if (mtl4_tlab_buf[slot]) unresident(mtl4_tlab_buf[slot]);
             id<MTLBuffer> tb = [device newBufferWithLength:want_tlab
@@ -942,6 +944,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
     if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
+    slot_room(slot, want_tlab); \
     alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot]; \
     cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot]; \
     [alloc reset]; \

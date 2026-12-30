@@ -146,6 +146,7 @@ for test_script in \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \
     tools/tests/barrier-chains.sh \
+    tools/tests/slot-room.sh \
     tools/tests/draw-runs.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \

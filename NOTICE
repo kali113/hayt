@@ -227,6 +227,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   drain keeps its clamped arguments, adapted from WinMac
   (https://github.com/sahib453/WinMac, commits 89fe849 and 4731b8f,
   GPL-3.0-or-later), changed for Hayt: in every mode.
+- bridge/metal/slot-room.h: command slots of the Metal 4 queue give their spare
+  memory back when the device is nearly full, adapted from the same fork
+  (commit a804fe9 by MarvinCdr), which has it after HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac), both GPL-3.0-or-later,
+  changed for Hayt.
 
 Included third-party material
 -----------------------------
