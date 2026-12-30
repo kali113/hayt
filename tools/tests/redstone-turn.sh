@@ -607,7 +607,7 @@ int main(int argc, char **argv)
     return bad != 0;
 }
 C
-cc="$(xcrun -f clang 2>/dev/null || command -v clang)"
+cc="$(command -v clang)"
 # Elsewhere than on a Mac a lock of pthread takes the place of macOS's.
 if [ "$(uname)" != Darwin ]; then
     mkdir "$work/os"
