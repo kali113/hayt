@@ -33,6 +33,10 @@ Adapted code
   during fast camera pans, adapted from kali113's `ab/camera-turn` branch
   and WinMac PR #752 (GPL-3.0-or-later), adding the `HAYT_CAMERA_TURN`
   switch and config registration.
+- apps/hayt/src/fade_in.rs: near geometry and props streamed into view fade in
+  over 15 frames, adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), which credits
+  LarpSandwich Native by MochaMishu (GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-input/src/gameinput_look.rs (and its use in gameinput.rs and
   gameinput_play.rs): the title's measured stick curves on foot, with a weapon
   up and on the map, the way back through them from the mouse, and the mouse

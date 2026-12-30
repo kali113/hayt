@@ -16,6 +16,7 @@ mod character_graph;
 mod cull_area;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod far_shadows;
+mod fade_in;
 #[cfg(windows)]
 mod first_person_fov;
 #[cfg_attr(not(windows), allow(dead_code))]
