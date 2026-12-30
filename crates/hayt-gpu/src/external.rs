@@ -79,3 +79,17 @@ pub fn spatial_upscale(list: *const Object, src: *const Object, dst: *const Obje
 pub fn temporal_upscale(list: *const Object, desc: &TemporalUpscale) -> bool {
     crate::metal::on() && crate::list::metal::temporal_upscale(list, desc)
 }
+
+/// The title's vertical field of view in degrees, `f32` bits; 0 until its upscaler has been told one.
+static FIELD_OF_VIEW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Keeps the vertical field of view, in degrees, that the title gave its upscaler with a frame.
+pub fn set_field_of_view(degrees: f32) {
+    FIELD_OF_VIEW.store(degrees.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The vertical field of view, in degrees, that the title last gave its upscaler; `None` before the first.
+pub fn field_of_view() -> Option<f32> {
+    let bits = FIELD_OF_VIEW.load(std::sync::atomic::Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}

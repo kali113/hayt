@@ -23,6 +23,9 @@ use hayt_core::hle::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, HleExport,
 mod bind;
 #[path = "gameinput_play.rs"]
 mod play;
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "gameinput_look.rs"]
+mod look;
 // macOS port: input switches of our own (`HAYT_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
@@ -194,6 +197,9 @@ fn virtual_key(name: &str) -> Option<u8> {
     })
 }
 
+/// The left trigger past this is aiming.
+const AIMS: f32 = 0.25;
+
 // Match the existing F10 release threshold for sticks and triggers.
 const MENU_REST: f32 = 0.25;
 
@@ -271,6 +277,8 @@ impl MenuRelease {
             keys.retain(|k| !self.keys.contains(&k.virtual_key));
         }
         self.mouse.filter(taken, mouse);
+        // Only the mouse's buttons are held through the close: a hand already moving turns the camera at once.
+        self.mouse.sticks = [false; 2];
         for (held, slot) in self.pads.iter_mut().zip(pads) {
             if let Some(pad) = slot {
                 held.filter(taken, pad);
@@ -580,6 +588,8 @@ trait Source: Send {
     fn mouse_pad(&mut self) -> PadState {
         PadState::default()
     }
+    /// What the mouse moves at the next [`Source::mouse_pad`], and the length of the title's frame (microseconds).
+    fn look_at(&mut self, _at: look::At, _frame: u64) {}
     /// Whether this source can send separate trigger levels on its first pad.
     fn trigger_motors(&self) -> bool {
         false
@@ -866,6 +876,9 @@ struct State {
     last_steer_us: u64,
     /// The PC layout's bindings and state.
     play: play::Play,
+    /// What the mouse moves, by the last poll, and how far the view has narrowed for aiming.
+    look_at: look::At,
+    eye: look::Eye,
     /// Debounced `controls.ini` hot-reload watcher.
     controls_watcher: bind::Watcher,
 }
@@ -924,6 +937,8 @@ impl Hub {
                 steer_x: 0.0,
                 last_steer_us: 0,
                 play: play::Play::default(),
+                look_at: look::At::default(),
+                eye: look::Eye::default(),
                 controls_watcher: bind::Watcher::default(),
             }),
             returned: Condvar::new(),
@@ -1007,8 +1022,13 @@ impl Hub {
     }
 
     fn poll_with_menu(&self, panel: impl FnOnce(u32) -> bool) {
+        let (look_at, frame) = {
+            let state = self.state();
+            (state.look_at, state.mac.frame())
+        };
         let (mut pads, mut keys, script_keys, mut mouse, scripted, connection) = {
             let mut source = lock(&self.source);
+            source.look_at(look_at, frame);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let script_keys = source.script_keys();
@@ -1247,7 +1267,9 @@ impl State {
         now: u64,
     ) -> PadState {
         if !pc_keymap_enabled() {
-            return merge_pad(self.keyboard_pad_as(keys, script_keys, now, xbox_layout()), mouse);
+            let pad = merge_pad(self.keyboard_pad_as(keys, script_keys, now, xbox_layout()), mouse);
+            self.look_at(look::Drives::Camera, pad.left_trigger > AIMS, 1.0, 1.0, now);
+            return pad;
         }
         let (scripted, host): (Vec<KeyState>, Vec<KeyState>) = keys
             .iter()
@@ -1271,8 +1293,9 @@ impl State {
             crate::title_controls::set_look(look.paused, look.speed, option(Control::InvertY, "invert_y"));
             crate::title_controls::set_auto_center(option(Control::AutoCenter, "vehicle_auto_center"));
         }
-        #[cfg(not(windows))]
-        let _ = look;
+        let drives = look::Drives::of(title, look.paused);
+        let aims = pad.left_trigger > AIMS && !title.driving && !title.flying && !title.map;
+        self.look_at(drives, aims, look.speed, look.zoom, now);
         if steer_ramp_enabled() && title.driving {
             let dt_s = if self.last_steer_us != 0 {
                 (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
@@ -1290,6 +1313,13 @@ impl State {
         } else {
             merge_pad(pad, fallback(&scripted))
         }
+    }
+
+    /// Keeps for the next poll what the mouse moves. While the scroll wheel zooms (`zoom` over 1) the view is our
+    /// own, so how far the title has narrowed it stays as it was seen before.
+    fn look_at(&mut self, drives: look::Drives, aims: bool, speed: f32, zoom: f32, now: u64) {
+        let near = if aims && zoom > 1.0 { self.look_at.near } else { self.eye.step(aims, look::sees(), now) };
+        self.look_at = look::At { drives, aims, near, speed: f64::from(speed) };
     }
 
     fn keyboard_pad_as(&mut self, keys: &[KeyState], script_keys: &[u8], now: u64, xbox: bool) -> PadState {
@@ -2533,6 +2563,10 @@ mod host {
         vy: f64,
         last_poll: Option<Instant>,
         was_captured: bool,
+        /// The way back through the title's stick curves, what the mouse moves, and the title's frame in microseconds.
+        turn: look::Turn,
+        at: look::At,
+        frame: u64,
     }
 
     impl MousePad {
@@ -2585,10 +2619,10 @@ mod host {
             })
         }
 
-        /// The mouse's travel to the camera (direct when it can be) and to the bindings.
-        fn look(&mut self, dx: f64, dy: f64) -> (f32, f32) {
+        /// The mouse's travel to the camera (direct when it can be) and to the bindings. `left`: its left button.
+        fn look(&mut self, dx: f64, dy: f64, left: bool) -> (f32, f32) {
             if xbox_layout() {
-                return self.step_velocity(dx, dy);
+                return self.stick(dx, dy, left);
             }
             MOTION_DX.fetch_add(dx.round() as i32, Ordering::Relaxed);
             MOTION_DY.fetch_add(dy.round() as i32, Ordering::Relaxed);
@@ -2597,7 +2631,22 @@ mod host {
                 self.reset_velocity();
                 return (0.0, 0.0);
             }
-            self.step_velocity(dx, dy)
+            self.stick(dx, dy, left)
+        }
+
+        /// The stick for a title that only sees one: by its own curves for the camera and the map's crosshair.
+        fn stick(&mut self, dx: f64, dy: f64, left: bool) -> (f32, f32) {
+            if self.at.drives == look::Drives::Stick || !look::on() {
+                self.turn = look::Turn::default();
+                return self.step_velocity(dx, dy);
+            }
+            // The left button drags the map (`play`): nothing of that is the crosshair's.
+            if self.at.drives == look::Drives::Map && left {
+                self.reset_velocity();
+                return (0.0, 0.0);
+            }
+            let sens = super::controls::mouse_speed(Self::sensitivity());
+            self.turn.step(now(), [dx, dy], self.frame, sens, self.at)
         }
 
         fn step_velocity(&mut self, dx: f64, dy: f64) -> (f32, f32) {
@@ -2624,6 +2673,7 @@ mod host {
             self.vx = 0.0;
             self.vy = 0.0;
             self.last_poll = None;
+            self.turn = look::Turn::default();
         }
 
         fn poll(&mut self) -> PadState {
@@ -2645,7 +2695,7 @@ mod host {
                     crate::title_controls::drop_motion();
                     return PadState::default();
                 }
-                let (right_x, right_y) = self.look(m.dx, m.dy);
+                let (right_x, right_y) = self.look(m.dx, m.dy, m.buttons & 1 != 0);
                 let mut btns = scroll_pulse(m.scroll_y, &mut self.wheel, &mut self.last_wheel, xbox_layout());
                 MOUSE_HELD.store(m.buttons, Ordering::Relaxed);
                 let pc = pc_keymap_enabled();
@@ -2741,7 +2791,7 @@ mod host {
                 return PadState::default();
             };
 
-            let (right_x, right_y) = self.look(f64::from(dx), f64::from(dy));
+            let (right_x, right_y) = self.look(f64::from(dx), f64::from(dy), key_down(0x01));
             let held = [(0x01, 1), (0x02, 2), (0x04, 4), (0x05, 8), (0x06, 16)]
                 .into_iter()
                 .filter(|&(vk, _)| key_down(vk))
@@ -2916,6 +2966,10 @@ mod host {
             self.script.clone()
         }
 
+        fn look_at(&mut self, at: look::At, frame: u64) {
+            (self.mouse.at, self.mouse.frame) = (at, frame);
+        }
+
         fn mouse_pad(&mut self) -> PadState {
             self.mouse.poll()
         }
@@ -3075,6 +3129,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        look_at: (look::At, u64),
         trigger_motors: bool,
         connection: u64,
         pads: [Option<PadState>; PADS],
@@ -3086,6 +3141,9 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
+        fn look_at(&mut self, at: look::At, frame: u64) {
+            self.0.lock().unwrap().look_at = (at, frame);
+        }
         fn native_connection(&self) -> u64 {
             self.0.lock().unwrap().connection
         }
@@ -3186,6 +3244,38 @@ mod tests {
             recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
             assert_eq!(pads[0], Some(pad));
         }
+    }
+
+    #[test]
+    fn the_mouse_is_told_of_the_aim_and_the_titles_frame() {
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(b'Z')]; // the fixed table's left trigger
+        hub.poll();
+        hub.state().mac.handed(FALLBACK, 1_000_000);
+        // Another device's reading, and a second one for the same frame, are no new frame.
+        hub.state().mac.handed(0, 1_010_000);
+        hub.state().mac.handed(FALLBACK, 1_033_000);
+        hub.state().mac.handed(FALLBACK, 1_034_000);
+        hub.poll();
+        let (at, frame) = host.lock().unwrap().look_at;
+        assert_eq!((at.drives, at.aims, at.speed, frame), (look::Drives::Camera, true, 1.0, 33_000));
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        hub.poll();
+        assert!(!host.lock().unwrap().look_at.0.aims);
+    }
+
+    #[test]
+    fn f10_leaves_a_moving_mouse_to_the_camera_and_holds_its_buttons() {
+        let mut release = MenuRelease::default();
+        let mut seen = |taken, mut mouse: PadState| {
+            release.filter(taken, 0, &mut [None; PADS], &mut Vec::new(), &mut mouse);
+            mouse
+        };
+        let moves = PadState { right_x: 0.6, right_y: -0.4, ..PadState::default() };
+        let both = PadState { left_trigger: 1.0, ..moves };
+        assert_eq!(seen(true, both), PadState::default());
+        assert_eq!([both, both, moves, both].map(|m| seen(false, m)), [moves, moves, moves, both]);
     }
 
     #[test]

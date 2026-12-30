@@ -929,6 +929,9 @@ pub(super) struct Mac {
     latches: [Latch; LATCHED],
     /// Share of stick travel read as centred; 0 is off.
     dead_zone: f32,
+    /// When the title last read the stand-in pad for a new frame, and how long after the frame before that was.
+    read: u64,
+    frame: u64,
 }
 
 /// A round dead zone of `zone` on one stick.
@@ -1008,12 +1011,22 @@ impl Mac {
         Some(latch.apply(pad, now, hold))
     }
 
+    /// The length of the title's last frame in microseconds, by its readings of the stand-in pad.
+    pub(super) fn frame(&self) -> u64 {
+        self.frame
+    }
+
     /// A reading of device `index` went to the title at `now`.
     pub(super) fn handed(&mut self, index: usize, now: u64) {
         if self.latch.is_some()
             && let Some(latch) = self.latches.get_mut(index)
         {
             latch.hand_out(now);
+        }
+        // Two readings close together are for one frame.
+        if index == FALLBACK && now.saturating_sub(self.read) >= 5_000 {
+            self.frame = now - self.read;
+            self.read = now;
         }
     }
 }
