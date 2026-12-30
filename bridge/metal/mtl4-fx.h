@@ -1140,6 +1140,10 @@ static BOOL present_mtl4_body_impl(
         NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
         fg_snap_w = 0;
         fg_snap_h = 0;
+        id<MTLTexture> sun_now = nil, sun_before = nil; // the title's mask of the sun's shadow of both pictures (fg-sun.h)
+        fg_sun_take(&sun_now, &sun_before);
+        id<MTLTexture> wire_near = fg_wire_take(); // where this frame's wires are (fg-wires.h)
+        if (sun_now && (sun_now.width != snap_w || sun_now.height != snap_h)) sun_now = sun_before = nil;
         BOOL rs_handled = NO;
         if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
             NSUInteger in_w = snap_w, in_h = snap_h;
@@ -1729,6 +1733,15 @@ static BOOL present_mtl4_body_impl(
                                 fg_gtr[0].kind = 0; fg_gtr[0].calls = 1;
                                 fg_gtr[0].pipe = GT_MFX_FG; fg_gtr[0].pipes = 1; fg_gtr[0].last_pipe = GT_MFX_FG;
                             }
+                            if (wire_near && project && settle && !risky) {
+                                size_t *used = &fguused;
+                                const float focal = 0.5f * (float)in_h / tanf(fov_d * (float)(M_PI / 360.0));
+                                if (fg_wire_encode(cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fg_depth_r32f, fg_motion_snap, wire_near,
+                                                   mv_sx, mv_sy, focal, (float)(out_w * in_h) / (float)(out_h * in_w), fg_snap_depth_rev != 0,
+                                                   ^u64(const void *bytes, size_t length) { return mtl4_pres_push(fgubuf, used, bytes, length, fg_retain, NULL); },
+                                                   fg_async ? nil : mtl4_fence))
+                                    [fg_retain addObject:wire_near];
+                            }
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
@@ -1813,6 +1826,25 @@ static BOOL present_mtl4_body_impl(
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h);
                                 });
+                            }
+                            // The car's shadow, over whatever made the picture. Not where it is a real one shown again.
+                            if (sun_now && !repeated && !reset_fg && !cut) {
+                                const BOOL thirds = projected && settle && later_c;
+                                const FGSunPass sun = {
+                                    .current = cur_c, .previous = prev_c, .ui = split && !layered ? src : nil, .motion = fg_motion_snap,
+                                    .now = sun_now, .before = sun_before, .cover = layered ? fg_scene_cover : nil,
+                                    .cut = projected && settle ? fg_flow_scene : nil, .sx = mv_sx, .sy = mv_sy,
+                                };
+                                size_t *used = &fguused;
+                                u64 (^push)(const void *, size_t) = ^u64(const void *bytes, size_t length) {
+                                    return mtl4_pres_push(fgubuf, used, bytes, length, fg_retain, NULL);
+                                };
+                                id<MTL4ArgumentTable> table = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
+                                id<MTLFence> wait = fg_async ? nil : mtl4_fence;
+                                fg_sun_encode(cb_fg4, table, &sun, out_c, thirds ? 2.0f / 3.0f : 0.5f, push, wait);
+                                if (thirds) fg_sun_encode(cb_fg4, table, &sun, later_c, 1.0f / 3.0f, push, wait);
+                                [fg_retain addObject:sun_now];
+                                [fg_retain addObject:sun_before];
                             }
                             if (fg_gth) {
                                 [cb_fg4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)fg_gth atIndex:1];

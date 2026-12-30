@@ -39,6 +39,8 @@ static void draw_runs_note(const u64 *w, u64 words)
     since = now;
 }
 #include "mtl4-cmd-state.h"
+#include "fg-sun.h"
+#include "fg-wires.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"
@@ -2345,6 +2347,19 @@ static NTSTATUS submit(void *p)
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
                 u64 mode = o[0];
+                if (mode == FG_SUN_KEEP) { // the title's mask of the sun's shadow, for the made frames (fg-sun.h)
+                    __unsafe_unretained id<MTLTexture> mask = o[1] ? OBJ(o[1]) : nil;
+                    if (!mfx_fg_enabled) break;
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> kept = fg_sun_keep(mask, cb_retain);
+                    if (!kept) break;
+                    BLIT
+                    [blit copyFromTexture:mask sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(mask.width, mask.height, 1) toTexture:kept destinationSlice:0
+                         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [cb_retain addObject:kept];
+                    break;
+                }
                 __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(mode);
                 if (!cp || !o[1]) break;
                 struct clear_uav_args ca = {

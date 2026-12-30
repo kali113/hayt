@@ -3116,6 +3116,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
                 u64 mode = o[0];
+                if (mode == FG_SUN_KEEP) { // the title's mask of the sun's shadow, for the made frames (fg-sun.h)
+                    __unsafe_unretained id<MTLTexture> mask = o[1] ? OBJ(o[1]) : nil;
+                    if (!mfx_fg_enabled) break;
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> kept = fg_sun_keep(mask, cb_retain);
+                    if (!kept) break;
+                    M4_PREP_BLIT();
+                    if (!ok) break;
+                    if (ce4_stages_dirty & MTLStageBlit) M4_BLIT_BARRIER();
+                    [ce4 copyFromTexture:mask sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(mask.width, mask.height, 1) toTexture:kept destinationSlice:0
+                        destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    ce4_stages_dirty |= MTLStageBlit;
+                    blit_untracked = 1;
+                    [cb_retain addObject:kept];
+                    break;
+                }
                 id<MTLComputePipelineState> cp = clear_uav_pipeline(mode);
                 if (!cp || !o[1]) break;
                 struct clear_uav_args ca = {
@@ -3541,6 +3558,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                              visibilityOptions:MTL4VisibilityOptionDevice];
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 0;
+                // The settle step's made frames take from it where the wires run that the depth has gaps in (fg-wires.h).
+                if (mfx_fg_enabled && !mfx_redstone_enabled && fg_project_enabled && fg_settle_mode() == 1 && fg_wire_init()) {
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> near = fg_wire_keep((NSUInteger)lroundf((float)wp.size[0] * wp.scale[0]),
+                                                       (NSUInteger)lroundf((float)wp.size[1] * wp.scale[1]), cb_retain);
+                    if (!near) break;
+                    M4_PREP_DISPATCH();
+                    if (!ok) break;
+                    [ce4 setComputePipelineState:fg_wire_near_pso];
+                    M4_RESET_C();
+                    [at_c setTexture:wire_tex.gpuResourceID atIndex:0];
+                    [at_c setTexture:near.gpuResourceID atIndex:1];
+                    [ce4 dispatchThreads:MTLSizeMake(near.width, near.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                    [cb_retain addObject:near];
+                }
                 break;
             }
             case K_SPATIAL_UPSCALE: {
