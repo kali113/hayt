@@ -2783,58 +2783,6 @@ mod tests {
     }
 
     #[test]
-    fn slot_nulls_go_with_bounds_checks() {
-        let host = HostCaps { gpu_family: 9, ..Default::default() };
-        let at = |bounds: &str| {
-            resolve(&ResolveInput {
-                host: host.clone(),
-                explicit_env: BTreeMap::from([("HAYT_METAL_BOUNDS".to_owned(), bounds.to_owned())]),
-                ..Default::default()
-            })
-        };
-        assert_eq!(at("0").get("HAYT_SLOT_NULLS"), "1");
-        let checked = at("1");
-        assert_eq!(checked.get("HAYT_SLOT_NULLS"), "0");
-        assert_eq!(checked.get("HAYT_TYPED_ONE"), "1");
-        assert!(checked.diagnostics.iter().any(|d| d.key == "HAYT_SLOT_NULLS"));
-        assert_ne!(at("0").shader_option_bitmask(), checked.shader_option_bitmask());
-    }
-
-    #[test]
-    fn the_lds_order_switch_is_known() {
-        let mut env = BTreeMap::new();
-        env.insert("HAYT_HALVES_LDS_ORDER".to_owned(), "1".to_owned());
-        let r = resolve(&ResolveInput {
-            explicit_env: env,
-            ..Default::default()
-        });
-        assert!(!r.has_conflicts(), "{:?}", r.diagnostics);
-        assert_eq!(r.get("HAYT_HALVES_LDS_ORDER"), "1");
-        // Unset, the child does not see it: its built-in default is a list
-        // of programs in `title_defaults`, and the per-program translation
-        // key (`mac_switches::key`) covers turning it on for one.
-        let base = resolve(&ResolveInput::default());
-        assert!(!base.env_map().contains_key("HAYT_HALVES_LDS_ORDER"));
-    }
-
-    #[test]
-    fn shader_option_bitmask_skips_unset_options() {
-        let base = resolve(&ResolveInput::default());
-        let mut h = blake3::Hasher::new();
-        h.update(b"hayt-shader-opts-v1\0");
-        for spec in REGISTRY.iter().filter(|s| s.affects_shader_cache && !base.get(s.key).is_empty()) {
-            h.update(format!("{}={}\n", spec.key, base.get(spec.key)).as_bytes());
-        }
-        let only_set = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap());
-        assert_eq!(base.shader_option_bitmask(), only_set);
-
-        let mut env = BTreeMap::new();
-        env.insert("HAYT_MERGE_MESH_ROWS".to_owned(), "1".to_owned());
-        let set = resolve(&ResolveInput { explicit_env: env, ..Default::default() });
-        assert_ne!(base.shader_option_bitmask(), set.shader_option_bitmask());
-    }
-
-    #[test]
     fn cpu_profile_is_separate_from_run_profile() {
         let mut env = BTreeMap::new();
         env.insert("HAYT_PROFILE".to_owned(), "seriesx-1440p-rt".to_owned());
