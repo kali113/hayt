@@ -7,7 +7,9 @@
 //! * a whole page or picture made to cover the screen keeps its 16:9 size, in the middle;
 //! * a title card laid over the picture keeps its 16:9 width.
 //!
-//! Full-screen films are fitted where they are drawn (hayt-gpu). Not covered: the end credits' pictures, scopes and camera frames, the mini-games. Nothing is
+//! Full-screen films are fitted where they are drawn (hayt-gpu). Not covered: the end credits' pictures, the art
+//! behind menus and alerts, the band behind the pause menu's tabs, the pages that ask before something is done,
+//! scopes and camera frames, the mini-games. Nothing is
 //! patched at 16:9, near it or narrower, and the output's size is fixed for the run, so there is no resize
 //! to follow. The first two parts are x86-64 code of ours in memory near the image; the other two call the
 //! functions below from there, the way the title calls its own.
