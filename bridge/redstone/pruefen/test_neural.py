@@ -515,7 +515,7 @@ class Setup(unittest.TestCase):
             self.assertEqual(self.asked, [])
             with mock.patch.dict(self.MAC, build='26B2'):
                 setup.neural(root, said.append)
-            self.assertEqual(len(self.asked), 6)
+            self.assertEqual(len(self.asked), 2*len(sizes))
             self.asked = []
             with mock.patch.dict(self.MAC, chip='Apple M2'):
                 setup.neural(root/'nowhere', said.append)
