@@ -274,6 +274,9 @@ mod shader_replace;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod postfx;
 pub mod full_reflections;
+// mac: `HAYT_FULL_SUN_SHADOWS`; plain std, so its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod sun_shadows;
 pub mod pro_look;
 #[cfg(windows)]
 mod shadow;

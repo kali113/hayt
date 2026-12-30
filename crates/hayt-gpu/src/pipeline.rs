@@ -1065,6 +1065,10 @@ struct Pipeline {
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
     alpha_light: bool,
+    /// mac: which of the programs that work out the sun's shadow for every
+    /// other pixel it is ([`crate::sun_shadows`]); 0: none, or that is off.
+    #[cfg(windows)]
+    half_sun: u8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1471,11 +1475,25 @@ fn hand_out(
             None,
         ),
     };
+    // mac (`HAYT_FULL_SUN_SHADOWS`): which side of a sun-shadow pair a compute program is.
+    #[cfg(windows)]
+    let (half_sun, full_sun) = match &shaders[..] {
+        [s] if s.stage == "compute" && crate::sun_shadows::on() => {
+            (crate::sun_shadows::half(&s.hash), crate::sun_shadows::full(&s.hash))
+        }
+        _ => (0, None),
+    };
     // mac (`HAYT_METAL_RT=only`): the builder's pipelines are never dispatched (its
     // functions are not called), so none is made ahead of a use that never comes.
     #[cfg(windows)]
     if !(builder && crate::mac_switches::metal_rt_only()) {
         make::early(&host);
+    }
+    // mac: a sun-shadow program for every pixel is never dispatched by the title, so no
+    // first use would start it: made now, behind what draws wait for.
+    #[cfg(windows)]
+    if full_sun.is_some() {
+        make::begin(&host);
     }
     #[cfg(windows)]
     if builder {
@@ -1510,10 +1528,45 @@ fn hand_out(
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        half_sun,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    #[cfg(windows)]
+    if let Some(pair) = full_sun.filter(|_| result >= 0 && !out.is_null()) {
+        // SAFETY: just handed out there.
+        let made = unsafe { *out };
+        crate::sun_shadows::note(pair, made as usize, || {
+            object::add_ref(made);
+        });
+    }
+    result
+}
+
+/// mac (`HAYT_FULL_SUN_SHADOWS`): `this`, or the title's pipeline that works
+/// out the sun's shadow for every pixel in its place
+/// ([`crate::sun_shadows`]). Never waits: until both Metal pipelines are
+/// made, the title's own runs.
+#[cfg(windows)]
+pub(crate) fn whole_sun(this: This) -> This {
+    if this.is_null() {
+        return this;
+    }
+    fn used(p: &Pipeline) -> Option<&[hayt_shader::UsedResource]> {
+        Some(&p.shaders.first()?.translated()?.used)
+    }
+    let half = pipeline(this);
+    let Some(whole) = crate::sun_shadows::twin(half.half_sun) else {
+        return this;
+    };
+    let whole = whole as This;
+    let full = pipeline(whole);
+    if make::state(&half.host) != Some(true) || make::state(&full.host) != Some(true) {
+        return this;
+    }
+    if crate::sun_shadows::alike(half.half_sun, || Some((used(half)?, used(full)?))) { whole } else { this }
 }
 
 /// Device method.

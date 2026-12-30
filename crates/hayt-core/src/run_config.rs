@@ -751,6 +751,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_CUBE_DIRECT", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_SHADER_BITS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_OWN_LIGHTS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_FULL_SUN_SHADOWS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FSR4_KERNELS", category: SettingCategory::HardwarePolicy, default_value: "hayt", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "auto", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
@@ -1706,6 +1707,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        // The sun's shadow for every pixel: its authors ship it on this family alone (0 to 0.9 ms a frame by their
+        // figures on an M5 Pro; not measured here).
+        set(&mut entries, "HAYT_FULL_SUN_SHADOWS", "1", ValueSource::HardwarePolicy("apple10-full-sun-shadows"));
     }
 
     if h.ram_gb <= 16 {
@@ -2468,6 +2472,10 @@ mod tests {
                         for key in ["HAYT_TYPED_ONE", "HAYT_SLOT_NULLS", "HAYT_CUBE_DIRECT", "HAYT_SHADER_BITS", "HAYT_OWN_LIGHTS"] {
                             assert_eq!(resolved.get(key), if gpu_family == 9 { "1" } else { "" }, "{key}");
                         }
+                        assert_eq!(
+                            resolved.get("HAYT_FULL_SUN_SHADOWS"),
+                            if gpu_family >= 10 { "1" } else { "0" }
+                        );
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
                             assert_eq!(resolved.get("HAYT_NATIVE_F16"), "1");

@@ -202,6 +202,14 @@ fork are GPL-3.0-or-later. See LICENSE.
   PR #829 by james1238 (https://github.com/sahib453/WinMac,
   GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
   path. Its authors measured their version on one chip only (M3 Pro).
+- crates/hayt-gpu/src/sun_shadows.rs and its use in pipeline.rs and
+  list/metal.rs: the sun's shadow worked out for every pixel by running the
+  title's own program for that in place of its checkerboard one, adapted from
+  WinMac (https://github.com/sahib453/WinMac, commits 308c9bd1, 628dd361 and
+  9c7f2d9c by sahib453, GPL-3.0-or-later), with the same pairs of programs in
+  Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), changed for
+  Hayt. Its authors measured it on one chip only (M5 Pro).
 
 Included third-party material
 -----------------------------
