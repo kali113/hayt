@@ -731,6 +731,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METALFX_FG_FACTOR", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     // Metal 3 queue for the Metal 4 queue's ray-structure commands (Apple 7-8 policy below; bridge-config.h reserved[2..4]).
@@ -1637,6 +1638,8 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_FSR4_KERNELS", "hayt", ValueSource::HardwarePolicy("apple9-fsr4-simd"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple9-settle"));
         set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple9-settle"));
+        // Not measured on Apple family 9. The bridge makes one picture where the display has no room for two.
+        set(&mut entries, "HAYT_METALFX_FG_FACTOR", "3", ValueSource::HardwarePolicy("apple9-fg-thirds"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple9-native-lod-bias"));
@@ -1666,6 +1669,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
+        set(&mut entries, "HAYT_METALFX_FG_FACTOR", "3", ValueSource::HardwarePolicy("apple10-fg-thirds"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
@@ -2356,6 +2360,11 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
                             assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "0");
                         }
+                        // Invariant 3b: two made pictures only where the settle step runs (Apple 9 and 10)
+                        assert_eq!(
+                            resolved.get("HAYT_METALFX_FG_FACTOR"),
+                            if gpu_family >= 9 { "3" } else { "2" }
+                        );
                         // Invariant 4: Apple 9 keeps the Apple-10-only eviction off by default (#551) and draws smooth wires
                         if gpu_family == 9 {
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "1");
@@ -2541,6 +2550,14 @@ mod tests {
         assert_eq!(ov.get("HAYT_SERIES_S_POOLS"), "0");
         assert_eq!(ov.get("HAYT_IDLE_TEXTURE_MEMORY"), "0");
         assert_eq!(ov.get("HAYT_METAL_LAZY_STEP_MB"), "8");
+
+        // HAYT_METALFX_FG_FACTOR=2 goes back to one made picture
+        let fg2 = resolve(&ResolveInput {
+            host: host.clone(),
+            explicit_env: BTreeMap::from([("HAYT_METALFX_FG_FACTOR".to_owned(), "2".to_owned())]),
+            ..Default::default()
+        });
+        assert_eq!(fg2.get("HAYT_METALFX_FG_FACTOR"), "2");
 
         // Direct textures default on for Apple 10 <=16 GB only, and respect explicit override
         let a10_16 = resolve(&ResolveInput {

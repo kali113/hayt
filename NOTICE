@@ -24,6 +24,11 @@ Adapted code
   adapted from munder6's WinMac contribution
   (https://github.com/sahib453/WinMac/pull/457, GPL-3.0-or-later), changed
   for Hayt's Metal 4 queues, handoff gate, and surface lifecycle.
+- bridge/metal/fg-thirds.h, fg-settle-source.h, fg-settle.h, mtl4-fx.h and
+  tools/metal/fg-projection/: two generated frames between every two rendered
+  ones (`HAYT_METALFX_FG_FACTOR=3`), adapted from Juanes3333's WinMac
+  contribution (https://github.com/sahib453/WinMac/pull/837,
+  GPL-3.0-or-later), changed for Hayt's settle step and deferred presenter.
 - apps/hayt/src/camera_turn.rs: keeping full camera turn in motion vectors
   during fast camera pans, adapted from kali113's `ab/camera-turn` branch
   and WinMac PR #752 (GPL-3.0-or-later), adding the `HAYT_CAMERA_TURN`
