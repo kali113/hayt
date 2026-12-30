@@ -1462,7 +1462,9 @@ pub(crate) fn shader_clean() -> u32 {
         let on = std::env::var("HAYT_SHADER_CLEAN").ok();
         let passes = std::env::var("HAYT_SHADER_CLEAN_PASSES").ok();
         let superopt = std::env::var("HAYT_SUPEROPT").ok();
-        let passes = shader_clean_passes_with_superopt(on.as_deref(), passes.as_deref(), superopt.as_deref());
+        let var = |name: &str| std::env::var(name).ok();
+        let passes = shader_clean_passes_with_superopt(on.as_deref(), passes.as_deref(), superopt.as_deref())
+            | lighter_shaders(var);
         if passes != 0 {
             tracing::info!(passes, "HAYT_SHADER_CLEAN/HAYT_SUPEROPT: translated modules get the clean-up passes");
         }
@@ -1481,7 +1483,42 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     });
-    mask.map_or(all, |m: u32| m & hayt_shader::emit::clean::MODULE)
+    mask.map_or(all, |m: u32| m & hayt_shader::emit::clean::MODULE & !hayt_shader::emit::clean::SWITCHED)
+}
+
+/// Switches that make translated shaders lighter, `1` or off, as bits of `shader_clean` so that the shader cache keys
+/// on them. `HardwarePolicy` (`hayt-core`) turns them on for Apple GPU family 9 (M3, M4); they were measured on a
+/// single chip there, an M3 Max. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+/// - `HAYT_TYPED_ONE`: a typed buffer is read and written through its float view alone, with no branch on its format's
+///   kind. For GPUs whose format alone decides what the registers hold.
+/// - `HAYT_SLOT_NULLS` (needs `HAYT_METAL_BOUNDS=0`): a raw or structured shader view at a computed heap index is read
+///   without asking whether the slot holds a buffer view: if not, the slot has the null view's address (a ray-tracing
+///   structure's has its header's). Unordered views are still asked for.
+/// - `HAYT_CUBE_DIRECT`: a cube lookup is given the direction the program worked its face and coordinates out of, not
+///   one worked back out of those.
+/// - `HAYT_SHADER_BITS`: integers whose bits nothing reads are not worked out, and checks that always come out the
+///   same go. Exact.
+/// - `HAYT_OWN_LIGHTS`: in the ray-traced lighting each lane walks the lights its own mask holds, in the same order,
+///   instead of every light any lane of the wave has, where the program tests its mask anyway. Exact.
+fn lighter_shaders(var: impl Fn(&str) -> Option<String>) -> u32 {
+    use hayt_shader::emit::clean;
+    let mut bits = 0;
+    for (name, bit) in [
+        ("HAYT_TYPED_ONE", clean::TYPED_ONE),
+        ("HAYT_SLOT_NULLS", clean::SLOT_NULLS),
+        ("HAYT_CUBE_DIRECT", clean::CUBE_DIRECT),
+        ("HAYT_SHADER_BITS", clean::BITS),
+        ("HAYT_OWN_LIGHTS", clean::OWN_LIGHTS),
+    ] {
+        if setting(var(name).as_deref(), false) {
+            bits |= bit;
+        }
+    }
+    if bits & clean::SLOT_NULLS != 0 && var("HAYT_METAL_BOUNDS").as_deref().map(str::trim) != Some("0") {
+        tracing::warn!("HAYT_SLOT_NULLS=1 needs HAYT_METAL_BOUNDS=0: left off");
+        bits &= !clean::SLOT_NULLS;
+    }
+    bits
 }
 
 fn shader_clean_passes_with_superopt(
@@ -1586,7 +1623,29 @@ pub(crate) fn join_reads() -> u8 {
 
 #[cfg(test)]
 mod shader_clean_tests {
-    use super::{shader_clean_passes, shader_clean_passes_with_superopt};
+    use super::{lighter_shaders, shader_clean_passes, shader_clean_passes_with_superopt};
+    use hayt_shader::emit::clean;
+
+    #[test]
+    fn each_lighter_shader_switch_is_its_own_bit() {
+        let with = |set: &[(&str, &str)]| {
+            lighter_shaders(|name| set.iter().find(|x| x.0 == name).map(|x| x.1.to_owned()))
+        };
+        assert_eq!(with(&[]), 0);
+        for (name, bit) in [
+            ("HAYT_TYPED_ONE", clean::TYPED_ONE),
+            ("HAYT_CUBE_DIRECT", clean::CUBE_DIRECT),
+            ("HAYT_SHADER_BITS", clean::BITS),
+            ("HAYT_OWN_LIGHTS", clean::OWN_LIGHTS),
+        ] {
+            assert_eq!(with(&[(name, "1")]), bit, "{name}");
+            assert_eq!(with(&[(name, "0")]), 0, "{name}");
+        }
+        // Only for reads that are not bounds-checked.
+        assert_eq!(with(&[("HAYT_SLOT_NULLS", "1"), ("HAYT_METAL_BOUNDS", "0")]), clean::SLOT_NULLS);
+        assert_eq!(with(&[("HAYT_SLOT_NULLS", "1"), ("HAYT_METAL_BOUNDS", "1")]), 0);
+        assert_eq!(with(&[("HAYT_SLOT_NULLS", "1")]), 0);
+    }
 
     #[test]
     fn the_clean_up_switch_is_off_or_names_its_passes() {
@@ -1598,7 +1657,8 @@ mod shader_clean_tests {
         assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
         assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), hayt_shader::emit::clean::MODULE);
+        // A mask names passes, not what has a switch of its own.
+        assert_eq!(shader_clean_passes(Some("1"), Some("0xffffffff")), clean::MODULE & !clean::SWITCHED);
         // Every pass can be asked for individually, including those left out of defaults.
         for n in 0..11 {
             assert_eq!(shader_clean_passes(Some("1"), Some(&(1u32 << n).to_string())), 1 << n);

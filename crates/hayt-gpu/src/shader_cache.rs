@@ -1890,6 +1890,11 @@ mod tests {
             hayt_shader::emit::Options { texture_width_waterfall: true, ..off },
             hayt_shader::emit::Options { join_reads: 2, ..off },
             hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::SUPEROPT, ..off },
+            hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::TYPED_ONE, ..off },
+            hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::SLOT_NULLS, ..off },
+            hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::CUBE_DIRECT, ..off },
+            hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::BITS, ..off },
+            hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::OWN_LIGHTS, ..off },
         ] {
             assert_ne!(translation_build(off), translation_build(on));
         }
