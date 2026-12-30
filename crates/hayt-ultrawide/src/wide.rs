@@ -180,13 +180,16 @@ fn page_size(room: [f32; 2], stage: [f32; 2]) -> Option<[f32; 2]> {
     is_stage(room, stage).then_some([room[1] * PAGE_ASPECT, room[1]])
 }
 
-/// The scale of contents made for 16:9 that would reach past the stage: the one that shows them whole.
+/// The scale of contents that cover the whole stage (`scale` is what brings their width to the room's): the one
+/// that covers its 16:9 middle, as they have it at 16:9. Contents the title does not scale to the room, or
+/// shows whole, keep theirs.
 fn page_scale(scale: [f32; 2], room: [f32; 2], [width, height]: [f32; 2], stage: [f32; 2]) -> Option<[f32; 2]> {
     if !is_stage(room, stage) || !(width > 0.0 && height > 0.0) || width / height > 1.9 {
         return None;
     }
-    let whole = (room[0] / width).min(room[1] / height);
-    (scale[0] > whole * 1.001).then_some([whole; 2])
+    let across = room[0] / width;
+    let middle = (room[1] * PAGE_ASPECT / width).max(room[1] / height);
+    ((scale[0] - across).abs() <= across * 0.001 && scale[0] > middle * 1.001).then_some([middle; 2])
 }
 
 /// The share of its width a title card keeps: a layer in the middle of the screen and clear of its top and
@@ -367,6 +370,11 @@ mod tests {
             assert_eq!(page_scale([cover; 2], stage, [3840.0, 2160.0], stage), Some([1.0; 2]));
             assert_eq!(page_scale([1.0; 2], stage, [3840.0, 2160.0], stage), None, "already fits");
             assert_eq!(page_scale([cover; 2], stage, stage, stage), None, "made for the wide stage");
+            // Taller contents are cut above and below at 16:9 too, and are as wide there.
+            let tall = [3840.0, 2400.0];
+            assert_eq!(page_scale([cover; 2], stage, tall, stage), Some([1.0; 2]));
+            assert_eq!(page_scale([0.9; 2], stage, tall, stage), None, "shown whole");
+            assert_eq!(page_scale([1.0; 2], stage, [4096.0, 2304.0], stage), None, "not scaled to the room");
         }
         let at = |screen, size, points| card_share(screen, [0.0, 0.1], size, points);
         assert_eq!(at(32.0 / 9.0, [0.5, 0.25], false), Some(0.5));
