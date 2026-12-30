@@ -1360,6 +1360,21 @@ fn host() -> Box<dyn Source> {
                 .map(|(virtual_key, scan_code)| KeyState { scan_code, virtual_key, ..Default::default() })
                 .collect()
         }
+        /// The bridge's captured mouse (click the window) as the right stick and triggers.
+        /// shortcut: the travel since the last poll times a constant; the Windows host smooths it over time.
+        fn mouse_pad(&mut self) -> PadState {
+            const PER_COUNT: f64 = 0.04;
+            let Some(m) = hayt_metal_bridge::metal_poll_mouse().filter(|m| m.captured) else {
+                return PadState::default();
+            };
+            PadState {
+                right_x: (m.dx * PER_COUNT).clamp(-1.0, 1.0) as f32,
+                right_y: (-m.dy * PER_COUNT).clamp(-1.0, 1.0) as f32,
+                right_trigger: f32::from(u8::from(m.buttons & 1 != 0)),
+                left_trigger: f32::from(u8::from(m.buttons & 2 != 0)),
+                ..Default::default()
+            }
+        }
         fn rumble(&mut self, _: usize, _: [u16; 4]) {}
     }
     Box::new(Registered)
