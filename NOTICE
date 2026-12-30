@@ -225,6 +225,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   commits b47e090d by Petre and df66fd63 by mattvicemusic, which name earlier
   GPL-3.0-or-later projects as its source; GPL-3.0-or-later), rewritten for
   Hayt so that the same sums run in NEON.
+- crates/hayt-loader/src/bone_matrices.rs: the title's bone matrices with less
+  work, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  e16ccbea by Petre, which names earlier GPL-3.0-or-later projects as its
+  source; GPL-3.0-or-later), rewritten for Hayt so that the same sums run in
+  NEON.
 
 Included third-party material
 -----------------------------

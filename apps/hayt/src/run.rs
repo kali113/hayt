@@ -954,6 +954,10 @@ pub fn run(
     // SAFETY: mapped title image, stays mapped; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::hidden_check::install(image.base(), image.info().size_of_image as usize) };
+    // The bone matrices with less work (`HAYT_BONE_MATRICES`).
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::bone_matrices::install(image.base(), image.info().size_of_image as usize) };
     // Always-on queue-turn backoff for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

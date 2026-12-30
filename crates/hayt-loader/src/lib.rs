@@ -29,6 +29,7 @@
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
+pub mod bone_matrices;
 mod four;
 pub mod hidden_check;
 pub mod mixer_math;
