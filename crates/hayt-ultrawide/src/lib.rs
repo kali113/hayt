@@ -10,6 +10,7 @@ mod patches;
 mod pools;
 mod sys;
 mod tiles;
+mod wide;
 
 use std::path::PathBuf;
 
