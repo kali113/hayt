@@ -232,6 +232,10 @@ fork are GPL-3.0-or-later. See LICENSE.
   (commit a804fe9 by MarvinCdr), which has it after HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac), both GPL-3.0-or-later,
   changed for Hayt.
+- tools/macos/patches-wine12/winebus-input-report-queue.patch (a patch to Wine,
+  LGPL-2.1-or-later like Wine): at most 32 unread controller reports, taken
+  unchanged from the same fork (commit 1e50922 by MarvinCdr, after WinMac's
+  pull request #695).
 
 Included third-party material
 -----------------------------
