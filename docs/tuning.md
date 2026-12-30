@@ -614,6 +614,7 @@ Always on in this branch, without a switch: compare it with a build of the branc
 | Hair in the sun's shadow | Every Apple family | Hair lit by the sun from behind or beside no longer glows through: the title's own hair programs work out its shadow, which at the lowest setting of ray-traced local shadows it does not run. More tiles run the dearer programs where hair is near |
 | Sun's shadow map at full size | Every Apple family | The title goes down to a map of half the size in some scenes and just after the world is entered, and its shadows get blocky. It no longer does. No more memory, more GPU time for the shadows in those scenes |
 | 16 samples at a low angle | Every Apple family | A texture the title filters with 2 or more samples because it is seen at a low angle, like the road ahead, takes 16 and stays sharp farther away. New here: samplers that want one sample, compare, or take the smallest or largest value are left alone. Costs GPU time that has not been measured |
+| Haze takes the whole picture | Every Apple family | What is far away and in haze the title takes from a filtered picture of half the size: on the console up to 1280x720, here from a render size of 1280x720 only 640x360. Below a render size of 2560x1440 it now comes from a copy of the whole picture. A little haze no longer softens what is behind it. The flicker of hot air stays the title's. One copy of the picture a frame, and 7 MB for it at 1280x720 |
 
 ### DualSense launch defaults
 

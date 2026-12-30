@@ -414,7 +414,7 @@ const AIR_BOUNDS_DEFAULT_HASHES: [&str; 4] = [
 
 /// Thirteen programs that draw particle effects (two vertex, eleven pixel) and read past the end
 /// of a view: without the checks, passes in one mission took several times as long and the title
-/// then ended with an access violation. Kept as the [`air_bounds_mark`] of their hash.
+/// then ended with an access violation. Kept as the [`program_mark`] of their hash.
 const AIR_BOUNDS_DEFAULT_MARKS: [u32; 13] = [
     0xE82E_DDC3,
     0x237F_3703,
@@ -432,7 +432,7 @@ const AIR_BOUNDS_DEFAULT_MARKS: [u32; 13] = [
 ];
 
 /// FNV-1a over the 16 lowercase hex digits of a program's hash.
-fn air_bounds_mark(hash: &str) -> u32 {
+pub(crate) fn program_mark(hash: &str) -> u32 {
     hash.bytes().fold(0x811C_9DC5, |sum, b| {
         (sum ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
     })
@@ -484,7 +484,7 @@ pub(crate) fn air_bounds_for(hash: &str) -> bool {
         (parsed, built_in)
     });
     set.contains(&hash.to_ascii_lowercase())
-        || (*built_in && AIR_BOUNDS_DEFAULT_MARKS.contains(&air_bounds_mark(hash)))
+        || (*built_in && AIR_BOUNDS_DEFAULT_MARKS.contains(&program_mark(hash)))
 }
 
 /// Whether Direct-AIR uses native hardware 64-bit typed texture `umax`/`umin`
@@ -3257,17 +3257,17 @@ mod metal_rt_tests {
     }
 
     #[test]
-    fn air_bounds_marks_are_fnv_1a_distinct_and_only_built_in() {
-        use super::{AIR_BOUNDS_DEFAULT_HASHES, AIR_BOUNDS_DEFAULT_MARKS, air_bounds_mark};
+    fn program_marks_are_fnv_1a_distinct_and_only_built_in() {
+        use super::{AIR_BOUNDS_DEFAULT_HASHES, AIR_BOUNDS_DEFAULT_MARKS, program_mark};
         // Published test values of FNV-1a.
         assert_eq!(
-            ["", "a", "foobar"].map(air_bounds_mark),
+            ["", "a", "foobar"].map(program_mark),
             [0x811C_9DC5, 0xE40C_292C, 0xBF9C_F968]
         );
-        assert_eq!(air_bounds_mark("24DA8A76EE9D2BDA"), air_bounds_mark("24da8a76ee9d2bda"));
+        assert_eq!(program_mark("24DA8A76EE9D2BDA"), program_mark("24da8a76ee9d2bda"));
         let all: std::collections::HashSet<u32> = AIR_BOUNDS_DEFAULT_MARKS
             .into_iter()
-            .chain(AIR_BOUNDS_DEFAULT_HASHES.map(air_bounds_mark))
+            .chain(AIR_BOUNDS_DEFAULT_HASHES.map(program_mark))
             .collect();
         assert_eq!(all.len(), 17);
         for on in [None, Some(""), Some(" 1 ")] {

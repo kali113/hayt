@@ -204,6 +204,12 @@ Adapted code
   f8344f6, GPL-3.0-or-later), changed for Hayt: always on, with no switch.
   Under that project's additional term (GPL version 3, section 7 b):
     Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+- crates/hayt-gpu/src/air_whole.rs, air_whole/card.rs, and their use in
+  descriptor/metal.rs, list/metal.rs and pipeline.rs: haze that takes what is
+  behind it from the whole picture, adapted from HybridMac (commits 6679bf5,
+  ff34891, cdddbe4, 08e3a88 and 97da112, GPL-3.0-or-later), changed for Hayt's
+  split view heaps: always on, with no switch. Under the same term:
+    Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

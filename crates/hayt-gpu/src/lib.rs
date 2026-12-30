@@ -224,6 +224,10 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, target_os = "macos", test))]
 mod ray_skip;
+// Its rules are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod air_whole;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod low_angle;

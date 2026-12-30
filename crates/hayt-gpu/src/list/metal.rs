@@ -2861,6 +2861,68 @@ impl Recording {
         }
     }
 
+    /// Right before a dispatch is recorded: if it lays the light of the air over the picture, it finds the whole picture in
+    /// place of the filtered one of half the size ([`crate::air_whole`]), until what this gives is recorded behind it.
+    #[inline]
+    fn air_whole(&mut self) -> Option<crate::air_whole::Back> {
+        if !crate::pipeline::lays_air(self.pipeline as This) {
+            return None;
+        }
+        self.air_whole_shown()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn air_whole_shown(&mut self) -> Option<crate::air_whole::Back> {
+        use crate::air_whole::{HALVES, PICTURE, Shown, TABLE};
+        use crate::descriptor::View;
+        let m = crate::metal::metal()?;
+        let Some((start, end, step, heap)) = self.heap_spans[0] else {
+            crate::air_whole::unknown();
+            return None;
+        };
+        let slot = |dword: u32| {
+            let &Root::Table(table) = self.roots[1].get(TABLE)? else { return None };
+            let at = table + u64::from(dword) * 4;
+            (start..end).contains(&at).then_some((at, ((at - start) / step) as u32))
+        };
+        // The texture a slot names, and how it is seen: its first level is at word 4 of a shader's view, at word 2 of one
+        // that writes.
+        let look = |at: u64, writes: bool| -> Option<(This, Arc<MetalTexture>, Shown)> {
+            let pin = crate::descriptor::view(at)?;
+            let placed = crate::descriptor::host::placed_texture(&pin);
+            let (resource, desc) = match (placed.as_ref().unwrap_or(&pin), writes) {
+                (&View::Unordered(r, _, d), true) | (&View::Shader(r, d), false) if r != 0 => (r as This, d),
+                _ => return None,
+            };
+            let t = match desc.map(|d| d[0]).filter(|&f| f != 0) {
+                Some(dxgi) => crate::metal::texture::texture_as(resource, dxgi),
+                None => crate::metal::texture::texture(resource),
+            }?;
+            let level = desc.map_or(0, |d| d[if writes { 2 } else { 4 }]);
+            let plain = t.kind == crate::metal::texture::kind::TWO && t.samples <= 1 && t.mips <= 1 && t.depth_or_layers <= 1 && level == 0;
+            // (A copy is read as it is, so its format has to be one of colours.)
+            let colours = matches!(t.format, format::mtl::RGBA16_FLOAT | format::mtl::RG11B10_FLOAT);
+            let shown = Shown { format: t.format, size: [t.width, t.height], plain, colours };
+            Some((resource, t, shown))
+        };
+        let found = || {
+            let [(a, filtered), (b, _)] = [slot(HALVES[0])?, slot(HALVES[1])?];
+            Some((look(slot(PICTURE)?.0, true)?, look(a, false)?, look(b, false)?, filtered))
+        };
+        let Some(((resource, t, picture), half, other, filtered)) = found() else {
+            crate::air_whole::unknown();
+            return None;
+        };
+        let whole = crate::air_whole::whole(m.errors(), picture, [half.2, other.2], std::ptr::from_ref(heap) as usize, filtered)?;
+        self.flush_clears_for(resource);
+        self.end_pass();
+        let back = whole.record(&mut self.current.stream, t.handle, heap, filtered);
+        // (The half one too: for as long as the copy stands there no entry names it.)
+        self.current.keep.extend([t, half.1]);
+        Some(back)
+    }
+
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// the alpha lighting's spatial filter (`HAYT_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -3854,6 +3916,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let reach = barrier_reach();
         let known = reach && r.dispatch_reach(p);
         let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
+        let whole = r.air_whole();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if reach {
@@ -3868,6 +3931,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         if p.barrier_after {
             r.current.stream.barrier();
+        }
+        if let Some(back) = whole {
+            back.record(&mut r.current.stream);
         }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
@@ -5239,12 +5305,16 @@ impl Recording {
                 self.current.stream.drain(wait);
             }
             self.initialize_probe_rays(p);
+            let whole = self.air_whole();
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             if p.barrier_after {
                 self.current.stream.barrier();
+            }
+            if let Some(back) = whole {
+                back.record(&mut self.current.stream);
             }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
