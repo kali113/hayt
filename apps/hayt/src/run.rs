@@ -960,6 +960,9 @@ pub fn run(
     // Always-on far-shadow cull for this A/B branch (factor 48.0).
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::far_shadows::install(image.base(), image.info().size_of_image as usize) };
+    // `HAYT_RT_ROOM`: room for more moving things in the scene for the rays.
+    // SAFETY: mapped title image, after the output size's patches; no title thread runs yet.
+    unsafe { crate::rt_room::install(image.base(), image.info().size_of_image as usize) };
     // Always: without ray tracing the title's scene for the rays rests.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

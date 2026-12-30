@@ -246,6 +246,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5
   by james1238, GPL-3.0-or-later), changed for Hayt.
 
+- apps/hayt/src/rt_room.rs (`HAYT_RT_ROOM`): room for the moving things of a
+  busy street in the scene for the rays, adapted from tequila
+  (https://github.com/recompdev/tequila, by Ememas07, GPL-3.0-or-later), with
+  the pool's part from florida-driving-sim (GPL-3.0-or-later), changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
