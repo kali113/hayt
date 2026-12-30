@@ -198,6 +198,12 @@ Adapted code
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which have it
   from lmb-sun-shadow-fix by Peacerabbit, all GPL-3.0-or-later, changed for
   Hayt.
+- crates/hayt-gpu/src/low_angle.rs: which samplers take at least 16 samples at
+  a low angle and which are left alone, adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, commits 422f617, 587ef5b and
+  f8344f6, GPL-3.0-or-later), changed for Hayt: always on, with no switch.
+  Under that project's additional term (GPL version 3, section 7 b):
+    Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

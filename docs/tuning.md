@@ -613,6 +613,7 @@ Always on in this branch, without a switch: compare it with a build of the branc
 | Wind smoothed 4 times | Every Apple family | The title smooths the pressure of its wind 10 times a frame; the first 4 are done. Plants, cloth and smoke may move a little differently. Its authors measured 1.2 to 0.4 ms of GPU time a frame, standing, on Apple family 10 only |
 | Hair in the sun's shadow | Every Apple family | Hair lit by the sun from behind or beside no longer glows through: the title's own hair programs work out its shadow, which at the lowest setting of ray-traced local shadows it does not run. More tiles run the dearer programs where hair is near |
 | Sun's shadow map at full size | Every Apple family | The title goes down to a map of half the size in some scenes and just after the world is entered, and its shadows get blocky. It no longer does. No more memory, more GPU time for the shadows in those scenes |
+| 16 samples at a low angle | Every Apple family | A texture the title filters with 2 or more samples because it is seen at a low angle, like the road ahead, takes 16 and stays sharp farther away. New here: samplers that want one sample, compare, or take the smallest or largest value are left alone. Costs GPU time that has not been measured |
 
 ### DualSense launch defaults
 

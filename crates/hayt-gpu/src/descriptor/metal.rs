@@ -6860,7 +6860,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         w: address(w[3]),
         compare: if comparison { crate::pipeline::metal::compare(windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(w[6] as i32)) } else { 0 },
         reduction,
-        anisotropy: if anisotropic { 16 } else { 1 },
+        anisotropy: u64::from(crate::low_angle::samples(filter, w[5])),
         lod_min: u64::from(w[11]),
         lod_max: u64::from(w[12]),
         lod_bias: u64::from(w[4]),
