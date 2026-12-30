@@ -1725,6 +1725,9 @@ pub(crate) mod metal;
 pub(crate) mod library;
 #[cfg(any(windows, target_os = "macos", test))]
 mod mesh_limit;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod lines;
 #[cfg(windows)]
 mod make;
 
