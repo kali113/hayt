@@ -261,6 +261,14 @@ fork are GPL-3.0-or-later. See LICENSE.
 - crates/hayt-loader/src/crash.rs: stepping over the trap of the title's full
   packet channel, adapted from the same fork (commit d8f5418 by MarvinCdr,
   GPL-3.0-or-later), changed for Hayt: on every runtime, where the bytes match.
+- crates/hayt-shader/src/emit/lower/mesh.rs (the compute form of a mesh
+  program, its vertex program and the program that claims its place),
+  crates/hayt-gpu/src/metal/mesh_pull.rs, list/metal/pull.rs and
+  `PullPipeline` in pipeline/metal.rs: mesh programs run as compute on Apple
+  GPU families 7 and 8, adapted from the same fork (commits d3da8ad and
+  e4603ef by MarvinCdr, from ZverDVD's VICTORY_METAL_MESH_PULL,
+  https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later), changed for
+  Hayt's Direct-AIR lowering and command stream.
 - crates/hayt-gpu/src/metal/wire_overlay.rs, its use in stream.rs, queue.rs and
   list/metal.rs, and bridge/metal/wire-overlay.h: overhead wires whose shift is
   settled at submission, and their smooth offsets, HDR knee and soft edges,

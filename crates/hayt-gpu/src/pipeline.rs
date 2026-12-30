@@ -344,8 +344,13 @@ impl Shader {
                     });
                     // Keep pixel and vertex containers under Direct-AIR so dual-source
                     // blend re-translation and fused geometry mesh lowering can read them.
+                    // (And a mesh container, for its compute form, `HAYT_METAL_MESH_PULL`.)
+                    #[cfg(windows)]
+                    let pulls = self.stage == "mesh" && crate::metal::mesh_pull::ring_mib() != 0;
+                    #[cfg(not(windows))]
+                    let pulls = false;
                     let keep_air = crate::mac_switches::air_direct()
-                        && (self.stage == "pixel" || self.stage == "vertex");
+                        && (self.stage == "pixel" || self.stage == "vertex" || pulls);
                     // Spilled containers are already safely on disk and reload in raw_container().
                     if self.spilled.get().is_some()
                         || (!keep_link && !keep_atomic64 && !keep_air && !metal::keep_glass_source(self))
@@ -515,6 +520,13 @@ impl Shader {
             *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
         }
         (!container.is_empty()).then(|| container.clone())
+    }
+
+    /// The options this shader's translation is made with, for a form of it
+    /// that differs in one of them.
+    #[cfg(windows)]
+    pub(crate) fn made_options(&self) -> hayt_shader::emit::Options {
+        self.options.or_else(|| lighting_options(self.stage, &self.hash)).unwrap_or_else(crate::shader_cache::runtime_options)
     }
 
     /// Re-translates this shader from its retained (or spilled) raw container

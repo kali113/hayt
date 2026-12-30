@@ -133,6 +133,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
+/// Root SRV of a mesh program run as compute: the draw's record in the scratch ring
+/// (`Options::mesh_pull`; past every title root parameter).
+pub const PULL_RECORD: u8 = 247;
+/// Root UAV of the same: the scratch ring (and the root SRV of its vertex program).
+pub const PULL_RING: u8 = 246;
+/// The container part with that vertex program.
+pub const PULL_PART: &[u8; 4] = b"VPUL";
+/// Bytes of one primitive's three indices in the ring.
+pub const PULL_INDEX_BYTES: u32 = 12;
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits

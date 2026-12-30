@@ -292,6 +292,8 @@ pub(crate) struct Stream {
     run_known: bool,
     /// Its allocations have the size of what is in them ([`Stream::finished`]).
     trimmed: bool,
+    /// Barriers recorded, for [`Stream::barriers`].
+    barriers: usize,
 }
 
 /// mac: the allocations of streams that went, for the next ones. A list's stream grows to hundreds of kilobytes, and
@@ -406,6 +408,7 @@ impl Stream {
             self.begin();
         }
         self.last_barrier = matches!(kind, Kind::Barrier) && operands.is_empty();
+        self.barriers += usize::from(matches!(kind, Kind::Barrier));
         // A held barrier with something recorded after it stays where it is.
         if let Some(at) = self.held.take()
             && self.words[at + 1] & 1 != 0
@@ -1040,6 +1043,54 @@ impl Stream {
         );
     }
 
+    /// Where the next command starts: a place for [`Stream::splice`].
+    pub(crate) fn word_len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Barriers recorded so far.
+    pub(crate) fn barriers(&self) -> usize {
+        self.barriers
+    }
+
+    /// Puts `other`'s commands ahead of the command that starts at word `at`
+    /// ([`Stream::word_len`] before it was recorded): work a render pass needs
+    /// done before it, known only once its draws are. The words from `at` on move
+    /// by the length returned. Not while a barrier is held.
+    pub(crate) fn splice(&mut self, at: usize, other: &Stream) -> usize {
+        let end = self.words.len();
+        let len = other.words.len();
+        if len == 0 {
+            return 0;
+        }
+        debug_assert!(at <= end && self.held.is_none());
+        self.append(other);
+        self.words[at..].rotate_right(len);
+        // What `append` moved to the end now stands at `at`; what stood from `at` on, after it.
+        let place = |word: usize| {
+            if word >= end { word - end + at } else if word >= at { word + len } else { word }
+        };
+        for patch in &mut self.patches {
+            patch.0 = place(patch.0);
+        }
+        for fixup in &mut self.fixups {
+            match &mut fixup.fix {
+                Fix::Place { handle, offset } => (*handle, *offset) = (place(*handle), place(*offset)),
+                Fix::Gpu { word } => *word = place(*word),
+                Fix::Bytes { .. } | Fix::PairIndex { .. } | Fix::WrapOffset { .. } => {}
+            }
+        }
+        for wire in &mut self.wires {
+            wire.0 = place(wire.0);
+        }
+        // (The last command is still the one that was last: nothing after it may be amended
+        // through `last_op`.)
+        self.last_op = self.words.len();
+        self.last_kept = self.bytes.len();
+        self.last_barrier = false;
+        len
+    }
+
     /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
     pub(crate) fn append(&mut self, other: &Stream) {
         if other.commands == 0 {
@@ -1426,6 +1477,48 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Work put ahead of a pass stands before it, with its argument addresses and title-address
+    /// fixups, and what the pass recorded still has its own.
+    #[test]
+    fn a_splice_keeps_every_command_its_addresses_and_fixups() {
+        let mut stream = Stream::default();
+        stream.fill(1, 0, 4, 0);
+        let start = stream.word_len();
+        stream.render_pipeline(2, 0);
+        stream.args(RenderStage::Vertex, (3, 4), &[0x11; 8]);
+        stream.indirect(Indirect::Draw { primitive: 3 }, (5, 64), 16, 1, None, 0);
+        stream.fix_place(1, 2, 0x9000, 16);
+        let after = stream.words()[start..].to_vec();
+        let mut block = Stream::default();
+        block.barrier();
+        block.dispatch(7, [1, 1, 1], (3, 4), &[0x22; 48], [1, 1, 1]);
+        block.fix_bytes(&[ArgFix::Gpu { byte: 32, va: 0xa000, len: 12 }]);
+        let moved = stream.splice(start, &block);
+        assert_eq!(moved, block.words().len());
+        assert_eq!(&stream.words()[start..start + moved], block.words());
+        assert_eq!(&stream.words()[start + moved..], &after[..]);
+        assert_eq!(stream.commands(), 6);
+        // Every title address resolved elsewhere: each is written where its command now is.
+        let (words, bytes) = stream
+            .resolved(|va, _, _| (va + 1, 0x40, 0, 0xfeed_0000 + va, None))
+            .expect("something moved");
+        let indirect = words.len() - 17;
+        assert_eq!((words[indirect + 2], words[indirect + 3]), (0x9001, 0x40));
+        // (The pass's arguments were kept first; the spliced dispatch's follow them.)
+        assert_eq!(bytes[1 + 2], u128::from(0xfeed_a000u64) | u128::from_le_bytes([0x22; 16]) << 64);
+        assert_eq!(bytes[0], u128::from_le_bytes({
+            let mut a = [0u8; 16];
+            a[..8].fill(0x11);
+            a
+        }));
+        // And the two argument addresses, once sealed, point at their own bytes.
+        let base = stream.bytes.as_ptr() as u64;
+        let sealed = stream.sealed().to_vec();
+        let dispatch_args = sealed[start + 1 + 4];
+        let pass_args = sealed[start + moved + 3 + 2];
+        assert_eq!((dispatch_args - base, pass_args - base), (16, 0));
+    }
 
     #[test]
     fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {

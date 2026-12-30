@@ -242,6 +242,16 @@ impl<'a> Lower<'a> {
                 channel.3 = self.s.m.bin(c, Bin::Mul, channel.3, scale);
             }
         }
+        // Mac (`Options::mesh_pull`): the vertex goes to the scratch ring, as its bits.
+        if let Some(pull) = self.pull.clone() {
+            let stores: Vec<(usize, u8, V)> = ready
+                .iter()
+                .map(|&(id, col, suffix, x)| (id, col, if suffix == ".f32" { self.as_int(x) } else { x }))
+                .collect();
+            pull.vertex(&mut self.s, self.cur, &stores);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         for (id, col, suffix, x) in ready {
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -276,16 +286,20 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let z = self.s.m.i32(0);
         let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
-        for k in 0..3 {
+        let corners = [0, 1, 2].map(|k| {
             let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            args.push(self.s.m.select(c, culled, z, i));
+            self.s.m.bin(c, Bin::And, i, mask)
+        });
+        if let Some(pull) = self.pull.clone() {
+            pull.primitive(&mut self.s, c, culled, corners);
+        } else {
+            let mut args = vec![self.mesh_thread()];
+            args.extend(corners.map(|i| self.s.m.select(c, culled, z, i)));
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
     }

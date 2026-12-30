@@ -202,6 +202,7 @@ options! {
     number_chains,
     root_powers,
     last_step,
+    mesh_pull,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.
