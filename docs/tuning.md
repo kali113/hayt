@@ -409,6 +409,7 @@ If memory is tight or textures turn to coloured noise:
 | `HAYT_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames), and with the port's v4.7 release `lite-rg` and `full-rg` (Lite and the 4.1.1 model on the port's reduced grid, which is lossy and not yet played here). The full models cost more GPU time |
 | `HAYT_FSR4_KERNELS` | (empty) | On M3 and M4 (Apple family 9) FSR 4 runs Hayt's version of the port's simdgroup kernels: the same output byte for byte in less GPU time (`full` 5.89 to 5.05 ms, measured on an M4 Pro with 16 GPU cores only). `port` runs the port's own; `hayt` runs these on M1 and M2 (families 7 and 8) too, where they are not measured. M5 uses neither |
 | `HAYT_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
+| `HAYT_METALFX_FG_FACTOR` | `3` on Apple families 9 and 10, `2` on other GPUs | `3` makes two frames between every two rendered ones where the display has three refreshes for each rendered frame: 90 shown from 30 rendered. `2` makes one. See [Two generated frames](#two-generated-frames-x3) |
 | `HAYT_METALFX_FG_SPACING` | `1` on Apple family 10 (M5), `0` on other GPUs | Targets half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. `0` goes back to the fixed delay. On an M4 Max (#250) it held pacing at 50 ms / 20 fps, so other GPUs keep it off unless it is set to `1`. |
 | `HAYT_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
 | `HAYT_METALFX_FG_SCENE` | on with `HAYT_METALFX_FG_SETTLE=1` and HDR10 | Applies to: Apple families 9 and 10 (M4 and M5), the Metal 4 presenter. Frames are made from the scene as it was before the title laid its HUD over it, and the HUD goes on top unchanged, so no HUD pixel moves with the scene behind it. The log says `FG scene: frames are made without the HUD` once, and counts such frames in its `FG last 600 frames` lines. Where the title's passes are not found, or with `0`, the HUD's place is learnt as before (`HAYT_METALFX_FG_SETTLE_UNSPLIT`) |
@@ -573,6 +574,16 @@ Every output from 1280×720 to 3840×2160 is eligible with every render quality 
 The final draw is a heuristic. Earlier UI, transparent details, newly visible surfaces and quick changes of direction can still produce artifacts. The colour guard is skipped on separated pictures because comparing the two scenes can erase the HUD.
 
 Run `tools/tests/fg-projection.sh` to check pass selection. On macOS 26+ with the matching SDK, `tools/metal/fg-projection/run.sh --time` compares the two interpolators using synthetic motion and an independently calculated midpoint. The reported GPU times cover interpolation, including clearing its buffers and updating history. Rendering, frame presentation and CPU preparation are outside the measurement.
+
+### Two generated frames (x3)
+
+With `HAYT_METALFX_FG_FACTOR=3` (the default on Apple families 9 and 10) frame generation makes two frames between every two rendered ones. It needs Metal 4, `HAYT_METALFX_FG_SETTLE=1`, `HAYT_MTL4_PRESENT_WHEN_DONE=0` and a display with at least three refreshes for each rendered frame: at most 40 rendered frames a second at 120 Hz, 20 at 60 Hz. Otherwise, after a cut, and where the settle step cannot run, one frame is made as with `2`. The change is made after eight frames in a row that ask for it, and the log says so (`FG factor 3: two pictures between every two`).
+
+MetalFX makes the middle frame only, so both are made by the settle step, which takes the time of the frame: motion is linear in time, a camera's turn follows its arc, and where both rendered frames show the same thing the nearer one counts for more. The three pictures of a frame are drawn into textures, and the deferred presenter gives each its own time. `HAYT_METALFX_FG_SPACING` has no part in it.
+
+This has not been measured in Hayt yet. In the project it comes from, on Apple family 10 (one M5 Pro, 1080p output, 30 rendered frames a second), it took 2.8 ms more GPU time for each rendered frame, and the rendered frame reached the screen about 11 ms later than with `2`. The built-in display cannot show 90 frames a second evenly. It was not measured on Apple family 9.
+
+`HAYT_METALFX_FG_FACTOR=2` goes back to one generated frame. With `HAYT_PACE_32=1` the lines `pace32 thirds` tell when the pictures of a frame were ready and due.
 
 ### Texture data and shader cache
 

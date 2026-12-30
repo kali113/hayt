@@ -702,8 +702,10 @@ static NTSTATUS present(void *p)
             && !replay_request(a->frame) && !frame_levels_on();
         HaytFGPresent *job = nil;
         BOOL drop = NO;
-        if (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available())
-            job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
+        // Room for two made pictures: each gets its own time, so neither the spacing nor a display of variable rate is in the way.
+        BOOL thirds = use_mtl4 && mfx_fg_enabled && mfx_fg_ok && mtl4_fg_thirds_now();
+        if (thirds || (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available()))
+            job = fg_present_acquire_for(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, thirds, &drop);
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {

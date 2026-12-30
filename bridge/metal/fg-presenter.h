@@ -1,9 +1,11 @@
 // Offscreen composition ownership and late drawable presentation for Metal 4 FG.
 #pragma once
+#include "fg-thirds.h"
 
 static void note_present_error(NSError *error);
 
-enum { FG_PRESENT_SLOTS = 2, FG_PRESENT_MADE = 0, FG_PRESENT_REAL = 1 };
+enum { FG_PRESENT_SLOTS = 2, FG_PRESENT_MADE = 0, FG_PRESENT_REAL = 1,
+       FG_PRESENT_LATER = 2, FG_PRESENT_PICTURES = 3 }; // LATER: the second made picture, with room for two (fg-thirds.h)
 enum { FG_SLOT_WAIT_MS = 50, FG_PRESENTER_STALL_MS = 500 };
 
 struct fg_present_surface {
@@ -11,8 +13,10 @@ struct fg_present_surface {
     MTLPixelFormat format;
     NSInteger window;
     uint32_t display;
-    u64 refresh_ns;
+    u64 refresh_ns; // of a fixed display, else 0
+    u64 fastest_ns; // the shortest interval of any display
     BOOL supported, suspended;
+    BOOL thirds; // as `supported`, on a display of variable rate too: every picture is given its own time
 };
 
 @interface HaytFGPresent : NSObject {
@@ -21,20 +25,21 @@ struct fg_present_surface {
     u64 epoch;
     u64 frame;
     BOOL trace;
+    BOOL thirds; // room for two made pictures
     CAMetalLayer *surface;
-    id<MTLTexture> picture[2];
+    id<MTLTexture> picture[FG_PRESENT_PICTURES];
     id<MTLResidencySet> residency;
     id<MTLRenderPipelineState> copy;
     dispatch_group_t users;
-    dispatch_semaphore_t ready[2];
-    BOOL composed[2]; // Published by signaling ready.
+    dispatch_semaphore_t ready[FG_PRESENT_PICTURES];
+    BOOL composed[FG_PRESENT_PICTURES]; // Published by signaling ready.
 }
 @end
 @implementation HaytFGPresent
 @end
 
 struct fg_present_slot {
-    id<MTLTexture> picture[2];
+    id<MTLTexture> picture[FG_PRESENT_PICTURES];
     id<MTLResidencySet> residency;
     BOOL busy;
 };
@@ -47,6 +52,8 @@ static u64 fg_present_epoch = 1;
 static BOOL fg_present_active, fg_present_failed;
 static unsigned fg_present_copies; // Committed on the copy queue, including prior epochs.
 static u64 fg_present_exhausted_since; // Present caller only.
+static FGThirdsClock fg_present_clock; // The serial worker's.
+static double fg_present_last_due; // When the last picture given a time is shown. Written by the worker, under the state lock.
 
 static BOOL fg_present_fixed(double fastest, double slowest)
 {
@@ -58,7 +65,7 @@ static void fg_present_invalidate_surface(void)
 {
     os_unfair_lock_lock(&fg_present_lock);
     fg_present_epoch++;
-    fg_present_surface.supported = NO;
+    fg_present_surface.supported = fg_present_surface.thirds = NO;
     os_unfair_lock_unlock(&fg_present_lock);
 }
 
@@ -72,20 +79,22 @@ static void fg_present_update_surface(CAMetalLayer *camera, NSWindow *window, BO
         .width = (NSUInteger)size.width, .height = (NSUInteger)size.height,
         .format = camera.pixelFormat, .window = window.windowNumber, .display = display.unsignedIntValue,
         .refresh_ns = fg_present_fixed(fastest, slowest) ? (u64)llround(fastest * 1e9) : 0,
+        .fastest_ns = isfinite(fastest) && fastest > 0 ? (u64)llround(fastest * 1e9) : 0,
     };
     // A covered fullscreen window can remain visible while its drawable pool stops recycling.
     next.suspended = window && (!window.visible || window.miniaturized
         || !(window.occlusionState & NSWindowOcclusionStateVisible));
-    next.supported = !transitioning && !next.suspended
+    next.thirds = !transitioning && !next.suspended
         && camera.displaySyncEnabled && camera.allowsNextDrawableTimeout
         && !camera.presentsWithTransaction && next.window > 0
-        && next.width && next.height && next.display && next.refresh_ns
+        && next.width && next.height && next.display && next.fastest_ns
         && (next.format == MTLPixelFormatBGRA8Unorm || next.format == MTLPixelFormatBGR10A2Unorm);
+    next.supported = next.thirds && next.refresh_ns;
     os_unfair_lock_lock(&fg_present_lock);
     struct fg_present_surface old = fg_present_surface;
     if (old.width != next.width || old.height != next.height || old.format != next.format
         || old.window != next.window || old.display != next.display || old.refresh_ns != next.refresh_ns
-        || old.supported != next.supported || old.suspended != next.suspended)
+        || old.fastest_ns != next.fastest_ns || old.thirds != next.thirds || old.supported != next.supported || old.suspended != next.suspended)
         fg_present_epoch++;
     fg_present_surface = next;
     os_unfair_lock_unlock(&fg_present_lock);
@@ -110,8 +119,7 @@ static void fg_present_retire_unused(void)
             if (fg_present_slots[i].busy) continue;
             retired[i] = fg_present_slots[i].residency;
             fg_present_slots[i].residency = nil;
-            fg_present_slots[i].picture[FG_PRESENT_MADE] = nil;
-            fg_present_slots[i].picture[FG_PRESENT_REAL] = nil;
+            for (unsigned k = 0; k < FG_PRESENT_PICTURES; k++) fg_present_slots[i].picture[k] = nil;
         }
     }
     os_unfair_lock_unlock(&fg_present_lock);
@@ -131,7 +139,8 @@ static BOOL fg_present_stop(BOOL failed)
     if (was_active) fg_present_epoch++;
     fg_present_active = NO;
     fg_present_failed |= failed;
-    BOOL drained = fg_present_copies == 0;
+    // A picture that waits for its time would otherwise come after the inline one that follows it.
+    BOOL drained = fg_present_copies == 0 && CACurrentMediaTime() >= fg_present_last_due;
     os_unfair_lock_unlock(&fg_present_lock);
     if (was_active) fg_present_retire_unused();
     return drained;
@@ -145,7 +154,7 @@ static void fg_present_fail_job(HaytFGPresent *job, NSString *reason, BOOL perma
         fg_present_epoch++;
         fg_present_active = NO;
         if (permanent) fg_present_failed = YES;
-        else fg_present_surface.supported = NO; // Re-evaluate on the next surface update.
+        else fg_present_surface.supported = fg_present_surface.thirds = NO; // Re-evaluate on the next surface update.
     }
     os_unfair_lock_unlock(&fg_present_lock);
     if (live) {
@@ -201,8 +210,7 @@ static void fg_present_release(NSUInteger index, u64 epoch)
     if (!fg_present_active || epoch != fg_present_epoch) {
         retired = slot->residency;
         slot->residency = nil;
-        slot->picture[FG_PRESENT_MADE] = nil;
-        slot->picture[FG_PRESENT_REAL] = nil;
+        for (unsigned k = 0; k < FG_PRESENT_PICTURES; k++) slot->picture[k] = nil;
     }
     slot->busy = NO;
     os_unfair_lock_unlock(&fg_present_lock);
@@ -210,16 +218,36 @@ static void fg_present_release(NSUInteger index, u64 epoch)
     dispatch_semaphore_signal(fg_present_available);
 }
 
+// Whether this frame has room for two made pictures. `able`: see fg_thirds_gate. Present caller only.
+static BOOL fg_present_thirds_room(BOOL able, double dt)
+{
+    static FGThirdsGate gate;
+    os_unfair_lock_lock(&fg_present_lock);
+    struct fg_present_surface geometry = fg_present_surface;
+    BOOL usable = geometry.thirds && !fg_present_failed;
+    os_unfair_lock_unlock(&fg_present_lock);
+    if (!usable) { // Covered, or the display is changing: the ordinary path right away.
+        gate = (FGThirdsGate){0};
+        return NO;
+    }
+    BOOL was = gate.on, on = fg_thirds_gate(&gate, able, dt, geometry.fastest_ns * 1e-9);
+    static unsigned said;
+    if (was != on && said++ < 24)
+        fprintf(stderr, "hayt_metal: FG factor 3: %s (%.1f ms a rendered frame, display %.1f Hz)\n",
+                on ? "two pictures between every two" : "one picture between every two", dt * 1e3, 1e9 / geometry.fastest_ns);
+    return on;
+}
+
 // Called before submit_lock and before any drawable request. A full pool is
 // backpressure, not permission for a later inline frame to overtake this pair.
-static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat format, u64 frame,
-                                        BOOL want_fg, BOOL trace, BOOL *drop)
+static HaytFGPresent *fg_present_acquire_for(CAMetalLayer *camera, MTLPixelFormat format, u64 frame,
+                                            BOOL want_fg, BOOL trace, BOOL thirds, BOOL *drop)
 {
     os_unfair_lock_lock(&fg_present_lock);
     struct fg_present_surface geometry = fg_present_surface;
     u64 epoch = fg_present_epoch;
     BOOL enabled = (want_fg || fg_present_active) && !fg_present_failed
-        && geometry.supported && geometry.format == format;
+        && (geometry.supported || (thirds && geometry.thirds)) && geometry.format == format;
     os_unfair_lock_unlock(&fg_present_lock);
     if (!enabled) {
         // Don't move acquisition back to the submit worker while the window is covered.
@@ -273,18 +301,19 @@ static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat fo
     os_unfair_lock_unlock(&fg_present_lock);
 
     if (slot->picture[0].width != geometry.width || slot->picture[0].height != geometry.height
-        || slot->picture[0].pixelFormat != format) {
+        || slot->picture[0].pixelFormat != format || (thirds && !slot->picture[FG_PRESENT_LATER])) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                           width:geometry.width height:geometry.height mipmapped:NO];
         d.storageMode = MTLStorageModePrivate;
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> made = [device newTextureWithDescriptor:d];
         id<MTLTexture> real = [device newTextureWithDescriptor:d];
+        id<MTLTexture> later = thirds ? [device newTextureWithDescriptor:d] : nil;
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = 2;
+        rd.initialCapacity = thirds ? 3 : 2;
         rd.label = @"Hayt FG composition pair";
         id<MTLResidencySet> pair_set = [device newResidencySetWithDescriptor:rd error:nil];
-        if (!made || !real || !pair_set) {
+        if (!made || !real || (thirds && !later) || !pair_set) {
             fg_present_stop(YES);
             fg_present_release(index, epoch);
             return nil;
@@ -292,10 +321,12 @@ static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat fo
         fg_present_clear_residency(slot->residency);
         [pair_set addAllocation:made];
         [pair_set addAllocation:real];
+        if (later) [pair_set addAllocation:later];
         [pair_set commit];
         slot->residency = pair_set;
         slot->picture[FG_PRESENT_MADE] = made;
         slot->picture[FG_PRESENT_REAL] = real;
+        slot->picture[FG_PRESENT_LATER] = later;
     }
 
     HaytFGPresent *job = [HaytFGPresent new];
@@ -303,19 +334,24 @@ static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat fo
     job->epoch = epoch;
     job->frame = frame;
     job->trace = trace;
+    job->thirds = thirds;
     job->surface = camera;
-    job->picture[FG_PRESENT_MADE] = slot->picture[FG_PRESENT_MADE];
-    job->picture[FG_PRESENT_REAL] = slot->picture[FG_PRESENT_REAL];
+    for (unsigned k = 0; k < FG_PRESENT_PICTURES; k++) job->picture[k] = slot->picture[k];
     job->residency = slot->residency;
     job->copy = copy;
     job->users = dispatch_group_create();
     dispatch_group_enter(job->users); // Producer has yet to submit composition.
-    job->ready[FG_PRESENT_MADE] = dispatch_semaphore_create(0);
-    job->ready[FG_PRESENT_REAL] = dispatch_semaphore_create(0);
+    for (unsigned k = 0; k < FG_PRESENT_PICTURES; k++) job->ready[k] = dispatch_semaphore_create(0);
     if (announce)
         fprintf(stderr, "hayt_metal: Metal 4 deferred FG presenter active (%d slots, %.2f Hz)\n",
-                FG_PRESENT_SLOTS, 1e9 / geometry.refresh_ns);
+                FG_PRESENT_SLOTS, 1e9 / geometry.fastest_ns);
     return job;
+}
+
+static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat format, u64 frame,
+                                        BOOL want_fg, BOOL trace, BOOL *drop)
+{
+    return fg_present_acquire_for(camera, format, frame, want_fg, trace, NO, drop);
 }
 
 static void fg_present_composed(HaytFGPresent *job, unsigned image, BOOL ok)
@@ -363,7 +399,7 @@ static id<MTL4ArgumentTable> fg_present_encode_copy(id<MTL4CommandBuffer> cb, id
 }
 
 static void fg_present_commit(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cb, MTL4CommitOptions *options,
-                              id<MTLDrawable> drawable, double hold) API_AVAILABLE(macos(26.0))
+                              id<MTLDrawable> drawable, double hold, double when) API_AVAILABLE(macos(26.0))
 {
     const id<MTL4CommandBuffer> buffers[] = {cb};
     // Acquisition alone does not order the GPU against display use. Bracket
@@ -371,11 +407,12 @@ static void fg_present_commit(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> 
     [queue waitForDrawable:drawable];
     [queue commit:buffers count:1 options:options];
     [queue signalDrawable:drawable];
-    if (hold > 0) [drawable presentAfterMinimumDuration:hold];
+    if (when > 0) [drawable presentAtTime:when];
+    else if (hold > 0) [drawable presentAfterMinimumDuration:hold];
     else [drawable present];
 }
 
-static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold) API_AVAILABLE(macos(26.0))
+static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold, double when) API_AVAILABLE(macos(26.0))
 {
     if (!fg_present_live(job)) return NO;
     id<CAMetalDrawable> drawable = [job->surface nextDrawable];
@@ -411,6 +448,7 @@ static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold
     BOOL live = fg_present_live_locked(job);
     if (live) {
         fg_present_copies++;
+        if (when > 0) fg_present_last_due = when;
         // Metal 4 doesn't retain encoded resources. Keep the slot, both residency
         // sets and the per-copy encoding objects alive through GPU feedback.
         dispatch_group_enter(job->users);
@@ -429,29 +467,64 @@ static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold
             os_unfair_lock_unlock(&fg_present_lock);
             dispatch_group_leave(job->users);
         }];
-        if (job->trace) pace_display(drawable, job->frame, image == FG_PRESENT_MADE);
-        fg_present_commit(queue, cb, options, drawable, hold);
+        if (job->trace) pace_display(drawable, job->frame, image != FG_PRESENT_REAL);
+        fg_present_commit(queue, cb, options, drawable, hold, when);
     }
     os_unfair_lock_unlock(&fg_present_lock);
     return live;
 }
 #endif
 
-static BOOL fg_present_show(HaytFGPresent *job, unsigned image, double hold)
+// `hold`: seconds the picture before stays at least, `when`: the time to show it at; 0 for neither.
+static BOOL fg_present_show(HaytFGPresent *job, unsigned image, double hold, double when)
 {
 #if __has_include(<Metal/MTL4CommandQueue.h>)
-    if (@available(macOS 26.0, *)) return fg_present_show_mtl4(job, image, hold);
+    if (@available(macOS 26.0, *)) return fg_present_show_mtl4(job, image, hold, when);
 #endif
     return NO;
+}
+
+// Not before a picture that still waits for its time, as the last one of a frame with two made pictures may; else 0.
+static double fg_present_after_due(void)
+{
+    return CACurrentMediaTime() < fg_present_last_due ? fg_present_last_due + 0.002 : 0;
 }
 
 static void fg_present_pair(HaytFGPresent *job, BOOL made, double hold)
 {
     // This runs only after the producer has submitted the rendered picture.
     BOOL shown_made = made && fg_present_wait(job, FG_PRESENT_MADE)
-                           && fg_present_show(job, FG_PRESENT_MADE, 0);
+                           && fg_present_show(job, FG_PRESENT_MADE, 0, fg_present_after_due());
     if (fg_present_wait(job, FG_PRESENT_REAL))
-        fg_present_show(job, FG_PRESENT_REAL, shown_made ? hold : 0);
+        fg_present_show(job, FG_PRESENT_REAL, shown_made ? hold : 0, shown_made ? 0 : fg_present_after_due());
+    fg_present_clock = (FGThirdsClock){0};
+    dispatch_group_leave(job->users); // Worker may no longer add copies.
+}
+
+// The same with room for two made pictures; `made` of them were composed. A layer has three drawables at most, one of them
+// on the screen, so each is asked for only when its picture is next. presentAfterMinimumDuration is no use for three: it
+// rounds each wait up to the display's next step. `fresh`: the history started over.
+static void fg_present_thirds(HaytFGPresent *job, unsigned made, double dt, BOOL fresh)
+{
+    static const unsigned order[] = { FG_PRESENT_MADE, FG_PRESENT_LATER };
+    unsigned images[FG_PRESENT_PICTURES];
+    int count = 0;
+    for (unsigned i = 0; i < made; i++)
+        if (fg_present_wait(job, order[i])) images[count++] = order[i];
+    if (fg_present_wait(job, FG_PRESENT_REAL)) images[count++] = FG_PRESENT_REAL;
+    if (fresh) fg_present_clock = (FGThirdsClock){0};
+    if (count) {
+        double due[FG_PRESENT_PICTURES], ready = CACurrentMediaTime();
+        fg_thirds_plan(&fg_present_clock, ready, dt, count, due);
+        if (job->trace)
+            fprintf(stderr, "pace32 thirds frame=%llu made=%u ready_ns=%llu due_ns=%llu dt_us=%.0f\n",
+                    job->frame, made, (u64)(ready * 1e9), (u64)(due[count - 1] * 1e9), dt * 1e6);
+        for (int i = 0; i < count; i++) {
+            if (images[i] != FG_PRESENT_REAL && fg_thirds_stale(CACurrentMediaTime(), due[i], dt, count)) continue;
+            if (!fg_present_show(job, images[i], 0, due[i])) break;
+        }
+    }
+    if (!fg_present_live(job)) fg_present_clock = (FGThirdsClock){0};
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
 
@@ -460,8 +533,7 @@ static void fg_present_producer_done(HaytFGPresent *job)
     // The producer, worker, and GPU users overlap. Keeping the group nonempty
     // until submission ends prevents retirement between registering GPU users.
     dispatch_group_notify(job->users, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        job->picture[FG_PRESENT_MADE] = nil;
-        job->picture[FG_PRESENT_REAL] = nil;
+        for (unsigned k = 0; k < FG_PRESENT_PICTURES; k++) job->picture[k] = nil;
         job->residency = nil;
         fg_present_release(job->slot, job->epoch);
     });

@@ -36,6 +36,7 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
 @interface PresenterOrder : NSObject
 @property unsigned step;
 @property double hold;
+@property double when;
 @end
 @implementation PresenterOrder
 - (void)waitForDrawable:(id)drawable { assert(drawable == self && self.step == 0); self.step = 1; }
@@ -45,7 +46,8 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
     self.step = 2;
 }
 - (void)signalDrawable:(id)drawable { assert(drawable == self && self.step == 2); self.step = 3; }
-- (void)present { assert(self.step == 3 && self.hold == 0); self.step = 4; }
+- (void)present { assert(self.step == 3 && self.hold == 0 && self.when == 0); self.step = 4; }
+- (void)presentAtTime:(CFTimeInterval)when { assert(self.step == 3 && self.when > 0 && when == self.when); self.step = 4; }
 - (void)presentAfterMinimumDuration:(double)duration
 {
     assert(self.step == 3 && self.hold > 0 && duration == self.hold);
@@ -55,10 +57,11 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
 
 static void test_order(void)
 {
-    for (unsigned paced = 0; paced < 2; paced++) {
+    for (unsigned paced = 0; paced < 3; paced++) {
         PresenterOrder *order = [PresenterOrder new];
-        order.hold = paced ? 0.01 : 0;
-        fg_present_commit((id)order, [device newCommandBuffer], [MTL4CommitOptions new], (id)order, order.hold);
+        order.hold = paced == 1 ? 0.01 : 0;
+        order.when = paced == 2 ? 5 : 0;
+        fg_present_commit((id)order, [device newCommandBuffer], [MTL4CommitOptions new], (id)order, order.hold, order.when);
         assert(order.step == 4);
     }
 }
@@ -237,6 +240,15 @@ static void test_state(PresenterTestLayer *layer)
     screen.maximumRefreshInterval = 1.0 / 48;
     fg_present_update_surface(layer, host, NO);
     assert(!fg_present_surface.supported);
+    // A display of variable rate takes two made pictures all the same, with a third texture; an ordinary pair it does not take.
+    assert(fg_present_surface.thirds);
+    drop = NO;
+    assert(!fg_present_acquire(layer, layer.pixelFormat, 0, YES, NO, &drop) && !drop);
+    HaytFGPresent *three = fg_present_acquire_for(layer, layer.pixelFormat, 0, YES, NO, YES, &drop);
+    assert(three && !drop && three->picture[FG_PRESENT_LATER] && three->residency.allocationCount == 3);
+    fg_present_producer_done(three);
+    drain_slots();
+    fg_present_stop(NO);
     screen.maximumRefreshInterval = 1.0 / 60;
     fg_present_update_surface(layer, host, NO);
     layer.allowsNextDrawableTimeout = NO;

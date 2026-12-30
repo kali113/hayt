@@ -151,9 +151,10 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
 
 // `beside`: the projection's steps, each needing the one before. They and the check for a hard cut have nothing to do with
 // the flow, so each runs in one of the flow's steps instead of after them: the same work with five waits fewer. A step sets
-// all it needs and may leave the argument table as it likes.
+// all it needs and may leave the argument table as it likes. `back`: the address of the part of the interval between the made
+// picture and the current one.
 static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous,
-                           id<MTLTexture> motion, u64 scale,
+                           id<MTLTexture> motion, u64 scale, u64 back,
                            void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
 {
 #define FLOW_SIZE(t) MTLSizeMake((t).width, (t).height, 1)
@@ -224,6 +225,7 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setTexture:fg_flow_pic[0].gpuResourceID atIndex:1];
     [at setTexture:fg_flow_pic[1].gpuResourceID atIndex:2];
     [at setAddress:fg_flow_field.gpuAddress atIndex:0];
+    [at setAddress:back atIndex:1];
     [ce dispatchThreads:FLOW_SIZE(fg_flow_vec[0][0]) threadsPerThreadgroup:eight];
     [ce setComputePipelineState:fg_flow_light]; // behind the scene check's place in its buffer
     [at setTexture:current.gpuResourceID atIndex:0];
@@ -237,6 +239,20 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     FLOW_THEN(MTLStageDispatch, MTLStageDispatch);
 #undef FLOW_SIZE
 #undef FLOW_THEN
+}
+
+// The same flow's field at another time between the two pictures. The caller has the field's readers done.
+static void fg_flow_field_at(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, u64 back) API_AVAILABLE(macos(26.0))
+{
+    [ce fillBuffer:fg_flow_field range:NSMakeRange(0, fg_flow_field.length) value:0];
+    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce setComputePipelineState:fg_flow_half];
+    [at setTexture:fg_flow_vec[0][0].gpuResourceID atIndex:0];
+    [at setTexture:fg_flow_pic[0].gpuResourceID atIndex:1];
+    [at setTexture:fg_flow_pic[1].gpuResourceID atIndex:2];
+    [at setAddress:fg_flow_field.gpuAddress atIndex:0];
+    [at setAddress:back atIndex:1];
+    [ce dispatchThreads:MTLSizeMake(fg_flow_vec[0][0].width, fg_flow_vec[0][0].height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 
 // Learns the HUD's place from this pair of pictures; the caller has bound the motion, the pictures and the parameters.

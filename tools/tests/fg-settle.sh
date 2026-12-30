@@ -342,6 +342,81 @@ static float cut_seen(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MT
     go(q, cb, done);
     return *(const float *)b.contents;
 }
+// HAYT_METALFX_FG_FACTOR=3: two pictures a call, at one and two thirds, by the bridge's own encoder.
+typedef struct { __unsafe_unretained id<MTLTexture> cur, prev, ui, depth, motion; BOOL reset, layered; } Pair;
+static void pair(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
+                 dispatch_semaphore_t done, Pair p, id<MTLTexture> first, id<MTLTexture> second)
+{
+    [al reset];
+    [cb beginCommandBufferWithAllocator:al];
+    size_t used = 0;
+    BOOL ok = fg_project_encode_mtl4(cb, at, numbers, &used, p.cur, p.prev, p.ui, first, p.depth, p.motion, 1.0f, 1.0f, 60.0f, YES, p.reset, [NSMutableArray new], 0, YES, NO, p.layered, second);
+    assert(ok);
+    [cb endCommandBuffer];
+    go(q, cb, done);
+}
+static void dressed(uint32_t *px) { for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) px[y * OW + x] = pixel(0.9f); }
+static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
+                   dispatch_semaphore_t done, id<MTLTexture> const pic[3], id<MTLTexture> const depth[3], id<MTLTexture> const motion[3], id<MTLTexture> ui, int was)
+{
+    const NSUInteger row = OW * 4;
+    const MTLRegion all = MTLRegionMake2D(0, 0, OW, OH), drawn = MTLRegionMake2D(0, 0, W, H);
+    id<MTLTexture> out[2] = { picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH) }, twin = picture(ui.pixelFormat, OW, OH), bare = picture(ui.pixelFormat, OW, OH);
+    uint32_t *px = malloc(row * OH), *want = malloc(row * OH);
+    float *m = malloc(W * H * 8);
+#define READ(T, TO) [(T) getBytes:(TO) bytesPerRow:row fromRegion:all mipmapLevel:0]
+#define HUD(T) (READ(T, want), dressed(want), [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row])
+#define BOX(LEFT) off(px, (LEFT) + 12, (LEFT) + BOX_W - 12, (LEFT), 0)
+    // Forward, without and with a history before it: the box a third and two thirds of the way, the HUD in its place.
+    for (int part = 0; part < 2; part++) {
+        HUD(pic[part + 1]);
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out[0], out[1]);
+        for (int i = 0; i < 2; i++) {
+            READ(out[i], px);
+            const int left = was + (part - 1) * STEP + (i + 1) * STEP / 3;
+            const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / 3);
+            printf("fg-settle: %d/3%s: off by %.4f in the box, %.4f if it were the other third\n", i + 1, part ? "" : " without a history", here, other);
+            assert(here < 0.01 && other > 0.05);
+            for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
+        }
+    }
+    // Backward: what was at one third is at two thirds.
+    id<MTLTexture> back = picture(MTLPixelFormatRG32Float, W, H);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        const int in = 2 * x >= was && 2 * x < was + BOX_W && 2 * y >= BOX_Y && 2 * y < BOX_Y + BOX_H;
+        m[2 * (y * W + x)] = in ? STEP / 2.0f : 0.0f; m[2 * (y * W + x) + 1] = 0;
+    }
+    [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
+    HUD(pic[1]);
+    pair(q, al, cb, at, numbers, done, (Pair){ pic[1], pic[2], bare, depth[1], back, YES, NO }, out[0], out[1]);
+    for (int i = 0; i < 2; i++) { READ(out[i], px); const double e = BOX(was + (2 - i) * STEP / 3); assert(e < 0.01); }
+    // Two pictures alike and motion that is no number, or off the screen: the same picture, untouched.
+    READ(pic[1], want);
+    [twin replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
+    [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
+    const float bad[] = { NAN, INFINITY, -1e30f, 0 };
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i < W * H * 2; i++) m[i] = bad[k];
+        [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[1], twin, bare, depth[1], back, !k, NO }, out[0], out[1]);
+        for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
+    }
+    // A hard cut: both are the new picture.
+    for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) want[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
+    [twin replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
+    [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
+    pair(q, al, cb, at, numbers, done, (Pair){ twin, pic[2], bare, depth[0], motion[0], NO, NO }, out[0], out[1]);
+    for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
+    // Nothing is kept: 200 calls more leave the GPU's memory as it was.
+    const NSUInteger held = device.currentAllocatedSize;
+    for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out[0], out[1]); }
+    printf("fg-settle: 200 pairs: %lld KiB more\n", ((long long)device.currentAllocatedSize - (long long)held) / 1024);
+    assert(device.currentAllocatedSize <= held + (1 << 20));
+#undef READ
+#undef BOX
+#undef HUD
+    free(px); free(want); free(m);
+}
 int main(void)
 {
     @autoreleasepool {
@@ -394,7 +469,7 @@ int main(void)
             size_t used = 0;
             if (part < 2) {
                 assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui, made, depth[part + 1], motion[part + 1], 1.0f, 1.0f,
-                                              60.0f, YES, !part, [NSMutableArray new], 0, YES, NO, NO));
+                                              60.0f, YES, !part, [NSMutableArray new], 0, YES, NO, NO, nil));
             } else {
                 id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
                 [ce copyFromBuffer:fg_project_map sourceOffset:0 toBuffer:map destinationOffset:0 size:W * H * 4];
@@ -440,6 +515,7 @@ int main(void)
             box_cells += key != AT(0, 0) || thin != key;
         }
         assert(box_cells > 100); // the picture has places where it matters
+        if (fg_project_thirds()) { thirds(q, al, cb, at, numbers, done, pic, depth, motion, ui, was); return 0; }
         // A hard cut, to a brighter place: no mix of the two, the new picture as it is. Without one it was not taken for one.
         const float calm = cut_seen(q, al, cb, done);
         for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
@@ -447,7 +523,7 @@ int main(void)
         [al reset];
         [cb beginCommandBufferWithAllocator:al];
         size_t used = 0;
-        assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[0], pic[2], ui, made, depth[0], motion[0], 1.0f, 1.0f, 60.0f, YES, NO, [NSMutableArray new], 0, YES, NO, NO));
+        assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[0], pic[2], ui, made, depth[0], motion[0], 1.0f, 1.0f, 60.0f, YES, NO, [NSMutableArray new], 0, YES, NO, NO, nil));
         [cb endCommandBuffer];
         go(q, cb, done);
         const float cut = cut_seen(q, al, cb, done);
@@ -462,5 +538,7 @@ STEP
 clang -Wall -Wno-unused-function -Wno-unused-variable -fobjc-arc -mmacosx-version-min=26.0 -I. -I"$root/x" -framework Foundation -framework Metal "$root/step.m" -o "$root/step"
 for div in 2 4; do for scene in 0 1 2 3; do
     SCENE=$scene HAYT_METALFX_FG_SETTLE=1 HAYT_METALFX_FG_FLOW_DIV=$div "$root/step"
-done; done
+done
+    HAYT_METALFX_FG_FACTOR=3 HAYT_METALFX_FG_SETTLE=1 HAYT_METALFX_FG_FLOW_DIV=$div "$root/step"
+done
 echo 'FG settle checks passed'
