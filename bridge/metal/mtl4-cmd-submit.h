@@ -2084,7 +2084,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
                                     || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
                                     || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE
-                                    || kk == K_CHARACTER_GRAPH) {
+                                    || kk == K_CHARACTER_GRAPH || kk == K_CLOUD_MOTION) {
                                     break;
                                 }
                                 if (kk == K_BARRIER) {
@@ -2894,6 +2894,29 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 break;
             }
+            case K_CLOUD_MOTION: {
+                // cloud-motion.h: what the title's clouds know of where they were, kept for this picture's upscale.
+                if (len != 3) { ok = 0; break; }
+                id<MTLTexture> cloud_mv = o[0] ? OBJ(o[0]) : nil, cloud_light = o[1] ? OBJ(o[1]) : nil;
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLTexture> kept = cloud_keep_into(cloud_mv, cloud_light, cb_retain);
+                if (!kept) break;
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [ce4 setComputePipelineState:cloud_pso[CLOUD_KEEP]];
+                M4_RESET_C();
+                [at_c setTexture:cloud_mv.gpuResourceID atIndex:0];
+                [at_c setTexture:cloud_light.gpuResourceID atIndex:1];
+                [at_c setTexture:kept.gpuResourceID atIndex:2];
+                [ce4 dispatchThreads:MTLSizeMake(kept.width, kept.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 1;
+                break;
+            }
             case K_CHARACTER_GRAPH: {
                 const int jobs = character_graph_jobs(len);
                 if (!jobs) { ok = 0; break; }
@@ -3536,6 +3559,39 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
                 }
+                // cloud-motion.h: the clouds of this picture over the title's motion, for the upscaler and frame generation.
+                __unsafe_unretained id<MTLTexture> title_motion = motion_tex;
+                int cloud_in = 0;
+                if (umode == 0 && depth_tex && motion_tex) {
+                    struct cloud_args ca;
+                    id<MTLComputePipelineState> lay = nil;
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> laid = cloud_lay_into(&ca, &lay, depth_tex, motion_tex, in_w, in_h, mvx, mvy, cam_near,
+                        (uflags & 0x8ull) != 0, (uflags & 0x2ull) != 0, cb_retain);
+                    if (laid) {
+                        M4_PREP_DISPATCH();
+                        if (!ok) break;
+                        if (compute_dirty) {
+                            [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                        }
+                        [ce4 setComputePipelineState:lay];
+                        M4_RESET_C();
+                        [at_c setTexture:motion_tex.gpuResourceID atIndex:0];
+                        [at_c setTexture:depth_tex.gpuResourceID atIndex:1];
+                        [at_c setTexture:cloud_kept.gpuResourceID atIndex:2];
+                        [at_c setTexture:laid.gpuResourceID atIndex:3];
+                        [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:0];
+                        [ce4 dispatchThreads:MTLSizeMake(in_w, in_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                        ce4_stages_dirty |= MTLStageDispatch;
+                        compute_dirty = 0;
+                        motion_tex = laid;
+                        cloud_in = 1;
+                    }
+                }
+                if (umode == 0) cloud_picture(cloud_in);
                 int did_mfx = 0;
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
                     && mfx_temporal_allowed()) {
@@ -4128,6 +4184,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             use_rs_snap = 0;
                             spso = mfx_fg_snap_pipeline(depth_is_r32f);
                         }
+                        // Redstone finds the camera by depth and motion, and clouds with a motion of their own would pass
+                        // for a turn of it: it gets the title's.
+                        if (use_rs_snap) motion_tex = title_motion;
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> snap_d = nil;

@@ -795,6 +795,24 @@ static NTSTATUS submit(void *p)
                 if (character_graph_run(compute, o, jobs)) compute_dirty = 0;
                 break;
             }
+            case K_CLOUD_MOTION: {
+                // cloud-motion.h: what the title's clouds know of where they were, kept for this picture's upscale.
+                if (len != 3) { ok = 0; break; }
+                id<MTLTexture> cloud_mv = o[0] ? OBJ(o[0]) : nil, cloud_light = o[1] ? OBJ(o[1]) : nil;
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLTexture> kept = cloud_keep_into(cloud_mv, cloud_light, cb_retain);
+                if (!kept) break;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                [compute setComputePipelineState:cloud_pso[CLOUD_KEEP]];
+                RESET_COMPUTE_CACHE();
+                [compute setTexture:cloud_mv atIndex:0];
+                [compute setTexture:cloud_light atIndex:1];
+                [compute setTexture:kept atIndex:2];
+                [compute dispatchThreads:MTLSizeMake(kept.width, kept.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                compute_dirty = 1;
+                break;
+            }
             case K_DISCARD:
                 if (len != 4) { ok = 0; break; }
                 break;
@@ -903,6 +921,33 @@ static NTSTATUS submit(void *p)
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
                 }
+                // cloud-motion.h: the clouds of this picture over the title's motion, for the upscaler and frame generation.
+                __unsafe_unretained id<MTLTexture> title_motion = motion_tex;
+                int cloud_in = 0;
+                if (umode == 0 && depth_tex && motion_tex) {
+                    struct cloud_args ca;
+                    id<MTLComputePipelineState> lay = nil;
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> laid = cloud_lay_into(&ca, &lay, depth_tex, motion_tex, in_w, in_h, mvx, mvy, cam_near,
+                        (uflags & 0x8ull) != 0, (uflags & 0x2ull) != 0, cb_retain);
+                    if (laid) {
+                        COMPUTE
+                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        [compute setComputePipelineState:lay];
+                        RESET_COMPUTE_CACHE();
+                        [compute setTexture:motion_tex atIndex:0];
+                        [compute setTexture:depth_tex atIndex:1];
+                        [compute setTexture:cloud_kept atIndex:2];
+                        [compute setTexture:laid atIndex:3];
+                        [compute setBytes:&ca length:sizeof(ca) atIndex:0];
+                        [compute dispatchThreads:MTLSizeMake(in_w, in_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        compute_dirty = 1;
+                        motion_tex = laid;
+                        cloud_in = 1;
+                    }
+                }
+                if (umode == 0) cloud_picture(cloud_in);
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
@@ -1134,6 +1179,9 @@ static NTSTATUS submit(void *p)
                             use_rs_snap = 0;
                             spso = mfx_fg_snap_pipeline(depth_is_r32f);
                         }
+                        // Redstone finds the camera by depth and motion, and clouds with a motion of their own would pass
+                        // for a turn of it: it gets the title's.
+                        if (use_rs_snap) motion_tex = title_motion;
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> snap_d = nil;

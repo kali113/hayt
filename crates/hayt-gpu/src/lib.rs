@@ -280,6 +280,12 @@ pub mod sun_shadows;
 pub mod pro_look;
 #[cfg(windows)]
 mod shadow;
+// mac: `HAYT_CLOUD_MOTION`; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod cloud_motion;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cloud_program;
 #[cfg(any(windows, test))]
 mod copy_back_spans;
 #[cfg(any(windows, test))]

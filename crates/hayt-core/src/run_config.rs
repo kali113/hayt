@@ -855,6 +855,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_WATCH_STRIPES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH_SUBPAGES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH_RECHECK", category: SettingCategory::EngineBaseline, default_value: "360", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_CLOUD_MOTION", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MIPS_ON_CARD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PAGER_ARENA", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RESIDENCY_KEEP", category: SettingCategory::EngineBaseline, default_value: "250", affects_shader_cache: false },

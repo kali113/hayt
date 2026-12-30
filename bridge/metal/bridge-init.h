@@ -1076,6 +1076,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
 }
 
 #include "fg-pass-capture.h"
+#include "cloud-motion.h"
 
 #if HAYT_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))

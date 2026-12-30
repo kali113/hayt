@@ -1021,6 +1021,7 @@ enum {
     K_QUERY_END = 48,   // heap_buf, index
     K_QUERY_RESOLVE = 49, // heap_buf, kind, first, count, dst_buf, dst_off
     K_CHARACTER_GRAPH = 51, // character-graph.h
+    K_CLOUD_MOTION = 52, // cloud-motion.h: where the title's clouds were, the light they let through (textures)
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 #include "occlusion-query.h"

@@ -768,6 +768,12 @@ fn with_resources(
         None => None,
     };
     let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
+    // mac (`HAYT_CLOUD_MOTION`): whether it is the one that lays the title's clouds over the picture. Here, as this is
+    // passed for every program in use, translated now or read from the cache.
+    #[cfg(windows)]
+    if let Some(p) = &program {
+        crate::cloud_motion::note_program(container, p);
+    }
     // mac (`HAYT_METAL_RT=only`): a compute program with a node test walks the console's ray-tracing
     // structures, which that mode never builds (`crate::shader_replace::walks`).
     if let Some(p) = &program

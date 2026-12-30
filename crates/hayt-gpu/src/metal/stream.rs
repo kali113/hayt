@@ -103,6 +103,8 @@ pub(crate) enum Kind {
     QueryResolve = 49,
     /// `HAYT_CHARACTER_GRAPH`: fused main-character network in two compute dispatches ([`Stream::character_graph`]).
     CharacterGraph = 51,
+    /// `HAYT_CLOUD_MOTION`: keeps where the title's clouds were for the upscale that follows ([`Stream::cloud_motion`]).
+    CloudMotion = 52,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -1040,6 +1042,13 @@ impl Stream {
         );
     }
 
+    /// `HAYT_CLOUD_MOTION`: `motion` holds where each point of the title's clouds was in the picture before (parts of the
+    /// picture across and down, distance) and `light` what they let through, at the same size. They are copied here, for
+    /// the next [`Stream::temporal_upscale`]. Outside a render pass.
+    pub(crate) fn cloud_motion(&mut self, motion: Handle, light: Handle) {
+        self.push(Kind::CloudMotion, &[motion, light]);
+    }
+
     /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
     pub(crate) fn append(&mut self, other: &Stream) {
         if other.commands == 0 {
@@ -1426,6 +1435,15 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The library reads the kind, three words and two textures (`K_CLOUD_MOTION`).
+    #[test]
+    fn the_clouds_go_to_the_library_as_two_textures() {
+        let mut stream = Stream::default();
+        stream.cloud_motion(77, 88);
+        stream.barrier();
+        assert_eq!(stream.words(), [52 | (3u64 << 16), 77, 88, Stream::BARRIER_WORD]);
+    }
 
     #[test]
     fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {

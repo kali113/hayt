@@ -59,7 +59,7 @@ hayt config --effective --strict --allow-var HAYT_EXPERIMENTAL_KNOB
 
 Unknown `HAYT_*` variables produce a Levenshtein typo suggestion and fail under `--strict` unless explicitly opted in via `--allow-var` or `HAYT_ALLOW_UNKNOWN`.
 
-## Shader Cache Decoupling & BridgeConfig ABI 42
+## Shader Cache Decoupling & BridgeConfig ABI 43
 
 - `crates/hayt-gpu/src/shader_cache.rs` keys cache buckets on explicit `SHADER_CACHE_FORMAT_VERSION` and `shader_option_bitmask()` rather than `include_bytes!("shader_cache.rs")`, avoiding spurious cache invalidations on unrelated edits.
-- `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`) defines 34 explicit `u64` fields plus `reserved: [u64; 4]` (38 `u64` slots / 304 bytes total, ABI 42); `reserved[2]` carries `HAYT_MTL4_RT_M3` (0–2), `reserved[3]` carries `HAYT_MTL4_RT_M3_LEAN` (0/1), sent to the Metal bridge via `Call::Configure = 31` right before `Call::Init`. Exact struct size and field offsets are verified by `tools/tests/bridge-abi-parity.sh`.
+- `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`) defines 34 explicit `u64` fields plus `reserved: [u64; 4]` (38 `u64` slots / 304 bytes total, ABI 43); `reserved[2]` carries `HAYT_MTL4_RT_M3` (0–2), `reserved[3]` carries `HAYT_MTL4_RT_M3_LEAN` (0/1), sent to the Metal bridge via `Call::Configure = 31` right before `Call::Init`. Exact struct size and field offsets are verified by `tools/tests/bridge-abi-parity.sh`.
