@@ -205,6 +205,11 @@ pub(crate) struct Lowered {
     /// Group barriers written, of every kind.
     #[cfg(test)]
     pub barriers: usize,
+    /// The written barriers, buffer atomics and raw buffer loads, block by block: the block,
+    /// the function's name, and its first argument where that is a constant (a barrier's
+    /// mode).
+    #[cfg(test)]
+    pub order: Vec<(usize, String, Option<i64>)>,
     /// Exchanges across the halves (`exchange`), and those of them that
     /// hand over lane values.
     #[cfg(test)]
@@ -575,6 +580,8 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// Those fence buffers and textures too: they order UAV accesses ([`uav_order`]).
+    split_fenced: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -919,6 +926,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
+        let mut split_fenced = false;
         let uniform = || kept.uniform.get_or_init(|| halves::lane_uniform_with(x, lockstep));
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -1126,6 +1134,16 @@ impl<'a> Lower<'a> {
             {
                 split_barriers.extend(order.barriers.iter().copied());
                 writes_uavs = true;
+                // (`writes_uavs` is about the title's own barriers: with a fence of group
+                // memory alone the halves meet, and a load can still miss the other's store.)
+                split_fenced = true;
+            }
+            // Mac: the halves also meet before some lanes go on alone, and every such
+            // meeting fences buffers. (No halves, no meeting: a host wave runs the group
+            // as the console does.)
+            if x.mac.fenced_counts && !split_barriers.is_empty() {
+                split_barriers.extend(barriers::before_lone_writes(p, x.st));
+                split_fenced = true;
             }
         }
         let mut no_barrier = Set::default();
@@ -1268,6 +1286,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             split_barriers,
+            split_fenced,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -1660,7 +1679,7 @@ impl<'a> Lower<'a> {
                     self.has_discard = true;
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.tgsm_barrier(self.cur);
+                    self.split_barrier();
                 }
                 self.level = self.cur;
                 self.inst(b, i)?;
@@ -1676,7 +1695,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.tgsm_barrier(self.cur);
+                self.split_barrier();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -1818,6 +1837,8 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            order: self.s.m.written_order(&["dx.op.barrier", "dx.op.atomicBinOp.i32", "dx.op.rawBufferLoad.f32"], 1),
             #[cfg(test)]
             exchanges: self.exchange.made,
             #[cfg(test)]

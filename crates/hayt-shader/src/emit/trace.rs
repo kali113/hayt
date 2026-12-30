@@ -174,6 +174,7 @@ options! {
     halves_uniform_strict,
     uniform_first,
     halves_order,
+    fenced_counts,
     fast_math,
     halves_fast_first,
     halves_exec_ballot,
@@ -196,6 +197,9 @@ options! {
     lds_bounds_elision,
     wave64_ballot_reuse,
     light_descalar,
+    guard_chains,
+    number_chains,
+    root_powers,
     last_step,
 }
 

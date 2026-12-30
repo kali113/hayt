@@ -134,6 +134,57 @@ Adapted code
   0796eb3, GPL-3.0-or-later), which names larp-macos
   (https://git.gtahub.st/baghdady92usa/larp-macos, commit 7ee22266,
   GPL-3.0-or-later) for the idea; changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/root_powers.rs: a power of -1.5 by a
+  reciprocal root, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3, GPL-3.0-or-later),
+  which names larp-macos (https://git.gtahub.st/baghdady92usa/larp-macos,
+  commit 7ee22266, GPL-3.0-or-later) for the idea; changed for Hayt's legacy
+  products.
+- crates/hayt-shader/src/emit/bitcode/opt/number_chains.rs: a chain of
+  comparisons with constants as a table, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/guard_chains.rs: guards a branch on
+  all their conditions settled, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has the idea from HybridMac by bobaknabe (commit
+  9921af4; its additional term below); changed for Hayt.
+- crates/hayt-shader/src/emit/lower.rs and lower/ds.rs: the barriers that
+  order buffer and texture accesses across the halves of a console wave fence
+  those too, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/lower/barriers.rs (`before_lone_writes`) and the
+  six programs it is for: the halves of a group meet before one thread closes
+  a batch of far trees, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has the fault, the fence and the list from
+  larp-macos (https://git.gtahub.st/baghdady92usa/larp-macos, commit
+  50e7f89c, GPL-3.0-or-later); changed for Hayt.
+- crates/hayt-loader/src/crash.rs (`KNOWN_TRAPS`, its second): stepping over
+  the trap of a wait for the streaming that stands still, adapted from ZverDVD
+  by Animacustoms (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has it from larp (commit 2c2f3ef3,
+  GPL-3.0-or-later); changed for Hayt.
+- apps/hayt/src/mips.rs (`release`): a texture with flag 0x40 and memory is
+  released as any other, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has it from larp (commit c469b9a1,
+  GPL-3.0-or-later); changed for Hayt.
+- crates/hayt-game/src/title_guards/sound.rs: the sound lock given back where
+  there is no sound device, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has it from larp (commit 18229595,
+  GPL-3.0-or-later); changed for Hayt.
+- crates/hayt-game/src/title_guards/renderer.rs: a pass whose objects are not
+  there left out when the renderer is made anew, adapted from ZverDVD by
+  Animacustoms (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has it from larp (commit b8022984,
+  GPL-3.0-or-later); changed for Hayt.
+- crates/hayt-gpu/src/pipeline/lines.rs: of the pipelines draws wait for,
+  those of small programs made first, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the

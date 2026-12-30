@@ -12,7 +12,8 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //! Pipelines a draw waits for go ahead of those started early (at the
-//! title's creation, because an earlier run drew them).
+//! title's creation, because an earlier run drew them), and among them those
+//! of small programs ahead of larger ones (see [`super::lines`]).
 //!
 //! Passes over the screen have workers and a longer wait of their own (see
 //! [`screen`]): the title fills its lighting tables
@@ -22,13 +23,13 @@
 //! guess; a pass the title runs only once and whose pipeline takes longer
 //! is lost.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::lines::{Lines, Place};
 use super::once;
 use super::screen;
 
@@ -108,6 +109,11 @@ impl Pending {
             skipped_shader,
             used: AtomicBool::new(false),
         }
+    }
+
+    /// The size of its programs together, in the title's containers.
+    fn program_bytes(&self) -> usize {
+        self.shaders.iter().map(|s| s.size).sum()
     }
 
     fn make(&self) {
@@ -568,10 +574,10 @@ fn wait_long(p: &Pending) -> bool {
 
 /// Pipelines for the workers: those draws wait for, then those started
 /// early. The second pair is the screen passes' (see [`screen`]).
-type Queues = (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar);
+type Queues = (Mutex<Lines<Arc<Pending>>>, Condvar);
 static QUEUES: [Queues; 2] = [
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
+    (Mutex::new(Lines::new()), Condvar::new()),
+    (Mutex::new(Lines::new()), Condvar::new()),
 ];
 
 /// Hands `p` to the workers (half the logical processors, 2 to 8, and
@@ -618,13 +624,14 @@ fn queue(p: Arc<Pending>, now: bool) {
     }
     let (lock, work) = &QUEUES[kind];
     let prioritize = now && compute_wait(&p, crate::frame::current()).is_some();
-    let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if prioritize {
-        queues[0].push_front(p);
+    let place = if prioritize {
+        Place::Next
+    } else if now {
+        Place::Asked { bytes: p.program_bytes() }
     } else {
-        queues[usize::from(!now)].push_back(p);
-    }
-    drop(queues);
+        Place::Early
+    };
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push(p, place);
     work.notify_one();
 }
 
@@ -647,7 +654,7 @@ fn work(kind: usize) {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
+                if let Some(p) = queues.take(|p| p.taken.load(Ordering::Relaxed)) {
                     break p;
                 }
                 let (held, waited) = work

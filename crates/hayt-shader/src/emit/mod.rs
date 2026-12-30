@@ -1025,6 +1025,15 @@ pub struct Options {
     /// takes its own next light (`bitcode::opt::light_descalar`): the same
     /// results. The shader cache keys on it. Mac.
     pub light_descalar: bool,
+    /// What a branch proved about several conditions together is not asked again of each
+    /// (`bitcode::opt::guard_chains`): the same results. The shader cache keys on it. Mac.
+    pub guard_chains: bool,
+    /// A number compared with one constant after another is looked up in a table
+    /// (`bitcode::opt::number_chains`): the same results. The shader cache keys on it. Mac.
+    pub number_chains: bool,
+    /// A power of -1.5 is the cube of a reciprocal root, not a logarithm and an exponential
+    /// (`bitcode::opt::root_powers`): the last bits differ. The shader cache keys on it. Mac.
+    pub root_powers: bool,
     /// In a loop, a logarithm or the like of where a round starts is the last round's of where it ended
     /// (`bitcode::opt::last_step`): the same results. The shader cache keys on it. Mac.
     pub last_step: bool,
@@ -1117,6 +1126,11 @@ pub struct Options {
     /// in programs whose lanes only load back their own stores.
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
+    /// In a console wave the host runs as halves, the halves also meet before
+    /// one lane alone writes group memory, and every such meeting fences
+    /// buffers: for the programs that count in buffers and then close a batch
+    /// ([`counts_far_trees`]). The shader cache keys on it. Mac.
+    pub fenced_counts: bool,
     /// The clean-up passes run over each translated module before it is
     /// written ([`clean`]: a set of its bits; 0, the default: none, the
     /// module as lowering made it). Every pass is exact: the program
@@ -1649,6 +1663,25 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// Whether the program whose container has the BLAKE3 `hash` (its first 16 hex
+/// digits) is one of the six that pick the groups of far trees to draw
+/// ([`Options::fenced_counts`]). Every thread of a group adds what it kept to
+/// counts in buffers, then one thread takes 1 off the batch's count, and the
+/// group that took the last one reads the counts and writes the draws. Where
+/// this comes from each was read for it: no lane alone adds anything between
+/// the meeting and that thread's write.
+pub fn counts_far_trees(hash: &str) -> bool {
+    const PROGRAMS: [&str; 6] = [
+        "1c4b3c0547e3e6fa",
+        "651c3e09492461e5",
+        "038bdace6570bb21",
+        "508bd37c5156bbe2",
+        "a80875c42562d595",
+        "67988243e32ad516",
+    ];
+    PROGRAMS.contains(&hash)
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -1781,6 +1814,9 @@ fn emit_pruned(
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
     let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
     let _light_descalar = shader::LightDescalarScope::new(options.light_descalar);
+    let _guard_chains = shader::GuardChainsScope::new(options.guard_chains);
+    let _number_chains = shader::NumberChainsScope::new(options.number_chains);
+    let _root_powers = shader::RootPowersScope::new(options.root_powers);
     let _last_step = shader::LastStepScope::new(options.last_step);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
@@ -2052,6 +2088,7 @@ fn emit_form_with_fused(
             uniform_strict: options.halves_uniform_strict,
             uniform_first: options.uniform_first,
             halves_order: options.halves_order,
+            fenced_counts: options.fenced_counts,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
