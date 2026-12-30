@@ -348,6 +348,8 @@ mod full_reflections;
 pub use full_reflections::{full_reflections_for, with_full_reflections};
 mod view_end;
 pub use view_end::{view_ends_for, with_view_ends};
+mod cables;
+pub use cables::draws_cables;
 mod water;
 pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
 mod denoise;
@@ -900,6 +902,10 @@ pub struct Options {
     /// Converts `image_sample_lz` on 2D-array dimension in listed distant-light
     /// shaders into cube-array sampling (`lower::cube_array`, `HAYT_CUBE_ARRAYS=1`).
     pub cube_arrays: bool,
+    /// Power cables keep their own width and most of their pixels: the console code of the four programs that draw
+    /// them is changed before it is read (`cables`, `HAYT_CRISP_CABLES=1`). Set per program by the caller; the
+    /// shader cache keys on it.
+    pub crisp_cables: bool,
     /// With [`Options::halves_exchange`]: a program whose hand-overs sit
     /// in code only some lanes run (behind an early-out, inside `if`
     /// bodies) is translated with those skips left out, every lane walking
@@ -1364,17 +1370,18 @@ struct Prepared<'a> {
     res: resource::Resources,
 }
 
-fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
-    prepare_for(container, false, Default::default())
+fn prepare(container: &[u8], crisp_cables: bool) -> Result<Prepared<'_>, ShaderError> {
+    prepare_for(container, false, crisp_cables, Default::default())
 }
 
 /// [`prepare`]; `thread_counts`: a compute program is structured with EXEC
 /// on entry the lanes a dispatch counted in threads launches
-/// ([`Options::thread_counts`]); `more`: further waterfall loops to take for
+/// ([`Options::thread_counts`]); `crisp_cables`: [`Options::crisp_cables`]; `more`: further waterfall loops to take for
 /// one.
 fn prepare_for(
     container: &[u8],
     thread_counts: bool,
+    crisp_cables: bool,
     more: resource::MoreLoops,
 ) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
@@ -1400,6 +1407,9 @@ fn prepare_for(
     postfx::apply(&mut native);
     // The water's fixes [`with_water_fixes`] asks for, likewise.
     water::apply(&mut native);
+    if crisp_cables {
+        cables::apply(&mut native);
+    }
     // Full-resolution reflection patches [`with_full_reflections`] asks for.
     full_reflections::apply(&mut native);
     // Local shadow denoiser patch [`with_shadow_denoise`] asks for.
@@ -1476,7 +1486,7 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
             && !options.min_gather_samples,
         width: options.texture_width_waterfall && options.host_wave32,
     };
-    let prep = prepare_for(container, options.thread_counts, more)?;
+    let prep = prepare_for(container, options.thread_counts, options.crisp_cables, more)?;
     let made = emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1522,7 +1532,7 @@ pub fn translate_linked(
     options: Options,
     merge: u8,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
-    let mp = prepare(mesh)?;
+    let mp = prepare(mesh, options.crisp_cables)?;
     let ms_in = EmitInput {
         c: &mp.c,
         native: &mp.native,
@@ -1549,7 +1559,7 @@ pub fn translate_linked(
     let Some(ps_bytes) = pixel else {
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
-    let pp = prepare(ps_bytes)?;
+    let pp = prepare(ps_bytes, options.crisp_cables)?;
     if pp.native.stage != HwStage::Ps {
         return Err(ShaderError::Malformed(
             "mesh output consumer is not a pixel shader",
@@ -1873,7 +1883,7 @@ pub fn translate_fused_geom(
     options: Options,
     geom: FusedGeom,
 ) -> Result<Vec<u8>, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts, Default::default())?;
+    let prep = prepare_for(container, options.thread_counts, options.crisp_cables, Default::default())?;
     if prep.native.stage != HwStage::Vs {
         return Err(ShaderError::Unsupported {
             offset: 0,

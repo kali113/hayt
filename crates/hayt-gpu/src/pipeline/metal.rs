@@ -1136,7 +1136,8 @@ impl MetalPipeline {
             && let Some(fk) = fused_kind
             && let Some(vs_bytes) = stages[0].0.raw_container()
         {
-            let opts = stages[0].0.options.unwrap_or_else(crate::shader_cache::runtime_options);
+            let mut opts = stages[0].0.options.unwrap_or_else(crate::shader_cache::runtime_options);
+            opts.crisp_cables = crate::shader_cache::crisp_cables_for(&stages[0].0.hash);
             let invoke = || hayt_shader::emit::translate_fused_geom(&vs_bytes, opts, fk);
             #[cfg(windows)]
             let made = {

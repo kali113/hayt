@@ -764,6 +764,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_NATIVE_LOD_BIAS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    // Power cables at their own width (Apple 7-8 policy below).
+    SettingSpec { key: "HAYT_CRISP_CABLES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_GOVERNOR", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BUF_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
@@ -1660,6 +1662,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_FSR4_KERNELS", "port", ValueSource::HardwarePolicy("apple7-8-fsr4"));
+        // Not seen on a chip yet. The profiles turn HAYT_WIRE_OVERLAY on here too, without the _ONCE and _SMOOTH of
+        // family 9: the title's own wires stay under the overlay, and the overlay draws these same mesh programs.
+        set(&mut entries, "HAYT_CRISP_CABLES", "1", ValueSource::HardwarePolicy("apple7-8-cables"));
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -2463,6 +2468,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "1");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "0");
                         }
+                        assert_eq!(resolved.get("HAYT_CRISP_CABLES"), if gpu_family <= 8 { "1" } else { "0" });
                         // Invariant 4b: the lighter shaders are on for Apple 9 alone
                         for key in ["HAYT_TYPED_ONE", "HAYT_SLOT_NULLS", "HAYT_CUBE_DIRECT", "HAYT_SHADER_BITS", "HAYT_OWN_LIGHTS"] {
                             assert_eq!(resolved.get(key), if gpu_family == 9 { "1" } else { "" }, "{key}");

@@ -697,6 +697,18 @@ pub(crate) fn cube_arrays() -> bool {
     })
 }
 
+/// Whether power cables keep their own width (`hayt_shader::emit::Options::crisp_cables`): `HAYT_CRISP_CABLES=1`.
+pub(crate) fn crisp_cables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HAYT_CRISP_CABLES").ok().as_deref(), false);
+        if on {
+            tracing::info!("HAYT_CRISP_CABLES=1: power cables keep their own width");
+        }
+        on
+    })
+}
+
 /// Whether a size query on a writable image asks for level 0 in every
 /// program (`hayt_shader::emit::Options::uav_size_level0`): only with
 /// `HAYT_UAV_SIZE_LEVEL0=1`. D3DMetal answers the undefined level DXC

@@ -612,6 +612,7 @@ fn metal_prebuilt_tag() -> String {
         "HAYT_CONSERVATIVE_HIZ",
         "HAYT_MAKEUP_FIX",
         "HAYT_CUBE_ARRAYS",
+        "HAYT_CRISP_CABLES",
         "HAYT_RAY_OWN_LANES",
         "HAYT_CONSERVATIVE_GRID",
         "HAYT_CONSERVATIVE_GRID_LAYERS",

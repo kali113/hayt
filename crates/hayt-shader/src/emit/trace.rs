@@ -146,6 +146,7 @@ options! {
     uav_size_level0,
     min_gather_samples,
     cube_arrays,
+    crisp_cables,
     halves_walk,
     halves_across,
     wide_loads,

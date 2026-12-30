@@ -69,6 +69,11 @@ Adapted code
 - crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
   inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
   changed for Hayt.
+- crates/hayt-shader/src/emit/cables.rs: power cables at their own width with
+  their coverage counted twice, adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), which credits
+  PengVIn commit c9d6c639 (GPL-3.0-or-later), changed for Hayt's shader
+  options and HardwarePolicy.
 - crates/hayt-shader/src/emit/bitcode/opt/bounds.rs: proof that a group-shared
   memory bounds check always holds, adapted from work by alexesprit
   (GPL-3.0-or-later), changed for Hayt.

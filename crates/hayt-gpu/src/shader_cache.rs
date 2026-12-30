@@ -549,6 +549,15 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    // A power cable's own width (`HAYT_CRISP_CABLES=1`); off, nothing.
+    let key = if options.crisp_cables {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"crisp cables 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`HAYT_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -997,6 +1006,8 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         min_gather_samples: false,
         // Per program (`host_shader_with`, `host_linked`; `HAYT_CUBE_ARRAYS`).
         cube_arrays: false,
+        // Per program ([`crisp_cables_for`]).
+        crisp_cables: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -1228,6 +1239,7 @@ pub(crate) fn host_shader_with_path(
     }
     options.cube_arrays = crate::mac_switches::cube_arrays()
         && hayt_shader::emit::reads_cube_array(&blake3::hash(container).to_hex()[..16]);
+    options.crisp_cables = crisp_cables_for(&hash16);
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
@@ -1476,6 +1488,12 @@ fn fog_fix_on() -> bool {
     })
 }
 
+/// Whether the program whose container has the BLAKE3 prefix `hash` (16 hex digits) is one of the four that draw power
+/// cables, with `HAYT_CRISP_CABLES=1` (`HardwarePolicy` sets it on Apple GPU families 7 and 8).
+pub(crate) fn crisp_cables_for(hash: &str) -> bool {
+    hayt_shader::emit::draws_cables(hash) && crate::mac_switches::crisp_cables()
+}
+
 /// Linked translation of a mesh shader and optional paired pixel shader,
 /// cached on disk by `(translation_build, mesh_hash, pixel_hash, merge_rows)`.
 /// `load` runs only on cache misses so warm hits avoid cloning raw containers.
@@ -1490,6 +1508,9 @@ pub(crate) fn host_linked(
     let options = hayt_shader::emit::Options {
         cube_arrays: crate::mac_switches::cube_arrays()
             && pixel_hash.is_some_and(|h| hayt_shader::emit::reads_cube_array(&blake3::Hash::from(*h).to_hex()[..16])),
+        crisp_cables: std::iter::once(mesh_hash)
+            .chain(pixel_hash)
+            .any(|h| crisp_cables_for(&blake3::Hash::from(*h).to_hex()[..16])),
         ..options
     };
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
@@ -1814,6 +1835,14 @@ mod tests {
         let on = hayt_shader::emit::Options { cube_arrays: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { cube_arrays: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_crisp_cables() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { crisp_cables: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { crisp_cables: false, ..off }));
     }
 
     #[test]
