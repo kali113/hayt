@@ -1589,7 +1589,11 @@ mod tests {
                 let mut mbi_after = MEMORY_BASIC_INFORMATION::default();
                 let addr = (base as *mut u8).add(off) as *const c_void;
                 let r = VirtualQuery(addr, &mut mbi_after, sz);
-                assert_eq!(r, 0, "region at offset {off:#x} is still mapped after MEM_RELEASE");
+                // As on Windows, a free region answers the query, as `MEM_FREE`.
+                assert!(
+                    r == 0 || mbi_after.State == MEM_FREE,
+                    "region at offset {off:#x} is still mapped after MEM_RELEASE"
+                );
             }
         }
     }

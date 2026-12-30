@@ -289,22 +289,26 @@ fn com_table() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn register_com_object(obj: *const std::ffi::c_void, slots: usize) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: `obj` is a live `hayt_gpu::object::Object` whose first word is its static vtable pointer.
-    let vtbl = unsafe { *(obj as *const *const u64) };
-    if vtbl.is_null() {
-        return;
-    }
-    let mut t = com_table().lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..slots {
-        // SAFETY: `slots` is bounded by the known table length for this COM interface.
-        let f = unsafe { *vtbl.add(i) };
-        if f != 0 {
-            t.insert(f);
+    // Kernel-checked reads: `try_com_dispatch` also offers pointers it only guessed to be objects, and what they
+    // point at can be freed by another thread between a check and a plain read.
+    #[cfg(target_os = "macos")]
+    {
+        let Some(vtbl) = safe_read_u64(obj as u64).filter(|&v| v != 0) else {
+            return;
+        };
+        let mut t = com_table().lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..slots {
+            match safe_read_u64(vtbl.wrapping_add((i * 8) as u64)) {
+                Some(0) => {}
+                Some(f) => {
+                    t.insert(f);
+                }
+                None => break,
+            }
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (obj, slots);
 }
 
 /// Calls a registered `hayt-gpu` COM method using the Win64 -> AAPCS64 integer/pointer mapping.
