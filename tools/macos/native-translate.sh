@@ -30,3 +30,4 @@ else
 fi
 echo "$result after $(( ($(date +%s) - start) / 60 )) minutes" | tee -a "$log"
 echo "Log: $log"
+[ "$result" = finished ]
