@@ -241,4 +241,6 @@ fn the_barrier_is_written() {
     };
     let (off, on) = (lower(false), lower(true));
     assert_eq!(on.barriers, off.barriers + 1);
+    // It orders a buffer's store and load: group memory alone would not do.
+    assert_eq!(on.barrier_modes, [Some(1 | 2 | 8)]);
 }
