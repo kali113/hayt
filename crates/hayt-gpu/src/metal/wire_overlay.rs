@@ -53,7 +53,7 @@
 //! - `HAYT_WIRE_OVERLAY_KNEE` (read by the bridge): the curve a wire is blended in with HDR on (1; 4 on Apple
 //!   family 9).
 //! - `HAYT_WIRE_OVERLAY_EDGE=1` (read by the bridge): a wire beside a leaf or a trunk is hidden only by the part of the pixel
-//!   that is covered. `HardwarePolicy` sets this one, `_SMOOTH` and `_KNEE` on Apple family 9.
+//!   that is covered. `HardwarePolicy` sets this one on Apple families 9 and 10, `_SMOOTH` and `_KNEE` on 9.
 //! - `HAYT_WIRE_OVERLAY_JITTER=1|-1|0`: takes the upscaler's jitter out of the coverage (1), adds it
 //!   (-1) or leaves it (0).
 

@@ -2357,6 +2357,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        // The nine draws of a wire lie at nine heights and sides of the pixel instead of three, so a nearly level one has
+        // fewer gaps for the same work, and beside a house or a leaf it is hidden only by the part that is in front of it.
+        // Not looked at on this family yet.
+        set(&mut entries, "HAYT_WIRE_OVERLAY_SPREAD", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_EDGE", "1", ValueSource::HardwarePolicy("apple10-wires"));
     }
 
     if h.ram_gb <= 18 {
@@ -3261,7 +3266,8 @@ mod tests {
                         } else {
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "1");
-                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "0");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SPREAD"), if gpu_family >= 10 { "1" } else { "0" });
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), if gpu_family >= 10 { "1" } else { "0" });
                         }
                         // Invariant 4b: the lighter shaders are on for Apple 9 alone
                         for key in ["HAYT_TYPED_ONE", "HAYT_SLOT_NULLS", "HAYT_CUBE_DIRECT", "HAYT_SHADER_BITS", "HAYT_OWN_LIGHTS"] {

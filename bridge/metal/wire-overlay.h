@@ -269,7 +269,7 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
         knee = v >= 0.05f && v <= 64.0f ? v : 1.0f;
     }
     wp.knee = hdr_headroom() > 0.0 ? knee : 1.0f;
-    // `HAYT_WIRE_OVERLAY_EDGE=1` (0; 1 on Apple family 9): beside a leaf or a trunk a wire is hidden by the part
+    // `HAYT_WIRE_OVERLAY_EDGE=1` (0; 1 on Apple families 9 and 10): beside a leaf or a trunk a wire is hidden by the part
     // of the 4 depth pixels around that are in front of it, not in full by any one of them, which left gaps there.
     static int edge = -1;
     if (edge < 0) {
