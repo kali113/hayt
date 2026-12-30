@@ -44,8 +44,8 @@ bool_scope!(NoLoopDiscardScope, NO_LOOP_DISCARD);
 bool_scope!(MeetTogetherScope, MEET_TOGETHER);
 bool_scope!(FirstLaneScope, FIRST_LANE);
 bool_scope!(TypedFuseScope, TYPED_FUSE);
-/// Sets `emit::Options::light_descalar` for the programs this thread makes until
-/// it is dropped (mac).
+// Sets `emit::Options::light_descalar` for the programs this thread makes until
+// it is dropped (mac).
 bool_scope!(LightDescalarScope, LIGHT_DESCALAR);
 
 /// Sets `emit::Options::join_reads` for the programs this thread makes until

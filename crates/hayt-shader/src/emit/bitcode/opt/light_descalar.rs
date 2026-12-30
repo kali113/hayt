@@ -1,4 +1,4 @@
-//! Mac (`WINMAC_LIGHT_DESCALAR=1`, `emit::Options::light_descalar`): in a
+//! Mac (`emit::Options::light_descalar`, always on): in a
 //! compute program's loop over a mask of lights that the whole wave walks
 //! together, each lane takes its own next light instead.
 //!
@@ -104,7 +104,8 @@ impl Module {
             && matches!(x, V::Inst(i) if self.blocks[r.head].phis.contains(&i))
             && edges.len() == 2
             && edges.iter().all(|&(v, from)| {
-                (from == r.before && self.int_value(v) == Some(0)) || (from == r.latch && v == count)
+                (from == r.before && self.int_value(v) == Some(0))
+                    || (from == r.latch && v == count)
             })
     }
 
@@ -174,8 +175,18 @@ impl Module {
                     return arg(index).is_some() || arg(mark).is_some_and(|m| m != 0);
                 }
                 let barred = [
-                    "wave", "quad", "store", "atomic", "barrier", "deriv", "calculatelod",
-                    "discard", "eval", "coverage", "rendertarget", "updatecounter",
+                    "wave",
+                    "quad",
+                    "store",
+                    "atomic",
+                    "barrier",
+                    "deriv",
+                    "calculatelod",
+                    "discard",
+                    "eval",
+                    "coverage",
+                    "rendertarget",
+                    "updatecounter",
                 ];
                 let explicit = [
                     "dx.op.samplelevel.",
@@ -247,8 +258,9 @@ impl Module {
                 Some(&Op::Bin(Bin::Shl, one, by)) if self.int_value(one) == Some(1) => Some(by),
                 _ => None,
             };
-            let Some((bit, mut by, mine)) =
-                shl(a).map(|s| (a, s, b)).or_else(|| shl(b).map(|s| (b, s, a)))
+            let Some((bit, mut by, mine)) = shl(a)
+                .map(|s| (a, s, b))
+                .or_else(|| shl(b).map(|s| (b, s, a)))
             else {
                 continue;
             };
@@ -354,7 +366,12 @@ impl Module {
             let (Some((out, c, true, stays)), None) = (ways.next(), ways.next()) else {
                 continue;
             };
-            let r = Round { head, before, latch, next };
+            let r = Round {
+                head,
+                before,
+                latch,
+                next,
+            };
             if !inside.is_subset(&all_of)
                 || inside.contains(&out)
                 || !dominates(out, latch)
@@ -373,7 +390,8 @@ impl Module {
             for &p in &self.blocks[head].phis {
                 if let Op::Phi(edges) = &self.insts[p as usize].op
                     && edges.iter().any(|&(v, from)| {
-                        from == latch && !self.register_kept(v, V::Inst(p), meet, skip, &block_of, 0)
+                        from == latch
+                            && !self.register_kept(v, V::Inst(p), meet, skip, &block_of, 0)
                     })
                 {
                     varies.insert(V::Inst(p));
@@ -422,7 +440,10 @@ impl Module {
                     let mut bad = self.has_effect(&effects, i);
                     // The state of a ray query is what the body last did to it.
                     if let Op::Call(f, _) = &self.insts[i as usize].op {
-                        bad |= self.funcs[*f as usize].name.to_ascii_lowercase().contains("rayquery");
+                        bad |= self.funcs[*f as usize]
+                            .name
+                            .to_ascii_lowercase()
+                            .contains("rayquery");
                     }
                     for_each_operand(&self.insts[i as usize].op, |v| bad |= made.contains(&v));
                     if bad {
@@ -563,7 +584,15 @@ impl Module {
 
     /// Whether `v` is the register `old` as it was wherever the body did
     /// not run (`skip` into `meet`).
-    fn register_kept(&self, v: V, old: V, meet: usize, skip: usize, block_of: &[usize], depth: u8) -> bool {
+    fn register_kept(
+        &self,
+        v: V,
+        old: V,
+        meet: usize,
+        skip: usize,
+        block_of: &[usize],
+        depth: u8,
+    ) -> bool {
         if v == old {
             return true;
         }
@@ -598,7 +627,9 @@ mod tests {
         Pure,
         Stores,
         Wave,
-        Heap { differs: bool },
+        Heap {
+            differs: bool,
+        },
         ReadsAll,
         /// A count of rounds that the body reads.
         ReadsCount,
@@ -630,11 +661,21 @@ mod tests {
         let ty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(ty);
         let source = m.function("dx.op.threadId.i32", ty, Some(Attr::ReadNone), false);
-        let wave = m.function("dx.op.waveReadLaneFirst.i32", ty, Some(Attr::NoUnwind), false);
+        let wave = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
         let lowest = m.function("dx.op.unaryBits.i32", ty, Some(Attr::ReadNone), false);
         let ty = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
         m.ptr(ty);
-        let heap = m.function("dx.op.createHandleFromHeap", ty, Some(Attr::ReadNone), false);
+        let heap = m.function(
+            "dx.op.createHandleFromHeap",
+            ty,
+            Some(Attr::ReadNone),
+            false,
+        );
         let ty = m.func_ty(void, vec![i32t, i32t]);
         m.ptr(ty);
         let store = m.function("dx.op.bufferStore.i32", ty, None, false);
@@ -707,7 +748,11 @@ mod tests {
             Body::CutOff | Body::Enough => {
                 let also = m.new_block();
                 m.terminate(meet, Term::CondBr(more, also, exit));
-                let (value, limit) = if kind == Body::CutOff { (counted, three) } else { (sum, m.i32(1000)) };
+                let (value, limit) = if kind == Body::CutOff {
+                    (counted, three)
+                } else {
+                    (sum, m.i32(1000))
+                };
                 let go_on = m.cmp(also, pred::IULT, value, limit);
                 m.terminate(also, Term::CondBr(go_on, head, exit));
                 from = also;
@@ -838,14 +883,20 @@ mod tests {
         let (mut m, head, body) = program(Body::Pure);
         let masks = masks();
         let sums = |m: &Module| -> Vec<(u32, usize)> {
-            masks.iter().map(|&(mine, union)| lane(m, mine, union)).collect()
+            masks
+                .iter()
+                .map(|&(mine, union)| lane(m, mine, union))
+                .collect()
         };
         let before = sums(&m);
         assert!(m.light_descalar());
         check::ssa(&m).unwrap();
         assert_eq!(m.blocks[head].phis.len(), 4);
         // The body picks from the lane's own bits.
-        assert!(matches!(m.insts[m.blocks[body].body[0] as usize].op, Op::Call(..)));
+        assert!(matches!(
+            m.insts[m.blocks[body].body[0] as usize].op,
+            Op::Call(..)
+        ));
         // The same sums in the same number of rounds.
         assert_eq!(sums(&m), before);
         m.write();
@@ -883,7 +934,10 @@ mod tests {
     fn a_loop_whose_test_is_the_other_way_round() {
         let (mut m, ..) = program(Body::Inverted);
         let sums = |m: &Module| -> Vec<(u32, usize)> {
-            masks().iter().map(|&(mine, union)| lane(m, mine, union)).collect()
+            masks()
+                .iter()
+                .map(|&(mine, union)| lane(m, mine, union))
+                .collect()
         };
         let before = sums(&m);
         assert!(m.light_descalar());
@@ -910,14 +964,21 @@ mod tests {
             let (code, op) = (m.i32(120), m.i8(1));
             let union = m.call(0, or, vec![code, own, op]);
             for &i in &m.blocks[head].body.clone() {
-                map_operands(&mut m.insts[i as usize].op, |v| if v == mine { own } else { v });
+                map_operands(
+                    &mut m.insts[i as usize].op,
+                    |v| if v == mine { own } else { v },
+                );
             }
-            let Op::Phi(edges) = &mut m.insts[rem as usize].op else { unreachable!() };
+            let Op::Phi(edges) = &mut m.insts[rem as usize].op else {
+                unreachable!()
+            };
             edges[0].0 = union;
             check::ssa(&m).unwrap();
             let run = |m: &Module| -> Vec<Did> {
                 // (What it did, not how much work that was.)
-                (0..24).map(|seed| Group::run(m, seed, [32, 1, 1], false)).collect()
+                (0..24)
+                    .map(|seed| Group::run(m, seed, [32, 1, 1], false))
+                    .collect()
             };
             let before = run(&m);
             assert!(before.iter().all(|d| d.fault.is_none() && !d.cut));
@@ -933,7 +994,6 @@ mod tests {
     /// A lamp loop as console code writes it, translated: `v1` the lane's
     /// lamps, `v6` the wave's left, `v2` the total.
     #[test]
-    #[ignore = "fixture from the original tree: its container lowers differently in Hayt"]
     fn a_console_lamp_loop_is_found_in_its_translation() {
         // The wave branches back on SCC, or each lane on its own mask.
         for by_lane in [false, true] {
@@ -942,7 +1002,9 @@ mod tests {
     }
 
     fn console_lamp_loop(by_lane: bool) {
-        use crate::emit::halves_local_tests::{PROLOGUE, V16_IS_32_TIMES_V0, native, sop1, store, vop1, vop2};
+        use crate::emit::halves_local_tests::{
+            PROLOGUE, V16_IS_32_TIMES_V0, native, sop1, store, vop1, vop2,
+        };
         use crate::emit::lower;
         use crate::emit::shader::{CleanScope, LightDescalarScope};
         use crate::{gfx10, io, ir, resource, structure};
@@ -955,20 +1017,26 @@ mod tests {
         let mut w = PROLOGUE.to_vec();
         w.extend([
             V16_IS_32_TIMES_V0,
-            vop2(1, 0x1D, 256, 16),    // v_xor_b32 v1, v0, v16
-            vop2(6, 0x1C, 191, 0),     // v_or_b32 v6, 63, v0
-            vop1(2, 0x01, 128),        // v_mov_b32 v2, 0
-            sop1(12, 0x03, EXEC_LO),   // s_mov_b32 s12, exec_lo
+            vop2(1, 0x1D, 256, 16),  // v_xor_b32 v1, v0, v16
+            vop2(6, 0x1C, 191, 0),   // v_or_b32 v6, 63, v0
+            vop1(2, 0x01, 128),      // v_mov_b32 v2, 0
+            sop1(12, 0x03, EXEC_LO), // s_mov_b32 s12, exec_lo
         ]);
         let top = w.len();
         w.extend([
-            vop1(7, 0x02, 256 + 6),    // v_readfirstlane_b32 s7, v6
-            sop1(8, 0x13, 7),          // s_ff1_i32_b32 s8, s7
-            sop2(30, 9, 129, 8),       // s_lshl_b32 s9, 1, s8
-            vop2(3, 0x1B, 9, 1),       // v_and_b32 v3, s9, v1
-            0x7D8A_0680,               // v_cmp_ne_u32 vcc_lo, 0, v3
-            sop1(10, 0x3C, VCC_LO),    // s_and_saveexec_b32 s10, vcc_lo
-            0xBF88_0002,               // s_cbranch_execz: past the body
+            vop1(7, 0x02, 256 + 6), // v_readfirstlane_b32 s7, v6
+            sop1(8, 0x13, 7),       // s_ff1_i32_b32 s8, s7
+            sop2(30, 9, 129, 8),    // s_lshl_b32 s9, 1, s8
+            vop2(3, 0x1B, 9, 1),    // v_and_b32 v3, s9, v1
+            0x7D8A_0680,            // v_cmp_ne_u32 vcc_lo, 0, v3
+            sop1(10, 0x3C, VCC_LO), // s_and_saveexec_b32 s10, vcc_lo
+            0xBF88_0006,            // s_cbranch_execz: past the body
+            // The lamp is read from a buffer by its number, as a game's
+            // loop does: a body of arithmetic alone is flattened away.
+            vop1(5, 0x01, 8), // v_mov_b32 v5, s8
+            0xE030_1000,
+            0x800A_0405,               // buffer_load_dword v4, v5, s[40:43], 0 offen
+            vop2(2, 0x25, 256 + 4, 2), // v_add_nc_u32 v2, v4, v2
             vop2(2, 0x25, 256 + 2, 2), // v_add_nc_u32 v2, v2, v2
             vop2(2, 0x25, 8, 2),       // v_add_nc_u32 v2, s8, v2
             sop1(EXEC_LO, 0x03, 10),   // s_mov_b32 exec_lo, s10
@@ -988,7 +1056,12 @@ mod tests {
         w.push(0xBF81_0000); // s_endpgm
 
         let code: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let text = gfx10::decode(&code).unwrap().iter().map(|i| i.text(false)).collect::<Vec<_>>().join("\n");
+        let text = gfx10::decode(&code)
+            .unwrap()
+            .iter()
+            .map(|i| i.text(false))
+            .collect::<Vec<_>>()
+            .join("\n");
         let want = "v_readfirstlane_b32 s7, v6\ns_ff1_i32_b32 s8, s7\ns_lshl_b32 s9, 1, s8\n\
                     v_and_b32 v3, s9, v1\nv_cmp_ne_u32 vcc_lo, 0, v3\ns_and_saveexec_b32 s10, vcc_lo\ns_cbranch_execz";
         assert!(text.contains(want), "{text}");
