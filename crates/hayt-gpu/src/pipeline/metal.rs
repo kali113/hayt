@@ -96,7 +96,9 @@ pub(crate) struct MetalPipeline {
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
     /// Emit a compute memory barrier immediately after dispatching this pipeline
-    /// (`HAYT_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
+    /// (`HAYT_METAL_BARRIER_AFTER_PIPES=<hash,...>`; the run configuration
+    /// names the exposure histogram's clear and `CS_DistanceWindowEmissivesCulling`,
+    /// whose visibility list and draw arguments the title leaves unordered).
     pub(crate) barrier_after: bool,
     /// `HAYT_HAIR_BLUR`: how much of what it draws counts ([`crate::metal::hair_blur::share`]).
     #[cfg_attr(not(windows), allow(dead_code))]

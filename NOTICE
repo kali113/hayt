@@ -93,6 +93,12 @@ Adapted code
   (https://github.com/clemthohere/NEAT-Xbox-compatibility-layer, commit
   0a8b11c, GPL-3.0-or-later) by way of tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-core/src/run_config.rs: the barrier after the culling of distant
+  lit windows, adapted from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which has it
+  from clancy-larp by ka1qux (https://github.com/ka1qux/clancy-larp, commit
+  af36e19) and that from larp (https://git.larpcity.xyz/larpcity/larp),
+  GPL-3.0-or-later, changed for Hayt's list of programs.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
