@@ -21,8 +21,14 @@
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 #![cfg_attr(not(windows), allow(dead_code))]
 
-/// At most so many submissions' are kept until they can be brought again: then the oldest is given up.
-const MOST: usize = 64;
+/// At most so many submissions' are kept until they can be brought again: then the oldest is given up. A second's worth and
+/// more, as `queue::bring_again` may wait and then rest for half a second in all while they keep coming.
+const MOST: usize = 256;
+
+/// How long what an ended submission brought is held although no error is known of. A submission counts as ended with the
+/// event behind it (`wait_mtl4` in `mtl4-cmd-state.h`), while Metal tells of its error in a handler of its own, which may run
+/// a little later: the submission that was lost is as a rule told of as well ended.
+const TOLD_WITHIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What was brought again so often and lost each time is given up. Where macOS runs nothing more of the queue, it is lost each time
 /// until the bridge begins a new one (`mtl4-queue-recovery.h`).
@@ -92,6 +98,31 @@ impl<T> Kept<T> {
     /// How many submissions' were given up so far.
     pub(super) fn given_up(&self) -> u64 {
         self.given_up
+    }
+}
+
+/// What submissions that ended well as far as is known brought, the oldest first, while an error may still be told of.
+pub(super) struct Recent<T>(std::collections::VecDeque<(std::time::Instant, T)>);
+
+impl<T> Recent<T> {
+    pub(super) const fn new() -> Self {
+        Self(std::collections::VecDeque::new())
+    }
+
+    /// One more ended at `now`.
+    pub(super) fn push(&mut self, now: std::time::Instant, job: T) {
+        self.0.push_back((now, job));
+    }
+
+    /// The next one, in order, of which no error can come any more at `now`.
+    pub(super) fn settled(&mut self, now: std::time::Instant) -> Option<T> {
+        let &(ended, _) = self.0.front()?;
+        (now.saturating_duration_since(ended) >= TOLD_WITHIN).then(|| self.0.pop_front())?.map(|(_, job)| job)
+    }
+
+    /// An error was counted: it may be any of these', so all of them, in order.
+    pub(super) fn doubtful(&mut self) -> Vec<T> {
+        self.0.drain(..).map(|(_, job)| job).collect()
     }
 }
 
@@ -266,6 +297,22 @@ mod tests {
         kept.lost_empty();
         assert!(kept.take().is_none());
         assert_eq!(kept.ended(false, 0, 6), Some(6));
+    }
+
+    /// The error of a submission is counted after it was told of as ended: it and those behind it are still there.
+    #[test]
+    fn an_error_told_of_late_finds_what_was_lost() {
+        let start = std::time::Instant::now();
+        let mut recent = Recent::new();
+        assert_eq!(recent.settled(start), None);
+        for (n, job) in ["a", "b", "c"].into_iter().enumerate() {
+            recent.push(start + TOLD_WITHIN * n as u32, job);
+        }
+        assert_eq!(recent.settled(start), None);
+        assert_eq!(recent.settled(start + TOLD_WITHIN), Some("a"));
+        assert_eq!(recent.settled(start + TOLD_WITHIN), None);
+        assert_eq!(recent.doubtful(), ["b", "c"]);
+        assert_eq!(recent.settled(start + TOLD_WITHIN * 9), None);
     }
 
     #[test]

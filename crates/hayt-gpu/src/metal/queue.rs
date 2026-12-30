@@ -983,35 +983,68 @@ struct Again {
     kept: super::once::Kept<Vec<super::texture::Staging>>,
     /// The title's textures uploaded by what may be lost.
     fed: Vec<std::sync::Weak<super::texture::MetalTexture>>,
+    /// Those that ended well as far as is known, while their errors may still be told of.
+    recent: super::once::Recent<Brought>,
 }
 
-static AGAIN: Mutex<Again> =
-    Mutex::new(Again { errors: 0, open: false, kept: super::once::Kept::new(), fed: Vec::new() });
+/// What one submission alone brought to the card, how often that was brought again already, and the title's textures it uploaded.
+struct Brought {
+    once: Vec<super::texture::Staging>,
+    tries: u32,
+    fed: Vec<std::sync::Weak<super::texture::MetalTexture>>,
+}
+
+impl Again {
+    /// `b` may be lost: kept. What comes back is given up.
+    fn doubt(&mut self, b: Brought) -> Vec<super::texture::Staging> {
+        self.fed.extend(b.fed);
+        if b.once.is_empty() {
+            self.kept.lost_empty();
+            return Vec::new();
+        }
+        self.kept.ended(true, b.tries, b.once).unwrap_or_default()
+    }
+}
+
+static AGAIN: Mutex<Again> = Mutex::new(Again {
+    errors: 0,
+    open: false,
+    kept: super::once::Kept::new(),
+    fed: Vec::new(),
+    recent: super::once::Recent::new(),
+});
 /// [`Again::open`], looked at before every submission.
 static AGAIN_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Submission `owed` has ended, with `errors` counted so far: what only it brings to the card is kept while it may be lost.
 /// Told of all submissions in their order, under the completion lock.
 fn once_ended(owed: &mut Owed, errors: u64) {
+    let fed = owed.segments.iter().flat_map(|(s, _)| s.fed()).chain(owed.staging.iter().flat_map(super::texture::Staging::fed));
+    let fed: Vec<_> = fed.cloned().collect();
+    let (once, mut rest): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut owed.staging).into_iter().partition(|s| !s.kept().is_empty());
+    let brought = Brought { once, tries: owed.tries, fed };
     let mut again = AGAIN.lock().unwrap_or_else(|e| e.into_inner());
     if errors != again.errors {
         again.errors = errors;
         again.open = true;
         AGAIN_OPEN.store(true, Ordering::Release);
+        for b in again.recent.doubtful() {
+            rest.extend(again.doubt(b));
+        }
     }
-    if !again.open {
-        return;
-    }
-    let fed = owed.segments.iter().flat_map(|(s, _)| s.fed()).chain(owed.staging.iter().flat_map(super::texture::Staging::fed));
-    again.fed.extend(fed.cloned());
-    let (once, mut rest): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut owed.staging).into_iter().partition(|s| !s.kept().is_empty());
-    if once.is_empty() {
-        again.kept.lost_empty();
+    if again.open {
+        rest.extend(again.doubt(brought));
     } else {
-        rest.extend(again.kept.ended(true, owed.tries, once).into_iter().flatten());
+        let now = std::time::Instant::now();
+        if !brought.once.is_empty() || !brought.fed.is_empty() {
+            again.recent.push(now, brought);
+        }
+        while let Some(b) = again.recent.settled(now) {
+            rest.extend(b.once);
+        }
     }
-    // (What is given up goes with `owed`, outside the locks.)
+    // (What is not needed any more goes with `owed`, outside the locks.)
     owed.staging = rest;
 }
 
