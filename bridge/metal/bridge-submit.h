@@ -908,10 +908,10 @@ static NTSTATUS submit(void *p)
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
                     && mfx_temporal_allowed()) {
                     // Use explicit title exposure when supplied without AUTO_EXPOSURE;
-                    // otherwise default to a 1x1 unit R16Float exposure (autoExposureEnabled=NO)
+                    // otherwise a 1x1 R16Float exposure with a fixed number (mfx_exposure; autoExposureEnabled=NO)
                     // because MetalFX auto-exposure blacks out frames containing any +Inf texel.
                     int title_wants_auto = ((uflags & 0x20ull) != 0) || !exp_tex;
-                    id<MTLTexture> unit_exp = (!env_auto_exp && title_wants_auto) ? ensure_mfx_unit_exp() : nil;
+                    id<MTLTexture> unit_exp = (!env_auto_exp && title_wants_auto) ? ensure_mfx_unit_exp((uflags & 0x20ull) != 0) : nil;
                     int auto_exp = title_wants_auto && (env_auto_exp || !unit_exp);
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;

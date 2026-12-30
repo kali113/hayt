@@ -180,6 +180,12 @@ Adapted code
   section 7 b):
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
+- In bridge/metal/bridge-pipelines.h: mfx_exposure, the exposure told to
+  MetalFX's temporal scaler, adapted from HybridMac (GPL-3.0-or-later,
+  commit 00f14fa), Copyright (C) 2026 bobaknabe, and changed for Hayt. Under
+  that project's additional term (GPL version 3, section 7 b):
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

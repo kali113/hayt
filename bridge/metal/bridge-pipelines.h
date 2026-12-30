@@ -1340,7 +1340,7 @@ static id<MTLTexture> mfx_out;
 static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
-static id<MTLTexture> mfx_unit_exp;
+static id<MTLTexture> mfx_unit_exp[2]; // [the title has the exposure found]
 #include "mfx-calm.h"
 static id<MTLTexture> mfx_clamp_tex;
 static u64 mfx_clamp_w, mfx_clamp_h, mfx_clamp_fmt, mfx_clamp_usage;
@@ -1609,24 +1609,44 @@ static id<MTLTexture> ensure_mfx_exp(void)
     return mfx_exp;
 }
 
-// A 1x1 R16Float exposure texture holding 1.0h. MetalFX's autoExposureEnabled
-// writes an all-zero black frame whenever the HDR color input contains any
-// +Inf texel; passing a constant 1.0 exposure texture avoids that blackout.
-static id<MTLTexture> ensure_mfx_unit_exp(void)
+// The exposure MetalFX's temporal scaler is told where the title gives none. The scaler weighs bright against dark by it.
+// `found`: the title has the upscaler find the exposure (FidelityFX flag 0x20), so its light is as the scene has it, by day
+// far above one. Told 1 there, a wall in the sun is taken for glare and loses light; 0.05 fits such light. Without the flag
+// the title says that 1 is right. HAYT_METALFX_EXPOSURE=<0.01..100>: that number for both (1 is the old picture).
+static float mfx_exposure(int found)
 {
-    if (mfx_unit_exp) return mfx_unit_exp;
+    static float asked = -1.0f; // 0: nothing asked
+    if (asked < 0.0f) {
+        const char *e = getenv("HAYT_METALFX_EXPOSURE");
+        char *end = NULL;
+        asked = e && e[0] ? strtof(e, &end) : 0.0f;
+        if (e && e[0] && (end == e || *end || !(asked >= 0.01f && asked <= 100.0f))) {
+            fprintf(stderr, "hayt_metal: HAYT_METALFX_EXPOSURE is no number from 0.01 to 100 and does nothing\n");
+            asked = 0.0f;
+        } else if (asked > 0.0f) {
+            fprintf(stderr, "hayt_metal: HAYT_METALFX_EXPOSURE: the temporal scaler is told an exposure of %g\n", (double)asked);
+        }
+    }
+    return asked > 0.0f ? asked : found ? 0.05f : 1.0f;
+}
+
+// That number as a 1x1 R16Float texture. MetalFX's autoExposureEnabled writes an all-zero black frame whenever the HDR color
+// input contains any +Inf texel; a texture with a fixed number avoids that blackout.
+static id<MTLTexture> ensure_mfx_unit_exp(int found)
+{
+    if (mfx_unit_exp[found]) return mfx_unit_exp[found];
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
                                                                                  width:1 height:1 mipmapped:NO];
     d.storageMode = MTLStorageModeShared;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     d.usage = MTLTextureUsageShaderRead;
-    mfx_unit_exp = [device newTextureWithDescriptor:d];
-    if (mfx_unit_exp) {
-        uint16_t one = 0x3c00u; // 1.0 in IEEE-754 binary16
-        [mfx_unit_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
-        make_resident(mfx_unit_exp);
+    mfx_unit_exp[found] = [device newTextureWithDescriptor:d];
+    if (mfx_unit_exp[found]) {
+        __fp16 value = (__fp16)mfx_exposure(found);
+        [mfx_unit_exp[found] replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&value bytesPerRow:2];
+        make_resident(mfx_unit_exp[found]);
     }
-    return mfx_unit_exp;
+    return mfx_unit_exp[found];
 }
 
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels; };
