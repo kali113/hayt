@@ -1,6 +1,6 @@
 //! Full-resolution ray-traced reflection shader patches (`HAYT_FULL_REFLECTIONS`).
 //!
-//! When the title quality table enables full-resolution reflection tracing, five
+//! When the title quality table enables full-resolution reflection tracing, eight
 //! compute programs require bounds/tile adjustments so they stay exact at both half
 //! and full render resolution (temporal resolves expand LDS cache from 8x8 to 16x12,
 //! spatial filters write 1x1 texels and loop over four 8x8 subtiles, and water resolve
@@ -195,6 +195,172 @@ const ALPHA_RESOLVE: Program = Program {
     ],
 };
 
+/// CS_TemporalResolve1_Opaque_FrameStatistics: the first resolve's builds fill and read the same cache as the second's,
+/// so each needs it as wide. The register with the fill's index is written anew after the loop, before it is read.
+const OPAQUE_STATS_RESOLVE_1: Program = Program {
+    hash: "0ffd3b911e35e7d0",
+    len: 8512,
+    fnv: 0x7e3c_ed6b_269c_dc97,
+    lds_bytes: Some(4608),
+    edits: &[
+        e(0x230, 0x238, &[
+            0x3616_028F, // v_and_b32 v11, 15, v1 (7): x
+            0x2C18_0284, // v_lshrrev_b32 v12, 4, v1 (3): y
+        ]),
+        e(0x330, 0x338, &[
+            0xD746_000B, // v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
+            0x0431_090B,
+        ]),
+        e(0x400, 0x410, &[
+            0xD834_0D04, // ds_write_b32 v19, v12 offset:3332 (offset:4): the position
+            0x0000_0C13,
+            0x7DA6_02FF, // v_cmpx_le_u32 exec, 128, v1 (v_cmpx_gt_u32 exec, 0xffffffc0, v1)
+            0x0000_0080,
+        ]),
+        e(0x5a0, 0x5a8, &[
+            0xD746_0001, // v_lshl_add_u32 v1, v12, 4, v13 (3): the pixel's own entry
+            0x0435_090C,
+        ]),
+        e(0x710, 0x718, &[
+            0xD747_0019, // v_add_lshl_u32 v25, s7, v12, 4 (3): the entries of column x + s7
+            0x0212_1807,
+        ]),
+        e(0x770, 0x778, &[
+            0xD8D8_0D04, // ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ]),
+        e(0x840, 0x848, &[
+            0xD8D8_0D04, // ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ]),
+        e(0x910, 0x918, &[
+            0xD8D8_0D04, // ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ]),
+        e(0x9e0, 0x9e8, &[
+            0xD8D8_0D04, // ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ]),
+        e(0xab0, 0xab8, &[
+            0xD8D8_0D04, // ds_read_b32 v32, v32 offset:3332 (offset:4)
+            0x2000_0020,
+        ]),
+    ],
+};
+
+/// CS_TemporalResolve1_Opaque: the same without the statistics' word, so its colours start four bytes earlier.
+const OPAQUE_RESOLVE_1: Program = Program {
+    hash: "6547aeeef562cc81",
+    len: 7168,
+    fnv: 0x1b47_fc62_14f0_1eab,
+    lds_bytes: Some(4608),
+    edits: &[
+        e(0x220, 0x228, &[
+            0x3616_108F, // v_and_b32 v11, 15, v8 (7): x
+            0x2C18_1084, // v_lshrrev_b32 v12, 4, v8 (3): y
+        ]),
+        e(0x320, 0x328, &[
+            0xD746_000B, // v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
+            0x0431_090B,
+        ]),
+        e(0x3f0, 0x400, &[
+            0xD834_0D04, // ds_write_b32 v19, v12 offset:3332 (offset:0): the position
+            0x0000_0C13,
+            0x7DA6_10FF, // v_cmpx_le_u32 exec, 128, v8 (v_cmpx_gt_u32 exec, 0xffffffc0, v8)
+            0x0000_0080,
+        ]),
+        e(0x594, 0x59c, &[
+            0xD746_0008, // v_lshl_add_u32 v8, v6, 4, v7 (3): the pixel's own entry
+            0x041D_0906,
+        ]),
+        e(0x700, 0x708, &[
+            0xD747_001D, // v_add_lshl_u32 v29, s7, v6, 4 (3): the entries of column x + s7
+            0x0212_0C07,
+        ]),
+        e(0x760, 0x768, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0x830, 0x838, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0x900, 0x908, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0x9d0, 0x9d8, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0xaa0, 0xaa8, &[
+            0xD8D8_0D04, // ds_read_b32 v32, v32 offset:3332 (offset:0)
+            0x2000_0020,
+        ]),
+    ],
+};
+
+/// CS_TemporalResolve1_Water: as the opaque one, its loop over three columns taken two at a time. The water keeps the
+/// half size (the title draws no water reflections at the full one), and the wider cache is exact there as well.
+const WATER_RESOLVE_1: Program = Program {
+    hash: "cdaa46da629ca631",
+    len: 6272,
+    fnv: 0x9182_a516_b505_e2ab,
+    lds_bytes: Some(4608),
+    edits: &[
+        e(0x210, 0x218, &[
+            0x3618_128F, // v_and_b32 v12, 15, v9 (7): x
+            0x2C1A_1284, // v_lshrrev_b32 v13, 4, v9 (3): y
+        ]),
+        e(0x2b4, 0x2bc, &[
+            0xD746_000C, // v_lshl_add_u32 v12, v12, 4, v13 (3): the entry written
+            0x0435_090C,
+        ]),
+        e(0x388, 0x398, &[
+            0xD834_0D04, // ds_write_b32 v19, v13 offset:3332 (offset:0): the position
+            0x0000_0D13,
+            0x7DA6_12FF, // v_cmpx_le_u32 exec, 128, v9 (v_cmpx_gt_u32 exec, 0xffffffc0, v9)
+            0x0000_0080,
+        ]),
+        e(0x688, 0x690, &[
+            0xD746_0006, // v_lshl_add_u32 v6, v8, 4, v9 (3): the pixel's own entry
+            0x0425_0908,
+        ]),
+        e(0x838, 0x840, &[
+            0xD747_001D, // v_add_lshl_u32 v29, s7, v8, 4 (3): the entries of column x + s7
+            0x0212_1007,
+        ]),
+        e(0x8a0, 0x8a8, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0x978, 0x980, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0xa50, 0xa58, &[
+            0xD8D8_0D04, // ds_read_b32 v32, v32 offset:3332 (offset:0)
+            0x2000_0020,
+        ]),
+        e(0xad0, 0xad8, &[
+            0xD747_001D, // v_add_lshl_u32 v29, s7, v8, 4 (3): the same for the loop's second column
+            0x0212_1007,
+        ]),
+        e(0xb38, 0xb40, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0xc10, 0xc18, &[
+            0xD8D8_0D04, // ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ]),
+        e(0xce8, 0xcf0, &[
+            0xD8D8_0D04, // ds_read_b32 v32, v32 offset:3332 (offset:0)
+            0x2000_0020,
+        ]),
+    ],
+};
+
 /// SpatialFilter_Std. `s6` is 1 at half size and 2 at full, so `s90` is the shift of the four stores' places, (0, 1),
 /// (1, 1), (1, 0) and (0, 0) of the texel. For the passes: `s91` the pass, `s92` the group's number, `s93` how many,
 /// `s[94:95]` EXEC at the start, `s96` the title's `s4`; the title's code names none of them.
@@ -323,14 +489,23 @@ const FILTER: Program = Program {
     ],
 };
 
-const PROGRAMS: [&Program; 5] = [&WATER_RESOLVE, &OPAQUE_RESOLVE, &ALPHA_RESOLVE, &FILTER_STD, &FILTER];
+const PROGRAMS: [&Program; 8] = [
+    &WATER_RESOLVE,
+    &OPAQUE_RESOLVE,
+    &ALPHA_RESOLVE,
+    &OPAQUE_STATS_RESOLVE_1,
+    &OPAQUE_RESOLVE_1,
+    &WATER_RESOLVE_1,
+    &FILTER_STD,
+    &FILTER,
+];
 
 thread_local! {
     /// Whether this thread's translations are for reflections at full size.
     static ON: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f` with the five programs made for either size (`on`) or left as they are; the setting before is put back
+/// Runs `f` with the eight programs made for either size (`on`) or left as they are; the setting before is put back
 /// when `f` returns or unwinds.
 pub fn with_full_reflections<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
@@ -343,7 +518,7 @@ pub fn with_full_reflections<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether the program whose container has the BLAKE3 `hash` (its first 16 hex digits) is one of the five: the shader
+/// Whether the program whose container has the BLAKE3 `hash` (its first 16 hex digits) is one of the eight: the shader
 /// cache keys its translation apart.
 pub fn full_reflections_for(hash: &str) -> bool {
     PROGRAMS.iter().any(|p| p.hash == hash)
@@ -353,7 +528,7 @@ fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// Changes `native`, in its console code before anything reads it, if it is one of the five and
+/// Changes `native`, in its console code before anything reads it, if it is one of the eight and
 /// [`with_full_reflections`] asks. After [`super::water::apply`], which knows the water's resolve by its stored code.
 pub(super) fn apply(native: &mut NativeProgram) {
     if !ON.get() || !PROGRAMS.iter().any(|p| p.len == native.code.len()) {

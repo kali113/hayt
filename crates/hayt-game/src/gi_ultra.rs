@@ -3,6 +3,10 @@
 //! Covered by `NOTICE` for earlier GPL-3.0-or-later sources.
 //! Each frame reset computes reciprocals of the three range lengths; the
 //! unused Ultra preset ships with three zero denominators.
+//!
+//! The same table says at which quality levels reflections are traced at half the render size, by three switches:
+//! opaque surfaces, see-through ones, water. At the full size the title draws no water reflections at all, so the
+//! water keeps the half size at every level, also with full-resolution reflections and on Ultra.
 
 pub(super) const TABLE: usize = 0x06b4_d760;
 const ROW: usize = 0x100;
@@ -42,8 +46,13 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
 const HALF_SIZE: usize = 0x20;
 const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const FULL: [u8; 12] = [0; 12];
+/// Opaque and see-through surfaces at the full size, the water at half. At the full size open water is flat and dark,
+/// with its resolve program changed for that size or not. Seen by an earlier project (see NOTICE) on Apple family 10
+/// only; the table is the title's own and the same on every family, so the change is not gated to one.
+const FULL_BUT_WATER: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
 
-/// Clears the half-resolution reflection switches on the three lower quality rows when all four rows match shipped data.
+/// Clears the half-resolution reflection switches, but for the water's, on the three lower quality rows when all four
+/// rows match shipped data.
 pub(super) fn full_size(table: &mut [u8]) -> bool {
     let at = |row: usize| row * ROW + HALF_SIZE..row * ROW + HALF_SIZE + HALF.len();
     let ranges = |row: usize| {
@@ -60,7 +69,18 @@ pub(super) fn full_size(table: &mut [u8]) -> bool {
     {
         return false;
     }
-    (0..3).for_each(|row| table[at(row)].copy_from_slice(&FULL));
+    (0..3).for_each(|row| table[at(row)].copy_from_slice(&FULL_BUT_WATER));
+    true
+}
+
+/// Gives Ultra's water, which ships at the full size and so without reflections, the size of the other levels. Nothing
+/// unless Ultra's three switches are as shipped.
+pub(super) fn ultra_water(table: &mut [u8]) -> bool {
+    let at = 3 * ROW + HALF_SIZE..3 * ROW + HALF_SIZE + FULL.len();
+    if table.len() != SIZE || table[at.clone()] != FULL {
+        return false;
+    }
+    table[at].copy_from_slice(&FULL_BUT_WATER);
     true
 }
 
@@ -96,7 +116,7 @@ pub(super) fn grow_rt_heap(span: &mut [u8]) -> Option<(u64, u64)> {
 }
 
 /// Repairs the three zero-length Ultra GI ranges in the mapped image at `base`
-/// before any title thread runs, optionally enables full-resolution reflection
+/// before any title thread runs, brings Ultra's water reflections back, optionally enables full-resolution reflection
 /// tracing when `full_reflections` is true, and optionally raises the Series X
 /// render-target heap when `grow_pro_heap` is true.
 #[cfg(windows)]
@@ -132,7 +152,7 @@ pub fn install(base: usize, size_of_image: usize, full_reflections: bool, grow_p
         if !full_size(&mut copy) {
             tracing::warn!("gi_ultra: reflection quality table did not match expected layout; leaving resolution unchanged");
         } else if hayt_loader::patch_code(base as u64, TABLE as u32, &orig, &copy) {
-            tracing::info!("gi_ultra: reflections configured for full render resolution (HAYT_FULL_REFLECTIONS=1)");
+            tracing::info!("gi_ultra: reflections configured for full render resolution, the water's at half (HAYT_FULL_REFLECTIONS=1)");
         } else {
             tracing::warn!("gi_ultra: could not patch reflection quality table");
         }
@@ -144,8 +164,9 @@ pub fn install(base: usize, size_of_image: usize, full_reflections: bool, grow_p
     if !repair(&mut copy) {
         return;
     }
+    let water = ultra_water(&mut copy);
     if hayt_loader::patch_code(base as u64, TABLE as u32, &orig, &copy) {
-        tracing::info!("gi_ultra: repaired three zero-length Ultra GI ranges at title+{TABLE:#x}");
+        tracing::info!(water, "gi_ultra: repaired three zero-length Ultra GI ranges at title+{TABLE:#x}");
     } else {
         tracing::warn!("gi_ultra: could not patch Ultra GI table");
     }
@@ -202,8 +223,9 @@ mod tests {
         let shipped = table;
         assert!(full_size(&mut table));
         for (at, (a, b)) in shipped.iter().zip(&table).enumerate() {
+            // The third switch, the water's, stays.
             let switch =
-                at / ROW < 3 && (HALF_SIZE..HALF_SIZE + 12).contains(&(at % ROW));
+                at / ROW < 3 && (HALF_SIZE..HALF_SIZE + 8).contains(&(at % ROW));
             assert_eq!(*b, if switch { 0 } else { *a }, "{at:#x}");
         }
         assert!(!full_size(&mut table));
@@ -211,6 +233,28 @@ mod tests {
         let mut other = shipped;
         assert!(repair(&mut other) && full_size(&mut other));
         assert_eq!(other, table);
+    }
+
+    #[test]
+    fn ultra_water_gets_the_size_of_the_other_levels() {
+        let mut table = fixture();
+        assert!(!ultra_water(&mut table), "not the shipped switches");
+        assert_eq!(table, fixture());
+        for row in 0..4 {
+            table[row * ROW + HALF_SIZE..][..12].copy_from_slice(if row < 3 { &HALF } else { &FULL });
+        }
+        let shipped = table;
+        assert!(!ultra_water(&mut table[..SIZE - 1]));
+        assert!(ultra_water(&mut table));
+        let changed: Vec<_> = (0..SIZE).filter(|&at| table[at] != shipped[at]).collect();
+        assert_eq!((changed, table[3 * ROW + HALF_SIZE + 8]), (vec![3 * ROW + HALF_SIZE + 8], 1));
+        assert!(!ultra_water(&mut table), "once");
+        // As `install` runs them: full size, then the ranges, then Ultra's water. Every level's water is at half size.
+        let mut table = shipped;
+        assert!(full_size(&mut table) && repair(&mut table) && ultra_water(&mut table));
+        for row in 0..4 {
+            assert_eq!(table[row * ROW + HALF_SIZE..][..12], FULL_BUT_WATER, "row {row}");
+        }
     }
 
     #[test]

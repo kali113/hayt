@@ -33,6 +33,8 @@ mod mods;
 mod mips;
 #[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod picture_fixes;
 mod probe_spacing;
 mod replay;
 mod run;

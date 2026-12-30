@@ -787,7 +787,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BUFFER_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SERIAL_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "pipeline", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_BARRIER_AFTER_PIPES", category: SettingCategory::EngineBaseline, default_value: "d511f57ab09c0a90", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_BARRIER_AFTER_PIPES", category: SettingCategory::EngineBaseline, default_value: "d511f57ab09c0a90,a1f6cdf8874960a9", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BARRIER_FILTER", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SCOPED_BARRIERS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DEPTH_TWIN_GROUPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -3483,6 +3483,23 @@ mod tests {
         env.insert("HAYT_METAL_SERIAL_COMPUTE".to_owned(), "0".to_owned());
         let r = resolve(&ResolveInput { host: HostCaps::default(), explicit_env: env, ..Default::default() });
         assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "0");
+    }
+
+    /// The exposure histogram's clear and the distant lit windows' culling
+    /// are each followed by a barrier unless the list is given.
+    #[test]
+    fn barrier_after_pipes_defaults_to_the_two_known_programs() {
+        for gpu_family in [7u32, 8, 9, 10] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps { gpu_family, ..HostCaps::default() },
+                ..Default::default()
+            });
+            assert_eq!(
+                r.get("HAYT_METAL_BARRIER_AFTER_PIPES"),
+                "d511f57ab09c0a90,a1f6cdf8874960a9",
+                "family {gpu_family}"
+            );
+        }
     }
 
     #[test]

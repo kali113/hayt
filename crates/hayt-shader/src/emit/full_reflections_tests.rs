@@ -1,4 +1,4 @@
-//! The five programs' changes, without the programs: that they fit, what they compute at either size, and that a
+//! The eight programs' changes, without the programs: that they fit, what they compute at either size, and that a
 //! program of the filters' new shape is translated.
 
 use std::collections::HashMap;
@@ -73,7 +73,7 @@ fn flows(word: u32) -> bool {
     matches!(word >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85 | 0xBF87)
 }
 
-/// `words` in SP3 syntax (all five are programs of 64-lane waves), an instruction of two words on one line and a
+/// `words` in SP3 syntax (all eight are programs of 64-lane waves), an instruction of two words on one line and a
 /// branch as `s_nop`.
 fn text(words: &[u32]) -> Vec<String> {
     let mut bytes: Vec<u8> = words.iter().map(|&w| if flows(w) { S_NOP } else { w }).flat_map(|w| w.to_le_bytes()).collect();
@@ -164,7 +164,7 @@ fn every_change_fits_its_place_and_only_known_ones_are_padded() {
 }
 
 #[test]
-fn only_the_five_change_and_only_when_asked() {
+fn only_the_eight_change_and_only_when_asked() {
     assert!(!ON.get() && with_full_reflections(true, || ON.get()) && !ON.get());
     assert!(full_reflections_for("ff6fdf23ce0b9048") && !full_reflections_for("34fb51b8a0312e82"));
     for p in PROGRAMS {
@@ -194,6 +194,9 @@ fn the_cache_holds_what_a_group_reads_at_either_size() {
     for (p, index, x, y, entry_at, own_at, own) in [
         (&OPAQUE_RESOLVE, "v7", "v11", "v12", 0x3a8, 0x668, ("v12", "v11", "v6")),
         (&ALPHA_RESOLVE, "v6", "v14", "v15", 0x39c, 0x8c8, ("v7", "v8", "v9")),
+        (&OPAQUE_STATS_RESOLVE_1, "v1", "v11", "v12", 0x330, 0x5a0, ("v12", "v13", "v1")),
+        (&OPAQUE_RESOLVE_1, "v8", "v11", "v12", 0x320, 0x594, ("v6", "v7", "v8")),
+        (&WATER_RESOLVE_1, "v9", "v12", "v13", 0x2b4, 0x688, ("v8", "v9", "v6")),
     ] {
         let mut held = HashMap::new();
         for thread in 0..64u32 {
@@ -228,11 +231,19 @@ fn the_cache_holds_what_a_group_reads_at_either_size() {
             .filter(|l| l.starts_with("ds_"))
             .map(|l| l.rsplit("offset:").next().unwrap().parse().unwrap())
             .collect();
-        assert_eq!(offsets, [3332; 6], "{}: a position's store and its five reads", p.hash);
+        // The water's loop of two columns a pass reads three positions in each.
+        let reads = if p.hash == WATER_RESOLVE_1.hash { 6 } else { 5 };
+        assert_eq!(offsets, vec![3332; 1 + reads], "{}: a position's store and its reads", p.hash);
         assert!(260 + 12 * 256 <= 3332 && 3332 + 4 * 256 <= p.lds_bytes.unwrap());
     }
     // Every other shift that makes an entry of an x is by four as well.
-    for (p, count) in [(&OPAQUE_RESOLVE, 3), (&ALPHA_RESOLVE, 9)] {
+    for (p, count) in [
+        (&OPAQUE_RESOLVE, 3),
+        (&ALPHA_RESOLVE, 9),
+        (&OPAQUE_STATS_RESOLVE_1, 3),
+        (&OPAQUE_RESOLVE_1, 3),
+        (&WATER_RESOLVE_1, 4),
+    ] {
         let shifts: Vec<String> = p.edits[1..].iter().flat_map(|e| text(e.words)).filter(|l| l.contains("lsh")).collect();
         assert_eq!(shifts.len(), count);
         assert!(shifts.iter().all(|l| l.split(", ").any(|o| o == "4")), "{shifts:?}");
