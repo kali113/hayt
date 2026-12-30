@@ -173,6 +173,9 @@ pub struct HostCaps {
     pub runtime: WineRuntime,
     /// Whether an external FSR 4 runtime is installed.
     pub fsr4_installed: bool,
+    /// Whether AMD Redstone frame generation is installed.
+    #[serde(default)]
+    pub redstone_installed: bool,
     /// Physical form factor (laptop vs desktop), when detectable.
     #[serde(default)]
     pub form_factor: FormFactor,
@@ -189,6 +192,7 @@ impl Default for HostCaps {
             macos_major: 27,
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: false,
+            redstone_installed: false,
             form_factor: FormFactor::Unknown,
             fanless: false,
         }
@@ -219,6 +223,7 @@ impl HostCaps {
             }
         };
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
+        let redstone_installed = detect_redstone_installed();
         let form_factor = detect_form_factor();
         let fanless = detect_fanless();
         Self {
@@ -227,6 +232,7 @@ impl HostCaps {
             macos_major,
             runtime,
             fsr4_installed,
+            redstone_installed,
             form_factor,
             fanless,
         }
@@ -263,6 +269,9 @@ impl HostCaps {
                 "fsr4" => {
                     out.fsr4_installed = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
+                "redstone" => {
+                    out.redstone_installed = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
                 "form" | "form_factor" => {
                     out.form_factor = FormFactor::parse(v)?;
                 }
@@ -294,6 +303,9 @@ impl HostCaps {
             self.runtime.as_str(),
             if self.fsr4_installed { 1 } else { 0 },
         );
+        if self.redstone_installed {
+            out.push_str(",redstone=1");
+        }
         if self.form_factor != FormFactor::Unknown {
             out.push_str(&format!(",form={}", self.form_factor.as_str()));
         }
@@ -565,29 +577,41 @@ fn wine_has_crossarch(wine_dir: &Path) -> bool {
         && wine_dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
 }
 
+fn is_fsr4_v53_dir(dir: &Path) -> bool {
+    dir.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").is_file()
+        && dir.join("build/fsr412_native_1080").is_dir()
+        && dir.file_name().and_then(|s| s.to_str()) != Some("fsr4-native-macos-v4.7")
+}
+
 fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
     if let Ok(root) = std::env::var("HAYT_FSR4_ROOT")
         && !root.trim().is_empty()
     {
-        return Path::new(root.trim()).is_dir();
+        return is_fsr4_v53_dir(Path::new(root.trim()));
     }
     let noted = repo_root.join("target/metal-arm64-fsr4/fsr4-root");
     if let Ok(text) = std::fs::read_to_string(noted)
         && let Some(line) = text.lines().next()
         && !line.trim().is_empty()
-        && Path::new(line.trim()).is_dir()
+        && is_fsr4_v53_dir(Path::new(line.trim()))
     {
         return true;
     }
     if let Ok(home) = std::env::var("HOME") {
-        let base = Path::new(&home).join("Library/Application Support");
-        if base.join("Hayt/fsr4-native-macos-v4.7").is_dir()
-            || base.join("fsr4-native-macos").is_dir()
-        {
+        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if is_fsr4_v53_dir(&v53) {
             return true;
         }
     }
     false
+}
+
+fn detect_redstone_installed() -> bool {
+    std::env::var("HOME").ok().is_some_and(|home| {
+        Path::new(&home)
+            .join("Library/Application Support/Hayt/redstone/plan.json")
+            .is_file()
+    })
 }
 
 /// Declarative TOML profile loaded from `profiles/<name>.toml`.
@@ -717,7 +741,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AGX_FAST_VALU", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FSR4_KERNELS", category: SettingCategory::HardwarePolicy, default_value: "hayt", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "auto", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
@@ -1876,6 +1900,26 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
+    // Default to FSR 4 v5.3 Lite on Apple 9+ (M3/M4/M5) when v5.3 is installed and
+    // temporal upscaling is selected (M1/M2 keep MetalFX temporal default unless opted in).
+    let fidelityfx_temporal = entries
+        .get("HAYT_FIDELITYFX_METALFX")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("temporal"));
+    let fsr4_unset = entries.get("HAYT_FSR4").is_none_or(|e| {
+        matches!(
+            e.source,
+            ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)
+        )
+    });
+    if h.gpu_family >= 9 && h.fsr4_installed && fidelityfx_temporal && fsr4_unset {
+        set(
+            &mut entries,
+            "HAYT_FSR4",
+            "1",
+            ValueSource::HardwarePolicy("apple9+-fsr4-default"),
+        );
+    }
+
     // Derive keymap -> one-pad merge
     let keymap = entries
         .get("HAYT_KEYMAP")
@@ -2012,6 +2056,28 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             "HAYT_FULL_REFLECTIONS",
             "1",
             ValueSource::HardwarePolicy("pro-look-full-reflections"),
+        );
+    }
+
+    // Default to AMD Redstone on Apple 9+ (M3/M4/M5) when installed and FG is enabled by
+    // default or profile (falls back to MetalFX at runtime on unsupported sizes; M1/M2 keep MetalFX).
+    if h.gpu_family >= 9
+        && h.redstone_installed
+        && entries.get("HAYT_METALFX_FG").is_some_and(|e| {
+            e.value.trim() == "1"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_METALFX_FG",
+            "redstone",
+            ValueSource::HardwarePolicy("apple9+-redstone-default"),
         );
     }
 
@@ -2218,6 +2284,7 @@ mod tests {
                                 macos_major,
                                 runtime,
                                 fsr4_installed: false,
+                                redstone_installed: false,
                                 form_factor: FormFactor::Unknown,
                                 fanless: false,
                             },
@@ -2255,6 +2322,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "1");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "hayt");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SETTLE"), "1");
+                            assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "auto");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
@@ -2392,6 +2460,7 @@ mod tests {
             macos_major: 27,
             runtime: WineRuntime::Arm64Mast,
             fsr4_installed: false,
+            redstone_installed: false,
             form_factor: FormFactor::Unknown,
             fanless: false,
         };
@@ -2456,6 +2525,7 @@ mod tests {
             macos_major: 27,
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: true,
+            redstone_installed: true,
             form_factor: FormFactor::Laptop,
             fanless: false,
         };
@@ -2825,6 +2895,7 @@ mod tests {
                 macos_major: 27,
                 runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
+                redstone_installed: false,
                 form_factor: FormFactor::Laptop,
                 fanless: true,
             },
@@ -2842,6 +2913,7 @@ mod tests {
                 macos_major: 27,
                 runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
+                redstone_installed: false,
                 form_factor: FormFactor::Desktop,
                 fanless: false,
             },
@@ -3164,5 +3236,181 @@ mod tests {
     #[test]
     fn redstone_neural_from_apple9_on() {
         assert_eq!([7, 8, 9, 10, 11].map(redstone_neural_for_host), [false, false, true, true, true]);
+    }
+
+    #[test]
+    fn redstone_defaults_on_apple9_plus_when_installed_and_keeps_metalfx_on_apple7_8() {
+        let profile_fg_on = ProfileFile {
+            name: "test-fg-on".to_owned(),
+            description: String::new(),
+            intent: UserIntentProfile {
+                frame_generation: Some(true),
+                ..Default::default()
+            },
+            title_set: BTreeMap::new(),
+            experimental_overrides: BTreeMap::new(),
+        };
+        let profile_fg_off = ProfileFile {
+            name: "test-fg-off".to_owned(),
+            description: String::new(),
+            intent: UserIntentProfile {
+                frame_generation: Some(false),
+                ..Default::default()
+            },
+            title_set: BTreeMap::new(),
+            experimental_overrides: BTreeMap::new(),
+        };
+
+        for family in [9, 10] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    redstone_installed: true,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(profile_fg_on.clone()),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METALFX_FG"), "redstone", "apple{family}");
+        }
+        for family in [7, 8] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    redstone_installed: true,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(profile_fg_on.clone()),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METALFX_FG"), "1", "apple{family}");
+        }
+        let not_installed = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on.clone()),
+            ..Default::default()
+        });
+        assert_eq!(not_installed.get("HAYT_METALFX_FG"), "1");
+
+        let fg_off = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_off),
+            ..Default::default()
+        });
+        assert_eq!(fg_off.get("HAYT_METALFX_FG"), "0");
+
+        let mut explicit_mfx = BTreeMap::new();
+        explicit_mfx.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        let forced_mfx = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on.clone()),
+            explicit_env: explicit_mfx,
+            ..Default::default()
+        });
+        assert_eq!(forced_mfx.get("HAYT_METALFX_FG"), "1");
+
+        let pre26 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                macos_major: 15,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on),
+            ..Default::default()
+        });
+        assert_eq!(pre26.get("HAYT_METALFX_FG"), "0");
+    }
+
+    #[test]
+    fn fsr4_v53_marker_rejects_legacy_v47_tree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let v47 = tmp.path().join("fsr4-native-macos-v4.7");
+        std::fs::create_dir_all(v47.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v47.join("src/fsr41x/shaders")).unwrap();
+        assert!(!is_fsr4_v53_dir(&v47));
+
+        let v53 = tmp.path().join("fsr4-native-macos-v5.3");
+        std::fs::create_dir_all(v53.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v53.join("src/fsr41x/shaders")).unwrap();
+        std::fs::write(v53.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
+        assert!(is_fsr4_v53_dir(&v53));
+    }
+
+    #[test]
+    fn fsr4_defaults_on_apple9_plus_when_installed_and_keeps_metalfx_on_apple7_8() {
+        for family in [9, 10] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    fsr4_installed: true,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_FSR4"), "1", "apple{family}");
+            assert_eq!(resolved.get("HAYT_FSR4_MODE"), "lite", "apple{family}");
+        }
+        for family in [7, 8] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    fsr4_installed: true,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_FSR4"), "0", "apple{family}");
+        }
+        let mut opt_out = BTreeMap::new();
+        opt_out.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_out,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "0");
+
+        let mut spatial = BTreeMap::new();
+        spatial.insert("HAYT_FIDELITYFX_METALFX".to_owned(), "spatial".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: spatial,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "0");
+
+        let mut opt_in = BTreeMap::new();
+        opt_in.insert("HAYT_FSR4".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 8,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_in,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "1");
     }
 }

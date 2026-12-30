@@ -8,7 +8,17 @@ aendert sich, wie viele Punkte ein Feld hat, mit der inneren Groesse nur, wie gr
 from collections import namedtuple
 
 # Was gezeigt wird. Die erste Ausgabe und die innere Groesse gelten, solange der Uebersetzer nichts anderes hoert, und nur fuer sie gibt es unseren eigenen letzten Schritt.
-DISPLAYS = ((1920, 1080), (2560, 1440), (3840, 2160))
+DISPLAYS = (
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    (1280, 720),
+    (1664, 936),
+    (1728, 1080),
+    (2304, 1440),
+    (2560, 1600),
+    (3440, 1440),
+)
 RENDER = (1280, 720)
 SCRATCH = 58397248
 

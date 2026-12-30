@@ -2,19 +2,16 @@
 
 This optional adapter encodes the **FSR 4.1.2 INT8 Lite** temporal upscaler.
 Apple GPU family 10 (M5) runs it with Metal Performance Primitives; M1 to M4
-run the same model through the port's slower simdgroup kernels. It uses the
+run the same model through the port's slower simdgroup kernels. It requires the
 community
-[Metal port at v4.7](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7),
-which `install.sh` downloads, its
-[v3.2](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/tree/e9d12070dd9b81dc7ec1725368c71a4d3859a108),
-which it downloaded before, or
-[the native port at crossover-v4.8](https://github.com/pikandchute/fsr4-native-macos/tree/crossover-v4.8).
-The adapter verifies each supported source tree separately. Each version
-requires the matching graph revision: v3 for v3.2 and v5 for the other two.
+[Metal port at v5.3](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.3),
+which `install.sh` downloads and verifies against its pinned SHA-256 hashes.
+Release v5.3 adds M5 Lite Direct Color and CNB/DS16 kernel speedups and
+support for displays taller than 2160 pixels.
 AMD describes the upstream algorithm in
 [FSR Upscaling](https://gpuopen.com/amd-fsr-upscaling/).
 This is an experimental Apple Silicon integration. Image sharpening is
-outside the adapter; frame generation stays MetalFX's.
+outside the adapter; frame generation stays MetalFX's (or AMD Redstone when selected).
 
 ## Install
 
@@ -26,18 +23,18 @@ In Hayt.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
 once Hayt itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
-One command, safe to run again. It needs macOS 26 or newer, full Xcode with the
-Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`; Command Line
-Tools alone do not include it), Python 3, and a finished `./setup.sh` (Mast
+One command, safe to run again. It needs macOS 26 or newer, Xcode Command Line
+Tools (no full Xcode required), Python 3, and a finished `./setup.sh` (Mast
 Framework or Native ARM64 Wine). It
 
-1. downloads `fsr4-mac-v4.7-crossover.zip` from the port's
-   [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7)
-   (31 MB, checked against its SHA-256) into
-   `~/Library/Application Support/Hayt/fsr4-native-macos-v4.7`, or the folder
+1. downloads `fsr4-mac-v5.3-crossover.zip` from the port's
+   [v5.3 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.3)
+   (74 MB, checked against its SHA-256) into
+   `~/Library/Application Support/Hayt/fsr4-native-macos-v5.3`, or the folder
    `HAYT_FSR4_ROOT` names. That release carries the model data;
-2. compiles the graphs and native weights for every mode below with the
-   port's own tools, inside that folder (about a minute);
+2. prepares the Metal shader sources (`--source-only`, compiled at runtime by
+   macOS) and native weights for every mode below with the port's own tools,
+   inside that folder (takes seconds rather than about a minute);
 3. runs `smoke.sh` natively on `arm64` for each mode on this Mac's GPU;
 4. builds the bridge with the adapter into `target/metal-arm64-fsr4`
    (`HAYT_BUILD_FSR4=1 HAYT_BRIDGE_ARCH=arm64 tools/macos/build-metal-bridge.sh`,
@@ -47,20 +44,15 @@ Framework or Native ARM64 Wine). It
 If every model fails its check the script stops with the reason and builds
 no bridge, so what was installed before stays as it was.
 
-### An install from before (the port's v3.2)
+### Updating from v4.7 or v3.2
 
-The script downloaded the port's v3.2 release until Hayt moved to v4.7, at
-first into `~/Library/Application Support/fsr4-native-macos`, which is where
-the port's own app (FSR 4 for CrossOver) keeps its files too. Such an install
-keeps working with nothing to do: the adapter still builds against v3.2, an
-update of Hayt builds the bridge again against the same folder, and the five
-modes it had are the ones it has. Only the two reduced-grid modes need v4.7.
-
-Running the script again (or **Reinstall** in Hayt.app) is the whole move to
-v4.7: it downloads the release into Hayt's own folder above and builds the
-bridge against it. The older folder is left where it is, since it may be the
-port's app's. `HAYT_FSR4_PORT=3.2 sh bridge/fsr4/install.sh` installs
-or keeps v3.2 instead, which is the way back.
+Older `v4.7` and `v3.2` installs (`~/Library/Application Support/Hayt/fsr4-native-macos-v4.7`,
+`-v3.2`, or `~/Library/Application Support/fsr4-native-macos`) are no longer supported.
+When an older install is detected and an FSR 4 upscaler is active, Hayt.app prompts you
+to update to `v5.3` before launching (or lets you switch **Graphics → Upscaler** to
+MetalFX temporal). Running `sh bridge/fsr4/install.sh` (or **Update to FSR 4 v5.3** in
+Hayt.app) downloads `v5.3` into `~/Library/Application Support/Hayt/fsr4-native-macos-v5.3`
+and rebuilds the bridge. Older folders are left in place so you can remove them afterward.
 
 Keep the runtime folder where it is: the graphs name it by its full path, and
 the bridge reads its `src` and `build` at run time. The script notes the folder
@@ -107,8 +99,8 @@ back to MetalFX temporal there). A run that uses it logs `hayt_metal: first FSR 
 | `full` | FSR 4.1.1 full model | The larger FSR 4.1.1 network with the port's fast pre and post math |
 | `full-exact` | FSR 4.1.1 full, exact math | The same network with exact math |
 | `full-lossy` | FSR 4.1.1 full, lossy | The 4.1.1 network with the port's lossy coefficients, which runs it on fewer frames |
-| `lite-rg` | FSR 4 Lite, reduced grid | The Lite network on the port's reduced grid (its Beta 3): a coarser grid every frame and the port's own final pass. Needs the v4.7 release |
-| `full-rg` | FSR 4.1.1 full, reduced grid | The 4.1.1 network on the reduced grid. Needs the v4.7 release |
+| `lite-rg` | FSR 4 Lite, reduced grid | The Lite network on the port's reduced grid (its Beta 3): a coarser grid every frame and the port's own final pass. Needs v4.7 or newer |
+| `full-rg` | FSR 4.1.1 full, reduced grid | The 4.1.1 network on the reduced grid. Needs v4.7 or newer |
 
 With the port's v3.2 release, the first five passed `smoke.sh` and encoded the
 game's frames at 1120 × 624 to 1920 × 1080 on a 24 GB M5 Pro with no fallback
@@ -139,7 +131,7 @@ them thinner than MetalFX does.
 ### The simdgroup kernels of M3 and M4
 
 M1 to M4 run the network on simdgroup matrices instead of MPP. With the v4.7
-release `build.sh` puts Hayt's version of those kernels
+and v5.3 releases `build.sh` puts Hayt's version of those kernels
 (`bridge/fsr4/simd_kernels.metal`) into the bridge beside the port's file,
 and M3 and M4 (Apple family 9) run it. It differs in two ways:
 

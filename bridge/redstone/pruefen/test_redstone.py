@@ -212,8 +212,12 @@ class Weights(unittest.TestCase):
 class Sizes(unittest.TestCase):
     def test_table(self):
         """Feldgroessen und Gruppen jeder Ausgabe gegen die zweite Rechnung"""
-        self.assertEqual(set(KNOWN), set(layout.DISPLAYS))
+        self.assertTrue(set(KNOWN).issubset(set(layout.DISPLAYS)))
         bank = {k: 0 for k in ('pyramid', 'edge', 'blocks', 'lift', 'residual', 'decoder', 'model')}
+        for display in layout.DISPLAYS:
+            table = layout.sizes(display)
+            self.assertEqual(len(table), 92, display)
+            self.assertTrue(all(w > 0 and h > 0 for w, h in table), display)
         for display, (sha, groups) in KNOWN.items():
             table = layout.sizes(display)
             self.assertEqual(len(table), 92)

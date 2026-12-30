@@ -19,6 +19,11 @@ pub const PRESENT_FILTER_NEAREST: u64 = 0;
 pub const PRESENT_FILTER_LINEAR: u64 = 1;
 pub const PRESENT_FILTER_METALFX: u64 = 2;
 
+/// Frame generation spacing mode encoded in `BridgeConfig::fg_spacing`.
+pub const FG_SPACING_OFF: u64 = 0;
+pub const FG_SPACING_ON: u64 = 1;
+pub const FG_SPACING_AUTO: u64 = 2;
+
 /// Frame generation backend encoded in `reserved[0]` low byte (ABI 42 unchanged;
 /// `reserved[2]` and `reserved[3]` are taken).
 pub const FG_KIND_MASK: u64 = 0xff;
@@ -99,7 +104,7 @@ impl Default for BridgeConfig {
             fg_scene: 1,
             fg_hitch_skip: 1,
             fg_ui_split: 1,
-            fg_spacing: 0,
+            fg_spacing: FG_SPACING_AUTO,
             fg_flow_div: 2,
             hdr_enabled: 0,
             wire_overlay: 0,
@@ -165,6 +170,19 @@ impl BridgeConfig {
             Some(_) => (1, FG_KIND_METALFX),
             None => (1, FG_KIND_METALFX),
         };
+        let fg_spacing = match get("HAYT_METALFX_FG_SPACING").map(str::trim) {
+            Some(v)
+                if v.is_empty()
+                    || v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off") =>
+            {
+                FG_SPACING_OFF
+            }
+            Some(v) if v.eq_ignore_ascii_case("auto") || v == "2" => FG_SPACING_AUTO,
+            Some(_) => FG_SPACING_ON,
+            None => FG_SPACING_AUTO,
+        };
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -182,7 +200,7 @@ impl BridgeConfig {
             fg_scene: flag("HAYT_METALFX_FG_SCENE", 1),
             fg_hitch_skip: flag("HAYT_METALFX_FG_HITCH_SKIP", 1),
             fg_ui_split: flag("HAYT_METALFX_FG_UI_SPLIT", 1),
-            fg_spacing: flag("HAYT_METALFX_FG_SPACING", 0),
+            fg_spacing,
             fg_flow_div: num("HAYT_METALFX_FG_FLOW_DIV", 2),
             hdr_enabled: flag("HAYT_HDR", 0),
             wire_overlay: flag("HAYT_WIRE_OVERLAY", 0),
@@ -322,6 +340,33 @@ mod tests {
         assert_eq!(cfg.fg_enabled, 0);
         assert_eq!(cfg.metal4_cmd, 0);
         assert_eq!(cfg.mtl4_fx, 0);
+    }
+
+    #[test]
+    fn bridge_config_fg_spacing_modes() {
+        assert_eq!(BridgeConfig::default().fg_spacing, FG_SPACING_AUTO);
+        assert_eq!(BridgeConfig::from_env_map(&BTreeMap::new()).fg_spacing, FG_SPACING_AUTO);
+
+        for (raw, expected) in [
+            ("0", FG_SPACING_OFF),
+            ("off", FG_SPACING_OFF),
+            ("FALSE", FG_SPACING_OFF),
+            ("", FG_SPACING_OFF),
+            ("1", FG_SPACING_ON),
+            ("on", FG_SPACING_ON),
+            ("True", FG_SPACING_ON),
+            ("auto", FG_SPACING_AUTO),
+            ("AUTO", FG_SPACING_AUTO),
+            ("2", FG_SPACING_AUTO),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG_SPACING".to_owned(), raw.to_owned());
+            assert_eq!(
+                BridgeConfig::from_env_map(&env).fg_spacing,
+                expected,
+                "raw={raw:?}"
+            );
+        }
     }
 
     #[test]

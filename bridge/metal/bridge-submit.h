@@ -1071,6 +1071,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
+                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
                             }
                         }
                     }
@@ -1287,6 +1288,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
+                                hud_note_upscaler(HUD_UP_MFX_SPATIAL);
                             }
                         }
                     }
@@ -1307,6 +1309,7 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     compute_dirty = 0;
+                    hud_note_upscaler(HUD_UP_BILINEAR);
                 }
                 break;
             }

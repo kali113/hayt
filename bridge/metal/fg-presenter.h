@@ -54,6 +54,13 @@ static BOOL fg_present_fixed(double fastest, double slowest)
         && slowest >= fastest && slowest - fastest <= fastest * 0.01;
 }
 
+static BOOL fg_display_vrr_or_high_hz(double fastest, double slowest, NSInteger max_fps)
+{
+    BOOL vrr = isfinite(fastest) && isfinite(slowest) && fastest > 0 && slowest > fastest * 1.05;
+    BOOL high_hz = (isfinite(fastest) && fastest > 0 && fastest <= (1.0 / 115.0)) || max_fps >= 115;
+    return vrr || high_hz;
+}
+
 static void fg_present_invalidate_surface(void)
 {
     os_unfair_lock_lock(&fg_present_lock);
@@ -66,6 +73,16 @@ static void fg_present_update_surface(CAMetalLayer *camera, NSWindow *window, BO
 {
     NSScreen *screen = window.screen;
     double fastest = screen.minimumRefreshInterval, slowest = screen.maximumRefreshInterval;
+#ifdef HAYT_HAVE_FG_DISPLAY_VRR_ATOM
+    NSScreen *cap_screen = screen ?: NSScreen.mainScreen;
+    double cap_fastest = cap_screen ? cap_screen.minimumRefreshInterval : 0.0;
+    double cap_slowest = cap_screen ? cap_screen.maximumRefreshInterval : 0.0;
+    NSInteger cap_max_fps = (cap_screen && [cap_screen respondsToSelector:@selector(maximumFramesPerSecond)])
+        ? cap_screen.maximumFramesPerSecond : 0;
+    atomic_store_explicit(&fg_display_vrr_high_hz,
+                          fg_display_vrr_or_high_hz(cap_fastest, cap_slowest, cap_max_fps) ? 1 : 0,
+                          memory_order_relaxed);
+#endif
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
     CGSize size = camera.drawableSize;
     struct fg_present_surface next = {

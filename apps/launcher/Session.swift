@@ -239,6 +239,10 @@ final class Session: ObservableObject {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if fsrUpdateBlocksPlay {
+            error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
+            return
+        }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode, benchmarkMode: benchmarkMode),
             setup: false,
             benchmarkMode: benchmarkMode && prewarmMode == nil && !prepareRecent)
@@ -260,6 +264,8 @@ final class Session: ObservableObject {
     }
 
     var fsrInstalled: Bool { Settings.fsrInstalled(root: root) }
+    var fsrNeedsUpdate: Bool { Settings.fsrNeedsUpdate(root: root) }
+    var fsrUpdateBlocksPlay: Bool { settings.fsrUpdateBlocksPlay(root: root) }
     var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.

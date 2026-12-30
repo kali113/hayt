@@ -164,7 +164,11 @@ static void *rl_thread(void *none)
 static int rl_free(void)
 {
     const u64 at = atomic_exchange(&rl_shown, 0);
-    if (at) fg_shown_ts[fg_shown_head++ & 63] = at;
+    if (at) {
+        const unsigned slot = fg_shown_head++ & 63u;
+        fg_shown_ts[slot] = at;
+        fg_shown_kind[slot] = HUD_FG_REDSTONE;
+    }
     double until;
     while ((until = rt_until(&rl_turn)) > 0) {
         const double left = until - rl_now();

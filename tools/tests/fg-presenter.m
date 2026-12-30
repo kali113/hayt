@@ -478,6 +478,17 @@ static void test_display(PresenterTestLayer *layer, NSUInteger width, NSUInteger
     [window orderOut:nil];
 }
 
+static void test_vrr_high_hz(void)
+{
+    assert(!fg_display_vrr_or_high_hz(1.0 / 60.0, 1.0 / 60.0, 60));
+    assert(!fg_display_vrr_or_high_hz(1.0 / 75.0, 1.0 / 75.0, 75));
+    assert(fg_display_vrr_or_high_hz(1.0 / 120.0, 1.0 / 120.0, 120));
+    assert(fg_display_vrr_or_high_hz(1.0 / 240.0, 1.0 / 48.0, 240));
+    assert(fg_display_vrr_or_high_hz(1.0 / 120.0, 1.0 / 24.0, 120));
+    assert(fg_display_vrr_or_high_hz(1.0 / 100.0, 1.0 / 48.0, 100));
+    puts("fg-presenter: VRR/high-Hz detection passed");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -498,8 +509,10 @@ int main(int argc, char **argv)
         if (argc > 1 && !strcmp(argv[1], "--display"))
             test_display(layer, argc > 3 ? (NSUInteger)atoi(argv[2]) : 1280,
                                 argc > 3 ? (NSUInteger)atoi(argv[3]) : 720);
-        else
+        else {
+            test_vrr_high_hz();
             test_state(layer);
+        }
     }
     return 0;
 }

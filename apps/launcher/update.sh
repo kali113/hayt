@@ -73,7 +73,7 @@ else
 fi
 # Back up any retired optional outputs with the rest of the update.
 retire=()
-fsr="$HOME/Library/Application Support/fsr4-native-macos"
+fsr="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
 if [[ ! -L target && ! -L target/metal-arm64-fsr4 && -f target/metal-arm64-fsr4/fsr4-root && ! -L target/metal-arm64-fsr4/fsr4-root ]]; then
     IFS= read -r noted < target/metal-arm64-fsr4/fsr4-root || true
     [[ $noted != /* ]] || fsr=$noted

@@ -148,7 +148,7 @@ int main(int argc, char **argv) {
         f.motion_scale[0] = 1.0f; f.motion_scale[1] = 1.0f;
 
         // ---- Case A (SDR, layer + cover) ----
-        RSNet *net_sdr = rs_open(dev, folder, MTLPixelFormatRGBA8Unorm, { W, H, RW, RH }, "m5", why, sizeof why);
+        RSNet *net_sdr = rs_open(dev, folder, MTLPixelFormatRGBA8Unorm, { W, H, RW, RH }, nullptr, why, sizeof why);
         if (!net_sdr) { fprintf(stderr, "redstone-hud: rs_open SDR failed: %s\n", why); return 1; }
         {
             id<MTLCommandBuffer> cb0 = [q commandBuffer];
@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
         }
 
         // ---- Case A (HDR10 RGB10A2Unorm -> RGBA16Float Redstone -> RGB10A2Unorm) ----
-        RSNet *net_f16 = rs_open(dev, folder, MTLPixelFormatRGBA16Float, { W, H, RW, RH }, "m5", why, sizeof why);
+        RSNet *net_f16 = rs_open(dev, folder, MTLPixelFormatRGBA16Float, { W, H, RW, RH }, nullptr, why, sizeof why);
         if (!net_f16) { fprintf(stderr, "redstone-hud: rs_open RGBA16Float failed: %s\n", why); return 1; }
         {
             std::vector<uint32_t> hsc0, hhd0, hsc1, hhd1, hout(W * H);

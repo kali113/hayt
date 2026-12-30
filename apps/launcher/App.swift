@@ -336,7 +336,9 @@ struct Launcher: View {
                     )) {
                         let fsr = opt.id != upscaler.id || s.fsrInstalled
                         let grid = opt.id != upscaler.id || s.fsrReducedGrid
-                        let label = opt.id == "HAYT_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
+                        let label = opt.id == "HAYT_PROMPTS"
+                            ? s.settings.padDefault(opt)
+                            : (opt.id == "HAYT_METALFX_FG" ? s.settings.frameGenerationDefault() : opt.defaultLabel)
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.id == preferredDisplay.id ? s.settings.displayChoices(connected) : opt.choices, id: \.0) { value, label in
                             let mastOk = Settings.mastInstalled(root: root)
@@ -427,15 +429,15 @@ struct Launcher: View {
                 HStack(spacing: 12) {
                     Button {
                         if s.running { page = .session }
-                        else if s.needsSetup { page = .system }
+                        else if s.needsSetup || s.fsrUpdateBlocksPlay { page = .system }
                         else if s.settings.exe.isEmpty { s.choose("exe") }
                         else if let issue = s.settings.problem(root: root) { s.error = issue }
                         else { warn = true }
                     } label: {
-                        Label(s.running ? "View session" : s.needsSetup ? "Set up Hayt" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
-                              systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
+                        Label(s.running ? "View session" : s.needsSetup ? "Set up Hayt" : s.fsrUpdateBlocksPlay ? "Update FSR 4 to play" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
+                              systemImage: s.running ? "waveform" : s.fsrUpdateBlocksPlay ? "arrow.down.circle.fill" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
                     }.buttonStyle(Primary())
-                    if !s.running && !s.needsSetup && !s.settings.exe.isEmpty {
+                    if !s.running && !s.needsSetup && !s.fsrUpdateBlocksPlay && !s.settings.exe.isEmpty {
                         Button {
                             if let issue = s.settings.problem(root: root) { s.error = issue }
                             else {
@@ -459,6 +461,23 @@ struct Launcher: View {
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .overlay(RoundedRectangle(cornerRadius: 18).stroke(spice.opacity(0.24), lineWidth: 1))
             .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
+
+            if s.fsrUpdateBlocksPlay {
+                Panel {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("FSR 4 v5.3 update required", systemImage: "exclamationmark.triangle.fill")
+                            .font(.headline).foregroundStyle(spiceGlow)
+                        Text("An older FSR 4 runtime (v4.7 or earlier) was detected. Reinstall FSR 4 to update to v5.3 before playing with FSR 4, or switch Graphics → Upscaler to MetalFX temporal.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Button("Update FSR 4 (v5.3)") { page = .system }
+                                .buttonStyle(.borderedProminent)
+                            Button("Switch to MetalFX temporal") { s.settings.values[upscaler.id] = "temporal" }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
 
             if let cfg = s.effectiveConfig {
                 if !cfg.fallbacks.isEmpty || !cfg.diagnostics.isEmpty {

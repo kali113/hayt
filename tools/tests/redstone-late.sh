@@ -19,7 +19,9 @@ cat > "$work/test.m" <<'M'
 typedef uint64_t u64;
 static id<MTLDevice> device;
 static _Atomic u64 *error_word, *gpu_word;
+enum { HUD_FG_REDSTONE = 2 };
 static u64 fg_shown_ts[64];
+static uint8_t fg_shown_kind[64];
 static unsigned fg_shown_head;
 static int mfx_redstone_enabled = 1;
 static u64 now_ns(void) { static mach_timebase_info_data_t b; if (!b.denom) mach_timebase_info(&b); return mach_absolute_time() * b.numer / b.denom; }

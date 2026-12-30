@@ -122,7 +122,7 @@ let display = [
     renderQuality,
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
-           "Requires macOS 26 and MetalFX temporal. AMD Redstone uses the local folder from bridge/redstone/install.sh and falls back to MetalFX if missing or the size is unsupported."),
+           "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off", "Reduces motion smear around moving edges when Frame Generation is on."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX", "How the finished frame is scaled to fit the window or display."),
@@ -514,10 +514,10 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
-    /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
-    /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
+    /// The Upscaler menu says what will run: on M3/M4/M5 (Apple 9+), FSR 4 Lite is the default once installed;
+    /// on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        fsrInstalled && Self.fsrDefaultOnChip ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
@@ -537,7 +537,12 @@ struct Settings: Codable {
 
     func upscalerHint(fsrInstalled: Bool) -> String {
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
+        if fsrInstalled {
+            if !Self.fsrDefaultOnChip {
+                return "MetalFX temporal is the default on M1 and M2 for best frame rate. FSR 4 v5.3 is installed and can be selected above."
+            }
+            return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint)
+        }
         return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
             + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
     }
@@ -598,14 +603,23 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
-    /// The Upscaler choices listed: the default is FSR 4 Lite already.
+    /// Whether FSR 4 Lite is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
+    /// M1/M2 (Apple 7/8) keep MetalFX temporal as default while leaving FSR 4 selectable.
+    static var fsrDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
+    } ?? false
+
+    /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
-        upscaler.choices.filter { $0.0 != "fsr4-lite" }
+        Self.fsrDefaultOnChip
+            ? upscaler.choices.filter { $0.0 != "fsr4-lite" }
+            : upscaler.choices.filter { $0.0 != "temporal" }
     }
 
-    /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite.
+    /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler.
+    /// Unset defaults to FSR 4 Lite on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
     var fsrMode: String? {
-        let choice = values[upscaler.id] ?? "fsr4-lite"
+        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? "fsr4-lite" : "temporal")
         return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
     }
 
@@ -629,6 +643,23 @@ struct Settings: Codable {
     /// MetalFX frame generation needs macOS 26. A variable so that the launcher test covers both cases on any Mac.
     static var frameGeneration = ProcessInfo.processInfo.isOperatingSystemAtLeast(
         .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+
+    /// Local AMD Redstone model folder installed by `bridge/redstone/install.sh`.
+    static let redstoneDirectory = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/Hayt/redstone")
+
+    static func redstoneInstalled(at dir: URL = redstoneDirectory) -> Bool {
+        FileManager.default.fileExists(atPath: dir.appendingPathComponent("plan.json").path)
+    }
+
+    /// Whether AMD Redstone is the default FG engine once installed (Apple GPU family 9+, M3/M4/M5).
+    static var redstoneDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
+    } ?? false
+
+    func frameGenerationDefault(redstoneInstalled: Bool = Self.redstoneInstalled()) -> String {
+        redstoneInstalled && Self.redstoneDefaultOnChip ? "AMD Redstone (default)" : "MetalFX (default)"
+    }
 
     var xboxLayout: Bool { values["HAYT_KEYMAP"] == "xbox" }
 
@@ -869,24 +900,41 @@ struct Settings: Codable {
     /// Where bridge/fsr4/install.sh downloads the FSR 4 runtime: Hayt's own folder, since the port's own
     /// app keeps another version in `fsr4-native-macos` beside it.
     static let fsrDownload = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent("Library/Application Support/Hayt/fsr4-native-macos-v4.7")
+        .appendingPathComponent("Library/Application Support/Hayt/fsr4-native-macos-v5.3")
 
     /// The runtime folder the ARM64 FSR 4 bridge was built against: install.sh notes it beside the bridge.
     static func fsrRuntime(root: URL) -> URL {
         let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root"), encoding: .utf8))?
             .split(separator: "\n").first.map(String.init) ?? ""
-        return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
-            : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/fsr4-native-macos")
+        return noted.hasPrefix("/") ? URL(fileURLWithPath: noted) : fsrDownload
     }
 
-    /// Whether the optional ARM64 FSR 4 upscaler is ready: its Wine OR Mast bridge in the checkout and its runtime folder.
+    /// Legacy FSR 4 runtime folders (v4.7, v3.2, and the port's own folder) that require upgrading to v5.3.
+    static var fsrLegacyDirectories: [URL] {
+        let appSupport = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return [
+            appSupport.appendingPathComponent("Hayt/fsr4-native-macos-v4.7"),
+            appSupport.appendingPathComponent("Hayt/fsr4-native-macos-v3.2"),
+            appSupport.appendingPathComponent("fsr4-native-macos"),
+        ]
+    }
+
+    /// Whether `dir` holds a compiled FSR 4 v5.3 runtime (distinguished from v4.7/v3.2 by its v5.3 MPP RG shader).
+    static func fsrIsV53(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        return dir.lastPathComponent != "fsr4-native-macos-v4.7"
+            && fm.fileExists(atPath: dir.appendingPathComponent("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("build/fsr412_native_1080").path)
+    }
+
+    /// Whether the optional ARM64 FSR 4 v5.3 upscaler is ready: its Wine OR Mast bridge in the checkout and a v5.3 runtime folder.
     static func fsrInstalled(root: URL, runtime: URL? = nil) -> Bool {
         let fm = FileManager.default
         let runtime = runtime ?? fsrRuntime(root: root)
         let dir = "target/metal-arm64-fsr4"
         // A bridge older than its sources is rebuilt by `hayt run`, so it does not count as installed.
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        guard fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
+        guard fsrIsV53(runtime) else { return false }
         let built: Date
         if let dll = modified(root.appendingPathComponent("\(dir)/aarch64-windows/hayt_metal.dll")),
            let so = modified(root.appendingPathComponent("\(dir)/aarch64-unix/hayt_metal.so")) {
@@ -913,6 +961,36 @@ struct Settings: Codable {
             }
         }
         return true
+    }
+
+    /// True when v5.3 is not ready yet, but an older FSR 4 runtime (v4.7 or earlier) is present and must be updated.
+    static func fsrNeedsUpdate(root: URL, runtime: URL? = nil, legacyDirs: [URL]? = nil) -> Bool {
+        guard !fsrInstalled(root: root, runtime: runtime) else { return false }
+        let fm = FileManager.default
+        func hasLegacyRuntime(_ dir: URL) -> Bool {
+            guard !fsrIsV53(dir) else { return false }
+            return fm.fileExists(atPath: dir.appendingPathComponent("src").path)
+                || fm.fileExists(atPath: dir.appendingPathComponent("build").path)
+        }
+        if let runtime {
+            if hasLegacyRuntime(runtime) { return true }
+        } else {
+            let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root"), encoding: .utf8))?
+                .split(separator: "\n").first.map(String.init) ?? ""
+            if noted.hasPrefix("/"), hasLegacyRuntime(URL(fileURLWithPath: noted)) { return true }
+        }
+        return (legacyDirs ?? fsrLegacyDirectories).contains(where: hasLegacyRuntime)
+    }
+
+    /// Whether the current Graphics → Upscaler choice uses FSR 4 (including the launcher's default).
+    var wantsFSR4: Bool {
+        guard let choice = values[upscaler.id] else { return true }
+        return choice.hasPrefix("fsr4-")
+    }
+
+    /// True when an outdated FSR 4 install must be updated to v5.3 before launching with FSR 4.
+    func fsrUpdateBlocksPlay(root: URL, runtime: URL? = nil, legacyDirs: [URL]? = nil) -> Bool {
+        wantsFSR4 && Self.fsrNeedsUpdate(root: root, runtime: runtime, legacyDirs: legacyDirs)
     }
 
     /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.

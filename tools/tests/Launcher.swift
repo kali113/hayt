@@ -188,9 +188,21 @@ struct LauncherTests {
             "Usable Mast must default to mast"
         )
 
-        let fakeFsrRuntime = temp.appendingPathComponent("fsr4-rt")
+        let fakeFsrV47 = temp.appendingPathComponent("fsr4-native-macos-v4.7")
+        try fm.createDirectory(at: fakeFsrV47.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeFsrV47.appendingPathComponent("src/fsr41x/shaders"), withIntermediateDirectories: true)
+        let fakeFsrRuntime = temp.appendingPathComponent("fsr4-native-macos-v5.3")
         try fm.createDirectory(at: fakeFsrRuntime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeFsrRuntime.appendingPathComponent("src/fsr41x/shaders"), withIntermediateDirectories: true)
+        try Data().write(to: fakeFsrRuntime.appendingPathComponent("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"))
         precondition(!Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime))
+        precondition(Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "v4.7 install must require update to v5.3")
+        var fsrGateSettings = Settings(exe: exe.path, folder: temp.path)
+        precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "default FSR 4 upscaler must block Play until v5.3 update")
+        fsrGateSettings.values[upscaler.id] = "fsr4-lite"
+        precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "explicit FSR 4 choice must block Play until v5.3 update")
+        fsrGateSettings.values[upscaler.id] = "temporal"
+        precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "MetalFX temporal choice must unlock Play even with legacy v4.7 present")
         for rel in [
             "target/metal-arm64-fsr4/mast-bridges/hayt-metal/libhayt_metal_mast.dylib",
             "target/metal-arm64-fsr4/mast-bridges/hayt-metal/bridge.conf",
@@ -199,7 +211,28 @@ struct LauncherTests {
             try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: f)
         }
-        precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "Mast-only FSR 4 bridge must satisfy fsrInstalled")
+        precondition(!Settings.fsrInstalled(root: repo, runtime: fakeFsrV47), "legacy v4.7 must not satisfy fsrInstalled")
+        precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "Mast-only FSR 4 v5.3 bridge must satisfy fsrInstalled")
+        precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must clear fsrNeedsUpdate even if old v4.7 folder remains on disk")
+        fsrGateSettings.values[upscaler.id] = nil
+        precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must unlock Play")
+        let savedFsrDefaultOnChip = Settings.fsrDefaultOnChip
+        Settings.fsrDefaultOnChip = false
+        var m1Settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(m1Settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)", "M1/M2 must default to MetalFX temporal even when FSR 4 is installed")
+        precondition(m1Settings.fsrMode == nil, "M1/M2 default fsrMode must be nil")
+        precondition(m1Settings.upscalerChoices.contains { $0.0 == "fsr4-lite" }, "M1/M2 picker must keep FSR 4 Lite selectable")
+        m1Settings.values[upscaler.id] = "fsr4-lite"
+        precondition(m1Settings.fsrMode == "lite", "M1/M2 explicit FSR 4 Lite choice must still work")
+        Settings.fsrDefaultOnChip = savedFsrDefaultOnChip
+        let savedRsDefaultOnChip = Settings.redstoneDefaultOnChip
+        let rsSettings = Settings(exe: exe.path, folder: temp.path)
+        Settings.redstoneDefaultOnChip = true
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "AMD Redstone (default)")
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: false) == "MetalFX (default)")
+        Settings.redstoneDefaultOnChip = false
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
+        Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)

@@ -306,25 +306,52 @@ static int ct_on(void)
 #include "frame-pace.h"
 #include "fg-spacing.h"
 
+#define HAYT_HAVE_FG_DISPLAY_VRR_ATOM 1
+static _Atomic int fg_display_vrr_high_hz;
+
 static FGSpacing spacing;
 static int spacing_slow; // presenting thread, under submit_lock
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
-static BOOL spacing_enabled(void)
+
+static int spacing_display_vrr_high_hz(void)
+{
+    return atomic_load_explicit(&fg_display_vrr_high_hz, memory_order_relaxed) != 0;
+}
+
+// 0 = off, 1 = on, 2 = auto (on when display is VRR or >= 115 Hz).
+static int spacing_mode(void)
 {
     static dispatch_once_t once;
-    static BOOL on;
+    static int mode;
     dispatch_once(&once, ^{
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
         if (g_bridge_cfg_set) {
-            on = g_bridge_cfg.fg_spacing != 0;
+            mode = (g_bridge_cfg.fg_spacing <= 2) ? (int)g_bridge_cfg.fg_spacing : 1;
         } else
 #endif
         {
             const char *v = getenv("HAYT_METALFX_FG_SPACING");
-            on = v && !strcmp(v, "1");
+            if (!v || !strcasecmp(v, "auto") || !strcmp(v, "2")) mode = 2;
+            else if (!*v || !strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "off")) mode = 0;
+            else mode = 1;
         }
     });
-    return on;
+    return mode;
+}
+
+static BOOL spacing_enabled(void)
+{
+    int mode = spacing_mode();
+    return mode == 1 || (mode == 2 && spacing_display_vrr_high_hz());
+}
+
+static void spacing_note_active(int vrr_high_hz)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fprintf(stderr, "hayt_metal: FG spacing active (%s, closed-loop 50/50 cadence)\n",
+                vrr_high_hz ? "VRR/high-Hz display" : "low-FPS display");
+    });
 }
 
 // Handlers may arrive out of order. Each pair owns its timestamps and
