@@ -798,6 +798,8 @@ pub(crate) struct Recording {
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
     pass_sc_dirty: bool,
+    /// The size of the open pass's target, when that was cleared for a film ([`crate::video_aspect`]).
+    film_target: Option<[u32; 2]>,
     pass_blend_dirty: bool,
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
@@ -876,6 +878,7 @@ impl Default for Recording {
             pass_raster: None,
             pass_vp_dirty: false,
             pass_sc_dirty: false,
+            film_target: None,
             pass_blend_dirty: false,
             pass_sref_dirty: false,
             pass_vb_valid: 0,
@@ -2264,12 +2267,24 @@ impl Recording {
         }
     }
 
+    /// Where a film draw goes in the pass that is open, if that one was cleared for a film.
+    fn film_region(&self, film: bool) -> Option<crate::video_aspect::Region> {
+        crate::video_aspect::fit(self.film_target.filter(|_| film)?, &self.viewports, &self.scissors)
+    }
+
     /// Opens the render pass the targets need, unless it is open.
-    fn pass(&mut self) -> bool {
+    /// `film`: the draw puts a film on screen ([`crate::video_aspect`]). If it is to be fitted, a pass is
+    /// opened for it with its target cleared to opaque black, and `region` gets where it goes.
+    fn pass(&mut self, film: bool, region: &mut Option<crate::video_aspect::Region>) -> bool {
+        // An open pass would keep what was drawn before beside the film: it gets one of its own.
+        if film && self.film_target.is_none() {
+            self.end_pass();
+        }
         if self.pass_kept {
             self.apply_pending_twin_uses();
             // A twin sync can end the open pass.
             if self.pass_kept {
+                *region = self.film_region(film);
                 return true;
             }
         }
@@ -2285,10 +2300,12 @@ impl Recording {
             // A twin sync can end the open pass.
             if self.pass == Some(key) {
                 self.pass_kept = !targetless;
+                *region = self.film_region(film);
                 return true;
             }
         }
         self.end_pass();
+        self.film_target = None;
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
@@ -2440,6 +2457,21 @@ impl Recording {
                 self.emit_clear(c, "another pass opens");
             }
         }
+        if film
+            && samples == 1
+            && layers == 1
+            && depth.is_some()
+            && let [(target, clear)] = colors.as_mut_slice()
+            && target.texture != 0
+            && target.level == 0
+            && target.slice == 0
+        {
+            if crate::video_aspect::fit([size.0, size.1], &self.viewports, &self.scissors).is_some() {
+                self.film_target = Some([size.0, size.1]);
+                target.load = 1;
+                *clear = [0.0, 0.0, 0.0, 1.0];
+            }
+        }
         // Apply TBDR load/store analysis against earlier live writes and explicit discards.
         for (i, track) in color_track.iter().enumerate() {
             let Some(&(backing, lvl, orig_slice)) = track.as_ref() else { continue };
@@ -2544,12 +2576,13 @@ impl Recording {
         self.pass_kept = !targetless;
         self.pass_wires.clear();
         self.reset_pass_state();
+        *region = self.film_region(film);
         true
     }
 
     /// Records the draw's state and arguments; false if it cannot draw.
     fn bind_draw(&mut self) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_rects(None)
+        self.bind_draw_rects(None, false)
     }
 
     /// `HAYT_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
@@ -2576,7 +2609,8 @@ impl Recording {
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
-    fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+    /// `quad`: a plain strip of four vertices, as a film is drawn.
+    fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>, quad: bool) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -2608,7 +2642,12 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
-        if !self.pass() {
+        // (A viewport of 16:9 leaves the passes as they are.)
+        let film = quad
+            && self.viewports.first().is_some_and(|v| v[2] * 5.0 > v[3] * 9.0)
+            && matches!(p.stages.as_slice(), [(vs, _), (ps, Visibility::Pixel)] if crate::video_aspect::film_program(&vs.hash, &ps.hash));
+        let mut region = None;
+        if !self.pass(film, &mut region) {
             self.stage_args = stages;
             return None;
         }
@@ -2661,13 +2700,21 @@ impl Recording {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
             self.pass_raster = Some(rkey);
         }
-        if self.pass_vp_dirty && !self.viewports.is_empty() {
-            s.viewports(&self.viewports);
-            self.pass_vp_dirty = false;
-        }
-        if self.pass_sc_dirty && !self.scissors.is_empty() {
-            s.scissors(&self.scissors);
-            self.pass_sc_dirty = false;
+        if let Some((viewport, scissor)) = region {
+            s.viewports(&[viewport]);
+            s.scissors(&[scissor]);
+            // The next draw gets the title's own again, in this pass too.
+            self.pass_vp_dirty = true;
+            self.pass_sc_dirty = true;
+        } else {
+            if self.pass_vp_dirty && !self.viewports.is_empty() {
+                s.viewports(&self.viewports);
+                self.pass_vp_dirty = false;
+            }
+            if self.pass_sc_dirty && !self.scissors.is_empty() {
+                s.scissors(&self.scissors);
+                self.pass_sc_dirty = false;
+            }
         }
         if self.pass_blend_dirty {
             s.blend_color(self.blend);
@@ -3392,7 +3439,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
+            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first)), false).is_some() {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
             }
             return;
@@ -3403,7 +3450,8 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if let Some(p) = r.bind_draw() {
+        let quad = r.topology == 5 && geometry.is_none() && (vertices, instances, first, first_instance) == (4, 1, 0, 0);
+        if let Some(p) = r.bind_draw_rects(None, quad) {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {

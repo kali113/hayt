@@ -35,7 +35,7 @@ const FOV_ASPECT_DISP: usize = 0x4163244;
 fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
 }
-fn rel(target: usize, next: usize) -> [u8; 4] {
+pub(crate) fn rel(target: usize, next: usize) -> [u8; 4] {
     (target as i64 - next as i64).to_le_bytes()[..4].try_into().unwrap()
 }
 fn hex(s: &str) -> Vec<u8> {
@@ -607,13 +607,15 @@ fn hud_k(o: &Options) -> Option<f64> {
 }
 
 /// Tiny assembler: bytes at RVA `at`, rel32 to RVAs or to labels resolved by `done`.
-struct Asm { at: usize, c: Vec<u8>, labels: Vec<(&'static str, usize)>, fix: Vec<(usize, &'static str)> }
+pub(crate) struct Asm { at: usize, c: Vec<u8>, labels: Vec<(&'static str, usize)>, fix: Vec<(usize, &'static str)> }
 impl Asm {
-    fn b(&mut self, h: &str) -> &mut Self { self.c.extend(hex(h)); self }
-    fn d(&mut self, v: u32) -> &mut Self { self.c.extend(v.to_le_bytes()); self }
-    fn to(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 4; self.c.extend(rel(rva, n)); self }
-    fn j(&mut self, op: &str, l: &'static str) -> &mut Self { self.b(op); self.fix.push((self.c.len(), l)); self.c.extend([0; 4]); self }
-    fn l(&mut self, l: &'static str) -> &mut Self { self.labels.push((l, self.c.len())); self }
+    pub(crate) fn new(at: usize) -> Self { Self { at, c: vec![], labels: vec![], fix: vec![] } }
+    pub(crate) fn finish(mut self) -> Vec<u8> { self.resolve(); self.c }
+    pub(crate) fn b(&mut self, h: &str) -> &mut Self { self.c.extend(hex(h)); self }
+    pub(crate) fn d(&mut self, v: u32) -> &mut Self { self.c.extend(v.to_le_bytes()); self }
+    pub(crate) fn to(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 4; self.c.extend(rel(rva, n)); self }
+    pub(crate) fn j(&mut self, op: &str, l: &'static str) -> &mut Self { self.b(op); self.fix.push((self.c.len(), l)); self.c.extend([0; 4]); self }
+    pub(crate) fn l(&mut self, l: &'static str) -> &mut Self { self.labels.push((l, self.c.len())); self }
     /// disp32 to `rva` for an instruction that has one imm8 after the displacement
     fn to_imm(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self }
     /// cmp byte [rip+rva], 0
@@ -1139,7 +1141,8 @@ pub fn apply_sync(base: usize, o: &Options) -> Result<usize, String> {
     let mut extra = memory_only(o, hud_at, pages_at);
     extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
     let extra_bad = differing(&extra, &read);
-    let list = patch_list(o, &read).map(|mut l| {
+    let scaled = extra_bad.is_empty() && hud_at.is_some();
+    let mut list = patch_list(o, &read).map(|mut l| {
         if extra_bad.is_empty() {
             l.extend(extra);
         } else {
@@ -1150,6 +1153,16 @@ pub fn apply_sync(base: usize, o: &Options) -> Result<usize, String> {
         }
         l
     });
+    // What the title lays out for 16:9, on a wider output (wide.rs). Nothing is allocated or patched otherwise.
+    if let (Ok(list), Some(res)) = (&mut list, o.res)
+        && crate::wide::wider(res)
+    {
+        let stage = if scaled { ui_size(o).unwrap_or(res) } else { res };
+        match alloc_near(base, &read, crate::wide::MEM) {
+            Some(m) => list.extend(crate::wide::patches(base, m.wrapping_sub(base), res, stage, &read)),
+            None => eprintln!("uw: no memory near the title: what is made for 16:9 is left as the title has it"),
+        }
+    }
     match list {
         Ok(list) => {
             tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
