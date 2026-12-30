@@ -490,7 +490,13 @@ static void signal_it(void) { pthread_mutex_lock(&comes.lock); comes.n++; pthrea
 static void wait_for_it(void) { pthread_mutex_lock(&comes.lock); while (!comes.n) pthread_cond_wait(&comes.there, &comes.lock); comes.n--; pthread_mutex_unlock(&comes.lock); }
 static _Atomic int clocks;
 static struct one *_Atomic next;
-static void drop(struct one *o) { if (atomic_fetch_sub(&o->refs, 1) == 1) free(o); }
+// Looked at when the last of the two is through with it: the clock's thread may still be on its way to name what it took over.
+static void drop(struct one *o)
+{
+    if (atomic_fetch_sub(&o->refs, 1) != 1) return;
+    if (atomic_load(&o->made) != 1 || atomic_load(&o->real) != 1) atomic_fetch_add(&wrong, 100000000);
+    free(o);
+}
 static void enter(void) { if (atomic_fetch_add(&in_use, 1)) atomic_fetch_add(&wrong, 1); }
 static void leave(void) { atomic_fetch_sub(&in_use, 1); }
 static int m_reached(void *who, int act, double until)
@@ -537,7 +543,6 @@ static void *thread(void *arg)
         char said[1000];
         rt_run(&m, &o->j, &many_hands, o, said, sizeof said);
         rt_told(&m, &o->j, o->j.given, o->takes, m_now(), said, sizeof said);
-        if (atomic_load(&o->made) != 1 || atomic_load(&o->real) != 1) atomic_fetch_add(&wrong, 100000000);
         drop(o);
         atomic_fetch_add(&runs, 1);
     }
