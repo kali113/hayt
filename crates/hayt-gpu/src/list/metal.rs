@@ -2861,6 +2861,32 @@ impl Recording {
         }
     }
 
+    /// Right after a dispatch: if it made the title's contact darkening, that is smoothed ([`crate::cones_smooth`]).
+    fn smooth_cones(&mut self) {
+        use crate::cones_smooth::{CONES, DEPTH};
+        use crate::descriptor::View;
+        if !crate::pipeline::cones(self.pipeline as This) {
+            return;
+        }
+        let texture = |(table, dword): (usize, u64), written: bool| {
+            let Some(&Root::Table(at)) = self.roots[1].get(table) else { return None };
+            let pin = crate::descriptor::view(at + dword * 4)?;
+            let placed = crate::descriptor::host::placed_texture(&pin);
+            let resource = match placed.as_ref().unwrap_or(&pin) {
+                &View::Unordered(r, ..) if written => r,
+                &View::Shader(r, _) if !written => r,
+                _ => 0,
+            };
+            if resource == 0 { None } else { crate::metal::texture::texture(resource as This) }
+        };
+        let (Some(cones), Some(depth)) = (texture(CONES, true), texture(DEPTH, false)) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("contact shadows stay as the title makes them: its textures were not found"));
+            return;
+        };
+        crate::cones_smooth::record(&mut self.current.stream, &mut self.current.keep, cones, depth);
+    }
+
     /// Right before a dispatch is recorded: if it lays the light of the air over the picture, it finds the whole picture in
     /// place of the filtered one of half the size ([`crate::air_whole`]), until what this gives is recorded behind it.
     #[inline]
@@ -3938,6 +3964,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
+        r.smooth_cones();
         r.alpha_light(p);
     });
 }
@@ -5319,6 +5346,7 @@ impl Recording {
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
+            self.smooth_cones();
             self.alpha_light(p);
             return true;
         }

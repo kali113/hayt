@@ -992,7 +992,7 @@ enum {
                      // resource heap, sampler heap, tlab address, tlab bytes, threads x y z, a mesh
                      // dispatch's threads x y z (16 operands in all)
     K_SYNC_DEPTH = 23, // mode (0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8), src tex, dst tex, w, h
-    K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
+    K_AMBIENT = 24, // pass (0 keep..6 hold; 8 cones-smooth.h), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26,
     K_SPATIAL_UPSCALE = 27, // src tex, dst tex, in w, in h, out w, out h
@@ -1839,6 +1839,7 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 #include "ambient-source.h"
 
 #include "ambient-smooth.h"
+#include "cones-smooth.h"
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {

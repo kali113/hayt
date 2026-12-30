@@ -1071,6 +1071,9 @@ struct Pipeline {
     /// mac: whether its program lays the light of the air over the picture (`crate::air_whole`).
     #[cfg(windows)]
     lays_air: bool,
+    /// mac: whether its program makes the contact darkening `crate::cones_smooth` smooths.
+    #[cfg(windows)]
+    cones: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1272,6 +1275,12 @@ pub(crate) fn is_wind_step(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn lays_air(this: This) -> bool {
     !this.is_null() && pipeline(this).lays_air
+}
+
+/// mac: whether the title pipeline's program makes the contact darkening `crate::cones_smooth` smooths.
+#[cfg(windows)]
+pub(crate) fn cones(this: This) -> bool {
+    !this.is_null() && pipeline(this).cones
 }
 
 /// mac: the title pipeline's shader hashes, as logged
@@ -1518,6 +1527,8 @@ fn hand_out(
     let wind_step = shaders.iter().any(|s| s.hash.starts_with(crate::wind_steps::PROGRAM));
     #[cfg(windows)]
     let lays_air = crate::air_whole::lays(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
+    let cones = crate::cones_smooth::follows(shaders.iter().map(|s| s.hash.as_str())) && !crate::pro_look::no_ray_finds();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1537,6 +1548,8 @@ fn hand_out(
         wind_step,
         #[cfg(windows)]
         lays_air,
+        #[cfg(windows)]
+        cones,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

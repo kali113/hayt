@@ -2922,6 +2922,39 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_AMBIENT: {
                 if (len != 10) { ok = 0; break; }
+                if (o[0] == CONES_PASS) {
+                    // cones-smooth.h: the contact darkening's noise, right after its pass.
+                    const int rounds = cones_rounds(o);
+                    id<MTLComputePipelineState> cones_p = rounds ? cones_pipeline() : nil;
+                    if (!cones_p) break;
+                    id<MTLTexture> cones = OBJ(o[1]), cones_depth = OBJ(o[2]);
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> between = cones_between(cones, cb_retain);
+                    if (!between) break;
+                    [cb_retain addObject:between];
+                    M4_PREP_DISPATCH();
+                    if (!ok) break;
+                    if (compute_dirty) {
+                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                    }
+                    [ce4 setComputePipelineState:cones_p];
+                    M4_RESET_C();
+                    [at_c setTexture:cones_depth.gpuResourceID atIndex:1];
+                    const u64 cones_at = M4_TLAB((const void *)(uintptr_t)o[7], o[8]);
+                    if (!cones_at) break;
+                    for (int i = 0; i < rounds; i++) {
+                        [at_c setTexture:(i & 1 ? between : cones).gpuResourceID atIndex:0];
+                        [at_c setTexture:(i & 1 ? cones : between).gpuResourceID atIndex:2];
+                        [at_c setAddress:cones_at + (u64)i * CONES_ARGS atIndex:0];
+                        [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                    }
+                    ce4_stages_dirty |= MTLStageDispatch;
+                    compute_dirty = 0;
+                    break;
+                }
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
                 bool store_depth = ambient_depth && o[0] == 3 && o[2] && o[4] == 20 && o[5] == 45 && o[6] == 1;

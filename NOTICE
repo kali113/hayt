@@ -210,6 +210,12 @@ Adapted code
   ff34891, cdddbe4, 08e3a88 and 97da112, GPL-3.0-or-later), changed for Hayt's
   split view heaps: always on, with no switch. Under the same term:
     Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+- bridge/metal/cones-smooth.h, its use in bridge-submit.h and
+  mtl4-cmd-submit.h, and crates/hayt-gpu/src/cones_smooth.rs: the
+  contact shadows' noise smoothed right after their pass, adapted from WinMac
+  by sahib453 and the WinMac contributors (https://github.com/sahib453/WinMac,
+  commit 30734c78, GPL-3.0-or-later), changed for Hayt: always on with rays,
+  through the bridge's existing command.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

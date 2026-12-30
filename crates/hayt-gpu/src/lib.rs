@@ -228,6 +228,9 @@ mod ray_skip;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod air_whole;
+// Its rules are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+mod cones_smooth;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod low_angle;
