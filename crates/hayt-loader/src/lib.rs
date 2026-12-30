@@ -29,6 +29,9 @@
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
+mod four;
+pub mod mixer_math;
+mod title_function;
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]

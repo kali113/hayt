@@ -209,6 +209,14 @@ fork are GPL-3.0-or-later. See LICENSE.
   PR #829 by james1238 (https://github.com/sahib453/WinMac,
   GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
   path. Its authors measured their version on one chip only (M3 Pro).
+- crates/hayt-loader/src/mixer_math.rs and four.rs: the title's tone filters
+  and resampler four samples at a time, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
+  mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that the same sums
+  run in NEON. The mixer mixing its blocks itself comes from the WinMac fork
+  https://github.com/MarvinCdr/WinMac_M1_M2 (mixer_direct.rs), which has it
+  from Silvex (https://github.com/zidhuship/silvex, Copyright (C) 2026
+  Sidharth S and the WinMac contributors), all GPL-3.0-or-later.
 
 Included third-party material
 -----------------------------
