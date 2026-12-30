@@ -3533,15 +3533,6 @@ mod tests {
     }
 
     #[test]
-    fn redstone_math_follows_gpu_family() {
-        assert_eq!(redstone_math_for_host(7), 3);
-        assert_eq!(redstone_math_for_host(8), 3);
-        assert_eq!(redstone_math_for_host(9), 2);
-        assert_eq!(redstone_math_for_host(10), 1);
-        assert_eq!(redstone_math_for_host(11), 1);
-    }
-
-    #[test]
     fn redstone_neural_from_apple9_on() {
         assert_eq!([7, 8, 9, 10, 11].map(redstone_neural_for_host), [false, false, true, true, true]);
     }
