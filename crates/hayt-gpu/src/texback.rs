@@ -1,3 +1,6 @@
+//! Contains parts of HybridMac by bobaknabe,
+//! https://github.com/TheHandsomeShr3k/HybridMac
+//!
 //! Textures shaders write that the title's own code then reads on the CPU
 //! (`HAYT_TEXTURE_BACK`, off by default), with a check that a landing's
 //! memory is still the texture's.
@@ -46,12 +49,22 @@
 //! one check of a stored value per texture bound for unordered access. A
 //! value with an entry not of that form turns it off, with a warning.
 //!
+//! `HAYT_WATER_FLOW` (Metal only, on unless `0`): the maps of pools and
+//! rivers are copied back too ([`FLOW`]). The title's code takes the current
+//! that drags a swimmer or a car along from them; zeros read as a strong
+//! current to one side. Those drawn by passes lie in the GPU's own layout
+//! for its targets (`SW_64KB_R_X`) and are tiled so (`Layout::tile_render`).
+//! A map without any current is only cleared, so a clear notes its target as
+//! a draw does. What lies in the title's alias pool is left out: a later
+//! pass may use those pages by the time a landing writes there.
+//! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+//!
 //! A landing is skipped, and counted, when since the dispatch the title
 //! released the texture, made another texture at its address, or mapped or
 //! unmapped pages under it ([`Ticket`]: looked at, and the release held off,
 //! while the write is made); when a page of its memory is not committed
 //! (the read of the bytes the texels do not cover fails); and when its
-//! layout cannot be tiled (XOR modes: refused when noted, logged once per
+//! layout cannot be tiled (most XOR modes: refused when noted, logged once per
 //! kind). The bytes written are the texture's console layout, which lies
 //! inside the memory the texture was given when the title made it
 //! committed or placed (`crate::resource::title_texture`).
@@ -74,7 +87,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hayt_core::console::Console;
-use hayt_formats::texture::{Desc, Dimension, Error, Swizzle};
+use hayt_formats::texture::{Desc, Dimension, Error, RenderPipes, Swizzle};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
@@ -87,6 +100,28 @@ pub(crate) type Kind = (u64, u32, u32);
 
 /// The water's four kinds, and what `1` stands for.
 const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+
+/// The maps of pools and rivers (`HAYT_WATER_FLOW`): the map around the
+/// player, whose middle grey means still water, and the rivers' tables.
+const FLOW: &str = "256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
+
+/// The kinds of [`FLOW`], none with the switch off or without Metal, which
+/// alone knows the title's alias pool.
+fn flow_kinds() -> &'static [Kind] {
+    #[cfg(test)]
+    if FORCED.load(Ordering::Relaxed) {
+        static ALL: OnceLock<Vec<Kind>> = OnceLock::new();
+        return ALL.get_or_init(|| parse(Some(FLOW)).unwrap_or_default());
+    }
+    static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
+    KINDS.get_or_init(|| {
+        #[cfg(windows)]
+        let metal = crate::metal::on();
+        #[cfg(not(windows))]
+        let metal = true;
+        if metal && hayt_core::switch::on("HAYT_WATER_FLOW") { parse(Some(FLOW)).unwrap_or_default() } else { Vec::new() }
+    })
+}
 
 /// The kinds value `value` of `HAYT_TEXTURE_BACK` names (none: off), or
 /// the first entry not understood.
@@ -120,6 +155,10 @@ fn describe(&(w, h, f): &Kind) -> String {
         16 => " (R32G32_FLOAT)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
+        50 => " (R8G8_UINT)",
+        57 => " (R16_UINT)",
+        61 => " (R8_UNORM)",
+        62 => " (R8_UINT)",
         _ => "",
     };
     format!("{w}x{h} f{f}{name}")
@@ -169,19 +208,41 @@ fn kinds() -> &'static [Kind] {
 
 /// Whether some kind is copied back.
 pub(crate) fn on() -> bool {
-    !kinds().is_empty()
+    !kinds().is_empty() || !flow_kinds().is_empty()
 }
 
 /// Says what is copied back, once, when the host device is ready.
 pub(crate) fn announce() {
-    if on() {
+    if !kinds().is_empty() {
         tracing::info!("{}", start_line(kinds()));
+    }
+    if !flow_kinds().is_empty() {
+        let maps: Vec<String> = flow_kinds().iter().map(describe).collect();
+        tracing::info!("HAYT_WATER_FLOW: the maps of pools and rivers are copied back too: {}", maps.join(", "));
     }
 }
 
 /// Whether textures of `kind` are copied back.
 fn copied_back(kind: Kind) -> bool {
-    kinds().contains(&kind)
+    kinds().contains(&kind) || flow_kinds().contains(&kind)
+}
+
+/// Whether `kind` is copied back as a map of a pool or river alone.
+fn flow_only(kind: Kind) -> bool {
+    flow_kinds().contains(&kind) && !kinds().contains(&kind)
+}
+
+/// Whether a map of kind `kind` at `at` is tiled as the GPU's own targets are.
+fn render_map(layout: &hayt_formats::texture::Layout, kind: Kind, at: usize) -> bool {
+    flow_kinds().contains(&kind) && layout.render_tiled() && (at as u64).is_multiple_of(layout.alignment)
+}
+
+/// How the console the title runs on shares out a target's picture.
+fn pipes() -> RenderPipes {
+    match hayt_core::console::current() {
+        Console::SeriesS => RenderPipes::Eight,
+        Console::SeriesX => RenderPipes::ThirtyTwo,
+    }
 }
 
 /// A pending landing's claim on title memory: whose texture it is (the
@@ -365,7 +426,7 @@ fn water_height(kind: Kind, desc: Desc, at: usize) -> bool {
 fn can_tile(layout: &hayt_formats::texture::Layout, kind: Kind, at: usize) -> bool {
     use std::sync::LazyLock;
     static ENABLED: LazyLock<bool> = LazyLock::new(|| crate::switch::on("HAYT_WATER_XOR"));
-    layout.addressable() || (water_height(kind, layout.desc, at) && *ENABLED)
+    layout.addressable() || (water_height(kind, layout.desc, at) && *ENABLED) || render_map(layout, kind, at)
 }
 
 fn tile_water(console: Console, tiled: &mut [u8], linear: &[u8], pitch: usize) -> Result<(), Error> {
@@ -428,6 +489,10 @@ fn tile_all(
             }
             return tile_water(hayt_core::console::current(), tiled, linear, pitch).map_err(|e| (e, mip, slice));
         }
+        if layout.render_tiled() {
+            layout.tile_render(pipes(), tiled, linear, pitch).map_err(|e| (e, mip, slice))?;
+            continue;
+        }
         let tiled_res = if linear.len() >= 4096 {
             let mut args = hayt_metal_bridge::mast_native::TextureWalkArgs {
                 dimension: match layout.desc.dimension {
@@ -488,6 +553,13 @@ fn first_time(kind: Kind, what: u8) -> bool {
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
     on() && crate::resource::texture_kind(resource).is_some_and(copied_back)
+}
+
+/// Whether a clear alone makes title texture `resource` one to copy back: a
+/// map of still water is cleared and nothing is drawn into it.
+#[cfg(windows)]
+pub(crate) fn wanted_cleared(resource: This) -> bool {
+    !flow_kinds().is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| flow_kinds().contains(&k))
 }
 
 /// A texture a list's shaders write, noted when the draw or dispatch is
@@ -830,6 +902,10 @@ impl MetalTarget {
         };
         if !can_tile(&layout, kind, at) {
             refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
+            return None;
+        }
+        if flow_only(kind) && crate::metal::poolheap::range_of(at).is_some() {
+            refused(format_args!("it lies in the title's alias pool"));
             return None;
         }
         let end = at.checked_add(size).filter(|_| at != 0 && size != 0)?;
@@ -1288,6 +1364,43 @@ mod tests {
             });
             assert_eq!(digest, expected, "{console:?}");
         }
+    }
+
+    /// The maps of pools and rivers are five kinds of their own. One a pass
+    /// drew is tiled as the console has it, at an address such a target can
+    /// have; mips and other layouts of the kind stay refused.
+    #[test]
+    fn the_maps_of_pools_and_rivers_are_copied_back() {
+        let (water, flow) = (parse(Some(WATER)).unwrap(), parse(Some(FLOW)).unwrap());
+        assert_eq!((water.len(), flow.len()), (4, 5));
+        assert!(flow.iter().all(|kind| !water.contains(kind)));
+        assert!(flow.iter().all(|kind| describe(kind).ends_with("INT)") || describe(kind).ends_with("NORM)")));
+        force(true);
+        assert!(water.iter().chain(&flow).all(|&kind| copied_back(kind)) && !copied_back((256, 256, 62)));
+        let t = TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth_or_array: 1,
+            mips: 1,
+            format: 61,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let layout = Texture::new(&t).unwrap().planes[0].layout.clone();
+        let kind = (256, 256, 61);
+        assert!(render_map(&layout, kind, 0x7000_0000) && !render_map(&layout, kind, 0x7000_1000));
+        assert!(!render_map(&layout, (256, 256, 62), 0x7000_0000));
+        let (subs, total) = footprints(256, 256, 1, 1);
+        let mapped: Vec<u8> = (0..total).map(|i| (i % 253) as u8 + 1).collect();
+        let (mut tiled, mut straight) = (vec![0u8; layout.size as usize], vec![0u8; layout.size as usize]);
+        tile_all(&layout, 1, &subs, &mapped, &mut tiled).unwrap();
+        layout.tile_render(pipes(), &mut straight, &mapped, subs[0].pitch as usize).unwrap();
+        assert!(tiled == straight && tiled.iter().all(|&b| b != 0));
+        for other in [TextureDesc { mips: 3, ..t }, TextureDesc { swizzle: Swizzle::SW_64KB_Z_X, ..t }] {
+            assert!(!render_map(&Texture::new(&other).unwrap().planes[0].layout, kind, 0x7000_0000));
+        }
+        force(false);
     }
 
     /// Other pipe and bank XOR layouts remain refused.
