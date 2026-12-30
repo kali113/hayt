@@ -58,12 +58,6 @@ impl PullPass {
     }
 }
 
-/// `HAYT_METAL_MESH_N00` (on unless 0, as the library reads it for the list's clamp).
-fn n00() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("HAYT_METAL_MESH_N00").map_or(true, |v| v.trim().parse::<i32>().unwrap_or(0) != 0))
-}
-
 impl Recording {
     /// The pulled form a draw of `p` with `groups` may take, and its ring; decided again for the
     /// pass it lands in ([`Recording::pull_job`]).
@@ -97,7 +91,7 @@ impl Recording {
         };
         let threads = pull.compute.threads;
         let a_group = u32::try_from(threads.iter().product::<u64>()).ok()?;
-        let constants = ring.constants(index, a_group, pull.stride, direct, n00());
+        let constants = ring.constants(index, a_group, pull.stride, direct, crate::mesh_run::n00());
         let mut prep = [0u8; PREP_ARGS];
         for (to, from) in prep.as_chunks_mut::<4>().0.iter_mut().zip(constants) {
             *to = from.to_le_bytes();

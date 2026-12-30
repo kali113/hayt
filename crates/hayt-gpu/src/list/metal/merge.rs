@@ -33,12 +33,6 @@ pub(super) type PassRuns = Runs<Key, ArgFix>;
 const SUM_ARGS: usize = 40;
 const SUM_RECORDS_AT: usize = 4 * hayt_shader::emit::RUN_SUM_CONSTANTS as usize;
 
-/// `HAYT_METAL_MESH_N00`, as the library reads it for the list's clamp.
-fn n00() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("HAYT_METAL_MESH_N00").is_ok_and(|v| v.trim().parse::<i32>().unwrap_or(0) != 0))
-}
-
 impl Recording {
     /// The mesh draw of `p` just recorded, the last command of the open pass, may be in a run.
     pub(super) fn merge_draw(&mut self, p: &'static MetalPipeline, groups: Groups) {
@@ -123,7 +117,7 @@ impl Recording {
         match (records, run.direct()) {
             (Some((va, len, gpu)), _) => {
                 let mut sum = [0u8; SUM_ARGS];
-                sum[..4].copy_from_slice(&u32::from(n00()).to_le_bytes());
+                sum[..4].copy_from_slice(&u32::from(crate::mesh_run::n00()).to_le_bytes());
                 for (k, address) in [gpu, table, merged.lost].into_iter().enumerate() {
                     sum[SUM_RECORDS_AT + 8 * k..][..8].copy_from_slice(&address.to_le_bytes());
                 }

@@ -36,6 +36,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| crate::switch::on("HAYT_METAL_MERGE_DRAWS"))
 }
 
+/// `HAYT_METAL_MESH_N00`, as the library reads it for the list's clamp (off when it is not set): a
+/// mesh draw that is merged or run as compute counts its record's groups as the mesh route does.
+pub(crate) fn n00() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HAYT_METAL_MESH_N00").is_ok_and(|v| v.trim().parse::<i32>().unwrap_or(0) != 0))
+}
+
 /// Whether draws of a pipeline give the same picture in any order. `colors`: its target formats
 /// (0: none); `compare`: its `MTLCompareFunction`; `stencil`: whether it tests or writes stencil.
 pub(crate) fn order_free(colors: &[u64; 8], alpha_to_coverage: bool, compare: u64, stencil: bool) -> bool {
