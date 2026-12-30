@@ -1,6 +1,6 @@
 //! Private, pointer-free records of synchronous compute and graphics calls.
 //! Only replay trusted local captures. Metal consumes the embedded libraries.
-use crate::bridge::{ABI, GraphicsArgs, ONLY_CACHED, VertexInput, WIRE_OVERLAY};
+use crate::bridge::{ABI, APART, GraphicsArgs, ONLY_CACHED, VertexInput, WIRE_OVERLAY};
 
 pub const HEADER: &[u8] = b"HAYTPS01";
 
@@ -163,7 +163,7 @@ pub fn parse(data: &[u8], digest: impl Fn(&[u8]) -> [u8; 32]) -> Option<Vec<Job<
             convert_us: r.word()?,
             build_us: r.word()?,
         };
-        let base = kind & !(ONLY_CACHED | WIRE_OVERLAY);
+        let base = kind & !(ONLY_CACHED | WIRE_OVERLAY | APART);
         if base > 3 || ok > 2 || (kind & WIRE_OVERLAY != 0 && !matches!(base, 1 | 2)) {
             return None;
         }

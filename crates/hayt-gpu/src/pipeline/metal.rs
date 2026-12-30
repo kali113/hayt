@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 //! mac: a title pipeline as a Metal pipeline (`HAYT_GPU=metal`).
 //!
 //! Direct-AIR uses the original shader's HAIR payload. The root layout
@@ -788,6 +789,14 @@ fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, input
         && t.stencil == 0
 }
 
+/// Whether the drawings of such a pipeline may go side by side, each to a layer of its own, so that all cores of the GPU take
+/// part (`HAYT_METAL_GRID_LAYERS`, bridge/metal/lamp-grid.h): it sorts volumes into a grid, and which of two drawings writes
+/// first is nobody's to say. Not one that goes in the GPU's raster order, which holds within a layer only, and not one that
+/// chooses a layer itself. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+fn side_by_side(volume: bool, in_order: bool, layered: bool) -> bool {
+    volume && !in_order && !layered
+}
+
 /// [`volume_draw`] with a pixel program that runs identically over the grid's rectangles.
 fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize, pixel: Option<&[u8]>) -> bool {
     volume_draw(r, t, vertex, inputs) && pixel.is_some_and(hayt_shader::emit::only_flat_inputs)
@@ -1191,6 +1200,9 @@ impl MetalPipeline {
                 stages[1].0 = rep;
             }
         }
+        let in_order = stages.get(1).is_some_and(|(s, _)| s.dxil().as_deref().and_then(direct_hair).is_none_or(hair_uses_rog));
+        let volume = volume_draw(&g.rasterizer, &targets, stages[0].1 == Visibility::Vertex, inputs.len());
+        targets.apart = side_by_side(volume && targets.samples <= 1, in_order, rog_unsafe);
         let stage_dxils: Vec<Option<std::borrow::Cow<'_, [u8]>>> = stages
             .iter()
             .take(2)
@@ -1610,6 +1622,10 @@ mod tests {
             let (mut other, ..) = graphics(&g).unwrap();
             change(&mut other);
             assert!(!volume_draw(&r, &other, true, 0));
+        }
+        assert!(side_by_side(true, false, false));
+        for (volume, in_order, layered) in [(false, false, false), (true, true, false), (true, false, true)] {
+            assert!(!side_by_side(volume, in_order, layered));
         }
     }
 

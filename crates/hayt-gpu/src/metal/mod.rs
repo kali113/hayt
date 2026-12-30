@@ -528,6 +528,8 @@ pub(crate) struct RenderTargets {
     pub(crate) blend: [u64; 8],
     /// A vertex pipeline's `MTLPrimitiveTopologyClass`.
     pub(crate) topology: u64,
+    /// Its drawings may go side by side, each to a layer of its own ([`bridge::APART`]).
+    pub(crate) apart: bool,
 }
 
 #[cfg(windows)]
@@ -795,7 +797,7 @@ fn render_args(
         *to = *from;
     }
     let (kind, first, geometry) = match first {
-        Program::Vertex(v) => (1, v, None),
+        Program::Vertex(v) => (1 | if targets.apart { bridge::APART } else { 0 }, v, None),
         Program::Mesh(m) => (2, m, None),
         Program::Geometry { vertex, geometry } => (3, vertex, Some(geometry)),
     };

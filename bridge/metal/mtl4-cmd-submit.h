@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // Metal 4 live command buffer submission (`submit_mtl4`) covering all 38 Hayt
 // bridge opcodes, unified compute/blit/RT encoding, disjoint upload/blit barrier
 // coalescing, TBDR fragment-only render pipelining, render-pass UAV barrier
@@ -259,6 +260,7 @@ static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
     pass.renderTargetHeight = (NSUInteger)o[49];
     pass.defaultRasterSampleCount = o[50] ? (NSUInteger)o[50] : 1;
     if (o[51] > 1) pass.renderTargetArrayLength = (NSUInteger)o[51];
+    else if (lamp_layers_of(o)) pass.renderTargetArrayLength = (NSUInteger)lamp_layers_of(o);
     return pass;
 }
 
@@ -641,6 +643,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int adj = 0, adj_bar = 0;
         u64 merged_passes_remaining = 0;
         int in_merged_gap = 0;
+        int lamp_layers = 0; uint32_t lamp_at = 0;     // lamp-grid.h: the layers of this pass, and the next one's number
         const u64 *merged_final_o = NULL;
         uint32_t merged_final_dc = 0;
         struct rt_write_run rt_run = {0};
@@ -697,6 +700,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         render_dirty = 0; rect_expanded_next = 0; r_draws = 0; pass_w = 0; pass_h = 0; \
         merged_passes_remaining = 0; in_merged_gap = 0; merged_final_o = NULL; merged_final_dc = 0; \
         cur_begin = NULL; M4_RESET_R(); \
+    } \
+} while (0)
+// lamp-grid.h: what is drawn next goes to a layer of its own.
+#define M4_LAMP_LAYER() do { \
+    if (lamp_layers) { \
+        const MTLVertexAmplificationViewMapping _next = { .viewportArrayIndexOffset = 0, .renderTargetArrayIndexOffset = lamp_at++ % (uint32_t)lamp_layers }; \
+        [r4 setVertexAmplificationCount:1 viewMappings:&_next]; \
     } \
 } while (0)
 #define M4_END_CE4() do { \
@@ -1841,6 +1851,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 for (u64 r = 0; r < records; r++) {
                     u64 rec = off + 20 * r;
                     if (o[0] == 0 || (o[0] == 1 && rect_expanded_next)) {
+                        M4_LAMP_LAYER();
                         [r4 drawPrimitives:(MTLPrimitiveType)o[8] indirectBuffer:(sgpu + rec)];
                     } else if (o[0] == 1) {
                         __unsafe_unretained id<MTLBuffer> ib = OBJ(o[10]);
@@ -1848,6 +1859,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         u64 ib_align = is_u32 ? 3ull : 1ull;
                         u64 ib_len = (ib && o[11] < ib.length) ? ((ib.length - o[11]) & ~ib_align) : 0;
                         if (ib_len) {
+                            M4_LAMP_LAYER();
                             [r4 drawIndexedPrimitives:(MTLPrimitiveType)o[8]
                                             indexType:is_u32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                           indexBuffer:(ib.gpuAddress + o[11])
@@ -2317,6 +2329,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
                     : 0;
                 MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, last_pass_o, dc_mask, profile_cpu);
+                lamp_layers = lamp_layers_of(o); lamp_at = 0;
+                if (lamp_layers) {
+                    static int said;
+                    if (!said) {
+                        said = 1;
+                        fprintf(stderr, "hayt_metal: lamps are sorted into their grid on %d layers, %llux%llu cells (HAYT_METAL_GRID_LAYERS)\n",
+                                lamp_layers, o[48], o[49]);
+                    }
+                }
                 const uint32_t survey = tile_survey() ? tile_kind(o, w, at + len, a->words) : 0;
                 tile_set(rpd4, survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words));
                 if (occ_pass_has_queries(w, at + len, a->words)) {
@@ -2637,6 +2658,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (cur_trail) cur_trail->draws++;
                 render_dirty = 1; r_draws++;
                 FP_COUNT(fp_rp); FP_ADD(fp_rp, o[3]);
+                M4_LAMP_LAYER();
                 [r4 drawPrimitives:(MTLPrimitiveType)o[0]
                        vertexStart:(NSUInteger)o[1]
                        vertexCount:(NSUInteger)o[2]
@@ -2657,6 +2679,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 ib_align = is_u32 ? 3ull : 1ull;
                 u64 ib_len = (ib && o[4] < ib.length) ? ((ib.length - o[4]) & ~ib_align) : 0;
                 if (ib_len) {
+                    M4_LAMP_LAYER();
                     [r4 drawIndexedPrimitives:(MTLPrimitiveType)o[0]
                                    indexCount:(NSUInteger)o[1]
                                     indexType:is_u32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -4544,6 +4567,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_END_R4
 #undef M4_END_CE4
 #undef M4_OPEN_CE4
+#undef M4_LAMP_LAYER
 #undef M4_PREP_DISPATCH
 #undef M4_PREP_BLIT
 #undef M4_PREP_ACCEL
