@@ -128,6 +128,12 @@ Adapted code
   6420948), which name mandy (commit 8f69786 by OreoFR) for the first and
   coroq (commits 761f18c and c8f3d20 by Coroq) for the other two, all
   GPL-3.0-or-later, changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/last_step.rs: a logarithm a loop's
+  round works out of where it ends is carried to the next round, adapted from
+  ZverDVD by Animacustoms (https://github.com/Animacustoms/ZverDVD, commit
+  0796eb3, GPL-3.0-or-later), which names larp-macos
+  (https://git.gtahub.st/baghdady92usa/larp-macos, commit 7ee22266,
+  GPL-3.0-or-later) for the idea; changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
