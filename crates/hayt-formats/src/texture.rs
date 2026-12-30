@@ -1489,6 +1489,45 @@ fn scan_changed_block(
         }
         (at + src.len() * 64, kept_tail, fresh_tail)
     };
+    // The same on ARM64 (`arm64ec`, the Wine route on a Mac, has these too).
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+    let (at, kept, fresh) = {
+        use std::arch::aarch64::*;
+        const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let (dst, kept_tail) = kept.as_chunks_mut::<64>();
+        let (src, fresh_tail) = fresh.as_chunks::<64>();
+        for (index, (a, b)) in dst.iter_mut().zip(src).enumerate() {
+            let start = at + index * 64;
+            // SAFETY: NEON is part of every ARM64 target. Each 16-byte load
+            // stays within the current 64-byte chunk or BITS.
+            let equal = unsafe {
+                let bits = vld1q_u8(BITS.as_ptr());
+                let same = |j| {
+                    let x = vld1q_u8(a.as_ptr().add(j));
+                    let y = vld1q_u8(b.as_ptr().add(j));
+                    vandq_u8(vceqq_u8(x, y), bits)
+                };
+                // Three rounds of pairwise adds leave one bit a byte.
+                let pairs = vpaddq_u8(vpaddq_u8(same(0), same(16)), vpaddq_u8(same(32), same(48)));
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(pairs, pairs)))
+            };
+            let mut changed = !equal;
+            if changed == u64::MAX {
+                a.copy_from_slice(b);
+                push_change(runs, base_runs, start, 64);
+            } else if changed != 0 {
+                a.copy_from_slice(b);
+                while changed != 0 {
+                    let first = changed.trailing_zeros();
+                    let len = (changed >> first).trailing_ones();
+                    push_change(runs, base_runs, start + first as usize, len as usize);
+                    // Adding the low bit clears the entire lowest run of ones.
+                    changed &= changed.wrapping_add(changed & changed.wrapping_neg());
+                }
+            }
+        }
+        (at + src.len() * 64, kept_tail, fresh_tail)
+    };
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let n = fresh.len();
