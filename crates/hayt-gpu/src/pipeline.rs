@@ -786,7 +786,12 @@ fn with_resources(
             crate::shader_replace::layout_words(&p.layout),
         );
     }
-    let used = program.map(|p| p.used).unwrap_or_default();
+    let mut used = program.map(|p| p.used).unwrap_or_default();
+    // What only the added code of `emit::ray_noise` reads is had ready like the program's own views.
+    if crate::pro_look::rays() {
+        let more = hayt_shader::emit::ray_noise_reads(&blake3::hash(container).to_hex()[..16], &used);
+        used.extend(more);
+    }
     Ok(Translated { host, used, format })
 }
 

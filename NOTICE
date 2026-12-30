@@ -216,6 +216,12 @@ Adapted code
   by sahib453 and the WinMac contributors (https://github.com/sahib453/WinMac,
   commit 30734c78, GPL-3.0-or-later), changed for Hayt: always on with rays,
   through the bridge's existing command.
+- crates/hayt-shader/src/emit/ray_noise.rs and ray_noise/: less noise in
+  ray-traced light and reflections, adapted from Tempo by sethwololo
+  (https://github.com/sethwololo/tempo, GPL-3.0) by way of vodka-macos
+  (https://github.com/mathiash98/vodka-macos, commit 0ed456f), changed for
+  Hayt: always on with rays, without the mean of eight cache cells for a
+  ray's hit.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

@@ -13,6 +13,7 @@ pub struct Context<'a> {
     pub bounded: bool,
     pub full: bool,
     pub denoise: bool,
+    pub noise: bool,
     pub edits: &'a [CodeEdit],
 }
 
@@ -221,6 +222,7 @@ impl Request<'_> {
                 bounded,
                 full,
                 denoise,
+                noise,
                 edits,
             }) => {
                 let Strips {
@@ -231,7 +233,7 @@ impl Request<'_> {
                 } = strips;
                 out.push(0);
                 out.extend(
-                    [vignette, gradient, dof, heat_haze, water, bounded, full, denoise].map(u8::from),
+                    [vignette, gradient, dof, heat_haze, water, bounded, full, denoise, noise].map(u8::from),
                 );
                 for edit in edits {
                     out.extend((edit.places as u64).to_le_bytes());
@@ -282,7 +284,7 @@ impl Request<'_> {
                         emit::with_view_ends(c.bounded, || {
                             emit::with_full_reflections(c.full, || {
                                 emit::with_shadow_denoise(c.denoise, || {
-                                    emit::translate_with(first, options)
+                                    emit::with_ray_noise(c.noise, || emit::translate_with(first, options))
                                 })
                             })
                         })
@@ -316,7 +318,7 @@ fn read_request<'a>(
                 dof: r.flag()?,
                 heat_haze: r.flag()?,
             };
-            let (water, bounded, full, denoise) = (r.flag()?, r.flag()?, r.flag()?, r.flag()?);
+            let (water, bounded, full, denoise, noise) = (r.flag()?, r.flag()?, r.flag()?, r.flag()?, r.flag()?);
             while !r.0.is_empty() {
                 let places =
                     usize::try_from(u64::from_le_bytes(r.take(8)?.try_into().ok()?)).ok()?;
@@ -341,6 +343,7 @@ fn read_request<'a>(
                 bounded,
                 full,
                 denoise,
+                noise,
                 edits,
             })
         }
@@ -536,6 +539,7 @@ mod tests {
                 edits: &edits,
                 full: true,
                 denoise: true,
+                noise: true,
                 ..Default::default()
             }),
             Kind::Fused(FusedGeom::Conservative {

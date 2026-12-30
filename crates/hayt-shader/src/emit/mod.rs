@@ -350,6 +350,8 @@ mod view_end;
 pub use view_end::{view_ends_for, with_view_ends};
 mod water;
 pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
+mod ray_noise;
+pub use ray_noise::{ray_noise_for, ray_noise_reads, with_ray_noise};
 mod denoise;
 pub use denoise::{shadow_denoise_for, take_denoise_applied, take_refusal as take_denoise_refusal, with_shadow_denoise};
 pub use lower::reads_cube_array;
@@ -1408,6 +1410,8 @@ fn prepare_for(
     full_reflections::apply(&mut native);
     // Local shadow denoiser patch [`with_shadow_denoise`] asks for.
     denoise::apply(&mut native);
+    // Less noise in the rays' light and reflections, where [`with_ray_noise`] asks.
+    ray_noise::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;

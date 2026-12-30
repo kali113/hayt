@@ -1266,18 +1266,21 @@ pub(crate) fn host_shader_with_path(
     let denoise = crate::pro_look::on()
         && crate::pro_look::rays()
         && hayt_shader::emit::shadow_denoise_for(&blake3::hash(container).to_hex()[..16]);
+    // Less noise in the rays' light and reflections: with rays, under a key of its own.
+    let noise = crate::pro_look::rays()
+        && hayt_shader::emit::ray_noise_for(&blake3::hash(container).to_hex()[..16]);
     let bounded = makeup_fix_on() && hayt_shader::emit::view_ends_for(&blake3::hash(container).to_hex()[..16]);
     let unguarded = |c: &[u8]| {
         // The water's and the fog classifier's fixes wrap every translation of this program (below).
         let translate = |opts: hayt_shader::emit::Options| {
             hayt_shader::native::CODE_EDITS.set(edits.clone().unwrap_or_default());
-            let make = |full| {
+            let make = |full, noise| {
                 let invoke = || hayt_shader::emit::with_postfx_strips(strips, || {
                     hayt_shader::emit::with_water_fixes(water || fog, || {
                         hayt_shader::emit::with_view_ends(bounded, || {
                             hayt_shader::emit::with_full_reflections(full, || {
                                 hayt_shader::emit::with_shadow_denoise(denoise, || {
-                                    hayt_shader::emit::translate_with(c, opts)
+                                    hayt_shader::emit::with_ray_noise(noise, || hayt_shader::emit::translate_with(c, opts))
                                 })
                             })
                         })
@@ -1291,6 +1294,7 @@ pub(crate) fn host_shader_with_path(
                         bounded,
                         full,
                         denoise,
+                        noise,
                         edits: edits.as_deref().unwrap_or_default(),
                     });
                     capture::shader(Request { first: c, options: opts, kind }, invoke, |shader| {
@@ -1299,6 +1303,13 @@ pub(crate) fn host_shader_with_path(
                 }
                 #[cfg(not(windows))]
                 invoke()
+            };
+            let make = |full| match make(full, noise) {
+                Err(why) if noise => {
+                    tracing::warn!(hash = %&blake3::hash(c).to_hex()[..16], %why, "less noise in the rays' light: translating without it");
+                    make(full, false)
+                }
+                made => made,
             };
             let made = match make(full) {
                 Err(why) if full => {
@@ -1452,6 +1463,14 @@ pub(crate) fn host_shader_with_path(
         *h.finalize().as_bytes()
     });
     let build = denoised.as_ref().unwrap_or(build);
+    let calmed = noise.then(|| {
+        tracing::info!(hash = %&blake3::hash(container).to_hex()[..16], "less noise in the rays' light in this program");
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(b"ray noise 1");
+        *h.finalize().as_bytes()
+    });
+    let build = calmed.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached_with_path(cache, build, container, translate),
         None => (translate(container), false, None),
