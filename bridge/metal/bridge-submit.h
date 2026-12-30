@@ -920,7 +920,19 @@ static NTSTATUS submit(void *p)
                     struct mfx_temporal_key want;
                     memset(&want, 0, sizeof(want));
                     want.color_fmt = color_view.pixelFormat;
-                    want.depth_fmt = depth_tex.pixelFormat;
+                    // `HAYT_METALFX_DROPS` (mfx-drops.h): MetalFX gets a depth of its own, in which a raindrop is far away. FSR 4 reads the title's.
+                    int mfx_alone = 1;
+#ifdef HAYT_HAVE_FSR4
+                    mfx_alone = !fsr4_requested() || atomic_load(&fsr4_failed);
+#endif
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    struct mfx_drop_args da;
+                    int drops_r32f = 0;
+                    id<MTLTexture> deep = mfx_alone ? mfx_drops_depth(&da, &drops_r32f, depth_tex, motion_tex, uflags, in_w, in_h,
+                        (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y, cam_near, cb_retain) : nil;
+                    const int drops = deep != nil;
+                    if (!drops) deep = depth_tex;
+                    want.depth_fmt = deep.pixelFormat;
                     want.motion_fmt = motion_tex.pixelFormat;
                     want.reactive_fmt = use_reactive ? reactive_tex.pixelFormat : MTLPixelFormatInvalid;
                     want.in_w = color_view.width;
@@ -961,7 +973,7 @@ static NTSTATUS submit(void *p)
                             }
                         }
                         int usage_ok = ((color_view.usage & mfx_temporal.colorTextureUsage) == mfx_temporal.colorTextureUsage)
-                            && ((depth_tex.usage & mfx_temporal.depthTextureUsage) == mfx_temporal.depthTextureUsage)
+                            && ((deep.usage & mfx_temporal.depthTextureUsage) == mfx_temporal.depthTextureUsage)
                             && ((motion_tex.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage)
                             && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
                         if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -1023,9 +1035,23 @@ static NTSTATUS submit(void *p)
                                     temporal_color = clamp_color;
                                 }
                             }
+                            if (drops) {
+                                COMPUTE
+                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                [compute setComputePipelineState:mfx_drop_pipeline(drops_r32f)];
+                                RESET_COMPUTE_CACHE();
+                                [compute setTexture:depth_tex atIndex:0];
+                                [compute setTexture:motion_tex atIndex:1];
+                                [compute setTexture:deep atIndex:2];
+                                [compute setBytes:&da length:sizeof(da) atIndex:0];
+                                [compute dispatchThreadgroups:MTLSizeMake((in_w + 7) / 8, (in_h + 7) / 8, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                compute_dirty = 1;
+                                [cb_retain addObject:deep];
+                            }
                             FLUSH_PRE_MFX();
                             mfx_temporal.colorTexture = temporal_color;
-                            mfx_temporal.depthTexture = depth_tex;
+                            mfx_temporal.depthTexture = deep;
                             mfx_temporal.motionTexture = motion_tex;
                             mfx_temporal.outputTexture = out_tex;
                             mfx_temporal.exposureTexture = auto_exp ? nil : exp_r16;

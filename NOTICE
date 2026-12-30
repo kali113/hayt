@@ -249,6 +249,10 @@ Adapted third-party GPL-3.0-or-later code
   The Core ML models are written on the user's Mac from AMD's model there and
   are never part of this repository.
 
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+- (GPL-3.0-or-later) The raindrop depth for MetalFX (bridge/metal/mfx-drops.h,
+  tools/tests/mfx-drops.sh).
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,
