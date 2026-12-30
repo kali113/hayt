@@ -1889,8 +1889,7 @@ impl Prebuild {
                     }
                 }
             }
-            library::note_prebuilt(self.key());
-            library::save(false);
+            library::note_prebuilt_kind(self.key(), self.graphics.is_none());
             return Ok(());
         }
         #[cfg(not(windows))]
@@ -1933,11 +1932,24 @@ pub fn pipeline_counts() -> (u64, u64) {
     (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
 }
 
+/// Opens the Metal bridge & active archive shards before checking prebuilt keys.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn prepare_metal_prebuild() {
+    library::prepare_metal_prebuild();
+}
+
 /// Whether a pre-build has put the title pipeline `key` in the library
 /// (a second pre-build skips it without translating or loading anything).
 #[cfg(any(windows, target_os = "macos"))]
 pub fn prebuilt(key: &str) -> bool {
     library::prebuilt(key)
+}
+
+/// Whether a pre-build has put the compute (`compute == true`) or graphics/mesh
+/// (`compute == false`) title pipeline `key` in the active archive/library.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn prebuilt_for_kind(key: &str, compute: bool) -> bool {
+    library::prebuilt_kind(key, compute)
 }
 
 /// Whether an earlier run drew or dispatched with the title pipeline `key`.

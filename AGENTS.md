@@ -73,7 +73,7 @@ open Hayt.app
 ## Defaults & configuration (`crates/hayt-core/src/run_config.rs`)
 
 - **6-layer linear precedence:** `CompiledDefault → HardwarePolicy → Profile → SettingsIni → ExplicitEnv → Fallback`. Every launch emits a single-line `hayt-run:` manifest with `blake3` `intent=` and `effective=` hashes.
-- **Declarative profiles (`profiles/*.toml`):** `default`, `16gb-safe`, `series-s-1080p-rt`, `seriesx-1440p-rt`, `seriesx-1440p-high-rt`, `seriesx-4k-rt`, `bench-seriesx-1440p-nofg`.
+- **Declarative profiles (`profiles/*.toml`):** `default`, `16gb-safe`, `series-s-1080p-rt`, `seriesx-1440p-rt`, `seriesx-1440p-high-rt`, `seriesx-1440p-pro-rt`, `seriesx-4k-rt`, `seriesx-4k-pro-rt`, `bench-seriesx-1440p-nofg`.
 - **Automatic hardware policies:**
   - Apple 7–10 GPU rules (`HAYT_NATIVE_ATOMICS`, `HAYT_NATIVE_F16`, `HAYT_AGX_FAST_VALU`, `HAYT_FSR4_KERNELS`, `HAYT_METALFX_FG_SETTLE`, `HAYT_MTL4_CLAMP_BARRIER`, `HAYT_METAL_PRESENT_FILTER`, etc.)
   - RAM-tiered heaps/memcache and idle texture reclamation (`HAYT_IDLE_TEXTURE_MEMORY=30` on `<=24 GB`, `60` on `>=36 GB`)
@@ -81,8 +81,8 @@ open Hayt.app
   - Launch yield default: `hayt-cli` defaults `PTHREAD_YIELD_TO_ZERO=0` on launch to avoid macOS `sched_yield()` `DEPRESSPRI` stalls
   - macOS safety clamps (macOS 15 disables Metal 4 / Frame Generation; macOS 26 forces `HAYT_METAL_MTL4_COMPILER=0`)
 - **In-game overlays & saves:** `F9` toggles the 1:1 Retina HUD; `F10` opens the live settings overlay saving to `~/Library/Application Support/Hayt/Saves/<title id>/settings.ini` (`tools/macos/saves-folder.sh path`).
-- **Optional FSR 4 upscaler:** `sh bridge/fsr4/install.sh` (or **System → FSR 4 upscaler** in `Hayt.app`).
-- **Clean-room benchmarking:** `hayt bench {run,ab,score,compare,flicker}` (`docs/BENCHMARKING.md`, requires external `--bench-dir` / `HAYT_BENCH_DIR`).
+- **FSR 4 v5.3 & AMD Redstone ML FG:** Installed automatically during base setup (`./setup.sh` / `tools/macos/install-mast.sh`, non-fatal fallback to MetalFX if offline); reinstall or upgrade via `hayt install fsr4` / `hayt install redstone` or `Hayt.app` (**Play** banner / **System**). Default on Apple 9+ (M3–M5); MetalFX stays default on Apple 7–8 (M1–M2).
+- **Clean-room benchmarking & reporting:** `hayt bench {run,ab,score,report,compare,flicker}` (`docs/BENCHMARKING.md`, `run` requires external `--bench-dir` / `HAYT_BENCH_DIR`) and `hayt run --benchmark` for pure FG-Off MetalWatch reports.
 
 ## Developing & changing code
 
@@ -91,7 +91,7 @@ open Hayt.app
 - **Configuration & bridge discipline:**
   - Register every user-facing `HAYT_*` variable in `crates/hayt-core/src/run_config.rs` (never scatter ad-hoc `getenv()` defaults in shell scripts).
   - Put Apple GPU / RAM / macOS / runtime rules in `HardwarePolicy` (`crates/hayt-core/src/run_config.rs`).
-  - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 41) and verify with `sh tools/tests/bridge-abi-parity.sh`.
+  - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 42) and verify with `sh tools/tests/bridge-abi-parity.sh`.
 - **Build commands:**
   - Host CLI: `cargo build --release -p hayt-cli`
   - Guest runtime (ARM64EC for ARM64 Wine / `x86_64` for Mast): `cargo build --release -p hayt --target arm64ec-pc-windows-msvc` or `--target x86_64-pc-windows-gnullvm`

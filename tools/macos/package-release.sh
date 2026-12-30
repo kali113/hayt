@@ -14,7 +14,7 @@ cd "$work/Hayt"
 version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
 [[ $tag == "v$version" ]] || { echo "Expected tag v$version, got $tag" >&2; exit 1; }
 
-bash "./Build Launcher.command"
+HAYT_SKIP_APP_LINK=1 bash "./Build Launcher.command"
 mv target "$work/build"
 [[ $(plutil -extract CFBundleShortVersionString raw Hayt.app/Contents/Info.plist) == "$version" ]]
 lipo Hayt.app/Contents/MacOS/Hayt -verify_arch arm64

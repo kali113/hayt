@@ -15,4 +15,9 @@ enum Displays {
             return ConnectedDisplay(uuid: text.uppercased(), name: screen.localizedName, builtin: CGDisplayIsBuiltin(id) != 0)
         }
     }
+
+    /// True when any connected screen reports EDR (HDR) headroom above SDR 1.0.
+    static var hasHDRDisplay: Bool {
+        NSScreen.screens.contains { $0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 }
+    }
 }

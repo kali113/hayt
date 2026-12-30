@@ -4,6 +4,7 @@ let root = URL(fileURLWithPath: "/")
 
 @main
 struct UpdateTests {
+    @MainActor
     static func main() throws {
         func release(_ tag: String, draft: Bool = false, prerelease: Bool = false) -> Release {
             Release(tag_name: tag, assets: [], draft: draft, prerelease: prerelease)
@@ -37,5 +38,22 @@ struct UpdateTests {
         let nsTags = "a\t\(nsPrefix)v0.1.2\nb\trefs/namespaces/z6MkUntrusted/refs/tags/v9.9.9\nc\t\(nsPrefix)v0.1.10\n"
         let nsMirrored = Release.newest(lsRemote: nsTags, mirror: "https://mirror.invalid/Hayt.git", tagPrefix: nsPrefix)
         precondition(nsMirrored?.tag_name == "v0.1.10" && nsMirrored?.mirrorTagPrefix == nsPrefix)
+
+        let now = Date(timeIntervalSince1970: 10_000)
+        precondition(Updater.shouldAutoCheck(now: now, lastChecked: nil, cooldown: 900))
+        precondition(!Updater.shouldAutoCheck(now: now, lastChecked: now.addingTimeInterval(-899), cooldown: 900))
+        precondition(Updater.shouldAutoCheck(now: now, lastChecked: now.addingTimeInterval(-900), cooldown: 900))
+
+        let updater = Updater()
+        precondition(!updater.showsBanner)
+        updater.available = release("v0.1.1")
+        precondition(updater.showsBanner)
+        updater.dismissBanner()
+        precondition(updater.available?.tag_name == "v0.1.1" && !updater.showsBanner)
+        updater.showBanner()
+        precondition(updater.showsBanner)
+        updater.dismissBanner()
+        updater.available = release("v0.1.2")
+        precondition(updater.showsBanner, "newer release must re-show banner after dismissing an older tag")
     }
 }

@@ -570,8 +570,10 @@ const METAL_PREBUILT_FILE: &str = "prebuilt-metal-pipelines.txt";
 
 struct MetalPrebuilt {
     tag: String,
-    keys: HashSet<String>,
+    compute_keys: HashSet<String>,
+    graphics_keys: HashSet<String>,
     changed: bool,
+    loaded_with_bridge: bool,
 }
 
 static METAL_PREBUILT: Mutex<Option<MetalPrebuilt>> = Mutex::new(None);
@@ -590,37 +592,77 @@ pub(crate) fn canonical_path_for_hash(raw: &str) -> String {
     raw.replace('\\', "/")
 }
 
-fn metal_prebuilt_tag() -> String {
+const METAL_PREBUILT_TAG_VARS: &[&str] = &[
+    "HAYT_CONSOLE",
+    "HAYT_RAYS",
+    "HAYT_RAY_QUERIES",
+    "HAYT_METAL_RT",
+    "HAYT_METAL_RT_POSITIONS_MB",
+    "HAYT_PRO_LOOK",
+    "HAYT_TITLE_PROFILE",
+    "HAYT_AGX_FAST_VALU",
+    "HAYT_RAIN_LAYER",
+    "HAYT_GLASS_SMOOTH",
+    "HAYT_GLASS_LIMIT",
+    "HAYT_NO_DEPTH_WRITE",
+    "HAYT_CONSERVATIVE_HIZ",
+    "HAYT_CONSERVATIVE_GRID",
+    "HAYT_CONSERVATIVE_GRID_LAYERS",
+    "HAYT_MAKEUP_FIX",
+    "HAYT_CUBE_ARRAYS",
+    "HAYT_RAY_OWN_LANES",
+    "HAYT_HAIR_BLUR",
+    "HAYT_DEPTH_OF_FIELD",
+    "HAYT_VIGNETTE",
+    "HAYT_DARK_EDGES",
+    "HAYT_HEAT_HAZE",
+    "HAYT_SHADER_REPLACE",
+    "HAYT_SHADER_REPLACE_DIR",
+    "HAYT_GPU",
+    "HAYT_METAL_CACHE",
+    "HAYT_METAL_MTL4_COMPILER",
+    "HAYT_METAL_MTL4_FLEX_PSO",
+    "HAYT_METAL_IR_FLAGS",
+    "HAYT_METAL_BOUNDS",
+    "HAYT_METAL_NATIVE_SAMPLES",
+    "HAYT_METAL_F16_RNE",
+    "HAYT_METAL_REQ_TPG",
+    "HAYT_METAL_FWD_PROGRESS",
+    "HAYT_METAL_CONTENTION_RELIEF",
+    "HAYT_METAL_ARCHIVE_WRITE",
+    "HAYT_AIR_DIRECT",
+];
+
+fn metal_prebuilt_tag_for(
+    source_hash: &str,
+    translation_build: &[u8],
+    os_build: &str,
+    compiler_mtl4: Option<bool>,
+    full_reflections: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"hayt-metal-prebuilt-v3-air-direct");
-    h.update(hayt_shader::SOURCE_HASH.as_bytes());
-    h.update(crate::shader_cache::translation_build(crate::shader_cache::runtime_options()));
-    for var in [
-        "HAYT_METAL_CACHE",
-        "HAYT_METAL_MTL4_COMPILER",
-        "HAYT_METAL_REQ_TPG",
-        "HAYT_METAL_FWD_PROGRESS",
-        "HAYT_METAL_CONTENTION_RELIEF",
-        "HAYT_METAL_IR_FLAGS",
-        "HAYT_METAL_BOUNDS",
-        "HAYT_METAL_NATIVE_SAMPLES",
-        "HAYT_METAL_ARCHIVE_WRITE",
-        "HAYT_SHADER_REPLACE",
-        "HAYT_SHADER_REPLACE_DIR",
-        "HAYT_GLASS_LIMIT",
-        "HAYT_NO_DEPTH_WRITE",
-        "HAYT_CONSERVATIVE_HIZ",
-        "HAYT_MAKEUP_FIX",
-        "HAYT_CUBE_ARRAYS",
-        "HAYT_RAY_OWN_LANES",
-        "HAYT_CONSERVATIVE_GRID",
-        "HAYT_CONSERVATIVE_GRID_LAYERS",
-        "HAYT_HAIR_BLUR",
-        "HAYT_AIR_DIRECT",
-    ] {
+    h.update(b"hayt-metal-prebuilt-v4-air-direct");
+    h.update(&[0]);
+    h.update(source_hash.as_bytes());
+    h.update(&[0]);
+    h.update(translation_build);
+    h.update(&[0]);
+    h.update(os_build.as_bytes());
+    h.update(&[0]);
+    h.update(match compiler_mtl4 {
+        Some(true) => b"m4",
+        Some(false) => b"m3",
+        None => b"auto",
+    });
+    if full_reflections {
+        h.update(b"\0full-reflections");
+    }
+    for var in METAL_PREBUILT_TAG_VARS {
         h.update(&[0]);
-        if let Ok(v) = std::env::var(var) {
-            if matches!(var, "HAYT_SHADER_REPLACE_DIR" | "HAYT_METAL_CACHE") {
+        if let Some(v) = env_lookup(var) {
+            if matches!(*var, "HAYT_SHADER_REPLACE_DIR" | "HAYT_TITLE_PROFILE" | "HAYT_METAL_CACHE")
+            {
                 h.update(canonical_path_for_hash(&v).as_bytes());
             } else {
                 h.update(v.as_bytes());
@@ -630,34 +672,147 @@ fn metal_prebuilt_tag() -> String {
     h.finalize().to_hex()[..32].to_owned()
 }
 
+fn metal_prebuilt_tag(compiler_mtl4: Option<bool>) -> String {
+    metal_prebuilt_tag_for(
+        hayt_shader::SOURCE_HASH,
+        crate::shader_cache::translation_build(crate::shader_cache::runtime_options()),
+        crate::metal::macos_os_build(),
+        compiler_mtl4,
+        crate::full_reflections::on(),
+        |var| std::env::var(var).ok(),
+    )
+}
+
+fn metal_no_cache_active() -> bool {
+    std::env::var("HAYT_METAL_NO_CACHE").is_ok_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    })
+}
+
+fn metal_prebuilt_trust(
+    force: bool,
+    no_cache: bool,
+    bridge_stats: Option<(bool, u64)>,
+    presence: crate::metal::ArchivePresence,
+) -> (bool, bool) {
+    if force || no_cache {
+        return (false, false);
+    }
+    if let Some((enabled, shards_loaded)) = bridge_stats
+        && (!enabled || shards_loaded == 0)
+    {
+        return (false, false);
+    }
+    (presence.compute_shards > 0, presence.graphics_shards > 0)
+}
+
+fn parse_metal_prebuilt_list(
+    list: &[u8],
+    tag: &str,
+    trust_compute: bool,
+    trust_graphics: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut compute = HashSet::new();
+    let mut graphics = HashSet::new();
+    if !trust_compute && !trust_graphics {
+        return (compute, graphics);
+    }
+    let text = String::from_utf8_lossy(list);
+    let mut lines = text.lines();
+    if lines.next() != Some(tag) {
+        return (compute, graphics);
+    }
+    for line in lines {
+        if let Some(key) = line.strip_prefix("c:") {
+            if trust_compute && !key.is_empty() {
+                compute.insert(key.to_owned());
+            }
+        } else if let Some(key) = line.strip_prefix("g:")
+            && trust_graphics
+            && !key.is_empty()
+        {
+            graphics.insert(key.to_owned());
+        }
+    }
+    (compute, graphics)
+}
+
+fn format_metal_prebuilt_list(
+    tag: &str,
+    compute: &HashSet<String>,
+    graphics: &HashSet<String>,
+) -> String {
+    let mut lines = Vec::with_capacity(1 + compute.len() + graphics.len());
+    lines.push(tag.to_owned());
+    let mut c: Vec<&str> = compute.iter().map(String::as_str).collect();
+    c.sort_unstable();
+    for key in c {
+        lines.push(format!("c:{key}"));
+    }
+    let mut g: Vec<&str> = graphics.iter().map(String::as_str).collect();
+    g.sort_unstable();
+    for key in g {
+        lines.push(format!("g:{key}"));
+    }
+    lines.join("\n")
+}
+
+/// Ensures the Metal bridge & active binary archive shards are opened before
+/// querying `prebuilt-metal-pipelines.txt`, resetting any pre-bridge cache.
+pub(crate) fn prepare_metal_prebuild() {
+    if !crate::metal::on() {
+        return;
+    }
+    let _ = crate::metal::metal();
+    let mut guard = METAL_PREBUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|m| !m.loaded_with_bridge) {
+        *guard = None;
+    }
+}
+
 fn with_metal_prebuilt<R>(f: impl FnOnce(&mut MetalPrebuilt) -> R) -> R {
     let mut guard = METAL_PREBUILT.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(|| {
-        let tag = metal_prebuilt_tag();
-        let keys = if crate::metal::has_archive_files() {
-            DIR.get()
-                .and_then(|d| crate::read_file(&d.join(METAL_PREBUILT_FILE)).ok())
-                .map(|b| listed(&b, &tag))
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
-        };
+        let bridge_info = crate::metal::made().map(|m| {
+            let s = m.archive_stats(false);
+            (s.enabled != 0, s.shards_loaded, s.compiler_mtl4 != 0)
+        });
+        let loaded_with_bridge = bridge_info.is_some();
+        let compiler_mtl4 = bridge_info.map(|(_, _, m4)| m4);
+        let bridge_stats = bridge_info.map(|(enabled, shards, _)| (enabled, shards));
+        let tag = metal_prebuilt_tag(compiler_mtl4);
+        let force = std::env::var("HAYT_PREWARM_FORCE").as_deref() == Ok("1");
+        let no_cache = metal_no_cache_active();
+        let presence = crate::metal::archive_presence(compiler_mtl4);
+        let (trust_compute, trust_graphics) =
+            metal_prebuilt_trust(force, no_cache, bridge_stats, presence);
+        let (compute_keys, graphics_keys) = DIR
+            .get()
+            .and_then(|d| crate::read_file(&d.join(METAL_PREBUILT_FILE)).ok())
+            .map(|b| parse_metal_prebuilt_list(&b, &tag, trust_compute, trust_graphics))
+            .unwrap_or_default();
         MetalPrebuilt {
             tag,
-            keys,
-            changed: false,
+            compute_keys,
+            graphics_keys,
+            changed: force && !no_cache,
+            loaded_with_bridge,
         }
     });
     f(state)
 }
 
 fn save_metal_prebuilt_in(dir: &std::path::Path) {
+    if metal_no_cache_active() {
+        return;
+    }
     let payload = with_metal_prebuilt(|m| {
         if !m.changed {
             return None;
         }
         m.changed = false;
-        Some(list(&m.tag, &m.keys))
+        Some(format_metal_prebuilt_list(&m.tag, &m.compute_keys, &m.graphics_keys))
     });
     if let Some(text) = payload {
         let _ = crate::make_dir(dir)
@@ -667,8 +822,20 @@ fn save_metal_prebuilt_in(dir: &std::path::Path) {
 
 /// Whether the pre-build has the title pipeline `key` in the library.
 pub(crate) fn prebuilt(key: &str) -> bool {
+    prebuilt_kind(key, false)
+}
+
+/// Whether the pre-build has the title pipeline `key` (compute vs graphics/mesh)
+/// backed by the active library/archive shards.
+pub(crate) fn prebuilt_kind(key: &str, is_compute: bool) -> bool {
     if crate::metal::on() {
-        return with_metal_prebuilt(|m| m.keys.contains(key));
+        return with_metal_prebuilt(|m| {
+            if is_compute {
+                m.compute_keys.contains(key)
+            } else {
+                m.graphics_keys.contains(key)
+            }
+        });
     }
     #[cfg(windows)]
     {
@@ -688,9 +855,19 @@ pub(crate) fn prebuilt(key: &str) -> bool {
 
 /// The pre-build has the title pipeline `key` in the library now.
 pub(crate) fn note_prebuilt(key: String) {
+    note_prebuilt_kind(key, false);
+}
+
+/// Records that the title pipeline `key` (compute vs graphics/mesh) was built.
+pub(crate) fn note_prebuilt_kind(key: String, is_compute: bool) {
     if crate::metal::on() {
         with_metal_prebuilt(|m| {
-            m.changed |= m.keys.insert(key);
+            let inserted = if is_compute {
+                m.compute_keys.insert(key)
+            } else {
+                m.graphics_keys.insert(key)
+            };
+            m.changed |= inserted;
         });
         return;
     }
@@ -867,7 +1044,9 @@ pub(crate) fn save(now: bool) {
     }
     #[cfg(not(windows))]
     {
-        if crate::metal::on() {
+        // Only persist prebuilt-metal-pipelines.txt on explicit post-flush saves (`now == true`)
+        // so cancelled or failed Metal archive flushes can never leave stale keys on disk.
+        if now && crate::metal::on() {
             save_metal_prebuilt_in(dir);
         }
         if !USED_CHANGED.swap(false, Ordering::Relaxed) {
@@ -887,8 +1066,8 @@ pub(crate) fn save(now: bool) {
     {
         let Some(library) = library() else {
             // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
-            // early-pipelines list and Metal prebuilt index.
-            if crate::metal::on() {
+            // early-pipelines list and Metal prebuilt index (only on post-flush `now == true`).
+            if now && crate::metal::on() {
                 save_metal_prebuilt_in(dir);
             }
             if !USED_CHANGED.swap(false, Ordering::Relaxed) {
@@ -1992,5 +2171,92 @@ impl Shared {
         }
         // Made before the library was replaced: the next run makes it.
         assert!(!loads(0, &asked));
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod metal_prebuilt_tests {
+    use super::{
+        format_metal_prebuilt_list, metal_prebuilt_tag_for, metal_prebuilt_trust,
+        parse_metal_prebuilt_list,
+    };
+    use crate::metal::ArchivePresence;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn metal_prebuilt_tag_tracks_shader_profile_compiler_and_os_build() {
+        let base_env: HashMap<&str, &str> = HashMap::new();
+        let tag = |env: &HashMap<&str, &str>, os: &str, m4: Option<bool>, full_refl: bool| {
+            metal_prebuilt_tag_for("src-hash", b"tx-build", os, m4, full_refl, |k| {
+                env.get(k).map(|v| (*v).to_owned())
+            })
+        };
+        let t0 = tag(&base_env, "27A100", Some(true), false);
+        assert_ne!(t0, tag(&base_env, "27A200", Some(true), false), "OS build change must bust tag");
+        assert_ne!(t0, tag(&base_env, "27A100", Some(false), false), "Metal 3 vs Metal 4 must bust tag");
+        assert_ne!(t0, tag(&base_env, "27A100", Some(true), true), "full reflections must bust tag");
+
+        for (k, v) in [
+            ("HAYT_CONSOLE", "series-x"),
+            ("HAYT_RAYS", "1"),
+            ("HAYT_PRO_LOOK", "1"),
+            ("HAYT_DEPTH_OF_FIELD", "0"),
+            ("HAYT_VIGNETTE", "0"),
+            ("HAYT_METAL_MTL4_FLEX_PSO", "1"),
+            ("HAYT_METAL_F16_RNE", "1"),
+        ] {
+            let mut env = base_env.clone();
+            env.insert(k, v);
+            assert_ne!(t0, tag(&env, "27A100", Some(true), false), "{k} must bust tag");
+        }
+    }
+
+    #[test]
+    fn metal_prebuilt_trust_blocks_force_empty_and_compute_only_graphics() {
+        let full = ArchivePresence {
+            compute_shards: 1,
+            graphics_shards: 2,
+            other_archives: 0,
+        };
+        let compute_only = ArchivePresence {
+            compute_shards: 1,
+            graphics_shards: 0,
+            other_archives: 0,
+        };
+        assert_eq!(metal_prebuilt_trust(true, false, Some((true, 3)), full), (false, false));
+        assert_eq!(metal_prebuilt_trust(false, true, Some((true, 3)), full), (false, false));
+        assert_eq!(metal_prebuilt_trust(false, false, Some((false, 3)), full), (false, false));
+        assert_eq!(metal_prebuilt_trust(false, false, Some((true, 0)), full), (false, false));
+        assert_eq!(
+            metal_prebuilt_trust(false, false, Some((true, 1)), compute_only),
+            (true, false),
+            "compute-only shards must never trust graphics prebuilt keys"
+        );
+        assert_eq!(
+            metal_prebuilt_trust(false, false, Some((true, 3)), full),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn metal_prebuilt_list_roundtrips_and_gates_by_kind_and_tag() {
+        let c: HashSet<String> = ["comp1".to_owned(), "comp2".to_owned()].into_iter().collect();
+        let g: HashSet<String> = ["gfx1".to_owned()].into_iter().collect();
+        let text = format_metal_prebuilt_list("tag-a", &c, &g);
+
+        assert_eq!(
+            parse_metal_prebuilt_list(text.as_bytes(), "tag-a", true, true),
+            (c.clone(), g.clone())
+        );
+        assert_eq!(
+            parse_metal_prebuilt_list(text.as_bytes(), "tag-a", true, false),
+            (c, HashSet::new()),
+            "missing graphics shards must drop graphics keys while keeping compute keys"
+        );
+        assert_eq!(
+            parse_metal_prebuilt_list(text.as_bytes(), "tag-b", true, true),
+            (HashSet::new(), HashSet::new()),
+            "tag mismatch must drop all keys"
+        );
     }
 }

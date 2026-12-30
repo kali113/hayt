@@ -136,10 +136,27 @@ struct UpdateError: LocalizedError {
 @MainActor
 final class Updater: ObservableObject {
     @Published var available: Release?
+    @Published var dismissedTag: String?
     @Published var checking = false
     @Published var installing = false
     @Published var notice: String?
-    private var started = false
+
+    private var lastETag: String?
+    private var lastCheckedAt: Date?
+    private var pollTimer: Timer?
+
+    nonisolated static let autoCheckInterval: TimeInterval = 30 * 60
+    nonisolated static let focusCheckCooldown: TimeInterval = 15 * 60
+
+    var showsBanner: Bool {
+        guard let rel = available else { return false }
+        return installing || dismissedTag != rel.tag_name
+    }
+
+    nonisolated static func shouldAutoCheck(now: Date, lastChecked: Date?, cooldown: TimeInterval) -> Bool {
+        guard let lastChecked else { return true }
+        return now.timeIntervalSince(lastChecked) >= cooldown
+    }
 
     /// HTTPS Git mirrors (one per line in mirrors.txt), asked when GitHub does not answer.
     static var mirrors: [Mirror] {
@@ -148,9 +165,33 @@ final class Updater: ObservableObject {
         return text.split(separator: "\n").compactMap { Mirror(line: String($0)) }
     }
 
+    func dismissBanner() {
+        dismissedTag = available?.tag_name
+    }
+
+    func showBanner() {
+        dismissedTag = nil
+    }
+
+    func startAutoChecking(isPaused: @escaping () -> Bool) {
+        checkIfStale(cooldown: Self.focusCheckCooldown, isPaused: isPaused)
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: Self.autoCheckInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.checkIfStale(cooldown: Self.autoCheckInterval, isPaused: isPaused)
+            }
+        }
+    }
+
+    func checkIfStale(cooldown: TimeInterval = Updater.focusCheckCooldown, isPaused: () -> Bool = { false }) {
+        guard !checking, !installing, !isPaused() else { return }
+        guard Self.shouldAutoCheck(now: Date(), lastChecked: lastCheckedAt, cooldown: cooldown) else { return }
+        check(manual: false)
+    }
+
     func check(manual: Bool = false) {
-        guard !checking, !installing, manual || !started else { return }
-        started = true
+        guard !checking, !installing else { return }
+        lastCheckedAt = Date()
         checking = true
         Task {
             defer { checking = false }
@@ -160,20 +201,41 @@ final class Updater: ObservableObject {
             }
             do {
                 let url = URL(string: "https://api.github.com/repos/dartersfloss/hayt/releases/latest")!
-                let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                if !manual, let etag = lastETag {
+                    request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+                }
                 let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode == 304 {
+                    return
+                }
                 try Release.validate(response)
+                if let http = response as? HTTPURLResponse,
+                   let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+                    lastETag = etag
+                }
                 let release = try JSONDecoder().decode(Release.self, from: data)
                 available = release.newer(than: version) ? release : nil
-                if manual && available == nil { notice = "Hayt v\(version) is up to date." }
+                if manual {
+                    if available != nil {
+                        dismissedTag = nil
+                    } else {
+                        notice = "Hayt v\(version) is up to date."
+                    }
+                }
             } catch {
                 // GitHub did not answer: ask the mirrors, in order, for a newer signed release tag.
                 for mirror in Self.mirrors {
                     guard let output = await Release.tags(at: mirror) else { continue }
                     let release = Release.newest(lsRemote: output, mirror: mirror.url, tagPrefix: mirror.tagPrefix)
                     available = release.flatMap { $0.newer(than: version) ? $0 : nil }
-                    if manual && available == nil {
-                        notice = "Hayt v\(version) is up to date. GitHub didn’t answer, so a mirror was checked."
+                    if manual {
+                        if available != nil {
+                            dismissedTag = nil
+                        } else {
+                            notice = "Hayt v\(version) is up to date. GitHub didn’t answer, so a mirror was checked."
+                        }
                     }
                     return
                 }
@@ -190,6 +252,7 @@ final class Updater: ObservableObject {
             do {
                 try await release.install(in: root, resources: resources)
                 available = nil
+                dismissedTag = nil
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.createsNewApplicationInstance = true
                 do {

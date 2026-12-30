@@ -438,31 +438,114 @@ pub fn run(
     Ok(())
 }
 
-/// The cache folder already identifies the translator. Include the pack
-/// revision and runtime variants so switching settings can warm another set.
+/// Non-shader asset extensions skipped when computing a directory warm stamp
+/// so stat-only cache checks stay fast and ignore logs, configs, and media.
 #[cfg(any(windows, target_os = "macos"))]
-fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
-    let meta = pack.metadata().ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+fn skip_for_warm_stamp(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "log" | "ini" | "cfg" | "toml" | "json" | "md"
+            | "png" | "jpg" | "jpeg" | "bmp" | "wav" | "mp3" | "mp4"
+            | "bk2" | "exe" | "dll" | "pdb"
+    )
+}
+
+/// The cache folder already identifies the translator. Include the input
+/// revision (file or directory tree) and shader-relevant runtime variants so
+/// switching shader settings can warm another set without being invalidated by
+/// non-shader flags such as `HAYT_OUTPUT`.
+#[cfg(any(windows, target_os = "macos"))]
+fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut files: Vec<(String, u64, u128)> = Vec::new();
+    for root in paths {
+        if root.is_file() {
+            if skip_for_warm_stamp(root) {
+                continue;
+            }
+            let Ok(meta) = root.metadata() else { continue };
+            if meta.len() > MAX_FILE {
+                continue;
+            }
+            let Ok(modified) = meta.modified().and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)
+            }) else {
+                continue;
+            };
+            let key = hayt_gpu::pipeline::canonical_path_for_hash(&root.to_string_lossy());
+            files.push((key, meta.len(), modified.as_nanos()));
+        } else if root.is_dir() {
+            for entry in walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_map(Result::ok)
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                if skip_for_warm_stamp(p) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.len() > MAX_FILE {
+                    continue;
+                }
+                let Ok(modified) = meta.modified().and_then(|t| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .map_err(std::io::Error::other)
+                }) else {
+                    continue;
+                };
+                let key = hayt_gpu::pipeline::canonical_path_for_hash(&p.to_string_lossy());
+                files.push((key, meta.len(), modified.as_nanos()));
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
     let mut key = blake3::Hasher::new();
+    key.update(b"hayt-warm-v3\0");
     key.update(hayt_gpu::shader_warmup_key());
-    let pack_key = hayt_gpu::pipeline::canonical_path_for_hash(&pack.to_string_lossy());
-    key.update(pack_key.as_bytes());
-    key.update(&meta.len().to_le_bytes());
-    key.update(&modified.as_nanos().to_le_bytes());
+    key.update(&[0]);
+    key.update(hayt_gpu::macos_os_build().as_bytes());
+    for (file_key, len, nanos) in files {
+        key.update(&[0]);
+        key.update(file_key.as_bytes());
+        key.update(&len.to_le_bytes());
+        key.update(&nanos.to_le_bytes());
+    }
     for name in [
         "HAYT_SHADER_REPLACE",
         "HAYT_SHADER_REPLACE_DIR",
         "HAYT_TITLE_PROFILE",
-        "HAYT_OUTPUT",
         "HAYT_CONSOLE",
+        "HAYT_RAYS",
+        "HAYT_RAY_QUERIES",
+        "HAYT_METAL_RT",
+        "HAYT_METAL_RT_POSITIONS_MB",
+        "HAYT_PRO_LOOK",
+        "HAYT_AGX_FAST_VALU",
+        "HAYT_RAIN_LAYER",
+        "HAYT_GLASS_SMOOTH",
+        "HAYT_GLASS_LIMIT",
+        "HAYT_NO_DEPTH_WRITE",
         "HAYT_CONSERVATIVE_HIZ",
+        "HAYT_CONSERVATIVE_GRID",
+        "HAYT_CONSERVATIVE_GRID_LAYERS",
         "HAYT_MAKEUP_FIX",
         "HAYT_CUBE_ARRAYS",
         "HAYT_RAY_OWN_LANES",
+        "HAYT_HAIR_BLUR",
         "HAYT_GPU",
         "HAYT_PREWARM_METAL",
+        "HAYT_METAL_CACHE",
         "HAYT_METAL_MTL4_COMPILER",
+        "HAYT_METAL_MTL4_FLEX_PSO",
         "HAYT_METAL_IR_FLAGS",
         "HAYT_METAL_BOUNDS",
         "HAYT_METAL_NATIVE_SAMPLES",
@@ -475,7 +558,7 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
     ] {
         key.update(&[0]);
         if let Some(value) = std::env::var_os(name) {
-            if matches!(name, "HAYT_SHADER_REPLACE_DIR" | "HAYT_TITLE_PROFILE") {
+            if matches!(name, "HAYT_SHADER_REPLACE_DIR" | "HAYT_TITLE_PROFILE" | "HAYT_METAL_CACHE") {
                 let norm = hayt_gpu::pipeline::canonical_path_for_hash(&value.to_string_lossy());
                 key.update(norm.as_bytes());
             } else {
@@ -487,7 +570,56 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
         key.update(b"full reflections");
     }
     key.update(b"air-direct");
-    Some(dir.join(format!("warm-{}.done", key.finalize().to_hex())))
+    Some(dir.join(format!("warm-v3-{}.done", key.finalize().to_hex())))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn metal_prewarm_expected(metal: bool) -> bool {
+    metal
+        && std::env::var("HAYT_PREWARM_METAL").as_deref() != Ok("0")
+        && std::env::var_os("HAYT_METAL_NO_CACHE").is_none()
+        && std::env::var("HAYT_METAL_CACHE").as_deref() != Ok("0")
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn is_cache_warm(dir: &Path, paths: &[PathBuf], metal: bool) -> (bool, &'static str, Option<PathBuf>) {
+    let stamp = warm_stamp(dir, paths);
+    if std::env::var("HAYT_PREWARM_FORCE").as_deref() == Ok("1") {
+        return (false, "forced", stamp);
+    }
+    let Some(ref stamp_path) = stamp else {
+        return (false, "no-targets", None);
+    };
+    if std::fs::read(stamp_path).as_deref().ok() != Some(b"ok") {
+        return (false, "stamp-missing", stamp);
+    }
+    if metal_prewarm_expected(metal) && !hayt_gpu::metal_has_archive_files() {
+        return (false, "metal-cache-missing", stamp);
+    }
+    (true, "ok", stamp)
+}
+
+/// Pure read-only check of whether the active profile's shader cache is warm.
+/// Never creates directories, opens Metal, or translates shaders.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn check_warm(paths: Vec<PathBuf>) -> Result<bool> {
+    let paths: Vec<PathBuf> = crate::default_paths(paths)?
+        .into_iter()
+        .map(hayt_core::normalize_host_path)
+        .collect();
+    let config = hayt_core::Config::load()?;
+    let shaders_dir = hayt_gpu::shader_cache::cache_bucket_dir(config.cache_dir.join("shaders"));
+    let metal = std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+    if metal {
+        hayt_gpu::use_metal_cache(config.cache_dir.join("metal"));
+    }
+    let early_file = config.cache_dir.join("pipelines").join("early-pipelines.txt");
+    let has_early = early_file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    let (warm, reason, _) = is_cache_warm(&shaders_dir, &paths, metal);
+    println!(
+        "{{\"warm\":{warm},\"mode\":\"auto\",\"reason\":\"{reason}\",\"has_early_pipelines\":{has_early}}}"
+    );
+    Ok(warm)
 }
 
 /// The warm-up (`--cache`): every distinct container found goes through
@@ -511,17 +643,21 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let Some(dir) = hayt_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
     };
-    let mode = std::env::var("HAYT_PREWARM").unwrap_or_default();
-    let stamp = match paths.as_slice() {
-        [pack] if !pipelines && pack.is_file() && matches!(mode.as_str(), "auto" | "1" | "only") => {
-            warm_stamp(&dir, pack)
+    let mode = std::env::var("HAYT_PREWARM").unwrap_or_default().trim().to_ascii_lowercase();
+    let emit_progress = std::env::var_os("HAYT_PREWARM").is_some();
+    let stamp = if mode != "recent" {
+        let (warm_now, _, stamp) = is_cache_warm(&dir, &paths, metal);
+        if mode == "auto" && !pipelines && warm_now {
+            if emit_progress {
+                eprintln!("hayt-prewarm: stage=done warm=1");
+            }
+            println!("Shader pack scan skipped (cache warm).");
+            return Ok(());
         }
-        _ => None,
+        stamp
+    } else {
+        None
     };
-    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(b"ok")) {
-        println!("Shader pack scan skipped (previously processed). Metal pipelines are built during play.");
-        return Ok(());
-    }
     let threads = thread_count(jobs);
     // Recent pipelines fetch their own shaders on demand. Leave the full
     // shader pack completion marker alone, even on a cold cache.
@@ -536,13 +672,10 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     // On native Metal, also warm Stage-2 Metal IR (`.ir` cache) for standalone
     // VS/MS/PS shaders and compile standalone compute PSOs into the Metal archive
     // right alongside Stage-1 DXIL translation (opt-out via HAYT_PREWARM_METAL=0).
-    let warm_metal = metal
-        && !pipelines
-        && std::env::var("HAYT_PREWARM_METAL").as_deref() != Ok("0")
-        && std::env::var_os("HAYT_METAL_NO_CACHE").is_none()
-        && std::env::var("HAYT_METAL_CACHE").as_deref() != Ok("0");
+    let warm_metal = !pipelines && metal_prewarm_expected(metal);
     if warm_metal {
         hayt_gpu::pipeline::enable_prebuild_mode();
+        hayt_gpu::pipeline::prepare_metal_prebuild();
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
@@ -607,7 +740,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     match host.stage {
                                         HwStage::Cs => {
                                             let p = hayt_gpu::pipeline::Prebuild::compute(container);
-                                            if hayt_gpu::pipeline::prebuilt(&p.key()) {
+                                            if hayt_gpu::pipeline::prebuilt_for_kind(&p.key(), true) {
                                                 metal_counts[2].fetch_add(1, Ordering::Relaxed);
                                             } else if p.make().is_ok() {
                                                 metal_counts[1].fetch_add(1, Ordering::Relaxed);
@@ -707,7 +840,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
     }
     if warm_metal {
-        hayt_gpu::pipeline::save_pipeline_cache();
+        let flushed_ok = hayt_gpu::pipeline::finish_metal_prebuild().is_some_and(|[hits, _, _, saved]| {
+            saved > 0 || hits > 0 || hayt_gpu::pipeline::metal_archive_shards_loaded() > 0
+        });
+        if flushed_ok {
+            hayt_gpu::pipeline::save_pipeline_cache();
+        }
         let [ir_warmed, cs_built, cs_cached, metal_failed] = metal_counts.map(AtomicUsize::into_inner);
         println!(
             "metal        {ir_warmed} graphics IR warmed, {cs_built} compute PSOs built, {cs_cached} compute cached, {metal_failed} failed"
@@ -716,11 +854,25 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             println!("metal_archive {summary}");
         }
     }
+    if pipelines {
+        crate::prebuild::run(&paths, threads, false)?;
+    } else if mode == "auto" && metal {
+        let early_file = config.cache_subdir("pipelines")?.join("early-pipelines.txt");
+        if early_file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            if emit_progress {
+                eprintln!(
+                    "hayt-prewarm: stage=pipelines done=0 total=0 pct=0 elapsed_s={}",
+                    started.elapsed().as_secs()
+                );
+            }
+            crate::prebuild::run(&paths, threads, true)?;
+        }
+    }
     if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
         std::fs::write(path, b"ok")?;
     }
-    if pipelines {
-        crate::prebuild::run(&paths, threads, false)?;
+    if emit_progress {
+        eprintln!("hayt-prewarm: stage=done warm=1");
     }
     Ok(())
 }
@@ -742,34 +894,45 @@ pub(crate) fn report<T>(
         return;
     }
     let terminal = std::io::stderr().is_terminal();
+    let structured = !terminal && std::env::var_os("HAYT_PREWARM").is_some();
+    let stage = if what.contains("pipeline") { "pipelines" } else { "shaders" };
     let live = terminal || std::env::var_os("HAYT_PREWARM").is_some();
     let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
-    let line = || {
+    let progress = || {
         // `next` counts jobs handed out; a worker still running holds one.
         let busy = workers.iter().filter(|w| !w.is_finished()).count();
         let taken = next.load(Ordering::Relaxed).min(jobs);
         let done = taken.saturating_sub(busy);
-        format!(
-            "{}: {done} of {jobs} {what} ({}%), {:.0} s{}",
+        let pct = done * 100 / jobs.max(1);
+        let secs = started.elapsed().as_secs_f64();
+        let line = format!(
+            "{}: {done} of {jobs} {what} ({pct}%), {secs:.0} s{}",
             file.display(),
-            done * 100 / jobs.max(1),
-            started.elapsed().as_secs_f64(),
             extra()
-        )
+        );
+        (line, done, pct, secs as u64)
     };
     let mut shown = std::time::Instant::now();
     while !workers.iter().all(|w| w.is_finished()) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if shown.elapsed() >= every {
             shown = std::time::Instant::now();
+            let (line, done, pct, secs) = progress();
             if terminal {
-                eprint!("\r{}", line());
+                eprint!("\r{line}");
             } else {
-                eprintln!("{}", line());
+                eprintln!("{line}");
+                if structured {
+                    eprintln!("hayt-prewarm: stage={stage} done={done} total={jobs} pct={pct} elapsed_s={secs}");
+                }
             }
         }
     }
-    eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
+    let (line, done, pct, secs) = progress();
+    eprintln!("{}{line}", if terminal { "\r" } else { "" });
+    if structured {
+        eprintln!("hayt-prewarm: stage={stage} done={done} total={jobs} pct={pct} elapsed_s={secs}");
+    }
 }
 
 /// Like [`report`], but runs concurrently with a streaming discovery producer
@@ -791,9 +954,10 @@ fn report_streaming<P, T>(
         return;
     }
     let terminal = std::io::stderr().is_terminal();
+    let structured = !terminal && std::env::var_os("HAYT_PREWARM").is_some();
     let live = terminal || std::env::var_os("HAYT_PREWARM").is_some();
     let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
-    let format_line = |final_line: bool| -> Option<String> {
+    let format_line = |final_line: bool| -> Option<(String, usize, usize, usize, u64)> {
         let jobs = if final_line {
             discovered.load(Ordering::Acquire)
         } else {
@@ -820,29 +984,36 @@ fn report_streaming<P, T>(
         } else {
             (done * 100 / jobs.max(1)).min(99)
         };
-        Some(format!(
-            "{}: {done} of {jobs} {what} ({pct}%), {:.0} s{}",
+        let secs = started.elapsed().as_secs_f64();
+        let line = format!(
+            "{}: {done} of {jobs} {what} ({pct}%), {secs:.0} s{}",
             file.display(),
-            started.elapsed().as_secs_f64(),
             extra()
-        ))
+        );
+        Some((line, done, jobs, pct, secs as u64))
     };
     let mut shown = std::time::Instant::now();
     while !producer.is_finished() || !workers.iter().all(|w| w.is_finished()) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if shown.elapsed() >= every {
             shown = std::time::Instant::now();
-            if let Some(line) = format_line(false) {
+            if let Some((line, done, jobs, pct, secs)) = format_line(false) {
                 if terminal {
                     eprint!("\r{line}");
                 } else {
                     eprintln!("{line}");
+                    if structured && jobs >= 100 {
+                        eprintln!("hayt-prewarm: stage=shaders done={done} total={jobs} pct={pct} elapsed_s={secs}");
+                    }
                 }
             }
         }
     }
-    if let Some(line) = format_line(true) {
+    if let Some((line, done, jobs, pct, secs)) = format_line(true) {
         eprintln!("{}{line}", if terminal { "\r" } else { "" });
+        if structured && jobs >= 100 {
+            eprintln!("hayt-prewarm: stage=shaders done={done} total={jobs} pct={pct} elapsed_s={secs}");
+        }
     }
 }
 
@@ -1284,6 +1455,70 @@ fn thread_count(jobs: Option<usize>) -> usize {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod warm_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn warm_stamp_hashes_directory_ignores_logs_and_output_res_and_tracks_shader_flags() {
+        let root = std::env::temp_dir().join(format!(
+            "hayt-warm-stamp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("shaders.pak"), b"pack-v1").unwrap();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let paths = vec![game.clone()];
+        let s0 = warm_stamp(&cache, &paths).expect("stamp for dir");
+
+        // Adding a log or text file must not change the stamp.
+        std::fs::write(game.join("notes.log"), b"hello").unwrap();
+        std::fs::write(game.join("readme.txt"), b"world").unwrap();
+        assert_eq!(warm_stamp(&cache, &paths).unwrap(), s0);
+
+        // SAFETY: isolated unit test env mutation restored before returning.
+        let prev_out = std::env::var_os("HAYT_OUTPUT");
+        let prev_rays = std::env::var_os("HAYT_RAYS");
+        let prev_pro = std::env::var_os("HAYT_PRO_LOOK");
+        unsafe {
+            std::env::set_var("HAYT_OUTPUT", "2304x1440");
+        }
+        assert_eq!(warm_stamp(&cache, &paths).unwrap(), s0);
+
+        unsafe {
+            std::env::set_var("HAYT_RAYS", "1");
+        }
+        let s_rays = warm_stamp(&cache, &paths).unwrap();
+        assert_ne!(s_rays, s0);
+
+        unsafe {
+            std::env::set_var("HAYT_PRO_LOOK", "1");
+        }
+        let s_pro = warm_stamp(&cache, &paths).unwrap();
+        assert_ne!(s_pro, s_rays);
+
+        unsafe {
+            match prev_out {
+                Some(v) => std::env::set_var("HAYT_OUTPUT", v),
+                None => std::env::remove_var("HAYT_OUTPUT"),
+            }
+            match prev_rays {
+                Some(v) => std::env::set_var("HAYT_RAYS", v),
+                None => std::env::remove_var("HAYT_RAYS"),
+            }
+            match prev_pro {
+                Some(v) => std::env::set_var("HAYT_PRO_LOOK", v),
+                None => std::env::remove_var("HAYT_PRO_LOOK"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(all(test, windows))]

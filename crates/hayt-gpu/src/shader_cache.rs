@@ -40,10 +40,15 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the translator-keyed subdirectory inside `dir` without creating it.
+pub fn cache_bucket_dir(dir: PathBuf) -> PathBuf {
+    dir.join(&blake3::Hash::from(*build()).to_hex()[..16])
+}
+
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let dir = cache_bucket_dir(dir);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");

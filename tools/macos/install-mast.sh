@@ -27,47 +27,62 @@ MAST_DMG_X64_SHA="5744f629e6dc4fd896a7dea65276f026935cb0554ef69992b62f501658d1f5
 # 1. Machine and tool checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
 macos_major="${$(sw_vers -productVersion)%%.*}"
-xcode-select -p > /dev/null 2>&1 || die "Xcode Command Line Tools are missing. Install them with: xcode-select --install"
-command -v brew > /dev/null || die "Homebrew is missing. Install it from https://brew.sh and run ./setup.sh again"
-
-rt_exe="$ROOT/target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe"
-if [[ ! -f $rt_exe ]]; then
-  free_gb=$(( $(df -Pk "$ROOT" | awk 'NR == 2 { print $4 }') / 1024 / 1024 ))
-  (( free_gb >= 4 )) || die "first-time Mast setup needs about 4 GB free and this disk has ${free_gb} GB. Free some space and re-run ./setup.sh"
+UPGRADE_MAST_ONLY=0
+if [[ ${1:-} == "--upgrade-mast-only" ]]; then
+  UPGRADE_MAST_ONLY=1
 fi
+if (( ! UPGRADE_MAST_ONLY )); then
+  xcode-select -p > /dev/null 2>&1 || die "Xcode Command Line Tools are missing. Install them with: xcode-select --install"
+  command -v brew > /dev/null || die "Homebrew is missing. Install it from https://brew.sh and run ./setup.sh again"
 
-# 2. Minimal Homebrew formulas for cross-compiling x86_64-pc-windows-gnullvm hayt-rt.exe.
-BREW="$(brew --prefix)"
-wanted=(rustup llvm lld mingw-w64)
-missing=()
-for f in $wanted; do brew list --formula "$f" > /dev/null 2>&1 || missing+=("$f"); done
-if (( ${#missing} )); then
-  say "installing ${missing[*]} with Homebrew"
-  brew install "${missing[@]}" || true
-  failed=()
-  for f in $missing; do brew list --formula "$f" > /dev/null 2>&1 || failed+=("$f"); done
-  (( ${#failed} == 0 )) || die "Homebrew could not install ${failed[*]}. Fix the error above and re-run ./setup.sh"
+  rt_exe="$ROOT/target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe"
+  if [[ ! -f $rt_exe ]]; then
+    free_gb=$(( $(df -Pk "$ROOT" | awk 'NR == 2 { print $4 }') / 1024 / 1024 ))
+    (( free_gb >= 4 )) || die "first-time Mast setup needs about 4 GB free and this disk has ${free_gb} GB. Free some space and re-run ./setup.sh"
+  fi
+
+  # 2. Minimal Homebrew formulas for cross-compiling x86_64-pc-windows-gnullvm hayt-rt.exe.
+  BREW="$(brew --prefix)"
+  wanted=(rustup llvm lld mingw-w64)
+  missing=()
+  for f in $wanted; do brew list --formula "$f" > /dev/null 2>&1 || missing+=("$f"); done
+  if (( ${#missing} )); then
+    say "installing ${missing[*]} with Homebrew"
+    NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}" || true
+    failed=()
+    for f in $missing; do brew list --formula "$f" > /dev/null 2>&1 || failed+=("$f"); done
+    (( ${#failed} == 0 )) || die "Homebrew could not install ${failed[*]}. Fix the error above and re-run ./setup.sh"
+  fi
+  export PATH="$BREW/opt/rustup/bin:$BREW/bin:$PATH"
+
+  # 3. Rust toolchain and x86_64-pc-windows-gnullvm target.
+  say "setting up Rust (x86_64-pc-windows-gnullvm)"
+  rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+  rustup target add x86_64-pc-windows-gnullvm > /dev/null
 fi
-export PATH="$BREW/opt/rustup/bin:$BREW/bin:$PATH"
-
-# 3. Rust toolchain and x86_64-pc-windows-gnullvm target.
-say "setting up Rust (x86_64-pc-windows-gnullvm)"
-rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
-rustup target add x86_64-pc-windows-gnullvm > /dev/null
 
 # 4. Locate or install official signed Mast.app.
 find_mast_app() {
-  local cand
+  if [[ -n ${HAYT_MAST_DIR:-} && -d ${HAYT_MAST_DIR} && ( -x "${HAYT_MAST_DIR}/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast" || -x "${HAYT_MAST_DIR}/Contents/Frameworks/mast.framework/Helpers/mast" ) ]]; then
+    print -r -- "$HAYT_MAST_DIR"
+    return 0
+  fi
+  local best="" best_ver="" cand ver
   for cand in \
-    "${HAYT_MAST_DIR:-}" \
     "/Applications/Mast.app" \
     "$HOME/Applications/Mast.app"; do
-    [[ -n $cand && -d $cand && ( -x "$cand/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast" || -x "$cand/Contents/Frameworks/mast.framework/Helpers/mast" ) ]] && {
-      print -r -- "$cand"
-      return 0
-    }
+    [[ -d $cand && ( -x "$cand/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast" || -x "$cand/Contents/Frameworks/mast.framework/Helpers/mast" ) ]] || continue
+    ver="$(mast_app_version "$cand")"
+    if [[ -z $best ]]; then
+      best="$cand"
+      best_ver="$ver"
+    elif [[ -n $ver ]] && ( [[ -z $best_ver ]] || mast_version_lt "$best_ver" "$ver" ); then
+      best="$cand"
+      best_ver="$ver"
+    fi
   done
-  return 1
+  [[ -n $best ]] || return 1
+  print -r -- "$best"
 }
 
 find_mast_fw() {
@@ -76,15 +91,22 @@ find_mast_fw() {
     "${HAYT_MAST_DIR:-}" \
     "${HAYT_MAST_DIR:+$HAYT_MAST_DIR/Contents/Frameworks/mast.framework}" \
     "${HAYT_MAST_DIR:+$HAYT_MAST_DIR/mast.framework}" \
-    "$ROOT/target/mast/mast.framework" \
-    "/Applications/Mast.app/Contents/Frameworks/mast.framework" \
-    "$HOME/Applications/Mast.app/Contents/Frameworks/mast.framework" \
-    "/Library/Frameworks/mast.framework"; do
+    "$ROOT/target/mast/mast.framework"; do
     [[ -n $cand && ( -x "$cand/Versions/Current/Helpers/mast" || -x "$cand/Helpers/mast" ) ]] && {
       print -r -- "$cand"
       return 0
     }
   done
+  local best_app
+  if best_app="$(find_mast_app)"; then
+    print -r -- "$best_app/Contents/Frameworks/mast.framework"
+    return 0
+  fi
+  cand="/Library/Frameworks/mast.framework"
+  [[ -x "$cand/Versions/Current/Helpers/mast" || -x "$cand/Helpers/mast" ]] && {
+    print -r -- "$cand"
+    return 0
+  }
   return 1
 }
 
@@ -333,7 +355,7 @@ install_mast_direct_dmg() {
   [[ -d "$mount_pt/Mast.app" ]] || die "Mast.app missing inside $dmg_name"
   verify_mast_app "$mount_pt/Mast.app"
 
-  if [[ -w /Applications ]]; then
+  if [[ -w /Applications && ( ! -e /Applications/Mast.app || -w /Applications/Mast.app ) ]]; then
     dest_dir="/Applications"
   else
     dest_dir="$HOME/Applications"
@@ -355,7 +377,7 @@ install_mast_direct_dmg() {
 install_or_upgrade_mast() {
   local action="${1:-install}"
   local installed=0
-  if [[ ${HAYT_MAST_DIRECT_DMG:-0} != 1 ]]; then
+  if [[ ${HAYT_MAST_DIRECT_DMG:-0} != 1 ]] && command -v brew > /dev/null 2>&1; then
     if [[ $action == upgrade ]]; then
       say "upgrading Mast Framework via Homebrew cask (metalsharp/tap/mast)"
       local tap_repo
@@ -363,8 +385,8 @@ install_or_upgrade_mast() {
       if [[ -n $tap_repo && -d "$tap_repo/.git" ]]; then
         git -C "$tap_repo" pull --ff-only --quiet 2>/dev/null || true
       fi
-      if HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade --cask metalsharp/tap/mast \
-        || HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask --force metalsharp/tap/mast; then
+      if NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade --cask metalsharp/tap/mast \
+        || NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask --force metalsharp/tap/mast; then
         installed=1
         local upgraded_app upgraded_ver
         upgraded_app="$(find_mast_app || true)"
@@ -378,7 +400,7 @@ install_or_upgrade_mast() {
       fi
     else
       say "installing Mast Framework via Homebrew cask (metalsharp/tap/mast)"
-      if HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask metalsharp/tap/mast; then
+      if NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask metalsharp/tap/mast; then
         installed=1
       else
         warn "Homebrew cask install failed; falling back to direct signed release DMG"
@@ -389,6 +411,36 @@ install_or_upgrade_mast() {
     install_mast_direct_dmg
   fi
 }
+
+if (( UPGRADE_MAST_ONLY )); then
+  mast_app="$(find_mast_app || true)"
+  installed_ver="${mast_app:+$(mast_app_version "$mast_app")}"
+  mast_fw="${mast_app:+$mast_app/Contents/Frameworks/mast.framework}"
+  if [[ -n $mast_app && -n $installed_ver ]] \
+    && ! mast_version_lt "$installed_ver" "$MAST_VERSION" \
+    && mast_has_disable_lib_val "$mast_fw"; then
+    verify_mast_app "$mast_app"
+    say "Mast Framework is already up to date (v${installed_ver})."
+    exit 0
+  fi
+  if [[ -n $installed_ver ]]; then
+    say "upgrading Mast Framework ($installed_ver -> ${MAST_VERSION}+)"
+  else
+    say "installing Mast Framework (${MAST_VERSION}+)"
+  fi
+  install_or_upgrade_mast upgrade
+  mast_app="$(find_mast_app)" || die "Mast.app was not found after upgrade"
+  verify_mast_app "$mast_app"
+  new_ver="$(mast_app_version "$mast_app")"
+  if [[ -n $new_ver ]] && mast_version_lt "$new_ver" "$MAST_VERSION"; then
+    die "Mast.app at $mast_app is still v${new_ver} after upgrade (expected ${MAST_VERSION}+)"
+  fi
+  new_fw="$mast_app/Contents/Frameworks/mast.framework"
+  mast_has_disable_lib_val "$new_fw" \
+    || die "Upgraded Mast.app at $mast_app lacks disable-library-validation on mast-host"
+  say "Mast Framework upgraded to v${new_ver:-$MAST_VERSION} ($mast_app)."
+  exit 0
+fi
 
 mast_fw=""
 if mast_fw="$(find_mast_fw)"; then
@@ -517,8 +569,11 @@ say "building native Hayt host CLI (hayt)"
 [[ -f hayt.toml ]] || cp hayt.example.toml hayt.toml
 cargo build --release -p hayt-cli || die "failed to build hayt CLI"
 
-say "building Hayt.app launcher"
-bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run --runtime mast"
+if [[ ${HAYT_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
+  say "building Hayt.app launcher"
+  bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run --runtime mast"
+fi
+sh "$ROOT/tools/macos/install-app-link.sh" || true
 
 "$ROOT/target/release/hayt" doctor || true
 

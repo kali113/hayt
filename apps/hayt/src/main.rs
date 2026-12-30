@@ -143,6 +143,11 @@ enum Command {
         /// (with `--pipelines`, then the shader pack's pipelines).
         #[arg(long, conflicts_with_all = ["validate", "list"])]
         cache: bool,
+        /// Check whether the shader cache stamp is already warm without
+        /// opening Metal or translating anything. Prints JSON on stdout and
+        /// exits 0 if warm or 3 if cold.
+        #[arg(long, requires = "cache", conflicts_with_all = ["validate", "list"])]
+        check: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -239,25 +244,37 @@ unsafe extern "system" fn mimalloc_thread_done(_: *mut std::ffi::c_void, reason:
 fn main() -> Result<()> {
     #[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
     start_mimalloc();
-    hayt_core::logging::init("info");
     hayt_metal_bridge::mast_native::install_crt_iat_hooks();
-    struct LogShutdown;
-    impl Drop for LogShutdown {
-        fn drop(&mut self) {
-            hayt_core::logging::shutdown();
-        }
-    }
-    let _log_shutdown = LogShutdown;
-    hayt_core::heapprof::init();
-    hayt_gpu::register_runtime_hooks();
-    hayt_hle::register_subsystem_hooks();
-    hayt_gpu::register_replay_hooks();
     // The audio recorder `run` starts for `HAYT_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if hayt_hle::modules::audio::capture::child() {
         return Ok(());
     }
     let cli = Cli::parse();
+    let quiet_check = matches!(
+        cli.command,
+        Command::Translate {
+            cache: true,
+            check: true,
+            ..
+        }
+    );
+    if !quiet_check {
+        hayt_core::logging::init("info");
+    }
+    struct LogShutdown(bool);
+    impl Drop for LogShutdown {
+        fn drop(&mut self) {
+            if self.0 {
+                hayt_core::logging::shutdown();
+            }
+        }
+    }
+    let _log_shutdown = LogShutdown(!quiet_check);
+    hayt_core::heapprof::init();
+    hayt_gpu::register_runtime_hooks();
+    hayt_hle::register_subsystem_hooks();
+    hayt_gpu::register_replay_hooks();
     // Every command but `run` (which reads and checks the title profile
     // first) takes the defaults of the switches that name the title's shader
     // programs from the profile named, else the built-in ones, so that a
@@ -289,9 +306,30 @@ fn main() -> Result<()> {
         } => shader::run(paths, verbose || disasm, disasm, effects),
         Command::Translate {
             paths,
+            cache: true,
+            check: true,
+            ..
+        } => {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let warm = translate::check_warm(paths)?;
+                if !warm {
+                    std::process::exit(3);
+                }
+                Ok(())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = paths;
+                anyhow::bail!("translate needs a Windows or macOS host for now")
+            }
+        }
+        Command::Translate {
+            paths,
             jobs,
             pipelines,
             cache: true,
+            check: false,
             ..
         } => {
             #[cfg(any(windows, target_os = "macos"))]
@@ -314,6 +352,7 @@ fn main() -> Result<()> {
             jobs,
             cache: false,
             wave32,
+            ..
         } => {
             #[cfg(windows)]
             {

@@ -182,6 +182,7 @@ esac
 #include <atomic>
 #include <mutex>
 #include <memory>
+#include <unistd.h>
 
 namespace {
 struct State {
@@ -340,12 +341,21 @@ int encode(id anycb, id key, id<MTLDevice> device, bool m4, const HaytFSR4Frame 
         !f.mvScaleX || !f.mvScaleY)
         return skip("invalid resolution or motion scale");
     if (!active || active->queue != key) {
-        const char *root = getenv("HAYT_FSR4_ROOT");
-        if (!root || *root != '/') return skip("set HAYT_FSR4_ROOT to the native runtime folder");
+        std::string rootPath;
+        const char *envRoot = getenv("HAYT_FSR4_ROOT");
+        if (envRoot && *envRoot == '/') {
+            rootPath = envRoot;
+        } else if (const char *home = getenv("HOME"); home && *home == '/') {
+            std::string def = std::string(home) + "/Library/Application Support/Hayt/fsr4-native-macos-v5.3";
+            if (access((def + "/build/fsr412_native_1080").c_str(), R_OK) == 0 &&
+                access((def + "/src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").c_str(), R_OK) == 0)
+                rootPath = std::move(def);
+        }
+        if (rootPath.empty()) return skip("set HAYT_FSR4_ROOT to the native runtime folder");
         const char *model = requested_mode();
-        if (!model) return skip("unknown HAYT_FSR4_MODE (lite-rg and full-rg need the port's v4.7 or newer release:"
+        if (!model) return skip("unknown HAYT_FSR4_MODE (lite-rg and full-rg need the port's v5.3 release:"
                                 " sh bridge/fsr4/install.sh)");
-        active = std::make_unique<State>(key, device, root, model);
+        active = std::make_unique<State>(key, device, rootPath.c_str(), model);
     }
 
     auto &s = *active;

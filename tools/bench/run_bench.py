@@ -2698,6 +2698,10 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
+        print(
+            f"[bench-mac] Submit to MetalWatch: ./target/release/hayt bench report {run_dir} --open",
+            file=sys.stderr,
+        )
         return 0
     finally:
         if cloned_root is not None and not args.keep_cloned_cache:

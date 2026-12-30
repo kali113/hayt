@@ -72,11 +72,11 @@ struct BenchmarkReportTests {
         precondition(!cleaned.contains("Z:\\"), "wine Z: path leaked: \(cleaned)")
         precondition(!cleaned.contains(".exe"), "exe name leaked: \(cleaned)")
 
-        // 2. Reject Frame Generation enabled logs
+        // 2a. Normal interactive play session with MetalFX FG ON -> .ready with FG-ON rendered-only MetalWatch option
         let fgLog = """
         hayt-run: profile=seriesx-1440p-rt intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=metalfx/balanced rays=1 fg=1 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
         \(summaryLine(sec: 10, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
-        \(summaryLine(sec: 15, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
+        \(summaryLine(sec: 15, fps: 42.0, frameMs: 23.8, gpuMs: 23.0))
         """
         let fgResult = BenchmarkReport.parse(
             logText: fgLog,
@@ -85,7 +85,39 @@ struct BenchmarkReportTests {
             build: sampleBuild(),
             benchmarkModeLaunch: false
         )
-        precondition(fgResult == .frameGenEnabled, "expected frameGenEnabled, got \(fgResult)")
+        guard case .ready(let fgReport) = fgResult else {
+            fatalError("expected .ready for MetalFX FG session, got \(fgResult)")
+        }
+        precondition(fgReport.frameGenMode == .metalfx, "expected .metalfx, got \(fgReport.frameGenMode)")
+        precondition(fgReport.markdown.contains("MetalFX FG ON"), "markdown missing MetalFX FG note: \(fgReport.markdown)")
+        let fgSubmit = fgReport.submitURL(overrideBase: nil)
+        precondition(fgSubmit != nil)
+        let fgItems = URLComponents(url: fgSubmit!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func fq(_ name: String) -> String? { fgItems.first(where: { $0.name == name })?.value }
+        precondition(fq("fg_mode") == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
+        precondition(fq("title")?.contains("(FG on)") == true)
+        precondition(fq("track") == nil, "track must remain un-prefilled under clean-room policy")
+
+        // 2b. Normal interactive play session with AMD Redstone FG ON -> .ready with FG-ON rendered-only MetalWatch option
+        let rsLog = """
+        hayt-run: profile=seriesx-1440p-rt intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 38.0, frameMs: 26.3, gpuMs: 25.0))
+        \(summaryLine(sec: 15, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
+        """
+        let rsResult = BenchmarkReport.parse(
+            logText: rsLog,
+            telemetry: sampleTelemetry(),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: false
+        )
+        guard case .ready(let rsReport) = rsResult else {
+            fatalError("expected .ready for Redstone FG session, got \(rsResult)")
+        }
+        precondition(rsReport.frameGenMode == .redstone, "expected .redstone, got \(rsReport.frameGenMode)")
+        precondition(rsReport.markdown.contains("AMD Redstone FG ON"), "markdown missing Redstone FG note: \(rsReport.markdown)")
+        let rsItems = URLComponents(url: rsReport.submitURL(overrideBase: nil)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        precondition(rsItems.first(where: { $0.name == "fg_mode" })?.value == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
 
         // 3. Insufficient data when only menu/loading windows are present
         let menuLog = """
@@ -144,6 +176,7 @@ struct BenchmarkReportTests {
         guard case .ready(let report) = parsedMed else {
             fatalError("expected .ready report, got \(parsedMed)")
         }
+        precondition(report.frameGenMode == .off)
         precondition(report.totalGameplayWindows == 8)
         precondition(report.trimmedWarmupWindows == 2)
         precondition(report.measuredWindows == 6)
@@ -209,7 +242,7 @@ struct BenchmarkReportTests {
         precondition(q("template") == "benchmark_report.yml")
         precondition(q("project") == "Hayt")
         precondition(q("track") == nil, "track must remain un-prefilled under clean-room policy")
-        precondition(q("fg_mode")?.contains("Frame Generation OFF") == true)
+        precondition(q("fg_mode") == "Frame Generation OFF (preferred - pure native FPS)")
         precondition(q("metrics")?.contains("1 frames >100 ms") == true)
         precondition(q("stability")?.contains("measured /") == true)
         precondition(q("stability")?.contains("1 frames >100 ms") == true)
@@ -237,6 +270,16 @@ struct BenchmarkReportTests {
         precondition(benchProc.environment?["HAYT_METAL_STATS"] == "1")
         precondition(benchProc.environment?["HAYT_METAL_HITCH_MS"] == "100")
         precondition(settings.values["HAYT_METALFX_FG"] == "1", "benchmarkMode must not mutate saved settings")
+
+        // 9. submissionKey tracks build + profile and falls back to appVersion when gitShortSHA is nil
+        let keyA = BenchmarkReport.submissionKey(build: sampleBuild(), profile: "seriesx-1440p-rt")
+        let keyB = BenchmarkReport.submissionKey(build: BuildMeta(appVersion: "0.1.0", gitShortSHA: "deadbeef", gitDirty: false), profile: "seriesx-1440p-rt")
+        let keyC = BenchmarkReport.submissionKey(build: sampleBuild(), profile: "16gb-safe")
+        let keyNoGit = BenchmarkReport.submissionKey(build: BuildMeta(appVersion: "0.2.0", gitShortSHA: nil, gitDirty: false), profile: "")
+        precondition(keyA == "9dd285d0::seriesx-1440p-rt", "keyA=\(keyA)")
+        precondition(keyA != keyB && keyA != keyC)
+        precondition(keyNoGit == "0.2.0::default", "keyNoGit=\(keyNoGit)")
+        precondition(fgReport.submissionKey == keyA, "fgReport.submissionKey=\(fgReport.submissionKey)")
 
         print("BenchmarkReport tests passed")
     }

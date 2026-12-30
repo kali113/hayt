@@ -24,9 +24,18 @@ hayt bench run --repo . --game /path/to/title.exe --bench-dir /path/to/pack \
 hayt bench score /path/to/run-dir
 hayt bench score --compare /path/to/run-a /path/to/run-b
 
-# Generate a clean-room FG-off Markdown report + prefilled benchmark submission URL
+# Launch a pure native FPS benchmark session (FG off, stats enabled, 100 ms hitch threshold)
+# Interactive CLI runs and `--benchmark` tee into the rolling last-session.log automatically
+hayt run --benchmark /path/to/title.exe
+
+# Generate a clean-room text-only Markdown report + prefilled MetalWatch submission URL
+# Supports both FG-Off runs ("Frame Generation OFF") and normal FG-On play sessions
+# ("FG ON during run, reporting rendered-only native FPS"). Omit path / pass --latest for last-session.log.
+hayt bench report --open
+hayt bench report --copy
+hayt bench report --summary-only
 hayt bench report /path/to/run-dir
-hayt bench report /path/to/hayt.log --url-only
+hayt bench report /path/to/hayt.log --url-only --require-fg-off
 hayt bench report /path/to/run-dir --json --out /tmp/report.json
 
 # Compare visual checkpoints (SSIM, PSNR, 8x8 tile diff, contact sheets, worst-tile zoom)

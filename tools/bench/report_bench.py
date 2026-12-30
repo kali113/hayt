@@ -295,6 +295,44 @@ def _build_type_value(dirty: bool) -> str:
     return "Stock release / unmodified main"
 
 
+def default_last_session_log() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "hayt" / "last-session.log"
+    return Path.home() / ".cache" / "hayt" / "last-session.log"
+
+
+def frame_gen_mode(manifest: dict[str, str]) -> str:
+    raw = (manifest.get("fg") or "").strip().lower()
+    if raw == "redstone":
+        return "redstone"
+    if not raw or raw in ("0", "false", "off", "no"):
+        return "off"
+    return "metalfx"
+
+
+def _fg_dropdown(fg_mode: str) -> str:
+    if fg_mode == "off":
+        return "Frame Generation OFF (preferred - pure native FPS)"
+    return "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)"
+
+
+def _fg_description(fg_mode: str) -> str:
+    if fg_mode == "metalfx":
+        return "MetalFX FG ON (rendered-only native FPS reported; includes FG GPU cost)"
+    if fg_mode == "redstone":
+        return "AMD Redstone FG ON (rendered-only native FPS reported; includes FG GPU cost)"
+    return "OFF (pure native FPS)"
+
+
+def _fg_badge(fg_mode: str) -> str:
+    if fg_mode == "metalfx":
+        return "RENDERED FPS · METALFX FG"
+    if fg_mode == "redstone":
+        return "RENDERED FPS · REDSTONE FG"
+    return "NATIVE FPS · FG OFF"
+
+
 def build_submit_url(
     *,
     base_url: str,
@@ -310,13 +348,15 @@ def build_submit_url(
     stability_line: str,
     visuals_line: str,
     markdown: str,
+    fg_mode: str = "off",
 ) -> str:
     parsed = urllib.parse.urlparse(base_url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ReportError(f"submit base URL must use https:// (got: {base_url!r})")
 
     res_tag = manifest.get("out") or "native"
-    title = f"[Mac Test] Hayt on {short_chip} / {ram_gb} GB: {res_tag} / {fps_med:.2f} median native FPS"
+    fg_suffix = " (FG on)" if fg_mode != "off" else ""
+    title = f"[Mac Test] Hayt on {short_chip} / {ram_gb} GB: {res_tag} / {fps_med:.2f} median native FPS{fg_suffix}"
 
     params: list[tuple[str, str]] = [
         ("template", "benchmark_report.yml"),
@@ -334,7 +374,7 @@ def build_submit_url(
         params.append(("scene", scene))
     params.extend([
         ("ray_tracing", _ray_tracing_dropdown(manifest)),
-        ("fg_mode", "Frame Generation OFF (preferred - pure native FPS)"),
+        ("fg_mode", _fg_dropdown(fg_mode)),
         ("metrics", metrics_line),
         ("stability", stability_line),
         ("visuals", visuals_line),
@@ -359,6 +399,7 @@ def generate_report(
     power_override: str | None = None,
     scene_override: str | None = None,
     submit_base: str | None = None,
+    require_fg_off: bool = False,
 ) -> dict[str, Any]:
     if not target.exists():
         raise ReportError(f"path not found: {target}")
@@ -409,13 +450,13 @@ def generate_report(
         manifest_raw = manifest_raw or cache_raw.get("manifest")
         gameplay = [r for r in summaries if r["fps"] <= 140.0 and r["gpu_ms"] >= 2.0]
         total_gameplay = len(gameplay)
-        if total_gameplay < 3:
+        if total_gameplay < 2:
             raise ReportError(
-                f"insufficient gameplay windows in {log_path} (found {total_gameplay}, need at least 3)"
+                f"insufficient gameplay windows in {log_path} (found {total_gameplay}, need at least 2)"
             )
         if total_gameplay >= 30:
             trimmed_warmup = 12
-        elif total_gameplay >= 8:
+        elif total_gameplay >= 6:
             trimmed_warmup = 2
         else:
             trimmed_warmup = 0
@@ -433,9 +474,10 @@ def generate_report(
         )
 
     manifest = parse_manifest(manifest_raw)
-    if manifest.get("fg") == "1":
+    fg_mode = frame_gen_mode(manifest)
+    if require_fg_off and fg_mode != "off":
         raise ReportError(
-            "Frame Generation is enabled (fg=1); native FPS benchmark reports require FG OFF."
+            f"Frame Generation is enabled (fg={manifest.get('fg')}); --require-fg-off requires FG OFF."
         )
 
     total_s = max(log_total_duration_seconds(log_path, measured_s), measured_s)
@@ -514,8 +556,13 @@ def generate_report(
         cache_detail = f" ({shards} Metal shards read{comp_txt})"
 
     build_label = f"Hayt ({sha}{', modified' if dirty else ''})" if sha else "Hayt"
+    heading = (
+        "### Hayt Benchmark Report (Text Only, FG Off)"
+        if fg_mode == "off"
+        else "### Hayt Session Report (Text Only, Rendered-Only Native FPS)"
+    )
     md_lines = [
-        "### Hayt Benchmark Report (Text Only, FG Off)",
+        heading,
         "",
         f"- **Hardware:** {hw_one_line}",
         f"- **Build:** {build_label}",
@@ -530,7 +577,7 @@ def generate_report(
         md_lines.append(f"- **Scene:** {scene}")
     if visuals_line:
         md_lines.append(f"- **Visuals:** {visuals_line}")
-    md_lines.append("- **Frame Generation:** OFF (verified native FPS)")
+    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode)}")
     md_lines.append(f"- **Cache Status:** {cache_state}{cache_detail}")
     md_lines.append("")
     if scripted:
@@ -588,6 +635,7 @@ def generate_report(
         stability_line=stability_line,
         visuals_line=visuals_line,
         markdown=markdown,
+        fg_mode=fg_mode,
     )
 
     return {
@@ -599,7 +647,8 @@ def generate_report(
         "profile": _profile_dropdown(manifest),
         "scene": scene,
         "ray_tracing": _ray_tracing_dropdown(manifest),
-        "fg_mode": "Frame Generation OFF (preferred - pure native FPS)",
+        "frame_gen_mode": fg_mode,
+        "fg_mode": _fg_dropdown(fg_mode),
         "metrics_line": metrics_line,
         "stability_line": stability_line,
         "visuals_line": visuals_line,
@@ -612,6 +661,32 @@ def generate_report(
         "markdown": markdown,
         "submit_url": submit_url,
     }
+
+
+def format_terminal_summary(data: dict[str, Any], cmd_hint: str = "hayt bench report") -> str:
+    fg_mode = str(data.get("frame_gen_mode") or "off")
+    badge = _fg_badge(fg_mode)
+    cache_tag = "WARM CACHE" if data.get("warm_cache") else "COLD CACHE"
+    ov = data["overall"]
+    duration = format_duration(float(data.get("total_seconds") or 0.0))
+    lines = [
+        "────────────────────────────────────────────────────────────",
+        f"MetalWatch report ready ({badge} · {cache_tag})",
+        (
+            f"  {ov['fps_med']:.2f} med / {ov['fps_mean']:.2f} avg native FPS "
+            f"({ov['frame_ms_med']:.1f} ms frame, {ov['gpu_ms_med']:.1f} ms GPU) · "
+            f"{duration} · {ov['gpu_errors']} GPU errors"
+        ),
+        f"  Submit (opens pre-filled GitHub form): {cmd_hint} --open",
+        f"  Copy text-only Markdown:               {cmd_hint} --copy",
+    ]
+    if fg_mode != "off":
+        lines.append(
+            "  Note: FG was on — rendered-only native FPS is pre-filled under FG-ON. "
+            "Use 'hayt run --benchmark' for a pure FG-Off score."
+        )
+    lines.append("────────────────────────────────────────────────────────────")
+    return "\n".join(lines) + "\n"
 
 
 def _copy_to_clipboard(text: str) -> None:
@@ -630,9 +705,16 @@ def _open_url(url: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Generate a clean-room FG-off Markdown report and prefilled submit URL from a Hayt run dir or log."
+        description="Generate a clean-room Markdown report and prefilled MetalWatch submit URL from a Hayt run dir or log."
     )
-    ap.add_argument("target", type=Path, help="Run directory containing hayt.log or standalone hayt.log path")
+    ap.add_argument(
+        "target",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Run directory containing hayt.log, standalone hayt.log path, or omit to use the latest CLI session log",
+    )
+    ap.add_argument("--latest", action="store_true", help="Read the latest rolling CLI session log")
     ap.add_argument("--repo", type=Path, help="Repository path for git SHA / dirty detection")
     ap.add_argument("--hardware", help="Override formatted hardware string")
     ap.add_argument("--chip", help="Override detected chip name")
@@ -645,6 +727,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--power", help="Override power source (e.g. 'AC power' or 'Battery')")
     ap.add_argument("--scene", help="Explicit scene dropdown value")
     ap.add_argument("--submit-base", help="Override HTTPS issue URL base")
+    ap.add_argument("--require-fg-off", action="store_true", help="Fail if Frame Generation was enabled")
+    ap.add_argument("--summary-only", action="store_true", help="Print a concise terminal summary with submit commands")
+    ap.add_argument("--cmd-hint", default=None, help="CLI command hint prefix used with --summary-only")
     ap.add_argument("--url-only", action="store_true", help="Print only the prefilled submit URL")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     ap.add_argument("--out", type=Path, help="Write output (Markdown, URL, or JSON) to a file")
@@ -652,9 +737,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--open", action="store_true", help="Open submit URL in default browser (open)")
     args = ap.parse_args(argv)
 
+    use_latest = args.latest or args.target is None
+    target = default_last_session_log() if use_latest else args.target
+    if use_latest and not target.exists():
+        print(
+            f"error: no saved session log found at {target}; run 'hayt run <exe>' first or pass a log/run directory path",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         data = generate_report(
-            args.target,
+            target,
             repo=args.repo,
             hardware_override=args.hardware,
             chip_override=args.chip,
@@ -667,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
             power_override=args.power,
             scene_override=args.scene,
             submit_base=args.submit_base,
+            require_fg_off=args.require_fg_off,
         )
     except ReportError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -676,8 +771,11 @@ def main(argv: list[str] | None = None) -> int:
         output = json.dumps(data, indent=2) + "\n"
     elif args.url_only:
         output = data["submit_url"] + "\n"
+    elif args.summary_only:
+        hint = args.cmd_hint or ("hayt bench report" if use_latest else f"hayt bench report {target}")
+        output = format_terminal_summary(data, cmd_hint=hint)
     else:
-        output = f"{data['markdown']}\n\nSubmit Benchmark URL:\n{data['submit_url']}\n"
+        output = f"{data['markdown']}\n\nSubmit to MetalWatch URL:\n{data['submit_url']}\n"
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

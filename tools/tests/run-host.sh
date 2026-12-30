@@ -73,7 +73,7 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
     apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
 "$TMP/benchmark-report-tests"
 
-step "Full 14-file SwiftUI launcher type-check"
+step "Full 15-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -91,6 +91,7 @@ $SWIFTC_CHECK \
     apps/launcher/SetupGuide.swift \
     apps/launcher/DualSense.swift \
     apps/launcher/Displays.swift \
+    apps/launcher/LauncherChrome.swift \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
     apps/launcher/Community.swift \

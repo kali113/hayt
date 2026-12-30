@@ -1010,7 +1010,7 @@ class BenchReportTests(unittest.TestCase):
             self.assertEqual(q["scene"], "VIrage Reference (6-Zone Standard Benchmark)")
             self.assertNotIn("track", q)
 
-    def test_rejects_frame_gen_and_insecure_submit_base_and_supports_cli_modes(self) -> None:
+    def test_supports_frame_gen_sessions_require_fg_off_latest_and_cli_modes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fg_log = Path(td) / "fg.log"
             fg_log.write_text(
@@ -1018,15 +1018,47 @@ class BenchReportTests(unittest.TestCase):
                     [
                         "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=1 out=2560x1440 up=metalfx/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
                         _synthetic_summary(5, 40.0, 25.0, 24.0),
-                        _synthetic_summary(10, 40.0, 25.0, 24.0),
-                        _synthetic_summary(15, 40.0, 25.0, 24.0),
+                        _synthetic_summary(10, 42.0, 23.8, 23.0),
                     ]
                 )
                 + "\n",
                 encoding="utf-8",
             )
+            fg_res = report_bench.generate_report(fg_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(fg_res["frame_gen_mode"], "metalfx")
+            self.assertEqual(
+                fg_res["fg_mode"],
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)",
+            )
+            self.assertIn("MetalFX FG ON", fg_res["markdown"])
+            fg_q = self._query_map(fg_res["submit_url"])
+            self.assertEqual(fg_q["fg_mode"], fg_res["fg_mode"])
+            self.assertIn("(FG on)", fg_q["title"])
+            self.assertNotIn("track", fg_q)
             with self.assertRaises(report_bench.ReportError):
-                report_bench.generate_report(fg_log)
+                report_bench.generate_report(fg_log, require_fg_off=True)
+
+            rs_log = Path(td) / "fg_redstone.log"
+            rs_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rs_res = report_bench.generate_report(rs_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(rs_res["frame_gen_mode"], "redstone")
+            self.assertEqual(
+                rs_res["fg_mode"],
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)",
+            )
+            self.assertIn("AMD Redstone FG ON", rs_res["markdown"])
+            with self.assertRaises(report_bench.ReportError):
+                report_bench.generate_report(rs_log, require_fg_off=True)
 
             ok_log = Path(td) / "ok.log"
             ok_log.write_text(
@@ -1045,7 +1077,9 @@ class BenchReportTests(unittest.TestCase):
                 report_bench.generate_report(ok_log, submit_base="http://insecure.example/new")
 
             old_env = os.environ.get("HAYT_BENCHMARK_SUBMIT_URL")
+            old_xdg = os.environ.get("XDG_CACHE_HOME")
             os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = "https://example.org/issues/new"
+            os.environ["XDG_CACHE_HOME"] = str(Path(td) / "xdg")
             try:
                 out_json = Path(td) / "report.json"
                 buf = io.StringIO()
@@ -1061,11 +1095,34 @@ class BenchReportTests(unittest.TestCase):
                     rc = report_bench.main([str(ok_log), "--url-only"])
                 self.assertEqual(rc, 0)
                 self.assertTrue(url_buf.getvalue().strip().startswith("https://example.org/issues/new?"))
+
+                # --require-fg-off CLI flag rejects FG-on logs with exit code 2
+                err_buf = io.StringIO()
+                with redirect_stdout(err_buf):
+                    rc = report_bench.main([str(fg_log), "--require-fg-off"])
+                self.assertEqual(rc, 2)
+
+                # Omitted target / --latest reads $XDG_CACHE_HOME/hayt/last-session.log
+                latest_path = Path(td) / "xdg" / "hayt" / "last-session.log"
+                latest_path.parent.mkdir(parents=True, exist_ok=True)
+                latest_path.write_text(fg_log.read_text(encoding="utf-8"), encoding="utf-8")
+                sum_buf = io.StringIO()
+                with redirect_stdout(sum_buf):
+                    rc = report_bench.main(["--summary-only"])
+                self.assertEqual(rc, 0)
+                sum_text = sum_buf.getvalue()
+                self.assertIn("MetalWatch report ready (RENDERED FPS · METALFX FG", sum_text)
+                self.assertIn("hayt bench report --open", sum_text)
+                self.assertIn("hayt run --benchmark", sum_text)
             finally:
                 if old_env is None:
                     os.environ.pop("HAYT_BENCHMARK_SUBMIT_URL", None)
                 else:
                     os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = old_env
+                if old_xdg is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = old_xdg
 
 
     def test_console_inherits_profile_unless_overridden(self) -> None:

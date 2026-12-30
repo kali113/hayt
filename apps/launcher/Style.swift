@@ -132,123 +132,28 @@ struct HaytMark: View {
     }
 }
 
-// Cinematic Arrakis desert twilight panorama for the Play hero card.
+// Minimal obsidian-and-amber backdrop for the Play hero card (brand mark stays in the sidebar).
 struct DunesHorizon: View {
     var body: some View {
-        Canvas { ctx, size in
-            let w = size.width, h = size.height
-            let sun = CGPoint(x: w * 0.80, y: h * 0.36)
-
-            // Twilight obsidian-to-amber sky.
-            ctx.fill(
-                Path(CGRect(origin: .zero, size: size)),
-                with: .linearGradient(
-                    Gradient(colors: [
-                        obsidian,
-                        Color(red: 0.095, green: 0.068, blue: 0.050),
-                        Color(red: 0.19, green: 0.12, blue: 0.065),
-                    ]),
-                    startPoint: CGPoint(x: 0, y: 0),
-                    endPoint: CGPoint(x: w, y: h)
-                )
-            )
-
-            // Deterministic starlight specks across the upper-right sky.
-            let stars: [(Double, Double, Double, Double)] = [
-                (0.56, 0.14, 1.4, 0.55), (0.62, 0.23, 1.1, 0.35), (0.68, 0.11, 1.8, 0.65),
-                (0.73, 0.19, 1.0, 0.30), (0.88, 0.15, 1.5, 0.60), (0.93, 0.26, 1.2, 0.40),
-                (0.51, 0.28, 1.0, 0.25), (0.95, 0.10, 1.3, 0.45), (0.85, 0.08, 1.0, 0.30),
-            ]
-            for (sx, sy, r, a) in stars {
-                let p = CGRect(x: w * sx, y: h * sy, width: r, height: r)
-                let starColor = sx == 0.68 ? ibad.opacity(0.85) : spiceGlow.opacity(a)
-                ctx.fill(Path(ellipseIn: p), with: .color(starColor))
-            }
-
-            // Radiant spice halo behind the eclipsed sun.
-            ctx.fill(
-                Path(CGRect(origin: .zero, size: size)),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        spiceGlow.opacity(0.46),
-                        spice.opacity(0.24),
-                        copper.opacity(0.10),
-                        .clear,
-                    ]),
-                    center: sun, startRadius: 6, endRadius: w * 0.44
-                )
-            )
-
-            // True transparent-cutout crescent Arrakis solar disc.
-            ctx.drawLayer { sunLayer in
-                let r: CGFloat = min(h * 0.25, 42)
-                sunLayer.fill(
-                    Path(ellipseIn: CGRect(x: sun.x - r, y: sun.y - r, width: r * 2, height: r * 2)),
-                    with: .linearGradient(
-                        Gradient(colors: [spiceGlow, spice]),
-                        startPoint: CGPoint(x: sun.x, y: sun.y - r),
-                        endPoint: CGPoint(x: sun.x, y: sun.y + r)
-                    )
-                )
-                sunLayer.blendMode = .destinationOut
-                let cr = r * 0.92
-                sunLayer.fill(
-                    Path(ellipseIn: CGRect(x: sun.x - cr - r * 0.36, y: sun.y - cr - r * 0.26, width: cr * 2, height: cr * 2)),
-                    with: .color(.black)
-                )
-            }
-
-            // Back dune (deep burnished copper).
-            var crest1 = Path()
-            crest1.move(to: CGPoint(x: 0, y: h * 0.66))
-            crest1.addCurve(to: CGPoint(x: w, y: h * 0.60),
-                            control1: CGPoint(x: w * 0.36, y: h * 0.44),
-                            control2: CGPoint(x: w * 0.68, y: h * 0.78))
-            var dune1 = crest1
-            dune1.addLine(to: CGPoint(x: w, y: h))
-            dune1.addLine(to: CGPoint(x: 0, y: h))
-            dune1.closeSubpath()
-            ctx.fill(dune1, with: .linearGradient(
-                Gradient(colors: [copper.opacity(0.68), Color(red: 0.16, green: 0.10, blue: 0.06)]),
-                startPoint: CGPoint(x: w * 0.7, y: h * 0.55), endPoint: CGPoint(x: w * 0.5, y: h)
-            ))
-            ctx.stroke(crest1, with: .color(spiceGlow.opacity(0.28)), lineWidth: 1)
-
-            // Mid sweeping sunlit dune.
-            var crest2 = Path()
-            crest2.move(to: CGPoint(x: 0, y: h * 0.82))
-            crest2.addCurve(to: CGPoint(x: w, y: h * 0.66),
-                            control1: CGPoint(x: w * 0.40, y: h * 0.88),
-                            control2: CGPoint(x: w * 0.66, y: h * 0.46))
-            var dune2 = crest2
-            dune2.addLine(to: CGPoint(x: w, y: h))
-            dune2.addLine(to: CGPoint(x: 0, y: h))
-            dune2.closeSubpath()
-            ctx.fill(dune2, with: .linearGradient(
-                Gradient(colors: [spice.opacity(0.50), Color(red: 0.24, green: 0.14, blue: 0.07)]),
-                startPoint: CGPoint(x: w * 0.82, y: h * 0.62), endPoint: CGPoint(x: w * 0.4, y: h)
-            ))
-            ctx.stroke(crest2, with: .color(spiceGlow.opacity(0.52)), lineWidth: 1.2)
-
-            // Foreground basalt shadow ridge.
-            var crest3 = Path()
-            crest3.move(to: CGPoint(x: 0, y: h * 0.94))
-            crest3.addCurve(to: CGPoint(x: w, y: h * 0.84),
-                            control1: CGPoint(x: w * 0.42, y: h * 0.80),
-                            control2: CGPoint(x: w * 0.72, y: h * 0.96))
-            var dune3 = crest3
-            dune3.addLine(to: CGPoint(x: w, y: h))
-            dune3.addLine(to: CGPoint(x: 0, y: h))
-            dune3.closeSubpath()
-            ctx.fill(dune3, with: .color(obsidian.opacity(0.92)))
-            ctx.stroke(crest3, with: .color(spice.opacity(0.20)), lineWidth: 1)
-        }
-        .overlay(
+        ZStack {
             LinearGradient(
-                colors: [obsidian.opacity(0.94), obsidian.opacity(0.76), .clear],
-                startPoint: .leading,
-                endPoint: .trailing
+                colors: [
+                    basalt,
+                    obsidian,
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
-        )
+            RadialGradient(
+                colors: [
+                    spice.opacity(0.11),
+                    copper.opacity(0.05),
+                    .clear,
+                ],
+                center: .topTrailing,
+                startRadius: 10,
+                endRadius: 340
+            )
+        }
     }
 }

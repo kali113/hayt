@@ -140,6 +140,8 @@ static void hayt_on_main_thread(dispatch_block_t block)
 }
 #define HAYT_HAVE_ON_MAIN_THREAD 1
 
+static NSWindow *disp_window_for_layer_main(void);
+
 // HAYT_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
 // is on (2 on Retina displays). winemac leaves the Metal layer at its default scale of 1, so on a 2x display the drawable
 // had half the window's pixels in each direction and the system scaled the presented picture up a second time, which
@@ -152,12 +154,20 @@ static CGFloat window_scale(void)
         retina = v && *v && strcmp(v, "0");
     }
     if (!retina) return layer.contentsScale;
-    if (g_mast_host && g_mast_hwnd && !metal_view && g_mast_host->window_info) {
-        hayt_mbi_window w;
-        memset(&w, 0, sizeof(w));
-        w.size = (uint32_t)sizeof(w);
-        if (g_mast_host->window_info(g_mast_hwnd, &w) == HAYT_MBI_OK && w.backing_scale >= 1.0)
-            return (CGFloat)w.backing_scale;
+    if (g_mast_host && g_mast_hwnd && !metal_view) {
+        // Prefer the NSWindow's native backingScaleFactor over Mast's window_info.backing_scale:
+        // on notched MacBooks in fullscreen, Mast aspect-fits the Win32 client height below the
+        // notch and reports the shrunk pixel-per-point ratio (e.g. 1.93 instead of 2.0).
+        NSWindow *mw = disp_window_for_layer_main();
+        if (mw && mw.backingScaleFactor >= 1.0)
+            return mw.backingScaleFactor;
+        if (g_mast_host->window_info) {
+            hayt_mbi_window w;
+            memset(&w, 0, sizeof(w));
+            w.size = (uint32_t)sizeof(w);
+            if (g_mast_host->window_info(g_mast_hwnd, &w) == HAYT_MBI_OK && w.backing_scale >= 1.0)
+                return (CGFloat)w.backing_scale;
+        }
     }
     NSView *view = (__bridge NSView *)metal_view;
     NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
@@ -173,6 +183,27 @@ static CGSize hud_window_points;
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
 
+// On Mast, MastWindowView insets MastLayer horizontally to keep the Win32 client aspect ratio
+// (e.g. 1470x956) inside a shorter fullscreen content area below a MacBook display notch
+// (1470x923), windowboxing a 16:9 picture with side bars. Hayt's own present pass fits the
+// picture aspect ratio into the drawable, so expand MastLayer to fill its superlayer.
+static void sync_mast_metal_layer_main(void)
+{
+    if (!g_mast_host || !layer) return;
+    CALayer *sup = layer.superlayer;
+    if (!sup) return;
+    CGRect sb = sup.bounds;
+    if (sb.size.width < 1.0 || sb.size.height < 1.0) return;
+    unsigned int mask = kCALayerWidthSizable | kCALayerHeightSizable;
+    if (layer.autoresizingMask != mask) layer.autoresizingMask = mask;
+    if (!CGRectEqualToRect(layer.frame, sb)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.frame = sb;
+        [CATransaction commit];
+    }
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer_main(void)
@@ -184,6 +215,7 @@ static CGSize fit_layer_main(void)
 #if defined(__aarch64__)
     sync_arm64_metal_view(metal_view);
 #endif
+    sync_mast_metal_layer_main();
     CGSize points = layer.bounds.size;
     hud_window_points = points;
     CGFloat scale = window_scale();

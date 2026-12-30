@@ -178,3 +178,26 @@ if [[ -x target/release/hayt && ! -L target && ! -L target/release ]]; then
         fi
     fi
 fi
+# Keep stock Mast.app aligned with the pinned version when Mast is already installed.
+if [[ -x tools/macos/install-mast.sh && -z ${HAYT_MAST_DIR:-} && ! -e target/mast/mast.framework &&
+      ( -d /Applications/Mast.app || -d "$HOME/Applications/Mast.app" ) ]]; then
+    if ! NONINTERACTIVE=1 /bin/zsh tools/macos/install-mast.sh --upgrade-mast-only >/dev/null 2>&1; then
+        echo "Mast.app was not upgraded automatically. Use Upgrade Mast in Hayt.app or run tools/macos/install-mast.sh --upgrade-mast-only." >&2
+    fi
+fi
+# Keep /Applications/Hayt.app (or ~/Applications/Hayt.app) in sync: refresh standalone copies
+# in place, or ensure the symlink points at this Hayt folder.
+synced_app_copy=0
+for app_dest in "/Applications/Hayt.app" "$HOME/Applications/Hayt.app"; do
+    if [[ -d $app_dest && ! -L $app_dest && -w $app_dest && -w ${app_dest%/*} && -f $app_dest/Contents/Info.plist ]]; then
+        if [[ $(plutil -extract CFBundleIdentifier raw "$app_dest/Contents/Info.plist" 2>/dev/null || true) == dev.hayt.launcher ]]; then
+            rm -rf "${app_dest}.new"
+            if ditto Hayt.app "${app_dest}.new" >/dev/null 2>&1; then
+                rm -rf "$app_dest" && mv "${app_dest}.new" "$app_dest" && synced_app_copy=1 || rm -rf "${app_dest}.new"
+            fi
+        fi
+    fi
+done
+if [[ $synced_app_copy == 0 && -f tools/macos/install-app-link.sh ]]; then
+    sh tools/macos/install-app-link.sh >/dev/null 2>&1 || true
+fi

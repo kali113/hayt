@@ -151,6 +151,10 @@ mod kept_by_wrap;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(windows, target_os = "macos"))]
+pub use metal::has_archive_files as metal_has_archive_files;
+#[cfg(any(windows, target_os = "macos"))]
+pub use metal::macos_os_build;
+#[cfg(any(windows, target_os = "macos"))]
 pub use metal::use_cache as use_metal_cache;
 #[cfg(any(windows, test))]
 mod metal_pass_samples;

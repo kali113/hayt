@@ -1,0 +1,304 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760" role="img" aria-label="Hayt.app native macOS SwiftUI launcher Play screen preview showing hardware-adaptive defaults, live Memory Fit estimator, and MetalWatch submission banner">
+  <defs>
+    <linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#191613"/>
+      <stop offset="100%" stop-color="#0b0a0a"/>
+    </linearGradient>
+    <radialGradient id="heroAmber" cx="88%" cy="18%" r="60%">
+      <stop offset="0%" stop-color="#e8a64a" stop-opacity="0.18"/>
+      <stop offset="52%" stop-color="#b86e29" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0b0a0a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="spiceBtn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f5c97a"/>
+      <stop offset="100%" stop-color="#e8a64a"/>
+    </linearGradient>
+    <linearGradient id="markTile" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c1e12"/>
+      <stop offset="100%" stop-color="#0f0c0a"/>
+    </linearGradient>
+    <linearGradient id="duneGrad" x1="0.7" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#e8a64a"/>
+      <stop offset="100%" stop-color="#b86e29"/>
+    </linearGradient>
+    <linearGradient id="cardEdge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
+    </linearGradient>
+    <clipPath id="winClip">
+      <rect width="1280" height="760" rx="18"/>
+    </clipPath>
+    <clipPath id="heroClip">
+      <rect x="248" y="84" width="1000" height="174" rx="18"/>
+    </clipPath>
+    <clipPath id="smMarkClip">
+      <rect x="0" y="0" width="34" height="34" rx="8"/>
+    </clipPath>
+    <mask id="smCrescent">
+      <rect x="0" y="0" width="34" height="34" fill="#ffffff"/>
+      <circle cx="20.8" cy="9" r="5" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <g clip-path="url(#winClip)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif">
+    <!-- App Window Background -->
+    <rect width="1280" height="760" fill="#0e0c0b"/>
+
+    <!-- Sidebar -->
+    <rect x="0" y="0" width="216" height="760" fill="#0b0a0a"/>
+    <line x1="216" y1="0" x2="216" y2="760" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1"/>
+
+    <!-- macOS traffic lights -->
+    <circle cx="24" cy="22" r="6" fill="#ff5f57"/>
+    <circle cx="44" cy="22" r="6" fill="#febc2e"/>
+    <circle cx="64" cy="22" r="6" fill="#28c840"/>
+
+    <!-- Sidebar Brand Header -->
+    <g transform="translate(20 50)">
+      <rect width="34" height="34" rx="8" fill="url(#markTile)"/>
+      <g clip-path="url(#smMarkClip)">
+        <circle cx="22.8" cy="10.5" r="5.4" fill="url(#spiceBtn)" mask="url(#smCrescent)"/>
+        <path d="M0 24.5 C 12.8 23, 19 15, 34 19 L 34 34 L 0 34 Z" fill="url(#duneGrad)"/>
+        <path d="M0 24.5 C 12.8 23, 19 15, 34 19" fill="none" stroke="#f5c97a" stroke-width="1.6"/>
+      </g>
+      <rect x="0.5" y="0.5" width="33" height="33" rx="7.5" fill="none" stroke="#f5c97a" stroke-opacity="0.32" stroke-width="1"/>
+      <text x="46" y="16" font-size="14" font-weight="800" letter-spacing="1.4" fill="#ffffff">HAYT</text>
+      <text x="46" y="30" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#a8a098">METAL · ARM64</text>
+    </g>
+
+    <!-- Sidebar Nav -->
+    <text x="20" y="122" font-size="10" font-weight="700" letter-spacing="1.1" fill="#706962">PLAY</text>
+
+    <!-- Active Play item -->
+    <rect x="12" y="132" width="192" height="34" rx="9" fill="#e8a64a" fill-opacity="0.16" stroke="#e8a64a" stroke-opacity="0.28" stroke-width="1"/>
+    <polygon points="27,144 27,154 36,149" fill="#f5c97a"/>
+    <text x="48" y="153.5" font-size="13.5" font-weight="700" fill="#f5c97a">Play</text>
+
+    <!-- Graphics -->
+    <rect x="26" y="180" width="12" height="9" rx="1.5" fill="none" stroke="#a8a098" stroke-width="1.4"/>
+    <line x1="29" y1="191" x2="35" y2="191" stroke="#a8a098" stroke-width="1.4"/>
+    <text x="48" y="189.5" font-size="13.5" font-weight="500" fill="#c2bab2">Graphics</text>
+
+    <!-- Controls -->
+    <rect x="25" y="217" width="14" height="9" rx="4" fill="none" stroke="#a8a098" stroke-width="1.4"/>
+    <circle cx="29.5" cy="221.5" r="1" fill="#a8a098"/>
+    <circle cx="35" cy="221.5" r="1" fill="#a8a098"/>
+    <text x="48" y="226.5" font-size="13.5" font-weight="500" fill="#c2bab2">Controls</text>
+
+    <text x="20" y="274" font-size="10" font-weight="700" letter-spacing="1.1" fill="#706962">TOOLS</text>
+    <g font-size="13.5" font-weight="500" fill="#b4aca4">
+      <rect x="26" y="292" width="5" height="5" rx="1" fill="none" stroke="#8a827a" stroke-width="1.3"/>
+      <rect x="33" y="292" width="5" height="5" rx="1" fill="none" stroke="#8a827a" stroke-width="1.3"/>
+      <rect x="26" y="299" width="5" height="5" rx="1" fill="none" stroke="#8a827a" stroke-width="1.3"/>
+      <rect x="33" y="299" width="5" height="5" rx="1" fill="none" stroke="#8a827a" stroke-width="1.3"/>
+      <text x="48" y="302.5">Configs</text>
+
+      <rect x="26" y="330" width="12" height="10" rx="2" fill="none" stroke="#8a827a" stroke-width="1.3"/>
+      <line x1="26" y1="333.5" x2="38" y2="333.5" stroke="#8a827a" stroke-width="1.1"/>
+      <text x="48" y="339.5">System</text>
+
+      <line x1="26" y1="369" x2="38" y2="369" stroke="#8a827a" stroke-width="1.4" stroke-linecap="round"/>
+      <line x1="26" y1="373" x2="35" y2="373" stroke="#8a827a" stroke-width="1.4" stroke-linecap="round"/>
+      <line x1="26" y1="377" x2="37" y2="377" stroke="#8a827a" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="48" y="376.5">Session</text>
+
+      <line x1="26" y1="406" x2="38" y2="406" stroke="#8a827a" stroke-width="1.3" stroke-linecap="round"/>
+      <circle cx="30" cy="406" r="2" fill="#0b0a0a" stroke="#8a827a" stroke-width="1.2"/>
+      <line x1="26" y1="412" x2="38" y2="412" stroke="#8a827a" stroke-width="1.3" stroke-linecap="round"/>
+      <circle cx="34" cy="412" r="2" fill="#0b0a0a" stroke="#8a827a" stroke-width="1.2"/>
+      <text x="48" y="413.5">Advanced</text>
+
+      <circle cx="32" cy="447" r="6" fill="none" stroke="#8a827a" stroke-width="1.3"/>
+      <text x="32" y="450.5" text-anchor="middle" font-size="8.5" font-weight="700" fill="#8a827a">?</text>
+      <text x="48" y="450.5">Help</text>
+    </g>
+
+    <!-- Sidebar footer -->
+    <line x1="16" y1="706" x2="200" y2="706" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1"/>
+    <circle cx="24" cy="728" r="4" fill="#3fd08b"/>
+    <text x="35" y="732" font-size="11.5" font-weight="600" fill="#b4aca4">Ready · Idle</text>
+    <text x="198" y="732" text-anchor="end" font-size="11" fill="#706962">v0.2.0</text>
+
+    <!-- Main Content Header -->
+    <text x="248" y="34" font-size="22" font-weight="700" fill="#ffffff">Play</text>
+    <text x="248" y="54" font-size="12.5" fill="#9a928a">Launch with hardware-tuned defaults for your Mac</text>
+
+    <!-- Search field -->
+    <rect x="1032" y="18" width="216" height="32" rx="16" fill="#151311" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
+    <circle cx="1051" cy="33" r="5" fill="none" stroke="#807870" stroke-width="1.4"/>
+    <line x1="1054.8" y1="36.8" x2="1058" y2="40" stroke="#807870" stroke-width="1.4" stroke-linecap="round"/>
+    <text x="1066" y="38.5" font-size="12" fill="#807870">Search settings…</text>
+
+    <line x1="216" y1="68" x2="1280" y2="68" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1"/>
+
+    <!-- Hero Card -->
+    <g clip-path="url(#heroClip)">
+      <rect x="248" y="84" width="1000" height="174" fill="url(#heroBg)"/>
+      <rect x="248" y="84" width="1000" height="174" fill="url(#heroAmber)"/>
+      <path d="M248 232 C 560 198, 860 242, 1248 182 L 1248 260 L 248 260 Z" fill="#e8a64a" fill-opacity="0.05"/>
+    </g>
+    <rect x="248.5" y="84.5" width="999" height="173" rx="17.5" fill="none" stroke="#e8a64a" stroke-opacity="0.26" stroke-width="1"/>
+
+    <g transform="translate(274 108)">
+      <rect x="0" y="0" width="166" height="22" rx="11" fill="#1d1a17" stroke="#59b8f0" stroke-opacity="0.34" stroke-width="1"/>
+      <text x="83" y="14.5" text-anchor="middle" font-size="10.2" font-weight="700" letter-spacing="0.6" fill="#59b8f0">ARM64 · DIRECT-AIR 2.7</text>
+
+      <rect x="174" y="0" width="98" height="22" rx="11" fill="#1d1a17" stroke="#e8a64a" stroke-opacity="0.34" stroke-width="1"/>
+      <text x="223" y="14.5" text-anchor="middle" font-size="10.2" font-weight="700" letter-spacing="0.6" fill="#f5c97a">MAST 1.0.40</text>
+
+      <text x="0" y="58" font-size="28" font-weight="800" fill="#ffffff">Your Title</text>
+      <text x="0" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#9a928a">game-folder / title.exe</text>
+
+      <!-- Hero Buttons -->
+      <rect x="0" y="96" width="154" height="40" rx="20" fill="url(#spiceBtn)"/>
+      <polygon points="28,110 28,122 39,116" fill="#0b0a0a"/>
+      <text x="48" y="121" font-size="14" font-weight="700" fill="#0b0a0a">Play game</text>
+
+      <rect x="166" y="96" width="186" height="40" rx="20" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+      <circle cx="189" cy="116" r="6" fill="none" stroke="#e5dfd8" stroke-width="1.4"/>
+      <line x1="189" y1="116" x2="189" y2="112.5" stroke="#e5dfd8" stroke-width="1.4" stroke-linecap="round"/>
+      <line x1="189" y1="116" x2="192" y2="116" stroke="#e5dfd8" stroke-width="1.4" stroke-linecap="round"/>
+      <text x="204" y="121" font-size="13.5" font-weight="600" fill="#e8e2db">Benchmark (FG Off)</text>
+
+      <rect x="364" y="96" width="136" height="40" rx="20" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+      <text x="432" y="121" text-anchor="middle" font-size="13.5" font-weight="500" fill="#d8d2ca">Change game…</text>
+    </g>
+
+    <!-- Post-Session MetalWatch Banner -->
+    <g transform="translate(248 274)">
+      <rect width="1000" height="148" rx="14" fill="#151311" stroke="url(#cardEdge)" stroke-width="1"/>
+
+      <circle cx="29" cy="30" r="6" fill="none" stroke="#f5c97a" stroke-width="1.6"/>
+      <line x1="29" y1="30" x2="29" y2="26.5" stroke="#f5c97a" stroke-width="1.5" stroke-linecap="round"/>
+      <text x="44" y="34.5" font-size="14.5" font-weight="700" fill="#f5c97a">Benchmark ready for MetalWatch</text>
+
+      <!-- Status Chips -->
+      <rect x="646" y="18" width="158" height="24" rx="12" fill="#1d1a17" stroke="#59b8f0" stroke-opacity="0.34" stroke-width="1"/>
+      <text x="725" y="34" text-anchor="middle" font-size="10.5" font-weight="700" fill="#59b8f0">NATIVE FPS · FG OFF</text>
+
+      <rect x="812" y="18" width="110" height="24" rx="12" fill="#1d1a17" stroke="#3fd08b" stroke-opacity="0.34" stroke-width="1"/>
+      <text x="867" y="34" text-anchor="middle" font-size="10.5" font-weight="700" fill="#3fd08b">WARM CACHE</text>
+
+      <text x="976" y="34" text-anchor="end" font-size="11.5" font-weight="500" fill="#8f877f">Dismiss</text>
+
+      <!-- Metrics row -->
+      <g transform="translate(22 52)" font-size="11.5" font-weight="600">
+        <rect x="0" y="0" width="214" height="24" rx="12" fill="#1d1a17" stroke="#59b8f0" stroke-opacity="0.30" stroke-width="1"/>
+        <text x="107" y="16" text-anchor="middle" fill="#59b8f0">41.2 med / 40.8 avg native FPS</text>
+
+        <rect x="222" y="0" width="66" height="24" rx="12" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+        <text x="255" y="16" text-anchor="middle" fill="#d8d2ca">3m 12s</text>
+
+        <rect x="296" y="0" width="132" height="24" rx="12" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+        <text x="362" y="16" text-anchor="middle" fill="#d8d2ca">Peak RAM 14.8 GB</text>
+
+        <rect x="436" y="0" width="124" height="24" rx="12" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+        <text x="498" y="16" text-anchor="middle" fill="#d8d2ca">Thermal Nominal</text>
+
+        <rect x="568" y="0" width="104" height="24" rx="12" fill="#1d1a17" stroke="#3fd08b" stroke-opacity="0.34" stroke-width="1"/>
+        <text x="620" y="16" text-anchor="middle" fill="#3fd08b">GPU errors: 0</text>
+      </g>
+
+      <text x="22" y="96" font-size="12.5" fill="#9e968e">Text-only native FPS report (zero game files or screenshots) — opens MetalWatch on GitHub pre-filled for this Mac.</text>
+
+      <!-- Action buttons -->
+      <rect x="22" y="106" width="214" height="30" rx="15" fill="url(#spiceBtn)"/>
+      <text x="129" y="125.5" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0b0a0a">Submit to MetalWatch ↗</text>
+
+      <rect x="246" y="106" width="112" height="30" rx="15" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+      <text x="302" y="125.5" text-anchor="middle" font-size="12.5" font-weight="500" fill="#e0dad2">Copy Report</text>
+
+      <rect x="368" y="106" width="102" height="30" rx="15" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+      <text x="419" y="125.5" text-anchor="middle" font-size="12.5" font-weight="500" fill="#e0dad2">Save .txt…</text>
+
+      <text x="976" y="125" text-anchor="end" font-size="11.5" font-weight="500" fill="#8f877f">Full details</text>
+    </g>
+
+    <!-- Live Memory Fit Card -->
+    <g transform="translate(248 438)">
+      <rect width="1000" height="106" rx="14" fill="#151311" stroke="url(#cardEdge)" stroke-width="1"/>
+      <text x="22" y="30" font-size="14" font-weight="700" fill="#f5efe8">Memory Fit</text>
+      <text x="108" y="30" font-size="12.5" fill="#9a928a">Apple M4 Max · 64 GB unified · Active-cooled</text>
+
+      <rect x="854" y="14" width="124" height="24" rx="12" fill="#3fd08b" fill-opacity="0.12" stroke="#3fd08b" stroke-opacity="0.34" stroke-width="1"/>
+      <text x="916" y="30" text-anchor="middle" font-size="11" font-weight="700" fill="#3fd08b">Fits comfortably</text>
+
+      <!-- Segmented RAM Bar -->
+      <rect x="22" y="48" width="956" height="14" rx="7" fill="#24201c"/>
+      <rect x="22" y="48" width="176" height="14" rx="7" fill="#59b8f0" fill-opacity="0.78"/>
+      <rect x="202" y="48" width="248" height="14" rx="4" fill="#e8a64a"/>
+
+      <!-- Legend -->
+      <g transform="translate(22 84)" font-size="11.5" fill="#9e968e">
+        <circle cx="5" cy="-4" r="4" fill="#59b8f0"/>
+        <text x="15" y="0">macOS &amp; open apps (11.2 GB)</text>
+
+        <circle cx="225" cy="-4" r="4" fill="#e8a64a"/>
+        <text x="235" y="0">Est. game peak (~16.4 GB)</text>
+
+        <circle cx="425" cy="-4" r="4" fill="#2f2a25" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>
+        <text x="435" y="0">Free headroom (36.4 GB)</text>
+
+        <text x="956" y="0" text-anchor="end" fill="#7c746c">Live pressure: Nominal</text>
+      </g>
+    </g>
+
+    <!-- Quality Preset Strip -->
+    <g transform="translate(248 560)">
+      <rect width="1000" height="122" rx="14" fill="#151311" stroke="url(#cardEdge)" stroke-width="1"/>
+      <text x="22" y="28" font-size="12.5" font-weight="700" fill="#f5efe8">Quality preset</text>
+      <text x="978" y="28" text-anchor="end" font-size="11.5" fill="#8f877f">Hardware policy applies automatically</text>
+
+      <!-- 6 compact preset cards -->
+      <g transform="translate(20 42)">
+        <!-- Auto (selected) -->
+        <rect x="0" y="0" width="154" height="64" rx="10" fill="#e8a64a" fill-opacity="0.12" stroke="#e8a64a" stroke-opacity="0.72" stroke-width="1.5"/>
+        <text x="14" y="25" font-size="13" font-weight="700" fill="#f5c97a">Auto</text>
+        <text x="14" y="45" font-size="11" fill="#d8c8b0">Tuned for this Mac</text>
+
+        <!-- 16 GB Safe -->
+        <rect x="161" y="0" width="154" height="64" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1"/>
+        <text x="175" y="25" font-size="13" font-weight="600" fill="#ebe5de">16 GB Safe</text>
+        <text x="175" y="45" font-size="11" fill="#9a928a">Series S · 1080p</text>
+
+        <!-- Balanced RT -->
+        <rect x="322" y="0" width="154" height="64" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1"/>
+        <text x="336" y="25" font-size="13" font-weight="600" fill="#ebe5de">Balanced RT</text>
+        <text x="336" y="45" font-size="11" fill="#9a928a">Series S · HW RT</text>
+
+        <!-- 1440p RT -->
+        <rect x="483" y="0" width="154" height="64" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1"/>
+        <text x="497" y="25" font-size="13" font-weight="600" fill="#ebe5de">1440p RT</text>
+        <text x="497" y="45" font-size="11" fill="#9a928a">Series X · 24 GB+</text>
+
+        <!-- Pro Quality -->
+        <rect x="644" y="0" width="154" height="64" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1"/>
+        <text x="658" y="25" font-size="13" font-weight="600" fill="#ebe5de">Pro Quality</text>
+        <text x="658" y="45" font-size="11" fill="#9a928a">Full-res RT · 32 GB+</text>
+
+        <!-- Custom -->
+        <rect x="805" y="0" width="155" height="64" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1"/>
+        <text x="819" y="25" font-size="13" font-weight="600" fill="#ebe5de">Custom…</text>
+        <text x="819" y="45" font-size="11" fill="#9a928a">Edit in Graphics</text>
+      </g>
+    </g>
+
+    <!-- Bottom Sticky Launch Bar -->
+    <rect x="216" y="704" width="1064" height="56" fill="#12100e"/>
+    <!-- Thin spice prewarm/progress hairline -->
+    <line x1="216" y1="704" x2="1280" y2="704" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
+    <line x1="216" y1="704" x2="1280" y2="704" stroke="#e8a64a" stroke-opacity="0.82" stroke-width="2"/>
+
+    <text x="248" y="730" font-size="12" font-weight="700" fill="#f5efe8">Auto · Series X · 1440p · HW RT</text>
+    <text x="248" y="746" font-size="11" fill="#9a928a">FSR 4 v5.3 Balanced · AMD Redstone FG · Shaders ready</text>
+
+    <rect x="1080" y="715" width="128" height="34" rx="17" fill="url(#spiceBtn)"/>
+    <polygon points="1104,727 1104,737 1113,732" fill="#0b0a0a"/>
+    <text x="1122" y="736.5" font-size="13" font-weight="700" fill="#0b0a0a">Play game</text>
+
+    <rect x="1216" y="715" width="34" height="34" rx="17" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+    <path d="M1227 734 L1233 728 L1239 734" fill="none" stroke="#e5dfd8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <rect x="0.75" y="0.75" width="1278.5" height="758.5" rx="17.5" fill="none" stroke="#e8a64a" stroke-opacity="0.22" stroke-width="1.5"/>
+</svg>

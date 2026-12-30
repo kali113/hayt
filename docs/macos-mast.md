@@ -23,9 +23,9 @@ Starting in Mast `1.0.3+`, upstream ships dedicated `mast-host-own-game.app` / `
 Hayt handles this automatically with zero manual configuration:
 
 - **`setup.sh` (default `--auto`):** Chooses Mast automatically if `target/mast/mast.framework` exists, if installed `Mast.app` already includes `com.apple.security.cs.disable-library-validation`, or if a local paid Apple Developer cert plus `com.apple.developer.cross-architecture-support` provisioning profile is found. Otherwise it runs the zero-signing Native ARM64 Wine setup. Both `setup.sh` and `tools/macos/install-mast.sh` automatically build `Hayt.app` using Command Line Tools alone (no `Xcode.app` required), and FEX-only ARM64 Wine installs auto-default to `arm64-fex` until CrossArchitecture.framework or Mast becomes usable.
-- **Zero future update needed:** The moment upstream Mast adds `com.apple.security.cs.disable-library-validation`, `setup.sh`, `hayt-core::run_config`, `hayt doctor`, and `Hayt.app` detect it automatically and make stock `Mast.app` the default runtime with zero signing required.
+- **Automatic Mast `1.0.40+` detection & fast upgrades:** `setup.sh`, `hayt-core::run_config`, `hayt doctor`, and `Hayt.app` detect `com.apple.security.cs.disable-library-validation` automatically so stock `Mast.app` runs with zero signing required. If an older Mast build is installed, `Hayt.app` prompts to upgrade and `./target/release/hayt install mast` (or `tools/macos/install-mast.sh --upgrade-mast-only`) upgrades `Mast.app` in place without rebuilding bridges or touching saves.
 - **Automatic Team ID bridge signing & yield default:** When running against a Team-ID-signed local `target/mast/mast.framework`, `tools/macos/build-metal-bridge.sh`, `tools/macos/build-mast-native.sh`, and `hayt-cli` automatically sign Mast bridge libraries to match the installed framework's `TeamIdentifier` (and re-sign stale ad-hoc binaries automatically on launch). `hayt-cli` also defaults `PTHREAD_YIELD_TO_ZERO=0` on launch to avoid macOS `sched_yield()` `DEPRESSPRI` stalls.
-- **Manual installer:** Run `./tools/macos/install-mast.sh` directly to install/verify `Mast.app`, install minimal Homebrew dependencies (`rustup`, `llvm`, `lld`, `mingw-w64`), build the Mast bridges (no `llvm-mingw` required), build `x86_64` `hayt-rt.exe`, and compile `hayt`.
+- **Manual installer:** Run `./tools/macos/install-mast.sh` directly to install/verify `Mast.app` `1.0.40+`, install minimal Homebrew dependencies (`rustup`, `llvm`, `lld`, `mingw-w64`), build the Mast bridges (no `llvm-mingw` required), set up **FSR 4 v5.3** and **AMD Redstone** (non-fatal fallback to MetalFX if offline), build `x86_64` `hayt-rt.exe`, compile `hayt`, and link `/Applications/Hayt.app`.
 
 ## Verify & Launch
 
@@ -36,8 +36,8 @@ Hayt handles this automatically with zero manual configuration:
 # Dry run (prints resolved manifest, drive mapping, and Mast bridge layout)
 ./target/release/hayt run --runtime mast --dry-run /path/to/title.exe
 
-# Live launch
-./target/release/hayt run --runtime mast --profile seriesx-1440p-rt /path/to/title.exe
+# Live launch (hardware-adaptive default profile)
+./target/release/hayt run --runtime mast --profile default /path/to/title.exe
 ```
 
 ## Drive Layout, Saves & Cache Alignment

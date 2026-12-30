@@ -483,8 +483,11 @@ fi
 say "building native Hayt host CLI (hayt)"
 [[ -f hayt.toml ]] || cp hayt.example.toml hayt.toml
 cargo build --release -p hayt-cli || die "failed to build hayt CLI"
-say "building Hayt.app launcher"
-bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run"
+if [[ ${HAYT_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
+  say "building Hayt.app launcher"
+  bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run"
+fi
+sh "$ROOT/tools/macos/install-app-link.sh" || true
 "$ROOT/target/release/hayt" doctor || true
 
 print

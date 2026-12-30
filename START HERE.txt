@@ -1,7 +1,9 @@
 Hayt for Apple Silicon • First launch
 
-1. Extract the entire ZIP to a writable folder. Keep Hayt.app beside
-   setup.sh and the other files. Double-click Hayt.app.
+1. Extract the entire ZIP to a writable folder. Double-click Hayt.app to
+   start. Setup automatically adds Hayt to Applications (or use
+   System → Add to Applications). If you move Hayt.app into Applications
+   yourself, Hayt remembers your Hayt folder (or lets you choose it).
 
 2. If macOS says it cannot verify the developer, dismiss the alert.
    This build is not notarized. Only continue if you trust the source

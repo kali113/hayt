@@ -306,11 +306,53 @@ final class LiveTelemetrySampler {
 
 enum BenchmarkReportParseResult: Equatable {
     case ready(BenchmarkReport)
-    case frameGenEnabled
     case insufficientData(gameplayWindows: Int)
 }
 
 struct BenchmarkReport: Equatable {
+    enum FrameGenMode: Equatable {
+        case off
+        case metalfx
+        case redstone
+
+        var isEnabled: Bool { self != .off }
+
+        var shortBadge: String {
+            switch self {
+            case .off: "NATIVE FPS · FG OFF"
+            case .metalfx: "RENDERED FPS · METALFX FG"
+            case .redstone: "RENDERED FPS · REDSTONE FG"
+            }
+        }
+
+        var description: String {
+            switch self {
+            case .off: "OFF (pure native FPS)"
+            case .metalfx: "MetalFX FG ON (rendered-only native FPS reported; includes FG GPU cost)"
+            case .redstone: "AMD Redstone FG ON (rendered-only native FPS reported; includes FG GPU cost)"
+            }
+        }
+
+        var metalWatchDropdownValue: String {
+            switch self {
+            case .off:
+                "Frame Generation OFF (preferred - pure native FPS)"
+            case .metalfx, .redstone:
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)"
+            }
+        }
+
+        static func fromManifest(_ raw: String?) -> FrameGenMode {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !raw.isEmpty else {
+                return .off
+            }
+            if raw == "redstone" { return .redstone }
+            if raw == "0" || raw == "false" || raw == "off" || raw == "no" { return .off }
+            return .metalfx
+        }
+    }
+
     struct Manifest: Equatable {
         var rawLine: String
         var profile: String?
@@ -332,6 +374,18 @@ struct BenchmarkReport: Equatable {
     var telemetry: TelemetrySnapshot
     var manifest: Manifest?
     var benchmarkModeLaunch: Bool
+    var frameGenMode: FrameGenMode
+
+    static func submissionKey(build: BuildMeta, profile: String) -> String {
+        let ver = (build.gitShortSHA?.isEmpty == false) ? build.gitShortSHA! : build.appVersion
+        let trimmed = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prof = trimmed.isEmpty ? "default" : trimmed
+        return "\(ver)::\(prof)"
+    }
+
+    var submissionKey: String {
+        Self.submissionKey(build: build, profile: manifest?.profile ?? "default")
+    }
 
     var totalGameplayWindows: Int
     var trimmedWarmupWindows: Int
@@ -386,6 +440,7 @@ struct BenchmarkReport: Equatable {
     )
 
     static let defaultSubmitBaseURL = "https://github.com/metalwatch-vi/metalwatch-vi.github.io/issues/new"
+    static let trackerHomeURL = URL(string: "https://metalwatch-vi.github.io/")!
 
     private struct FrameSummaryRow {
         var ts: Date?
@@ -603,9 +658,7 @@ struct BenchmarkReport: Equatable {
             }
         }
 
-        if let fg = manifest?.fg, fg != "0" {
-            return .frameGenEnabled
-        }
+        let fgMode = FrameGenMode.fromManifest(manifest?.fg)
 
         let gameplay = summaries.filter { $0.gpuMs >= 2.0 && $0.fps <= 140.0 }
         guard gameplay.count >= 2 else {
@@ -681,6 +734,7 @@ struct BenchmarkReport: Equatable {
             telemetry: telemetry,
             manifest: manifest,
             benchmarkModeLaunch: benchmarkModeLaunch,
+            frameGenMode: fgMode,
             totalGameplayWindows: gameplay.count,
             trimmedWarmupWindows: trimCount,
             measuredWindows: measured.count,
@@ -796,8 +850,11 @@ struct BenchmarkReport: Equatable {
 
     var markdown: String {
         let cacheState = warmCache ? "WARM" : "COLD"
+        let heading = frameGenMode.isEnabled
+            ? "### Hayt Session Report (Text Only, Rendered-Only Native FPS)"
+            : "### Hayt Benchmark Report (Text Only, FG Off)"
         var lines: [String] = [
-            "### Hayt Benchmark Report (Text Only, FG Off)",
+            heading,
             "",
             "- **Hardware:** \(hardware.oneLine)",
             "- **Build:** Hayt \(build.displayString)",
@@ -812,7 +869,7 @@ struct BenchmarkReport: Equatable {
         if !visualsLine.isEmpty {
             lines.append("- **Visuals:** \(visualsLine)")
         }
-        lines.append("- **Frame Generation:** OFF (verified native FPS)")
+        lines.append("- **Frame Generation:** \(frameGenMode.description)")
         lines.append("- **Cache Status:** \(cacheState)" + (metalShardsRead.map { " (\($0) Metal shards read\(metalCompiler.map { ", \($0)" } ?? ""))" } ?? ""))
         lines.append("")
         lines.append("**Native Performance (\(measuredWindows) measured 5s windows, \(trimmedWarmupWindows) warmup trimmed of \(totalGameplayWindows) total):**")
@@ -857,12 +914,14 @@ struct BenchmarkReport: Equatable {
         }
 
         let resTag = manifest?.output ?? "native"
+        let fgSuffix = frameGenMode.isEnabled ? " (FG on)" : ""
         let title = String(
-            format: "[Mac Test] Hayt on %@ / %d GB: %@ / %.2f median native FPS",
+            format: "[Mac Test] Hayt on %@ / %d GB: %@ / %.2f median native FPS%@",
             hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip,
             hardware.ramGB,
             resTag,
-            fpsMedian
+            fpsMedian,
+            fgSuffix
         )
         // Clean-room policy: omit `track` because upstream dropdown strings embed
         // third-party port names; the Hayt runtime is documented in `notes`.
@@ -877,7 +936,7 @@ struct BenchmarkReport: Equatable {
             URLQueryItem(name: "hardware", value: hardware.oneLine),
             URLQueryItem(name: "profile", value: profileDropdownValue),
             URLQueryItem(name: "ray_tracing", value: rayTracingDropdownValue),
-            URLQueryItem(name: "fg_mode", value: "Frame Generation OFF (preferred - pure native FPS)"),
+            URLQueryItem(name: "fg_mode", value: frameGenMode.metalWatchDropdownValue),
             URLQueryItem(name: "metrics", value: metricsLine),
             URLQueryItem(name: "stability", value: stabilityLine),
             URLQueryItem(name: "visuals", value: visualsLine),
