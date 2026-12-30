@@ -21,6 +21,8 @@ static _Atomic int mtl4_gpu_halted = 0;
 static _Atomic int mtl4_post_fault_bar = 0;
 
 static __strong id mtl4_queue;
+static __strong id mtl4_disp_queue;
+static __strong id mtl4_fg_queue;
 static id<MTLSharedEvent> mtl4_xev;
 static _Atomic u64 mtl4_xval = 0;
 static _Atomic u64 mtl4_last_serial_pub = 0;
@@ -34,6 +36,7 @@ static _Atomic u64 mtl4_disp_val = 0;
 static u64 mtl4_disp_done_val = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
+#include "handoff-gate.h"
 
 static id<MTLFence> mtl4_fence;
 static id<MTLFence> mtl4_rfence;
@@ -324,7 +327,7 @@ static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVA
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)fb; (void)alloc; (void)cb;
     }];
-    [q commit:&cb count:1 options:opts];
+    hg_hand(q, cb, opts);
 }
 
 static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
@@ -398,6 +401,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
     if (iogpu == 5) return 0;
+    fg_present_stop(NO);
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     if (logged < 16) {
@@ -542,7 +546,7 @@ static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
         if (!mtl4_last_on_m3) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
             u64 v = ++mtl4_xval;
-            [q4 signalEvent:mtl4_xev value:v];
+            hg_tell(q4, mtl4_xev, v);
             [m3_cb encodeWaitForEvent:mtl4_xev value:v];
             mtl4_last_on_m3 = 1;
         }
@@ -556,7 +560,7 @@ static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
         u64 v = ++mtl4_xval;
         [m3_cb encodeSignalEvent:mtl4_xev value:v];
-        [q4 waitForEvent:mtl4_xev value:v];
+        hg_wait(q4, mtl4_xev, v);
         mtl4_last_on_m3 = 0;
         mtl4_need_queue_bar = 1;
         return v;
@@ -1011,6 +1015,7 @@ static void mtl4_fx_init(void);
 
 static void mtl4_atexit_cleanup(void)
 {
+    fg_present_stop(YES);
     atomic_store(&mtl4_gpu_halted, 1);
     mtl4_wake_all_waiters();
     mtl4_release_residency_on_halt();
@@ -1062,6 +1067,10 @@ static void mtl4_cmd_init(void)
         mtl4_at_c = mtl4_make_arg_table(8, 9, 4, NO); // nine: the search of mfx-calm.h
         mtl4_at_r[0] = mtl4_make_arg_table(31, 0, 0, YES);
         mtl4_at_r[1] = mtl4_make_arg_table(8, 0, 0, NO);
+        if (mtl4_at_r[1]) {
+            id<MTLBuffer> rog = hayt_rog_anchor_get();
+            if (rog) [(id<MTL4ArgumentTable>)mtl4_at_r[1] setAddress:rog.gpuAddress atIndex:5];
+        }
         mtl4_at_r[2] = mtl4_make_arg_table(31, 0, 0, NO);
         mtl4_at_r[3] = mtl4_make_arg_table(31, 0, 0, NO);
         mtl4_at_clear = mtl4_make_arg_table(2, 0, 0, NO);

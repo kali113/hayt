@@ -16,7 +16,9 @@ struct converted_fn {
 
 static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
+static NSMutableArray<NSString *> *ir_cache_order;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic u64 ir_cache_evicted;
 
 enum {
     ARCHIVE_KIND_RENDER = 0,
@@ -750,6 +752,7 @@ static void init_cache(const char *given, BOOL archive_write)
     gpu_family = mtl4_gpu_family(device);
     if (!gpu_family) gpu_family = 1001;
     ir_cache = [NSMutableDictionary new];
+    ir_cache_order = [NSMutableArray new];
     mtl4_compiler_active = mtl4_compiler_enabled();
     unsigned htag = compute_hint_tag();
     if (getenv("HAYT_METAL_NO_CACHE")) {

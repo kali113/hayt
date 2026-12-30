@@ -114,6 +114,10 @@ struct LauncherTests {
 
         // 5. ARM64 Wine + CrossArchitecture + bridge install detection
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
+        precondition(
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
+            "Clean machine with neither Mast nor ARM64 Wine must default to mast"
+        )
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache))
         let arm64Wine = arm64Cache.appendingPathComponent("target/wine-arm64")
         for exeRel in ["bin/wine", "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"] {
@@ -131,8 +135,8 @@ struct LauncherTests {
         precondition(Settings.arm64Installed(root: repo, cache: arm64Cache))
         precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "fex",
-            "FEX-only ARM64 Wine without CrossArch must default to fex"
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "fex",
+            "FEX-only ARM64 Wine without Mast or CrossArch must default to fex"
         )
         try fm.createDirectory(
             at: arm64Wine.appendingPathComponent("lib/external/CrossArchitecture.framework"),
@@ -145,8 +149,8 @@ struct LauncherTests {
         }
         precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "crossarch",
-            "ARM64 Wine with CrossArch staged must default to crossarch"
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "crossarch",
+            "ARM64 Wine with CrossArch staged without Mast must default to crossarch"
         )
 
         // 5b. Mast bridge readiness detection (freshness checked without Wine DLL)
@@ -164,21 +168,43 @@ struct LauncherTests {
         precondition(Settings.mastBridgesInstalled(root: repo))
 
         // 5c. Local target/mast enables external bridge support, and Mast-only FSR 4 bridge satisfies fsrInstalled
-        precondition(!Settings.mastSupportsExternalBridges(root: repo))
+        precondition(Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<true/>\n</dict>"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n</dict>"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>"))
+        precondition(Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] true\n"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] false\n"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.allow-jit\n\t[Value]\n\t\t[Bool] true\n"))
+        precondition(!Settings.entitlementsAllowDisableLibraryValidation("[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] false\n\t[Key] com.apple.security.cs.allow-jit\n\t[Value]\n\t\t[Bool] true\n"))
+        precondition(!Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
         let fakeMastHelper = repo.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast")
         try fm.createDirectory(at: fakeMastHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/sh\n".write(to: fakeMastHelper, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeMastHelper.path)
-        precondition(Settings.mastSupportsExternalBridges(root: repo))
-        precondition(Settings.mastReady(root: repo))
+        precondition(Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
+        precondition(Settings.mastReady(root: repo, systemFrameworkRoots: []))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "mast",
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
             "Usable Mast must default to mast"
         )
 
-        let fakeFsrRuntime = temp.appendingPathComponent("fsr4-rt")
+        let fakeFsrV47 = temp.appendingPathComponent("fsr4-native-macos-v4.7")
+        try fm.createDirectory(at: fakeFsrV47.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeFsrV47.appendingPathComponent("src/fsr41x/shaders"), withIntermediateDirectories: true)
+        let fakeFsrRuntime = temp.appendingPathComponent("fsr4-native-macos-v5.3")
         try fm.createDirectory(at: fakeFsrRuntime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeFsrRuntime.appendingPathComponent("src/fsr41x/shaders"), withIntermediateDirectories: true)
+        try Data().write(to: fakeFsrRuntime.appendingPathComponent("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"))
         precondition(!Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime))
+        precondition(Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "v4.7 install must require update to v5.3")
+        let savedFsrDefaultOnChip = Settings.fsrDefaultOnChip
+        Settings.fsrDefaultOnChip = true
+        var fsrGateSettings = Settings(exe: exe.path, folder: temp.path)
+        precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "Apple 9+ default FSR 4 upscaler must block Play until v5.3 update")
+        fsrGateSettings.values[upscaler.id] = "fsr4-lite"
+        precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "explicit FSR 4 choice must block Play until v5.3 update")
+        fsrGateSettings.values[upscaler.id] = "temporal"
+        precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "MetalFX temporal choice must unlock Play even with legacy v4.7 present")
         for rel in [
             "target/metal-arm64-fsr4/mast-bridges/hayt-metal/libhayt_metal_mast.dylib",
             "target/metal-arm64-fsr4/mast-bridges/hayt-metal/bridge.conf",
@@ -187,7 +213,127 @@ struct LauncherTests {
             try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: f)
         }
-        precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "Mast-only FSR 4 bridge must satisfy fsrInstalled")
+        precondition(!Settings.fsrInstalled(root: repo, runtime: fakeFsrV47), "legacy v4.7 must not satisfy fsrInstalled")
+        precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "Mast-only FSR 4 v5.3 bridge must satisfy fsrInstalled")
+        precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must clear fsrNeedsUpdate even if old v4.7 folder remains on disk")
+        fsrGateSettings.values[upscaler.id] = nil
+        precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must unlock Play")
+        Settings.fsrDefaultOnChip = false
+        var m1Settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(!m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 default MetalFX must not block Play on leftover legacy v4.7 folder")
+        precondition(m1Settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)", "M1/M2 must default to MetalFX temporal even when FSR 4 is installed")
+        precondition(m1Settings.fsrMode == nil, "M1/M2 default fsrMode must be nil")
+        precondition(m1Settings.upscalerChoices.contains { $0.0 == "fsr4-lite" }, "M1/M2 picker must keep FSR 4 Lite selectable")
+        m1Settings.values[upscaler.id] = "fsr4-lite"
+        precondition(m1Settings.fsrMode == "lite", "M1/M2 explicit FSR 4 Lite choice must still work")
+        precondition(m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 explicit FSR 4 choice must block Play on legacy v4.7")
+        Settings.fsrDefaultOnChip = savedFsrDefaultOnChip
+
+        let savedRsDefaultOnChip = Settings.redstoneDefaultOnChip
+        let savedFgSupport = Settings.frameGeneration
+        Settings.frameGeneration = true
+        let rsSettings = Settings(exe: exe.path, folder: temp.path)
+        Settings.redstoneDefaultOnChip = true
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "AMD Redstone (default)")
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: false) == "MetalFX (default)")
+        precondition(rsSettings.isRedstoneActive(redstoneInstalled: true))
+        precondition(!rsSettings.isRedstoneActive(redstoneInstalled: false))
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "Redstone default on Apple 9+ must hide MetalFX FG clean-up option")
+        precondition(rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "MetalFX FG default must keep FG clean-up option visible")
+        Settings.redstoneDefaultOnChip = false
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
+        precondition(!rsSettings.isRedstoneActive(redstoneInstalled: true))
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" })
+        Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
+        Settings.frameGeneration = savedFgSupport
+
+        // 5b. Mast 1.0.40 fail-open version gating & dual-app resolution
+        precondition(Settings.mastVersionLessThan("1.0.3", "1.0.40"))
+        precondition(Settings.mastVersionLessThan("1.0.39", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("1.0.40", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("1.0.41", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("1.1.0", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("2.0.0", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("", "1.0.40"), "empty version must fail open")
+        precondition(!Settings.mastVersionLessThan("1.0.40-beta", "1.0.40"), "non-numeric version must fail open")
+        precondition(!Settings.mastVersionLessThan("dev", "1.0.40"), "custom dev version must fail open")
+
+        func makeFakeMastApp(_ name: String, version: String?) throws -> String {
+            let app = temp.appendingPathComponent(name)
+            let fw = app.appendingPathComponent("Contents/Frameworks/mast.framework")
+            let helper = fw.appendingPathComponent("Versions/Current/Helpers/mast")
+            try fm.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\n".write(to: helper, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+            if let version {
+                let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>\(version)</string></dict></plist>"
+                try plist.write(to: app.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+            }
+            return fw.path
+        }
+        let cleanRepo = temp.appendingPathComponent("clean-repo")
+        try fm.createDirectory(at: cleanRepo, withIntermediateDirectories: true)
+        let oldMastFw = try makeFakeMastApp("OldMast.app", version: "1.0.3")
+        let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.0.40")
+        let noPlistFw = try makeFakeMastApp("NoPlistMast.app", version: nil)
+        precondition(Settings.stockMastAppVersion(root: cleanRepo, systemFrameworkRoots: [oldMastFw]) == "1.0.3")
+        precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw]), "stock Mast 1.0.3 must require upgrade")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.0.40 must not require upgrade")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [noPlistFw]), "missing Info.plist must fail open")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.0.40 alongside older 1.0.3 must satisfy version gate")
+        precondition(!Settings.mastNeedsUpgrade(root: repo, systemFrameworkRoots: [oldMastFw]), "local target/mast/mast.framework dev build must bypass stock Mast.app gate")
+        let bumpedRepo = temp.appendingPathComponent("bumped-repo")
+        try fm.createDirectory(at: bumpedRepo.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        try "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n".write(
+            to: bumpedRepo.appendingPathComponent("tools/macos/install-mast.sh"),
+            atomically: true,
+            encoding: .utf8
+        )
+        precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.0.45", "pinned Mast version must be read dynamically from install-mast.sh")
+        precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.0.40 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.0.45")
+
+        // 5c. /Applications/Hayt.app symlink & moved-copy root resolution
+        let fakeRoot = temp.appendingPathComponent("HaytRoot")
+        let fakeAppInRoot = fakeRoot.appendingPathComponent("Hayt.app")
+        try fm.createDirectory(at: fakeAppInRoot.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data().write(to: fakeRoot.appendingPathComponent(".hayt-root"))
+        try "#!/bin/zsh\n".write(to: fakeRoot.appendingPathComponent("setup.sh"), atomically: true, encoding: .utf8)
+        let fakeAppsDir = temp.appendingPathComponent("FakeApplications")
+        try fm.createDirectory(at: fakeAppsDir, withIntermediateDirectories: true)
+        let fakeSavedRoot = temp.appendingPathComponent("saved-root-path.txt")
+        let symlinkApp = fakeAppsDir.appendingPathComponent("Hayt.app")
+        try fm.createSymbolicLink(at: symlinkApp, withDestinationURL: fakeAppInRoot)
+        precondition(
+            Settings.resolveRoot(bundleURL: symlinkApp, savedRootFile: fakeSavedRoot, persist: false).path == fakeRoot.resolvingSymlinksInPath().path,
+            "Symlinked /Applications/Hayt.app must resolve to real Hayt root"
+        )
+        precondition(
+            Settings.isLinkedInApplications(root: fakeRoot, searchDirs: [fakeAppsDir], savedRootFile: fakeSavedRoot),
+            "Symlinked /Applications/Hayt.app must report inApplications=true"
+        )
+        try fm.removeItem(at: symlinkApp)
+        precondition(
+            !Settings.isLinkedInApplications(root: fakeRoot, searchDirs: [fakeAppsDir], savedRootFile: fakeSavedRoot),
+            "Missing /Applications/Hayt.app must report inApplications=false"
+        )
+        let copiedApp = fakeAppsDir.appendingPathComponent("Hayt.app")
+        try fm.createDirectory(at: copiedApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let appPlist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.hayt.launcher</string></dict></plist>"
+        try appPlist.write(to: copiedApp.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+        precondition(Settings.saveRootPath(fakeRoot, to: fakeSavedRoot))
+        precondition(
+            Settings.resolveRoot(bundleURL: copiedApp, savedRootFile: fakeSavedRoot, persist: false).path == fakeRoot.resolvingSymlinksInPath().path,
+            "Moved standalone /Applications/Hayt.app must resolve via saved root-path.txt"
+        )
+        precondition(
+            Settings.isLinkedInApplications(root: fakeRoot, searchDirs: [fakeAppsDir], savedRootFile: fakeSavedRoot),
+            "Moved standalone /Applications/Hayt.app pointing at root must report inApplications=true"
+        )
+        let translocatedApp = URL(fileURLWithPath: "/private/var/folders/xx/AppTranslocation/12345/d/Hayt.app")
+        precondition(
+            Settings.resolveRoot(bundleURL: translocatedApp, savedRootFile: fakeSavedRoot, persist: false).path.contains("/AppTranslocation/"),
+            "AppTranslocation path must stay translocated so quarantine guidance still renders"
+        )
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
@@ -297,6 +443,307 @@ struct LauncherTests {
         precondition(isDisplayUUID(hp.uuid) && isDisplayUUID(hp.uuid.lowercased()))
         precondition(!isDisplayUUID("2") && !isDisplayUUID("HP 24es") && !isDisplayUUID("4A1B2C3D-0000-1111-2222-33334444555G"))
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON)")
+        // 10. Memory estimate decoding across simulated hosts
+        if RunConfigBridge.cliBinary(root: cwd) != nil {
+            let safe16 = RunConfigBridge.resolve(
+                root: cwd, profile: "16gb-safe",
+                hostOverride: "gpu=apple10,ram=16,macos=27,runtime=mast"
+            )
+            let sx16 = RunConfigBridge.resolve(
+                root: cwd, profile: "seriesx-1440p-rt",
+                hostOverride: "gpu=apple10,ram=16,macos=27,runtime=mast"
+            )
+            let sx64 = RunConfigBridge.resolve(
+                root: cwd, profile: "seriesx-1440p-rt",
+                hostOverride: "gpu=apple9,ram=64,macos=27,runtime=mast"
+            )
+            precondition(safe16?.memory_estimate?.isComfortable == true, "16gb-safe on 16 GB must be comfortable")
+            precondition(sx16?.memory_estimate?.isExceeds == true, "seriesx-1440p-rt on 16 GB must exceed budget")
+            precondition(sx64?.memory_estimate?.isComfortable == true, "seriesx-1440p-rt on 64 GB must be comfortable")
+            precondition((sx16?.memory_estimate?.breakdown.count ?? 0) >= 3)
+            precondition(sx16?.memory_estimate?.fitHeadline(chipName: "M5", ramGB: 16).contains("M5") == true)
+        }
+
+        // 11. Intent presets, modified tracking, section reset, global search, and recipe summary
+        var presetSet = Settings(exe: exe.path, folder: temp.path)
+        presetSet.values[wineRuntime.id] = "arm64-fex"
+        presetSet.values["HAYT_KEYMAP"] = "pc"
+        presetSet.selectPreset("seriesx-1440p-rt")
+        precondition(presetSet.activePresetID == "seriesx-1440p-rt")
+        precondition(presetSet.selectedProfile == "seriesx-1440p-rt")
+        precondition(presetSet.values[wineRuntime.id] == "arm64-fex", "selectPreset must preserve runtime")
+        precondition(presetSet.values["HAYT_KEYMAP"] == "pc", "selectPreset must preserve controls")
+        precondition(presetSet.exe == exe.path && presetSet.folder == temp.path, "selectPreset must preserve paths")
+
+        presetSet.values["HAYT_DRAW_SCALE"] = "1"
+        precondition(presetSet.activePresetID == "custom", "graphics override must switch preset to custom")
+        precondition(presetSet.isModified("HAYT_DRAW_SCALE"))
+        precondition(presetSet.modifiedCount(in: world) == 1)
+        presetSet.resetSection(world)
+        precondition(presetSet.modifiedCount(in: world) == 0)
+        precondition(presetSet.activePresetID == "seriesx-1440p-rt")
+
+        let foundMip = Settings.searchOptions("mip")
+        precondition(foundMip.contains { $0.option.id == "HAYT_METAL_TEX_MIP_DROP" })
+        let foundKey = Settings.searchOptions("HAYT_HEAT_HAZE")
+        precondition(foundKey.count == 1 && foundKey.first?.page == .graphics)
+        precondition(Settings.searchOptions("   ").isEmpty)
+
+        let summary = presetSet.recipeSummary(effective: nil, fsrInstalled: false)
+        precondition(summary.contains("1440p RT") && summary.contains("FEX"), "unexpected recipeSummary: \(summary)")
+
+        // 12. SetupProgress parsing (ANSI stripping, monotonic steps, empty fallback)
+        let mastEmpty = SetupProgress.parse(kind: .mast, output: "")
+        precondition(mastEmpty.stepIndex == 0 && mastEmpty.totalSteps == 6 && mastEmpty.fraction == 0.06)
+        precondition(mastEmpty.stageLabel == "Starting Mast setup…")
+
+        let mastLog = """
+        \u{001B}[36m==>\u{001B}[0m installing rustup with Homebrew
+        ==> building x86_64 runtime (hayt-rt.exe)
+        ==> verified Mast.app signature (TeamID TQK8H7V7RP)
+           Compiling hayt-runtime v0.1.0
+        """
+        let mastParsed = SetupProgress.parse(kind: .mast, output: mastLog)
+        precondition(mastParsed.stepIndex == 5, "expected monotonic step 5, got \(mastParsed.stepIndex)")
+        precondition(mastParsed.totalSteps == 6)
+        precondition(mastParsed.stageLabel == "Verified Mast.app signature (TeamID TQK8H7V7RP)", "got: \(mastParsed.stageLabel)")
+        precondition(mastParsed.detailLine == "Compiling hayt-runtime v0.1.0")
+        precondition(mastParsed.fraction > 0.8)
+
+        let armLog = """
+        ==> downloading llvm-mingw 20261202 (~120 MB)
+        ==> configuring CrossArchitecture Wine prefix (target/wineprefix-arm64-play-crossarch)
+        ==> building Hayt.app launcher
+        """
+        let armParsed = SetupProgress.parse(kind: .arm64, output: armLog)
+        precondition(armParsed.stepIndex == 7 && armParsed.totalSteps == 7 && armParsed.fraction == 1.0)
+
+        let fsrLog = "Downloading release v4.7\nCompiling shaders\nBuilding bridge\nFSR 4 ready\n"
+        let fsrParsed = SetupProgress.parse(kind: .fsr, output: fsrLog)
+        precondition(fsrParsed.stepIndex == 4 && fsrParsed.totalSteps == 4 && fsrParsed.fraction == 1.0)
+
+        // 13. Setup action button copy & default Auto preset summary
+        precondition(Settings.setupActionTitle(activeTranslator: "mast", mastInstalled: false, mastExternalBridgesOK: false) == "Install Mast")
+        precondition(Settings.setupActionTitle(activeTranslator: "mast", mastInstalled: true, mastExternalBridgesOK: false) == "Upgrade Mast")
+        precondition(Settings.setupActionTitle(activeTranslator: "mast", mastInstalled: true, mastExternalBridgesOK: true) == "Finish setup")
+        precondition(Settings.setupActionTitle(activeTranslator: "crossarch", mastInstalled: false, mastExternalBridgesOK: false) == "Run ARM64 setup")
+
+        let autoDefault = Settings(exe: exe.path, folder: temp.path)
+        precondition(autoDefault.activePresetID == "default", "fresh default settings must select Auto preset")
+        precondition(autoDefault.recipeSummary(effective: nil, fsrInstalled: false).hasPrefix("Auto · Series S"))
+
+        // 14. Hardware-adaptive default profile & live open-apps memory headroom warnings
+        let gb: UInt64 = 1_073_741_824
+        let est24SX = EffectiveConfig.MemoryEstimate(
+            low_mb: 11_960, high_mb: 14_594, working_set_mb: 18_240, effective_budget_mb: 18_240,
+            host_ram_mb: 24 * 1024, status: "comfortable", headline: "", advice: "", breakdown: []
+        )
+        let clean24 = HostMemorySnapshot(physicalBytes: 24 * gb, usedBytes: 6 * gb, pressure: .normal)
+        precondition(
+            MemoryHeadroomWarning.evaluate(snapshot: clean24, estimate: est24SX, isSeriesX: true, raysOn: true, hostRamGB: 24) == nil,
+            "clean 24 GB Mac should not show open-apps warning"
+        )
+        let busy24 = HostMemorySnapshot(physicalBytes: 24 * gb, usedBytes: 10 * gb, pressure: .normal)
+        let warn24 = MemoryHeadroomWarning.evaluate(snapshot: busy24, estimate: est24SX, isSeriesX: true, raysOn: true, hostRamGB: 24)
+        precondition(warn24?.severity == .warning && warn24?.fallbackProfileID == "series-s-1080p-rt" && warn24?.fallbackButtonTitle == "Switch to Series S")
+        let crit24 = HostMemorySnapshot(physicalBytes: 24 * gb, usedBytes: 13 * gb, pressure: .normal)
+        let warnCrit24 = MemoryHeadroomWarning.evaluate(snapshot: crit24, estimate: est24SX, isSeriesX: true, raysOn: true, hostRamGB: 24)
+        precondition(warnCrit24?.severity == .critical && warnCrit24?.fallbackProfileID == "series-s-1080p-rt")
+
+        let clean64 = HostMemorySnapshot(physicalBytes: 64 * gb, usedBytes: 34 * gb, pressure: .normal)
+        let est64SX = EffectiveConfig.MemoryEstimate(
+            low_mb: 14_100, high_mb: 18_100, working_set_mb: 53_000, effective_budget_mb: 53_000,
+            host_ram_mb: 64 * 1024, status: "comfortable", headline: "", advice: "", breakdown: []
+        )
+        precondition(
+            MemoryHeadroomWarning.evaluate(snapshot: clean64, estimate: est64SX, isSeriesX: true, raysOn: true, hostRamGB: 64) == nil,
+            "64 GB Mac with ~30 GB free must not warn"
+        )
+
+        let est16RT = EffectiveConfig.MemoryEstimate(
+            low_mb: 7_600, high_mb: 10_000, working_set_mb: 10_928, effective_budget_mb: 10_928,
+            host_ram_mb: 16 * 1024, status: "tight", headline: "", advice: "", breakdown: []
+        )
+        let busy16 = HostMemorySnapshot(physicalBytes: 16 * gb, usedBytes: 8 * gb, pressure: .normal)
+        let warn16RT = MemoryHeadroomWarning.evaluate(snapshot: busy16, estimate: est16RT, isSeriesX: false, raysOn: true, hostRamGB: 16)
+        precondition(warn16RT?.fallbackProfileID == "16gb-safe" && warn16RT?.fallbackButtonTitle == "Switch to 16 GB Safe")
+        let warn16Safe = MemoryHeadroomWarning.evaluate(snapshot: busy16, estimate: est16RT, isSeriesX: false, raysOn: false, hostRamGB: 16)
+        precondition(warn16Safe != nil && warn16Safe?.fallbackProfileID == nil)
+
+        if RunConfigBridge.cliBinary(root: cwd) != nil {
+            let defM1Max = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple7,ram=32,macos=27,runtime=mast,tier=max,fanless=0")
+            let defM5Air16 = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple10,ram=16,macos=27,runtime=mast,tier=base,fanless=1")
+            let defM5Air24 = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple10,ram=24,macos=27,runtime=mast,tier=base,fanless=1")
+            let defM4Pro24 = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple9,ram=24,macos=27,runtime=mast,tier=pro,fanless=0")
+            let defM5Pro24 = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple10,ram=24,macos=27,runtime=mast,tier=pro,fanless=0")
+            let defM4Max64 = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple9,ram=64,macos=27,runtime=mast,tier=max,fanless=0")
+            precondition(defM1Max?.env["HAYT_CONSOLE"] == "series-s" && defM1Max?.env["HAYT_RAYS"] == "0")
+            precondition(defM1Max?.env["HAYT_CROWD_DENSITY"] == "0.3" && defM1Max?.env["HAYT_TRAFFIC_DENSITY"] == "0.3" && defM1Max?.env["HAYT_DRAW_SCALE"] == "0.5")
+            precondition(defM5Air16?.env["HAYT_OUTPUT"] == "1280x720" && defM5Air16?.env["HAYT_RAYS"] == "0")
+            precondition(defM5Air16?.env["HAYT_CROWD_DENSITY"] == "0.3" && defM5Air16?.env["HAYT_TRAFFIC_DENSITY"] == "0.3" && defM5Air16?.env["HAYT_DRAW_SCALE"] == "0.5")
+            precondition(defM5Air24?.env["HAYT_OUTPUT"] == "1280x720" && defM5Air24?.env["HAYT_RAYS"] == "1")
+            precondition(defM5Air24?.env["HAYT_CROWD_DENSITY"] == "0.5" && defM5Air24?.env["HAYT_TRAFFIC_DENSITY"] == "0.5" && defM5Air24?.env["HAYT_DRAW_SCALE"] == "0.7")
+            precondition(defM4Pro24?.env["HAYT_CONSOLE"] == "series-s" && defM4Pro24?.env["HAYT_RAYS"] == "1")
+            precondition(defM4Pro24?.env["HAYT_CROWD_DENSITY"] == "0.5" && defM4Pro24?.env["HAYT_TRAFFIC_DENSITY"] == "0.5" && defM4Pro24?.env["HAYT_DRAW_SCALE"] == "0.7")
+            precondition(defM5Pro24?.env["HAYT_CONSOLE"] == "series-x" && defM5Pro24?.env["HAYT_OUTPUT"] == "1920x1080" && defM5Pro24?.env["HAYT_RAYS"] == "1")
+            precondition(defM5Pro24?.env["HAYT_CROWD_DENSITY"] == "0.5" && defM5Pro24?.env["HAYT_TRAFFIC_DENSITY"] == "0.5" && defM5Pro24?.env["HAYT_DRAW_SCALE"] == "0.7")
+            precondition(defM4Max64?.env["HAYT_CONSOLE"] == "series-x" && defM4Max64?.env["HAYT_OUTPUT"] == "2560x1440" && defM4Max64?.env["HAYT_RAYS"] == "1")
+            precondition(defM4Max64?.env["HAYT_CROWD_DENSITY"] == "1.0" && defM4Max64?.env["HAYT_TRAFFIC_DENSITY"] == "1.0" && defM4Max64?.env["HAYT_DRAW_SCALE"] == "1.0")
+            precondition(defM4Max64?.host.chip_tier == "max" && defM4Max64?.host.fanless == false)
+            precondition(autoDefault.supportsOutput("2560x1440", effective: defM4Max64), "default Series X must unlock 1440p")
+            precondition(autoDefault.recipeSummary(effective: defM4Max64, fsrInstalled: false).hasPrefix("Auto · Series X"))
+        }
+
+        // 15. Skip movies picker, Low Power Mode snapshot field, and reorganized page targets
+        guard let skipOpt = quick.first(where: { $0.id == "HAYT_SKIP_MOVIES" }) else {
+            fatalError("missing HAYT_SKIP_MOVIES in quick")
+        }
+        precondition(skipOpt.defaultLabel == "Off (default)")
+        var movieSet = Settings(exe: exe.path, folder: temp.path)
+        movieSet.values["HAYT_SKIP_MOVIES"] = "intro"
+        precondition(movieSet.environment["HAYT_SKIP_MOVIES"] == "intro")
+        movieSet.values["HAYT_SKIP_MOVIES"] = "all"
+        precondition(movieSet.environment["HAYT_SKIP_MOVIES"] == "all")
+        movieSet.selectPreset("seriesx-1440p-rt")
+        precondition(movieSet.values["HAYT_SKIP_MOVIES"] == "all", "selectPreset must preserve HAYT_SKIP_MOVIES")
+        precondition(Settings.searchOptions("intro").contains { $0.option.id == "HAYT_SKIP_MOVIES" && $0.page == .play })
+        let skipByKey = Settings.searchOptions("HAYT_SKIP_MOVIES")
+        precondition(skipByKey.count == 1 && skipByKey.first?.page == .play)
+        precondition(Settings.searchOptions("HAYT_WINE_RUNTIME").first?.page == .system)
+        precondition(Settings.searchOptions("HAYT_METAL_TEX_MIP_DROP").first?.page == .advanced)
+        precondition(Settings.searchOptions("HAYT_METAL_HUD_SCALE").first?.page == .graphics)
+        precondition(Settings.searchOptions("HAYT_WAIT_FOR_CULL").first?.page == .advanced)
+        precondition(!quick.contains { $0.id == "HAYT_APP" }, "HAYT_APP must not appear on Play")
+        precondition(!quick.contains { ["HAYT_CONSOLE", "HAYT_OUTPUT", "RAYS", "HAYT_PROFILE"].contains($0.id) }, "quick must only contain Play launch preferences")
+        precondition(coreGraphics.map(\.id) == ["HAYT_CONSOLE", "HAYT_OUTPUT", "RAYS"], "coreGraphics must hold Console, Output, and Lighting")
+        precondition(Settings.searchOptions("HAYT_CONSOLE").first?.page == .graphics)
+        precondition(Settings.searchOptions("HAYT_OUTPUT").first?.page == .graphics)
+        precondition(Settings.searchOptions("RAYS").first { $0.option.id == "RAYS" }?.page == .graphics)
+        let allIDs = allOptions.map(\.id)
+        precondition(Set(allIDs).count == allIDs.count, "duplicate option IDs in allOptions")
+        precondition(allIDs.contains("HAYT_PROFILE"), "missing HAYT_PROFILE from allOptions")
+        for opt in coreGraphics + overlayOptions + controlsPrimary + controlsMore + advancedDisplayFixes + advancedMemoryOptions + advancedDiagnostics {
+            precondition(allIDs.contains(opt.id), "missing \(opt.id) from allOptions")
+        }
+        for key in ["HAYT_PREWARM", "HAYT_PRO_LOOK", "HAYT_WAIT_FOR_CULL", "HAYT_HDR"] {
+            let opt = allOptions.first { $0.id == key }
+            precondition(opt != nil && !opt!.detail.isEmpty, "missing detail popover text for \(key)")
+        }
+        precondition(!HostMemorySnapshot(physicalBytes: 24 * gb, usedBytes: 6 * gb, pressure: .normal).lowPowerMode)
+        precondition(HostMemorySnapshot(physicalBytes: 24 * gb, usedBytes: 6 * gb, pressure: .normal, lowPowerMode: true).lowPowerMode)
+
+        // 16. Auto-prewarm progress parsing, gate states, settings, and EffectiveConfig.shader_hash
+        let sProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=shaders done=1240 total=2500 pct=49 elapsed_s=17")
+        precondition(sProg?.stage == "shaders" && sProg?.done == 1240 && sProg?.total == 2500 && sProg?.pct == 49 && sProg?.elapsedSeconds == 17)
+        precondition(sProg?.fraction != nil && abs((sProg?.fraction ?? 0) - 0.496) < 0.001)
+        precondition(sProg?.stageTitle == "Preparing shaders & Metal IR")
+
+        let pProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=pipelines done=100 total=200 pct=50 elapsed_s=8")
+        precondition(pProg?.stage == "pipelines" && pProg?.stageTitle == "Building Metal pipelines")
+
+        let dProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=done warm=1")
+        precondition(dProg?.stage == "done" && dProg?.pct == 100 && dProg?.fraction == 1.0)
+        precondition(PrewarmProgress.parse(line: "unrelated stderr output") == nil)
+
+        precondition(!PrewarmGateState.idle.blocksDirectLaunch)
+        precondition(!PrewarmGateState.warm.blocksDirectLaunch)
+        precondition(PrewarmGateState.checking.blocksDirectLaunch)
+        precondition(PrewarmGateState.coldPending(secondsRemaining: 5).blocksDirectLaunch)
+        precondition(PrewarmGateState.warming(sProg).blocksDirectLaunch && PrewarmGateState.warming(sProg).isWarming)
+        precondition(PrewarmGateState.failed("boom").blocksDirectLaunch)
+        precondition(!PrewarmGateState.idle.showsStatusCard)
+        precondition(!PrewarmGateState.warm.showsStatusCard)
+        precondition(!PrewarmGateState.checking.showsStatusCard)
+        precondition(PrewarmGateState.coldPending(secondsRemaining: 5).showsStatusCard)
+        precondition(PrewarmGateState.warming(sProg).showsStatusCard)
+        precondition(PrewarmGateState.failed("boom").showsStatusCard)
+
+        var pwSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!pwSet.prewarmDisabled)
+        pwSet.values["HAYT_PREWARM"] = "auto"
+        precondition(!pwSet.prewarmDisabled)
+        pwSet.values["HAYT_PREWARM"] = "full"
+        precondition(!pwSet.prewarmDisabled)
+        for offVal in ["0", "off", "OFF", "false", "no", "skip"] {
+            pwSet.values["HAYT_PREWARM"] = offVal
+            precondition(pwSet.prewarmDisabled, "expected prewarmDisabled for \(offVal)")
+        }
+        pwSet.values["HAYT_PREWARM"] = nil
+        pwSet.values[runProfile.id] = "seriesx-1440p-rt"
+        let autoProc = pwSet.autoPrewarmProcess(root: repo, backgroundJobs: 6)
+        precondition(autoProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--jobs", "6", "--runtime", "mast", exe.path])
+        precondition(autoProc.environment?["HAYT_PREWARM"] == "auto")
+        let fullProc = pwSet.autoPrewarmProcess(root: repo, backgroundJobs: nil)
+        precondition(fullProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--runtime", "mast", exe.path])
+        let pipeProc = pwSet.prewarmProcess(root: repo, mode: "pipelines", backgroundJobs: nil)
+        precondition(pipeProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "pipelines", "--runtime", "mast", exe.path])
+        let recentProc = pwSet.prewarmProcess(root: repo, mode: "recent", backgroundJobs: 4)
+        precondition(recentProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "recent", "--jobs", "4", "--runtime", "mast", exe.path])
+
+        if RunConfigBridge.cliBinary(root: cwd) != nil {
+            let baseCfg = RunConfigBridge.resolve(root: cwd, profile: "seriesx-1440p-rt", overrides: ["HAYT_OUTPUT": "1920x1080"])
+            let wideCfg = RunConfigBridge.resolve(root: cwd, profile: "seriesx-1440p-rt", overrides: ["HAYT_OUTPUT": "2304x1440"])
+            precondition(baseCfg?.shader_hash != nil && baseCfg?.shader_hash?.count == 8)
+            precondition(baseCfg?.shader_hash == wideCfg?.shader_hash, "shader_hash must ignore HAYT_OUTPUT")
+
+            // 17. 24 GB guardrails and exceeds crash tier
+            let m5Pro24 = RunConfigBridge.resolve(root: cwd, profile: "default", hostOverride: "gpu=apple10,ram=24,macos=27,runtime=mast,tier=pro,fanless=0")
+            precondition(m5Pro24?.env["HAYT_METAL_GOVERNOR"] == "1")
+            precondition(m5Pro24?.env["HAYT_LEAN_SHADERS"] == "1")
+            precondition(m5Pro24?.env["HAYT_SPILL_SHADERS"] == "1")
+            precondition(m5Pro24?.env["HAYT_DIRECT_TEXTURES"] == "1")
+
+            let sx16 = RunConfigBridge.resolve(root: cwd, profile: "seriesx-1440p-rt", hostOverride: "gpu=apple10,ram=16,macos=27,runtime=mast,tier=base,fanless=1")
+            precondition(sx16?.memory_estimate?.isExceeds == true, "Series X 1440p RT on 16 GB must be exceeds")
+            precondition((sx16?.memory_estimate?.overflowMB ?? 0) > 0)
+            precondition(sx16?.memory_estimate?.fitHeadline(chipName: "M5", ramGB: 16).contains("likely to crash") == true)
+        }
+
+        let estExceeds16 = EffectiveConfig.MemoryEstimate(
+            low_mb: 11_800, high_mb: 14_400, overflow_mb: 3_472, working_set_mb: 10_928, effective_budget_mb: 10_928,
+            host_ram_mb: 16 * 1024, status: "exceeds", headline: "", advice: "", breakdown: []
+        )
+        let clean16 = HostMemorySnapshot(physicalBytes: 16 * gb, usedBytes: 3 * gb, pressure: .normal)
+        let crashWarn = MemoryHeadroomWarning.evaluate(snapshot: clean16, estimate: estExceeds16, isSeriesX: true, raysOn: true, hostRamGB: 16)
+        precondition(crashWarn?.severity == .critical && crashWarn?.isLikelyCrash == true)
+        precondition(crashWarn?.fallbackProfileID == "16gb-safe" && crashWarn?.fallbackButtonTitle == "Switch to 16 GB Safe")
+
+        // 18. Settings backward-compatible decoding, allowOverMemoryLaunch, and preset RAM requirements
+        let legacyJSON = #"{"exe":"/tmp/Title.exe","folder":"/tmp","profile":"","keepLog":false,"values":{},"extra":{}}"#
+        let decodedLegacy = try JSONDecoder().decode(Settings.self, from: Data(legacyJSON.utf8))
+        precondition(!decodedLegacy.allowOverMemoryLaunch, "legacy settings JSON must default allowOverMemoryLaunch to false")
+
+        let unlocked = Settings(exe: exe.path, folder: temp.path, allowOverMemoryLaunch: true)
+        let roundTrip = try JSONDecoder().decode(Settings.self, from: try JSONEncoder().encode(unlocked))
+        precondition(roundTrip.allowOverMemoryLaunch)
+        precondition(!roundTrip.environment.keys.contains { $0.contains("OVER_MEMORY") })
+
+        precondition(Settings.recommendedMinRAMGB(forProfile: "default") == nil)
+        precondition(Settings.recommendedMinRAMGB(forProfile: "16gb-safe") == nil)
+        precondition(Settings.recommendedMinRAMGB(forProfile: "series-s-1080p-rt") == nil)
+        precondition(Settings.recommendedMinRAMGB(forProfile: "seriesx-1440p-rt") == 24)
+        precondition(Settings.recommendedMinRAMGB(forProfile: "seriesx-1440p-pro-rt") == 32)
+        precondition(Settings.recommendedMinRAMGB(forProfile: "seriesx-4k-pro-rt") == 32)
+        precondition(curatedPresets.first { $0.id == "seriesx-1440p-rt" }?.minRAMGB == 24)
+        precondition(curatedPresets.first { $0.id == "seriesx-1440p-pro-rt" }?.minRAMGB == 32)
+
+        // 19. AMD Redstone FG defaults, recipe summary, installer process, and progress parser
+        let savedRedstoneDefault = Settings.redstoneDefaultOnChip
+        Settings.redstoneDefaultOnChip = true
+        var rsSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(rsSet.frameGenerationDefault(redstoneInstalled: false) == "MetalFX (default)")
+        precondition(rsSet.frameGenerationDefault(redstoneInstalled: true) == "AMD Redstone (default)")
+        Settings.redstoneDefaultOnChip = false
+        precondition(rsSet.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
+        Settings.redstoneDefaultOnChip = savedRedstoneDefault
+
+        rsSet.values["HAYT_METALFX_FG"] = "redstone"
+        precondition(rsSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG"))
+        let rsProc = Settings.redstoneProcess(root: repo)
+        precondition(rsProc.arguments == [repo.appendingPathComponent("bridge/redstone/install.sh").path])
+        let rsProg = SetupProgress.parse(kind: .redstone, output: "redstone: downloading AMD FidelityFX SDK 2.4.0\nredstone: running GPU smoke test (smoke.sh --json)\n")
+        precondition(rsProg.stepIndex == 3 && rsProg.totalSteps == 4)
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone)")
     }
 }

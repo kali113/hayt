@@ -1,5 +1,24 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-submit.h); included in order by bridge.m.
 #pragma once
+static id<MTLBuffer> hayt_rog_anchor_buf = nil;
+static int hayt_hair_order_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HAYT_HAIR_ORDER");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+static inline id<MTLBuffer> hayt_rog_anchor_get(void)
+{
+    if (!hayt_hair_order_on() || !device) return nil;
+    if (!hayt_rog_anchor_buf) {
+        hayt_rog_anchor_buf = [device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+        if (hayt_rog_anchor_buf) make_resident(hayt_rog_anchor_buf);
+    }
+    return hayt_rog_anchor_buf;
+}
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
@@ -689,6 +708,9 @@ static NTSTATUS submit(void *p)
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 break;
             case K_BARRIER:
+                // Bit 10 (SCOPE_CHAINED): a read-to-read tracking record emitted for the
+                // Metal 4 barrier chains; it never requests a barrier here.
+                if (len == 2 && (o[0] & (1ULL << 10))) break;
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
@@ -721,10 +743,18 @@ static NTSTATUS submit(void *p)
                 break;
             case K_WIRE_RESOLVE: {
                 if (len != 12) { ok = 0; break; }
+                id<MTLBuffer> wbuf = mfx_redstone_enabled ? rs_ensure_wires() : nil;
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
-                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o)) compute_dirty = 0;
+                if (wire_resolve_listed(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o, wbuf)) {
+                    if (wbuf) {
+                        rs_wires_valid = 1;
+                        rs_wires_w = (u64)(o[3] & 0xffffffffull);
+                        rs_wires_h = (u64)(o[3] >> 32);
+                    }
+                    compute_dirty = 0;
+                }
                 break;
             }
             case K_CHARACTER_GRAPH: {
@@ -1041,6 +1071,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
+                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
                             }
                         }
                     }
@@ -1052,7 +1083,7 @@ static NTSTATUS submit(void *p)
                 // transient textures. Crop to active `in_w x in_h` so dynamic resolution
                 // stays aligned with `colorTexture`, zeroing non-finite / out-of-bounds
                 // sentinel MVs (e.g. -10000.0). Keep the largest viewport snapshot per frame.
-                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
+                if (((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && depth_tex && motion_tex
                     && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
                     && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
                     && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
@@ -1065,28 +1096,56 @@ static NTSTATUS submit(void *p)
                     else if (sw < 64 || sh < 64) fg_idle(2, "the render size is under 64 pixels on a side");
                     if (depth_ok && sw >= 64 && sh >= 64
                         && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
-                        id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
+                        int use_rs_snap = mfx_redstone_enabled != 0;
+                        id<MTLComputePipelineState> spso = use_rs_snap
+                            ? redstone_take_program(depth_is_r32f)
+                            : mfx_fg_snap_pipeline(depth_is_r32f);
+                        if (!spso && use_rs_snap) {
+                            use_rs_snap = 0;
+                            spso = mfx_fg_snap_pipeline(depth_is_r32f);
+                        }
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
-                            id<MTLTexture> snap_d = mfx_ensure_private_tex(
-                                &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
-                                sw, sh, MTLPixelFormatR32Float,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                            id<MTLTexture> snap_m = mfx_ensure_private_tex(
-                                &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
-                                sw, sh, motion_tex.pixelFormat,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            id<MTLTexture> snap_d = nil;
+                            id<MTLTexture> snap_m = nil;
+                            if (use_rs_snap) {
+                                int turn = rs_turn = !rs_turn;
+                                rs_depth_no[turn] = ++rs_depth_count;
+                                snap_d = mfx_ensure_private_tex(
+                                    &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],
+                                    sw, sh, MTLPixelFormatR32Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                snap_m = mfx_ensure_private_tex(
+                                    &rs_motion, &rs_motion_w, &rs_motion_h, &rs_motion_fmt, &rs_motion_usage,
+                                    sw, sh, MTLPixelFormatRG16Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            } else {
+                                snap_d = mfx_ensure_private_tex(
+                                    &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
+                                    sw, sh, MTLPixelFormatR32Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                snap_m = mfx_ensure_private_tex(
+                                    &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
+                                    sw, sh, motion_tex.pixelFormat,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            }
                             if (snap_d && snap_m) {
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                float take_sx = fg_mv_scale_custom ? fg_mv_sx : smv_sx;
+                                float take_sy = fg_mv_scale_custom ? fg_mv_sy : smv_sy;
+                                uint32_t depth_rev = (uflags & 0x8ull) != 0 ? 1u : 0u;
                                 struct fg_snap_args sa = {
                                     (uint32_t)sw,
                                     (uint32_t)sh,
-                                    fg_mv_scale_custom ? fg_mv_sx : smv_sx,
-                                    fg_mv_scale_custom ? fg_mv_sy : smv_sy,
-                                    (uflags & 0x8ull) != 0 ? 1u : 0u,
+                                    take_sx,
+                                    take_sy,
+                                    depth_rev,
                                     fg_clean() ? ((env_preserve_motion ? 2u : 1u) | (mfx_fg_sky_dilate_enabled() ? 0u : 4u)) : 0u,
                                 };
+                                struct redstone_take ra = use_rs_snap
+                                    ? redstone_take_args((uint32_t)sw, (uint32_t)sh, take_sx, take_sy, cam_near, cam_far, (int)depth_rev)
+                                    : (struct redstone_take){0};
                                 NSDictionary *motionCapture = nil;
                                 u64 frame = motion_request(depth_tex, motion_tex);
                                 if (frame) {
@@ -1106,9 +1165,15 @@ static NTSTATUS submit(void *p)
                                 [compute setTexture:motion_tex atIndex:1];
                                 [compute setTexture:snap_d atIndex:2];
                                 [compute setTexture:snap_m atIndex:3];
-                                [compute setBytes:&sa length:sizeof(sa) atIndex:0];
-                                [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
-                                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                if (use_rs_snap) {
+                                    [compute setBytes:&ra length:sizeof(ra) atIndex:0];
+                                    [compute dispatchThreadgroups:MTLSizeMake((sw + 7) / 8, (sh + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                } else {
+                                    [compute setBytes:&sa length:sizeof(sa) atIndex:0];
+                                    [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                }
                                 compute_dirty = 1;
                                 if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
                                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
@@ -1223,6 +1288,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
+                                hud_note_upscaler(HUD_UP_MFX_SPATIAL);
                             }
                         }
                     }
@@ -1243,6 +1309,7 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     compute_dirty = 0;
+                    hud_note_upscaler(HUD_UP_BILINEAR);
                 }
                 break;
             }
@@ -1301,11 +1368,39 @@ static NTSTATUS submit(void *p)
                                     [blit copyFromTexture:t toTexture:scene];
                                     [cb_retain addObject:scene];
                                     fg_composite_target = t;
+                                    fg_scene_taken = fg_scene_shown = NO;
                                 }
                             }
                         }
                     }
                 }
+#if HAYT_HAVE_MTL4FX // fg-scene.h comes with mtl4-fx.h
+                if (mfx_redstone_enabled && fg_scene_pass(o, w, at + len, a->words)) {
+                    id<MTLTexture> scene = OBJ(o[0]), slayer = fg_scene_layer;
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> cur_c = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
+                        scene.width, scene.height, fg_scene_out.format, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg_ui_color_extra_usage, cb_retain);
+                    id<MTLTexture> cover = mfx_ensure_private_tex(&fg_scene_cover, &fg_scene_cw, &fg_scene_ch, &fg_scene_cfmt, &fg_scene_cusage,
+                        scene.width, scene.height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                    if (cur_c && cover) {
+                        END_BLIT
+                        END_RENDER
+                        COMPUTE
+                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        [compute setComputePipelineState:fg_scene_pso];
+                        RESET_COMPUTE_CACHE();
+                        [compute setTexture:scene atIndex:0];
+                        [compute setTexture:slayer atIndex:1];
+                        [compute setTexture:cur_c atIndex:2];
+                        [compute setTexture:cover atIndex:3];
+                        [compute dispatchThreads:MTLSizeMake(scene.width, scene.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        compute_dirty = 1;
+                        [cb_retain addObjectsFromArray:@[ scene, slayer, cur_c, cover ]];
+                        fg_scene_taken = YES;
+                    }
+                    fg_scene_layer = nil;
+                }
+#endif
                 // HAYT_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
                 { static int big = -1; static _Atomic int said;
                   if (big < 0) { const char *e = getenv("HAYT_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }
@@ -1602,6 +1697,7 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                 if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                 skip_fence_wait = 0;
                 pass_w = o[48];
@@ -1956,6 +2052,7 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                 if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                 skip_fence_wait = 0;
                 END_RENDER
@@ -1989,6 +2086,7 @@ static NTSTATUS submit(void *p)
                     ENC_LABEL(render, 'R')
                     if (!render) { ok = 0; break; }
                     RESET_RENDER_CACHE();
+                    { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                     if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                     skip_fence_wait = 0;
                     [render setRenderPipelineState:cp];

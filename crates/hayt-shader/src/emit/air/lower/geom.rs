@@ -501,6 +501,8 @@ pub(crate) fn lower_fused_geom_mesh(
         top_ab_idx,
         res_heap_idx,
         smp_heap_idx,
+        rog_anchor_idx: None,
+        arg_rog_anchor: None,
         vid_idx: None,
         iid_idx: None,
         bv_idx: None,
@@ -522,8 +524,11 @@ pub(crate) fn lower_fused_geom_mesh(
         dual_source: false,
     };
 
-    let fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
-    air.fast_math = fast_math != 0;
+    // Fused geometry-to-mesh shaders emit positions: omit binop fast-math flags
+    // so cross-pass depth/color evaluation stays invariant while `air::opt` keeps them.
+    let opt_fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
+    let fast_math = 0;
+    air.fast_math = false;
     let mut ctx = LowerCtx {
         air,
         dx_consts,
@@ -538,6 +543,7 @@ pub(crate) fn lower_fused_geom_mesh(
         fast_math,
         bounds_check,
         entry_ab: vs_entry_ab, // hoisted loads live inside `active` branch
+        cur_dx_bb: 0,
         top_ab_i8: None,
         res_heap_i8: None,
         tex_heap_i8: None,
@@ -625,6 +631,7 @@ pub(crate) fn lower_fused_geom_mesh(
 
     let mut bb_exit: Vec<usize> = (0..ctx.air.blocks.len()).collect();
     for &dx_bi in &plan.layout {
+        ctx.cur_dx_bb = dx_bi;
         let orig_ab = bb_map[dx_bi]?;
         let mut ab = orig_ab;
         for &ii in &dx_blocks[dx_bi].body {
@@ -912,7 +919,7 @@ pub(crate) fn lower_fused_geom_mesh(
     ctx.air.terminate(expand_ab, AirTerm::Br(done_ab));
     ctx.air.terminate(done_ab, AirTerm::Ret);
     ctx.air.finalize_block_order();
-    super::super::opt::optimise(&mut ctx.air, ctx.fast_math);
+    super::super::opt::optimise(&mut ctx.air, opt_fast_math);
 
     // Emit !air.mesh metadata with gargs (buffer 4) & draw_info (buffer 5).
     let empty = ctx.air.md_node(vec![]);

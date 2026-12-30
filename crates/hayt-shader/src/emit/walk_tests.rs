@@ -336,6 +336,38 @@ fn with_a_retry() -> Vec<u32> {
     w
 }
 
+/// SCC from a signed add passes through two joins. Only the second
+/// join is read by an instruction. Both must be missing in the retry.
+#[test]
+fn forwarded_missing_join_retries_once() {
+    let mut words = start();
+    words.extend([
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        scc1(4),
+        0xBF06_8100, // s_cmp_eq_u32 s0, 1
+        scc1(1),
+        0x8114_8100, // s_add_i32 s20, s0, 1
+        S20_IS_0,
+        0x8515_8081, // s_cselect_b32 s21, 1, 0
+        vop1(5, 1, 21),
+        S_ENDPGM,
+    ]);
+    for air_direct in [false, true] {
+        let run = |single| {
+            lower::SINGLE_RETRY.set(single);
+            lower::RETRIES.set(0);
+            let result = halves(&words, false, Mac { air_direct, ..exchange() });
+            lower::SINGLE_RETRY.set(false);
+            (result.expect("translated").dxil, lower::RETRIES.get())
+        };
+        let (original, separate) = run(true);
+        let (batched, retries) = run(false);
+        assert_eq!(separate, 2);
+        assert_eq!(retries, 1);
+        assert_eq!(original, batched);
+    }
+}
+
 /// The exchanges' program-only analyses are kept across a lowering's
 /// retries (`exchange::Kept`): a program that hands a
 /// count over and starts over translates to the same DXIL as with fresh
@@ -361,7 +393,7 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         whole_wave: true,
         ..walking()
     };
-    for mac in [walking(), whole] {
+    for mac in [walking(), whole, Mac { air_direct: true, ..whole }] {
         let lowered = |fresh| {
             lower::FRESH_KEPT.set(fresh);
             lower::RETRIES.set(0);
@@ -374,6 +406,9 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         assert!(retries > 0, "{mac:?}: no retry");
         assert_eq!(retries, fresh_retries, "{mac:?}");
         assert_eq!((kept.wave_size, kept.exchanges), (Some(32), 1), "{mac:?}");
+        if mac.air_direct {
+            assert!(super::air::extract_hair_part(&kept.dxil).is_some());
+        }
         assert_eq!(kept.dxil, fresh.dxil, "{mac:?}");
     }
 }

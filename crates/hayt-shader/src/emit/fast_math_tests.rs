@@ -816,3 +816,100 @@ fn agx_fast_valu_daz_lowers_bit_exact_and_shrinks_ops() {
         g_agx.shape.instructions
     );
 }
+
+#[test]
+fn dxil_fast_math_keeps_geometry_v_mad_and_v_mac_unfused() {
+    use crate::native::{Usage, VsInput};
+    let lower_vs = |body: &[u32], mac: Mac| -> lower::Lowered {
+        let mut words = body.to_vec();
+        words.extend_from_slice(&[0xF800_08CF, 0x0706_0504, S_ENDPGM]); // exp pos0, v4..v7 done
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: vec![VsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0xF,
+                    vgpr: 4,
+                }],
+                outputs: Vec::new(),
+            },
+            code,
+        };
+        let p = ir::build(&native.code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let sig = |name: &str, kind: u8, row: u32, col: u8| crate::emit::container::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![sig("POSITION", 0, 0, 0)],
+            outputs: vec![sig("SV_Position", 3, 0, 4)],
+            prims: vec![],
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            halves_local: Default::default(),
+            mac,
+            host_wave32: false,
+        })
+        .expect("vs lowers")
+    };
+    // v_mac_f32 v4, v5, v6 (VOP2 0x1f) and v_mad_f32 v7, v4, v5, v6 (VOP3 0x141).
+    let mac_only = [vop2(0x1f, 4, vg(5), 6)];
+    let mac_mad = [vop2(0x1f, 4, vg(5), 6), 0xD541_0007, 0x104 | (0x105 << 9) | (0x106 << 18)];
+    // v_fmac_f32 v4, v5, v6 (VOP2 0x2b) is explicitly fused in RDNA2.
+    let fmac = [vop2(0x2b, 4, vg(5), 6)];
+
+    let strict = Mac::default();
+    let fast = Mac { dxil_fast_math: true, ..Mac::default() };
+
+    let vs_strict = lower_vs(&mac_mad, strict);
+    let vs_fast = lower_vs(&mac_mad, fast);
+    assert_eq!(
+        vs_strict.shape.instructions, vs_fast.shape.instructions,
+        "VS v_mac_f32/v_mad_f32 must stay unfused under dxil_fast_math"
+    );
+
+    let vs_mac_fast = lower_vs(&mac_only, fast);
+    let vs_fmac_fast = lower_vs(&fmac, fast);
+    assert!(
+        vs_fmac_fast.shape.instructions < vs_mac_fast.shape.instructions,
+        "VS v_fmac_f32 should stay fused ({}) while v_mac_f32 stays unfused ({})",
+        vs_fmac_fast.shape.instructions,
+        vs_mac_fast.shape.instructions
+    );
+
+    let cs_strict = lowered(&[vop2(0x1f, 0, vg(1), 2)], strict);
+    let cs_fast = lowered(&[vop2(0x1f, 0, vg(1), 2)], fast);
+    assert!(
+        cs_fast.shape.instructions < cs_strict.shape.instructions,
+        "CS v_mac_f32 should still fold to fmad under dxil_fast_math: {} -> {}",
+        cs_strict.shape.instructions,
+        cs_fast.shape.instructions
+    );
+}

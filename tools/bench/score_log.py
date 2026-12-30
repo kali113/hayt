@@ -215,6 +215,8 @@ def parse_hayt_log(
                 try:
                     fm = float(kv["frame_ms"])
                     gm = float(kv["gpu_ms"])
+                    wrapped_mib = int(float(kv["wrapped_mib"])) if "wrapped_mib" in kv else None
+                    physical_mib = int(float(kv["physical_mib"])) if "physical_mib" in kv else None
                     summaries.append({
                         "ts": ts,
                         "frame": int(kv["frame"]) if "frame" in kv else None,
@@ -229,6 +231,8 @@ def parse_hayt_log(
                         "hitches": int(float(kv.get("hitches", 0))),
                         "gpu_errors": int(float(kv.get("gpu_errors", 0))),
                         "skipped": int(float(kv.get("skipped", 0))),
+                        "wrapped_mib": wrapped_mib,
+                        "physical_mib": physical_mib,
                     })
                 except ValueError:
                     continue
@@ -297,6 +301,12 @@ def summarize_rows(summaries: list[dict[str, Any]], cpus: list[dict[str, Any]]) 
         "skipped_draws": sum(r.get("skipped", 0) for r in summaries),
         "skipped_max_window": max((r.get("skipped", 0) for r in summaries), default=0),
     }
+    wrapped_vals = [r["wrapped_mib"] for r in summaries if r.get("wrapped_mib") is not None]
+    if wrapped_vals:
+        out["peak_wrapped_mib"] = max(wrapped_vals)
+    physical_vals = [r["physical_mib"] for r in summaries if r.get("physical_mib") is not None]
+    if physical_vals:
+        out["peak_physical_mib"] = max(physical_vals)
     if cpus:
         out["cpu_windows"] = len(cpus)
         out["p50_ms"] = statistics.median(r["p50_ms"] for r in cpus)

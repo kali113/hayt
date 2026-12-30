@@ -181,6 +181,7 @@ const EARLY: Mac = Mac {
     air_direct: false,
     air_bounds_check: false,
     native_atomics: false,
+    hair_order: false,
     dual_source: false,
     fused_geom: None,
     reflection_limit: None,
@@ -375,6 +376,7 @@ const WRITERS: Mac = Mac {
     air_direct: false,
     air_bounds_check: false,
     native_atomics: false,
+    hair_order: false,
     dual_source: false,
     fused_geom: None,
     reflection_limit: None,
@@ -835,6 +837,131 @@ fn native_atomics_skips_locks_only_for_non_fetch_umax_under_air_direct() {
     let l_cs = lowered_locked(&cs, vec![], native_mac);
     assert!(l_cs.used_native_tex_atomic64);
     assert_eq!(lock_calls(&l_cs)[2], 0);
+}
+
+#[test]
+fn hair_order_rog_only_for_pixel_local_2d_non_fetch_umax_under_air_direct() {
+    let v_cvt_u32_f32 = |dst: u32, src_v: u32| 0x7E00_0000u32 | (dst << 17) | (7 << 9) | (256 + src_v);
+    let sv_pos_atomic_pixel = |op: u32, glc: bool, shift_x: bool| {
+        let mut w = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xF40C_0000,
+            0xFA00_0000, // s_load_dwordx8 s[0:7], s[0:1], null
+            v_cvt_u32_f32(5, 2), // v5 = uint(SV_Position.x) before v2 is overwritten
+            v_cvt_u32_f32(6, 3), // v6 = uint(SV_Position.y)
+            v_mov(1, 128 + 5),
+            v_mov(2, 128 + 7),
+        ];
+        if shift_x {
+            // v_lshrrev_b32 v5, 1, v5 (half-res coordinate — NOT pixel-local!)
+            w.push(0x2C00_0000 | (5 << 17) | (5 << 9) | (128 + 1));
+        }
+        w.push(0xBF8C_0070); // s_waitcnt vmcnt(0) lgkmcnt(0)
+        w.extend(image_atomic(op, 1, 5, 0, 3, glc));
+        w.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+        w.extend([0xF800_180F, 0x0201_0201]); // exp mrt0, v1, v2, v1, v2 done vm
+        w.push(S_ENDPGM);
+        with_uav(pixel(&w, PREPASS, POSITION))
+    };
+
+    let rog_mac = Mac {
+        air_direct: true,
+        native_atomics: false,
+        hair_order: true,
+        ..Mac::default()
+    };
+    let locked_mac = Mac {
+        air_direct: true,
+        native_atomics: false,
+        hair_order: false,
+        ..Mac::default()
+    };
+    let native_mac = Mac {
+        air_direct: true,
+        native_atomics: true,
+        hair_order: true,
+        ..Mac::default()
+    };
+
+    let px_pos = sv_pos_atomic_pixel(UMAX, false, false);
+    let sv_pos_in = vec![SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 4,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    }];
+    let lower_with_pos = |native: &NativeProgram, mac: Mac| {
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, native).unwrap();
+        lower::lower(&lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: sv_pos_in.clone(),
+            outputs: vec![target()],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: true,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            halves_local: Default::default(),
+            mac,
+            view_marks: false,
+        })
+        .unwrap()
+    };
+
+    let l_rog = lower_with_pos(&px_pos, rog_mac);
+    assert!(l_rog.used_hair_order, "expected ROG for pixel-local SV_Position.xy umax");
+    assert_eq!(lock_calls(&l_rog)[2], 0, "ROG must emit zero 32-bit lock CAS");
+    let hair = super::air::extract_hair_part(&l_rog.dxil).expect("expected HAIR envelope for ROG PS");
+    let elen = u32::from_le_bytes([hair[4], hair[5], hair[6], hair[7]]) as usize;
+    let jlen = u32::from_le_bytes([hair[8], hair[9], hair[10], hair[11]]) as usize;
+    let meta = std::str::from_utf8(&hair[16 + elen..16 + elen + jlen]).unwrap();
+    assert!(meta.contains("\"rog\":1"), "expected \"rog\":1 in HAIR json, got: {meta}");
+
+    // Shifted coords, glc=true, swap, hair_order=false, native_atomics=true, compute, constant coords must NOT use ROG.
+    let l_shift = lower_with_pos(&sv_pos_atomic_pixel(UMAX, false, true), rog_mac);
+    assert!(!l_shift.used_hair_order, "shifted coords must fall back to lock loop");
+    assert_eq!(lock_calls(&l_shift)[2], 1);
+
+    let l_const = lowered_locked(&atomic_pixel(UMAX, 3, false), vec![target()], rog_mac);
+    assert!(!l_const.used_hair_order, "constant coords must fall back to lock loop");
+    assert_eq!(lock_calls(&l_const)[2], 1);
+
+    let l_glc = lower_with_pos(&sv_pos_atomic_pixel(UMAX, true, false), rog_mac);
+    assert!(!l_glc.used_hair_order);
+    assert_eq!(lock_calls(&l_glc)[2], 1);
+
+    let l_swap = lower_with_pos(&sv_pos_atomic_pixel(SWAP, false, false), rog_mac);
+    assert!(!l_swap.used_hair_order);
+    assert_eq!(lock_calls(&l_swap)[2], 1);
+
+    let l_off = lower_with_pos(&px_pos, locked_mac);
+    assert!(!l_off.used_hair_order);
+    assert_eq!(lock_calls(&l_off)[2], 1);
+
+    let l_nat = lower_with_pos(&px_pos, native_mac);
+    assert!(!l_nat.used_hair_order);
+    assert!(l_nat.used_native_tex_atomic64);
+    assert_eq!(lock_calls(&l_nat)[2], 0);
+
+    let l_cs = lowered_locked(&atomic_compute(UMAX, 3, false), vec![], rog_mac);
+    assert!(!l_cs.used_hair_order);
+    assert_eq!(lock_calls(&l_cs)[2], 1);
 }
 
 #[test]

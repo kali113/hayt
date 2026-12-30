@@ -17,6 +17,7 @@ typedef unsigned long long u64; typedef int NTSTATUS;
 static id<MTLDevice> device;
 static struct { void (*on_main_thread)(dispatch_block_t); } *macdrv;
 #pragma clang diagnostic ignored "-Wunused-function"
+static void fg_present_invalidate_surface(void) {}
 #include "hdr.h"
 enum { N = 4000 };
 static float pq(double y) { double p = pow(y, 0.1593017578125); return pow((0.8359375 + 18.8515625 * p) / (1 + 18.6875 * p), 78.84375); }

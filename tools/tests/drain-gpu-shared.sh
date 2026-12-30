@@ -19,8 +19,8 @@ grep -Fq 'if (!skip_fence_wait) [compute waitForFence:fence];' "$SUBMIT"
 grep -Fq 'if (!skip_fence_wait) [blit waitForFence:fence];' "$SUBMIT"
 grep -Fq 'if (!skip_fence_wait) [accel waitForFence:fence];' "$SUBMIT"
 grep -Fq 'if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];' "$SUBMIT"
-grep -Fq '[q4 signalEvent:drain_shared_ev value:_dv];' "$MTL4"
-grep -Fq '[q4 waitForEvent:drain_shared_ev value:_dv];' "$MTL4"
+grep -Fq 'hg_tell(q4, drain_shared_ev, _dv);' "$MTL4"
+grep -Fq 'hg_wait_own(q4, drain_shared_ev, _dv);' "$MTL4"
 
 {
     cat <<'HEAD'

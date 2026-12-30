@@ -14,7 +14,7 @@ cd "$work/Hayt"
 version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
 [[ $tag == "v$version" ]] || { echo "Expected tag v$version, got $tag" >&2; exit 1; }
 
-bash "./Build Launcher.command"
+HAYT_SKIP_APP_LINK=1 bash "./Build Launcher.command"
 mv target "$work/build"
 [[ $(plutil -extract CFBundleShortVersionString raw Hayt.app/Contents/Info.plist) == "$version" ]]
 lipo Hayt.app/Contents/MacOS/Hayt -verify_arch arm64
@@ -36,17 +36,17 @@ ditto -x -k "$zip" unpacked
     sh tools/tests/ambient-smooth.sh
     sh tools/tests/saves-folder.sh
     sh tools/tests/game-app.sh
-    swiftc -module-cache-path "$work/build/launcher-cache" apps/launcher/Bindings.swift \
+    swiftc -module-cache-path "$work/test-module-cache" apps/launcher/Bindings.swift \
         apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
         tools/tests/Launcher.swift -o "$work/test-launcher"
     "$work/test-launcher"
-    swiftc -module-cache-path "$work/build/launcher-cache" apps/launcher/Bindings.swift \
+    swiftc -module-cache-path "$work/test-module-cache" apps/launcher/Bindings.swift \
         tools/tests/BindingTests.swift -o "$work/test-bindings"
     "$work/test-bindings"
-    swiftc -module-cache-path "$work/build/launcher-cache" apps/launcher/Update.swift \
+    swiftc -module-cache-path "$work/test-module-cache" apps/launcher/Update.swift \
         tools/tests/Updates.swift -o "$work/test-updates"
     "$work/test-updates"
-    swiftc -module-cache-path "$work/build/launcher-cache" apps/launcher/Bindings.swift \
+    swiftc -module-cache-path "$work/test-module-cache" apps/launcher/Bindings.swift \
         apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
         apps/launcher/CommunityModel.swift tools/tests/CommunityTests.swift -o "$work/test-community"
     "$work/test-community"

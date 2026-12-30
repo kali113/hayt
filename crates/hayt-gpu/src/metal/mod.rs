@@ -7,6 +7,8 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
+#[cfg(windows)]
+use crate::shader_cache::capture;
 pub(crate) use hayt_metal_bridge::bridge;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod direct;
@@ -177,10 +179,114 @@ pub fn use_cache(dir: std::path::PathBuf) {
     let _ = CACHE_DIR.set(dir);
 }
 
-/// Whether the active Metal cache root currently holds at least one persisted
-/// binary archive file (`pipelines-*` or `*.bin`) under a `metal-cache-*`
-/// subdirectory. Used to avoid skipping rebuilds if the user wiped `<cache>/metal`.
-pub(crate) fn has_archive_files() -> bool {
+/// Returns the macOS OS build identifier (e.g. `27A...`) on macOS via
+/// `sysctlbyname("kern.osversion")`, or `HAYT_HOST_OS_BUILD` (if set) on other
+/// targets. Used to invalidate shader/pipeline warm sentinels across OS updates.
+pub fn macos_os_build() -> &'static str {
+    static BUILD: OnceLock<String> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_char, c_int, c_void};
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const c_char,
+                    oldp: *mut c_void,
+                    oldlenp: *mut usize,
+                    newp: *const c_void,
+                    newlen: usize,
+                ) -> c_int;
+            }
+            let mut buf = [0u8; 64];
+            let mut len = buf.len();
+            // SAFETY: `c"kern.osversion"` is a valid NUL-terminated C string, `buf`
+            // is valid for `len` writable bytes, and `newp` is null with `newlen == 0`
+            // for a read-only sysctl query.
+            let rc = unsafe {
+                sysctlbyname(
+                    c"kern.osversion".as_ptr(),
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc == 0 && len > 0 {
+                let slice = &buf[..len.min(buf.len())];
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                if let Ok(text) = std::str::from_utf8(&slice[..end]) {
+                    return text.trim().to_owned();
+                }
+            }
+            String::new()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var("HAYT_HOST_OS_BUILD").unwrap_or_default()
+        }
+    })
+}
+
+/// Counts of non-empty persisted Metal binary archive shards in a cache root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArchivePresence {
+    pub compute_shards: usize,
+    pub graphics_shards: usize,
+    pub other_archives: usize,
+}
+
+impl ArchivePresence {
+    pub fn any(self) -> bool {
+        self.compute_shards > 0 || self.graphics_shards > 0 || self.other_archives > 0
+    }
+}
+
+/// Inspects `metal-cache-*` subdirectories under `root` for non-empty archive
+/// shards, optionally restricting to Metal 4 (`Some(true)`) or Metal 3 (`Some(false)`).
+pub(crate) fn inspect_archive_dir(root: &std::path::Path, metal4_filter: Option<bool>) -> ArchivePresence {
+    let mut presence = ArchivePresence::default();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return presence;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("metal-cache-") {
+            continue;
+        }
+        let is_m4 = name.starts_with("metal-cache-m4-");
+        if let Some(want_m4) = metal4_filter
+            && is_m4 != want_m4
+        {
+            continue;
+        }
+        let Ok(sub) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in sub.filter_map(Result::ok) {
+            if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                continue;
+            }
+            let fname = file.file_name();
+            let fname = fname.to_string_lossy();
+            if fname.starts_with("pipelines-c-") && fname.ends_with(".metallib") {
+                presence.compute_shards += 1;
+            } else if (fname == "pipelines.metallib"
+                || fname.starts_with("pipelines-m-")
+                || fname.starts_with("pipelines-g-")
+                || (fname.starts_with("pipelines-") && !fname.starts_with("pipelines-c-")))
+                && fname.ends_with(".metallib")
+            {
+                presence.graphics_shards += 1;
+            } else if fname.ends_with(".metallib") || fname.ends_with(".bin") {
+                presence.other_archives += 1;
+            }
+        }
+    }
+    presence
+}
+
+fn resolved_cache_root() -> Option<std::path::PathBuf> {
     let normalize_env = |v: &str| -> Option<std::path::PathBuf> {
         #[cfg(windows)]
         {
@@ -199,49 +305,38 @@ pub(crate) fn has_archive_files() -> bool {
             Some(hayt_core::normalize_host_path(std::path::PathBuf::from(v)))
         }
     };
-    let root = match std::env::var("HAYT_METAL_CACHE") {
-        Ok(v) if v.trim() == "0" => return false,
-        Ok(v) if !v.trim().is_empty() => match normalize_env(v.trim()) {
-            Some(p) => p,
-            None => match CACHE_DIR.get() {
-                Some(dir) => dir.clone(),
-                None => return false,
-            },
-        },
+    match std::env::var("HAYT_METAL_CACHE") {
+        Ok(v) if v.trim() == "0" => None,
+        Ok(v) if !v.trim().is_empty() => normalize_env(v.trim()).or_else(|| CACHE_DIR.get().cloned()),
         _ => match std::env::var("HAYT_CACHE_DIR") {
-            Ok(v) if !v.trim().is_empty() => match normalize_env(v.trim()) {
-                Some(p) => p,
-                None => match CACHE_DIR.get() {
-                    Some(dir) => dir.clone(),
-                    None => return false,
-                },
-            },
-            _ => match CACHE_DIR.get() {
-                Some(dir) => dir.clone(),
-                None => return false,
-            },
-        },
-    };
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return false;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("metal-cache-") {
-            continue;
-        }
-        let Ok(sub) = std::fs::read_dir(entry.path()) else {
-            continue;
-        };
-        for file in sub.filter_map(Result::ok) {
-            let fname = file.file_name();
-            let fname = fname.to_string_lossy();
-            if fname.starts_with("pipelines-") || fname.ends_with(".bin") {
-                return true;
+            Ok(v) if !v.trim().is_empty() => {
+                normalize_env(v.trim()).or_else(|| CACHE_DIR.get().cloned())
             }
-        }
+            _ => CACHE_DIR.get().cloned(),
+        },
     }
-    false
+}
+
+fn explicit_mtl4_filter() -> Option<bool> {
+    match std::env::var("HAYT_METAL_MTL4_COMPILER").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn archive_presence(metal4_filter: Option<bool>) -> ArchivePresence {
+    let Some(root) = resolved_cache_root() else {
+        return ArchivePresence::default();
+    };
+    inspect_archive_dir(&root, metal4_filter.or_else(explicit_mtl4_filter))
+}
+
+/// Whether the active Metal cache root currently holds at least one non-empty
+/// persisted binary archive file under a matching `metal-cache-*` subdirectory.
+/// Used to avoid skipping rebuilds if the user wiped `<cache>/metal`.
+pub fn has_archive_files() -> bool {
+    archive_presence(None).any()
 }
 
 /// `path` as the host sees it, through Wine's `wine_get_unix_file_name`;
@@ -320,6 +415,7 @@ fn make() -> Result<Metal, String> {
     }
     let resolved_cfg = hayt_core::run_config::resolve_from_process(None);
     let mut bridge_cfg = hayt_metal_proto::config::BridgeConfig::from_env_map(&resolved_cfg.env_map());
+    bridge_cfg.set_redstone_math(hayt_core::run_config::redstone_math_for_host(resolved_cfg.host.gpu_family));
     // SAFETY: BridgeConfig is #[repr(C)] of u64 fields matching bridge/metal/bridge-config.h.
     // Applied before Call::Init so Init-time bridge helpers read the typed config on first call.
     unsafe { bridge.call(Call::Configure, &mut bridge_cfg) };
@@ -1367,8 +1463,14 @@ impl Metal {
             build_us: 0,
             err: [0; 256],
         };
+        #[cfg(windows)]
+        let recording = capture::pipeline(a.kind);
         // SAFETY: the entry's struct; `dxil` outlives the call.
         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        #[cfg(windows)]
+        if let Some(recording) = recording {
+            recording.compute(&a, dxil);
+        }
         note_not_cached(a.ok);
         if a.ok != 1 {
             return Err(bridge::text(&a.err));
@@ -1505,8 +1607,18 @@ impl Metal {
         let mesh = matches!(first, Program::Mesh(_));
         let mut a = render_args(first, fragment, targets, inputs);
         a.kind |= cached_kind();
+        #[cfg(windows)]
+        let recording = capture::pipeline(a.kind);
         // SAFETY: the entry's struct; the containers outlive the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        #[cfg(windows)]
+        if let Some(recording) = recording {
+            let (program, geometry) = match first {
+                Program::Vertex(v) | Program::Mesh(v) => (v, &[][..]),
+                Program::Geometry { vertex, geometry } => (vertex, geometry),
+            };
+            recording.graphics(&a, [program, geometry, fragment.unwrap_or_default()]);
+        }
         note_not_cached(a.ok);
         if a.ok != 1 {
             return Err(bridge::text(&a.err));
@@ -1551,8 +1663,14 @@ impl Metal {
             build_us: 0,
             err: [0; 256],
         };
+        #[cfg(windows)]
+        let recording = capture::pipeline(a.kind);
         // SAFETY: the entry's struct; the container outlives the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        #[cfg(windows)]
+        if let Some(recording) = recording {
+            recording.graphics(&a, [first, &[], &[]]);
+        }
         if a.ok != 1 {
             return Err(bridge::text(&a.err));
         }
@@ -2418,5 +2536,45 @@ mod stats_tests {
         assert!((s.p99_ms - 100.0).abs() < 1e-6);
         assert!((s.max_ms - 101.0).abs() < 1e-6);
         assert_eq!(s.over_100ms, 2);
+    }
+
+    #[test]
+    fn inspect_archive_dir_separates_compute_graphics_empty_and_m3_vs_m4() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(super::inspect_archive_dir(dir.path(), None), super::ArchivePresence::default());
+
+        let m3 = dir.path().join("metal-cache-v2-f1010-c1234");
+        let m4 = dir.path().join("metal-cache-m4-v2-f1010-c1234-h1");
+        std::fs::create_dir_all(&m3).unwrap();
+        std::fs::create_dir_all(&m4).unwrap();
+
+        // 0-byte truncated shards must never count as present.
+        std::fs::write(m4.join("pipelines.metallib"), b"").unwrap();
+        std::fs::write(m4.join("pipelines-c-00.metallib"), b"").unwrap();
+        assert!(!super::inspect_archive_dir(dir.path(), Some(true)).any());
+
+        // Compute-only shard in M4 must NOT count as graphics shards.
+        std::fs::write(m4.join("pipelines-c-00.metallib"), b"compute-bytes").unwrap();
+        let m4_compute = super::inspect_archive_dir(dir.path(), Some(true));
+        assert_eq!(m4_compute.compute_shards, 1);
+        assert_eq!(m4_compute.graphics_shards, 0);
+        assert!(m4_compute.any());
+
+        // Leftover Metal 3 graphics archive must not satisfy Metal 4 filter.
+        std::fs::write(m3.join("pipelines.metallib"), b"m3-gfx").unwrap();
+        let m4_still = super::inspect_archive_dir(dir.path(), Some(true));
+        assert_eq!(m4_still.graphics_shards, 0);
+        let m3_only = super::inspect_archive_dir(dir.path(), Some(false));
+        assert_eq!(m3_only.graphics_shards, 1);
+        assert_eq!(m3_only.compute_shards, 0);
+
+        // Graphics, mesh, and geom shards in M4 all register as graphics shards.
+        std::fs::write(m4.join("pipelines.metallib"), b"gfx0").unwrap();
+        std::fs::write(m4.join("pipelines-01.metallib"), b"gfx1").unwrap();
+        std::fs::write(m4.join("pipelines-m-00.metallib"), b"mesh0").unwrap();
+        std::fs::write(m4.join("pipelines-g-00.metallib"), b"geom0").unwrap();
+        let m4_full = super::inspect_archive_dir(dir.path(), Some(true));
+        assert_eq!(m4_full.compute_shards, 1);
+        assert_eq!(m4_full.graphics_shards, 4);
     }
 }

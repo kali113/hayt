@@ -2,7 +2,7 @@
 # Called when GitHub did not answer and a mirror has a newer release tag. A mirror has no release ZIP or checksum,
 # so the tag must carry an SSH signature by a key in release-signers.txt. The verified sources are packaged like a
 # release and handed to update.sh, which also checks that a Git checkout gets the same commit.
-# Usage: mirror-update.sh <Hayt folder> <mirror Git URL> <tag> <release-signers.txt file>
+# Usage: mirror-update.sh <Hayt folder> <mirror Git URL> <tag> <release-signers.txt file> [tag ref prefix]
 set -euo pipefail
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # The user's own Git settings must not change how the signature is checked.
@@ -11,8 +11,10 @@ root=$1
 url=$2
 tag=$3
 signers=$4
+tag_prefix=${5:-refs/tags/}
 fail() { echo "$*" >&2; exit 1; }
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid release tag."
+[[ $tag_prefix =~ ^refs/[A-Za-z0-9._/-]+/$ && $tag_prefix != *..* ]] || fail "Invalid mirror tag prefix."
 [[ $url == https://* ]] || fail "The mirror must use HTTPS."
 [[ -s $signers ]] || fail "The launcher has no release signing key."
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +22,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/hayt-mirror.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 git init -q --bare "$work/repo.git"
 git() { command git -C "$work/repo.git" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 "$@"; }
-git fetch -q --no-tags --depth=1 "$url" "+refs/tags/$tag:refs/tags/$tag" ||
+git fetch -q --no-tags --depth=1 "$url" "+${tag_prefix}${tag}:refs/tags/${tag}" ||
     fail "Couldn’t download $tag from the mirror. Try again later."
 [[ $(git cat-file -t "refs/tags/$tag") == tag ]] || fail "$tag on the mirror is not signed."
 git -c gpg.format=ssh -c gpg.minTrustLevel=fully -c gpg.ssh.allowedSignersFile="$signers" \
@@ -41,4 +43,4 @@ git archive --format=tar --prefix=Hayt/ "$commit" | tar -xf - -C "$work/build"
 )
 ditto -c -k --norsrc --noextattr --noqtn --keepParent "$work/build/Hayt" "$work/update.zip"
 rm -rf "$work/build"
-bash "$here/update.sh" "$root" "$work/update.zip" "$tag" "$url" "$commit"
+bash "$here/update.sh" "$root" "$work/update.zip" "$tag" "$url" "$commit" "$tag_prefix"

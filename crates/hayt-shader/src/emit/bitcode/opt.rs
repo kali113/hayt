@@ -47,7 +47,9 @@
 //! lowering made them). Added: no facts for the entry block (a branch back to
 //! it would otherwise be taken for its only way in).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+
+use crate::structure::Map;
 
 #[cfg(test)]
 pub(crate) mod check;
@@ -204,8 +206,8 @@ fn opposite(p: u8) -> u8 {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: Map<V, bool>,
+    compares: Map<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -1058,9 +1060,11 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        // Only integer IR identities are hashed here. Keep full key equality and
+        // visit in tree order, independent of the table's bucket order.
+        let mut known: Map<Key, V> = Map::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: Map<Key, V> = Map::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1104,7 +1108,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: Map<Vec<(usize, V)>, V> = Map::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1168,13 +1172,17 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match known.entry(key) {
+                        Entry::Occupied(entry) => {
+                            repl[i as usize] = Some(*entry.get());
+                            changed = true;
+                            continue;
+                        }
+                        Entry::Vacant(entry) => {
+                            added.push(entry.key().clone());
+                            entry.insert(V::Inst(i));
+                        }
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1182,12 +1190,16 @@ impl Module {
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match read.entry(key) {
+                        Entry::Occupied(entry) => {
+                            repl[i as usize] = Some(*entry.get());
+                            changed = true;
+                            continue;
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(V::Inst(i));
+                        }
                     }
-                    read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
                     read.clear();

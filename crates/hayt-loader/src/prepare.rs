@@ -24,10 +24,37 @@ pub struct PreparedImage {
     pub original_hash: blake3::Hash,
 }
 
+const PREPARED_PREFIX: &str = "hayt-image-";
+const PREPARED_SUFFIX: &str = ".dll";
+const PREPARED_HASH_HEX_LEN: usize = 16;
+
 impl PreparedImage {
     /// File name for the patched copy, unique per original build.
     pub fn file_name(&self) -> String {
-        format!("hayt-image-{}.dll", &self.original_hash.to_hex()[..16])
+        format!(
+            "{PREPARED_PREFIX}{}{PREPARED_SUFFIX}",
+            &self.original_hash.to_hex()[..PREPARED_HASH_HEX_LEN]
+        )
+    }
+}
+
+/// Replaces a prepared title module name (`hayt-image-<16-hex>.dll`, ASCII
+/// case-insensitive) with `"title.dll"` so crash reports and stack dumps do not
+/// leak a shortened hash of the title executable.
+pub fn redact_prepared_name(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let expected = PREPARED_PREFIX.len() + PREPARED_HASH_HEX_LEN + PREPARED_SUFFIX.len();
+    if bytes.len() == expected
+        && bytes[..PREPARED_PREFIX.len()].eq_ignore_ascii_case(PREPARED_PREFIX.as_bytes())
+        && bytes[expected - PREPARED_SUFFIX.len()..]
+            .eq_ignore_ascii_case(PREPARED_SUFFIX.as_bytes())
+        && bytes[PREPARED_PREFIX.len()..expected - PREPARED_SUFFIX.len()]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+    {
+        "title.dll"
+    } else {
+        name
     }
 }
 
@@ -453,5 +480,35 @@ mod tests {
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());
+    }
+
+    #[test]
+    fn redact_prepared_name_strips_title_image_hash() {
+        assert_eq!(
+            redact_prepared_name("hayt-image-0123456789abcdef.dll"),
+            "title.dll"
+        );
+        assert_eq!(
+            redact_prepared_name("HAYT-IMAGE-0123456789ABCDEF.DLL"),
+            "title.dll"
+        );
+        assert_eq!(
+            redact_prepared_name("hayt-image-01234567.dll"),
+            "hayt-image-01234567.dll"
+        );
+        assert_eq!(
+            redact_prepared_name("hayt-image-0123456789abcdef0.dll"),
+            "hayt-image-0123456789abcdef0.dll"
+        );
+        assert_eq!(
+            redact_prepared_name("hayt-image-0123456789abcdeg.dll"),
+            "hayt-image-0123456789abcdeg.dll"
+        );
+        assert_eq!(redact_prepared_name("ntdll.dll"), "ntdll.dll");
+        assert_eq!(redact_prepared_name("hayt-rt.exe"), "hayt-rt.exe");
+        assert_eq!(
+            redact_prepared_name("hayt_loader-1234.exe"),
+            "hayt_loader-1234.exe"
+        );
     }
 }

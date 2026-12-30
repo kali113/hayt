@@ -117,6 +117,7 @@
 //! memory: the tree has no table of them.
 
 use super::*;
+use crate::emit::bitcode;
 
 /// What the Mac line's switches ask of a translation; all off (the
 /// default): the translation is what it was without them.
@@ -309,6 +310,10 @@ pub(crate) struct Mac {
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     pub native_atomics: bool,
+    /// Use TBDR raster order group 0 with per-texture fences for pixel-local
+    /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
+    /// and `native_atomics` is off (Apple 7/8).
+    pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
@@ -620,5 +625,107 @@ impl Lower<'_> {
             m = self.binary(36, m, x);
         }
         m
+    }
+}
+
+/// Returns `true` if `cx` and `cy` trace strictly to pixel-local `SV_Position.x`
+/// and `SV_Position.y` (`kind == 3`, columns `0` and `1`) through injective
+/// conversions, rounding (`rint`/`floor`/`ceil`/`trunc`), constant `add`/`sub`,
+/// or constant-bounded `select` clamps. TBDR raster order groups only serialize
+/// fragments at the same screen pixel, so shifted/scaled/computed coords MUST
+/// return `false` and fall back to lock loops.
+pub(in crate::emit) fn is_pixel_local_sv_position(
+    m: &bitcode::Module,
+    inputs: &[SigElement],
+    cx: V,
+    cy: V,
+) -> bool {
+    let mut seen_x = HashSet::new();
+    let mut seen_y = HashSet::new();
+    let ok_x = trace_sv_pos_col(m, inputs, cx, 0, 0, &mut seen_x);
+    let ok_y = trace_sv_pos_col(m, inputs, cy, 1, 0, &mut seen_y);
+    ok_x && ok_y
+}
+
+fn is_const_val(m: &bitcode::Module, v: V) -> bool {
+    m.int_value(v).is_some() || m.f32_bits(v).is_some()
+}
+
+fn trace_sv_pos_col(
+    m: &bitcode::Module,
+    inputs: &[SigElement],
+    v: V,
+    col: u8,
+    depth: u32,
+    seen: &mut HashSet<V>,
+) -> bool {
+    if depth > 24 || !seen.insert(v) {
+        return false;
+    }
+    let V::Inst(idx) = v else {
+        return false;
+    };
+    let insts = m.air_insts();
+    let funcs = m.air_funcs();
+    let Some(inst) = insts.get(idx as usize) else {
+        return false;
+    };
+    match &inst.op {
+        bitcode::Op::Cast(bitcode::Cast::Bitcast | bitcode::Cast::FpToUi | bitcode::Cast::FpToSi, inner) => {
+            trace_sv_pos_col(m, inputs, *inner, col, depth + 1, seen)
+        }
+        bitcode::Op::Bin(bitcode::Bin::Add | bitcode::Bin::Sub, a, b) => {
+            (is_const_val(m, *b) && trace_sv_pos_col(m, inputs, *a, col, depth + 1, seen))
+                || (is_const_val(m, *a)
+                    && matches!(inst.op, bitcode::Op::Bin(bitcode::Bin::Add, _, _))
+                    && trace_sv_pos_col(m, inputs, *b, col, depth + 1, seen))
+        }
+        bitcode::Op::Select(_, t, f) => {
+            let t_const = is_const_val(m, *t);
+            let f_const = is_const_val(m, *f);
+            if t_const && f_const {
+                false
+            } else if t_const {
+                trace_sv_pos_col(m, inputs, *f, col, depth + 1, seen)
+            } else if f_const {
+                trace_sv_pos_col(m, inputs, *t, col, depth + 1, seen)
+            } else {
+                trace_sv_pos_col(m, inputs, *t, col, depth + 1, seen)
+                    && trace_sv_pos_col(m, inputs, *f, col, depth + 1, seen)
+            }
+        }
+        bitcode::Op::Call(fi, args) => {
+            let Some(func) = funcs.get(*fi as usize) else {
+                return false;
+            };
+            match func.name.as_str() {
+                "dx.op.loadInput.f32" | "dx.op.loadInput.i32" => {
+                    let Some(sig_id) = args.get(1).and_then(|&a| m.int_value(a)) else {
+                        return false;
+                    };
+                    let Some(c) = args.get(3).and_then(|&a| m.int_value(a)) else {
+                        return false;
+                    };
+                    if c != i64::from(col) {
+                        return false;
+                    }
+                    inputs
+                        .get(sig_id as usize)
+                        .is_some_and(|el| el.kind == 3 && el.col == 0)
+                }
+                "dx.op.unary.f32" => {
+                    let Some(op) = args.first().and_then(|&a| m.int_value(a)) else {
+                        return false;
+                    };
+                    // Round_ne (26), Round_ni/floor (27), Round_pi/ceil (28), Round_z/trunc (29).
+                    if !matches!(op, 26 | 27 | 28 | 29) {
+                        return false;
+                    }
+                    args.get(1).is_some_and(|&a| trace_sv_pos_col(m, inputs, a, col, depth + 1, seen))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }

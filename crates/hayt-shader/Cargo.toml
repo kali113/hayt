@@ -53,6 +53,7 @@ windows_macos = { package = "windows-macos", path = "../../third-party/windows-m
 # The emitter's DXIL through Metal Shader Converter (`emit::msc_tests`), where
 # it is installed.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+hayt-platform.workspace = true
 hayt-metal-proto = { path = "../hayt-metal-proto" }
 
 [lints]

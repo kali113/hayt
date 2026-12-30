@@ -14,10 +14,12 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ab_pr  # noqa: E402
 import check_burst_flicker  # noqa: E402
+import report_bench  # noqa: E402
 import run_bench  # noqa: E402
 import score_log  # noqa: E402
 
@@ -644,6 +646,640 @@ log_lines = [
                 rc = ab_pr.main(["--dry-run", "--runtime", rt, "--profile", "bench-seriesx-1440p-nofg"])
             self.assertEqual(rc, 0)
             self.assertIn(f"runtime={rt}", buf.getvalue())
+
+    def test_spawn_shot_helpers_and_cli_flags(self) -> None:
+        self.assertIsNone(run_bench.parse_frame_summary_readiness("ordinary log line"))
+        self.assertEqual(
+            run_bench.parse_frame_summary_readiness(
+                "\x1b[32mINFO\x1b[0m metal frame summary frame=1200 fps=40.0 gpu_ms=14.3 skipped=55"
+            ),
+            (14.3, 55),
+        )
+        self.assertEqual(run_bench.format_shot_trigger("00-spawn-1"), "00-spawn-1 1 4\n")
+        self.assertEqual(run_bench.format_shot_trigger("00-spawn-2", burst=99, stride=0), "00-spawn-2 16 1\n")
+
+        with tempfile.TemporaryDirectory(prefix="hayt-spawn-flag-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            (tmp / "game.exe").write_bytes(b"")
+            (tmp / "virage.dll").write_bytes(b"")
+            tracks = tmp / "tracks" / "zones"
+            tracks.mkdir(parents=True)
+            (tracks / "demo.toml").write_text(
+                '[route]\nmotion = "actor"\nstart = [0, 0, 0]\nend = [10, 0, 0]\n\n[[passes]]\nname = "p1"\nseconds = 20\n',
+                encoding="utf-8",
+            )
+            cases = [
+                (["--visual-shots"], False, False),
+                (["--visual-shots", "--spawn-shot"], True, False),
+                (["--visual-shots", "--spawn-shot", "--no-spawn-shot"], False, False),
+                (["--spawn-shot-only"], True, True),
+            ]
+            for extra, want_spawn, want_only in cases:
+                buf = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "run_bench.py",
+                        "--repo", str(repo),
+                        "--game", str(tmp / "game.exe"),
+                        "--mods-dir", str(tmp),
+                        "--tracks-dir", str(tmp / "tracks"),
+                        "--track", "demo",
+                        "--dry-run",
+                        *extra,
+                    ]
+                    with redirect_stdout(buf):
+                        rc = run_bench.main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue().split("\n\nCommand:", 1)[0])
+                self.assertEqual(payload["spawn_shot"], want_spawn, extra)
+                self.assertEqual(payload["spawn_shot_only"], want_only, extra)
+
+    def test_spawn_world_entry_and_scratch_profile_helpers(self) -> None:
+        self.assertTrue(
+            run_bench.parse_spawn_world_entered(
+                "\x1b[32mINFO\x1b[0m controls: map / menu state changed map=false playing=true"
+            )
+        )
+        self.assertTrue(
+            run_bench.parse_spawn_world_entered(
+                "HAYT_KEYS menu: Enter not pressed again in this run, from 32.0 s: frame 900 ran 512 draws, over 50: the world"
+            )
+        )
+        self.assertFalse(
+            run_bench.parse_spawn_world_entered(
+                "controls: map / menu state changed map=false playing=false"
+            )
+        )
+        self.assertFalse(
+            run_bench.parse_spawn_world_entered(
+                "metal frame summary frame=236 fps=30.0 gpu_ms=8.1 skipped=0"
+            )
+        )
+
+        with tempfile.TemporaryDirectory(prefix="hayt-spawn-saves-") as td:
+            root = Path(td)
+            support = root / "support"
+            support.mkdir()
+            self.assertEqual(run_bench.resolve_host_saves_dir(support), support / "Saves")
+            custom = root / "custom-saves"
+            (support / "saves-folder").write_text(f"{custom}\n", encoding="utf-8")
+            self.assertEqual(run_bench.resolve_host_saves_dir(support), custom)
+
+            saves = root / "saves"
+            self.assertFalse(run_bench.has_completed_first_run_profile(saves))
+            title_dir = saves / "TITLE001"
+            title_dir.mkdir(parents=True)
+            (title_dir / "settings.ini").write_text("ok=1\n", encoding="utf-8")
+            self.assertFalse(run_bench.has_completed_first_run_profile(saves))
+
+            xml = title_dir / "storage" / "settings" / "settings.xml"
+            xml.parent.mkdir(parents=True)
+            xml.write_text("<settings/>\n", encoding="utf-8")
+            self.assertTrue(run_bench.has_completed_first_run_profile(saves))
+
+            # Also verify profile-container detection independent of settings.xml.
+            saves_alt = root / "saves-alt"
+            prof = saves_alt / "TITLE001" / "saves" / "acct" / "user" / "SettingsProfileSettings~abc"
+            prof.parent.mkdir(parents=True)
+            prof.write_bytes(b"data")
+            self.assertTrue(run_bench.has_completed_first_run_profile(saves_alt))
+
+            # seed_scratch_saves copies real data and skips temp/, Backups/, and .hayt-synced-at.
+            (title_dir / "temp").mkdir()
+            (title_dir / "temp" / "telemetrycache.dat").write_bytes(b"tmp")
+            (saves / "Backups").mkdir()
+            (saves / "Backups" / "old.sav").write_bytes(b"old")
+            (saves / ".hayt-synced-at").write_text("", encoding="utf-8")
+            scratch = root / "scratch"
+            run_bench.seed_scratch_saves(saves, scratch)
+            self.assertTrue((scratch / "TITLE001" / "storage" / "settings" / "settings.xml").is_file())
+            self.assertTrue((scratch / "TITLE001" / "settings.ini").is_file())
+            self.assertFalse((scratch / "TITLE001" / "temp").exists())
+            self.assertFalse((scratch / "Backups").exists())
+            self.assertFalse((scratch / ".hayt-synced-at").exists())
+
+    def test_spawn_shot_fast_fails_without_first_run_profile(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="hayt-spawn-missing-") as td:
+            root = Path(td)
+            run_dir = root / "run"
+            empty_saves = root / "empty-saves"
+            empty_saves.mkdir()
+            old_data_dir = os.environ.pop("HAYT_DATA_DIR", None)
+            old_keys = os.environ.pop("HAYT_KEYS", None)
+            try:
+                with (
+                    mock.patch.object(run_bench.subprocess, "Popen") as popen_mock,
+                    redirect_stderr(io.StringIO()) as err_buf,
+                ):
+                    res = run_bench.run_spawn_visual_check(
+                        hayt_cmd=["hayt"],
+                        repo=root,
+                        game=root / "game.exe",
+                        profile="16gb-safe",
+                        runtime="arm64-crossarch",
+                        run_dir=run_dir,
+                        extra_env={},
+                        startup_timeout=60,
+                        host_saves_dir=empty_saves,
+                    )
+                popen_mock.assert_not_called()
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["abort_reason"], "spawn_profile_missing")
+                self.assertFalse(res["profile_seeded"])
+                self.assertFalse(res["world_entered"])
+                self.assertIn("no completed first-run profile", err_buf.getvalue())
+                manifest = json.loads(
+                    (run_dir / "visual-shots" / "spawn-shots-manifest.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest["abort_reason"], "spawn_profile_missing")
+            finally:
+                if old_data_dir is not None:
+                    os.environ["HAYT_DATA_DIR"] = old_data_dir
+                if old_keys is not None:
+                    os.environ["HAYT_KEYS"] = old_keys
+
+
+def _synthetic_summary(
+    sec: int,
+    fps: float,
+    frame_ms: float,
+    gpu_ms: float,
+    *,
+    worst_ms: int = 33,
+    hitches: int = 0,
+    gpu_errors: int = 0,
+    skipped: int = 0,
+    wrapped_mib: int = 9200,
+    physical_mib: int = 2700,
+) -> str:
+    ts = f"2026-12-28T06:{sec // 60:02d}:{sec % 60:02d}.000Z"
+    return (
+        f"\x1b[2m{ts}\x1b[0m INFO hayt_gpu::metal: metal frame summary "
+        f"frame={sec * 8} fps={fps:.2f} frame_ms={frame_ms:.1f} gpu_ms={gpu_ms:.1f} "
+        f"worst_ms={worst_ms} hitches={hitches} gpu_errors={gpu_errors} skipped={skipped} "
+        f"wrapped_mib={wrapped_mib} physical_mib={physical_mib}"
+    )
+
+
+def _synthetic_cpu(sec: int, p99_ms: float, over_100ms: int = 0) -> str:
+    ts = f"2026-12-28T06:{sec // 60:02d}:{sec % 60:02d}.000Z"
+    return (
+        f"{ts} INFO hayt_gpu::metal: metal cpu breakdown "
+        f"frame={sec * 8} sync_ms=3.0 sub_ms=0.2 p50_ms=25.0 p95_ms=28.0 "
+        f"p99_ms={p99_ms:.1f} max_ms=34.0 over_100ms={over_100ms}"
+    )
+
+
+class BenchReportTests(unittest.TestCase):
+    def _query_map(self, url: str) -> dict[str, str]:
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(url)
+        return {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+
+    def test_sanitize_scrubs_paths_ansi_and_exe(self) -> None:
+        raw = (
+            "\x1b[32mexe=/Users/alice/Games/Title.exe "
+            "win=Z:\\Users\\bob\\Demo\\game.exe other=Z:\\Folder\\mod.dll\x1b[0m"
+        )
+        cleaned = report_bench.sanitize(raw)
+        self.assertNotIn("\x1b[", cleaned)
+        self.assertNotIn("/Users/", cleaned)
+        self.assertNotIn("Z:\\", cleaned)
+        self.assertNotIn(".exe", cleaned)
+
+    def test_standalone_log_filters_menus_trims_warmup_and_formats_v21(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "hayt.log"
+            lines = [
+                "2026-12-28T06:00:00.000Z INFO hayt-run: profile=bench-seriesx-1440p-nofg "
+                "intent=aaaa1111 effective=bbbb2222 | console=series-x out=2560x1440 "
+                "up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | "
+                "overrides=1 fallbacks=0 warnings=0",
+                "hayt_metal: shader cache /Users/alice/Library/Caches/hayt/metal-cache "
+                "(compiler=metal4, 180 shards read, req_tpg=1)",
+                "2026-12-28T06:00:02.000Z INFO shaders from the cache and translated so far hits=4800 misses=2",
+                _synthetic_summary(5, 118.0, 8.4, 0.9),   # menu: filtered
+                _synthetic_summary(10, 150.0, 6.6, 4.0),  # >140 fps: filtered
+                _synthetic_summary(15, 20.0, 50.0, 40.0), # warmup 1: trimmed
+                _synthetic_summary(20, 22.0, 45.0, 39.0), # warmup 2: trimmed
+            ]
+            fps_vals = [30.0, 35.0, 40.0, 42.0, 44.0, 45.0]
+            for i, fps in enumerate(fps_vals):
+                sec = 25 + i * 5
+                lines.append(
+                    _synthetic_summary(
+                        sec,
+                        fps,
+                        1000.0 / fps,
+                        24.0,
+                        worst_ms=55 if i == 0 else 33,
+                        hitches=1 if i == 2 else 0,
+                        gpu_errors=2 if i >= 4 else 0,
+                        skipped=3 if i == 1 else 0,
+                        wrapped_mib=9000 + i * 100,
+                        physical_mib=2500 + i * 50,
+                    )
+                )
+                lines.append(_synthetic_cpu(sec, 29.0 + i, over_100ms=1 if i == 0 else 0))
+            lines.append(
+                "2026-12-28T06:01:35.000Z INFO shaders from the cache and translated so far hits=4834 misses=4"
+            )
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            res = report_bench.generate_report(
+                log,
+                chip_override="Apple M4 Max",
+                ram_gb_override=64,
+                sha_override="abcdef0",
+                dirty_override=False,
+                peak_ram_gb=15.2,
+                swap_delta_mib=0,
+                thermal="level 1 (Fair)",
+                power_override="AC power",
+            )
+            self.assertFalse(res["scripted"])
+            self.assertTrue(res["warm_cache"])
+            self.assertEqual(res["over_100ms"], 1)
+            self.assertEqual(res["overall"]["peak_wrapped_mib"], 9500)
+            self.assertEqual(res["overall"]["peak_physical_mib"], 2750)
+            self.assertIn("1 frames >100 ms", res["metrics_line"])
+            self.assertIn("30s measured / 1m 35s total crash-free", res["stability_line"])
+            self.assertIn("1 frames >100 ms", res["stability_line"])
+            self.assertIn("Zero Wine / Zero Rosetta", res["markdown"])
+            self.assertIn("1 frames >100 ms", res["markdown"])
+            self.assertNotIn("/Users/", res["markdown"])
+            self.assertNotIn(".exe", res["markdown"])
+            self.assertNotIn("100% draw", res["visuals_line"])
+
+            q = self._query_map(res["submit_url"])
+            self.assertEqual(q["template"], "benchmark_report.yml")
+            self.assertEqual(q["project"], "Hayt")
+            self.assertNotIn("track", q)
+            self.assertNotIn("scene", q)
+            self.assertIn("1 frames >100 ms", q["metrics"])
+            self.assertIn("measured /", q["stability"])
+            self.assertIn("Frame Generation OFF", q["fg_mode"])
+
+    def test_long_standalone_log_trims_12_warmup_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "hayt.log"
+            lines = [
+                "2026-12-28T06:00:00.000Z INFO hayt-run: profile=default console=series-s "
+                "out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | "
+                "host=apple9/16g/macos27/arm64-crossarch | overrides=0 fallbacks=0 warnings=0",
+                "hayt_metal: shader cache /tmp/c (compiler=metal4, 10 shards read, req_tpg=1)",
+                "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=100 misses=80",
+            ]
+            for i in range(32):
+                fps = 15.0 if i < 12 else 40.0
+                lines.append(_synthetic_summary(5 + i * 5, fps, 1000.0 / fps, 22.0))
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            res = report_bench.generate_report(log, chip_override="Apple M4", ram_gb_override=16)
+            self.assertEqual(res["overall"]["windows"], 20)
+            self.assertAlmostEqual(res["overall"]["fps_med"], 40.0, places=2)
+            self.assertFalse(res["warm_cache"])
+            self.assertIn("ARM64 Wine CrossArch", res["markdown"])
+
+    def test_scripted_run_dir_and_scene_inference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "run"
+            run_dir.mkdir()
+            (run_dir / "run-meta.json").write_text(
+                json.dumps(
+                    {
+                        "track": "virage-reference/vice-city-downtown-1",
+                        "repo_sha": "7bd38832",
+                        "passes": [{"index": 1, "zone": "vice-city-downtown-1", "name": "day-night"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (run_dir / "phase-markers.json").write_text(
+                json.dumps(
+                    [
+                        {"event": "pass", "name": "1", "qpc_hz": 1000, "qpc_ticks": 0},
+                        {"event": "phase", "name": "flight", "wall_utc": "2026-12-28T06:00:10.000Z", "qpc_hz": 1000, "qpc_ticks": 10000},
+                        {"event": "finish", "name": "flyover", "wall_utc": "2026-12-28T06:00:40.000Z", "qpc_hz": 1000, "qpc_ticks": 40000},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            log_lines = [
+                "2026-12-28T06:00:00.000Z INFO hayt-run: profile=bench-seriesx-1440p-nofg "
+                "console=series-x out=2560x1440 up=metalfx/balanced rays=1 fg=0 hdr=0 | "
+                "host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "hayt_metal: shader cache /tmp/c (compiler=metal4, 50 shards read, req_tpg=1)",
+                "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=900 misses=0",
+                _synthetic_summary(16, 38.0, 26.3, 25.0),
+                _synthetic_cpu(16, 30.0, over_100ms=0),
+                _synthetic_summary(21, 39.0, 25.6, 24.8),
+                _synthetic_cpu(21, 29.0, over_100ms=0),
+                _synthetic_summary(26, 40.0, 25.0, 24.5),
+                _synthetic_cpu(26, 28.0, over_100ms=0),
+                "2026-12-28T06:00:45.000Z INFO shaders from the cache and translated so far hits=905 misses=0",
+            ]
+            (run_dir / "hayt.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            res = report_bench.generate_report(run_dir, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertTrue(res["scripted"])
+            self.assertEqual(res["scene"], "VIrage Reference (6-Zone Standard Benchmark)")
+            self.assertEqual(
+                report_bench.infer_scene(
+                    {
+                        "track": "vice-city-downtown-1",
+                        "track_path": "/path/virage-macos/tracks/zones/vice-city-downtown-1.toml",
+                    },
+                    [{"name": "day-night", "zone": "vice-city-downtown-1"}],
+                    None,
+                ),
+                "Other Scripted Benchmark",
+            )
+            self.assertEqual(res["measured_seconds"], 30.0)
+            self.assertEqual(res["total_seconds"], 45.0)
+            self.assertIn("30s measured / 45s total crash-free", res["stability_line"])
+            q = self._query_map(res["submit_url"])
+            self.assertEqual(q["scene"], "VIrage Reference (6-Zone Standard Benchmark)")
+            self.assertNotIn("track", q)
+
+    def test_supports_frame_gen_sessions_require_fg_off_latest_and_cli_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fg_log = Path(td) / "fg.log"
+            fg_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=1 out=2560x1440 up=metalfx/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        _synthetic_summary(5, 40.0, 25.0, 24.0),
+                        _synthetic_summary(10, 42.0, 23.8, 23.0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            fg_res = report_bench.generate_report(fg_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(fg_res["frame_gen_mode"], "metalfx")
+            self.assertEqual(
+                fg_res["fg_mode"],
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)",
+            )
+            self.assertIn("MetalFX FG ON", fg_res["markdown"])
+            fg_q = self._query_map(fg_res["submit_url"])
+            self.assertEqual(fg_q["fg_mode"], fg_res["fg_mode"])
+            self.assertIn("(FG on)", fg_q["title"])
+            self.assertNotIn("track", fg_q)
+            with self.assertRaises(report_bench.ReportError):
+                report_bench.generate_report(fg_log, require_fg_off=True)
+
+            rs_log = Path(td) / "fg_redstone.log"
+            rs_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rs_res = report_bench.generate_report(rs_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(rs_res["frame_gen_mode"], "redstone")
+            self.assertEqual(
+                rs_res["fg_mode"],
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)",
+            )
+            self.assertIn("AMD Redstone FG ON", rs_res["markdown"])
+            with self.assertRaises(report_bench.ReportError):
+                report_bench.generate_report(rs_log, require_fg_off=True)
+
+            ok_log = Path(td) / "ok.log"
+            ok_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg=0 out=1920x1080 up=metalfx/balanced rays=0 hdr=0 | host=apple9/16g/macos27/arm64-fex",
+                        _synthetic_summary(5, 22.0, 45.4, 40.0),
+                        _synthetic_summary(10, 23.0, 43.4, 39.0),
+                        _synthetic_summary(15, 24.0, 41.6, 38.0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(report_bench.ReportError):
+                report_bench.generate_report(ok_log, submit_base="http://insecure.example/new")
+
+            old_env = os.environ.get("HAYT_BENCHMARK_SUBMIT_URL")
+            old_xdg = os.environ.get("XDG_CACHE_HOME")
+            os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = "https://example.org/issues/new"
+            os.environ["XDG_CACHE_HOME"] = str(Path(td) / "xdg")
+            try:
+                out_json = Path(td) / "report.json"
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = report_bench.main([str(ok_log), "--json", "--out", str(out_json)])
+                self.assertEqual(rc, 0)
+                loaded = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertTrue(loaded["submit_url"].startswith("https://example.org/issues/new?"))
+                self.assertIn("ARM64 Wine FEX", loaded["markdown"])
+
+                url_buf = io.StringIO()
+                with redirect_stdout(url_buf):
+                    rc = report_bench.main([str(ok_log), "--url-only"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(url_buf.getvalue().strip().startswith("https://example.org/issues/new?"))
+
+                # --require-fg-off CLI flag rejects FG-on logs with exit code 2
+                err_buf = io.StringIO()
+                with redirect_stdout(err_buf):
+                    rc = report_bench.main([str(fg_log), "--require-fg-off"])
+                self.assertEqual(rc, 2)
+
+                # Omitted target / --latest reads $XDG_CACHE_HOME/hayt/last-session.log
+                latest_path = Path(td) / "xdg" / "hayt" / "last-session.log"
+                latest_path.parent.mkdir(parents=True, exist_ok=True)
+                latest_path.write_text(fg_log.read_text(encoding="utf-8"), encoding="utf-8")
+                sum_buf = io.StringIO()
+                with redirect_stdout(sum_buf):
+                    rc = report_bench.main(["--summary-only"])
+                self.assertEqual(rc, 0)
+                sum_text = sum_buf.getvalue()
+                self.assertIn("MetalWatch report ready (RENDERED FPS · METALFX FG", sum_text)
+                self.assertIn("hayt bench report --open", sum_text)
+                self.assertIn("hayt run --benchmark", sum_text)
+            finally:
+                if old_env is None:
+                    os.environ.pop("HAYT_BENCHMARK_SUBMIT_URL", None)
+                else:
+                    os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = old_env
+                if old_xdg is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = old_xdg
+
+
+    def test_console_inherits_profile_unless_overridden(self) -> None:
+        old_console = os.environ.pop("HAYT_CONSOLE", None)
+        try:
+            with tempfile.TemporaryDirectory(prefix="hayt-console-") as td:
+                tmp = Path(td)
+                repo = tmp / "repo"
+                profiles = repo / "profiles"
+                profiles.mkdir(parents=True)
+                (profiles / "16gb-safe.toml").write_text(
+                    'name = "16gb-safe"\n[intent]\nconsole = "series-s"\n',
+                    encoding="utf-8",
+                )
+                (profiles / "bench-seriesx-1440p-nofg.toml").write_text(
+                    'name = "bench-seriesx-1440p-nofg"\n[intent]\nconsole = "series-x"\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {}, "16gb-safe", repo),
+                    "series-s",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {}, "bench-seriesx-1440p-nofg", repo),
+                    "series-x",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console("series-x", {}, "16gb-safe", repo),
+                    "series-x",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {"HAYT_CONSOLE": "series-x"}, "16gb-safe", repo),
+                    "series-x",
+                )
+                self.assertEqual(
+                    run_bench.resolve_effective_console(None, {}, "missing-profile", repo),
+                    "series-s",
+                )
+
+                tracks = tmp / "tracks" / "zones"
+                tracks.mkdir(parents=True)
+                (tmp / "virage.dll").write_bytes(b"MZ")
+                (tmp / "game.exe").write_bytes(b"")
+                (tracks / "demo.toml").write_text(
+                    '[route]\nmotion = "actor"\nstart = [0, 0, 0]\nend = [10, 0, 0]\n\n[[passes]]\nname = "p1"\nseconds = 20\n',
+                    encoding="utf-8",
+                )
+                # Inherit series-s from 16gb-safe without injecting HAYT_CONSOLE.
+                buf = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "run_bench.py",
+                        "--repo", str(repo),
+                        "--game", str(tmp / "game.exe"),
+                        "--mods-dir", str(tmp),
+                        "--tracks-dir", str(tmp / "tracks"),
+                        "--track", "demo",
+                        "--profile", "16gb-safe",
+                        "--dry-run",
+                    ]
+                    with redirect_stdout(buf):
+                        rc = run_bench.main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue().split("\n\nCommand:", 1)[0])
+                self.assertEqual(payload["console"], "series-s")
+                self.assertNotIn("HAYT_CONSOLE", payload["env_overrides"])
+
+                # Explicit --console series-x overrides profile and injects HAYT_CONSOLE.
+                buf2 = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "run_bench.py",
+                        "--repo", str(repo),
+                        "--game", str(tmp / "game.exe"),
+                        "--mods-dir", str(tmp),
+                        "--tracks-dir", str(tmp / "tracks"),
+                        "--track", "demo",
+                        "--profile", "16gb-safe",
+                        "--console", "series-x",
+                        "--dry-run",
+                    ]
+                    with redirect_stdout(buf2):
+                        rc = run_bench.main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                payload2 = json.loads(buf2.getvalue().split("\n\nCommand:", 1)[0])
+                self.assertEqual(payload2["console"], "series-x")
+                self.assertEqual(payload2["env_overrides"]["HAYT_CONSOLE"], "series-x")
+
+                # ab_pr omits --console when console=None and derives summary console from manifest.
+                ab_buf = io.StringIO()
+                with redirect_stdout(ab_buf):
+                    ab_rc = ab_pr.main(["--dry-run", "--profile", "16gb-safe"])
+                self.assertEqual(ab_rc, 0)
+
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd: list[str], check: bool = False) -> mock.MagicMock:
+                    seen_cmds.append(list(cmd))
+                    out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "hayt.log").write_text(
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: profile=16gb-safe intent=aaaa1111 effective=bbbb2222 "
+                        "| console=series-s out=1280x720 up=metalfx/balanced rays=0 fg=0 hdr=0 "
+                        "| host=apple10/16g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0\n"
+                        + _synthetic_summary(5, 22.0, 45.4, 40.0)
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    res = mock.MagicMock()
+                    res.returncode = 0
+                    return res
+
+                ab_out = tmp / "ab-out"
+                with (
+                    mock.patch.object(ab_pr.subprocess, "run", side_effect=fake_run),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    rc = ab_pr.run_interleaved_ab(
+                        repo=repo,
+                        game=tmp / "game.exe",
+                        bench_dir=tmp,
+                        out_dir=ab_out,
+                        arm_a_ref="main",
+                        arm_b_ref="main",
+                        arm_a_env=[],
+                        arm_b_env=[],
+                        profile="16gb-safe",
+                        track="demo",
+                        runtime="arm64-mast",
+                        console=None,
+                        fg="0",
+                        pairs=1,
+                        cooldown=0,
+                        cache_dir=None,
+                        baseline_json=None,
+                        allow_intent_diff=False,
+                        single_checkout=True,
+                        visual_shots=False,
+                        visual_burst=1,
+                        visual_burst_stride=4,
+                        runner=Path("run_bench.py"),
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(seen_cmds), 2)
+                for cmd in seen_cmds:
+                    self.assertNotIn("--console", cmd)
+                summary = json.loads((ab_out / "ab-summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["console"], "series-s")
+        finally:
+            if old_console is not None:
+                os.environ["HAYT_CONSOLE"] = old_console
 
 
 if __name__ == "__main__":

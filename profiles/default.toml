@@ -1,13 +1,10 @@
 name = "default"
-description = "Balanced Series S 1080p profile with stand-in lighting (safe across Apple 7-10)"
+description = "Hardware-adaptive default profile (chooses Series S or Series X, resolution, and lighting for your Mac's GPU family, chip tier, unified RAM, and cooling)"
 
 [intent]
-console = "series-s"
-output = "1920x1080"
 upscaler = "metalfx"
 upscaler_mode = "balanced"
 frame_generation = true
-lighting = "0"
 
 [experimental_overrides]
 HAYT_WIRE_OVERLAY = "1"

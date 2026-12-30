@@ -2,6 +2,8 @@
 //! is set to a copy of its table ([`Shim`]) with some entries changed. Other
 //! objects of the class keep theirs, so what is not asked for is untouched.
 
+#[cfg(target_os = "macos")]
+use hayt_platform as _;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::Mutex;

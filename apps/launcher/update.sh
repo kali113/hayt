@@ -8,10 +8,12 @@ tag=$3
 # A release from a mirror (mirror-update.sh) names the mirror and the commit whose signed tag it verified.
 source=${4:-https://github.com/dartersfloss/hayt.git}
 expected=${5:-}
+tag_prefix=${6:-refs/tags/}
 fail() { echo "$*" >&2; exit 1; }
 [[ -f .hayt-root && -x setup.sh && -d Hayt.app && ! -L Hayt.app ]] ||
     fail "Keep Hayt.app in its original writable Hayt folder."
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid release tag."
+[[ $tag_prefix =~ ^refs/[A-Za-z0-9._/-]+/$ && $tag_prefix != *..* ]] || fail "Invalid release tag prefix."
 mkdir .hayt-update || fail "Check folder permissions and any unfinished .hayt-update folder."
 work="$PWD/.hayt-update"
 backup="$work/previous"
@@ -45,7 +47,7 @@ if [[ -e .git ]]; then
     changes=$(git status --porcelain --untracked-files=no)
     [[ -z $changes ]] ||
         fail "Commit or stash your changes before updating."
-    git fetch --no-tags "$source" "refs/tags/$tag"
+    git fetch --no-tags "$source" "${tag_prefix}${tag}"
     commit=$(git rev-parse 'FETCH_HEAD^{commit}')
     [[ -z $expected || $commit == "$expected" ]] || fail "The mirror changed $tag during the update."
     if git merge-base --is-ancestor "$commit" HEAD; then
@@ -71,7 +73,7 @@ else
 fi
 # Back up any retired optional outputs with the rest of the update.
 retire=()
-fsr="$HOME/Library/Application Support/fsr4-native-macos"
+fsr="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
 if [[ ! -L target && ! -L target/metal-arm64-fsr4 && -f target/metal-arm64-fsr4/fsr4-root && ! -L target/metal-arm64-fsr4/fsr4-root ]]; then
     IFS= read -r noted < target/metal-arm64-fsr4/fsr4-root || true
     [[ $noted != /* ]] || fsr=$noted
@@ -168,3 +170,34 @@ else
     mv "$backup" "$saved/files"
 fi
 finished=yes
+# Keep the native host CLI (`target/release/hayt`) in lockstep with updated sources when already built.
+if [[ -x target/release/hayt && ! -L target && ! -L target/release ]]; then
+    if PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH" command -v cargo >/dev/null 2>&1; then
+        if ! (PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 cargo build --release -p hayt-cli >/dev/null 2>&1); then
+            echo "The native hayt CLI was not rebuilt. Run cargo build --release -p hayt-cli or re-run ./setup.sh." >&2
+        fi
+    fi
+fi
+# Keep stock Mast.app aligned with the pinned version when Mast is already installed.
+if [[ -x tools/macos/install-mast.sh && -z ${HAYT_MAST_DIR:-} && ! -e target/mast/mast.framework &&
+      ( -d /Applications/Mast.app || -d "$HOME/Applications/Mast.app" ) ]]; then
+    if ! NONINTERACTIVE=1 /bin/zsh tools/macos/install-mast.sh --upgrade-mast-only >/dev/null 2>&1; then
+        echo "Mast.app was not upgraded automatically. Use Upgrade Mast in Hayt.app or run tools/macos/install-mast.sh --upgrade-mast-only." >&2
+    fi
+fi
+# Keep /Applications/Hayt.app (or ~/Applications/Hayt.app) in sync: refresh standalone copies
+# in place, or ensure the symlink points at this Hayt folder.
+synced_app_copy=0
+for app_dest in "/Applications/Hayt.app" "$HOME/Applications/Hayt.app"; do
+    if [[ -d $app_dest && ! -L $app_dest && -w $app_dest && -w ${app_dest%/*} && -f $app_dest/Contents/Info.plist ]]; then
+        if [[ $(plutil -extract CFBundleIdentifier raw "$app_dest/Contents/Info.plist" 2>/dev/null || true) == dev.hayt.launcher ]]; then
+            rm -rf "${app_dest}.new"
+            if ditto Hayt.app "${app_dest}.new" >/dev/null 2>&1; then
+                rm -rf "$app_dest" && mv "${app_dest}.new" "$app_dest" && synced_app_copy=1 || rm -rf "${app_dest}.new"
+            fi
+        fi
+    fi
+done
+if [[ $synced_app_copy == 0 && -f tools/macos/install-app-link.sh ]]; then
+    sh tools/macos/install-app-link.sh >/dev/null 2>&1 || true
+fi

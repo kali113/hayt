@@ -263,6 +263,8 @@
 //!   console never exports them).
 
 pub mod air;
+pub mod cache;
+pub mod trace;
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
@@ -305,6 +307,9 @@ mod halves_order_tests;
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
+/// The host functions `host` calls, for this crate's own tests.
+#[cfg(all(test, target_os = "macos"))]
+use hayt_platform as _;
 #[cfg(all(any(windows, target_os = "macos"), any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
@@ -1152,6 +1157,10 @@ pub struct Options {
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
     pub native_atomics: bool,
+    /// Use TBDR raster order group 0 with per-texture fences for pixel-local
+    /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
+    /// and `native_atomics` is off (Apple 7/8).
+    pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
@@ -1660,6 +1669,23 @@ fn set_halves_report(form: &str, reads: &[&'static str]) {
     HALVES_REPORT.with(|r| *r.borrow_mut() = Some(text));
 }
 
+/// Effective clean-up pass mask for `options`.
+///
+/// Apple's AGX LLVM backend (`MTLCompilerService`) crashes inside
+/// `DominatorTreeBase<MachineBasicBlock>::eraseNode` / `FPPassManager` when
+/// `clean::JOIN` (`split_joins`, bit 512) combines with `clean::NEED` (64)
+/// and Direct-AIR per-load bounds diamonds (`air_bounds_check`). Dropping
+/// `clean::JOIN` under `air_direct && air_bounds_check` avoids the backend
+/// crash while keeping `NEED`, `FLAT`, `SUPEROPT`, and default
+/// `HAYT_METAL_BOUNDS=0` paths unchanged.
+fn effective_shader_clean(options: Options) -> u32 {
+    if options.air_direct && options.air_bounds_check {
+        options.shader_clean & !clean::JOIN
+    } else {
+        options.shader_clean
+    }
+}
+
 fn emit_pruned(
     input: &EmitInput<'_>,
     options: Options,
@@ -1667,7 +1693,7 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(options.shader_clean);
+    let _clean = shader::CleanScope::new(effective_shader_clean(options));
     let _counted_loops = shader::CountedLoopsScope::new(options.counted_loops);
     let _no_loop_discard = shader::NoLoopDiscardScope::new(options.no_loop_discard);
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
@@ -1788,6 +1814,7 @@ pub fn translate_fused_geom(
         io: &prep.io,
         res: &prep.res,
     };
+    let _clean = shader::CleanScope::new(effective_shader_clean(options));
     let host = emit_form_with_fused(&input, options, None, None, Some(geom))?;
     air::extract_hair_part(&host.dxil)
         .map(|h| h.to_vec())
@@ -1804,6 +1831,11 @@ fn emit_form_with(
     lockstep: Option<&lockstep::Plan>,
 ) -> Result<HostShader, ShaderError> {
     emit_form_with_fused(input, options, keep, lockstep, None)
+}
+
+fn native_metal() -> bool {
+    static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *METAL.get_or_init(|| std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")))
 }
 
 fn emit_form_with_fused(
@@ -1882,7 +1914,7 @@ fn emit_form_with_fused(
         }
         _ => 0,
     };
-    let parts = |st, res, native_atomics| lower::Parts {
+    let parts = |st, res, native_atomics, hair_order| lower::Parts {
         native,
         p,
         st,
@@ -1904,12 +1936,7 @@ fn emit_form_with_fused(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
-            native_metal: options.host_wave32 && {
-                static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *METAL.get_or_init(|| {
-                    std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"))
-                })
-            },
+            native_metal: options.host_wave32 && native_metal(),
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
@@ -1951,6 +1978,7 @@ fn emit_form_with_fused(
             air_direct: options.air_direct,
             air_bounds_check: options.air_bounds_check,
             native_atomics,
+            hair_order,
             dual_source: options.dual_source,
             fused_geom,
             reflection_limit: options.reflection_limit,
@@ -1961,14 +1989,14 @@ fn emit_form_with_fused(
         },
     };
     let mut killed: Option<(structure::Structured, resource::Resources)> = None;
-    let mut l = match lower::lower_with(&parts(st, res, options.native_atomics), keep, lockstep) {
+    let mut l = match lower::lower_with(&parts(st, res, options.native_atomics, options.hair_order), keep, lockstep) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
         Err(_) if !st.discards.is_empty() => {
             let kst = structure::killing(p)?;
             let kres = resource::track(p, &native.layout, native.stage, Some(&kst))?;
-            let mut kp = parts(st, res, options.native_atomics);
+            let mut kp = parts(st, res, options.native_atomics, options.hair_order);
             kp.st = &kst;
             kp.res = &kres;
             let out = lower::lower_with(&kp, keep, lockstep)?;
@@ -1979,13 +2007,14 @@ fn emit_form_with_fused(
     };
     // Never hand a 64-bit typed texture atomic to MSC: if Direct-AIR
     // declined to emit `HAIR`, re-lower once with locked spinloops enabled.
-    if options.native_atomics
+    let needs_lock_fallback = (options.native_atomics && l.used_native_tex_atomic64)
+        || (!options.native_atomics && options.hair_order && l.used_hair_order);
+    if needs_lock_fallback
         && options.air_direct
         && options.atomic_locks
-        && l.used_native_tex_atomic64
         && air::extract_hair_part(&l.dxil).is_none()
     {
-        let mut fp = parts(st, res, false);
+        let mut fp = parts(st, res, false, false);
         if let Some((kst, kres)) = killed.as_ref() {
             fp.st = kst;
             fp.res = kres;

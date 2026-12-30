@@ -355,9 +355,10 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
     // The PE-specific table keeps one name per address-table slot, so two
     // names sharing an ordinal lose all but the last one. The generic
     // iterator yields every name, then the ordinal-only entries.
-    file.exports()
+    let mut exports: Vec<ExportInfo> = file
+        .exports()
         .map_err(|e| PeError::Malformed(format!("export table: {e}")))?
-        .map(|e| {
+        .map(|e| -> Result<ExportInfo, PeError> {
             let e = e.map_err(|e| PeError::Malformed(format!("export: {e}")))?;
             let ordinal = match e.flags() {
                 ExportFlags::Pe { ordinal } => ordinal.0,
@@ -388,7 +389,11 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
                 forward,
             })
         })
-        .collect()
+        .collect::<Result<Vec<ExportInfo>, PeError>>()?;
+    // The loader treats a zero address-table slot as not exported even when
+    // a name points at it; the iterator reports the name before checking.
+    exports.retain(|e| e.rva != Some(0));
+    Ok(exports)
 }
 
 fn parse_tls(
@@ -651,6 +656,41 @@ mod tests {
                 (Some("gamma"), 3, Some(0x1204))
             ]
         );
+    }
+
+    #[test]
+    fn named_export_pointing_at_an_unused_slot_is_not_an_export() {
+        // Ordinal base 1; two address slots, the second zero ("unused"), and
+        // two names: "alpha" points at slot 0, "beta" at the unused slot 1.
+        // The Windows loader treats an address-table zero as not exported no
+        // matter what the name tables say.
+        let mut body = vec![0u8; 0x100];
+        let put32 =
+            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put32(&mut body, 12, 0x1040); // name of the DLL
+        put32(&mut body, 16, 1); // ordinal base
+        put32(&mut body, 20, 2); // number of functions
+        put32(&mut body, 24, 2); // number of names
+        put32(&mut body, 28, 0x1028); // address table
+        put32(&mut body, 32, 0x1030); // name pointer table
+        put32(&mut body, 36, 0x1038); // name ordinal table
+        put32(&mut body, 0x28, 0x1200);
+        put32(&mut body, 0x2C, 0); // unused address slot
+        put32(&mut body, 0x30, 0x1048);
+        put32(&mut body, 0x34, 0x1050);
+        body[0x38..0x3A].copy_from_slice(&0u16.to_le_bytes());
+        body[0x3A..0x3C].copy_from_slice(&1u16.to_le_bytes());
+        body[0x40..0x46].copy_from_slice(b"t.dll\0");
+        body[0x48..0x4E].copy_from_slice(b"alpha\0");
+        body[0x50..0x55].copy_from_slice(b"beta\0");
+
+        let info = ImageInfo::parse(&synthetic_image(&body)).unwrap();
+        let exports: Vec<_> = info
+            .exports
+            .iter()
+            .map(|e| (e.name.as_deref(), e.ordinal, e.rva))
+            .collect();
+        assert_eq!(exports, [(Some("alpha"), 1, Some(0x1200))]);
     }
 
     #[test]

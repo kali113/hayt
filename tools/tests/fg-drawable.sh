@@ -36,10 +36,11 @@ int main(int argc, char **argv) {
             BOOL want_fg = (mask & 4) != 0;
             struct { uint64_t waited_ns; } args = {0}, *a = &args;
             uint64_t asked = 10, before_fg = 0;
+            id job = nil;
 OBJC
-    sed -n '/id<CAMetalDrawable> drawable_interp = want_fg/,/^        if (!drawable) {$/ {
-        /^        if (a->waited_ns > 100000000ULL || !drawable) {$/,/^        }$/d
-        /^        if (!drawable) {$/!p
+    sed -n '/id<CAMetalDrawable> drawable_interp = (!job && want_fg)/,/^        if (!job && !drawable) {$/ {
+        /^        if (!job && (a->waited_ns > 100000000ULL || !drawable)) {$/,/^        }$/d
+        /^        if (!job && !drawable) {$/!p
     }' bridge/metal/bridge-present.h
     cat <<'OBJC'
             BOOL rescue = enabled && want_fg && layer.first && !layer.second;

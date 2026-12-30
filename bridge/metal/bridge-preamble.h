@@ -14,6 +14,7 @@
 #include "dualsense.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include "redstone.h"
 #ifdef HAYT_HAVE_FSR4
 #include "hayt_fsr4.h"
 #endif
@@ -107,6 +108,7 @@ static int drain_gpu_shared_enabled(void)
 static id<MTLFence> fence;
 // HAYT_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+static int mfx_redstone_enabled;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
@@ -249,8 +251,10 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 }
 
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
-// The alias pool's placement heaps alive now and their bytes (entry 21; HAYT_METAL_ALIAS_SHARE).
+// Placement heaps alive now by purpose: alias pool (entry 21; HAYT_METAL_ALIAS_SHARE)
+// and direct-texture slabs (direct-textures.h; HAYT_DIRECT_TEXTURES).
 static _Atomic long long placed_heaps, placed_heap_bytes;
+static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
 static void say_memory(const char *when)
 {
@@ -266,11 +270,20 @@ static void say_memory(const char *when)
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
     if (atomic_load(&placed_heaps))
         fprintf(stderr, "hayt_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
+    if (atomic_load(&direct_tex_heaps))
+        fprintf(stderr, "hayt_metal: direct texture heaps %lld (%.2f GiB)\n", atomic_load(&direct_tex_heaps), atomic_load(&direct_tex_heap_bytes) / 1073741824.0);
     u64 resident = 0, count = 0;
     residency_totals(&resident, &count);
     fprintf(stderr, "hayt_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    if (ir_cache) {
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSUInteger ir_n = ir_cache.count;
+        os_unfair_lock_unlock(&ir_cache_lock);
+        fprintf(stderr, "hayt_metal: ir_cache=%lu evicted=%llu\n",
+                (unsigned long)ir_n, (unsigned long long)atomic_load(&ir_cache_evicted));
+    }
     if (rt_diag_buf) {
         const uint32_t *rd = (const uint32_t *)rt_diag_buf.contents;
         if (rd[0] || rd[1] || rd[2] || rd[3] || rd[4] || rd[5]) {
@@ -293,25 +306,52 @@ static int ct_on(void)
 #include "frame-pace.h"
 #include "fg-spacing.h"
 
+#define HAYT_HAVE_FG_DISPLAY_VRR_ATOM 1
+static _Atomic int fg_display_vrr_high_hz;
+
 static FGSpacing spacing;
 static int spacing_slow; // presenting thread, under submit_lock
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
-static BOOL spacing_enabled(void)
+
+static int spacing_display_vrr_high_hz(void)
+{
+    return atomic_load_explicit(&fg_display_vrr_high_hz, memory_order_relaxed) != 0;
+}
+
+// 0 = off, 1 = on, 2 = auto (on when display is VRR or >= 115 Hz).
+static int spacing_mode(void)
 {
     static dispatch_once_t once;
-    static BOOL on;
+    static int mode;
     dispatch_once(&once, ^{
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
         if (g_bridge_cfg_set) {
-            on = g_bridge_cfg.fg_spacing != 0;
+            mode = (g_bridge_cfg.fg_spacing <= 2) ? (int)g_bridge_cfg.fg_spacing : 1;
         } else
 #endif
         {
             const char *v = getenv("HAYT_METALFX_FG_SPACING");
-            on = v && !strcmp(v, "1");
+            if (!v || !strcasecmp(v, "auto") || !strcmp(v, "2")) mode = 2;
+            else if (!*v || !strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "off")) mode = 0;
+            else mode = 1;
         }
     });
-    return on;
+    return mode;
+}
+
+static BOOL spacing_enabled(void)
+{
+    int mode = spacing_mode();
+    return mode == 1 || (mode == 2 && spacing_display_vrr_high_hz());
+}
+
+static void spacing_note_active(int vrr_high_hz)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fprintf(stderr, "hayt_metal: FG spacing active (%s, closed-loop 50/50 cadence)\n",
+                vrr_high_hz ? "VRR/high-Hz display" : "low-FPS display");
+    });
 }
 
 // Handlers may arrive out of order. Each pair owns its timestamps and
@@ -451,7 +491,7 @@ static int native_lod_bias_on(void)
     if (v < 0) {
         if (@available(macOS 26.0, *)) {
             const char *e = getenv("HAYT_METAL_NATIVE_LOD_BIAS");
-            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
+            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1009 ? 1 : 0);
         } else {
             v = 0;
         }
@@ -470,10 +510,12 @@ static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
+@class HaytFGPresent;
+static BOOL mtl4_fg_present_available(void);
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns);
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.

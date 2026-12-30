@@ -7,10 +7,22 @@ struct HaytApp: App {
     var body: some Scene {
         Window("Hayt", id: "main") {
             Launcher(s: session, updater: updater)
-                .onAppear { if !session.profile.isolated { updater.check() } }
+                .onAppear { if !session.profile.isolated { updater.startAutoChecking { session.running } } }
                 .frame(minWidth: 890, minHeight: 650)
                 .preferredColorScheme(.dark).tint(spice)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.cleanUp() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    session.refreshMemorySnapshot()
+                    session.refreshInstallState()
+                    if !session.profile.isolated { updater.checkIfStale(isPaused: { session.running }) }
+                }
+                .onChange(of: session.running) { _, isRunning in
+                    if !isRunning && !session.profile.isolated {
+                        updater.checkIfStale(isPaused: { session.running })
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in session.refreshMemorySnapshot() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in session.refreshDisplays() }
         }
         .defaultSize(width: 1000, height: 760)
         .windowStyle(.hiddenTitleBar)
@@ -27,7 +39,7 @@ struct HaytApp: App {
 }
 
 enum Page: String, CaseIterable {
-    case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
+    case play = "Play", graphics = "Graphics", controls = "Controls"
     case presets = "Configs"
     case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
@@ -35,7 +47,6 @@ enum Page: String, CaseIterable {
         case .play: "play.fill"
         case .graphics: "display"
         case .controls: "gamecontroller"
-        case .performance: "gauge.with.dots.needle.50percent"
         case .presets: "square.grid.2x2"
         case .system: "macwindow"
         case .session: "text.alignleft"
@@ -46,18 +57,17 @@ enum Page: String, CaseIterable {
     var subtitle: String {
         switch self {
         case .play: "Launch with hardware-tuned defaults for your Mac"
-        case .graphics: "Resolution, upscaling, prewarming, and visual polish"
+        case .graphics: "Resolution, upscaling, prewarming, and visual fidelity"
         case .controls: "Controllers, DualSense features, and button prompts"
-        case .performance: "Runtime selection, memory budgets, and frame pacing"
-        case .presets: "Saved configurations, community sets, and JSON import/export"
+        case .presets: "Save your own presets locally, or export and import JSON configs"
         case .system: "Runtimes, executable paths, and shared saves folder"
         case .session: "Live process output and reproducible launch command"
-        case .advanced: "Curated optional switches and expert overrides"
+        case .advanced: "Display compatibility, memory overrides, and experimental switches"
         case .support: "First-run notes, troubleshooting guides, and issues"
         }
     }
-    static let primaryPages: [Page] = [.play, .graphics, .controls, .performance, .presets]
-    static let toolPages: [Page] = [.system, .session, .advanced]
+    static let primaryPages: [Page] = [.play, .graphics, .controls]
+    static let toolPages: [Page] = [.presets, .system, .session, .advanced]
 }
 
 struct Launcher: View {
@@ -67,12 +77,24 @@ struct Launcher: View {
     @ViewState private var warn = false
     @ViewState private var reset = false
     @ViewState private var search = ""
+    @ViewState private var globalSearch = ""
+    @ViewState private var onlyChangedGraphics = false
+    @ViewState private var showMoreControls = false
     @ViewState private var showRawOverrides = false
     @ViewState private var copied = false
-    @ViewState private var copiedManifest = false
-    @ViewState private var firstVisit = true
+    @ViewState private var copiedReport = false
+    @ViewState private var showReportPreview = false
+    @ViewState private var confirmInlineSetup = false
+    @ViewState private var confirmPlayMastUpgrade = false
+    @ViewState private var confirmPlayFSR = false
+    @ViewState private var confirmPlayRedstone = false
+    @AppStorage("dismissedBaseUpgradesV1") private var dismissedBaseUpgrades = false
+    @ViewState private var showLaunchActions = false
+    @ViewState private var pendingGraphicsCustomScroll = false
+    @ViewState private var highlightCoreGraphics = false
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
+    static let fluxerURL = URL(string: "https://fluxer.gg/C15r386e")!
     static let switches = Bundle.main.url(forResource: "switches", withExtension: "txt")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
         .split(separator: "\n").map(String.init) ?? []
@@ -80,10 +102,11 @@ struct Launcher: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
+                .transaction { $0.animation = nil }
             VStack(spacing: 0) {
                 header
                 Divider().overlay(Color.white.opacity(0.06))
-                if let release = updater.available {
+                if let release = updater.available, updater.showsBanner {
                     HStack(spacing: 10) {
                         if updater.installing {
                             ProgressView().controlSize(.small)
@@ -100,7 +123,7 @@ struct Launcher: View {
                                 Link("Release notes",
                                      destination: URL(string: "https://github.com/dartersfloss/hayt/releases/latest")!)
                             }
-                            Button("Later") { updater.available = nil }
+                            Button("Later") { updater.dismissBanner() }
                             Button("Update & Restart") { updater.install() }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(s.profile.isolated || s.running || updater.checking)
@@ -112,75 +135,242 @@ struct Launcher: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.28), lineWidth: 1))
                     .padding(.horizontal, 32).padding(.top, 14)
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        switch page {
-                        case .play: play
-                        case .graphics:
-                            options(display)
-                            HStack(spacing: 10) {
-                                Button("Prepare all pipelines") {
-                                    s.start(prewarmMode: "pipelines")
-                                    if s.running { page = .session }
-                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
-                                Button("Prepare recent pipelines") {
-                                    s.start(prepareRecent: true)
-                                    if s.running { page = .session }
-                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                if reset {
+                    InlineBanner(
+                        title: "Reset all launch options?",
+                        message: "Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.",
+                        icon: "arrow.counterclockwise.circle.fill",
+                        tint: coralAlert
+                    ) {
+                        Button("Reset") {
+                            reset = false
+                            s.customPresetSelected = false
+                            s.settings = s.profile.reset(s.settings)
+                        }
+                        .buttonStyle(DestructiveCapsule())
+                        Button("Cancel") { reset = false }
+                            .buttonStyle(SecondaryCapsule())
+                    }
+                    .padding(.horizontal, 32).padding(.top, 12)
+                    .transition(.opacity)
+                }
+                if let notice = updater.notice {
+                    InlineBanner(
+                        title: "Hayt Updates",
+                        message: notice,
+                        icon: "info.circle.fill",
+                        tint: ibad
+                    ) {
+                        Button("Dismiss") { updater.notice = nil }
+                            .buttonStyle(SecondaryCapsule())
+                    }
+                    .padding(.horizontal, 32).padding(.top, 12)
+                    .transition(.opacity)
+                }
+                if let err = s.error {
+                    InlineBanner(
+                        title: "Hayt",
+                        message: err,
+                        icon: "exclamationmark.triangle.fill",
+                        tint: coralAlert
+                    ) {
+                        Button("View session") {
+                            s.error = nil
+                            navigate(to: .session)
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                        Button("Dismiss") { s.error = nil }
+                            .buttonStyle(SecondaryCapsule())
+                    }
+                    .padding(.horizontal, 32).padding(.top, 12)
+                    .transition(.opacity)
+                }
+                ZStack {
+                    ScrollViewReader { scrollProxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                if !globalSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    SearchResultsView(
+                                        s: s,
+                                        query: globalSearch,
+                                        onClear: { globalSearch = "" },
+                                        onJump: { target in
+                                            switch target {
+                                            case .play: navigate(to: .play)
+                                            case .graphics: navigate(to: .graphics)
+                                            case .controls: navigate(to: .controls)
+                                            case .system: navigate(to: .system)
+                                            case .advanced: navigate(to: .advanced)
+                                            }
+                                        },
+                                        onInstallFSR: {
+                                            navigate(to: .system)
+                                        }
+                                    )
+                                } else {
+                                    switch page {
+                                    case .play: play
+                                    case .graphics: graphicsPage(scrollProxy)
+                                    case .controls:
+                                        Controls(settings: s.settings)
+                                        OptionSection(s: s, title: "Input & controllers", list: controlsPrimary.filter { opt in s.settings.active.contains { $0.id == opt.id } })
+                                        DisclosureGroup(isExpanded: $showMoreControls) {
+                                            OptionSection(s: s, title: nil, list: controlsMore.filter { opt in s.settings.active.contains { $0.id == opt.id } })
+                                                .padding(.top, 8)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Text("MORE INPUT OPTIONS")
+                                                    .font(.caption.bold())
+                                                    .tracking(1.6)
+                                                    .foregroundStyle(.secondary)
+                                                let moreMod = s.settings.modifiedCount(in: controlsMore)
+                                                if moreMod > 0 {
+                                                    Text("\(moreMod) changed")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(spiceGlow)
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 2)
+                                                        .background(spice.opacity(0.14), in: Capsule())
+                                                }
+                                            }
+                                        }
+                                        .padding(.top, 4)
+                                    case .presets: CommunityPresets(s: s)
+                                    case .system: system
+                                    case .session: session
+                                    case .advanced: advanced
+                                    case .support: support
+                                    }
+                                }
                             }
-                            Text("Prepare all pipelines prebuilds every graphics and compute pipeline from the shader pack ahead of play; Prepare recent pipelines rebuilds only the pipelines used in earlier sessions. Both leave your Play settings unchanged.")
-                                .foregroundStyle(.secondary)
-                            heading("World detail")
-                            options(world)
-                            heading("Visual polish")
-                            options(visualPolish)
-                            heading("Pro graphics")
-                            options(proGraphics)
-                            heading("Title graphics quality")
-                            options(titleQuality)
-                            Text("Impact figures are measured on Apple M4 Max (64 GB, 2560 × 1440, MetalFX Balanced, Frame Generation on, 0 hitches). Leaving a control at Default keeps the active profile’s setting.")
-                                .foregroundStyle(.secondary)
-                            heading("Screen effects")
-                            options(screenEffects)
-                            Text("Off leaves an effect out of the shaders that make it. A change takes effect on the next start, which translates those few shaders again.")
-                                .foregroundStyle(.secondary)
-                        case .controls:
-                            Controls(settings: s.settings)
-                            options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
-                        case .performance: options(memoryOptions)
-                        case .presets: CommunityPresets(s: s)
-                        case .system: system
-                        case .session: session
-                        case .advanced: advanced
-                        case .support: support
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 28)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 28)
-                }.id(page)
+                    .id(page)
+                    .transition(.opacity)
+                }
+                .clipped()
+                .animation(.easeInOut(duration: 0.18), value: page)
+                let showsInlineMemoryCard = globalSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && (page == .play || page == .graphics)
+                if !s.running && !s.needsSetup && !showsInlineMemoryCard,
+                   let est = s.effectiveConfig?.memory_estimate,
+                   est.isExceeds || est.isRisky || s.activeMemoryWarning?.severity == .critical {
+                    MemoryCrashBanner(
+                        estimate: est,
+                        snapshot: s.memorySnapshot,
+                        warning: s.activeMemoryWarning,
+                        isHardBlocked: s.isMemoryHardBlocked,
+                        onSwitchProfile: switchPreset,
+                        onOpenAdvanced: { navigate(to: .advanced) }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if warn {
+                    let likelyCrash = s.activeMemoryWarning?.isLikelyCrash == true
+                        || s.effectiveConfig?.memory_estimate?.isExceeds == true
+                    let queued = s.prewarmState.blocksDirectLaunch
+                    let warnTitle = likelyCrash
+                        ? "Likely to crash — exceeds memory limit"
+                        : (s.activeMemoryWarning != nil ? "Low available memory" : "Shader warm-up")
+                    let warnMsg: String = {
+                        if let memWarn = s.activeMemoryWarning {
+                            return queued
+                                ? memWarn.message + "\n\nShaders will finish preparing before the game launches."
+                                : memWarn.message
+                        }
+                        return shaderAdvice
+                    }()
+                    InlineBanner(
+                        title: warnTitle,
+                        message: warnMsg,
+                        icon: likelyCrash ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill",
+                        tint: likelyCrash ? coralAlert : spice
+                    ) {
+                        if let memWarn = s.activeMemoryWarning,
+                           let fallbackID = memWarn.fallbackProfileID,
+                           let fallbackTitle = memWarn.fallbackButtonTitle {
+                            Button(fallbackTitle) {
+                                warn = false
+                                s.selectPreset(fallbackID)
+                            }
+                            .buttonStyle(Primary())
+                        }
+                        Button(queued ? "Queue launch anyway" : (s.activeMemoryWarning != nil ? "Launch anyway" : "Start game")) {
+                            warn = false
+                            if queued {
+                                s.armLaunchAfterPrewarm()
+                            } else {
+                                s.start()
+                            }
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                        Button("Cancel") { warn = false }
+                            .buttonStyle(SecondaryCapsule())
+                    }
+                    .padding(.horizontal, 24).padding(.vertical, 10)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                StickyLaunchBar(
+                    s: s,
+                    updater: updater,
+                    showActionsMenu: $showLaunchActions,
+                    isOnPlayPage: page == .play,
+                    onPrimaryAction: triggerPrimaryAction
+                )
             }
+            .overlay(alignment: .bottomTrailing) {
+                if showLaunchActions {
+                    ZStack(alignment: .bottomTrailing) {
+                        Color.black.opacity(0.001)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    showLaunchActions = false
+                                }
+                            }
+                        LaunchActionsFlyout(
+                            s: s,
+                            updater: updater,
+                            onDismiss: {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    showLaunchActions = false
+                                }
+                            },
+                            onBenchmark: {
+                                if let issue = s.settings.problem(root: root) { s.error = issue }
+                                else {
+                                    s.startBenchmark()
+                                    if s.running { navigate(to: .session) }
+                                }
+                            },
+                            onPrewarmAll: {
+                                s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+                            },
+                            onPrewarmRecent: {
+                                s.startBackgroundPrewarm(fullSpeed: true, mode: "recent")
+                            },
+                            onCopyCommand: {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(s.settings.command, forType: .string)
+                            }
+                        )
+                        .padding(.trailing, 24)
+                        .padding(.bottom, 64)
+                        .transition(.opacity.combined(with: .offset(y: 6)))
+                    }
+                }
+            }
+            .animation(.easeInOut(duration: 0.16), value: showLaunchActions)
+            .animation(.easeInOut(duration: 0.18), value: reset)
+            .animation(.easeInOut(duration: 0.18), value: warn)
+            .animation(.easeInOut(duration: 0.18), value: s.error != nil)
+            .animation(.easeInOut(duration: 0.18), value: updater.notice != nil)
+            .animation(.easeInOut(duration: 0.18), value: updater.showsBanner)
         }
         .background(obsidian).ignoresSafeArea()
-        .onAppear {
-            if firstVisit && s.needsSetup { page = .system }
-            firstVisit = false
-        }
         .disabled(updater.installing)
-        .alert("Hayt Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: { Text(updater.notice ?? "") }
-        .alert("Shader warm-up", isPresented: $warn) {
-            Button("Cancel", role: .cancel) {}
-            Button("Start game") { s.start() }
-        } message: { Text(shaderAdvice) }
-        .alert("Hayt", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })) {
-            Button("View session") { page = .session }
-            Button("OK", role: .cancel) {}
-        } message: { Text(s.error ?? "") }
-        .alert("Reset all launch options?", isPresented: $reset) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
-        } message: { Text("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.") }
     }
 
     var sidebar: some View {
@@ -209,8 +399,26 @@ struct Launcher: View {
                 Circle().fill(statusColor).frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(s.status).font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.88)).lineLimit(1)
-                    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-                        Text("v" + version).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                            Text("v" + version).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        }
+                        if let rel = updater.available {
+                            Button {
+                                updater.showBanner()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.up.circle.fill")
+                                    Text(rel.tag_name)
+                                }
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(spiceGlow)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(spice.opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Hayt \(rel.tag_name) is available — click to update")
+                        }
                     }
                 }
                 Spacer()
@@ -241,9 +449,48 @@ struct Launcher: View {
             .padding(.bottom, 2)
     }
 
+    private func navigate(to target: Page) {
+        if !globalSearch.isEmpty { globalSearch = "" }
+        if reset { reset = false }
+        if warn { warn = false }
+        if showLaunchActions { showLaunchActions = false }
+        if target != .graphics && s.settings.activePresetID != "custom" {
+            s.customPresetSelected = false
+        }
+        guard page != target else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            page = target
+        }
+    }
+
+    private func triggerCoreGraphicsHighlight() {
+        highlightCoreGraphics = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+            withAnimation(.easeOut(duration: 0.45)) {
+                highlightCoreGraphics = false
+            }
+        }
+    }
+
+    private func openGraphicsCustom() {
+        s.customPresetSelected = true
+        onlyChangedGraphics = false
+        pendingGraphicsCustomScroll = true
+        navigate(to: .graphics)
+    }
+
+    private func focusGraphicsCustom(_ proxy: ScrollViewProxy) {
+        s.customPresetSelected = true
+        onlyChangedGraphics = false
+        withAnimation(.easeInOut(duration: 0.25)) {
+            proxy.scrollTo("graphics-core-controls", anchor: .top)
+        }
+        triggerCoreGraphicsHighlight()
+    }
+
     func navButton(_ item: Page) -> some View {
         let selected = item == page
-        return Button { page = item } label: {
+        return Button { navigate(to: item) } label: {
             HStack(spacing: 10) {
                 Capsule()
                     .fill(selected ? spice : .clear)
@@ -274,21 +521,180 @@ struct Launcher: View {
                 }
                 Text(page.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
+            .id(page)
+            .transition(.opacity)
+            .animation(.easeInOut(duration: 0.16), value: page)
             Spacer()
-            if page == .play {
-                HStack(spacing: 8) {
-                    TelemetryChip(text: "\(ProcessInfo.processInfo.physicalMemory >> 30) GB", icon: "memorychip")
-                    TelemetryChip(text: "macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)", icon: "apple.logo")
-                    if let cfg = s.effectiveConfig {
-                        let rt = cfg.host.runtime.replacingOccurrences(of: "arm64-", with: "").uppercased()
-                        TelemetryChip(text: rt, icon: "bolt.fill", tint: ibad)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Find a setting", text: $globalSearch)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .frame(width: 155)
+                if !globalSearch.isEmpty {
+                    Button { globalSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                 }
-            } else if page != .support && page != .session && page != .presets {
-                Button("Reset launch options") { reset = true }.buttonStyle(.link)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(basaltRaised, in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
+            if page != .support && page != .session && page != .presets && page != .play {
+                Button("Reset all") { reset = true }
+                    .buttonStyle(.link)
+                    .font(.caption)
             }
         }
         .padding(.top, 34).padding(.horizontal, 32).padding(.bottom, 16)
+    }
+
+    func triggerPrimaryAction() {
+        if s.running { navigate(to: .session) }
+        else if s.needsSetup {
+            if page != .play { navigate(to: .play) }
+            else if s.setupPrerequisitesReady { confirmInlineSetup = true }
+        }
+        else if s.mastUpgradeBlocksPlay {
+            if page != .play { navigate(to: .play) }
+            confirmPlayMastUpgrade = true
+        }
+        else if s.fsrUpdateBlocksPlay { navigate(to: .system) }
+        else if s.settings.exe.isEmpty { s.choose("exe") }
+        else if let issue = s.settings.problem(root: root) { s.error = issue }
+        else if s.isMemoryHardBlocked { return }
+        else if s.prewarmState.blocksDirectLaunch {
+            if s.launchAfterPrewarm {
+                s.cancelLaunchAfterPrewarm()
+                return
+            }
+            s.refreshMemorySnapshot()
+            if s.activeMemoryWarning != nil {
+                warn = true
+            } else {
+                s.armLaunchAfterPrewarm()
+            }
+        }
+        else {
+            s.refreshMemorySnapshot()
+            if s.activeMemoryWarning != nil {
+                warn = true
+            } else {
+                s.start()
+            }
+        }
+    }
+
+    private func switchPreset(_ profileID: String) {
+        s.selectPreset(profileID)
+    }
+
+    func graphicsPage(_ scrollProxy: ScrollViewProxy) -> some View {
+        let allGraphics = coreGraphics + display + overlayOptions + world + visualPolish + proGraphics + titleQuality + screenEffects
+        let changedCount = s.settings.modifiedCount(in: allGraphics)
+        let screenEffectChanges = s.settings.modifiedCount(in: screenEffects)
+        return Group {
+            if let cfg = s.effectiveConfig {
+                MemoryFitCard(
+                    config: cfg,
+                    lastPeakRAMGB: s.lastSessionPeakRAMGB,
+                    memorySnapshot: s.memorySnapshot,
+                    memoryWarning: s.activeMemoryWarning,
+                    isMemoryHardBlocked: s.isMemoryHardBlocked,
+                    onSwitchProfile: switchPreset,
+                    onOpenAdvanced: { navigate(to: .advanced) }
+                )
+            }
+            PresetStrip(s: s, onSelectCustom: { focusGraphicsCustom(scrollProxy) })
+            HStack(spacing: 10) {
+                Button {
+                    onlyChangedGraphics.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: onlyChangedGraphics ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        Text("Show changed (\(changedCount))")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(onlyChangedGraphics ? obsidian : .white.opacity(0.84))
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(onlyChangedGraphics ? spice : basaltRaised, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(changedCount == 0 && !onlyChangedGraphics)
+                Spacer()
+                Button("Prepare all pipelines") {
+                    s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                Button("Prepare recent pipelines") {
+                    s.startBackgroundPrewarm(fullSpeed: true, mode: "recent")
+                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+            }
+            if !s.running && !s.needsSetup && !s.settings.exe.isEmpty && s.prewarmState.showsStatusCard {
+                PrewarmStatusCard(s: s)
+            }
+            if onlyChangedGraphics && changedCount == 0 {
+                Panel {
+                    Text("No graphics overrides active. Every setting matches the active profile.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            OptionSection(s: s, title: "Core graphics", list: coreGraphics, onlyChanged: onlyChangedGraphics, highlighted: highlightCoreGraphics)
+                .id("graphics-core-controls")
+                .onAppear {
+                    if pendingGraphicsCustomScroll {
+                        pendingGraphicsCustomScroll = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("graphics-core-controls", anchor: .top)
+                            }
+                            triggerCoreGraphicsHighlight()
+                        }
+                    }
+                }
+            if !onlyChangedGraphics || s.settings.isModified("RAYS") {
+                switch s.settings.values["RAYS"] {
+                case "compute": OptionSection(s: s, title: nil, list: compute)
+                case "1":
+                    Label("The game's own ray programs, translated to Metal ray queries", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(ibad)
+                    if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
+                        Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)
+                    }
+                case "hybrid": OptionSection(s: s, title: nil, list: hybrid)
+                default: EmptyView()
+                }
+            }
+            OptionSection(s: s, title: "Display & upscaling", list: display, onlyChanged: onlyChangedGraphics, onInstallFSR: { navigate(to: .system) }, onInstallRedstone: { navigate(to: .system) })
+            OptionSection(s: s, title: "Overlay & HUD", list: overlayOptions, onlyChanged: onlyChangedGraphics)
+            OptionSection(s: s, title: "World detail", list: world, onlyChanged: onlyChangedGraphics)
+            OptionSection(s: s, title: "Visual polish", list: visualPolish, onlyChanged: onlyChangedGraphics)
+            OptionSection(s: s, title: "Graphics fidelity", list: proGraphics + titleQuality, onlyChanged: onlyChangedGraphics)
+            OptionSection(s: s, title: "Screen effects", list: screenEffects, onlyChanged: onlyChangedGraphics)
+            if screenEffectChanges > 0 {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(coralAlert)
+                    Text("Changing Screen effects rebuilds affected post-processing shaders before your next launch. Shader prep will run automatically before Play is ready.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.90))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(coralAlert.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(coralAlert.opacity(0.32), lineWidth: 1))
+            } else if !onlyChangedGraphics {
+                Text("Leaving a control at Default keeps the active profile’s setting. Screen effect changes rebuild only the shaders that draw that effect on your next start.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     func heading(_ text: String) -> some View {
@@ -299,135 +705,388 @@ struct Launcher: View {
         .padding(.top, 6)
     }
 
-    func options(_ list: [Option]) -> some View {
-        let active = Set(s.settings.active.map(\.id))
-        return Panel {
-            ForEach(list) { opt in
-                if opt.id != list.first?.id { Divider() }
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(opt.name).fontWeight(.medium)
-                        let hint = opt.id == "RAYS" ? s.settings.lightingHint
-                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
-                            : opt.id == wineRuntime.id ? s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: Settings.mastInstalled(root: root))
-                            : opt.hint
-                        if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                    }
-                    Spacer()
-                    let connected = opt.id == preferredDisplay.id ? Displays.connected() : []
-                    Picker(opt.name, selection: Binding<String?>(
-                        get: { s.settings.values[opt.id] }, set: { selection in
-                            if opt.id == preferredDisplay.id {
-                                s.settings.selectDisplay(selection, connected: connected)
-                                return
-                            }
-                            s.settings.values[opt.id] = selection
-                            if let size = s.settings.values["HAYT_OUTPUT"], !s.settings.supportsOutput(size) {
-                                s.settings.values["HAYT_OUTPUT"] = nil
-                            }
-                        }
-                    )) {
-                        let fsr = opt.id != upscaler.id || s.fsrInstalled
-                        let grid = opt.id != upscaler.id || s.fsrReducedGrid
-                        let label = opt.id == "HAYT_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
-                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
-                        ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.id == preferredDisplay.id ? s.settings.displayChoices(connected) : opt.choices, id: \.0) { value, label in
-                            let mastOk = Settings.mastInstalled(root: root)
-                            let itemLabel = opt.id == wineRuntime.id
-                                ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: mastOk)
-                                : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
-                            let runtimeDisabled = opt.id == wineRuntime.id && (
-                                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
-                                || (value == "arm64-fex" && !s.arm64Installed)
-                                || (value == "arm64-mast" && !mastOk))
-                            Text(itemLabel).tag(Optional(value))
-                                .disabled((opt.id == "HAYT_OUTPUT" && !s.settings.supportsOutput(value))
-                                          || (!fsr && value.hasPrefix("fsr4-"))
-                                          || (!grid && Settings.needsReducedGrid(value))
-                                          || runtimeDisabled)
-                        }
-                    }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
-                }.help(opt.id)
-                if opt.id == "HAYT_KEYMAP" {
-                    Divider()
-                    DualSenseControls(settings: $s.settings, seed: s.profile.seed)
-                }
+    var playHeroHeader: some View {
+        HStack(spacing: 8) {
+            Text("ARM64 · DIRECT-AIR 2.7")
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.6)
+                .foregroundStyle(spiceGlow)
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(obsidian.opacity(0.65), in: Capsule())
+                .overlay(Capsule().stroke(spice.opacity(0.40), lineWidth: 1))
+            if let cfg = s.effectiveConfig {
+                let rt = cfg.host.runtime.replacingOccurrences(of: "arm64-", with: "").uppercased()
+                Text(rt)
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(1.2)
+                    .foregroundStyle(ibad)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(ibad.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(ibad.opacity(0.35), lineWidth: 1))
             }
+            Spacer()
+            Link(destination: Self.fluxerURL) {
+                HStack(spacing: 5) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                    Text("FLUXER ↗")
+                }
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.1)
+                .foregroundStyle(.white.opacity(0.84))
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(obsidian.opacity(0.65), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Join the Hayt community on Fluxer")
+            Link(destination: Self.radicleURL) {
+                HStack(spacing: 5) {
+                    Image(systemName: "network")
+                    Text("RADICLE ↗")
+                }
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.1)
+                .foregroundStyle(.white.opacity(0.84))
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(obsidian.opacity(0.65), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Browse Hayt mirror on Radicle (\(Self.radicleRID))")
         }
     }
 
     var play: some View {
         Group {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("ARM64 · DIRECT-AIR 2.7")
-                        .font(.system(size: 10, weight: .bold))
-                        .tracking(1.6)
-                        .foregroundStyle(spiceGlow)
-                        .padding(.horizontal, 9).padding(.vertical, 3)
-                        .background(obsidian.opacity(0.65), in: Capsule())
-                        .overlay(Capsule().stroke(spice.opacity(0.40), lineWidth: 1))
-                    if let cfg = s.effectiveConfig {
-                        let rt = cfg.host.runtime.replacingOccurrences(of: "arm64-", with: "").uppercased()
-                        Text(rt)
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(1.2)
-                            .foregroundStyle(ibad)
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(ibad.opacity(0.14), in: Capsule())
-                            .overlay(Capsule().stroke(ibad.opacity(0.35), lineWidth: 1))
-                    }
-                    Spacer()
-                    Link(destination: Self.radicleURL) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "network")
-                            Text("RADICLE ↗")
-                        }
-                        .font(.system(size: 10, weight: .bold))
-                        .tracking(1.1)
-                        .foregroundStyle(.white.opacity(0.84))
-                        .padding(.horizontal, 9).padding(.vertical, 3)
-                        .background(obsidian.opacity(0.65), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Browse Hayt mirror on Radicle (\(Self.radicleRID))")
+            if s.needsSetup || s.settingUp {
+                PlaySetupCard(
+                    s: s,
+                    confirmSetup: $confirmInlineSetup,
+                    showSession: { navigate(to: .session) }
+                ) {
+                    playHeroHeader
                 }
-                Text(s.settings.exe.isEmpty ? "Choose your game" : URL(fileURLWithPath: s.settings.exe).deletingPathExtension().lastPathComponent)
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1).truncationMode(.middle)
-                if !s.settings.exe.isEmpty {
-                    Text(URL(fileURLWithPath: s.settings.exe).deletingLastPathComponent().lastPathComponent + " / " + URL(fileURLWithPath: s.settings.exe).lastPathComponent)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.white.opacity(0.58))
+            } else {
+                VStack(alignment: .leading, spacing: 14) {
+                let mastBlocked = !s.running && s.mastUpgradeBlocksPlay
+                let fsrBlocked = !s.running && !mastBlocked && s.fsrUpdateBlocksPlay
+                let updateBlocked = mastBlocked || fsrBlocked
+                let memBlocked = !s.running && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
+                let gated = !s.running && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
+                if s.setupJustCompleted {
+                    SetupCompleteBanner(s: s)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    playHeroHeader
+                    Text(s.settings.exe.isEmpty ? "Choose your game" : URL(fileURLWithPath: s.settings.exe).deletingPathExtension().lastPathComponent)
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.white)
                         .lineLimit(1).truncationMode(.middle)
-                }
-                HStack(spacing: 12) {
-                    Button {
-                        if s.running { page = .session }
-                        else if s.needsSetup { page = .system }
-                        else if s.settings.exe.isEmpty { s.choose("exe") }
-                        else if let issue = s.settings.problem(root: root) { s.error = issue }
-                        else { warn = true }
-                    } label: {
-                        Label(s.running ? "View session" : s.needsSetup ? "Set up Hayt" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
-                              systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
-                    }.buttonStyle(Primary())
                     if !s.settings.exe.isEmpty {
-                        Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
+                        Text(URL(fileURLWithPath: s.settings.exe).deletingLastPathComponent().lastPathComponent + " / " + URL(fileURLWithPath: s.settings.exe).lastPathComponent)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.white.opacity(0.58))
+                            .lineLimit(1).truncationMode(.middle)
                     }
-                }.padding(.top, 8)
-            }
-            .padding(26)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DunesHorizon())
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(spice.opacity(0.24), lineWidth: 1))
-            .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
+                    HStack(spacing: 12) {
+                        if mastBlocked {
+                            Button {
+                                triggerPrimaryAction()
+                            } label: {
+                                Label("Upgrade Mast to play", systemImage: "arrow.down.circle.fill")
+                            }.buttonStyle(Primary())
+                        } else if fsrBlocked {
+                            Button {
+                                triggerPrimaryAction()
+                            } label: {
+                                Label("Update FSR 4 to play", systemImage: "arrow.down.circle.fill")
+                            }.buttonStyle(Primary())
+                        } else if memBlocked {
+                            Button {} label: {
+                                Label("Exceeds memory limit", systemImage: "exclamationmark.octagon.fill")
+                            }
+                            .buttonStyle(SecondaryCapsule())
+                            .disabled(true)
+                            .help("Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced.")
+                        } else if gated {
+                            Button {
+                                triggerPrimaryAction()
+                            } label: {
+                                Label(s.launchAfterPrewarm ? "Launching after prep · Cancel" : "Play game",
+                                      systemImage: s.launchAfterPrewarm ? "xmark.circle.fill" : "play.fill")
+                            }
+                            .buttonStyle(SecondaryCapsule())
+                            .help(s.launchAfterPrewarm
+                                  ? "Click to cancel automatic launch once shader prep finishes."
+                                  : "Shaders are still preparing — click to launch automatically once ready.")
+                        } else {
+                            Button {
+                                triggerPrimaryAction()
+                            } label: {
+                                Label(s.running ? "View session" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
+                                      systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
+                            }.buttonStyle(Primary())
+                        }
+                        if !s.running && !updateBlocked && !s.settings.exe.isEmpty {
+                            Button {
+                                if let issue = s.settings.problem(root: root) { s.error = issue }
+                                else {
+                                    s.startBenchmark()
+                                    if s.running { navigate(to: .session) }
+                                }
+                            } label: {
+                                Label("Benchmark (FG Off)", systemImage: "stopwatch")
+                            }
+                            .buttonStyle(SecondaryCapsule())
+                            .disabled(memBlocked || gated)
+                            .help("Launch with Frame Generation off and stats enabled for a pure native FPS MetalWatch report (zero game files or screenshots).")
+                        }
+                        if !s.settings.exe.isEmpty {
+                            Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
+                        }
+                    }.padding(.top, 8)
+                }
+                .padding(26)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DunesHorizon())
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(spice.opacity(0.24), lineWidth: 1))
+                .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
 
-            if let cfg = s.effectiveConfig {
-                if !cfg.fallbacks.isEmpty || !cfg.diagnostics.isEmpty {
+                if s.mastUpgradeBlocksPlay || (s.settingUp && s.setupKind == .mast) {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("Mast \(Settings.recommendedMastVersion) update required", systemImage: "exclamationmark.triangle.fill")
+                                .font(.headline).foregroundStyle(spiceGlow)
+                            if s.settingUp && s.setupKind == .mast {
+                                SetupProgressPanel(
+                                    progress: s.setupProgress ?? SetupProgress.parse(kind: .mast, output: s.output),
+                                    showSession: { navigate(to: .session) }
+                                )
+                            } else {
+                                let verNote = s.mastInstalledVersion.map { " (v\($0))" } ?? ""
+                                Text("Your installed Mast.app\(verNote) is older than \(Settings.recommendedMastVersion). Upgrade Mast to get the latest compatibility and performance improvements before playing.")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 10) {
+                                    Button("Upgrade Mast to \(Settings.recommendedMastVersion)") { confirmPlayMastUpgrade = true }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(s.running || confirmPlayMastUpgrade)
+                                }
+                                if confirmPlayMastUpgrade {
+                                    InlineSetupConfirmation(
+                                        title: "Upgrade Mast to \(Settings.recommendedMastVersion)?",
+                                        message: "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Quit the game first.",
+                                        confirmLabel: "Upgrade Mast",
+                                        onCancel: { confirmPlayMastUpgrade = false },
+                                        onConfirm: {
+                                            confirmPlayMastUpgrade = false
+                                            s.upgradeMast()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: confirmPlayMastUpgrade)
+                }
+
+                if s.fsrUpdateBlocksPlay {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("FSR 4 v5.3 update required", systemImage: "exclamationmark.triangle.fill")
+                                .font(.headline).foregroundStyle(spiceGlow)
+                            Text("An older FSR 4 runtime (v4.7 or earlier) was detected. Reinstall FSR 4 to update to v5.3 before playing with FSR 4, or switch Graphics → Upscaler to MetalFX temporal.")
+                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                Button("Update FSR 4 (v5.3)") { navigate(to: .system) }
+                                    .buttonStyle(.borderedProminent)
+                                Button("Switch to MetalFX temporal") { s.settings.values[upscaler.id] = "temporal" }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+
+                let missingFSR = !s.fsrInstalled && !s.fsrNeedsUpdate
+                let missingRedstone = !s.redstoneInstalled
+                let installingOptional = s.settingUp && (s.setupKind == .fsr || s.setupKind == .redstone)
+                if !s.fsrUpdateBlocksPlay && Settings.frameGeneration
+                    && (installingOptional || (!s.running && !dismissedBaseUpgrades && (missingFSR || missingRedstone))) {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            let bannerTitle: String = {
+                                if Settings.fsrDefaultOnChip {
+                                    if missingFSR && missingRedstone { return "Recommended upgrades: FSR 4 v5.3 & AMD Redstone" }
+                                    return missingFSR ? "Recommended upgrade: FSR 4 v5.3" : "Recommended upgrade: AMD Redstone frame generation"
+                                }
+                                if missingFSR && missingRedstone { return "FSR 4 v5.3 & AMD Redstone available" }
+                                return missingFSR ? "FSR 4 v5.3 available" : "AMD Redstone frame generation available"
+                            }()
+                            Label(bannerTitle, systemImage: "sparkles")
+                                .font(.headline).foregroundStyle(spiceGlow)
+                            if installingOptional {
+                                SetupProgressPanel(
+                                    progress: s.setupProgress ?? SetupProgress.parse(kind: s.setupKind ?? .fsr, output: s.output),
+                                    showSession: { navigate(to: .session) }
+                                )
+                            } else {
+                                let bannerBody = Settings.fsrDefaultOnChip
+                                    ? "Strongly recommended — now included and enabled by default on M3, M4, and M5 for sharper upscaling and smoother frame generation. Installs in seconds with no full Xcode needed, and MetalFX stays selectable in Graphics."
+                                    : "Now included in Hayt’s base setup (takes seconds, no full Xcode needed). On M1/M2 MetalFX stays the default for best frame rate, and both become selectable in Graphics."
+                                Text(bannerBody)
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 10) {
+                                    if missingFSR {
+                                        Button("Install FSR 4 v5.3") {
+                                            confirmPlayRedstone = false
+                                            confirmPlayFSR = true
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(s.running || confirmPlayFSR)
+                                    }
+                                    if missingRedstone {
+                                        if missingFSR {
+                                            Button("Install AMD Redstone") {
+                                                confirmPlayFSR = false
+                                                confirmPlayRedstone = true
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .disabled(s.running || confirmPlayRedstone)
+                                        } else {
+                                            Button("Install AMD Redstone") {
+                                                confirmPlayFSR = false
+                                                confirmPlayRedstone = true
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .disabled(s.running || confirmPlayRedstone)
+                                        }
+                                    }
+                                    Button("Not now") {
+                                        confirmPlayFSR = false
+                                        confirmPlayRedstone = false
+                                        dismissedBaseUpgrades = true
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                if confirmPlayFSR {
+                                    InlineSetupConfirmation(
+                                        title: "Install FSR 4 v5.3?",
+                                        message: "This runs bridge/fsr4/install.sh from \(root.path). It downloads the v5.3 Metal port release (74 MB, no full Xcode needed), compiles it for this Mac, and builds Hayt’s FSR 4 Metal bridge. Keep Hayt open.",
+                                        confirmLabel: "Download and install",
+                                        onCancel: { confirmPlayFSR = false },
+                                        onConfirm: {
+                                            confirmPlayFSR = false
+                                            s.installFSR()
+                                        }
+                                    )
+                                }
+                                if confirmPlayRedstone {
+                                    InlineSetupConfirmation(
+                                        title: "Install AMD Redstone?",
+                                        message: "This runs bridge/redstone/install.sh from \(root.path). It downloads AMD’s 35 MiB FidelityFX SDK 2.4.0 DLL (no full Xcode needed), converts the model locally into \(Settings.redstoneDirectory.path), runs a GPU smoke test, and deletes the DLL immediately afterward. Keep Hayt open.",
+                                        confirmLabel: "Download and install",
+                                        onCancel: { confirmPlayRedstone = false },
+                                        onConfirm: {
+                                            confirmPlayRedstone = false
+                                            s.installRedstone()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: confirmPlayFSR)
+                    .animation(.easeInOut(duration: 0.18), value: confirmPlayRedstone)
+                }
+
+                if s.showsMetalWatchPostSessionBanner, let report = s.readyBenchmarkReport {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Label(
+                                    report.frameGenMode.isEnabled ? "Session ready for MetalWatch" : "Benchmark ready for MetalWatch",
+                                    systemImage: report.frameGenMode.isEnabled ? "speedometer" : "stopwatch"
+                                )
+                                .font(.headline)
+                                .foregroundStyle(spiceGlow)
+                                Spacer()
+                                TelemetryChip(
+                                    text: report.frameGenMode.shortBadge,
+                                    tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
+                                )
+                                TelemetryChip(
+                                    text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                    icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                    tint: report.warmCache ? ibad : spiceGlow
+                                )
+                                Button("Dismiss") { s.dismissBenchmarkBanner() }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 8) {
+                                TelemetryChip(
+                                    text: String(format: "%.2f med / %.2f avg native FPS", report.fpsMedian, report.fpsMean),
+                                    tint: ibad
+                                )
+                                TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
+                                if report.telemetry.peakProcessTreeBytes > 0 {
+                                    let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+                                    TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                                }
+                                TelemetryChip(
+                                    text: "Thermal \(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))",
+                                    icon: "thermometer.medium"
+                                )
+                                TelemetryChip(
+                                    text: "GPU errors: \(report.gpuErrorsMax)",
+                                    tint: report.gpuErrorsMax == 0 ? ibad : .red
+                                )
+                            }
+                            Text(
+                                report.frameGenMode.isEnabled
+                                    ? "Frame Generation was on — your rendered-only native FPS is pre-filled under MetalWatch’s FG-ON option (text only, zero game files). Want a pure FG-Off score? Use Benchmark (FG Off) above."
+                                    : "Text-only native FPS report (zero game files or screenshots) — opens MetalWatch on GitHub pre-filled for this Mac."
+                            )
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                if let url = report.submitURL() {
+                                    Button {
+                                        s.markMetalWatchSubmitted(for: report)
+                                        NSWorkspace.shared.open(url)
+                                    } label: {
+                                        Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                    }
+                                    .buttonStyle(Primary())
+                                }
+                                Button(copiedReport ? "Copied" : "Copy Report") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(report.markdown, forType: .string)
+                                    copiedReport = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                                Button("Save .txt…") {
+                                    saveReportText(report.markdown)
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                                Spacer()
+                                Button("Full details") { navigate(to: .session) }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                        }
+                    }
+                }
+
+                if !s.running && !s.settings.exe.isEmpty && s.prewarmState.showsStatusCard {
+                    PrewarmStatusCard(s: s)
+                }
+
+                if let cfg = s.effectiveConfig, !cfg.fallbacks.isEmpty || !cfg.diagnostics.isEmpty {
                     Panel {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Pre-flight hardware notes", systemImage: "exclamationmark.triangle.fill")
@@ -441,59 +1100,75 @@ struct Launcher: View {
                         }
                     }
                 }
-                Panel {
-                    let idle = cfg.env["HAYT_IDLE_TEXTURE_MEMORY"].flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
-                    let idleText = idle.map { "Reclaim \($0)s" } ?? "Reclaim off"
-                    HStack(spacing: 10) {
-                        Label("Tuned for this Mac", systemImage: "cpu")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(ibad)
-                        Spacer()
-                        TelemetryChip(text: "Apple \(cfg.host.gpu_family)", tint: ibad)
-                        TelemetryChip(text: "\(cfg.host.ram_gb) GB")
-                        TelemetryChip(text: idleText)
-                        if cfg.env["HAYT_SERIES_S_POOLS"] == "fit" {
-                            TelemetryChip(text: "Series S: fit", tint: spiceGlow)
+                VStack(alignment: .leading, spacing: 12) {
+                    if let cfg = s.effectiveConfig {
+                        MemoryFitCard(
+                            config: cfg,
+                            lastPeakRAMGB: s.lastSessionPeakRAMGB,
+                            memorySnapshot: s.memorySnapshot,
+                            memoryWarning: s.activeMemoryWarning,
+                            isMemoryHardBlocked: s.isMemoryHardBlocked,
+                            compact: true,
+                            onSwitchProfile: switchPreset,
+                            onOpenAdvanced: { navigate(to: .advanced) }
+                        )
+                    }
+                    PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom)
+                }
+                if s.showsMetalWatchCallout {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label("Help map your Mac on MetalWatch", systemImage: "chart.bar.doc.horizontal")
+                                    .font(.headline)
+                                    .foregroundStyle(spiceGlow)
+                                Spacer()
+                                Button("Dismiss") { s.dismissMetalWatchCallout() }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                            Text("Play normally (at least ~30s in-world) or run a pure FG-Off benchmark — Hayt captures rendered-only native FPS, peak RAM, and thermals so you can submit a text-only report to MetalWatch in 2 clicks.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                Button {
+                                    if let issue = s.settings.problem(root: root) { s.error = issue }
+                                    else {
+                                        s.startBenchmark()
+                                        if s.running { navigate(to: .session) }
+                                    }
+                                } label: {
+                                    Label("Benchmark (FG Off)", systemImage: "stopwatch")
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                                .disabled(memBlocked || gated)
+                                Button {
+                                    NSWorkspace.shared.open(BenchmarkReport.trackerHomeURL)
+                                } label: {
+                                    Label("Open MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                            }
                         }
                     }
-                    HStack(spacing: 10) {
-                        Text(cfg.manifest)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(copiedManifest ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(cfg.manifest, forType: .string)
-                            copiedManifest = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
-                        }.buttonStyle(.bordered).controlSize(.small)
+                }
+                OptionSection(s: s, title: "Launch preferences", list: quick)
+                HStack(spacing: 12) {
+                    Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
+                    Spacer()
+                    if s.settings.values["HAYT_SETTINGS_MENU"] != "0" {
+                        Label("Press F10 in game for quick settings", systemImage: "keyboard")
+                            .font(.caption).foregroundStyle(spiceGlow)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
+                }
+                Text("Changes save automatically for your next start.").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if s.settings.values["HAYT_SETTINGS_MENU"] != "0" {
-                Label("Press F10 (or fn + F10) in game to change quick settings.", systemImage: "keyboard")
-                    .font(.callout).foregroundStyle(spiceGlow)
-            }
-            heading("Launch options")
-            options(quick)
-            switch s.settings.values["RAYS"] {
-            case "compute": options(compute)
-            case "1":
-                Label("The game's own ray programs, translated to Metal ray queries", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(ibad)
-                if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
-                    Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)
-                }
-            case "hybrid": options(hybrid)
-            default: EmptyView()
-            }
-            Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
-            Text("Changes save automatically for your next start. Default uses Hayt’s scripts and saved game settings.").foregroundStyle(.secondary)
         }
+        .animation(.easeInOut(duration: 0.25), value: s.needsSetup)
+        .animation(.easeInOut(duration: 0.25), value: s.settingUp)
     }
 
     func path(_ label: String, _ value: String, _ kind: String) -> some View {
@@ -510,7 +1185,8 @@ struct Launcher: View {
 
     var system: some View {
         Group {
-            SetupGuide(s: s) { page = .session }
+            SetupGuide(s: s) { navigate(to: .session) }
+            OptionSection(s: s, title: "Active runtime", list: systemRuntimeOptions)
             heading("Game files")
             Panel {
                 path("Game executable", s.settings.exe, "exe")
@@ -530,11 +1206,34 @@ struct Launcher: View {
                         try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(s.savesFolder)
                     }
+                    Button("Import…") { s.importSavesFolder() }.disabled(s.running || !s.savesShared)
                     if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
                     Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
                 }
+                if let pending = s.pendingSaveImport {
+                    InlineBanner(
+                        title: "Import saves?",
+                        message: pending.preview,
+                        icon: "square.and.arrow.down",
+                        tint: spice
+                    ) {
+                        Button("Import") { s.confirmImportSaves() }
+                            .buttonStyle(Primary())
+                        Button("Cancel") { s.pendingSaveImport = nil }
+                            .buttonStyle(SecondaryCapsule())
+                    }
+                }
+                if let notice = s.savesNotice {
+                    HStack {
+                        Text(notice).font(.callout)
+                        Spacer()
+                        Button("OK") { s.savesNotice = nil }.buttonStyle(.link)
+                    }
+                    .padding(10)
+                    .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
                 Text(s.savesShared
-                     ? "Saves, in-game settings and controls for Hayt, imported from Mast containers and Wine prefixes. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     ? "Saves, in-game settings and controls for Hayt, auto-imported once from WinMac, Mast containers and Wine prefixes. Use Import… to pull saves anytime from other launchers, older prefixes or backups—nothing in the source folder is modified, and differing copies are kept in Backups."
                      : "HAYT_DATA_DIR, HAYT_SAVES_FOLDER=0 or data_dir in hayt.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -545,8 +1244,117 @@ struct Launcher: View {
         NSWorkspace.shared.open(root.appendingPathComponent(name))
     }
 
+    func saveReportText(_ text: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "hayt-benchmark-report.txt"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            s.error = "Could not save benchmark report.\n\n" + error.localizedDescription
+        }
+    }
+
     var session: some View {
         Group {
+            if s.running, !s.settingUp, let live = s.liveBenchmark {
+                Panel {
+                    HStack(spacing: 8) {
+                        if live.benchmarkMode {
+                            TelemetryChip(text: "FG OFF BENCHMARK", icon: "stopwatch", tint: spiceGlow)
+                        }
+                        TelemetryChip(text: live.elapsedText, icon: "clock")
+                        if let fps = live.latestFPS {
+                            TelemetryChip(text: String(format: "%.1f FPS", fps), icon: "speedometer", tint: ibad)
+                        }
+                        TelemetryChip(text: String(format: "Peak RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
+                        TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
+                        Spacer()
+                    }
+                }
+            }
+            if !s.running, !s.settingUp, let result = s.benchmarkReport {
+                switch result {
+                case .ready(let report):
+                    Panel {
+                        HStack(spacing: 8) {
+                            Label(
+                                report.frameGenMode.isEnabled
+                                    ? "Session Report (Text Only · Rendered-Only Native FPS)"
+                                    : "Benchmark Report (Text Only · FG Off)",
+                                systemImage: report.frameGenMode.isEnabled ? "speedometer" : "stopwatch"
+                            )
+                            .font(.headline)
+                            .foregroundStyle(spiceGlow)
+                            Spacer()
+                            TelemetryChip(
+                                text: report.frameGenMode.shortBadge,
+                                tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
+                            )
+                            TelemetryChip(
+                                text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                tint: report.warmCache ? ibad : spiceGlow
+                            )
+                        }
+                        HStack(spacing: 8) {
+                            TelemetryChip(text: String(format: "%.2f med / %.2f avg FPS", report.fpsMedian, report.fpsMean), tint: ibad)
+                            TelemetryChip(text: String(format: "p10 %.1f / min %.1f", report.fpsP10, report.fpsMin))
+                            TelemetryChip(text: String(format: "%.1f frame / %.1f GPU / %.1f gap ms", report.frameMsMedian, report.gpuMsMedian, report.cpuGapMsMedian))
+                        }
+                        HStack(spacing: 8) {
+                            TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
+                            if report.telemetry.peakProcessTreeBytes > 0 {
+                                let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+                                TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                            }
+                            TelemetryChip(text: "Thermal \(report.telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel)))", icon: "thermometer.medium")
+                            TelemetryChip(text: "GPU errors: \(report.gpuErrorsMax)", tint: report.gpuErrorsMax == 0 ? ibad : .red)
+                        }
+                        Text(report.hardware.oneLine)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        HStack(spacing: 10) {
+                            if let url = report.submitURL() {
+                                Button {
+                                    s.markMetalWatchSubmitted(for: report)
+                                    NSWorkspace.shared.open(url)
+                                } label: {
+                                    Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                }.buttonStyle(.borderedProminent)
+                            }
+                            Button(copiedReport ? "Copied" : "Copy Text Report") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(report.markdown, forType: .string)
+                                copiedReport = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                            }.buttonStyle(.bordered)
+                            Button("Save .txt…") {
+                                saveReportText(report.markdown)
+                            }.buttonStyle(.bordered)
+                        }
+                        DisclosureGroup("Preview text report", isExpanded: $showReportPreview) {
+                            Text(report.markdown)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 6)
+                        }
+                    }
+                case .insufficientData(let count):
+                    Panel {
+                        Label("Not enough gameplay windows for a MetalWatch report", systemImage: "info.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(spiceGlow)
+                        Text("Captured \(count) gameplay 5s window\(count == 1 ? "" : "s"). Play in-world for at least ~30 seconds (normal play or Benchmark FG Off) to generate a text-only MetalWatch report.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             Panel {
                 HStack {
                     Text(s.status).font(.title3.bold())
@@ -581,11 +1389,31 @@ struct Launcher: View {
         let known = Set(Self.switches).union(s.settings.extra.keys).subtracting(managed)
         let filtered = known.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.sorted()
         let custom = search.uppercased()
+        let displayFixes = advancedDisplayFixes.filter { $0.id != "HAYT_APP" || s.activeTranslator != "mast" }
         return Group {
-            heading("Optional & experimental switches")
-            Text("Proven stability, visual, and GPU optimizations are enabled automatically for your Mac. Only change the switches below if you want to opt into an experimental feature or override an automatic memory policy.")
+            Text("Proven stability, visual, and GPU optimizations are enabled automatically for your Mac. Only change the switches below if you are troubleshooting, opting into an experimental feature, or overriding an automatic memory policy.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            options(advancedExperimental)
+            Panel {
+                Toggle(isOn: $s.settings.allowOverMemoryLaunch) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 7) {
+                            Text("Allow launches over memory limit")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            TelemetryChip(text: "Unsafe", icon: "exclamationmark.triangle.fill", tint: coralAlert)
+                        }
+                        Text("Unlocks Play for configurations estimated to exceed your Mac’s GPU memory limit. Expect heavy swap, GPU errors, or crashes; intended for testing only.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+            }
+            OptionSection(s: s, title: "Display & compatibility", list: displayFixes)
+            OptionSection(s: s, title: "Memory & power overrides", list: advancedMemoryOptions)
+            OptionSection(s: s, title: "Optional & experimental switches", list: advancedExperimental)
+            OptionSection(s: s, title: "Diagnostics", list: advancedDiagnostics)
             if s.settings.hardwareRays {
                 Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(ibad)
             }
@@ -633,20 +1461,205 @@ struct Launcher: View {
             Panel { Text(shaderAdvice).lineSpacing(3).fixedSize(horizontal: false, vertical: true) }
             heading("Troubleshooting")
             Panel {
-                Text("Check System for missing components. For a persistent black window, try disabling Retina resolution under Graphics. Keep a session log on Play to investigate crashes.")
+                Text("Check System for missing components. For a persistent black window, try disabling Retina resolution under Advanced. Keep a session log on Play to investigate crashes.")
                 HStack {
                     Button("Mac guide") { openFile("docs/macos.md") }
                     Button("Tuning guide") { openFile("docs/tuning.md") }
-                    Button("View session") { page = .session }
+                    Button("View session") { navigate(to: .session) }
                 }
             }
-            heading("Issues & Feedback")
+            heading("Community & Feedback")
             Panel {
-                Text("Report bugs, check known issues, or follow development on GitHub or the Radicle mirror.")
+                Text("Join the Hayt community on Fluxer, report bugs, or follow development on GitHub and the Radicle mirror.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 14) {
+                    Link("Join Fluxer community ↗", destination: Self.fluxerURL)
                     Link("Report an issue on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!)
                     Link("Browse mirror on Radicle ↗", destination: Self.radicleURL)
+                }
+            }
+        }
+    }
+}
+
+private struct MemoryCrashBanner: View {
+    let estimate: EffectiveConfig.MemoryEstimate
+    let snapshot: HostMemorySnapshot
+    let warning: MemoryHeadroomWarning?
+    let isHardBlocked: Bool
+    let onSwitchProfile: (String) -> Void
+    let onOpenAdvanced: () -> Void
+
+    var body: some View {
+        let isCritical = estimate.isExceeds || warning?.severity == .critical
+        let tint: Color = isCritical ? coralAlert : spice
+        let headline: String = {
+            if isHardBlocked {
+                return String(
+                    format: "Play disabled — estimated memory exceeds your %.1f GB GPU limit by +%.1f GB and is likely to crash.",
+                    estimate.effectiveBudgetGB, max(0.1, estimate.overflowGB)
+                )
+            }
+            if estimate.isExceeds {
+                return String(
+                    format: "Likely to crash on this Mac: estimated memory exceeds your %.1f GB GPU limit by +%.1f GB.",
+                    estimate.effectiveBudgetGB, max(0.1, estimate.overflowGB)
+                )
+            }
+            if estimate.isRisky {
+                return String(
+                    format: "May stutter heavily or crash at peak: reaches +%.1f GB over your %.1f GB GPU limit.",
+                    max(0.1, estimate.overflowGB), estimate.effectiveBudgetGB
+                )
+            }
+            if snapshot.physicalBytes > 0 && snapshot.usedBytes > 0 {
+                return String(
+                    format: "Likely to crash: open apps leave ~%.1f GB free for a ~%.1f–%.1f GB configuration.",
+                    snapshot.availableGB, estimate.lowGB, estimate.highGB
+                )
+            }
+            return "Likely to crash: macOS reports critical memory pressure right now."
+        }()
+
+        HStack(spacing: 10) {
+            Image(systemName: isCritical ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(tint)
+            Text(headline)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if isHardBlocked {
+                Button("Unlock in Advanced…") {
+                    onOpenAdvanced()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .foregroundStyle(.white.opacity(0.84))
+                .fixedSize()
+            }
+            if let fallbackID = warning?.fallbackProfileID,
+               let fallbackTitle = warning?.fallbackButtonTitle {
+                Button(fallbackTitle) {
+                    onSwitchProfile(fallbackID)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.16))
+        .overlay(alignment: .top) {
+            Rectangle().fill(tint.opacity(0.42)).frame(height: 1)
+        }
+    }
+}
+
+private struct PrewarmStatusCard: View {
+    @ObservedObject var s: Session
+
+    var body: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 10) {
+                switch s.prewarmState {
+                case .checking:
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking shader cache for this profile…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                case .coldPending(let secs):
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(spiceGlow)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Shader cache needs preparation")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text("Starting automatically in \(secs)s so your game doesn’t stall in-world.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Prepare now") {
+                            s.startBackgroundPrewarm(fullSpeed: true)
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                    }
+                case .warming(let prog):
+                    HStack(spacing: 10) {
+                        Image(systemName: "cpu")
+                            .foregroundStyle(spiceGlow)
+                        Text(prog?.stageTitle ?? "Preparing \(s.prewarmModeLabel)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        if let p = prog, p.total > 0 {
+                            Text("\(p.pct)%")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(spiceGlow)
+                        }
+                        Button("Cancel") {
+                            s.cancelBackgroundPrewarm(resetToIdle: true)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    if let frac = prog?.fraction {
+                        ProgressView(value: frac)
+                            .tint(spice)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(spice)
+                    }
+                    Text(prog?.detailLine ?? "Scanning shader pack…")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if s.launchAfterPrewarm {
+                        HStack(spacing: 10) {
+                            Image(systemName: "hourglass")
+                                .foregroundStyle(spiceGlow)
+                            Text("Will launch automatically once shader prep finishes.")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(spiceGlow)
+                            Spacer()
+                            Button("Cancel launch") {
+                                s.cancelLaunchAfterPrewarm()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                        .padding(10)
+                        .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(spice.opacity(0.28), lineWidth: 1))
+                    }
+                case .failed(let message):
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Shader preparation failed")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Retry") {
+                            s.startBackgroundPrewarm(fullSpeed: true)
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                    }
+                case .warm, .idle:
+                    EmptyView()
                 }
             }
         }

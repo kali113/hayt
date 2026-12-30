@@ -43,11 +43,23 @@ struct Controls: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button("Reset keys…") { confirmReset = true }
-                            .confirmationDialog("Reset all keyboard and mouse keys to the defaults?", isPresented: $confirmReset) {
-                                Button("Reset keys", role: .destructive) { resetKeys() }
-                            } message: {
-                                Text("Your own keys stay in controls.ini as comments. Mouse speed, other options and controller buttons are kept. Restart the game to use them.")
+                            .disabled(confirmReset)
+                    }
+                    if confirmReset {
+                        InlineBanner(
+                            title: "Reset all keyboard and mouse keys to the defaults?",
+                            message: "Your own keys stay in controls.ini as comments. Mouse speed, other options and controller buttons are kept. Restart the game to use them.",
+                            icon: "arrow.counterclockwise.circle.fill",
+                            tint: coralAlert
+                        ) {
+                            Button("Reset keys") {
+                                confirmReset = false
+                                resetKeys()
                             }
+                            .buttonStyle(DestructiveCapsule())
+                            Button("Cancel") { confirmReset = false }
+                                .buttonStyle(SecondaryCapsule())
+                        }
                     }
                 }
                 if !resetError.isEmpty { Text(resetError).foregroundStyle(.orange) }

@@ -413,14 +413,18 @@ fn wake() {
     }
 }
 
-/// The mode `HAYT_DISPLAY_MODE` asks for (windowed if unset).
+/// The mode `HAYT_DISPLAY_MODE` asks for (native full screen if unset or invalid).
 pub fn launch_mode() -> Mode {
-    match std::env::var("HAYT_DISPLAY_MODE") {
-        Ok(v) if !v.trim().is_empty() => Mode::parse(&v).unwrap_or_else(|| {
-            tracing::warn!(value = %v, "HAYT_DISPLAY_MODE: not windowed, borderless or native; windowed");
-            Mode::Windowed
+    launch_mode_from(std::env::var("HAYT_DISPLAY_MODE").ok().as_deref())
+}
+
+fn launch_mode_from(raw: Option<&str>) -> Mode {
+    match raw {
+        Some(v) if !v.trim().is_empty() => Mode::parse(v).unwrap_or_else(|| {
+            tracing::warn!(value = %v, "HAYT_DISPLAY_MODE: not windowed, borderless or native; native");
+            Mode::Native
         }),
-        _ => Mode::Windowed,
+        _ => Mode::Native,
     }
 }
 
@@ -437,6 +441,18 @@ mod tests {
 
     const KNOWN: Host = Host { known: true, native: false, busy: false, capable: true };
     const NATIVE: Host = Host { native: true, ..KNOWN };
+
+    #[test]
+    fn launch_mode_defaults_to_native_and_honors_explicit_values() {
+        assert_eq!(Mode::default(), Mode::Windowed);
+        assert_eq!(launch_mode_from(None), Mode::Native);
+        assert_eq!(launch_mode_from(Some("")), Mode::Native);
+        assert_eq!(launch_mode_from(Some("   ")), Mode::Native);
+        assert_eq!(launch_mode_from(Some("invalid")), Mode::Native);
+        assert_eq!(launch_mode_from(Some("windowed")), Mode::Windowed);
+        assert_eq!(launch_mode_from(Some("borderless")), Mode::Borderless);
+        assert_eq!(launch_mode_from(Some("native")), Mode::Native);
+    }
 
     #[test]
     fn parses_values_and_settings_numbers() {

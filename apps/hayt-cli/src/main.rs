@@ -11,8 +11,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -47,7 +52,7 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation toggle: on or off.
+        /// Frame generation mode: on (metalfx), redstone, or off.
         #[arg(long)]
         fg: Option<String>,
         /// HDR10 toggle: on or off.
@@ -74,6 +79,15 @@ enum TopCommand {
         /// Skip automatic Cargo runtime and Metal bridge rebuilds.
         #[arg(long)]
         no_build: bool,
+        /// Skip automatic offline shader prewarm before launch (sets HAYT_PREWARM=0).
+        #[arg(long)]
+        no_prewarm: bool,
+        /// Launch in pure native FPS benchmark mode (FG off, stats enabled, 100 ms hitch threshold).
+        #[arg(long)]
+        benchmark: bool,
+        /// Skip rolling session log capture and post-session MetalWatch summary.
+        #[arg(long)]
+        no_report: bool,
         /// Optional log file path for session output.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -125,9 +139,28 @@ enum TopCommand {
         /// Declarative profile name under profiles/*.toml.
         #[arg(long, default_value = "default")]
         profile: String,
-        /// Prewarm mode (`only`, `recent`, `pipelines`, `all`).
+        /// Prewarm mode (`auto`, `only`, `recent`, `pipelines`, `all`).
         #[arg(long, default_value = "pipelines")]
         mode: String,
+        /// Check whether the cache is already warm without opening Metal or building.
+        /// Prints JSON on stdout and exits 0 if warm or 3 if cold.
+        #[arg(long)]
+        check: bool,
+        /// Worker thread count forwarded to `hayt-rt translate --jobs`.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Runtime / translator: crossarch, fex, or mast.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Simulate a host (e.g. gpu=apple10,ram=16,runtime=mast).
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit KEY=VAL environment overrides (repeatable).
+        #[arg(long = "set", value_name = "KEY=VAL")]
+        overrides: Vec<String>,
+        /// Skip automatic Cargo runtime and Metal bridge rebuilds.
+        #[arg(long)]
+        no_build: bool,
         /// Rebuild existing cached entries.
         #[arg(long)]
         force: bool,
@@ -135,6 +168,15 @@ enum TopCommand {
         #[arg(long)]
         compute_only: bool,
         /// Print the resolved prewarm plan without executing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Install or upgrade a local component (`fsr4`, `redstone`, or `mast`).
+    Install {
+        /// Component to install or upgrade: `fsr4`, `redstone`, or `mast`.
+        component: String,
+        /// Print the installer script path without executing it.
         #[arg(long)]
         dry_run: bool,
     },
@@ -148,7 +190,7 @@ enum TopCommand {
 
     /// Clean-room standardized benchmarking, visual A/B, and temporal flicker checks.
     Bench {
-        /// Subcommand: run, ab, score, compare, flicker.
+        /// Subcommand: run, ab, score, report, compare, flicker.
         subcommand: String,
         /// Arguments forwarded directly to tools/bench/<subcommand>.py.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -327,6 +369,121 @@ fn find_arm64ec_sdk(repo_root: &Path) -> Option<PathBuf> {
         .find(|p| p.join("crt/lib/arm64ec/msvcrt.lib").is_file())
 }
 
+const RECOMMENDED_MAST_VERSION: &str = "1.0.40";
+
+fn recommended_mast_version(repo_root: &Path) -> String {
+    let script = repo_root.join("tools/macos/install-mast.sh");
+    if let Ok(text) = std::fs::read_to_string(&script) {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if let Some(rest) = line.strip_prefix("MAST_VERSION=") {
+                let cleaned = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if parse_numeric_version(cleaned).is_some() {
+                    return cleaned.to_owned();
+                }
+            }
+        }
+    }
+    RECOMMENDED_MAST_VERSION.to_owned()
+}
+
+fn parse_numeric_version(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    let Some(cand) = parse_numeric_version(candidate) else {
+        return false;
+    };
+    let Some(curr) = parse_numeric_version(current) else {
+        return true;
+    };
+    let max_len = cand.len().max(curr.len());
+    for i in 0..max_len {
+        let a = cand.get(i).copied().unwrap_or(0);
+        let b = curr.get(i).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+fn plist_short_version(plist: &Path) -> Option<String> {
+    if !plist.is_file() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(plist)
+            .output()
+            && out.status.success()
+        {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    let text = std::fs::read_to_string(plist).ok()?;
+    let key_idx = text.find("<key>CFBundleShortVersionString</key>")?;
+    let rest = &text[key_idx + "<key>CFBundleShortVersionString</key>".len()..];
+    let s_idx = rest.find("<string>")?;
+    let after = &rest[s_idx + "<string>".len()..];
+    let e_idx = after.find("</string>")?;
+    let v = after[..e_idx].trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+fn mast_version_for_framework(fw: &Path) -> Option<String> {
+    for anc in fw.ancestors() {
+        if anc.extension().and_then(|e| e.to_str()) == Some("app")
+            && let Some(v) = plist_short_version(&anc.join("Contents/Info.plist"))
+        {
+            return Some(v);
+        }
+    }
+    plist_short_version(&fw.join("Resources/Info.plist"))
+        .or_else(|| plist_short_version(&fw.join("Versions/Current/Resources/Info.plist")))
+}
+
+fn select_newest_mast_framework(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, Option<String>)> = None;
+    for cand in candidates {
+        if !mast_cli_bin(cand).is_file() {
+            continue;
+        }
+        let ver = mast_version_for_framework(cand);
+        match &best {
+            None => best = Some((cand.clone(), ver)),
+            Some((_, best_ver)) => {
+                let newer = match (ver.as_deref(), best_ver.as_deref()) {
+                    (Some(v), Some(b)) => version_is_newer(v, b),
+                    (Some(v), None) => parse_numeric_version(v).is_some(),
+                    _ => false,
+                };
+                if newer {
+                    best = Some((cand.clone(), ver));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
 fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("HAYT_MAST_DIR")
         && !explicit.trim().is_empty()
@@ -344,14 +501,20 @@ fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
             return Some(nested_fw);
         }
     }
+    let local = repo_root.join("target/mast/mast.framework");
+    if mast_cli_bin(&local).is_file() {
+        return Some(local);
+    }
     let home = std::env::var("HOME").unwrap_or_default();
-    let candidates = [
-        repo_root.join("target/mast/mast.framework"),
+    let app_candidates = [
         PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
         PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"),
-        PathBuf::from("/Library/Frameworks/mast.framework"),
     ];
-    candidates.into_iter().find(|p| mast_cli_bin(p).is_file())
+    if let Some(best) = select_newest_mast_framework(&app_candidates) {
+        return Some(best);
+    }
+    let sys_fw = PathBuf::from("/Library/Frameworks/mast.framework");
+    mast_cli_bin(&sys_fw).is_file().then_some(sys_fw)
 }
 
 fn mast_cli_bin(fw: &Path) -> PathBuf {
@@ -370,6 +533,25 @@ fn mast_allows_external_bridges(repo_root: &Path, mast_fw: &Path) -> bool {
     hayt_core::run_config::mast_framework_allows_external_bridges(mast_fw)
 }
 
+/// Fail-open version check for stock `Mast.app` installs: returns `Some(installed_ver)`
+/// only when a non-custom, non-local Mast framework has a strictly numeric version
+/// older than `RECOMMENDED_MAST_VERSION`.
+fn stock_mast_upgrade_needed(repo_root: &Path, mast_fw: &Path) -> Option<String> {
+    if std::env::var("HAYT_MAST_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    if mast_fw.starts_with(repo_root.join("target/mast")) {
+        return None;
+    }
+    let ver = mast_version_for_framework(mast_fw)?;
+    parse_numeric_version(&ver)?;
+    let wanted = recommended_mast_version(repo_root);
+    version_is_newer(&wanted, &ver).then_some(ver)
+}
+
 fn default_host_cache_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("hayt").join("cache"));
@@ -379,17 +561,255 @@ fn default_host_cache_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".cache").join("hayt").join("cache"))
 }
 
-fn find_mast_container_dir(mast_fw: &Path) -> Option<PathBuf> {
+fn last_session_log_path_from<F>(get_env: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(xdg) = get_env("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("hayt").join("last-session.log"));
+    }
+    get_env("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache").join("hayt").join("last-session.log"))
+}
+
+fn default_last_session_log_path() -> Option<PathBuf> {
+    last_session_log_path_from(|k| std::env::var_os(k))
+}
+
+fn run_child_with_session_log(
+    cmd: &mut Command,
+    manifest_line: &str,
+    explicit_log: Option<&Path>,
+    capture_rolling: bool,
+    context_label: &str,
+) -> Result<(std::process::ExitStatus, Option<(PathBuf, bool)>)> {
+    if let Some(log_path) = explicit_log {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(log_path)?;
+        let _ = writeln!(file, "{manifest_line}");
+        let _ = file.flush();
+        let err_file = file.try_clone()?;
+        cmd.stdout(file).stderr(err_file);
+        let status = cmd.status().with_context(|| context_label.to_owned())?;
+        return Ok((status, Some((log_path.to_path_buf(), true))));
+    }
+
+    if capture_rolling
+        && let Some(rolling_path) = default_last_session_log_path()
+        && let Ok(()) = rolling_path
+            .parent()
+            .map(std::fs::create_dir_all)
+            .transpose()
+            .map(|_| ())
+        && let Ok(mut file) = std::fs::File::create(&rolling_path)
+    {
+        let _ = writeln!(file, "{manifest_line}");
+        let _ = file.flush();
+        let shared = Arc::new(Mutex::new(file));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().with_context(|| context_label.to_owned())?;
+
+        let out_done = Arc::new(AtomicBool::new(false));
+        let err_done = Arc::new(AtomicBool::new(false));
+
+        if let Some(mut child_out) = child.stdout.take() {
+            let shared_out = Arc::clone(&shared);
+            let done = Arc::clone(&out_done);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut stdout = std::io::stdout();
+                while let Ok(n) = child_out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stdout.write_all(&buf[..n]);
+                    let _ = stdout.flush();
+                    if let Ok(mut f) = shared_out.lock() {
+                        let _ = f.write_all(&buf[..n]);
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+        } else {
+            out_done.store(true, Ordering::Release);
+        }
+
+        if let Some(mut child_err) = child.stderr.take() {
+            let shared_err = Arc::clone(&shared);
+            let done = Arc::clone(&err_done);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut stderr = std::io::stderr();
+                while let Ok(n) = child_err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stderr.write_all(&buf[..n]);
+                    let _ = stderr.flush();
+                    if let Ok(mut f) = shared_err.lock() {
+                        let _ = f.write_all(&buf[..n]);
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+        } else {
+            err_done.store(true, Ordering::Release);
+        }
+
+        let status = child.wait().with_context(|| context_label.to_owned())?;
+        // Drain final buffered bytes briefly without blocking on lingering background wineserver.
+        for _ in 0..15 {
+            if out_done.load(Ordering::Acquire) && err_done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Ok(mut f) = shared.lock() {
+            let _ = f.flush();
+        }
+        return Ok((status, Some((rolling_path, false))));
+    }
+
+    let status = cmd.status().with_context(|| context_label.to_owned())?;
+    Ok((status, None))
+}
+
+fn print_metalwatch_summary(repo_root: &Path, log_path: &Path, explicit_log: bool) {
+    let script = repo_root.join("tools/bench/report_bench.py");
+    if !script.is_file() || !log_path.is_file() {
+        return;
+    }
+    let python = resolve_bench_python(
+        std::env::var("HAYT_BENCH_PYTHON").ok().as_deref(),
+        |p| Path::new(p).is_file(),
+    );
+    let cmd_hint = if explicit_log {
+        format!("hayt bench report \"{}\"", log_path.display())
+    } else {
+        "hayt bench report".to_owned()
+    };
+    let Ok(out) = Command::new(python)
+        .arg(&script)
+        .arg(log_path)
+        .arg("--repo")
+        .arg(repo_root)
+        .arg("--summary-only")
+        .arg("--cmd-hint")
+        .arg(&cmd_hint)
+        .output()
+    else {
+        return;
+    };
+    if out.status.success() && !out.stdout.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+fn parse_mast_inspect_container_id(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("container") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let candidate = rest.trim();
+        if (16..=64).contains(&candidate.len())
+            && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn bootstrap_mast_container(mast_bin: &Path, rt_exe: &Path) {
+    let Ok(mut child) = Command::new(mast_bin)
+        .arg("run")
+        .arg(rt_exe)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn find_mast_container_dir(
+    mast_fw: &Path,
+    rt_exe: Option<&Path>,
+    allow_bootstrap: bool,
+) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
+    find_mast_container_dir_in(mast_fw, rt_exe, allow_bootstrap, &containers_root)
+}
+
+fn find_mast_container_dir_in(
+    mast_fw: &Path,
+    rt_exe: Option<&Path>,
+    allow_bootstrap: bool,
+    containers_root: &Path,
+) -> Option<PathBuf> {
     let mast_bin = mast_cli_bin(mast_fw);
     if !mast_bin.is_file() {
         return None;
+    }
+    if let Some(exe) = rt_exe.filter(|p| p.is_file()) {
+        let inspect = |bin: &Path, target: &Path| {
+            Command::new(bin)
+                .arg("inspect")
+                .arg(target)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
+        };
+        if let Some(mut cid) = inspect(&mast_bin, exe) {
+            if cid.is_none() && allow_bootstrap {
+                bootstrap_mast_container(&mast_bin, exe);
+                cid = inspect(&mast_bin, exe).flatten();
+            }
+            if let Some(cid) = cid {
+                if let Ok(out) = Command::new(&mast_bin)
+                    .args(["containers", "path", &cid])
+                    .output()
+                    && out.status.success()
+                {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if path.starts_with('/') {
+                        return Some(PathBuf::from(path));
+                    }
+                }
+                return Some(containers_root.join(cid));
+            }
+            // `mast inspect` succeeded and confirmed this executable has no container yet;
+            // do not fall back to `mast containers` and grab an unrelated hayt-rt.exe container.
+            return None;
+        }
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         if line.contains("hayt-rt.exe")
@@ -662,6 +1082,8 @@ fn runtime_needs_rebuild(repo_root: &Path, bin_path: &Path) -> bool {
 
 fn parse_run_prewarm_action(raw: &str) -> Option<(&'static str, bool)> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(("auto", false)),
+        "0" | "off" | "false" | "no" | "skip" => None,
         "only" => Some(("only", true)),
         "1" => Some(("only", false)),
         "full" | "pipelines" | "all" => Some(("pipelines", false)),
@@ -676,9 +1098,11 @@ fn run_native_prewarm(
     resolved: &ResolvedConfig,
     exe: &Path,
     mode: &str,
+    jobs: Option<usize>,
     force: bool,
     compute_only: bool,
     no_build: bool,
+    check: bool,
     dry_run: bool,
 ) -> Result<ExitCode> {
     let target = if exe.is_file()
@@ -709,6 +1133,40 @@ fn run_native_prewarm(
         );
         return Ok(ExitCode::SUCCESS);
     }
+    if check {
+        if !host_rt.is_file() {
+            println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"runtime-not-built\",\"has_early_pipelines\":false}}");
+            return Ok(ExitCode::from(3));
+        }
+        let mut cmd = Command::new(&host_rt);
+        cmd.arg("translate")
+            .arg("--cache")
+            .arg("--check")
+            .arg(&target)
+            .current_dir(repo_root)
+            .env("HAYT_HOST_CAPS", resolved.host.to_spec())
+            .envs(resolved.env_map())
+            .env("HAYT_PREWARM", "auto");
+        if resolved.get("HAYT_CACHE_DIR").is_empty()
+            && resolved.host.runtime == WineRuntime::Arm64Mast
+        {
+            if let Some(mc) = default_host_cache_dir() {
+                cmd.env("HAYT_METAL_CACHE", &mc);
+            }
+            let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+            let Some(fw) = find_mast_framework(repo_root) else {
+                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-not-found\",\"has_early_pipelines\":false}}");
+                return Ok(ExitCode::from(3));
+            };
+            let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), false) else {
+                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-cache-not-initialized\",\"has_early_pipelines\":false}}");
+                return Ok(ExitCode::from(3));
+            };
+            cmd.env("HAYT_CACHE_DIR", container.join("hayt/cache"));
+        }
+        let status = cmd.status().context("checking native shader cache warmness")?;
+        return Ok(ExitCode::from(status.code().unwrap_or(3) as u8));
+    }
     if !no_build {
         ensure_metal_bridge(repo_root, &bridge_dir, is_fsr4, false)?;
         ensure_host_runtime(repo_root, &host_rt)?;
@@ -718,10 +1176,17 @@ fn run_native_prewarm(
             host_rt.display()
         );
     }
+    let effective_jobs = jobs.or_else(|| {
+        let raw = resolved.get("HAYT_PREWARM_JOBS").trim();
+        raw.parse::<usize>().ok().filter(|&n| n > 0)
+    });
     let mut cmd = Command::new(&host_rt);
     cmd.arg("translate").arg("--cache");
-    if mode != "only" {
+    if matches!(mode, "pipelines" | "full" | "all" | "recent") {
         cmd.arg("--pipelines");
+    }
+    if let Some(n) = effective_jobs.filter(|&n| n > 0) {
+        cmd.arg("--jobs").arg(n.to_string());
     }
     cmd.arg(&target)
         .current_dir(repo_root)
@@ -748,12 +1213,25 @@ fn run_native_prewarm(
             let _ = std::fs::create_dir_all(&mc);
             cmd.env("HAYT_METAL_CACHE", &mc);
         }
-        if let Some(fw) = find_mast_framework(repo_root)
-            && let Some(container) = find_mast_container_dir(&fw)
-        {
-            let mast_cache = container.join("hayt/cache");
-            let _ = std::fs::create_dir_all(&mast_cache);
-            cmd.env("HAYT_CACHE_DIR", &mast_cache);
+        let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+        if let Some(fw) = find_mast_framework(repo_root) {
+            if !no_build && !rt_exe.is_file() {
+                ensure_x86_64_runtime(repo_root, &rt_exe)?;
+            }
+            if let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), true) {
+                let mast_cache = container.join("hayt/cache");
+                let _ = std::fs::create_dir_all(&mast_cache);
+                eprintln!(
+                    "hayt: prewarming Mast shader cache -> {}",
+                    mast_cache.display()
+                );
+                cmd.env("HAYT_CACHE_DIR", &mast_cache);
+            } else {
+                eprintln!(
+                    "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
+                    rt_exe.display()
+                );
+            }
         }
     }
     let status = cmd.status().context("running native offline prewarm")?;
@@ -844,17 +1322,13 @@ fn mast_guest_env(
 
     let needs_win_path = |key: &str, m: &BTreeMap<String, String>| {
         m.get(key)
-            .map(|v| v.trim().is_empty() || v.trim().starts_with('/'))
+            .map(|v| {
+                let t = v.trim();
+                t.is_empty() || t.starts_with('/') || t.starts_with("Z:") || t.starts_with("z:")
+            })
             .unwrap_or(true)
     };
-    let game_dir_needs_mast_root = env
-        .get("HAYT_GAME_DIR")
-        .map(|v| {
-            let t = v.trim();
-            t.is_empty() || t.starts_with('/') || t.starts_with("Z:") || t.starts_with("z:")
-        })
-        .unwrap_or(true);
-    if game_dir_needs_mast_root {
+    if needs_win_path("HAYT_GAME_DIR", &env) {
         env.insert("HAYT_GAME_DIR".to_owned(), r"E:\".to_owned());
     }
     if needs_win_path("HAYT_CACHE_DIR", &env) {
@@ -1064,6 +1538,47 @@ fn bridge_needs_rebuild(repo_root: &Path, bridge_dir: &Path, require_wine_dll: b
     false
 }
 
+fn resolve_fsr4_root(
+    repo_root: &Path,
+    bridge_dir: &Path,
+    resolved: Option<&ResolvedConfig>,
+) -> Option<PathBuf> {
+    if let Some(cfg) = resolved {
+        let raw = cfg.get("HAYT_FSR4_ROOT").trim();
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    if let Ok(raw) = std::env::var("HAYT_FSR4_ROOT")
+        && !raw.trim().is_empty()
+    {
+        return Some(PathBuf::from(raw.trim()));
+    }
+    for note in [
+        bridge_dir.join("fsr4-root"),
+        repo_root.join("target/metal-arm64-fsr4/fsr4-root"),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(&note)
+            && let Some(line) = text.lines().next()
+        {
+            let trimmed = line.trim();
+            if trimmed.starts_with('/') {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if v53.is_dir() {
+            return Some(v53);
+        }
+    }
+    None
+}
+
 fn ensure_metal_bridge(
     repo_root: &Path,
     bridge_dir: &Path,
@@ -1090,6 +1605,9 @@ fn ensure_metal_bridge(
         .current_dir(repo_root);
     if is_fsr4 {
         cmd.env("HAYT_BUILD_FSR4", "1");
+        if let Some(fsr_root) = resolve_fsr4_root(repo_root, bridge_dir, None) {
+            cmd.env("HAYT_FSR4_ROOT", &fsr_root);
+        }
     }
     let status = cmd.status().context("building ARM64 Metal bridge")?;
     if !status.success() {
@@ -1184,6 +1702,120 @@ fn arm64_wine_runtime_env(
     ]
 }
 
+fn collect_recent_mast_crash_logs(
+    container: &Path,
+    started_at: std::time::SystemTime,
+) -> Vec<(String, PathBuf)> {
+    let cutoff = started_at
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(started_at);
+    let saves_dir = container.join("hayt/saves");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&saves_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let log = path.join("crashes.log");
+        let Ok(meta) = std::fs::metadata(&log) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= cutoff {
+            let title_id = entry.file_name().to_string_lossy().into_owned();
+            out.push((title_id, log));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn report_mast_crash_logs(
+    container: &Path,
+    saves_root: Option<&Path>,
+    started_at: std::time::SystemTime,
+    log_path: Option<&Path>,
+) {
+    for (title_id, container_log) in collect_recent_mast_crash_logs(container, started_at) {
+        let synced_log = saves_root
+            .map(|root| root.join(&title_id).join("crashes.log"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| container_log.clone());
+        let mut summary = format!(
+            "hayt: guest crash log ({title_id}): {}\n",
+            synced_log.display()
+        );
+        if let Ok(text) = std::fs::read_to_string(&container_log) {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let start = lines.len().saturating_sub(25);
+            for line in &lines[start..] {
+                summary.push_str("  ");
+                summary.push_str(line);
+                summary.push('\n');
+            }
+        }
+        eprint!("{summary}");
+        if let Some(path) = log_path {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+                let _ = file.write_all(summary.as_bytes());
+            }
+        }
+    }
+}
+
+fn sync_mast_saves(
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    container: &Path,
+    action: &str,
+) -> Option<PathBuf> {
+    if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
+        return None;
+    }
+    let script = repo_root.join("tools/macos/saves-folder.sh");
+    if !script.is_file() {
+        return None;
+    }
+    let mast_saves = container.join("hayt/saves");
+    match Command::new("sh")
+        .arg(&script)
+        .arg(action)
+        .arg(&mast_saves)
+        .current_dir(repo_root)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path))
+            }
+        }
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            eprintln!(
+                "hayt: warning: saves-folder.sh {action} failed ({}): {msg}",
+                out.status
+            );
+            None
+        }
+        Err(err) => {
+            eprintln!("hayt: warning: could not run saves-folder.sh {action}: {err}");
+            None
+        }
+    }
+}
+
 fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> Option<PathBuf> {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
         return None;
@@ -1225,20 +1857,33 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     let mast_external_bridges_ok = mast
         .as_deref()
         .is_some_and(|fw| mast_allows_external_bridges(repo_root, fw));
+    let mast_version = mast.as_deref().and_then(mast_version_for_framework);
+    let mast_needs_upgrade = mast
+        .as_deref()
+        .and_then(|fw| stock_mast_upgrade_needed(repo_root, fw))
+        .is_some();
     let low_power = low_power_mode_on();
     let chromium = detect_chromium_gpu_helpers();
 
     if as_json {
+        let mast_ver_json = match &mast_version {
+            Some(v) => format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+            None => "null".to_owned(),
+        };
         println!(
-            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
+            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"mast_version\": {},\n  \"mast_needs_upgrade\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"redstone_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
             host.summary(),
             host.gpu_family,
+            host.chip_tier.as_str(),
+            host.fanless,
             host.ram_gb,
             host.macos_major,
             host.runtime.as_str(),
             wine.is_some(),
             mast.is_some(),
             mast_external_bridges_ok,
+            mast_ver_json,
+            mast_needs_upgrade,
             sdk.is_some(),
             rt_exe.is_file(),
             x64_rt_exe.is_file(),
@@ -1248,6 +1893,7 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             mast_plug.is_file(),
             mast_native_plug.is_file(),
             host.fsr4_installed,
+            host.redstone_installed,
             low_power.map(|b| b.to_string()).unwrap_or_else(|| "null".to_owned()),
             chromium.len(),
         );
@@ -1282,6 +1928,19 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
                 "needs upstream disable-library-validation or local dev signing"
             }
         );
+        if let Some(ver) = &mast_version {
+            let wanted = recommended_mast_version(repo_root);
+            println!(
+                "  mast version:    {}",
+                if mast_needs_upgrade {
+                    format!(
+                        "{ver} (OUTDATED — run ./target/release/hayt install mast to upgrade to {wanted}+)"
+                    )
+                } else {
+                    format!("{ver} (ok)")
+                }
+            );
+        }
     }
     println!(
         "  arm64ec sdk:     {}",
@@ -1316,7 +1975,19 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     );
     println!(
         "  fsr4 runtime:    {}",
-        if host.fsr4_installed { "installed" } else { "not installed (optional)" }
+        if host.fsr4_installed {
+            "installed"
+        } else {
+            "not installed (run ./target/release/hayt install fsr4)"
+        }
+    );
+    println!(
+        "  redstone fg:     {}",
+        if host.redstone_installed {
+            "installed"
+        } else {
+            "not installed (run ./target/release/hayt install redstone)"
+        }
     );
     if let Some(lp) = low_power {
         println!(
@@ -1379,9 +2050,12 @@ fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<Exit
         "run" => "run_bench.py",
         "ab" => "ab_pr.py",
         "score" => "score_log.py",
+        "report" => "report_bench.py",
         "compare" => "compare_visuals.py",
         "flicker" => "check_burst_flicker.py",
-        other => bail!("unknown bench subcommand '{other}' (expected: run, ab, score, compare, flicker)"),
+        other => bail!(
+            "unknown bench subcommand '{other}' (expected: run, ab, score, report, compare, flicker)"
+        ),
     };
     let path = repo_root.join("tools/bench").join(script);
     if !path.is_file() {
@@ -1511,11 +2185,26 @@ fn main() -> Result<ExitCode> {
             strict,
             dry_run,
             no_build,
+            no_prewarm,
+            benchmark,
+            no_report,
             log,
             settings_ini,
             title_args,
         } => {
             let mut kv = parse_kv_overrides(&overrides)?;
+            if no_prewarm {
+                kv.insert("HAYT_PREWARM".to_owned(), "0".to_owned());
+            }
+            if benchmark {
+                if fg.is_none() && !kv.contains_key("HAYT_METALFX_FG") {
+                    kv.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
+                }
+                kv.entry("HAYT_METAL_STATS".to_owned())
+                    .or_insert_with(|| "1".to_owned());
+                kv.entry("HAYT_METAL_HITCH_MS".to_owned())
+                    .or_insert_with(|| "100".to_owned());
+            }
             if let Some(v) = output {
                 kv.insert("HAYT_OUTPUT".to_owned(), v);
             }
@@ -1530,7 +2219,13 @@ fn main() -> Result<ExitCode> {
                 kv.insert("HAYT_RAYS".to_owned(), norm.to_owned());
             }
             if let Some(v) = fg {
-                kv.insert("HAYT_METALFX_FG".to_owned(), parse_on_off("fg", &v)?.to_owned());
+                let norm = match v.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" | "no" => "0",
+                    "1" | "on" | "true" | "yes" | "metalfx" => "1",
+                    "redstone" => "redstone",
+                    other => bail!("invalid --fg '{other}' (expected on, metalfx, redstone, or off)"),
+                };
+                kv.insert("HAYT_METALFX_FG".to_owned(), norm.to_owned());
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -1548,22 +2243,46 @@ fn main() -> Result<ExitCode> {
                 &allow_vars,
                 true,
             )?;
-            println!("{}", resolved.manifest_line());
+            let manifest_line = resolved.manifest_line();
+            println!("{manifest_line}");
+            let report_enabled =
+                !no_report && std::env::var("HAYT_NO_REPORT").as_deref() != Ok("1");
+            let interactive_or_bench = benchmark || std::io::stdout().is_terminal();
+            let capture_rolling = report_enabled && interactive_or_bench;
             if strict && resolved.has_conflicts() {
                 for d in &resolved.diagnostics {
                     eprintln!("config {}: {}: {}", d.severity.as_str(), d.key, d.message);
                 }
                 return Ok(ExitCode::from(2));
             }
+            if !dry_run
+                && resolved.host.runtime == WineRuntime::Arm64Mast
+                && let Some(mast_fw) = find_mast_framework(&repo_root)
+                && let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
+                && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
+            {
+                let wanted = recommended_mast_version(&repo_root);
+                bail!(
+                    "installed Mast.app (v{old_ver}) is older than {wanted}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
+                );
+            }
             if let Some((pw_mode, exit_after)) = parse_run_prewarm_action(resolved.get("HAYT_PREWARM")) {
+                if !dry_run && pw_mode == "auto" {
+                    eprintln!(
+                        "hayt: checking shader cache for profile '{}' (pass --no-prewarm to skip)...",
+                        resolved.profile_name
+                    );
+                }
                 let code = run_native_prewarm(
                     &repo_root,
                     &resolved,
                     &exe,
                     pw_mode,
+                    None,
                     resolved.get_bool("HAYT_PREWARM_FORCE"),
                     resolved.get_bool("HAYT_PREBUILD_COMPUTE_ONLY"),
                     no_build,
+                    false,
                     dry_run,
                 )?;
                 if code != ExitCode::SUCCESS || exit_after {
@@ -1602,7 +2321,7 @@ fn main() -> Result<ExitCode> {
                         && !dry_run
                         && Path::new(raw.trim()).is_file()
                         && let Some(fw) = mast_fw.as_deref()
-                        && let Some(container) = find_mast_container_dir(fw)
+                        && let Some(container) = find_mast_container_dir(fw, Some(&rt_exe), false)
                     {
                         let hayt_dir = container.join("hayt");
                         if std::fs::create_dir_all(&hayt_dir).is_ok()
@@ -1671,6 +2390,28 @@ fn main() -> Result<ExitCode> {
                 let mast_fw = mast_fw.context(
                     "Mast framework not found; install with `brew install --cask metalsharp/tap/mast` or set HAYT_MAST_DIR",
                 )?;
+                if resolved.host.macos_major >= 26 {
+                    let mut missing = Vec::new();
+                    if !resolved.host.fsr4_installed {
+                        missing.push("fsr4");
+                    }
+                    if !resolved.host.redstone_installed {
+                        missing.push("redstone");
+                    }
+                    if !missing.is_empty() {
+                        let cmds = missing
+                            .iter()
+                            .map(|c| format!("./target/release/hayt install {c}"))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        let prefix = if resolved.host.gpu_family >= 9 {
+                            "strongly recommended upgrades available for this Mac"
+                        } else {
+                            "optional base upgrades available for this Mac"
+                        };
+                        eprintln!("hayt: tip: {prefix} ({cmds})");
+                    }
+                }
                 let mast_bin = mast_cli_bin(&mast_fw);
                 if !no_build {
                     ensure_metal_bridge(&repo_root, &bridge_dir, is_fsr4, false)?;
@@ -1681,6 +2422,10 @@ fn main() -> Result<ExitCode> {
                         "x86_64 runtime missing at {} (omit --no-build or run `cargo build --release --target x86_64-pc-windows-gnullvm -p hayt-runtime`)",
                         rt_exe.display()
                     );
+                }
+                let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
+                if let Some(container) = &mast_container {
+                    sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
                 }
                 let merged_bridges = stage_mast_bridge_folder(&bridge_dir, &mast_fw)?;
                 let args = mast_run_args(
@@ -1696,6 +2441,13 @@ fn main() -> Result<ExitCode> {
                     .envs(resolved.env_map())
                     .env("HAYT_MAST", "1")
                     .env("MAST_BRIDGE_FOLDER", &merged_bridges);
+                if is_fsr4
+                    && resolved.get("HAYT_FSR4_ROOT").trim().is_empty()
+                    && let Some(fsr_root) =
+                        resolve_fsr4_root(&repo_root, &bridge_dir, Some(&resolved))
+                {
+                    cmd.env("HAYT_FSR4_ROOT", &fsr_root);
+                }
                 if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
                     cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
                 }
@@ -1703,15 +2455,30 @@ fn main() -> Result<ExitCode> {
                     let _ = std::fs::create_dir_all(c);
                     cmd.env("HAYT_METAL_CACHE", c);
                 }
-                if let Some(log_path) = log {
-                    if let Some(parent) = log_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let file = std::fs::File::create(&log_path)?;
-                    let err_file = file.try_clone()?;
-                    cmd.stdout(file).stderr(err_file);
+                let mast_started_at = std::time::SystemTime::now();
+                let (status, captured) = run_child_with_session_log(
+                    &mut cmd,
+                    &manifest_line,
+                    log.as_deref(),
+                    capture_rolling,
+                    "launching Mast",
+                )?;
+                if let Some(container) = &mast_container {
+                    let saves_root =
+                        sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                    report_mast_crash_logs(
+                        container,
+                        saves_root.as_deref(),
+                        mast_started_at,
+                        log.as_deref(),
+                    );
                 }
-                let status = cmd.status().context("launching Mast")?;
+                if report_enabled
+                    && interactive_or_bench
+                    && let Some((captured_path, is_explicit)) = captured
+                {
+                    print_metalwatch_summary(&repo_root, &captured_path, is_explicit);
+                }
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
             let prefix = find_wine_prefix(&repo_root, resolved.host.runtime);
@@ -1799,6 +2566,12 @@ fn main() -> Result<ExitCode> {
                 )
                 .env("HAYT_HOST_CAPS", resolved.host.to_spec())
                 .envs(resolved.env_map());
+            if is_fsr4
+                && resolved.get("HAYT_FSR4_ROOT").trim().is_empty()
+                && let Some(fsr_root) = resolve_fsr4_root(&repo_root, &bridge_dir, Some(&resolved))
+            {
+                cmd.env("HAYT_FSR4_ROOT", &fsr_root);
+            }
             if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
                 cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
             }
@@ -1816,29 +2589,40 @@ fn main() -> Result<ExitCode> {
                     cmd.env("HAYT_CONTROLS_FILE", format!("{wine_saves}\\controls.ini"));
                 }
             }
-            if let Some(log_path) = log {
-                if let Some(parent) = log_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let file = std::fs::File::create(&log_path)?;
-                let err_file = file.try_clone()?;
-                cmd.stdout(file).stderr(err_file);
+            let (status, captured) = run_child_with_session_log(
+                &mut cmd,
+                &manifest_line,
+                log.as_deref(),
+                capture_rolling,
+                "launching ARM64 Wine",
+            )?;
+            if report_enabled
+                && interactive_or_bench
+                && let Some((captured_path, is_explicit)) = captured
+            {
+                print_metalwatch_summary(&repo_root, &captured_path, is_explicit);
             }
-            let status = cmd.status().context("launching ARM64 Wine")?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
         TopCommand::Prewarm {
             exe,
             profile,
             mode,
+            check,
+            jobs,
+            runtime,
+            host,
+            overrides,
+            no_build,
             force,
             compute_only,
             dry_run,
         } => {
-            if !matches!(mode.as_str(), "only" | "recent" | "pipelines" | "all") {
-                bail!("invalid --mode '{mode}' (expected only, recent, pipelines, or all)");
+            let mode = mode.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "auto" | "only" | "recent" | "pipelines" | "all") {
+                bail!("invalid --mode '{mode}' (expected auto, only, recent, pipelines, or all)");
             }
-            let mut kv = BTreeMap::new();
+            let mut kv = parse_kv_overrides(&overrides)?;
             kv.insert("HAYT_PREWARM".to_owned(), mode.clone());
             kv.insert("HAYT_PREWARM_WINDOW".to_owned(), "0".to_owned());
             if force {
@@ -1847,10 +2631,79 @@ fn main() -> Result<ExitCode> {
             if compute_only {
                 kv.insert("HAYT_PREBUILD_COMPUTE_ONLY".to_owned(), "1".to_owned());
             }
-            let resolved =
-                resolve_cli_config(&repo_root, &profile, None, None, kv, &[], true)?;
-            println!("{}", resolved.manifest_line());
-            run_native_prewarm(&repo_root, &resolved, &exe, &mode, force, compute_only, false, dry_run)
+            let host_override = match (host, runtime) {
+                (Some(mut h), Some(r)) => {
+                    h.push_str(&format!(",runtime={r}"));
+                    Some(h)
+                }
+                (Some(h), None) => Some(h),
+                (None, Some(r)) => Some(format!("runtime={r}")),
+                (None, None) => None,
+            };
+            let resolved = resolve_cli_config(
+                &repo_root,
+                &profile,
+                host_override.as_deref(),
+                None,
+                kv,
+                &[],
+                true,
+            )?;
+            if !check {
+                println!("{}", resolved.manifest_line());
+            }
+            run_native_prewarm(
+                &repo_root,
+                &resolved,
+                &exe,
+                &mode,
+                jobs,
+                force,
+                compute_only,
+                no_build,
+                check,
+                dry_run,
+            )
+        }
+        TopCommand::Install { component, dry_run } => {
+            let norm = component.trim().to_ascii_lowercase();
+            let (shell, rel, extra_args): (&str, &str, &[&str]) = match norm.as_str() {
+                "fsr4" | "fsr" => ("/bin/sh", "bridge/fsr4/install.sh", &[]),
+                "redstone" => ("/bin/sh", "bridge/redstone/install.sh", &[]),
+                "mast" => (
+                    "/bin/zsh",
+                    "tools/macos/install-mast.sh",
+                    &["--upgrade-mast-only"],
+                ),
+                other => bail!("unknown component '{other}' (expected fsr4, redstone, or mast)"),
+            };
+            let script = repo_root.join(rel);
+            if !script.is_file() {
+                bail!("installer script not found at {}", script.display());
+            }
+            if dry_run {
+                if extra_args.is_empty() {
+                    println!("install: component={} script={}", component, script.display());
+                } else {
+                    println!(
+                        "install: component={} script={} {}",
+                        component,
+                        script.display(),
+                        extra_args.join(" ")
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut cmd = Command::new(shell);
+            cmd.arg(&script).args(extra_args).current_dir(&repo_root);
+            if norm == "mast" {
+                cmd.env("NONINTERACTIVE", "1")
+                    .env("HAYT_SKIP_LAUNCHER_BUILD", "1");
+            }
+            let status = cmd
+                .status()
+                .with_context(|| format!("running {}", script.display()))?;
+            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
         TopCommand::Doctor { json } => {
             run_doctor(&repo_root, json)?;
@@ -1895,6 +2748,22 @@ mod tests {
         ] {
             assert!(names.iter().any(|n| n == expected), "missing profile {expected}");
         }
+    }
+
+    #[test]
+    fn cli_parses_install_and_fg_redstone() {
+        let parsed = Cli::try_parse_from(["hayt", "install", "redstone", "--dry-run"])
+            .expect("parse install redstone");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Install { ref component, dry_run: true } if component == "redstone"
+        ));
+        let parsed_fg = Cli::try_parse_from(["hayt", "run", "--fg", "redstone", "/tmp/game.exe"])
+            .expect("parse run --fg redstone");
+        assert!(matches!(
+            parsed_fg.command,
+            TopCommand::Run { fg: Some(ref mode), .. } if mode == "redstone"
+        ));
     }
 
     #[test]
@@ -2079,6 +2948,102 @@ mod tests {
     }
 
     #[test]
+    fn resolve_fsr4_root_reads_bridge_note_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_repo = tmp.path().join("repo");
+        let bridge_dir = fake_repo.join("target/metal-arm64-fsr4");
+        let fsr_dir = tmp.path().join("fsr4-native-macos-v5.3");
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        std::fs::create_dir_all(&fsr_dir).unwrap();
+        std::fs::write(
+            bridge_dir.join("fsr4-root"),
+            format!("{}\n", fsr_dir.display()),
+        )
+        .unwrap();
+        let resolved_root = resolve_fsr4_root(&fake_repo, &bridge_dir, None);
+        assert_eq!(resolved_root.as_deref(), Some(fsr_dir.as_path()));
+    }
+
+    #[test]
+    fn select_newest_mast_framework_prefers_higher_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_app = |name: &str, ver: &str| -> PathBuf {
+            let app = tmp.path().join(name);
+            let fw = app.join("Contents/Frameworks/mast.framework");
+            std::fs::create_dir_all(fw.join("Versions/Current/Helpers")).unwrap();
+            std::fs::write(fw.join("Versions/Current/Helpers/mast"), "#!/bin/sh\n").unwrap();
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{ver}</string></dict></plist>"
+            );
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            fw
+        };
+        let old_fw = make_app("SystemMast.app", "1.0.3");
+        let new_fw = make_app("UserMast.app", "1.0.40");
+        assert_eq!(
+            select_newest_mast_framework(&[old_fw.clone(), new_fw.clone()]),
+            Some(new_fw.clone())
+        );
+        assert_eq!(
+            select_newest_mast_framework(&[new_fw.clone(), old_fw]),
+            Some(new_fw)
+        );
+    }
+
+    #[test]
+    fn stock_mast_upgrade_needed_blocks_old_and_fails_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_repo = tmp.path().join("repo");
+        let make_app = |rel: &str, ver: Option<&str>| -> PathBuf {
+            let app = tmp.path().join(rel);
+            let fw = app.join("Contents/Frameworks/mast.framework");
+            std::fs::create_dir_all(fw.join("Versions/Current/Helpers")).unwrap();
+            std::fs::write(fw.join("Versions/Current/Helpers/mast"), "#!/bin/sh\n").unwrap();
+            if let Some(v) = ver {
+                let plist = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{v}</string></dict></plist>"
+                );
+                std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            }
+            fw
+        };
+        let old_fw = make_app("OldMast.app", Some("1.0.3"));
+        let new_fw = make_app("NewMast.app", Some("1.0.40"));
+        let dev_ver_fw = make_app("DevMast.app", Some("dev"));
+        let local_fw = make_app("repo/target/mast/LocalMast.app", Some("1.0.3"));
+
+        assert_eq!(
+            stock_mast_upgrade_needed(&fake_repo, &old_fw).as_deref(),
+            Some("1.0.3")
+        );
+        assert_eq!(stock_mast_upgrade_needed(&fake_repo, &new_fw), None);
+        assert_eq!(stock_mast_upgrade_needed(&fake_repo, &dev_ver_fw), None);
+        assert_eq!(stock_mast_upgrade_needed(&fake_repo, &local_fw), None);
+
+        // Dynamic MAST_VERSION lookup from tools/macos/install-mast.sh
+        std::fs::create_dir_all(fake_repo.join("tools/macos")).unwrap();
+        std::fs::write(
+            fake_repo.join("tools/macos/install-mast.sh"),
+            "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n",
+        )
+        .unwrap();
+        assert_eq!(recommended_mast_version(&fake_repo), "1.0.45");
+        assert_eq!(
+            stock_mast_upgrade_needed(&fake_repo, &new_fw).as_deref(),
+            Some("1.0.40")
+        );
+
+        let cli = Cli::try_parse_from(["hayt", "install", "mast", "--dry-run"]).unwrap();
+        match cli.command {
+            TopCommand::Install { component, dry_run } => {
+                assert_eq!(component, "mast");
+                assert!(dry_run);
+            }
+            _ => panic!("expected TopCommand::Install"),
+        }
+    }
+
+    #[test]
     fn bridge_needs_rebuild_detects_missing_outputs() {
         let root = workspace_root();
         let missing = root.join("target/nonexistent-bridge-dir-for-test");
@@ -2174,6 +3139,163 @@ mod tests {
         assert!(merged.join("other/bridge.conf").is_file());
         assert!(merged.join("hayt-metal/bridge.conf").is_file());
         assert_eq!(mast_cli_bin(&fake_fw), fake_helper);
+    }
+
+    #[test]
+    fn parse_mast_inspect_container_id_handles_real_and_unrun_outputs() {
+        let ready = "kind       console program\nprocessor  x86-64\ncontainer  f6f99f069b6f31ae5ddc10d90bf2302d\n";
+        assert_eq!(
+            parse_mast_inspect_container_id(ready).as_deref(),
+            Some("f6f99f069b6f31ae5ddc10d90bf2302d")
+        );
+        let unrun = "kind       console program\ncontainer  made at the first launch\n";
+        assert_eq!(parse_mast_inspect_container_id(unrun), None);
+        assert_eq!(parse_mast_inspect_container_id("kind       console program\n"), None);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_mast_helper(fw: &Path, script: &str) {
+        use std::io::Write;
+        use std::process::Stdio;
+        let helper = fw.join("Versions/Current/Helpers/mast");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        // Write and chmod in a short-lived child so parallel test forks never
+        // inherit a writable fd to `helper` and trip Linux ETXTBSY on execve.
+        let mut child = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "_"])
+            .arg(&helper)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh to write fake mast helper");
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(script.as_bytes()).expect("write fake mast script");
+        }
+        let status = child.wait().expect("wait for fake mast helper writer");
+        assert!(status.success(), "failed to write fake mast helper: {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_mast_container_dir_prefers_inspected_rt_exe_over_first_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("mast.framework");
+        let containers_root = tmp.path().join("containers");
+        let first = containers_root.join("1111111111111111");
+        let second = containers_root.join("2222222222222222");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let rt_exe = tmp.path().join("hayt-rt.exe");
+        std::fs::write(&rt_exe, "").unwrap();
+
+        let script = format!(
+            "#!/bin/sh\n\
+case \"$1\" in\n\
+  inspect)\n\
+    printf 'kind       console program\\ncontainer  2222222222222222\\n'\n\
+    ;;\n\
+  containers)\n\
+    if [ \"$2\" = \"path\" ] && [ \"$3\" = \"2222222222222222\" ]; then\n\
+      printf '%s\\n' '{}'\n\
+    else\n\
+      printf '1111111111111111  hayt-rt.exe\\n2222222222222222  hayt-rt.exe\\n'\n\
+    fi\n\
+    ;;\n\
+  *)\n\
+    exit 1\n\
+    ;;\n\
+esac\n",
+            second.display()
+        );
+        write_fake_mast_helper(&fw, &script);
+
+        assert_eq!(
+            find_mast_container_dir_in(&fw, Some(&rt_exe), false, &containers_root),
+            Some(second)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_mast_container_dir_bootstraps_unrun_rt_exe_without_stealing_other_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("mast.framework");
+        let containers_root = tmp.path().join("containers");
+        let other = containers_root.join("1111111111111111");
+        let expected = containers_root.join("3333333333333333");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&expected).unwrap();
+        let rt_exe = tmp.path().join("hayt-rt.exe");
+        std::fs::write(&rt_exe, "").unwrap();
+        let marker = tmp.path().join("bootstrapped");
+
+        let script = format!(
+            "#!/bin/sh\n\
+MARKER='{}'\n\
+case \"$1\" in\n\
+  inspect)\n\
+    if [ -f \"$MARKER\" ]; then\n\
+      printf 'kind       console program\\ncontainer  3333333333333333\\n'\n\
+    else\n\
+      printf 'kind       console program\\ncontainer  made at the first launch\\n'\n\
+    fi\n\
+    ;;\n\
+  run)\n\
+    if [ \"$3\" = \"--help\" ]; then\n\
+      : > \"$MARKER\"\n\
+      exit 0\n\
+    fi\n\
+    exit 1\n\
+    ;;\n\
+  containers)\n\
+    if [ \"$2\" = \"path\" ] && [ \"$3\" = \"3333333333333333\" ]; then\n\
+      printf '%s\\n' '{}'\n\
+    else\n\
+      printf '1111111111111111  hayt-rt.exe\\n'\n\
+    fi\n\
+    ;;\n\
+  *)\n\
+    exit 1\n\
+    ;;\n\
+esac\n",
+            marker.display(),
+            expected.display()
+        );
+        write_fake_mast_helper(&fw, &script);
+
+        assert_eq!(
+            find_mast_container_dir_in(&fw, Some(&rt_exe), false, &containers_root),
+            None
+        );
+        assert!(!marker.exists());
+        assert_eq!(
+            find_mast_container_dir_in(&fw, Some(&rt_exe), true, &containers_root),
+            Some(expected)
+        );
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_mast_container_dir_falls_back_to_containers_when_rt_exe_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw = tmp.path().join("mast.framework");
+        let containers_root = tmp.path().join("containers");
+        let first = containers_root.join("1111111111111111");
+        std::fs::create_dir_all(&first).unwrap();
+
+        let script = "#!/bin/sh\n\
+if [ \"$1\" = \"containers\" ]; then\n\
+  printf '1111111111111111  hayt-rt.exe\\n'\n\
+  exit 0\n\
+fi\n\
+exit 1\n";
+        write_fake_mast_helper(&fw, script);
+
+        assert_eq!(
+            find_mast_container_dir_in(&fw, None, false, &containers_root),
+            Some(first)
+        );
     }
 
     #[test]
@@ -2304,6 +3426,57 @@ mod tests {
     }
 
     #[test]
+    fn mast_guest_env_rewrites_wine_z_cache_data_and_controls_paths() {
+        let root = workspace_root();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HAYT_CACHE_DIR".to_owned(), r"Z:\Users\tester\cache".to_owned());
+        overrides.insert("HAYT_DATA_DIR".to_owned(), r"z:\Users\tester\saves".to_owned());
+        overrides.insert(
+            "HAYT_CONTROLS_FILE".to_owned(),
+            r"Z:\Users\tester\saves\controls.ini".to_owned(),
+        );
+        let resolved = resolve_cli_config(
+            &root,
+            "",
+            Some("runtime=arm64-mast"),
+            None,
+            overrides,
+            &[],
+            false,
+        )
+        .unwrap();
+        let guest_env = mast_guest_env(&resolved, []);
+        assert_eq!(guest_env["HAYT_CACHE_DIR"], r"C:\hayt\cache");
+        assert_eq!(guest_env["HAYT_DATA_DIR"], r"C:\hayt\saves");
+        assert_eq!(
+            guest_env["HAYT_CONTROLS_FILE"],
+            r"C:\hayt\saves\controls.ini"
+        );
+
+        let mut c_ov = BTreeMap::new();
+        c_ov.insert("HAYT_CACHE_DIR".to_owned(), r"C:\custom\cache".to_owned());
+        c_ov.insert("HAYT_DATA_DIR".to_owned(), r"C:\custom\saves".to_owned());
+        c_ov.insert(
+            "HAYT_CONTROLS_FILE".to_owned(),
+            r"E:\controls.ini".to_owned(),
+        );
+        let resolved_c = resolve_cli_config(
+            &root,
+            "",
+            Some("runtime=arm64-mast"),
+            None,
+            c_ov,
+            &[],
+            false,
+        )
+        .unwrap();
+        let guest_env_c = mast_guest_env(&resolved_c, []);
+        assert_eq!(guest_env_c["HAYT_CACHE_DIR"], r"C:\custom\cache");
+        assert_eq!(guest_env_c["HAYT_DATA_DIR"], r"C:\custom\saves");
+        assert_eq!(guest_env_c["HAYT_CONTROLS_FILE"], r"E:\controls.ini");
+    }
+
+    #[test]
     fn resolve_cli_config_honors_translator_override_for_host_runtime() {
         let root = workspace_root();
         let mut overrides = BTreeMap::new();
@@ -2405,6 +3578,9 @@ TeamIdentifier=ABCDE12345
 
     #[test]
     fn parse_run_prewarm_action_maps_modes() {
+        assert_eq!(parse_run_prewarm_action(""), Some(("auto", false)));
+        assert_eq!(parse_run_prewarm_action("auto"), Some(("auto", false)));
+        assert_eq!(parse_run_prewarm_action("AUTO"), Some(("auto", false)));
         assert_eq!(parse_run_prewarm_action("only"), Some(("only", true)));
         assert_eq!(parse_run_prewarm_action("ONLY"), Some(("only", true)));
         assert_eq!(parse_run_prewarm_action("1"), Some(("only", false)));
@@ -2414,8 +3590,9 @@ TeamIdentifier=ABCDE12345
         assert_eq!(parse_run_prewarm_action("recent"), Some(("recent", false)));
         assert_eq!(parse_run_prewarm_action("0"), None);
         assert_eq!(parse_run_prewarm_action("off"), None);
-        assert_eq!(parse_run_prewarm_action("auto"), None);
-        assert_eq!(parse_run_prewarm_action(""), None);
+        assert_eq!(parse_run_prewarm_action("false"), None);
+        assert_eq!(parse_run_prewarm_action("no"), None);
+        assert_eq!(parse_run_prewarm_action("skip"), None);
     }
 
     #[test]
@@ -2432,5 +3609,84 @@ TeamIdentifier=ABCDE12345
             resolve_bench_python(None, |_| false),
             OsString::from("python3")
         );
+    }
+
+    #[test]
+    fn bench_report_subcommand_parses_trailing_args() {
+        let parsed = Cli::try_parse_from(["hayt", "bench", "report", "/tmp/run", "--url-only"])
+            .expect("parse hayt bench report");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Bench {
+                ref subcommand,
+                ref args,
+            } if subcommand == "report" && args == &["/tmp/run", "--url-only"]
+        ));
+
+        let parsed_open = Cli::try_parse_from(["hayt", "bench", "report", "--open"])
+            .expect("parse hayt bench report --open");
+        assert!(matches!(
+            parsed_open.command,
+            TopCommand::Bench {
+                ref subcommand,
+                ref args,
+            } if subcommand == "report" && args == &["--open"]
+        ));
+    }
+
+    #[test]
+    fn run_parses_benchmark_and_no_report_flags() {
+        let parsed = Cli::try_parse_from(["hayt", "run", "--benchmark", "--no-report", "/tmp/title.exe"])
+            .expect("parse hayt run --benchmark --no-report");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Run {
+                benchmark: true,
+                no_report: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn last_session_log_path_honors_xdg_cache_home() {
+        let xdg = last_session_log_path_from(|k| match k {
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/xdg-cache")),
+            "HOME" => Some(OsString::from("/tmp/home")),
+            _ => None,
+        });
+        assert_eq!(xdg, Some(PathBuf::from("/tmp/xdg-cache/hayt/last-session.log")));
+
+        let home = last_session_log_path_from(|k| match k {
+            "HOME" => Some(OsString::from("/tmp/home")),
+            _ => None,
+        });
+        assert_eq!(home, Some(PathBuf::from("/tmp/home/.cache/hayt/last-session.log")));
+    }
+
+    #[test]
+    fn collect_recent_mast_crash_logs_filters_empty_and_stale() {
+        let dir = std::env::temp_dir().join(format!("hayt-crashlog-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let title_new = dir.join("hayt/saves/7952987A");
+        let title_empty = dir.join("hayt/saves/00000001");
+        let title_old = dir.join("hayt/saves/00000002");
+        std::fs::create_dir_all(&title_new).unwrap();
+        std::fs::create_dir_all(&title_empty).unwrap();
+        std::fs::create_dir_all(&title_old).unwrap();
+
+        std::fs::write(title_old.join("crashes.log"), "old crash").unwrap();
+        std::fs::write(title_empty.join("crashes.log"), "").unwrap();
+        let started_at = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        assert!(collect_recent_mast_crash_logs(&dir, started_at).is_empty());
+
+        std::fs::write(title_new.join("crashes.log"), "Hayt: unhandled exception 0xc0000005\n").unwrap();
+        let now_minus_1 = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let found = collect_recent_mast_crash_logs(&dir, now_minus_1);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|(id, p)| id == "7952987A" && p.ends_with("7952987A/crashes.log")));
+        assert!(!found.iter().any(|(id, _)| id == "00000001"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

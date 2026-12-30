@@ -1,6 +1,6 @@
 fn main() {
-    #[cfg(target_os = "macos")]
-    {
+    // The target, not this machine: a Mac also checks the workspace for Windows.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .file("src/avf_media.m")
             .file("src/window.m")

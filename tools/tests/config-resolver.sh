@@ -29,6 +29,13 @@ assert v.get("HAYT_RAYS") == "0", f"expected HAYT_RAYS=0 on 16gb-safe, got {v.ge
 assert v.get("HAYT_METALFX_FG") == "0", f"expected FG=0 on macOS 15, got {v.get('HAYT_METALFX_FG')}"
 assert v.get("HAYT_AGX_FAST_VALU") == "0", f"expected AGX_FAST_VALU=0 on apple7, got {v.get('HAYT_AGX_FAST_VALU')}"
 assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "256", f"expected 256MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+mem = data.get("memory_estimate")
+assert isinstance(mem, dict), f"missing memory_estimate: {data}"
+for key in ("low_mb", "high_mb", "overflow_mb", "working_set_mb", "effective_budget_mb", "host_ram_mb", "status", "headline", "advice", "breakdown"):
+    assert key in mem, f"missing memory_estimate.{key}: {mem}"
+assert mem["low_mb"] <= mem["high_mb"] and mem["working_set_mb"] > 0
+assert mem["status"] in ("comfortable", "tight", "risky", "exceeds"), mem["status"]
+assert isinstance(mem["breakdown"], list) and len(mem["breakdown"]) >= 2
 PY
 json_m26=$("$CLI_BIN" config --effective --profile 16gb-safe --host gpu=apple7,ram=16,macos=26,runtime=crossarch,fsr4=0 --format json)
 python3 - "$json_m26" <<'PY'
@@ -53,6 +60,40 @@ done
 # 4. TOML format.
 "$CLI_BIN" config --effective --profile default --format toml >/dev/null
 
+# 4b. Hardware-adaptive `default` profile across GPU families, chip tiers, RAM, and cooling.
+python3 - "$CLI_BIN" <<'PY'
+import json, subprocess, sys
+cli = sys.argv[1]
+cases = [
+    ("gpu=apple7,ram=32,macos=27,runtime=mast,tier=max,fanless=0", "series-s", "1920x1080", "0", "0", "max", False, "0.3", "0.3", "0.5"),
+    ("gpu=apple10,ram=16,macos=27,runtime=mast,tier=base,fanless=1", "series-s", "1280x720", "0", "0", "base", True, "0.3", "0.3", "0.5"),
+    ("gpu=apple10,ram=16,macos=27,runtime=mast,tier=base,fanless=0", "series-s", "1920x1080", "0", "0", "base", False, "0.4", "0.4", "0.6"),
+    ("gpu=apple9,ram=24,macos=27,runtime=mast,tier=base,fanless=1", "series-s", "1280x720", "0", "0", "base", True, "0.4", "0.4", "0.6"),
+    ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=base,fanless=1", "series-s", "1280x720", "1", "0", "base", True, "0.5", "0.5", "0.7"),
+    ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=base,fanless=0", "series-s", "1920x1080", "1", "0", "base", False, "0.5", "0.5", "0.7"),
+    ("gpu=apple9,ram=24,macos=27,runtime=mast,tier=pro,fanless=0", "series-s", "1920x1080", "1", "0", "pro", False, "0.5", "0.5", "0.7"),
+    ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=pro,fanless=0", "series-x", "1920x1080", "1", "0", "pro", False, "0.5", "0.5", "0.7"),
+    ("gpu=apple9,ram=64,macos=27,runtime=mast,tier=max,fanless=0", "series-x", "2560x1440", "1", "1", "max", False, "1.0", "1.0", "1.0"),
+]
+for host, exp_console, exp_out, exp_rays, exp_v4k, exp_tier, exp_fanless, exp_crowd, exp_traffic, exp_draw in cases:
+    raw = subprocess.check_output(
+        [cli, "config", "--effective", "--profile", "default", "--host", host, "--format", "json"],
+        text=True,
+    )
+    data = json.loads(raw)
+    v = data["env"]
+    h = data["host"]
+    assert h.get("chip_tier") == exp_tier, f"{host}: expected tier={exp_tier}, got {h}"
+    assert h.get("fanless") is exp_fanless, f"{host}: expected fanless={exp_fanless}, got {h}"
+    assert v.get("HAYT_CONSOLE") == exp_console, f"{host}: expected console={exp_console}, got {v.get('HAYT_CONSOLE')}"
+    assert v.get("HAYT_OUTPUT") == exp_out, f"{host}: expected output={exp_out}, got {v.get('HAYT_OUTPUT')}"
+    assert v.get("HAYT_RAYS") == exp_rays, f"{host}: expected rays={exp_rays}, got {v.get('HAYT_RAYS')}"
+    assert v.get("HAYT_VIRTUAL_4K_UI") == exp_v4k, f"{host}: expected v4k={exp_v4k}, got {v.get('HAYT_VIRTUAL_4K_UI')}"
+    assert v.get("HAYT_CROWD_DENSITY") == exp_crowd, f"{host}: expected crowd={exp_crowd}, got {v.get('HAYT_CROWD_DENSITY')}"
+    assert v.get("HAYT_TRAFFIC_DENSITY") == exp_traffic, f"{host}: expected traffic={exp_traffic}, got {v.get('HAYT_TRAFFIC_DENSITY')}"
+    assert v.get("HAYT_DRAW_SCALE") == exp_draw, f"{host}: expected draw={exp_draw}, got {v.get('HAYT_DRAW_SCALE')}"
+PY
+
 # 5. --strict rejects typo with Levenshtein suggestion.
 if err=$(HAYT_OUTPUTT=1920x1080 "$CLI_BIN" config --effective --strict 2>&1); then
     echo "expected --strict to fail on HAYT_OUTPUTT" >&2
@@ -68,8 +109,10 @@ doc_json=$("$CLI_BIN" doctor --json)
 python3 - "$doc_json" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-for key in ("host", "gpu_family", "ram_gb", "arm64_wine", "low_power_mode", "chromium_gpu_helpers"):
+for key in ("host", "gpu_family", "ram_gb", "arm64_wine", "mast_version", "mast_needs_upgrade", "fsr4_installed", "redstone_installed", "low_power_mode", "chromium_gpu_helpers"):
     assert key in d, f"missing doctor key {key}: {d}"
+assert isinstance(d["redstone_installed"], bool), f"expected bool redstone_installed: {d}"
+assert isinstance(d["mast_needs_upgrade"], bool), f"expected bool mast_needs_upgrade: {d}"
 PY
 
 echo "config-resolver: PASS (9 profiles, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json)"

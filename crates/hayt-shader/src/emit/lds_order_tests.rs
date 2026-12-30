@@ -60,6 +60,7 @@ const ORDER: Mac = Mac {
     air_direct: false,
     air_bounds_check: false,
     native_atomics: false,
+    hair_order: false,
     dual_source: false,
     fused_geom: None,
     reflection_limit: None,

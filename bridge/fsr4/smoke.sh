@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # The folder install.sh built the bridge against, where it noted one.
 noted=$(cat "$here/../../target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || cat "$here/../../target/metal-fsr4/fsr4-root" 2>/dev/null || true)
-export HAYT_FSR4_ROOT="${HAYT_FSR4_ROOT:-${noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
+export HAYT_FSR4_ROOT="${HAYT_FSR4_ROOT:-${noted:-$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3}}"
 export HAYT_FSR4="${HAYT_FSR4:-1}"
 arch="${HAYT_BRIDGE_ARCH:-x86_64}"
 case "$arch" in

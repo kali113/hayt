@@ -221,8 +221,25 @@ pub(crate) fn lazy_sections() -> [u64; 4] {
     n
 }
 
-const LAZY_STEP: usize = 32 << 20;
+const LAZY_STEP: usize = 4 << 20;
 const LAZY_MIN: usize = 64 << 20;
+
+/// mac (`HAYT_METAL_LAZY_STEP_MB`): step size in bytes for splitting large
+/// title commits under `HAYT_METAL_LAZY_RESIDENCY`, clamped to `1..=64` MiB
+/// (default `4` MiB across all RAM tiers and Apple GPU families 7–10).
+pub(crate) fn lazy_step() -> usize {
+    static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
+        let mb = std::env::var("HAYT_METAL_LAZY_STEP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(LAZY_STEP >> 20);
+        tracing::info!(step_mb = mb, "HAYT_METAL_LAZY_STEP_MB: lazy commit step size");
+        mb << 20
+    })
+}
 /// Steps wrapped without residency (count), those made resident since
 /// (count, bytes), and the bytes of all steps.
 static LAZY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2061,9 +2078,10 @@ pub(crate) fn wrap(at: usize, len: usize) {
     // mac: a large commit of the title's as steps that are resident once
     // used (`lazy_residency`).
     if who == 0 && len >= LAZY_MIN && lazy_residency() {
+        let step = lazy_step();
         SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
-        for from in (at..at + len).step_by(LAZY_STEP) {
-            wrap_range(m, from, (at + len - from).min(LAZY_STEP), who, true);
+        for from in (at..at + len).step_by(step) {
+            wrap_range(m, from, (at + len - from).min(step), who, true);
         }
         return;
     }

@@ -29,11 +29,9 @@ enum {
 
 static int mtl4_fx_is_ready = 0;
 static __strong id mtl4_fx_compiler;
-static __strong id mtl4_disp_queue;
 static id<MTLFence> mtl4_disp_fence;
 static int mtl4_disp_fence_armed = 0;
 
-static __strong id mtl4_fg_queue;
 static _Atomic uint32_t mtl4_fg_gen = 1;
 static _Atomic uint64_t mtl4_fg_recover_pending = 0;
 static unsigned mtl4_fg_replaces = 0;
@@ -90,10 +88,17 @@ static void present_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void 
     });
     dispatch_async(line, ^{
         @autoreleasepool {
-            [ev waitUntilSignaledValue:value timeoutMS:(u64)limit_s * 1000ull];
+            if (ev) [ev waitUntilSignaledValue:value timeoutMS:(u64)limit_s * 1000ull];
             show();
         }
     });
+}
+
+static BOOL mtl4_fg_present_available(void)
+{
+    // The existing deferred-submit option can have not-yet-enqueued display work.
+    // Keep its ordering independent of the drawable acquisition path.
+    return mtl4_fx_is_ready && mfx_fg_mtl4_ok && !present_when_done();
 }
 
 static void fg_flow_release(void);
@@ -280,6 +285,7 @@ static void mtl4_note_fg_fault_gen(const char *where, u64 serial, uint32_t fgen,
     long code = (long)err.code;
     long iogpu = mtl4_iogpu_err_code(err, 0);
     if (iogpu == 5) return;
+    fg_present_stop(NO);
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     if (logged < 16) {
         say_memory("a Metal 4 GPU error");
@@ -299,6 +305,7 @@ static void mtl4_check_fg_queue_health_locked(void) API_AVAILABLE(macos(26.0))
     int fp = mtl4_take_recover(&mtl4_fg_recover_pending,
                                atomic_load_explicit(&mtl4_fg_gen, memory_order_acquire));
     if (fp <= 0 || !mtl4_queue_recovery_on()) return;
+    fg_present_stop(NO);
     if (mtl4_fg_replaces >= MTL4_MAX_QUEUE_REPLACES) {
         fprintf(stderr,
                 "hayt_metal: mtl4 async FG queue recovery limit (%u) reached; falling back to main queue\n",
@@ -760,11 +767,11 @@ static int fg_pass_capture_mtl4(
     }];
     if (mtl4_fg_done_val > 0 && mtl4_fg_ev) {
         if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
-            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+            hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
         }
         mtl4_fg_done_val = 0;
     }
-    [q4 commit:&cb_cap4 count:1 options:copts];
+    hg_hand(q4, cb_cap4, copts);
     mtl4_last_on_m3 = 0;
 
     fg_pass_populate_snap_meta(t, rev);
@@ -937,13 +944,13 @@ static BOOL fg_project_encode_mtl4(
 static BOOL present_mtl4_body_impl(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns) API_AVAILABLE(macos(26.0))
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg) API_AVAILABLE(macos(26.0))
 {
     if (!mtl4_fx_is_ready || !mtl4_disp_queue) return NO;
     mtl4_check_queue_health_locked();
     mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     mtl4_check_fg_queue_health_locked();
-    if (atomic_load(&mtl4_gpu_halted)) {
+    if (atomic_load(&mtl4_gpu_halted) || (job && !fg_present_live(job))) {
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
@@ -976,11 +983,13 @@ static BOOL present_mtl4_body_impl(
     if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
 
     int fg_seeded_this_frame = 0;
+    int rs_history_advanced = 0;
     int fg_paced_real = 0;
     double fg_pace_dt = 0.0;
     id<MTLTexture> fg_seed_dst = nil;
 
     int fg_disp_ready = 0;
+    int disp_fg_kind = HUD_FG_NONE;
     int fg_async_committed = 0;
     int disp_ip_slot = -1;
     id<MTLTexture> disp_cur_c = nil;
@@ -997,8 +1006,11 @@ static BOOL present_mtl4_body_impl(
     double disp_half_dt = 0.0;
     int disp_bail_hold = 0;
 
+    id<MTLTexture> made_target = job ? (want_fg ? job->picture[FG_PRESENT_MADE] : nil)
+                                     : drawable_interp.texture;
+
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
-    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
+    if (__builtin_expect((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) || mfx_redstone_enabled, 0)) {
         int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
         if (fg_pass_capture_enabled()) {
             if (!has_snap && src && pipeline) has_snap = fg_pass_capture_mtl4(src, q4, frame_id);
@@ -1011,7 +1023,246 @@ static BOOL present_mtl4_body_impl(
         NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
         fg_snap_w = 0;
         fg_snap_h = 0;
-        if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
+        BOOL rs_handled = NO;
+        if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
+            NSUInteger in_w = snap_w, in_h = snap_h;
+            NSUInteger out_w = src.width, out_h = src.height;
+            MTLPixelFormat rs_net_fmt = rs_hud_net_format(src.pixelFormat);
+            char rs_why[256] = "";
+            int rs_st = (rs_net_fmt == MTLPixelFormatInvalid)
+                ? -1
+                : (!rs_hud_init(&rs_hud, device) ? -1
+                   : redstone_ready(rs_net_fmt, out_w, out_h, in_w, in_h, rs_why, sizeof rs_why));
+            hud_note_rs_building(rs_st == 0);
+            if (rs_st < 0) {
+                if (rs_net_fmt == MTLPixelFormatInvalid)
+                    snprintf(rs_why, sizeof rs_why, "unsupported pixel format %lu", (unsigned long)src.pixelFormat);
+                else if (!rs_hud.ok)
+                    snprintf(rs_why, sizeof rs_why, "HUD shader compilation failed");
+                fprintf(stderr, "hayt_metal: AMD Redstone unavailable for %lux%lu (%s); falling back to MetalFX\n",
+                        (unsigned long)out_w, (unsigned long)out_h, rs_why);
+                mfx_redstone_enabled = 0;
+            } else if (rs_st == 0) {
+                rs_handled = YES;
+                made_target = nil;
+            } else {
+                rs_handled = YES;
+                BOOL rs_layered = layered && fg_scene_cover != nil;
+                BOOL rs_need_conv = (rs_net_fmt != src.pixelFormat);
+                MTLTextureUsage rs_col_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                id<MTLTexture> rs_prev = fg_prev_color;
+                int rs_prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                    && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
+                    && fg_prev_fmt == (u64)src.pixelFormat;
+                int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
+                int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
+                if (!rs_prev_ok || !made_target) {
+                    id<MTLTexture> seed = mfx_ensure_private_tex(
+                        &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
+                        out_w, out_h, src.pixelFormat, rs_col_u, nil);
+                    if (seed) {
+                        fg_seed_dst = seed;
+                        fg_seeded_this_frame = 1;
+                        atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
+                        fg_need_reset = 1;
+                        rs_need_history_reset = 1;
+                        rs_work_prev_valid = 0;
+                        rs_prev_layered = (int)rs_layered;
+                        fg_prev_time_ns = now_ns();
+                    }
+                    made_target = nil;
+                } else {
+                    u64 now_fg = now_ns();
+                    double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
+                        ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+                    double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                    fg_prev_time_ns = now_fg;
+                    if (elapsed_s > 0.25) {
+                        fg_need_reset = 1;
+                        rs_pair_reset = 1;
+                        fg_ema_dt = 1.0 / 30.0;
+                    } else {
+                        double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+                        fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
+                    }
+                    int hitch_skip = fg_hitch_skip_on();
+                    int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                    int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
+                    if (skip_interp) {
+                        fg_seed_dst = fg_prev_color;
+                        fg_seeded_this_frame = 1;
+                        fg_need_reset = 1;
+                        rs_need_history_reset = 1;
+                        rs_work_prev_valid = 0;
+                        rs_prev_layered = (int)rs_layered;
+                        made_target = nil;
+                    } else {
+                    // The network needs a reset after repeating frames while the HUD learns.
+                    // The HUD can still learn from a valid pair of real frames.
+                    int rs_reset = rs_pair_reset || rs_need_history_reset;
+                    NSMutableArray *rs_retain = [NSMutableArray new];
+                    id<MTLTexture> rs_cur = mfx_ensure_private_tex(
+                        &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
+                        out_w, out_h, src.pixelFormat, rs_col_u, rs_retain);
+                    id<MTLTexture> rs_dst = mfx_ensure_private_tex(
+                        &rs_out, &rs_out_w, &rs_out_h, &rs_out_fmt, &rs_out_usage,
+                        out_w, out_h, src.pixelFormat, rs_col_u | MTLTextureUsageRenderTarget, rs_retain);
+                    id<MTLTexture> rs_wcur = rs_cur, rs_wprev = rs_prev, rs_wout = rs_dst;
+                    if (rs_need_conv) {
+                        rs_wcur = mfx_ensure_private_tex(
+                            &rs_work_cur, &rs_work_cw, &rs_work_ch, &rs_work_cfmt, &rs_work_cusage,
+                            out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
+                        rs_wprev = mfx_ensure_private_tex(
+                            &rs_work_prev, &rs_work_pw, &rs_work_ph, &rs_work_pfmt, &rs_work_pusage,
+                            out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
+                        rs_wout = mfx_ensure_private_tex(
+                            &rs_work_out, &rs_work_ow, &rs_work_oh, &rs_work_ofmt, &rs_work_ousage,
+                            out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
+                        if (!rs_work_prev_valid) rs_reset = 1;
+                    }
+                    id<MTLTexture> rs_net_out = rs_wout;
+                    if (!rs_need_conv) {
+                        // Separate destination for Redstone so rs_hud_put_* reads made != dst.
+                        rs_net_out = mfx_ensure_private_tex(
+                            &rs_work_out, &rs_work_ow, &rs_work_oh, &rs_work_ofmt, &rs_work_ousage,
+                            out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
+                    }
+                    int ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+                    if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out && queue
+                        && mtl4_wait_sem(mtl4_pres_sem[ip_slot], "present_rs_disp")) {
+                        if (mtl4_disp_done_val > 0) {
+                            if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
+                                hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
+                            }
+                            mtl4_disp_done_val = 0;
+                        }
+                        residency_commit_dirty(NULL);
+                        u64 rs_sync = ++mtl4_xval;
+                        hg_tell(q4, mtl4_xev, rs_sync);
+                        id<MTLCommandBuffer> rcb = [queue commandBuffer];
+                        [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
+                        if (!rs_layered) {
+                            id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
+                            [rbe copyFromTexture:src toTexture:rs_cur];
+                            [rbe updateFence:rs_hud.fence];
+                            [rbe endEncoding];
+                        }
+                        if (rs_need_conv) {
+                            rs_hud_encode_copy(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_wcur);
+                            if (!rs_work_prev_valid) {
+                                rs_hud_encode_copy(&rs_hud, rcb, rs_hud.fence, rs_prev, rs_wprev);
+                                rs_work_prev_valid = 1;
+                            }
+                        }
+                        int rs_learnt_ready = 0;
+                        if (!rs_layered) {
+                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, src, rs_prev, rs_motion, rs_pair_reset);
+                        }
+                        id<MTLTexture> r_depth = rs_depth[rs_turn];
+                        id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
+                            ? rs_depth[!rs_turn] : nil;
+                        int made = 0;
+                        if (!rs_layered && !rs_learnt_ready) {
+                            // Advance the real-frame history while HUD learning is still in progress.
+                            rs_need_history_reset = 1;
+                        } else {
+                            id<MTLBuffer> wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
+                            rs_wires_valid = 0;
+                            struct redstone_picture rp = {
+                                .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
+                                .motion = rs_motion, .out = rs_net_out, .fence = rs_hud.fence,
+                                .fov = fg_snap_fov, .reset = rs_reset, .wires = wbuf,
+                            };
+                            rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
+                                                         1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
+                            char make_why[256] = "";
+                            made = redstone_make(rcb, &rp, make_why, sizeof make_why);
+                            if (made < 0) {
+                                fprintf(stderr, "hayt_metal: AMD Redstone failed (%s); falling back to MetalFX\n", make_why);
+                                mfx_redstone_enabled = 0;
+                                hud_note_rs_building(0);
+                                dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
+                                made_target = nil;
+                            } else {
+                                rs_need_history_reset = 0;
+                                if (made > 0) {
+                                    if (rs_layered) {
+                                        rs_hud_encode_put_layer(&rs_hud, rcb, rs_hud.fence, rs_net_out, src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
+                                    } else {
+                                        rs_hud_encode_put_learnt(&rs_hud, rcb, rs_hud.fence, rs_net_out, src, rs_dst);
+                                    }
+                                }
+                            }
+                        }
+                        if (made >= 0) {
+                            rs_history_advanced = 1;
+                            rs_depth_used = rs_depth_no[rs_turn];
+                            u64 rs_done = ++mtl4_xval;
+                            [rcb encodeSignalEvent:mtl4_xev value:rs_done];
+                            [rcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                (void)rs_retain;
+                                if (done.status == MTLCommandBufferStatusError && error_word)
+                                    atomic_fetch_add(error_word, 1);
+                            }];
+                            [rcb commit];
+                            hg_wait(q4, mtl4_xev, rs_done);
+                            if (made > 0) {
+                                fg_disp_ready = 1;
+                                disp_fg_kind = HUD_FG_REDSTONE;
+                                disp_ip_slot = ip_slot;
+                                disp_cur_c = rs_cur;
+                                disp_out_c = rs_dst;
+                                disp_prev_c = rs_prev;
+                                disp_depth_tex = r_depth;
+                                disp_motion_tex = rs_motion;
+                                disp_reset_fg = rs_reset;
+                                disp_risky = NO;
+                                disp_projected = NO;
+                                disp_settled = YES;
+                                double half_dt = fg_ema_dt * 0.35;
+                                if (half_dt < 0.004) half_dt = 0.004;
+                                if (half_dt > 0.014) half_dt = 0.014;
+                                disp_half_dt = half_dt;
+                                disp_bail_hold = bail_hold;
+                                fg_paced_real = bail_hold ? 0 : 1;
+                                fg_pace_dt = bail_hold ? 0.0 : half_dt;
+                                ++fg_interp_count;
+                                static dispatch_once_t rs_active_once;
+                                dispatch_once(&rs_active_once, ^{
+                                    fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s, hud=%s%s)\n",
+                                            (unsigned long)in_w, (unsigned long)in_h,
+                                            (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
+                                            rs_layered ? "layer" : "learnt",
+                                            a->pq ? ", HDR10" : ", SDR");
+                                });
+                            } else {
+                                dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
+                                made_target = nil;
+                            }
+                            fg_need_reset = 0;
+                            rs_prev_layered = (int)rs_layered;
+                            id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
+                            u64 tmp_u;
+                            tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
+                            tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
+                            tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
+                            tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
+                            if (rs_need_conv) {
+                                tmp_t = rs_work_prev; rs_work_prev = rs_work_cur; rs_work_cur = tmp_t;
+                                tmp_u = rs_work_pw; rs_work_pw = rs_work_cw; rs_work_cw = tmp_u;
+                                tmp_u = rs_work_ph; rs_work_ph = rs_work_ch; rs_work_ch = tmp_u;
+                                tmp_u = rs_work_pfmt; rs_work_pfmt = rs_work_cfmt; rs_work_cfmt = tmp_u;
+                                tmp_u = rs_work_pusage; rs_work_pusage = rs_work_cusage; rs_work_cusage = tmp_u;
+                            }
+                        }
+                    } else {
+                        made_target = nil;
+                    }
+                    }
+                }
+            }
+        }
+        if (!rs_handled && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
             BOOL mfx_split = split && !layered; // the settle step puts this HUD on top
@@ -1086,7 +1337,7 @@ static BOOL present_mtl4_body_impl(
                     && fg_prev_fmt == (u64)src.pixelFormat
                     && (fg_prev_usage & (u64)col_u) == (u64)col_u;
                 fg_prev_split = split;
-                if (!prev_matches || !drawable_interp) {
+                if (!prev_matches || !made_target) {
                     fg_project_ready = fg_was_projected = NO;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
@@ -1101,7 +1352,7 @@ static BOOL present_mtl4_body_impl(
                         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                         fg_need_reset = 1;
                     }
-                    drawable_interp = nil;
+                    made_target = nil;
                 } else {
                     u64 now_fg = now_ns();
                     double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
@@ -1122,7 +1373,7 @@ static BOOL present_mtl4_body_impl(
                         fg_seed_dst = fg_prev_color;
                         fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
-                        drawable_interp = nil;
+                        made_target = nil;
                     } else {
                         NSMutableArray *fg_retain = [NSMutableArray new];
                         id<MTLTexture> cur_c = mfx_ensure_private_tex(
@@ -1156,9 +1407,9 @@ static BOOL present_mtl4_body_impl(
                             if (mtl4_disp_done_val > 0) {
                                 if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
                                     if (fg_async && split) {
-                                        [fgq waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                                        hg_wait(fgq, mtl4_disp_ev, mtl4_disp_done_val);
                                     } else {
-                                        [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                                        hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
                                     }
                                 }
                                 mtl4_disp_done_val = 0;
@@ -1168,7 +1419,7 @@ static BOOL present_mtl4_body_impl(
                             if (fg_async) {
                                 if (mtl4_fg_done_val > 0 && mtl4_fg_ev) {
                                     if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
-                                        [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+                                        hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
                                     }
                                     mtl4_fg_done_val = 0;
                                 }
@@ -1208,12 +1459,12 @@ static BOOL present_mtl4_body_impl(
                                         }
                                         dispatch_semaphore_signal(snsem);
                                     }];
-                                    [q4 commit:&cb_sn4 count:1 options:snopts];
+                                    hg_hand(q4, cb_sn4, snopts);
                                     mtl4_last_on_m3 = 0;
                                 }
                                 u64 fg_handoff_val = ++mtl4_xval;
-                                [q4 signalEvent:mtl4_xev value:fg_handoff_val];
-                                [fgq waitForEvent:mtl4_xev value:fg_handoff_val];
+                                hg_tell(q4, mtl4_xev, fg_handoff_val);
+                                hg_wait(fgq, mtl4_xev, fg_handoff_val);
                             }
 
                             int clean = fg_clean();
@@ -1412,10 +1663,10 @@ static BOOL present_mtl4_body_impl(
                                 free(fg_gtr_copy);
                                 dispatch_semaphore_signal(fgsem);
                             }];
-                            [fgq commit:&cb_fg4 count:1 options:fgopts];
+                            hg_hand(fgq, cb_fg4, fgopts);
                             if (fg_async) {
                                 u64 fg_done = atomic_fetch_add_explicit(&mtl4_fg_val, 1, memory_order_acq_rel) + 1;
-                                [fgq signalEvent:mtl4_fg_ev value:fg_done];
+                                hg_tell(fgq, mtl4_fg_ev, fg_done);
                                 mtl4_fg_done_val = fg_done;
                                 fg_async_committed = 1;
                             } else {
@@ -1428,7 +1679,7 @@ static BOOL present_mtl4_body_impl(
                                         projected ? "Projected" : "MetalFX",
                                         (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                         (unsigned long)in_w, (unsigned long)in_h, (int)split,
-                                        (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
+                                        (unsigned long)made_target.width, (unsigned long)made_target.height);
                             }
                             if (mfx_split && !projected) {
                                 static dispatch_once_t m4_ui_split_once;
@@ -1439,6 +1690,7 @@ static BOOL present_mtl4_body_impl(
                             }
 
                             fg_disp_ready = 1;
+                            disp_fg_kind = HUD_FG_METALFX;
                             disp_ip_slot = ip_slot;
                             disp_cur_c = cur_c;
                             disp_out_c = out_c;
@@ -1465,21 +1717,22 @@ static BOOL present_mtl4_body_impl(
                             fg_paced_real = bail_hold ? 0 : 1;
                             fg_pace_dt = bail_hold ? 0.0 : half_dt;
                         } else {
-                            drawable_interp = nil;
+                            made_target = nil;
                         }
                     }
                 }
             } else {
-                drawable_interp = nil;
+                made_target = nil;
             }
-        } else {
+        } else if (!rs_handled) {
             atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
             fg_need_reset = 1;
-            drawable_interp = nil;
+            made_target = nil;
         }
     }
-    // Not after HAYT_METALFX_FG_HITCH_SKIP's shorter hold: that frame was made and the history is the picture shown.
-    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
+    // Redstone can advance its history without presenting an interpolated frame.
+    // The shorter hitch hold also keeps the frame that was made.
+    if (fg_project_enabled && !rs_history_advanced && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
         fg_drop_projection();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;
@@ -1492,13 +1745,13 @@ static BOOL present_mtl4_body_impl(
         if (mtl4_wait_sem(mtl4_pres_sem[seed_slot], "present_fg_seed")) {
             if (mtl4_disp_done_val > 0) {
                 if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
-                    [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                    hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
                 }
                 mtl4_disp_done_val = 0;
             }
             if (mtl4_fg_done_val > 0) {
                 if (mtl4_fg_ev && mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
-                    [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+                    hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
                 }
                 mtl4_fg_done_val = 0;
             }
@@ -1542,27 +1795,28 @@ static BOOL present_mtl4_body_impl(
                 }
                 dispatch_semaphore_signal(ssem);
             }];
-            [q4 commit:&cb_seed4 count:1 options:sopts];
+            hg_hand(q4, cb_seed4, sopts);
             mtl4_last_on_m3 = 0;
         }
     }
 
     // Stage 2: cross-queue handoff from q4 (render + FG compute) to dq4 (display queue).
     u64 handoff_val = ++mtl4_xval;
-    [q4 signalEvent:mtl4_xev value:handoff_val];
+    hg_tell(q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
-    const int in_turn = present_when_done();
+    const int in_turn = !job && present_when_done();
     const u64 fg_wait_val = (fg_async_committed && mtl4_fg_done_val > 0 && mtl4_fg_ev) ? mtl4_fg_done_val : 0;
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     if (!in_turn) {
-        [dq4 waitForEvent:mtl4_xev value:handoff_val];
-        if (fg_wait_val > 0) [dq4 waitForEvent:mtl4_fg_ev value:fg_wait_val];
+        hg_wait(dq4, mtl4_xev, handoff_val);
+        if (fg_wait_val > 0) hg_wait(dq4, mtl4_fg_ev, fg_wait_val);
     }
 
-    // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
-    NSString *paired_shot_path = (visual_shot_fg_enabled() && fg_disp_ready && drawable_interp && pipeline)
+    // Stage 3a: compose the generated picture on the display queue.
+    NSString *paired_shot_path = (visual_shot_fg_enabled() && fg_disp_ready && made_target && pipeline)
         ? visual_shot_next_path() : nil;
-    if (fg_disp_ready && drawable_interp) {
+    BOOL made_submitted = fg_disp_ready && made_target;
+    if (made_submitted) {
         id<MTL4CommandAllocator> ialloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[disp_ip_slot];
         id<MTL4CommandBuffer> cb_i4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[disp_ip_slot];
         id<MTLBuffer> iubuf = mtl4_pres_ubuf[disp_ip_slot];
@@ -1575,8 +1829,9 @@ static BOOL present_mtl4_body_impl(
 
         [ialloc reset];
         [cb_i4 beginCommandBufferWithAllocator:ialloc];
+        if (job) [cb_i4 useResidencySet:job->residency];
 
-        id<MTLTexture> itarget = drawable_interp.texture;
+        id<MTLTexture> itarget = made_target;
         MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, disp_out_c.width, disp_out_c.height);
         id<MTLTexture> iscaled = (filter == 2)
             ? mtl4_fx4_prepare(disp_out_c, itarget.pixelFormat, (NSUInteger)iviewport.width, (NSUInteger)iviewport.height, &disp_i_retain)
@@ -1737,45 +1992,60 @@ static BOOL present_mtl4_body_impl(
                 if (error_word) atomic_fetch_add(error_word, 1);
                 mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
             }
+            if (job) fg_present_composed(job, FG_PRESENT_MADE, fb.error == nil);
             dispatch_semaphore_signal(isem);
         }];
-        if (!disp_bail_hold && spacing_enabled()) {
+        if (!job && !disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
-            spacing_slow = spacing_active(was_slow && !disp_reset_fg, fg_ema_dt);
+            int vrr_high = spacing_display_vrr_high_hz();
+            spacing_slow = spacing_active_for(was_slow && !disp_reset_fg, fg_ema_dt, vrr_high);
             if (spacing_slow) {
+                spacing_note_active(vrr_high);
                 disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
                 fg_pace_dt = disp_half_dt;
             }
+        } else if (spacing_slow && !spacing_enabled()) {
+            spacing_slow = 0;
+            os_unfair_lock_lock(&spacing_lock);
+            spacing_delay(&spacing, 0, 1);
+            os_unfair_lock_unlock(&spacing_lock);
         }
-        if (before_fg) pace_display(drawable_interp, frame_id, 1);
-        id<CAMetalDrawable> made = drawable_interp;
-        void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
-            interp_commit_ns = now_ns();
-            idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
-            [to waitForDrawable:made];
-            [to commit:&cb_i4 count:1 options:iopts];
-            [to signalDrawable:made];
-            const double when = in_turn ? on_step_show(made, frame_id) : 0;
-            if (when > 0) [made presentAtTime:when];
-            else [made present];
-        };
-        if (in_turn) show_made = show_it;
-        else show_it(dq4);
-        fg_note_shown();
-        drawable_interp = nil;
+        if (job) {
+            dispatch_group_enter(job->users);
+            hg_hand(dq4, cb_i4, iopts);
+        } else {
+            if (before_fg) pace_display(drawable_interp, frame_id, 1);
+            id<CAMetalDrawable> made = drawable_interp;
+            void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
+                interp_commit_ns = now_ns();
+                idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+                const double when = in_turn ? on_step_show(made, frame_id) : 0;
+                hg_picture(to, made);
+                hg_hand(to, cb_i4, iopts);
+                hg_show(to, made, 0, when, nil, 0);
+            };
+            if (in_turn) show_made = show_it;
+            else show_it(dq4);
+        }
+        fg_note_shown_kind(disp_fg_kind ? disp_fg_kind : HUD_FG_METALFX);
     } else if (fg_disp_ready) {
         dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
     }
 
-    // Stage 3b: real frame drawable blit on dedicated display queue dq4.
+    // Stage 3b: compose the rendered picture on the display queue.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
+        if (job && made_submitted) {
+            u64 disp_done = atomic_fetch_add_explicit(&mtl4_disp_val, 1, memory_order_acq_rel) + 1;
+            mtl4_disp_done_val = disp_done;
+            hg_tell(dq4, mtl4_disp_ev, disp_done);
+        }
         if (show_made)
             present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
                 pthread_mutex_lock(&mtl4_disp_commit_lock);
                 id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
-                [to waitForEvent:mtl4_xev value:handoff_val];
-                if (fg_wait_val > 0 && mtl4_fg_ev) [to waitForEvent:mtl4_fg_ev value:fg_wait_val];
+                hg_wait(to, mtl4_xev, handoff_val);
+                if (fg_wait_val > 0 && mtl4_fg_ev) hg_wait(to, mtl4_fg_ev, fg_wait_val);
                 show_made(to);
                 pthread_mutex_unlock(&mtl4_disp_commit_lock);
             });
@@ -1792,6 +2062,7 @@ static BOOL present_mtl4_body_impl(
     if (present_src) [real_retain addObject:present_src];
     [ralloc reset];
     [cb_r4 beginCommandBufferWithAllocator:ralloc];
+    if (job) [cb_r4 useResidencySet:job->residency];
 
 #ifdef HAYT_HAVE_FSR4
     if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))
@@ -1860,7 +2131,9 @@ static BOOL present_mtl4_body_impl(
     }
     if (fps_overlay_enabled() && fps_hud_pipeline) {
         struct fps_hud_uniform hud;
-        id<MTLTexture> htex = update_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok,
+        int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
+            : ((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+        id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil,
                                              target.width, viewport.width, viewport.height);
         if (htex) {
             [real_retain addObject:htex];
@@ -1917,6 +2190,7 @@ static BOOL present_mtl4_body_impl(
             if (error_word) atomic_fetch_add(error_word, 1);
             mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
         }
+        if (job) fg_present_composed(job, FG_PRESENT_REAL, fb.error == nil);
         dispatch_semaphore_signal(rsem);
     }];
 
@@ -1926,27 +2200,34 @@ static BOOL present_mtl4_body_impl(
         spacing_delay(&spacing, 0, 1);
         os_unfair_lock_unlock(&spacing_lock);
     }
-    if (before_fg) pace_display(drawable, frame_id, 0);
+    if (!job && before_fg) pace_display(drawable, frame_id, 0);
     u64 disp_done = atomic_fetch_add_explicit(&mtl4_disp_val, 1, memory_order_acq_rel) + 1;
     mtl4_disp_done_val = disp_done;
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
-        [to waitForDrawable:drawable];
-        [to commit:&cb_r4 count:1 options:ropts];
-        [to signalDrawable:drawable];
-        [to signalEvent:mtl4_disp_ev value:disp_done];
-        if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
-        else [drawable present];
+        hg_picture(to, drawable);
+        hg_hand(to, cb_r4, ropts);
+        hg_show(to, drawable, fg_paced_real ? (double)fg_pace_dt : 0, 0, mtl4_disp_ev, disp_done);
         mtl4_capture_scope_frame_boundary();
     };
-    if (in_turn) {
+    if (job) {
+        dispatch_group_enter(job->users);
+        hg_hand(dq4, cb_r4, ropts);
+        // This event protects FG inputs consumed by composition on dq4.
+        // Output slot reuse is separately protected through the last copy.
+        hg_tell(dq4, mtl4_disp_ev, disp_done);
+        mtl4_capture_scope_frame_boundary();
+        dispatch_group_enter(job->users);
+        double hold = fg_paced_real ? fg_pace_dt : 0;
+        present_in_turn(nil, 0, 0, ^{ fg_present_pair(job, made_submitted, hold); });
+    } else if (in_turn) {
         present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
             // The queue as it is now: a fault may have replaced it since.
             pthread_mutex_lock(&mtl4_disp_commit_lock);
             id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
             rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
             real_commit_ns = now_ns();
-            [to waitForEvent:mtl4_xev value:handoff_val];
-            if (fg_wait_val > 0 && mtl4_fg_ev) [to waitForEvent:mtl4_fg_ev value:fg_wait_val];
+            hg_wait(to, mtl4_xev, handoff_val);
+            if (fg_wait_val > 0 && mtl4_fg_ev) hg_wait(to, mtl4_fg_ev, fg_wait_val);
             if (show_made) show_made(to);
             show(to);
             pthread_mutex_unlock(&mtl4_disp_commit_lock);
@@ -1960,18 +2241,18 @@ static BOOL present_mtl4_body_impl(
     a->height = target.height;
     a->cpu_ns = now_ns() - start;
     a->ok = 1;
-    if (before_fg) pace_frame(a->frame, a->pipes_left, before_real - before_fg, real_ns, 1);
+    if (before_fg) pace_frame(a->frame, a->pipes_left, job ? 0 : before_real - before_fg, real_ns, 1);
     return YES;
 }
 
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns)
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg)
 {
     if (@available(macOS 26.0, *)) {
         return present_mtl4_body_impl(a, drawable, drawable_interp, target, fit, viewport,
-                                      pipeline, start, before_fg, before_real, real_ns);
+                                      pipeline, start, before_fg, before_real, real_ns, job, want_fg);
     }
     return NO;
 }
@@ -1979,16 +2260,17 @@ static BOOL present_mtl4_body(
 #else
 
 static int mtl4_fx_enabled(void) { return 0; }
+static BOOL mtl4_fg_present_available(void) { return NO; }
 static BOOL fg_risk_wanted(void) { return YES; }
 static void mtl4_fx_init(void) {}
 static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns)
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg)
 {
     (void)a; (void)drawable; (void)drawable_interp; (void)target; (void)fit; (void)viewport;
-    (void)pipeline; (void)start; (void)before_fg; (void)before_real; (void)real_ns;
+    (void)pipeline; (void)start; (void)before_fg; (void)before_real; (void)real_ns; (void)job; (void)want_fg;
     return NO;
 }
 

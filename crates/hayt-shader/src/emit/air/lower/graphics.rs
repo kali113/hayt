@@ -24,6 +24,7 @@ pub(crate) struct GfxSpec<'a> {
     pub threads: Option<[u32; 3]>,
     pub early_depth: bool,
     pub dual_source: bool,
+    pub hair_order: bool,
 }
 
 /// Active graphics lowering state held on `LowerCtx` during VS/PS/MS lowering.
@@ -43,7 +44,8 @@ pub(super) struct GfxState {
     /// Mesh vertex attribute index per output `sig_id` (`None` = `SV_Position`).
     pub mesh_attr_idx: HashMap<u32, Option<u32>>,
     /// Accumulated per-`(sig_id, vidx)` scalar writes for mesh `storeVertexOutput`,
-    /// recording the originating basic block so cross-block SSA dominance is never violated.
+    /// recording the originating DXIL basic block so linear mid-block splits
+    /// (e.g. heap buffer bounds checks) do not trigger false cross-block rejects.
     pub mesh_pending: HashMap<(u32, AirV), (usize, Vec<Option<AirV>>)>,
     /// Optional `air.thread_index_in_simdgroup` argument index when `waveGetLaneIndex` is live.
     pub lane_arg_idx: Option<u32>,
@@ -53,6 +55,8 @@ pub(super) struct GfxState {
     pub top_ab_idx: Option<u32>,
     pub res_heap_idx: Option<u32>,
     pub smp_heap_idx: Option<u32>,
+    pub rog_anchor_idx: Option<u32>,
+    pub arg_rog_anchor: Option<AirV>,
     pub vid_idx: Option<u32>,
     pub iid_idx: Option<u32>,
     pub bv_idx: Option<u32>,
@@ -260,7 +264,8 @@ pub(super) fn init_graphics(
     let (mut arg_lid, mut arg_tg_id, mut arg_gid, mut arg_tid_in_tg, mut arg_quad) = (None, None, None, None, None);
     let (mut arg_top_ab, mut arg_res_heap, mut arg_smp_heap) = (None, None, None);
     let (mut arg_base_vertex, mut arg_base_instance) = (None, None);
-    let (mut top_ab_idx, mut res_heap_idx, mut smp_heap_idx) = (None, None, None);
+    let (mut top_ab_idx, mut res_heap_idx, mut smp_heap_idx, mut rog_anchor_idx) = (None, None, None, None);
+    let mut arg_rog_anchor = None;
     let (mut vid_idx, mut iid_idx, mut bv_idx, mut bi_idx, mut quad_idx) = (None, None, None, None, None);
     let (mut tg_id_idx, mut tid_in_tg_idx, mut lid_idx, mut gid_idx, mut mesh_out_idx) = (None, None, None, None, None);
     let mut arg_mesh_out = None;
@@ -382,6 +387,12 @@ pub(super) fn init_graphics(
                 smp_heap_idx = Some(i);
                 arg_smp_heap = Some(v);
             }
+            if usage.rog_anchor {
+                let i32_p1 = air.ptr(i32_ty, 1);
+                let (i, v) = push_param(i32_p1);
+                rog_anchor_idx = Some(i);
+                arg_rog_anchor = Some(v);
+            }
 
             for (sig_id, el) in spec.inputs.iter().enumerate() {
                 match el.kind {
@@ -482,6 +493,9 @@ pub(super) fn init_graphics(
     extra_json.push_str(&format!(",\"heaps\":{}", usage.heap_mask()));
     if spec.dual_source && spec.stage == StageKind::Fragment {
         extra_json.push_str(",\"dual\":1");
+    }
+    if rog_anchor_idx.is_some() && spec.stage == StageKind::Fragment {
+        extra_json.push_str(",\"rog\":1");
     }
 
     // Optional `air.thread_index_in_simdgroup` when `waveGetLaneIndex` is live.
@@ -649,6 +663,8 @@ pub(super) fn init_graphics(
         top_ab_idx,
         res_heap_idx,
         smp_heap_idx,
+        rog_anchor_idx,
+        arg_rog_anchor,
         vid_idx,
         iid_idx,
         bv_idx,
@@ -943,11 +959,11 @@ impl<'a> LowerCtx<'a> {
                     val = self.air.emit(*ab, comp_ty, AirOp::Cast { op: CastOp::Bitcast, v: f });
                 }
                 let is_half = comp_ty == self.f16_ty;
-                let cur_ab = *ab;
+                let cur_bb = self.cur_dx_bb;
                 let ready = {
                     let g = self.gfx.as_mut()?;
-                    let entry = g.mesh_pending.entry((sig_id, vidx)).or_insert_with(|| (cur_ab, vec![None; cols]));
-                    if entry.0 != cur_ab {
+                    let entry = g.mesh_pending.entry((sig_id, vidx)).or_insert_with(|| (cur_bb, vec![None; cols]));
+                    if entry.0 != cur_bb {
                         super::super::set_why("mesh_cross_block_vout");
                         return None;
                     }
@@ -1143,6 +1159,7 @@ impl<'a> LowerCtx<'a> {
         let top_ab_idx = g.top_ab_idx;
         let res_heap_idx = g.res_heap_idx;
         let smp_heap_idx = g.smp_heap_idx;
+        let rog_anchor_idx = g.rog_anchor_idx;
         let vid_idx = g.vid_idx;
         let iid_idx = g.iid_idx;
         let bv_idx = g.bv_idx;
@@ -1317,6 +1334,34 @@ impl<'a> LowerCtx<'a> {
                 }
                 if let Some(i) = smp_heap_idx {
                     args_md.push(Some(mk_ab(&mut self.air, i, c1, "struct.smp_desc_heap_ab")));
+                }
+                if let Some(i) = rog_anchor_idx {
+                    let c_idx = self.air.c_u32(i);
+                    let vi = self.air.md_val(i32_ty, c_idx);
+                    let s_buf = self.air.md_str("air.buffer");
+                    let s_loc = self.air.md_str("air.location_index");
+                    let c5 = self.air.c_u32(5);
+                    let v5 = self.air.md_val(i32_ty, c5);
+                    let v1 = self.air.md_val(i32_ty, c1);
+                    let s_rw = self.air.md_str("air.read_write");
+                    let s_as = self.air.md_str("air.address_space");
+                    let s_rog = self.air.md_str("air.raster_order_group");
+                    let v0 = self.air.md_val(i32_ty, c0);
+                    let s_sz = self.air.md_str("air.arg_type_size");
+                    let c4 = self.air.c_u32(4);
+                    let v4 = self.air.md_val(i32_ty, c4);
+                    let s_al = self.air.md_str("air.arg_type_align_size");
+                    let s_atn = self.air.md_str("air.arg_type_name");
+                    let s_tn = self.air.md_str("uint");
+                    let s_an = self.air.md_str("air.arg_name");
+                    let s_nm = self.air.md_str("rog_anchor");
+                    args_md.push(Some(self.air.md_node(vec![
+                        Some(vi), Some(s_buf), Some(s_loc), Some(v5), Some(v1),
+                        Some(s_rw), Some(s_as), Some(v1),
+                        Some(s_rog), Some(v0),
+                        Some(s_sz), Some(v4), Some(s_al), Some(v4),
+                        Some(s_atn), Some(s_tn), Some(s_an), Some(s_nm),
+                    ])));
                 }
                 for inp in &in_elems {
                     let c_arg = self.air.c_u32(inp.arg_idx);

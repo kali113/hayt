@@ -5068,33 +5068,58 @@ pub(crate) mod tests {
 
     #[test]
     fn writing_guarantees_writable_under_concurrent_faults_and_takes() {
-        let p = pool(2);
-        let t = Arc::new(track(p, 2 * PAGE, true).expect("tracked"));
-        let _ = t.take(p, p + 2 * PAGE);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let t_take = t.clone();
-        let stop_take = stop.clone();
-        let th_take = std::thread::spawn(move || {
-            while !stop_take.load(Ordering::Acquire) {
-                let _ = Tracked::take_many(&[(&*t_take, p, p + 2 * PAGE)]);
+        for quiet in [false, true] {
+            striped::set_quiet_for_test(Some(quiet));
+            let p = pool(2);
+            let t = Arc::new(track(p, 2 * PAGE, true).expect("tracked"));
+            let _ = t.take(p, p + 2 * PAGE);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let t_take = t.clone();
+            let stop_take = stop.clone();
+            let th_take = std::thread::spawn(move || {
+                while !stop_take.load(Ordering::Acquire) {
+                    let _ = Tracked::take_many(&[(&*t_take, p, p + 2 * PAGE)]);
+                }
+            });
+            let stop_fault = stop.clone();
+            let th_fault = std::thread::spawn(move || {
+                let mut v = 1u8;
+                while !stop_fault.load(Ordering::Acquire) {
+                    // SAFETY: committed pool page owned by this test.
+                    unsafe { (p as *mut u8).write_volatile(v) };
+                    v = v.wrapping_add(1);
+                }
+            });
+            for _ in 0..80 {
+                let _w = writing(p, 2 * PAGE);
+                assert!(writable(p) && writable(p + PAGE), "writing() must guarantee PAGE_READWRITE (quiet={quiet})");
             }
-        });
-        let stop_fault = stop.clone();
-        let th_fault = std::thread::spawn(move || {
-            let mut v = 1u8;
-            while !stop_fault.load(Ordering::Acquire) {
-                // SAFETY: committed pool page owned by this test.
-                unsafe { (p as *mut u8).write_volatile(v) };
-                v = v.wrapping_add(1);
-            }
-        });
-        for _ in 0..80 {
-            let _w = writing(p, 2 * PAGE);
-            assert!(writable(p) && writable(p + PAGE), "writing() must guarantee PAGE_READWRITE");
+            stop.store(true, Ordering::Release);
+            th_take.join().expect("take thread");
+            th_fault.join().expect("fault thread");
+            drop(t);
+            // SAFETY: ours, no tracker holds it.
+            unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
         }
-        stop.store(true, Ordering::Release);
-        th_take.join().expect("take thread");
-        th_fault.join().expect("fault thread");
+        striped::set_quiet_for_test(None);
+    }
+
+    #[test]
+    fn quiet_writing_marks_and_reguards_guarded_pages() {
+        if !stripes() {
+            return;
+        }
+        striped::set_quiet_for_test(Some(true));
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        for _ in 0..3 {
+            let w = writing(p, PAGE);
+            assert!(writable(p), "guarded page must open for quiet writing");
+            drop(w);
+            assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)], "quiet write must be observed and re-guarded");
+        }
+        striped::set_quiet_for_test(None);
         drop(t);
         // SAFETY: ours, no tracker holds it.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };

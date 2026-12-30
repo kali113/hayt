@@ -21,6 +21,7 @@ pub mod display_target;
 pub mod firstperson;
 mod host;
 pub mod modules;
+pub mod movies;
 pub mod population;
 mod registry;
 pub mod runtime;

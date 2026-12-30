@@ -15,6 +15,14 @@ static int spacing_active(int active, double interval)
     return interval >= (active ? 0.042 : 0.046);
 }
 
+// On VRR or high-refresh (>=115 Hz) displays, closed-loop spacing runs at
+// all framerates to prevent 0.35x hold sawtooth without 60 Hz tick snapping.
+// On fixed low-refresh displays, keep stock pacing above ~22 FPS.
+static int spacing_active_for(int active, double interval, int vrr_or_high_hz)
+{
+    return vrr_or_high_hz ? 1 : spacing_active(active, interval);
+}
+
 static void spacing_sample(FGSpacing *s, unsigned long long epoch, unsigned long long frame,
                            double target, double generated, double real)
 {

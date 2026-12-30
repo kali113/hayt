@@ -7,6 +7,7 @@
 // bar and Dock for the new number of displays.
 static void disp_changed_main(const char *why)
 {
+    fg_present_invalidate_surface();
     atomic_fetch_add(&disp_epoch, 1);
     NSWindow *w = disp_window;
     if (w) disp_look_main(w);
@@ -21,7 +22,9 @@ static void disp_reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryF
 {
     (void)display; (void)info;
     if (flags & kCGDisplayBeginConfigurationFlag) return;
-    // Called on the main thread's run loop; one change sends one call per display, the epoch only has to move.
+    // Called on the main thread's run loop; one change sends one call per display.
+    fg_present_invalidate_surface();
+    atomic_store(&refit_now, 1);
     atomic_fetch_add(&disp_epoch, 1);
 }
 

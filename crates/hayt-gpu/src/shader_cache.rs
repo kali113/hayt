@@ -22,17 +22,33 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use hayt_pipeline::{Cache, Converter};
-use hayt_shader::emit::{HostShader, StaticSampler, UserData};
+use hayt_shader::emit::HostShader;
+use hayt_shader::emit::cache::{decode, encode};
+#[cfg(any(windows, target_os = "macos", test))]
+use hayt_shader::emit::cache::{decode_linked, encode_linked};
+#[cfg(windows)]
+use hayt_shader::emit::trace::{Context, Kind, Request, ResultRef};
+#[cfg(test)]
+use hayt_shader::emit::{StaticSampler, UserData};
+#[cfg(test)]
 use hayt_shader::{HwStage, RootType};
+
+#[cfg(windows)]
+pub(crate) mod capture;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the translator-keyed subdirectory inside `dir` without creating it.
+pub fn cache_bucket_dir(dir: PathBuf) -> PathBuf {
+    dir.join(&blake3::Hash::from(*build()).to_hex()[..16])
+}
+
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let dir = cache_bucket_dir(dir);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
@@ -96,7 +112,7 @@ fn host_wave32() -> bool {
     }
 }
 
-/// This file, whose `encode` and `decode` define the entries.
+/// Entries use `hayt_shader::emit::cache`.
 /// Bump whenever the on-disk [`HostShader`] encoding format changes.
 const SHADER_CACHE_FORMAT_VERSION: u32 = 2;
 
@@ -214,10 +230,17 @@ pub fn halves_shared_lds() -> bool {
 }
 
 /// Whether one-wave groups that share LDS get the exact order of
-/// `hayt_shader::emit::Options::lds_order` where there is one
+/// `hayt_shader::emit::Options::lds_order` in every program
 /// (`HAYT_HALVES_LDS_ORDER=1`; the rule is in `mac_switches`).
 pub fn halves_lds_order() -> bool {
     crate::mac_switches::lds_order()
+}
+
+/// Whether the program in `container` gets that order: with
+/// `HAYT_HALVES_LDS_ORDER=1`, or when the switch (or its default list)
+/// names the program's hash. What `run` applies per program.
+pub fn halves_lds_order_for(container: &[u8]) -> bool {
+    crate::mac_switches::lds_order_for(container)
 }
 
 /// Whether lane reads across 32-lane halves are handed over through
@@ -750,7 +773,7 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     let key = if options.dxil_fast_math {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"dxil fast math");
+        h.update(b"dxil fast math 2");
         *h.finalize().as_bytes()
     } else {
         key
@@ -831,6 +854,11 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"native atomics");
+        *h.finalize().as_bytes()
+    } else if options.hair_order && options.air_direct {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"hair order rog v1");
         *h.finalize().as_bytes()
     } else {
         key
@@ -978,6 +1006,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         air_direct: crate::mac_switches::air_direct(),
         air_bounds_check: crate::mac_switches::air_bounds_check(),
         native_atomics: crate::mac_switches::native_atomics(),
+        hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         reflection_limit: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
@@ -1023,7 +1052,7 @@ fn ray_queries_key(key: [u8; 32], positions_pool: bool, ray_own_lanes: bool) -> 
     *h.finalize().as_bytes()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn positions_pool_setting(metal_rt: bool, raw_mb: Option<&str>) -> bool {
     metal_rt
         && raw_mb
@@ -1036,7 +1065,21 @@ fn positions_pool_setting(metal_rt: bool, raw_mb: Option<&str>) -> bool {
 /// env rule as runtime so prewarmed shader cache keys match `hayt-rt.exe` when `HAYT_RAY_QUERIES=1`.
 fn positions_pool() -> bool {
     #[cfg(windows)]
-    return crate::metal::rt::positions_on();
+    {
+        let active = crate::metal::rt::positions_on();
+        if !active {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            let raw = std::env::var("HAYT_METAL_RT_POSITIONS_MB").ok();
+            if positions_pool_setting(crate::mac_switches::metal_rt(), raw.as_deref()) {
+                WARNED.get_or_init(|| {
+                    tracing::warn!(
+                        "ray queries: HAYT_METAL_RT_POSITIONS_MB is configured but the RT positions pool is unavailable; hashing \"no positions\" into shader cache keys (expect shader cache misses)"
+                    );
+                });
+            }
+        }
+        return active;
+    }
     #[cfg(target_os = "macos")]
     {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1107,6 +1150,16 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: hayt_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = host_shader_with_path(container, options);
+    (res, hit)
+}
+
+/// [`host_shader_with`] also returning the cache file path when the entry was
+/// read from or written to the on-disk shader cache (`HAYT_LEAN_SHADERS`).
+pub(crate) fn host_shader_with_path(
+    container: &[u8],
+    options: hayt_shader::emit::Options,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let edits = code_edits(container);
     let mut options = options;
     let hash16 = blake3::hash(container).to_hex()[..16].to_owned();
@@ -1153,12 +1206,12 @@ pub(crate) fn host_shader_with(
     let full = crate::full_reflections::on()
         && hayt_shader::emit::full_reflections_for(&blake3::hash(container).to_hex()[..16]);
     let bounded = makeup_fix_on() && hayt_shader::emit::view_ends_for(&blake3::hash(container).to_hex()[..16]);
-    let translate = |c: &[u8]| {
+    let unguarded = |c: &[u8]| {
         // The water's and the fog classifier's fixes wrap every translation of this program (below).
         let translate = |opts: hayt_shader::emit::Options| {
             hayt_shader::native::CODE_EDITS.set(edits.clone().unwrap_or_default());
             let make = |full| {
-                hayt_shader::emit::with_postfx_strips(strips, || {
+                let invoke = || hayt_shader::emit::with_postfx_strips(strips, || {
                     hayt_shader::emit::with_water_fixes(water || fog, || {
                         hayt_shader::emit::with_view_ends(bounded, || {
                             hayt_shader::emit::with_full_reflections(full, || {
@@ -1166,7 +1219,22 @@ pub(crate) fn host_shader_with(
                             })
                         })
                     })
-                })
+                });
+                #[cfg(windows)]
+                {
+                    let kind = Kind::Single(Context {
+                        strips,
+                        water: water || fog,
+                        bounded,
+                        full,
+                        edits: edits.as_deref().unwrap_or_default(),
+                    });
+                    capture::shader(Request { first: c, options: opts, kind }, invoke, |shader| {
+                        ResultRef::Single(shader)
+                    })
+                }
+                #[cfg(not(windows))]
+                invoke()
             };
             let made = match make(full) {
                 Err(why) if full => {
@@ -1212,6 +1280,7 @@ pub(crate) fn host_shader_with(
         }
         made.map_err(|e| e.to_string())
     };
+    let translate = |c: &[u8]| guarded(blake3::hash(c), || unguarded(c));
     // Diagnostic (`HAYT_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
     // programs are translated again, past the cache, and the log says how their wave64 halves
     // were handled.
@@ -1221,7 +1290,7 @@ pub(crate) fn host_shader_with(
             let made = translate(container);
             let report = hayt_shader::emit::last_halves_report();
             tracing::info!(hash = %hash, ok = made.is_ok(), report = ?report, "halves report");
-            return (made, false);
+            return (made, false, None);
         }
     }
     let build = translation_build(options);
@@ -1289,8 +1358,8 @@ pub(crate) fn host_shader_with(
     });
     let build = filled.as_ref().unwrap_or(build);
     match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
+        Some(cache) => cached_with_path(cache, build, container, translate),
+        None => (translate(container), false, None),
     }
 }
 
@@ -1343,11 +1412,21 @@ pub(crate) fn host_linked(
         ..options
     };
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
-    let translate = move || {
+    let unguarded = move || {
         let (mesh, pixel) = load();
-        hayt_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows)
-            .map_err(|e| e.to_string())
+        let invoke = || hayt_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows);
+        #[cfg(windows)]
+        let made = {
+            let kind = Kind::Linked { pixel: pixel.as_deref(), merge: merge_rows };
+            capture::shader(Request { first: &mesh, options, kind }, invoke, |pair| {
+                ResultRef::Linked(pair)
+            })
+        };
+        #[cfg(not(windows))]
+        let made = invoke();
+        made.map_err(|e| e.to_string())
     };
+    let translate = move || guarded(blake3::Hash::from(*mesh_hash), &unguarded);
     match CACHE.get() {
         Some(cache) => cached_linked(cache, &input, translate),
         None => (translate(), false),
@@ -1425,6 +1504,23 @@ fn cached_linked(
     (take_made().unwrap_or_else(|| (converter.translate)()), false)
 }
 
+/// Runs one translation, and turns a panic in the translator into the refusal of that program:
+/// a translation runs on the title's own threads, where a panic that unwinds out of the layer
+/// ends the game. A stack overflow or a memory fault is not caught.
+fn guarded<T>(hash: blake3::Hash, translate: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)).unwrap_or_else(|panic| {
+        // Set for one translation and cleared at its end, which a panic skips.
+        hayt_shader::native::CODE_EDITS.set(Vec::new());
+        let why = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("?");
+        tracing::error!(hash = %&hash.to_hex()[..16], panic = why, "shader translator panicked; program refused");
+        Err(format!("the translator panicked: {why}"))
+    })
+}
+
 /// [`translation_build`]'s part for the marks (mac, prep115): each kind of
 /// mark left out, and read marks left to the host (and checked), add their
 /// own words; both kept in the shader, as before, nothing.
@@ -1479,12 +1575,45 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+/// Reads only the translated `dxil` payload bytes from a `VSH2` shader cache
+/// entry, without decoding the rest of [`HostShader`].
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn read_cached_dxil(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAGIC: &[u8; 4] = b"VSH2";
+    const MAX_DXIL: usize = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_DXIL {
+        return None;
+    }
+    let mut dxil = vec![0u8; len];
+    file.read_exact(&mut dxil).ok()?;
+    Some(dxil)
+}
+
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = cached_with_path(cache, build, container, translate);
+    (res, hit)
+}
+
+fn cached_with_path(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -1509,7 +1638,7 @@ fn cached(
         if let Some(shader) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
-            return (shader, false);
+            return (shader, false, Some(path));
         }
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
@@ -1520,7 +1649,7 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return (shader, hit);
+            return (shader, hit, Some(path));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
@@ -1530,282 +1659,10 @@ fn cached(
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
         false,
+        None,
     )
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
-#[cfg(any(windows, target_os = "macos", test))]
-const LINKED_MAGIC: &[u8; 4] = b"VSL1";
-/// A container that does not translate: the reason follows.
-const REFUSED: &[u8; 4] = b"VSHE";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists; a refusal is its
-/// reason's text.
-fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
-    match translation {
-        Ok(s) => encode_host(s),
-        Err(reason) => [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    }
-}
-
-fn encode_host(s: &HostShader) -> Vec<u8> {
-    // Every field by name: a field added to `HostShader` must be added here
-    // (and to `decode`).
-    let HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_srv_bytes,
-        memory,
-        memory_writes,
-        view_addresses,
-        heap,
-        heap_writes,
-        view_marks,
-        host_reads,
-    } = s;
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, dxil.len() as u32);
-    out.extend(dxil);
-    word(&mut out, user_data.len() as u32);
-    for u in user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, samplers.len() as u32);
-    for sampler in samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, static_samplers.len() as u32);
-    for t in static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [root_cbvs, root_srvs, root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, root_srv_bytes.len() as u32);
-    for &(slot, end) in root_srv_bytes {
-        word(&mut out, u32::from(slot));
-        word(&mut out, end);
-    }
-    word(
-        &mut out,
-        u32::from(*memory)
-            | u32::from(*memory_writes) << 1
-            | u32::from(*view_addresses) << 2
-            | u32::from(*heap) << 3
-            | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
-    );
-    // mac (prep115): the read marks the host sets at a draw.
-    word(&mut out, host_reads.len() as u32);
-    for program in host_reads.iter() {
-        word(&mut out, program.len() as u32);
-        for &w in program {
-            word(&mut out, w);
-        }
-    }
-    out
-}
-
-fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_srv_bytes = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_srv_bytes.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let memory = r.word()?;
-    let n = r.word()? as usize;
-    let mut host_reads = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        let len = r.word()? as usize;
-        host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
-    }
-    r.0.is_empty().then_some(Ok(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_srv_bytes,
-        memory: memory & 1 != 0,
-        memory_writes: memory & 2 != 0,
-        view_addresses: memory & 4 != 0,
-        heap: memory & 8 != 0,
-        heap_writes: memory & 16 != 0,
-        view_marks: memory & 32 != 0,
-        host_reads: std::sync::Arc::new(host_reads),
-    }))
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>) -> Vec<u8> {
-    let (ms, ps) = match translation {
-        Ok(pair) => pair,
-        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    };
-    let ms_bytes = encode_host(ms);
-    let ps_bytes = ps.as_ref().map(encode_host);
-    let mut out = Vec::with_capacity(
-        4 + 4 + ms_bytes.len() + 1 + ps_bytes.as_ref().map_or(0, |b| 4 + b.len()),
-    );
-    out.extend_from_slice(LINKED_MAGIC);
-    out.extend_from_slice(&(ms_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&ms_bytes);
-    match ps_bytes {
-        Some(b) => {
-            out.push(1);
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(&b);
-        }
-        None => out.push(0),
-    }
-    out
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>), String>> {
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let rest = bytes.strip_prefix(LINKED_MAGIC)?;
-    let (len, rest) = rest.split_at_checked(4)?;
-    let ms_len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-    let (ms_raw, rest) = rest.split_at_checked(ms_len)?;
-    let ms = decode(ms_raw)?.ok()?;
-    let (&has_ps, rest) = rest.split_first()?;
-    let (ps, rest) = match has_ps {
-        0 => (None, rest),
-        1 => {
-            let (len, rest) = rest.split_at_checked(4)?;
-            let ps_len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-            let (ps_raw, rest) = rest.split_at_checked(ps_len)?;
-            (Some(decode(ps_raw)?.ok()?), rest)
-        }
-        _ => return None,
-    };
-    rest.is_empty().then_some(Ok((ms, ps)))
-}
 
 #[cfg(test)]
 mod tests {
@@ -2021,6 +1878,17 @@ mod tests {
         assert_ne!(translation_build(off), translation_build(on(0x3a4)));
         assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
         assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { frame_seconds_at: None, ..off }));
+    }
+
+    /// The LDS order (`Options::lds_order`) changes the translation, so the
+    /// cache keys on it; off, the key is the one without it, so only the
+    /// programs it is on for get new entries.
+    #[test]
+    fn the_cache_keys_on_lds_order() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { lds_order: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { lds_order: false, ..off }));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave
@@ -2362,6 +2230,29 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    #[test]
+    fn read_cached_dxil_reads_only_payload() {
+        let s = shader();
+        let bytes = encode(&Ok(s.clone()));
+        let dir = std::env::temp_dir().join(format!("hayt-dxil-read-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("entry.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_cached_dxil(&path).as_deref(), Some(s.dxil.as_slice()));
+        let refusal_path = dir.join("refusal.bin");
+        std::fs::write(&refusal_path, encode(&Err("bad".into()))).unwrap();
+        assert_eq!(read_cached_dxil(&refusal_path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_translator_panic_is_a_refusal_of_that_program() {
+        let hash = blake3::hash(b"program");
+        let got: Result<(), String> = super::guarded(hash, || panic!("no such opcode {}", 7));
+        assert_eq!(got.unwrap_err(), "the translator panicked: no such opcode 7");
+        assert_eq!(super::guarded(hash, || Ok(3)), Ok(3));
     }
 
     #[test]

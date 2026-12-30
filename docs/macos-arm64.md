@@ -58,7 +58,7 @@ No Apple Metal Shader Converter or GPTK `.dmg` is required to compile shaders �
 
 ## Playing and testing
 
-Launch with Native ARM64 Wine + ARM64EC + native Metal (MetalFX temporal or optional FSR 4 — `sh bridge/fsr4/install.sh` and `Hayt.app` **System → FSR 4 upscaler** automatically build `target/metal-arm64-fsr4` alongside the `x86_64` bridge):
+Launch with Native ARM64 Wine + ARM64EC + native Metal (`./setup.sh` sets up **FSR 4 v5.3** under `target/metal-arm64-fsr4` and **AMD Redstone** automatically with MetalFX fallback if offline; use `hayt install fsr4` / `hayt install redstone` or **System** in `Hayt.app` to reinstall or upgrade):
 
 ```sh
 ./target/release/hayt run "/path/to/<title executable>.exe"

@@ -117,14 +117,17 @@ fn quick(value: Option<&str>, default: bool) -> [bool; 2] {
 /// barriers at its common blocks cannot order by themselves gets the finer
 /// order of `hayt_shader::emit::lower::lds_order`
 /// (`hayt_shader::emit::Options::lds_order`,
-/// "Shared LDS"): only with `HAYT_HALVES_LDS_ORDER=1`. Exact where it
-/// applies; a program it cannot order stays refused, or runs unsynced with
-/// `HAYT_HALVES_SHARED_LDS=1`. This global form is only the `=1` setting;
-/// a hash list is read per container by [`lds_order_for`].
+/// "Shared LDS"): with `HAYT_HALVES_LDS_ORDER=1` in every program, or in
+/// the programs its hash list names (by default the four that share group
+/// memory in the brightness grid; the title profile's `[shaders]`, else
+/// `crate::title_defaults`). Exact where it applies; a program it cannot
+/// order stays refused, or runs unsynced with `HAYT_HALVES_SHARED_LDS=1`.
+/// This global form is only the `=1` setting; a hash list is read per
+/// container by [`lds_order_for`].
 pub(crate) fn lds_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("HAYT_HALVES_LDS_ORDER").ok().as_deref(), false);
+        let on = setting(crate::title_defaults::switch("HAYT_HALVES_LDS_ORDER").as_deref(), false);
         if on {
             tracing::info!(
                 "HAYT_HALVES_LDS_ORDER=1: one-wave64 groups that share LDS get group barriers where every lane runs, when that orders the LDS exactly"
@@ -135,9 +138,15 @@ pub(crate) fn lds_order() -> bool {
 }
 
 /// Whether the program in `container` gets the LDS order: with
-/// `HAYT_HALVES_LDS_ORDER=1`, or when the variable lists its hash.
+/// `HAYT_HALVES_LDS_ORDER=1`, or when the variable (or its default) lists
+/// its hash.
 pub(crate) fn lds_order_for(container: &[u8]) -> bool {
     let (all, only) = order_rule("HAYT_HALVES_LDS_ORDER");
+    order_matches(all, &only, container)
+}
+
+/// Whether `container` is one of `only`'s programs, or `all`.
+fn order_matches(all: bool, only: &[String], container: &[u8]) -> bool {
     all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
 }
 
@@ -460,6 +469,22 @@ pub(crate) fn native_atomics() -> bool {
     })
 }
 
+/// Whether Direct-AIR uses TBDR raster order group 0 with per-texture fences
+/// for pixel-local 64-bit typed texture `umax`/`umin` atomics when
+/// `HAYT_NATIVE_ATOMICS=0` (Apple GPU families 7 and 8).
+pub(crate) fn hair_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HAYT_HAIR_ORDER").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HAYT_HAIR_ORDER=1: TBDR raster order group OIT enabled for pixel-local 64-bit texture atomics"
+            );
+        }
+        on
+    })
+}
+
 /// Whether exact shorter f16 roundings apply
 /// (`hayt_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
 /// `HAYT_F16_LEAN=1`. Produces the same bits as the default exact forms.
@@ -679,7 +704,7 @@ fn uav_size_rule() -> &'static (bool, Vec<String>) {
 /// `HAYT_HALVES_ORDER=1`, or when the variable lists its hash.
 pub(crate) fn halves_order_for(container: &[u8]) -> bool {
     let (all, only) = order_rule("HAYT_HALVES_ORDER");
-    all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+    order_matches(all, &only, container)
 }
 
 fn order_rule(name: &'static str) -> (bool, Vec<String>) {
@@ -688,7 +713,7 @@ fn order_rule(name: &'static str) -> (bool, Vec<String>) {
     let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
     m.entry(name)
         .or_insert_with(|| {
-            let raw = std::env::var(name).ok();
+            let raw = crate::title_defaults::switch(name);
             let rule = uav_size(raw.as_deref());
             if rule.0 {
                 tracing::info!(switch = name, "=1: order is attempted in every program that needs it");
@@ -1152,6 +1177,28 @@ pub(crate) fn metal_rt_top_refit() -> u32 {
     })
 }
 
+/// mac, `HAYT_METAL_RT_TOP_NEW_PCT` (default `16`; `0`: legacy `room / 16` = 6.25%;
+/// needs [`metal_rt`]): maximum percentage of top-level room allowed to be newly
+/// arrived instances before falling back from refit to a full rebuild.
+pub(crate) fn metal_rt_top_new_pct() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !metal_rt() {
+            return 0;
+        }
+        let raw = std::env::var("HAYT_METAL_RT_TOP_NEW_PCT").ok();
+        let pct = match raw.as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some(s) => s.parse::<usize>().ok().map_or(16, |v| v.clamp(1, 50)),
+            None => 16,
+        };
+        if pct > 0 {
+            tracing::info!("HAYT_METAL_RT_TOP_NEW_PCT={pct}: relaxed TLAS refit new-instance limit");
+        }
+        pct
+    })
+}
+
 /// mac, `HAYT_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
@@ -1221,6 +1268,28 @@ pub(crate) fn metal_rt_coalesce_calls() -> bool {
         "HAYT_METAL_RT_COALESCE_CALLS",
         "consecutive ray-structure build or rehydrate calls on a command list are coalesced into one batch",
     )
+}
+
+/// mac, `HAYT_METAL_RT_REHYDRATE_BUDGET` (default `32`; `0`: unlimited; needs
+/// [`metal_rt`]): maximum static BLAS rehydrates recorded per frame before
+/// deferring overflow to subsequent frames.
+pub(crate) fn metal_rt_rehydrate_budget() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !metal_rt() {
+            return 0;
+        }
+        let raw = std::env::var("HAYT_METAL_RT_REHYDRATE_BUDGET").ok();
+        let budget = match raw.as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some(s) => s.parse::<usize>().ok().map_or(32, |v| v.clamp(1, 256)),
+            None => 32,
+        };
+        if budget > 0 {
+            tracing::info!("HAYT_METAL_RT_REHYDRATE_BUDGET={budget}: capping per-frame BLAS rehydrates");
+        }
+        budget
+    })
 }
 
 /// mac, `HAYT_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
@@ -2522,7 +2591,7 @@ pub(crate) fn key(
 pub(crate) mod tests {
     use super::{
         AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
-        heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
+        heap_sync_threads, key, order_matches, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
 
@@ -2835,6 +2904,32 @@ pub(crate) mod tests {
         // A list with a wrong entry is no list: every program, as unset.
         assert_eq!(whole_wave_lds(Some("0011223344556677,1")), None);
     }
+
+    #[test]
+    fn the_lds_order_default_names_the_four_programs_that_share_group_memory() {
+        let built_in = crate::title_defaults::built_in().halves_lds_order;
+        let (all, only) = uav_size(built_in.as_deref());
+        assert!(!all);
+        assert_eq!(
+            only,
+            ["9809b8d965b04935", "a2f1004f8d6d7aad", "bdf438d5731d36cc", "fd46520032208bed"].map(String::from)
+        );
+        // Every hash in the list is accepted, in the built-in order.
+        assert!(only.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        let program = b"a program";
+        let hash = blake3::hash(program).to_hex()[..16].to_owned();
+        assert!(order_matches(false, &[hash.clone()], program));
+        assert!(!order_matches(false, &only, program));
+        assert!(order_matches(true, &[], program));
+        // One wrong entry (17 digits) leaves no list at all: the rule is off.
+        let wrong = "9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc,fd465200322208bed";
+        assert_eq!(uav_size(Some(wrong)), (false, vec![]));
+        assert_eq!(uav_size(Some("1")), (true, vec![]));
+        for off in [None, Some(""), Some("0")] {
+            assert_eq!(uav_size(off), (false, vec![]), "{off:?}");
+        }
+    }
+
 
     #[test]
     fn the_heap_sync_ahead_is_off_unless_asked_and_takes_its_pause() {

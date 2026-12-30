@@ -36,11 +36,21 @@ struct DualSenseControls: View {
     @Binding var settings: Settings
     let seed: Settings
     @ViewState private var showing = false
+    @ViewState private var status = PadStatus()
 
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text("DualSense").fontWeight(.medium)
+                HStack(spacing: 8) {
+                    Text("DualSense").fontWeight(.medium)
+                    Text(status.count > 0 ? "Connected" : "Not connected")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(status.count > 0 ? ibad : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((status.count > 0 ? ibad : Color.white).opacity(0.10), in: Capsule())
+                        .overlay(Capsule().stroke((status.count > 0 ? ibad : Color.white).opacity(0.22), lineWidth: 0.75))
+                }
                 Text("Input, vibration, adaptive triggers and wired audio.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -49,6 +59,9 @@ struct DualSenseControls: View {
                 .accessibilityLabel("Configure DualSense")
                 .sheet(isPresented: $showing) { DualSenseSettings(settings: $settings, seed: seed) }
         }
+        .onAppear { status = PadStatus.connected() }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in status = PadStatus.connected() }
+        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in status = PadStatus.connected() }
     }
 }
 
@@ -65,7 +78,25 @@ private struct DualSenseSettings: View {
             HStack {
                 Text("DualSense").font(.title2.bold())
                 Spacer()
-                Button("Reset DualSense") { reset = true }.buttonStyle(.link)
+                Button("Reset DualSense") { reset = true }
+                    .buttonStyle(.link)
+                    .disabled(reset)
+            }
+            if reset {
+                InlineBanner(
+                    title: "Reset DualSense launch options?",
+                    message: "Restore DualSense defaults and button prompts. Your control layout and saved F10 choices stay unchanged.",
+                    icon: "arrow.counterclockwise.circle.fill",
+                    tint: coralAlert
+                ) {
+                    Button("Reset") {
+                        reset = false
+                        settings.resetPad(to: seed)
+                    }
+                    .buttonStyle(DestructiveCapsule())
+                    Button("Cancel") { reset = false }
+                        .buttonStyle(SecondaryCapsule())
+                }
             }
             ScrollView {
                 PadPanel(settings: $settings, status: status, expanded: $expanded)
@@ -79,15 +110,10 @@ private struct DualSenseSettings: View {
             }
         }
         .padding(20).frame(width: 720, height: 600)
+        .animation(.easeInOut(duration: 0.18), value: reset)
         .onAppear { refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in refresh() }
-        .alert("Reset DualSense launch options?", isPresented: $reset) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset", role: .destructive) { settings.resetPad(to: seed) }
-        } message: {
-            Text("Restore DualSense defaults and button prompts. Your control layout and saved F10 choices stay unchanged.")
-        }
     }
 
     private func refresh() {
@@ -150,7 +176,7 @@ struct PadPanel: View {
                     TextField("RRGGBB", text: Binding(
                         get: { settings.values[PadOptions.rgb] ?? "" },
                         set: { settings.values[PadOptions.rgb] = $0.isEmpty ? nil : $0 }
-                    )).textFieldStyle(.roundedBorder).frame(width: 175)
+                    )).textFieldStyle(.roundedBorder).frame(width: 215)
                         .accessibilityLabel("Custom light color, six hexadecimal digits")
                         .accessibilityHint(colorHelp)
                         .disabled(colorReason != nil)
@@ -191,17 +217,21 @@ struct PadPanel: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
+                        .help(reason ?? option.id)
                         Spacer()
-                        Picker(option.name, selection: Binding<String?>(
-                            get: { settings.values[option.id] }, set: { settings.selectPad(option.id, $0) }
-                        )) {
-                            Text(settings.padDefault(option)).tag(nil as String?)
-                            ForEach(option.choices, id: \.0) { value, label in
-                                Text(label).tag(Optional(value))
-                            }
-                        }.labelsHidden().frame(width: 175).accessibilityLabel(option.name)
-                            .accessibilityHint(help).disabled(reason != nil)
-                    }.help(reason ?? option.id)
+                        FixedWidthPopUpButton(
+                            items: [DropdownChoice(nil, settings.padDefault(option))]
+                                + option.choices.map { DropdownChoice($0.0, $0.1) },
+                            selection: settings.values[option.id],
+                            width: 215,
+                            separatorAfterFirst: true,
+                            accessibilityLabel: option.name,
+                            disabledTooltip: reason
+                        ) { settings.selectPad(option.id, $0) }
+                            .frame(width: 215)
+                            .accessibilityHint(help)
+                            .disabled(reason != nil)
+                    }
                 }
             }
         }

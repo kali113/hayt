@@ -10,6 +10,19 @@
 #define HAYT_BRIDGE_ABI_VERSION 42u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
+// Frame generation kind and Redstone math packed into reserved[0] (ABI 42 unchanged;
+// reserved[2] and reserved[3] are taken).
+#define HAYT_FG_KIND_MASK 0xffULL
+#define HAYT_FG_KIND_NONE 0ULL
+#define HAYT_FG_KIND_METALFX 1ULL
+#define HAYT_FG_KIND_REDSTONE 2ULL
+#define HAYT_REDSTONE_MATH_SHIFT 8u
+#define HAYT_REDSTONE_MATH_MASK 0xffULL
+#define HAYT_REDSTONE_MATH_AUTO 0ULL
+#define HAYT_REDSTONE_MATH_M5 1ULL
+#define HAYT_REDSTONE_MATH_SIMD 2ULL
+#define HAYT_REDSTONE_MATH_SIMD32 3ULL
+
 struct hayt_bridge_config {
     uint64_t version;
     uint64_t size_bytes;
@@ -27,7 +40,7 @@ struct hayt_bridge_config {
     uint64_t fg_scene;
     uint64_t fg_hitch_skip;
     uint64_t fg_ui_split;
-    uint64_t fg_spacing;
+    uint64_t fg_spacing; // 0=off, 1=on, 2=auto (VRR or >=115 Hz)
     uint64_t fg_flow_div;
     uint64_t hdr_enabled;
     uint64_t wire_overlay;

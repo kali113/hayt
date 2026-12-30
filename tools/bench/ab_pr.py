@@ -293,7 +293,7 @@ def run_interleaved_ab(
     profile: str,
     track: str,
     runtime: str,
-    console: str,
+    console: str | None,
     fg: str,
     pairs: int,
     cooldown: int,
@@ -359,13 +359,13 @@ def run_interleaved_ab(
                 profile,
                 "--runtime",
                 runtime,
-                "--console",
-                console,
                 "--fg",
                 fg,
                 "--out-dir",
                 str(pass_dir),
             ]
+            if console is not None:
+                cmd.extend(["--console", console])
             if arm_caches[arm] is not None:
                 cmd.extend(["--cache-dir", str(arm_caches[arm])])
             for item in arm_envs[arm]:
@@ -433,11 +433,17 @@ def run_interleaved_ab(
         )
         (out_dir / "ab-report.md").write_text(report_md, encoding="utf-8")
 
+        summary_console = console
+        if summary_console is None and manifest_a is not None:
+            m = re.search(r"\bconsole=(series-[sx])\b", manifest_a.body)
+            if m:
+                summary_console = m.group(1)
+
         summary = {
             "profile": profile,
             "track": track,
             "runtime": runtime,
-            "console": console,
+            "console": summary_console,
             "fg": fg,
             "pairs": pairs,
             "schedule": [arm for _, arm in schedule],
@@ -490,7 +496,12 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="Runtime selection (default: auto, matching hayt doctor)",
     )
-    ap.add_argument("--console", choices=("series-s", "series-x"), default="series-x")
+    ap.add_argument(
+        "--console",
+        choices=("series-s", "series-x"),
+        default=None,
+        help="Override HAYT_CONSOLE (default: inherit from --profile)",
+    )
     ap.add_argument("--fg", choices=("0", "1"), default="0")
     ap.add_argument("--pairs", type=int, default=2, help="Number of interleaved (A, B) pairs")
     ap.add_argument("--cooldown", type=int, default=25, help="Cooldown seconds between arms")

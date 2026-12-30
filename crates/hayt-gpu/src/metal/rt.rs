@@ -44,8 +44,8 @@
 //! shares its source's structure (`crate::rt`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -230,9 +230,9 @@ impl Runs {
 /// written on the CPU with its records; and a build always takes a new range (not written in
 /// place where the size is the same), so a list recorded before reads the copy it was bound to.
 struct Pool {
-    buffer: super::pages::Ours,
+    buffer: Arc<Buffer>,
     /// The replacements' ray counters (`u252 space1`): a replacement adds to 16 dwords from byte 34000.
-    counts: super::pages::Ours,
+    counts: Arc<Buffer>,
     size: u64,
     state: Mutex<PoolState>,
 }
@@ -337,19 +337,31 @@ fn pool() -> Option<&'static Pool> {
     }
     POOL.get_or_init(|| {
         let size = mb << 20;
-        let made = (|| {
-            Some(Pool {
-                buffer: super::pages::Ours::new(size as usize)?,
-                counts: super::pages::Ours::new(1 << 16)?,
-                size,
-                state: Mutex::new(PoolState { free: Runs::new(size), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
-            })
-        })();
-        match &made {
-            Some(_) => tracing::info!("HAYT_METAL_RT_POSITIONS_MB={mb}: each bottom level built has a copy of its triangles' positions in a pool of {mb} MiB"),
-            None => tracing::warn!("HAYT_METAL_RT_POSITIONS_MB={mb}: the pool could not be made; no positions are copied"),
-        }
-        made
+        let Some(m) = super::metal() else {
+            tracing::warn!(
+                "HAYT_METAL_RT_POSITIONS_MB={mb}: metal bridge unavailable; no positions are copied and ray-query shader cache keys will fall back to \"no positions\""
+            );
+            return None;
+        };
+        let Some(buffer) = Buffer::new(m, size as usize) else {
+            tracing::warn!(
+                "HAYT_METAL_RT_POSITIONS_MB={mb}: {mb} MiB pool buffer allocation failed; no positions are copied and ray-query shader cache keys will fall back to \"no positions\""
+            );
+            return None;
+        };
+        let Some(counts) = Buffer::new(m, 1 << 16) else {
+            tracing::warn!(
+                "HAYT_METAL_RT_POSITIONS_MB={mb}: 64 KiB counts buffer allocation failed; no positions are copied and ray-query shader cache keys will fall back to \"no positions\""
+            );
+            return None;
+        };
+        tracing::info!("HAYT_METAL_RT_POSITIONS_MB={mb}: each bottom level built has a copy of its triangles' positions in a pool of {mb} MiB");
+        Some(Pool {
+            buffer,
+            counts,
+            size,
+            state: Mutex::new(PoolState { free: Runs::new(size), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
+        })
     })
     .as_ref()
 }
@@ -379,7 +391,7 @@ pub(crate) fn positions_read(at: u64, dwords: usize) -> Vec<u32> {
     let p = pool().expect("the pool");
     assert!(at + 4 * dwords as u64 <= p.size);
     // SAFETY: inside the pool (checked); the test reads when the GPU is done.
-    unsafe { std::slice::from_raw_parts(p.buffer.at.add(at as usize).cast::<u32>(), dwords) }.to_vec()
+    unsafe { std::slice::from_raw_parts((p.buffer.cpu as *const u8).add(at as usize).cast::<u32>(), dwords) }.to_vec()
 }
 
 /// A bottom level's copy: its range taken, its header written, and one pass a geometry recorded
@@ -418,7 +430,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     for (i, words) in p.words.iter().enumerate() {
         head.push(first as u32);
         if words[7] > 0 {
-            stream.rt_positions((pool.buffer.handle(), at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
+            stream.rt_positions((pool.buffer.handle, at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
             let base = RT_BOTTOM_HEAD + RT_GEOMETRY * i;
             for &(operand, va, bytes) in p.fixes.iter().filter(|f| (base..base + RT_GEOMETRY).contains(&f.0)) {
                 let operand = RT_POSITIONS_HEAD + operand - base;
@@ -428,8 +440,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
         first += words[7];
     }
     head.push(first as u32);
-    // SAFETY: the range's own first bytes in the pool, which no pass writes (they write from `header` on).
-    unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), pool.buffer.at.add(at as usize), 4 * head.len()) };
+    pool.buffer.write(at as usize, &head);
     Some(range)
 }
 
@@ -516,6 +527,7 @@ impl Built {
 
 /// What a list's commands name, kept until the list has run.
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) enum Kept {
     /// A structure the list traces, or reads (a copy's source).
     Built(Arc<Built>),
@@ -667,6 +679,13 @@ pub(crate) fn structure(at: u64) -> Option<Arc<Built>> {
 /// The structure named `at` ends: a build there was refused, so what stood there is not what
 /// The title has there now.
 pub(crate) fn ended(at: u64) {
+    if HAS_DEFERRED.load(Ordering::Acquire) {
+        let mut q = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        if q.cancel(at) {
+            REHYDRATE_BUDGET_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        q.sync_flag();
+    }
     let gone = {
         let mut m = map();
         let g = m.remove(&at);
@@ -797,11 +816,175 @@ impl PendingRtBatch {
 /// `[calls_merged, flushes]` recorded under `HAYT_METAL_RT_COALESCE_CALLS=1`.
 static COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+const MAX_DEFERRED_REHYDRATES: usize = 512;
+
+/// `[deferred, drained, cancelled_or_spilled]` for `HAYT_METAL_RT_REHYDRATE_BUDGET`.
+static REHYDRATE_BUDGET_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HAS_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+struct DeferredRehydrates {
+    frame: u64,
+    used: usize,
+    queue: VecDeque<Job>,
+}
+
+impl DeferredRehydrates {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, used: 0, queue: VecDeque::new() }
+    }
+
+    fn sync_flag(&self) {
+        HAS_DEFERRED.store(!self.queue.is_empty(), Ordering::Release);
+    }
+
+    fn advance_frame(&mut self, frame: u64) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.used = 0;
+        }
+    }
+
+    fn cancel(&mut self, dest: u64) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|j| j.dest != dest);
+        let removed = before != self.queue.len();
+        if removed {
+            self.sync_flag();
+        }
+        removed
+    }
+
+    fn take_dest(&mut self, dest: u64) -> Option<Job> {
+        let idx = self.queue.iter().position(|j| j.dest == dest)?;
+        let job = self.queue.remove(idx);
+        self.sync_flag();
+        job
+    }
+
+    fn drain_budget(&mut self, frame: u64, budget: usize, incoming_dests: &[u64]) -> Vec<Job> {
+        self.advance_frame(frame);
+        if !incoming_dests.is_empty() && !self.queue.is_empty() {
+            let before = self.queue.len();
+            self.queue.retain(|j| !incoming_dests.contains(&j.dest));
+            let cancelled = before - self.queue.len();
+            if cancelled > 0 {
+                REHYDRATE_BUDGET_STATS[2].fetch_add(cancelled as u64, Ordering::Relaxed);
+            }
+        }
+        if self.queue.is_empty() || budget == 0 || self.used >= budget {
+            self.sync_flag();
+            return Vec::new();
+        }
+        let take = (budget - self.used).min(self.queue.len());
+        let mut drained = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(job) = self.queue.pop_front() {
+                drained.push(job);
+            }
+        }
+        self.used += drained.len();
+        self.sync_flag();
+        drained
+    }
+
+    fn split_rehydrates(&mut self, frame: u64, budget: usize, jobs: Vec<Job>, asks: &[(u64, u64)]) -> (Vec<Job>, usize, usize) {
+        self.advance_frame(frame);
+        if !jobs.is_empty() && !self.queue.is_empty() {
+            let before = self.queue.len();
+            self.queue.retain(|q| !jobs.iter().any(|j| j.dest == q.dest));
+            let cancelled = before - self.queue.len();
+            if cancelled > 0 {
+                REHYDRATE_BUDGET_STATS[2].fetch_add(cancelled as u64, Ordering::Relaxed);
+            }
+        }
+        if budget == 0 {
+            self.sync_flag();
+            return (jobs, 0, 0);
+        }
+        let mut immediate = Vec::with_capacity(jobs.len().min(budget + 4));
+        let mut deferred = 0usize;
+        let mut spilled = 0usize;
+        for job in jobs {
+            let deferrable = !job.top && !asks.iter().any(|&(name, _)| name == job.dest);
+            if !deferrable || self.used < budget {
+                if !job.top {
+                    self.used += 1;
+                }
+                immediate.push(job);
+            } else {
+                self.queue.push_back(job);
+                deferred += 1;
+                while self.queue.len() > MAX_DEFERRED_REHYDRATES {
+                    if let Some(oldest) = self.queue.pop_front() {
+                        immediate.push(oldest);
+                        spilled += 1;
+                    }
+                }
+            }
+        }
+        self.sync_flag();
+        (immediate, deferred, spilled)
+    }
+}
+
+static DEFERRED_REHYDRATES: Mutex<DeferredRehydrates> = Mutex::new(DeferredRehydrates::new());
+
+fn rehydrate_budget() -> usize {
+    if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_rehydrate_budget() }
+}
+
+/// Applies the per-frame BLAS rehydrate budget, returning `(drained, immediate)`.
+fn schedule_rt_jobs(budget: usize, frame: u64, jobs: Vec<Job>, rehydrate: bool, asks: &[(u64, u64)]) -> (Vec<Job>, Vec<Job>) {
+    if budget == 0 {
+        return (Vec::new(), jobs);
+    }
+    let incoming_dests: Vec<u64> = if HAS_DEFERRED.load(Ordering::Acquire) {
+        jobs.iter().map(|j| j.dest).collect()
+    } else {
+        Vec::new()
+    };
+    let (drained, immediate, deferred, spilled) = {
+        let mut q = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        let drained = q.drain_budget(frame, budget, &incoming_dests);
+        if rehydrate {
+            let (immediate, deferred, spilled) = q.split_rehydrates(frame, budget, jobs, asks);
+            (drained, immediate, deferred, spilled)
+        } else {
+            (drained, jobs, 0, 0)
+        }
+    };
+    if deferred > 0 {
+        REHYDRATE_BUDGET_STATS[0].fetch_add(deferred as u64, Ordering::Relaxed);
+    }
+    if !drained.is_empty() {
+        REHYDRATE_BUDGET_STATS[1].fetch_add(drained.len() as u64, Ordering::Relaxed);
+    }
+    if spilled > 0 {
+        REHYDRATE_BUDGET_STATS[2].fetch_add(spilled as u64, Ordering::Relaxed);
+    }
+    (drained, immediate)
+}
+
 /// The title copied the structure named `source` to `dest`: both name one Metal structure
 /// from here on, until either is built at again.
 pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
     if crate::mac_switches::metal_rt_coalesce_calls() {
         crate::list::metal::flush_rt(list as crate::object::This);
+    }
+    if HAS_DEFERRED.load(Ordering::Acquire) {
+        let src_job = {
+            let mut q = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+            if q.cancel(dest) {
+                REHYDRATE_BUDGET_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            q.take_dest(source)
+        };
+        if let (Some(job), Some(m)) = (src_job, super::metal()) {
+            let mut job = Some(job);
+            crate::list::metal::structures(list as crate::object::This, |stream| {
+                record_jobs(m, stream, job.take().into_iter().collect(), true)
+            });
+        }
     }
     // Stage 3 (`HAYT_METAL_RT_COPY`): a bottom level's copy is a structure of its own.
     if copy_on()
@@ -925,16 +1108,37 @@ fn top_refits() -> u32 {
     if test_switch(16) { 4 } else { crate::mac_switches::metal_rt_top_refit() }
 }
 
+/// `HAYT_METAL_RT_TOP_NEW_PCT`: maximum newly arrived instances allowed during a top-level refit.
+fn top_new_limit_for(room: usize, pct: usize) -> usize {
+    if pct == 0 {
+        room / 16
+    } else {
+        (room.saturating_mul(pct) / 100).max(room / 16)
+    }
+}
+
+fn top_new_limit(room: usize) -> usize {
+    let pct = if cfg!(test) { 16 } else { crate::mac_switches::metal_rt_top_new_pct() };
+    top_new_limit_for(room, pct)
+}
+
 /// The places the top level at `dest` is built with for `n` instances under [`top_refits`]: some room, so that a few more or
 /// fewer keep the count, which a refit may not change, and the room it stands with while that fits.
 fn top_room_with(existing: Option<&Built>, n: usize) -> usize {
     if top_refits() == 0 || n == 0 {
         return n;
     }
-    let room = (n + n / 16).next_multiple_of(64);
+    let relaxed = !cfg!(test) && crate::mac_switches::metal_rt_top_new_pct() > 0;
+    let (room, max_slack) = if relaxed {
+        let r = (n + n / 8).next_multiple_of(64);
+        (r, r + r / 4 + 64)
+    } else {
+        let r = (n + n / 16).next_multiple_of(64);
+        (r, r + r / 8 + 64)
+    };
     existing
         .and_then(|s| s.places.as_ref().map(|p| p.now.len()))
-        .filter(|&stands| stands >= n && stands <= room + room / 8 + 64)
+        .filter(|&stands| stands >= n && stands <= max_slack)
         .unwrap_or(room)
 }
 
@@ -1065,10 +1269,106 @@ impl<K: std::hash::Hash + Eq> Chains<K> {
         self.remove_link(&key, before, found);
         Some(found as usize)
     }
+
+    /// Removes a specific node index `target` from `key`'s chain if present.
+    fn remove_index(&mut self, key: &K, target: u32) -> bool {
+        let Some(first) = self.first.get_mut(key) else { return false };
+        let mut before = NONE;
+        let mut at = *first;
+        while at != NONE {
+            if at == target {
+                let rest = self.next[at as usize];
+                if before == NONE { *first = rest } else { self.next[before as usize] = rest }
+                return true;
+            }
+            before = at;
+            at = self.next[at as usize];
+        }
+        false
+    }
+}
+
+/// Assigns each newly arrived instance index in `new` to the nearest free slot in `free`.
+/// Falls back to a 32 m × 32 m XZ cell index when `new.len() * free.len()` exceeds 2,048.
+fn assign_free_slots(list: &mut [Placed3], new: &[usize], now: &[[f32; 3]], free: &mut Vec<u32>) -> Option<()> {
+    if new.len() > free.len() {
+        return None;
+    }
+    if new.is_empty() {
+        return Some(());
+    }
+    if new.len().saturating_mul(free.len()) <= 2048 {
+        for &i in new {
+            let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
+            list[i].2 = free.swap_remove(near);
+        }
+        return Some(());
+    }
+    let cell32 = |v: f32| {
+        let q = v * 0.03125;
+        let qi = q as i32;
+        if q < qi as f32 { qi - 1 } else { qi }
+    };
+    let mut free_chains = Chains::new(
+        free.len(),
+        (0..free.len()).map(|k| {
+            let p = &now[free[k] as usize];
+            (k, (cell32(p[0]), cell32(p[2])))
+        }),
+    );
+    let mut used = vec![false; free.len()];
+    for &i in new {
+        let pos = &list[i].1;
+        let (bx, bz) = (cell32(pos[0]), cell32(pos[2]));
+        let mut best: Option<(f32, (i32, i32), u32, u32)> = None;
+        let mut limit = f32::INFINITY;
+        'neighborhood: for dx in -1..=1 {
+            for dz in -1..=1 {
+                let key = (bx + dx, bz + dz);
+                if let Some((d, before, found)) = free_chains.find_nearest(&key, limit, 1e-4, |k| apart(&now[free[k] as usize], pos)) {
+                    limit = d;
+                    best = Some((d, key, before, found));
+                    if d <= 1e-4 {
+                        break 'neighborhood;
+                    }
+                }
+            }
+        }
+        let chosen = match best {
+            Some((_, key, before, found)) => {
+                free_chains.remove_link(&key, before, found);
+                found as usize
+            }
+            None => {
+                let near = (0..free.len())
+                    .filter(|&k| !used[k])
+                    .min_by(|&a, &b| apart(&now[free[a] as usize], pos).total_cmp(&apart(&now[free[b] as usize], pos)))?;
+                let p = &now[free[near] as usize];
+                let key = (cell32(p[0]), cell32(p[2]));
+                let _ = free_chains.remove_index(&key, near as u32);
+                near
+            }
+        };
+        used[chosen] = true;
+        list[i].2 = free[chosen];
+    }
+    let mut write = 0usize;
+    for read in 0..free.len() {
+        if !used[read] {
+            free[write] = free[read];
+            write += 1;
+        }
+    }
+    free.truncate(write);
+    Some(())
 }
 
 /// [`lay_out`] for a refit: fills in the places of `list`; every place's position now, and the free ones. None: too much is new.
 fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+    keep_places_with(then, list, room, top_new_limit(room))
+}
+
+fn keep_places_with(then: &Places, list: &mut [Placed3], _room: usize, max_new: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
     let old = &then.list;
     let had = |k: &usize| old[*k].2 != NONE;
     // Positions are the camera's: all that stands still moves by the same each frame. That is the middle of how far those
@@ -1159,17 +1459,14 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
             }
             None => new.push(i),
         }
-        if new.len() > room / 16 {
+        if new.len() > max_new {
             return None;
         }
     }
     let mut free = then.free.clone();
     free.extend((0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| old[k].2));
     TOP_REFITS[4].fetch_add(new.len() as u64, Ordering::Relaxed);
-    for i in new {
-        let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
-        list[i].2 = free.swap_remove(near);
-    }
+    assign_free_slots(list, &new, &now, &mut free)?;
     for e in list.iter().filter(|e| e.2 != NONE) {
         now[e.2 as usize] = e.1;
     }
@@ -1766,7 +2063,18 @@ fn place(
 pub(crate) fn flush_batch(m: &Metal, stream: &mut Stream, batch: PendingRtBatch) -> (Vec<Kept>, Vec<u64>) {
     COALESCED[0].fetch_add(batch.calls, Ordering::Relaxed);
     COALESCED[1].fetch_add(1, Ordering::Relaxed);
-    let mut kept = record_jobs(m, stream, batch.jobs, batch.rehydrate);
+    let (drained, immediate) = schedule_rt_jobs(rehydrate_budget(), crate::frame::current(), batch.jobs, batch.rehydrate, &batch.asks);
+    let mut kept = if batch.rehydrate {
+        let mut jobs = drained;
+        jobs.extend(immediate);
+        if jobs.is_empty() { Vec::new() } else { record_jobs(m, stream, jobs, true) }
+    } else {
+        let mut k = if drained.is_empty() { Vec::new() } else { record_jobs(m, stream, drained, true) };
+        if !immediate.is_empty() {
+            k.extend(record_jobs(m, stream, immediate, false));
+        }
+        k
+    };
     let mut written = Vec::new();
     kept.extend(answer(stream, &batch.asks, &mut written));
     (kept, written)
@@ -1783,10 +2091,27 @@ pub(crate) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u6
         return;
     }
     let Some(m) = super::metal() else { return };
-    let mut jobs = Some(jobs);
+    let (drained, immediate) = schedule_rt_jobs(rehydrate_budget(), crate::frame::current(), jobs, rehydrate, &asks);
+    if drained.is_empty() && immediate.is_empty() && asks.is_empty() {
+        return;
+    }
+    let mut drained = Some(drained);
+    let mut immediate = Some(immediate);
     let mut written = Vec::new();
     let done = crate::list::metal::structures(list as crate::object::This, |stream| {
-        let mut kept = record_jobs(m, stream, jobs.take().unwrap_or_default(), rehydrate);
+        let d = drained.take().unwrap_or_default();
+        let imm = immediate.take().unwrap_or_default();
+        let mut kept = if rehydrate {
+            let mut all = d;
+            all.extend(imm);
+            if all.is_empty() { Vec::new() } else { record_jobs(m, stream, all, true) }
+        } else {
+            let mut k = if d.is_empty() { Vec::new() } else { record_jobs(m, stream, d, true) };
+            if !imm.is_empty() {
+                k.extend(record_jobs(m, stream, imm, false));
+            }
+            k
+        };
         kept.extend(answer(stream, &asks, &mut written));
         kept
     });
@@ -2974,6 +3299,15 @@ pub(crate) fn tick() {
             t[0], t[1], t[2], t[3], top_refits(), t[4]
         );
     }
+    let rb_def = REHYDRATE_BUDGET_STATS[0].load(Ordering::Relaxed);
+    if rb_def > 0 {
+        let rb_drain = REHYDRATE_BUDGET_STATS[1].load(Ordering::Relaxed);
+        let rb_cancel = REHYDRATE_BUDGET_STATS[2].load(Ordering::Relaxed);
+        let qlen = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner()).queue.len();
+        tracing::info!(
+            "metal rt: rehydrate budget: deferred {rb_def}, drained {rb_drain}, cancelled/spilled {rb_cancel}, queued {qlen}"
+        );
+    }
     if let Some(p) = pool() {
         let s = p.state.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
@@ -2988,7 +3322,7 @@ pub(crate) fn tick() {
         // The ray counters, as a replacement adds to them (16 dwords from byte 34000): per position block lanes at
         // its position test, lanes with positions, normals of length 0; then lanes at the facing test and passing it.
         // SAFETY: inside the counters' 64 KiB; the GPU adds to them while this reads, for a log.
-        let c: [u32; 14] = std::array::from_fn(|i| unsafe { p.counts.at.add(34000 + 4 * i).cast::<u32>().read_volatile() });
+        let c: [u32; 14] = std::array::from_fn(|i| unsafe { (p.counts.cpu as *const u8).add(34000 + 4 * i).cast::<u32>().read_volatile() });
         if c.iter().any(|&n| n != 0) {
             tracing::info!(
                 "metal rt: positions read by replacements since the start (wrapping): blocks' lanes at the position test / with positions / normals of length 0: {}/{}/{}, {}/{}/{}, {}/{}/{}, {}/{}/{}; lanes at the facing test {}, passing it {}",
@@ -3448,5 +3782,99 @@ mod tests {
         assert!(resting.ready(14).is_empty());
         assert_eq!(resting.ready(15), [8]);
         assert!(resting.ready(1000).is_empty());
+    }
+
+    #[test]
+    fn keep_places_respects_relaxed_new_limit() {
+        const ROOM: usize = 200;
+        const BLAS: u64 = 0x2000_0000;
+        let old_positions: Vec<[f32; 3]> = (0..ROOM).map(|k| [(k as f32) * 20.0, 0.0, 0.0]).collect();
+        let old_list: Vec<Placed3> = old_positions.iter().enumerate().map(|(k, &p)| (BLAS, p, k as u32)).collect();
+        let then = Places { list: old_list, now: old_positions.clone(), free: Vec::new() };
+        // Replace 20 instances (10%) with far-away new BLAS entries.
+        let mut base_list: Vec<Placed3> = old_positions
+            .iter()
+            .enumerate()
+            .map(|(k, &p)| if k < 20 { (BLAS + 0x100 + k as u64, [p[0] + 500.0, 0.0, 500.0], 0) } else { (BLAS, p, 0) })
+            .collect();
+        let mut legacy = base_list.clone();
+        assert!(keep_places_with(&then, &mut legacy, ROOM, top_new_limit_for(ROOM, 0)).is_none());
+        let (now, free) = keep_places_with(&then, &mut base_list, ROOM, top_new_limit_for(ROOM, 16)).expect("10% fits under 16% limit");
+        assert!(free.is_empty());
+        assert_eq!(now.len(), ROOM);
+    }
+
+    #[test]
+    fn assign_free_slots_bucketed_matches_all_and_preserves_uniqueness() {
+        const ROOM: usize = 2048;
+        const NEW: usize = 250;
+        const FREE: usize = 400;
+        let now: Vec<[f32; 3]> = (0..ROOM)
+            .map(|k| [((k % 64) as f32) * 18.0, 0.0, ((k / 64) as f32) * 18.0])
+            .collect();
+        let mut free: Vec<u32> = (0..FREE as u32).map(|k| k * 3).collect();
+        let new_indices: Vec<usize> = (0..NEW).collect();
+        let mut list: Vec<Placed3> = (0..NEW)
+            .map(|k| {
+                // Mix nearby slots with far-out positions to exercise both 3x3 cells and fallback.
+                let pos = if k % 10 == 0 {
+                    [10_000.0 + k as f32, 0.0, 10_000.0]
+                } else {
+                    now[(k * 3) % (FREE * 3)]
+                };
+                (0x100 + k as u64, pos, NONE)
+            })
+            .collect();
+        assign_free_slots(&mut list, &new_indices, &now, &mut free).expect("250 fit in 400 free slots");
+        assert_eq!(free.len(), FREE - NEW);
+        let remaining: std::collections::HashSet<u32> = free.iter().copied().collect();
+        let mut assigned = std::collections::HashSet::new();
+        for e in &list {
+            assert_ne!(e.2, NONE);
+            assert!(assigned.insert(e.2), "duplicate free slot {}", e.2);
+            assert!(!remaining.contains(&e.2), "assigned slot {} still marked free", e.2);
+        }
+    }
+
+    #[test]
+    fn deferred_rehydrates_budget_drain_cancel_copy_and_spill() {
+        let mut d = DeferredRehydrates::new();
+        // 1. 25 rehydrates with budget 12: 12 immediate, 13 deferred.
+        let batch: Vec<Job> = (0..25).map(|i| dummy_job(0x1000 + i * 0x100)).collect();
+        let (imm, def, spilled) = d.split_rehydrates(1, 12, batch, &[]);
+        assert_eq!((imm.len(), def, spilled, d.queue.len()), (12, 13, 0, 13));
+
+        // 2. Top-level and ask-bearing jobs bypass the cap and stay immediate.
+        let mut top_job = dummy_job(0x9000);
+        top_job.top = true;
+        let ask_job = dummy_job(0xA000);
+        let (imm2, def2, spilled2) = d.split_rehydrates(1, 12, vec![top_job, ask_job, dummy_job(0xB000)], &[(0xA000, 0xC000)]);
+        assert_eq!(imm2.iter().map(|j| j.dest).collect::<Vec<_>>(), vec![0x9000, 0xA000]);
+        assert_eq!((def2, spilled2, d.queue.len()), (1, 0, 14));
+
+        // 3. Cancel removes a queued dest; take_dest extracts source for copied().
+        assert!(d.cancel(0x1000 + 13 * 0x100));
+        assert!(!d.cancel(0xDEAD));
+        let extracted = d.take_dest(0x1000 + 14 * 0x100).expect("queued source exists");
+        assert_eq!(extracted.dest, 0x1000 + 14 * 0x100);
+        assert_eq!(d.queue.len(), 12);
+
+        // 4. Cross-frame drain on frame 2 respects budget 12 and cancels incoming dynamic dest.
+        let superseded = 0x1000 + 15 * 0x100;
+        let drained = d.drain_budget(2, 12, &[superseded]);
+        assert_eq!(drained.len(), 11);
+        assert!(!drained.iter().any(|j| j.dest == superseded));
+        assert_eq!(d.queue.len(), 0);
+
+        // 5. MAX_DEFERRED_REHYDRATES cap spills oldest jobs into immediate batch.
+        let mut d2 = DeferredRehydrates::new();
+        let big: Vec<Job> = (0..(MAX_DEFERRED_REHYDRATES as u64 + 10)).map(|i| dummy_job(0x20000 + i * 0x100)).collect();
+        let (imm_big, def_big, spill_big) = d2.split_rehydrates(3, 4, big, &[]);
+        assert_eq!(d2.queue.len(), MAX_DEFERRED_REHYDRATES);
+        assert_eq!(def_big, MAX_DEFERRED_REHYDRATES + 6);
+        assert_eq!(spill_big, 6);
+        assert_eq!(imm_big.len(), 4 + 6);
+        assert_eq!(imm_big[0].dest, 0x20000);
+        assert_eq!(imm_big[4].dest, 0x20000 + 4 * 0x100);
     }
 }

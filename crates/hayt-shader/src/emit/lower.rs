@@ -142,6 +142,9 @@ pub(crate) struct Lowered {
     /// True if lowering emitted a native 64-bit typed texture atomic
     /// (`air_direct` + `native_atomics`).
     pub used_native_tex_atomic64: bool,
+    /// True if lowering emitted a TBDR raster-order-group 64-bit typed texture
+    /// atomic (`air_direct` + `hair_order` + `!native_atomics`).
+    pub used_hair_order: bool,
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`).
     pub host_reads: Vec<Vec<u32>>,
@@ -282,7 +285,7 @@ pub(crate) struct Parts<'a> {
 
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    Retry(Vec<(Value, Why)>),
     Fail(ShaderError),
 }
 
@@ -291,6 +294,8 @@ thread_local! {
     /// Tests: [`lower_pruned`] makes a fresh [`exchange::Kept`] for each
     /// retry, as each did before they were kept.
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test the same joins one full attempt at a time.
+    pub(crate) static SINGLE_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests (mac, the marks census): the read marks this thread's
@@ -336,14 +341,16 @@ pub(crate) fn lower_with(
         MARK_SITES.set([0; 7]);
         match Lower::new(parts, &bad, keep, &kept, lockstep).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
+            Err(Stop::Retry(missing)) => {
                 #[cfg(test)]
                 RETRIES.set(RETRIES.get() + 1);
-                if bad.insert(v, why).is_some() {
-                    return Err(ShaderError::Unsupported {
-                        offset: 0,
-                        what: "a phi that does not settle",
-                    });
+                for (v, why) in missing {
+                    if bad.insert(v, why).is_some() {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a phi that does not settle",
+                        });
+                    }
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
@@ -435,7 +442,7 @@ struct Lower<'a> {
     lockstep: Option<&'a super::lockstep::Plan>,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
-    /// What the exchanges ask of `x` alone, kept across retries.
+    /// Program analyses shared by attempts with the same lowering options.
     kept: &'a exchange::Kept,
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
@@ -452,13 +459,16 @@ struct Lower<'a> {
     bools: Map<(usize, Bool), V>,
     lane_bits: Map<Value, V>,
     /// IR phi location by value.
-    phi_at: Map<Value, (usize, usize)>,
+    phi_at: &'a Map<Value, Site>,
     mask_phis: Map<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
+    /// Every phi consulted, including guarded writes whose old value
+    /// does not count as a live read and previously filled phi inputs.
+    observed_phis: Set<Value>,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -535,7 +545,7 @@ struct Lower<'a> {
     exchange: exchange::State,
     /// In halves: per IR block, whether every lane of the group runs it
     /// together ([`in_step`]), where values can pass between the halves.
-    step: Vec<bool>,
+    step: &'a [bool],
     /// In halves: the group-shared dwords values pass between the halves
     /// through, once made ([`Lower::exchange_halves`]).
     half_words: Option<V>,
@@ -578,8 +588,8 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
-    /// Block writing each value.
-    def_block: Map<Value, usize>,
+    /// Instruction definitions only. Phi definitions are in `phi_at`.
+    inst_at: &'a Map<Value, Site>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -854,12 +864,23 @@ impl<'a> Lower<'a> {
         lockstep: Option<&'a super::lockstep::Plan>,
     ) -> Self {
         let p = x.p;
-        let mut phi_at = Map::default();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
+        // Both indices describe the input SSA, including values that a
+        // later attempt may have to treat as missing.
+        let (phi_at, inst_at) = kept.definitions.get_or_init(|| {
+            let mut phis = Map::default();
+            let mut insts = Map::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, phi) in block.phis.iter().enumerate() {
+                    phis.insert(phi.value, (b, i));
+                }
+                for (i, inst) in block.insts.iter().enumerate() {
+                    for &(_, v) in &inst.writes {
+                        insts.insert(v, (b, i));
+                    }
+                }
             }
-        }
+            (phis, insts)
+        });
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         if x.mac.dxil_fast_math {
             // LLVM 3.7 FastMathMap: UnsafeAlgebra (0x1) | NoSignedZeros (0x8) | AllowReciprocal (0x10).
@@ -893,7 +914,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
-        let mut computed_alike: Option<HashSet<Value>> = None;
+        let uniform = || kept.uniform.get_or_init(|| halves::lane_uniform_with(x, lockstep));
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1033,11 +1054,7 @@ impl<'a> Lower<'a> {
                             Fields::Valu(v)
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
-                                        computed_alike
-                                            .get_or_insert_with(|| {
-                                                halves::lane_uniform_with(x, lockstep)
-                                            })
-                                            .contains(&val)
+                                        uniform().contains(&val)
                                     }))
                         )
                 }));
@@ -1090,9 +1107,11 @@ impl<'a> Lower<'a> {
             // Mac: UAV accesses that lean on the console wave's lockstep
             // across 32-lane host waves (`uav_order`),
             // counted for the log, ordered with `halves_order`.
-            let order = uav_order::applies(x)
-                .then(|| uav_order::analyze_with(p, x.st, x.native, x.res, &split_barriers, lockstep))
-                .flatten();
+            let order = kept.order.get_or_init(|| {
+                uav_order::applies(x)
+                    .then(|| uav_order::analyze_with(p, x.st, x.native, x.res, &split_barriers, lockstep))
+                    .flatten()
+            });
             uav_order::note(order.as_ref());
             // Ordered with group barriers that fence UAVs too (title memory
             // stores do not count for `writes_uavs` above).
@@ -1100,7 +1119,7 @@ impl<'a> Lower<'a> {
                 && let Some(order) = order
                 && !order.barriers.is_empty()
             {
-                split_barriers.extend(order.barriers);
+                split_barriers.extend(order.barriers.iter().copied());
                 writes_uavs = true;
             }
         }
@@ -1181,6 +1200,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            observed_phis: Set::default(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             read_marked: Vec::new(),
@@ -1222,11 +1242,15 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step_with(p, x.st, lockstep) } else { Vec::new() },
+            step: if halves {
+                kept.steps.get_or_init(|| in_step_with(p, x.st, lockstep))
+            } else {
+                &[]
+            },
             half_words: None,
             level: 0,
             alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
+                uniform().clone()
             } else if x.mac.uniform_first {
                 halves::lane_uniform_with(x, None)
             } else {
@@ -1248,18 +1272,7 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             balloting: Set::default(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            inst_at,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -1731,6 +1744,7 @@ impl<'a> Lower<'a> {
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
             used_native_tex_atomic64: self.s.used_native_tex_atomic64,
+            used_hair_order: self.s.used_hair_order,
             host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
@@ -1839,6 +1853,7 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+            self.observed_phis.insert(v);
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they
@@ -1935,7 +1950,7 @@ impl<'a> Lower<'a> {
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
             None => {
-                let def = self.def_block.get(&lo).copied();
+                let def = self.def_block(lo);
                 let mut at = match def {
                     // Program inputs (EXEC on entry).
                     None => self.s.entry,
@@ -2015,12 +2030,7 @@ impl<'a> Lower<'a> {
         {
             return Err("a register joining a lane mask and data, read as data");
         }
-        let &b = self.def_block.get(&lo).ok_or(ELSEWHERE)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))
-            .ok_or(ELSEWHERE)?;
+        let (b, _, inst) = self.def_site(lo).ok_or(ELSEWHERE)?;
         let Fields::Sop {
             dst: Some(Operand::Scalar { code, .. }),
             src,
@@ -2864,11 +2874,7 @@ impl<'a> Lower<'a> {
                 .find(|q| q.reg == h)
                 .map(|q| q.value);
         }
-        let b = *self.def_block.get(&lo)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
+        let inst = self.def_inst(lo)?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
         // Mac (`exchange`): a pair written one dword at a time is the pair
         // its uses read.
@@ -3208,7 +3214,7 @@ impl<'a> Lower<'a> {
             let upper = self.s.m.cmp(self.cur, pred::IUGE, lane, half);
             self.s.m.select(self.cur, upper, y, x)
         } else {
-            let def = self.def_block.get(&lo).copied();
+            let def = self.def_block(lo);
             let at = match def {
                 None => self.s.entry,
                 Some(b) if b == self.cur_ir => self.cur,

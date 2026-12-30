@@ -30,17 +30,17 @@ OBJC
     sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct new_buffer_args /p' \
         "$ROOT/bridge/metal/bridge-config.h" "$ROOT/bridge/metal/bridge-preamble.h" "$ROOT/bridge/metal/bridge-pipelines.h" "$ROOT/bridge/metal/bridge-resources.h"
     cat <<'OBJC'
-enum { K_DISPATCH = 1, K_BARRIER = 2, K_INDIRECT = 21, MOST = 4096 };
+enum { K_DISPATCH = 1, K_BARRIER = 2, K_COPY = 3, K_INDIRECT = 21, MOST = 4096 };
 static NSString *const SOURCE = @"#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "static uint work(uint v, uint n) { for (uint i = 0; i < n; i++) { v ^= v << 13; v ^= v >> 17; v ^= v << 5; } return v; }\n"
-"struct Make { device uint *args; device uint *want; uint seed, slow, records, stride; };\n"
+"struct Make { device uint *args; device uint *want; uint seed, slow, records, stride, allow_over; };\n"
 "kernel void make(constant Make &a [[buffer(2)]]) {\n"
 "    uint v = work(a.seed, a.slow), sum = 0;\n"
 "    for (uint r = 0; r < a.records; r++) {\n"
 "        v = v * 1664525u + 1013904223u;\n"
 "        uint n = 1 + (v >> 8) % 61;\n"
-"        bool over = (v >> 24) % 16 == 0;\n"
+"        bool over = a.allow_over != 0 && (v >> 24) % 16 == 0;\n"
 "        device uint *o = a.args + r * a.stride;\n"
 "        o[0] = over ? 2048 : n; o[1] = over ? 1024 : 1; o[2] = 1;\n"
 "        sum += over ? 0 : n;\n"
@@ -51,7 +51,7 @@ static NSString *const SOURCE = @"#include <metal_stdlib>\n"
 "kernel void tally(constant Tally &a [[buffer(2)]], uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {\n"
 "    if (t == 0) atomic_fetch_add_explicit(a.ran, work(g + 1, a.slow) ? 1u : 2u, memory_order_relaxed);\n"
 "}\n";
-struct make { u64 args, want; uint32_t seed, slow, records, stride; };
+struct make { u64 args, want; uint32_t seed, slow, records, stride, allow_over, pad; };
 struct tally { u64 ran; uint32_t slow, pad; };
 
 static uint32_t (**calls)(void *);
@@ -79,6 +79,10 @@ static void put(u64 kind, const u64 *operands, u64 n)
     for (u64 i = 0; i < n; i++) stream[words++] = operands[i];
 }
 static void barrier(void) { put(K_BARRIER, NULL, 0); }
+static void copy_buf(u64 src, u64 src_off, u64 dst, u64 dst_off, u64 len)
+{
+    put(K_COPY, (u64[]){ src, src_off, dst, dst_off, len }, 5);
+}
 static void dispatch(u64 pipeline, const void *bytes, size_t n)
 {
     put(K_DISPATCH, (u64[]){ pipeline, 0, 0, keep(bytes, n), n, 1, 1, 1, 1, 1, 1 }, 11);
@@ -120,7 +124,8 @@ int main(int argc, char **argv)
             puts("clamp-barrier: macOS 26+ required for Metal 4; skipping");
             return 0;
         }
-        void *lib = argc == 2 ? dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) : NULL;
+        const int direct_mode = (argc == 3 && strcmp(argv[2], "--direct") == 0);
+        void *lib = (argc == 2 || direct_mode) ? dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) : NULL;
         calls = lib ? dlsym(lib, "__wine_unix_call_funcs") : NULL;
         if (!calls) { fprintf(stderr, "no bridge: %s\n", dlerror()); return 2; }
         _Atomic u64 done = 0, errors = 0, gpu_ns = 0;
@@ -136,7 +141,7 @@ int main(int argc, char **argv)
         if (!make || !tally[0] || !tally[1]) { NSLog(@"%@", error); return 2; }
         const u64 makes = (u64)(uintptr_t)(__bridge void *)make;
         const u64 tallies[2] = { (u64)(uintptr_t)(__bridge void *)tally[0], (u64)(uintptr_t)(__bridge void *)tally[1] };
-        const struct new_buffer_args args = buffer(MOST * 128), want = buffer(MOST * 4), ran = buffer(MOST * 4);
+        const struct new_buffer_args args = buffer(MOST * 128), staging = buffer(MOST * 128), want = buffer(MOST * 4), ran = buffer(MOST * 4);
 
         u64 checked = 0, wrong = 0;
         for (int round = 0; round < 60 && !wrong; round++) {
@@ -149,10 +154,18 @@ int main(int argc, char **argv)
                 const uint32_t first = n, batch = 1 + roll(6);
                 uint32_t records[6], stride[6];
                 for (uint32_t i = 0; i < batch; i++, n++) {
-                    records[i] = roll(6) ? 1 : 2 + roll(3);
+                    records[i] = direct_mode ? 1 : (roll(6) ? 1 : 2 + roll(3));
                     stride[i] = roll(2) ? 3 : 8;
-                    struct make m = { args.gpu + n * 128, want.gpu + n * 4, roll(1u << 30) + 1, slow == 2 && !roll(4) ? roll(20000) : slow ? roll(200) : 0, records[i], stride[i] };
-                    dispatch(makes, &m, sizeof m);
+                    if (direct_mode && (roll(4) == 0)) {
+                        uint32_t cnt = 1 + roll(61);
+                        uint32_t *st = (uint32_t *)(uintptr_t)(staging.cpu + n * 128);
+                        st[0] = cnt; st[1] = 1; st[2] = 1;
+                        ((uint32_t *)(uintptr_t)want.cpu)[n] = cnt;
+                        copy_buf(staging.handle, n * 128, args.handle, n * 128, 12);
+                    } else {
+                        struct make m = { args.gpu + n * 128, want.gpu + n * 4, roll(1u << 30) + 1, slow == 2 && !roll(4) ? roll(20000) : slow ? roll(200) : 0, records[i], stride[i], direct_mode ? 0u : 1u, 0u };
+                        dispatch(makes, &m, sizeof m);
+                    }
                 }
                 barrier();
                 for (uint32_t i = 0; i < batch; i++) {
@@ -212,3 +225,22 @@ for on in 0 1; do
     printf 'HAYT_MTL4_CLAMP_BARRIER=%s: ' "$on"
     grep 'indirect dispatches ran' "$TMP/log"
 done
+
+HAYT_METAL4_CMD=1 HAYT_METAL_DIRECT_INDIRECT_COMPUTE=3 HAYT_METAL_SERIAL_COMPUTE=0 HAYT_METAL_GPU_TIMES=1 \
+    HAYT_METAL_CPU_TIMES=1 HAYT_METAL_NO_CACHE=1 HAYT_MTL4_CLAMP_BARRIER=1 \
+    "$TMP/clamps" "$DYLIB" --direct > "$TMP/log" 2>&1 || {
+    cat "$TMP/log"
+    echo "clamp-barrier.sh: failed with direct mode (HAYT_METAL_DIRECT_INDIRECT_COMPUTE=3, HAYT_MTL4_CLAMP_BARRIER=1)" >&2
+    exit 1
+}
+if grep -q 'skipping' "$TMP/log"; then
+    cat "$TMP/log"
+    exit 0
+fi
+grep -q 'Metal 4 command path active' "$TMP/log"
+if grep -qE 'mtl4 .* failed|MTL4CommandQueueError|[1-9][0-9]* encoders ended for a direct one' "$TMP/log"; then
+    cat "$TMP/log"
+    exit 1
+fi
+printf 'DIRECT=3 CLAMP_BARRIER=1: '
+grep 'indirect dispatches ran' "$TMP/log"

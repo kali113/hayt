@@ -1,31 +1,98 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" role="img" aria-label="The layers between the game and the Mac: the game's own code, Hayt ARM64EC, ARM64 Wine 12, Native Metal Bridge, CrossArch or FEX, then Metal and the Apple Silicon GPU and CPU">
-  <style>
-    .t { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #ffffff; }
-    .s { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #e6e4f5; font-size: 15px; }
-    .h { font-size: 21px; font-weight: 700; }
-  </style>
-  <rect width="900" height="560" rx="20" fill="#14122b"/>
-  <rect x="40" y="30" width="820" height="80" rx="14" fill="#5b5d73"/>
-  <text class="t h" x="64" y="64">The game (your own copy)</text>
-  <text class="s" x="64" y="90">The Xbox Series build's x86-64 code runs unchanged</text>
-  <rect x="40" y="130" width="820" height="100" rx="14" fill="#7d3c98"/>
-  <text class="t h" x="64" y="164">Hayt (ARM64EC)</text>
-  <text class="s" x="64" y="190">Loads the game and stands in for the console: memory, files, input, audio,</text>
-  <text class="s" x="64" y="212">and Direct3D 12.X encoded directly onto Metal, with shaders recompiled via MSC</text>
-  <rect x="40" y="250" width="400" height="110" rx="14" fill="#2e6f9e"/>
-  <text class="t h" x="64" y="284">ARM64 Wine 12</text>
-  <text class="s" x="64" y="310">Native ARM64 Windows syscalls</text>
-  <text class="s" x="64" y="332">on macOS (zero Rosetta 2)</text>
-  <rect x="460" y="250" width="400" height="110" rx="14" fill="#c0396b"/>
-  <text class="t h" x="484" y="284">Native Metal Bridge (ARM64)</text>
-  <text class="s" x="484" y="310">Zero-copy NoCopy memory, Metal 3/4,</text>
-  <text class="s" x="484" y="332">MetalFX upscaling &amp; frame generation</text>
-  <rect x="40" y="380" width="400" height="80" rx="14" fill="#2b8a6e"/>
-  <text class="t h" x="64" y="414">CrossArch / FEX</text>
-  <text class="s" x="64" y="440">In-process x86-64 guest translation</text>
-  <rect x="460" y="380" width="400" height="80" rx="14" fill="#b8742a"/>
-  <text class="t h" x="484" y="414">Metal</text>
-  <text class="s" x="484" y="440">Apple's graphics API</text>
-  <rect x="40" y="480" width="820" height="56" rx="14" fill="#d8d5ec"/>
-  <text class="h" x="450" y="515" text-anchor="middle" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" fill="#14122b">Apple Silicon Mac (M1 or newer)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="540" viewBox="0 0 1120 540" role="img" aria-label="Hayt architecture diagram showing user-supplied title, Hayt Core with built-in Direct-AIR 2.7, Mast Framework and ARM64 Wine 12 runtimes, Metal 3/4 Bridge ABI 42 with FSR 4 v5.3 and AMD Redstone, on Apple Silicon M1-M5">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14110e"/>
+      <stop offset="100%" stop-color="#0a0908"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#e8a64a" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#0b0a0a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="duneGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f5c97a"/>
+      <stop offset="50%" stop-color="#e8a64a"/>
+      <stop offset="100%" stop-color="#b86e29"/>
+    </linearGradient>
+    <clipPath id="clip">
+      <rect width="1120" height="540" rx="20"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#clip)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif">
+    <rect width="1120" height="540" fill="url(#bg)"/>
+    <rect width="1120" height="540" fill="url(#topGlow)"/>
+
+    <!-- Header -->
+    <text x="44" y="42" font-size="11" font-weight="700" letter-spacing="1.4" fill="#e8a64a">ARCHITECTURE OVERVIEW</text>
+    <text x="1076" y="42" text-anchor="end" font-size="11.5" font-weight="600" fill="#8f877f">Zero Rosetta 2 · Zero Apple MSC · BridgeConfig ABI 42</text>
+
+    <!-- Layer 1: Title -->
+    <rect x="44" y="64" width="1032" height="74" rx="14" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+    <circle cx="72" cy="101" r="6" fill="#d8d2ca"/>
+    <text x="90" y="96" font-size="19" font-weight="700" fill="#ffffff">Your Title (x86-64 executable, kept outside the repository)</text>
+    <text x="90" y="119" font-size="13.5" fill="#a8a098">Legally obtained game files run unchanged — zero assets, shaders, or binaries are ever committed to Hayt.</text>
+
+    <!-- Connector -->
+    <line x1="560" y1="138" x2="560" y2="160" stroke="#e8a64a" stroke-opacity="0.55" stroke-width="1.6"/>
+    <polygon points="555,156 565,156 560,164" fill="#e8a64a"/>
+
+    <!-- Layer 2: Hayt Core -->
+    <rect x="44" y="164" width="1032" height="104" rx="14" fill="#181512" stroke="#e8a64a" stroke-opacity="0.46" stroke-width="1.25"/>
+    <rect x="850" y="180" width="206" height="24" rx="12" fill="#e8a64a" fill-opacity="0.14" stroke="#e8a64a" stroke-opacity="0.34" stroke-width="1"/>
+    <text x="953" y="196" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.6" fill="#f5c97a">DIRECT-AIR 2.7 (MTLB v2.8)</text>
+
+    <circle cx="72" cy="200" r="6" fill="#f5c97a"/>
+    <text x="90" y="198" font-size="20" font-weight="800" fill="#f5c97a">Hayt Core &amp; Built-In Shader Compiler</text>
+    <text x="90" y="225" font-size="13.5" fill="#d0c8c0">6-layer typed RunConfig &amp; HardwarePolicy · D3D12.X → Metal translation · native f16 &amp; 64-bit atomics</text>
+    <text x="90" y="247" font-size="13" fill="#9e968e">Automatic offline prewarm · single shared Saves folder sync · reproducible blake3 hayt-run manifests</text>
+
+    <!-- Split connectors -->
+    <line x1="296" y1="268" x2="296" y2="290" stroke="#59b8f0" stroke-opacity="0.58" stroke-width="1.6"/>
+    <polygon points="291,286 301,286 296,294" fill="#59b8f0"/>
+    <line x1="824" y1="268" x2="824" y2="290" stroke="#3fd08b" stroke-opacity="0.58" stroke-width="1.6"/>
+    <polygon points="819,286 829,286 824,294" fill="#3fd08b"/>
+
+    <!-- Layer 3 Left: Dual Runtimes -->
+    <rect x="44" y="294" width="504" height="128" rx="14" fill="#151311" stroke="#59b8f0" stroke-opacity="0.38" stroke-width="1.15"/>
+    <circle cx="72" cy="326" r="6" fill="#59b8f0"/>
+    <text x="90" y="330" font-size="18" font-weight="700" fill="#ffffff">Dual Native ARM64 Host Runtimes</text>
+
+    <rect x="64" y="346" width="224" height="60" rx="10" fill="#1d1a17" stroke="#59b8f0" stroke-opacity="0.28" stroke-width="1"/>
+    <text x="78" y="368" font-size="13.5" font-weight="700" fill="#59b8f0">Mast Framework 1.0.40+</text>
+    <text x="78" y="386" font-size="11.5" fill="#b4aca4">Default on macOS 27+</text>
+    <text x="78" y="400" font-size="11.5" fill="#8f877f">No Wine or wineserver</text>
+
+    <rect x="302" y="346" width="226" height="60" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+    <text x="316" y="368" font-size="13.5" font-weight="700" fill="#f0eae2">ARM64 Wine 12 + ARM64EC</text>
+    <text x="316" y="386" font-size="11.5" fill="#b4aca4">macOS 15–26+ fallback</text>
+    <text x="316" y="400" font-size="11.5" fill="#8f877f">FEX-darwin / CrossArch</text>
+
+    <!-- Layer 3 Right: Metal Bridge -->
+    <rect x="572" y="294" width="504" height="128" rx="14" fill="#151311" stroke="#3fd08b" stroke-opacity="0.38" stroke-width="1.15"/>
+    <circle cx="600" cy="326" r="6" fill="#3fd08b"/>
+    <text x="618" y="330" font-size="18" font-weight="700" fill="#ffffff">Metal 3 / Metal 4 Bridge (ABI 42)</text>
+
+    <rect x="592" y="346" width="224" height="60" rx="10" fill="#1d1a17" stroke="#3fd08b" stroke-opacity="0.28" stroke-width="1"/>
+    <text x="606" y="368" font-size="13.5" font-weight="700" fill="#3fd08b">Upscaling &amp; Frame Gen</text>
+    <text x="606" y="386" font-size="11.5" fill="#b4aca4">FSR 4 v5.3 · MetalFX</text>
+    <text x="606" y="400" font-size="11.5" fill="#8f877f">AMD Redstone · Settle FG</text>
+
+    <rect x="830" y="346" width="226" height="60" rx="10" fill="#1d1a17" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+    <text x="844" y="368" font-size="13.5" font-weight="700" fill="#f0eae2">GPU Features &amp; HUD</text>
+    <text x="844" y="386" font-size="11.5" fill="#b4aca4">NoCopy heaps · HW Ray Queries</text>
+    <text x="844" y="400" font-size="11.5" fill="#8f877f">Retina F9 HUD · F10 overlay</text>
+
+    <!-- Bottom connectors -->
+    <line x1="296" y1="422" x2="296" y2="444" stroke="#e8a64a" stroke-opacity="0.55" stroke-width="1.6"/>
+    <polygon points="291,440 301,440 296,448" fill="#e8a64a"/>
+    <line x1="824" y1="422" x2="824" y2="444" stroke="#e8a64a" stroke-opacity="0.55" stroke-width="1.6"/>
+    <polygon points="819,440 829,440 824,448" fill="#e8a64a"/>
+
+    <!-- Layer 4: Apple Silicon -->
+    <rect x="44" y="448" width="1032" height="58" rx="14" fill="url(#duneGrad)"/>
+    <text x="560" y="476" text-anchor="middle" font-size="18" font-weight="800" fill="#0b0a0a">Apple Silicon · M1–M5 (Apple GPU Families 7–10)</text>
+    <text x="560" y="495" text-anchor="middle" font-size="12.5" font-weight="600" fill="#2c1d0c">16–64 GB+ unified memory · macOS 15–27+ · Active-cooled &amp; fanless thermal profiles</text>
+  </g>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="538.5" rx="19.5" fill="none" stroke="#e8a64a" stroke-opacity="0.22" stroke-width="1.5"/>
 </svg>

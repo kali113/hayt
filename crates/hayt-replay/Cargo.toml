@@ -18,9 +18,11 @@ hayt-core.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+hayt-platform.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 windows_macos = { package = "windows-macos", path = "../../third-party/windows-macos/windows", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",

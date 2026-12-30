@@ -455,6 +455,7 @@ pub unsafe extern "C" fn VirtualQueryEx(
     buf: *mut c_void,
     len: usize,
 ) -> usize {
+    // SAFETY: the caller's buffer, as for `VirtualQuery`; there is one process.
     unsafe { VirtualQuery(addr, buf.cast(), len) }
 }
 
@@ -612,6 +613,7 @@ pub unsafe extern "C" fn WaitOnAddress(
     }
     // SAFETY: caller guarantees live 4-byte aligned `address` and readable `compare`.
     let atom = unsafe { &*address.cast::<AtomicU32>() };
+    // SAFETY: as above.
     let expected = unsafe { compare.cast::<u32>().read_unaligned() };
     i32::from(sync::wait_on_address(atom, expected, timeout))
 }

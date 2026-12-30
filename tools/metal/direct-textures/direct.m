@@ -7,7 +7,7 @@
 #include <stdio.h>
 typedef uint64_t u64;
 static id<MTLDevice> device;
-static _Atomic long long placed_heaps, placed_heap_bytes;
+static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
 static NSMutableArray<id<MTLHeap>> *resident;
@@ -122,7 +122,7 @@ int main(void) { @autoreleasepool {
     struct placed_args made = { .op = 3, .size = step };
     direct_textures(&made);
     if (!made.ok) { printf("FAIL no shared placement heap with a buffer over it\n"); return 1; }
-    CHECK(resident.count == 1 && placed_heaps == 1 && placed_heap_bytes == (long long)step, "the heap is not resident or not counted");
+    CHECK(resident.count == 1 && direct_tex_heaps == 1 && direct_tex_heap_bytes == (long long)step, "the heap is not resident or not counted");
     CHECK(((id<MTLBuffer>)OBJ(made.handle)).gpuAddress == made.resource_id, "another GPU address");
     mach_vm_address_t title = 0;
     vm_prot_t now = 0, most = 0;
@@ -233,7 +233,7 @@ int main(void) { @autoreleasepool {
     if (last) let_go(last);
     mach_vm_deallocate(mach_task_self(), title, step);
     let_go(made.handle);
-    CHECK(resident.count == 0 && placed_heaps == 0 && placed_heap_bytes == 0, "the heap was not taken out of the residency set");
+    CHECK(resident.count == 0 && direct_tex_heaps == 0 && direct_tex_heap_bytes == 0, "the heap was not taken out of the residency set");
     if (a.ok) {
         unsigned looked = 0, bad = differ(OBJ(a.handle), private_one(c, rows, len), &looked);
         CHECK(!bad && looked, "after the step was given back %u of %u texels differ", bad, looked);

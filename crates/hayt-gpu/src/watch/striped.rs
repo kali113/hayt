@@ -40,6 +40,53 @@ const PAGE_STRIPES: usize = 512;
 const PAGE_STRIPE_SHIFT: usize = 6;
 
 static PAGE_LOCKS: [Mutex<()>; PAGE_STRIPES] = [const { Mutex::new(()) }; PAGE_STRIPES];
+/// Whether `PAGE_LOCKS[s]` is held: set with `SeqCst` after locking and
+/// cleared with `Release` before unlocking, so announced writes can skip
+/// stripe locks when nothing in range is guarded and no stripe is held.
+static STRIPE_HELD: [std::sync::atomic::AtomicBool; PAGE_STRIPES] = [const { std::sync::atomic::AtomicBool::new(false) }; PAGE_STRIPES];
+
+#[cfg(test)]
+thread_local! {
+    static TEST_QUIET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_quiet_for_test(on: Option<bool>) {
+    TEST_QUIET.with(|c| c.set(on));
+}
+
+fn watch_quiet_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUIET.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("HAYT_WATCH_QUIET")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
+    })
+}
+
+fn ranges_need_open(g: &Guards, ranges: &[(usize, usize)]) -> bool {
+    if !watch_quiet_on() {
+        return true;
+    }
+    if ranges.iter().any(|&(first, last)| first < last && g.protected.any(first, last)) {
+        return true;
+    }
+    stripe_mask_for_ranges(ranges).iter().enumerate().any(|(wi, &w)| {
+        let mut rem = w;
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if STRIPE_HELD[wi * 64 + bit].load(Ordering::SeqCst) {
+                return true;
+            }
+        }
+        false
+    })
+}
 
 #[inline]
 pub(super) fn page_stripe(page: usize) -> usize {
@@ -48,10 +95,12 @@ pub(super) fn page_stripe(page: usize) -> usize {
 
 pub(super) struct StripeLock {
     guard: Option<std::sync::MutexGuard<'static, ()>>,
+    stripe: usize,
 }
 
 impl Drop for StripeLock {
     fn drop(&mut self) {
+        STRIPE_HELD[self.stripe].store(false, Ordering::Release);
         drop(self.guard.take());
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
@@ -69,8 +118,9 @@ pub(super) fn page_lock(stripe: usize) -> StripeLock {
             g
         }
     };
+    STRIPE_HELD[stripe].store(true, Ordering::SeqCst);
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
-    StripeLock { guard: Some(guard) }
+    StripeLock { guard: Some(guard), stripe }
 }
 
 /// Restores `PAGE_READWRITE` on `[first, last)` outside `GUARDS` while the
@@ -589,15 +639,18 @@ fn changed_collect_guarded(g: &mut Guards, first: usize, last: usize, save: bool
 pub(super) fn writing_striped(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    {
+    let need_open = {
         let mut g = guards();
         g.busy.push((first, last));
         let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
         mark_changed_with_aliases(&mut g, first, last, true);
+        ranges_need_open(&g, &[(first, last)])
+    };
+    if need_open {
+        // Barrier on every stripe overlapped by `[first, last)` so any in-flight
+        // `on_write` or `take` `VirtualProtect` completes before kernel I/O writes.
+        open_ranges_by_stripe(&[(first, last)], true, false);
     }
-    // Barrier on every stripe overlapped by `[first, last)` so any in-flight
-    // `on_write` or `take` `VirtualProtect` completes before kernel I/O writes.
-    open_ranges_by_stripe(&[(first, last)], true, false);
     Writing { first, last }
 }
 
@@ -608,14 +661,17 @@ pub(super) fn writing_runs_striped(runs: &[(usize, usize)]) -> WritingRuns {
     if runs.is_empty() {
         return WritingRuns { runs: Vec::new() };
     }
-    {
+    let need_open = {
         let mut g = guards();
         for &(first, last) in runs {
             g.busy.push((first, last));
             mark_changed_with_aliases(&mut g, first, last, true);
         }
+        ranges_need_open(&g, runs)
+    };
+    if need_open {
+        open_ranges_by_stripe(runs, true, false);
     }
-    open_ranges_by_stripe(runs, true, false);
     WritingRuns {
         runs: runs.to_vec(),
     }
