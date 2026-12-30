@@ -1662,6 +1662,7 @@ fn ensure_host_runtime(repo_root: &Path, rt_bin: &Path) -> Result<()> {
 }
 
 fn arm64_wine_runtime_env(
+    gpu_family: u32,
     existing: impl Fn(&str) -> Option<String>,
 ) -> Vec<(&'static str, String)> {
     const BASE_OVERRIDES: &str = "mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b";
@@ -1669,7 +1670,7 @@ fn arm64_wine_runtime_env(
         Some(prev) if !prev.is_empty() => format!("{BASE_OVERRIDES};{prev}"),
         _ => BASE_OVERRIDES.to_owned(),
     };
-    vec![
+    let mut env = vec![
         (
             "LMISXH_AKMOCL_EFLAGS",
             existing("LMISXH_AKMOCL_EFLAGS").unwrap_or_else(|| "0".to_owned()),
@@ -1699,7 +1700,13 @@ fn arm64_wine_runtime_env(
             existing("WINEDEBUG").unwrap_or_else(|| "-all".to_owned()),
         ),
         ("WINEDLLOVERRIDES", overrides),
-    ]
+    ];
+    // Without AFP the translator does not write FPCR each time the title calls native code. Apple family 9 (M3 and
+    // M4); its author measured it on an M4 only. A value of one's own wins.
+    if gpu_family == 9 && existing("FEX_HOSTFEATURES").is_none() {
+        env.push(("FEX_HOSTFEATURES", "disableafp".to_owned()));
+    }
+    env
 }
 
 fn collect_recent_mast_crash_logs(
@@ -2556,7 +2563,7 @@ fn main() -> Result<ExitCode> {
                 cmd.arg("--").args(&title_args);
             }
             cmd.env("WINEPREFIX", &prefix)
-                .envs(arm64_wine_runtime_env(|k| {
+                .envs(arm64_wine_runtime_env(resolved.host.gpu_family, |k| {
                     std::env::var(k).ok().filter(|v| !v.is_empty())
                 }))
                 .env("WINEDLLPATH", &bridge_dir)
@@ -3070,7 +3077,7 @@ mod tests {
 
     #[test]
     fn arm64_wine_runtime_env_sets_crossarch_and_wine_defaults() {
-        let defaults: BTreeMap<_, _> = arm64_wine_runtime_env(|_| None).into_iter().collect();
+        let defaults: BTreeMap<_, _> = arm64_wine_runtime_env(9, |_| None).into_iter().collect();
         assert_eq!(defaults["LMISXH_AKMOCL_EFLAGS"], "0");
         assert_eq!(defaults["WINEMSYNC"], "1");
         assert_eq!(defaults["FEX_MULTIBLOCK"], "1");
@@ -3078,12 +3085,17 @@ mod tests {
         assert_eq!(defaults["FEX_DISABLEL2CACHE"], "1");
         assert_eq!(defaults["FEX_DISKCACHEMAXFILESIZE"], "4294967296");
         assert_eq!(defaults["WINEDEBUG"], "-all");
+        assert_eq!(defaults["FEX_HOSTFEATURES"], "disableafp");
+        for family in [7, 8, 10] {
+            assert!(arm64_wine_runtime_env(family, |_| None).iter().all(|(k, _)| *k != "FEX_HOSTFEATURES"));
+        }
         assert_eq!(
             defaults["WINEDLLOVERRIDES"],
             "mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b"
         );
 
-        let overridden: BTreeMap<_, _> = arm64_wine_runtime_env(|k| match k {
+        let overridden: BTreeMap<_, _> = arm64_wine_runtime_env(9, |k| match k {
+            "FEX_HOSTFEATURES" => Some("off".to_owned()),
             "LMISXH_AKMOCL_EFLAGS" => Some("1".to_owned()),
             "WINEDEBUG" => Some("+loaddll".to_owned()),
             "WINEDLLOVERRIDES" => Some("foo=n".to_owned()),
@@ -3093,6 +3105,7 @@ mod tests {
         .collect();
         assert_eq!(overridden["LMISXH_AKMOCL_EFLAGS"], "1");
         assert_eq!(overridden["WINEDEBUG"], "+loaddll");
+        assert!(!overridden.contains_key("FEX_HOSTFEATURES"), "the caller's own value stays in the environment");
         assert_eq!(
             overridden["WINEDLLOVERRIDES"],
             "mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;foo=n"
