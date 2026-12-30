@@ -221,6 +221,9 @@ Included third-party material
   family 9 (MIT licence, notice kept in the file).
 - third-party/libdeflate-1.27/: vendored libdeflate 1.27 C decompression
   sources (MIT licence, notice kept in the folder).
+- third-party/fast-bcpack/: vendored fast-bcpack 0.2.0 by Sergey Aksenov
+  (MIT or Apache-2.0, notices kept in the folder), changed for Hayt so that
+  its AVX2 lane decoder also runs on ARM64 NEON (src/rans/neon.rs).
 - tools/macos/patches-wine12/ and tools/macos/patches-fex/: patches applied to
   Wine 12 (LGPL-2.1-or-later) and FEX-Emu (MIT) during ARM64 setup.
 - crates/hayt-gpu/src/mac_switches.rs (AIR_BOUNDS_DEFAULT_MARKS): the list of

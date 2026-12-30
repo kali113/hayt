@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "apps/hayt", "apps/hayt-cli", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+exclude = ["tests/fixtures", "third-party/fast-bcpack"]
 
 [workspace.package]
 version = "0.2.0"
@@ -83,3 +83,7 @@ codegen-units = 1
 [profile.diag]
 inherits = "release"
 codegen-units = 16
+
+# fast-bcpack 0.2.0 with its vector lane decoder on ARM64 too (NOTICE).
+[patch.crates-io]
+fast-bcpack = { path = "third-party/fast-bcpack" }
