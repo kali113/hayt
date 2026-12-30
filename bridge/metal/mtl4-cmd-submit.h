@@ -3558,6 +3558,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                              visibilityOptions:MTL4VisibilityOptionDevice];
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 0;
+                // The settle step's made frames take from it where the wires run that the depth has gaps in (fg-wires.h).
+                if (mfx_fg_enabled && !mfx_redstone_enabled && fg_project_enabled && fg_settle_mode() == 1 && fg_wire_init()) {
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> near = fg_wire_keep((NSUInteger)lroundf((float)wp.size[0] * wp.scale[0]),
+                                                       (NSUInteger)lroundf((float)wp.size[1] * wp.scale[1]), cb_retain);
+                    if (!near) break;
+                    M4_PREP_DISPATCH();
+                    if (!ok) break;
+                    [ce4 setComputePipelineState:fg_wire_near_pso];
+                    M4_RESET_C();
+                    [at_c setTexture:wire_tex.gpuResourceID atIndex:0];
+                    [at_c setTexture:near.gpuResourceID atIndex:1];
+                    [ce4 dispatchThreads:MTLSizeMake(near.width, near.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                    [cb_retain addObject:near];
+                }
                 break;
             }
             case K_SPATIAL_UPSCALE: {

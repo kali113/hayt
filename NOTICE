@@ -94,6 +94,9 @@ Adapted code
   in made frames from the title's own mask of the sun's shadow, adapted from
   Silica (https://github.com/Silica01/Silica, commit 0cf12f4,
   GPL-3.0-or-later), changed for Hayt's frame generation.
+- bridge/metal/fg-wires.h: the redrawn wires' depth and the camera's motion
+  for made frames, the idea from Silica (https://github.com/Silica01/Silica,
+  commit 651688b, GPL-3.0-or-later), written for Hayt's settle step.
 - crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
   inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
   changed for Hayt.
