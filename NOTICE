@@ -51,6 +51,11 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- bridge/metal/ambient-source.h: loading the shade and distance a threadgroup
+  needs into threadgroup memory once in `ambient_raise`, adapted from WinMac
+  PR #829 by james1238 (https://github.com/sahib453/WinMac,
+  GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
+  path. Its authors measured their version on one chip only (M3 Pro).
 
 Included third-party material
 -----------------------------
