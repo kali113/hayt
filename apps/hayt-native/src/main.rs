@@ -5,11 +5,12 @@
 //! ABI 42) directly in the same process — zero Wine, zero Mast.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+#[cfg(any(target_os = "macos", test))]
+mod compile;
 #[cfg(target_os = "macos")]
 mod cpp_runtime_ext;
 #[cfg(target_os = "macos")]
@@ -446,31 +447,8 @@ extern "C" fn win32_exit_process(code: u32) -> ! {
 #[cfg(target_os = "macos")]
 fn compile_recompiled_unit(work: &Path, c_files: &[PathBuf]) -> Result<PathBuf> {
     let dylib = work.join("guest.dylib");
-    let mut cmd = Command::new("/usr/bin/clang");
-    cmd.args([
-        "-arch",
-        "arm64",
-        "-shared",
-        "-O2",
-        "-fPIC",
-        "-Wno-unused-label",
-        "-Wno-unused-variable",
-        "-Wno-unused-but-set-variable",
-        "-Wno-parentheses-equality",
-        "-I",
-    ])
-    .arg(work)
-    .arg("-o")
-    .arg(&dylib);
-    for f in c_files {
-        cmd.arg(f);
-    }
-    let status = cmd
-        .status()
-        .context("running /usr/bin/clang to build translated guest.dylib")?;
-    if !status.success() {
-        bail!("clang failed compiling translated guest.dylib: {status}");
-    }
+    dll_loader::compile(work, c_files, &dylib, &[], &[])
+        .context("compiling translated guest.dylib")?;
     Ok(dylib)
 }
 

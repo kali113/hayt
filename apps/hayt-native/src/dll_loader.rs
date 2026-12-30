@@ -6,9 +6,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 #[derive(Default)]
 pub struct DllExportIndex {
@@ -62,6 +61,40 @@ impl DllExportIndex {
     }
 }
 
+/// Compiles translated sources: `-O2` ARM64, objects kept between runs.
+#[cfg(target_os = "macos")]
+pub fn compile(
+    work: &Path,
+    sources: &[PathBuf],
+    out: &Path,
+    extra_cflags: &[&str],
+    extra_ldflags: &[&str],
+) -> Result<()> {
+    let mut cflags = vec![
+        "-arch",
+        "arm64",
+        "-O2",
+        "-fPIC",
+        "-Wno-unused-label",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-parentheses-equality",
+    ];
+    cflags.extend_from_slice(extra_cflags);
+    let mut ldflags = vec!["-arch", "arm64", "-shared"];
+    ldflags.extend_from_slice(extra_ldflags);
+    crate::compile::Build {
+        clang: Path::new("/usr/bin/clang"),
+        cflags: &cflags,
+        ldflags: &ldflags,
+        include_dir: work,
+        cache_dir: &crate::compile::default_cache_dir(),
+        jobs: crate::compile::default_jobs(),
+    }
+    .dylib(sources, out)?;
+    Ok(())
+}
+
 /// Lifts an x86-64 DLL with `hayt-recomp` into `out_dir` and compiles `guest.dylib`.
 /// Returns `(n_funcs, n_lifted, n_stubs, n_units, dylib_path)`.
 #[cfg(target_os = "macos")]
@@ -85,36 +118,13 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
     }
     c_files.sort();
     let dylib = out_dir.join("guest.dylib");
-    let mut cmd = Command::new("/usr/bin/clang");
-    cmd.args([
-        "-arch",
-        "arm64",
-        "-shared",
-        "-O2",
-        "-fPIC",
-        "-Wno-unused-label",
-        "-Wno-unused-variable",
-        "-Wno-unused-but-set-variable",
-        "-Wno-parentheses-equality",
-        "-Wno-incompatible-pointer-types",
-        "-I",
-    ])
-    .arg(out_dir)
-    .arg("-o")
-    .arg(&dylib);
-    for f in &c_files {
-        cmd.arg(f);
-    }
-    let status = cmd
-        .status()
-        .context("running /usr/bin/clang to compile lifted DLL")?;
-    if !status.success() {
-        bail!(
-            "clang failed compiling lifted DLL {} ({n_lifted}/{n_funcs} lifted, {} stubs, {n_units} units): {status}",
+    compile(out_dir, &c_files, &dylib, &["-Wno-incompatible-pointer-types"], &[]).with_context(|| {
+        format!(
+            "compiling lifted DLL {} ({n_lifted}/{n_funcs} lifted, {} stubs, {n_units} units)",
             dll_path.display(),
             stubs.len()
-        );
-    }
+        )
+    })?;
     Ok((n_funcs, n_lifted, stubs.len(), n_units, dylib))
 }
 
@@ -122,25 +132,8 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
 #[cfg(target_os = "macos")]
 pub fn compile_multi_runtime(work: &Path) -> Result<PathBuf> {
     let out = work.join("rt_host.dylib");
-    let status = Command::new("/usr/bin/clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-shared",
-            "-O2",
-            "-fPIC",
-            "-DRT_MULTI",
-            "-I",
-        ])
-        .arg(work)
-        .arg(work.join("rt_host.c"))
-        .arg("-o")
-        .arg(&out)
-        .status()
+    compile(work, &[work.join("rt_host.c")], &out, &["-DRT_MULTI"], &[])
         .context("compiling multi-image rt_host.dylib")?;
-    if !status.success() {
-        bail!("clang failed compiling rt_host.dylib: {status}");
-    }
     Ok(out)
 }
 
@@ -159,33 +152,13 @@ pub fn compile_unit_dylib(work: &Path) -> Result<PathBuf> {
     }
     srcs.sort();
     let out = work.join("unit.dylib");
-    let mut cmd = Command::new("/usr/bin/clang");
-    cmd.args([
-        "-arch",
-        "arm64",
-        "-shared",
-        "-O2",
-        "-fPIC",
-        "-undefined",
-        "dynamic_lookup",
-        "-Wno-unused-label",
-        "-Wno-unused-variable",
-        "-Wno-unused-but-set-variable",
-        "-Wno-parentheses-equality",
-        "-Wno-incompatible-pointer-types",
-        "-I",
-    ])
-    .arg(work)
-    .arg("-o")
-    .arg(&out);
-    for s in &srcs {
-        cmd.arg(s);
-    }
-    let status = cmd
-        .status()
-        .context("compiling lifted unit.dylib")?;
-    if !status.success() {
-        bail!("clang failed compiling unit.dylib in {}: {status}", work.display());
-    }
+    compile(
+        work,
+        &srcs,
+        &out,
+        &["-Wno-incompatible-pointer-types"],
+        &["-undefined", "dynamic_lookup"],
+    )
+    .with_context(|| format!("compiling lifted unit.dylib in {}", work.display()))?;
     Ok(out)
 }
