@@ -160,6 +160,8 @@ mod metal {
     // Plain std: the format table's tests run everywhere.
     #[allow(dead_code)]
     pub(crate) mod format;
+    #[allow(dead_code)]
+    mod mip_fade;
     pub(crate) mod mipcard;
 }
 // Streamed mip levels on the card only, under handles (`HAYT_MIPS_ON_CARD`).
