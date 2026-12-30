@@ -22,6 +22,8 @@ mod first_person_fov;
 mod discovery;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod fence_sleep;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hair_shadows;
 #[cfg(windows)]
 mod hooks;
 mod inspect;

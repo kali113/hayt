@@ -185,6 +185,13 @@ Adapted code
   (https://github.com/Silica01/Silica, commit d940542, GPL-3.0-or-later),
   which WinMac has too (https://github.com/sahib453/WinMac, commit 98853f52),
   changed for Hayt: always on, with no switch.
+- apps/hayt/src/hair_shadows.rs: the title's own hair programs for the sun's
+  shadow at the lowest local shadow setting, adapted from Tequila
+  (https://github.com/recompdev/tequila) and Florida Driving Sim by
+  RobinWithoutBatman (https://codeberg.org/RobinWithoutBatman/florida-driving-sim),
+  which have it from larp-more-better and clancy-larp by ka1qux
+  (https://github.com/ka1qux/clancy-larp, commit bbb1013b9), all
+  GPL-3.0-or-later, changed for Hayt.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

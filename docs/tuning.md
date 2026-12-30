@@ -611,6 +611,7 @@ Always on in this branch, without a switch: compare it with a build of the branc
 | What | Where | What changes, and what it trades |
 |---|---|---|
 | Wind smoothed 4 times | Every Apple family | The title smooths the pressure of its wind 10 times a frame; the first 4 are done. Plants, cloth and smoke may move a little differently. Its authors measured 1.2 to 0.4 ms of GPU time a frame, standing, on Apple family 10 only |
+| Hair in the sun's shadow | Every Apple family | Hair lit by the sun from behind or beside no longer glows through: the title's own hair programs work out its shadow, which at the lowest setting of ray-traced local shadows it does not run. More tiles run the dearer programs where hair is near |
 
 ### DualSense launch defaults
 

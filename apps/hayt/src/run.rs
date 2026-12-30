@@ -974,6 +974,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::steady_areas::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on in this A/B branch: hair takes the sun's shadow with the title's hair programs.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { crate::hair_shadows::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
