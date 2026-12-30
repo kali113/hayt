@@ -507,6 +507,12 @@ pub const WARM_IR_ONLY: u64 = 1 << 33;
 pub const WIRE_OVERLAY: u64 = 1 << 34;
 /// Set alongside [`WARM_IR_ONLY`] when the shader being warmed is a compute program.
 pub const WARM_IR_COMPUTE: u64 = 1 << 35;
+/// `GraphicsArgs::kind` flag: its drawings may go side by side, each to a layer of its own (bridge/metal/lamp-grid.h).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const APART: u64 = 1 << 37;
+/// `PipelineArgs::kind` flag: the program traces rays (bridge/metal/ray-start.h). Nothing is made in another way for it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TRACES_RAYS: u64 = 1 << 38;
 
 #[repr(C)]
 pub struct PipelineArgs {

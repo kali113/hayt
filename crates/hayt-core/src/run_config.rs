@@ -1075,6 +1075,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_HDR_SLIDERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RAY_START", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_GRID_LAYERS", category: SettingCategory::EngineBaseline, default_value: "16", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID_LAYERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HAIR_BLUR", category: SettingCategory::EngineBaseline, default_value: "0.35", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LOOKUP_ARCHIVES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2339,6 +2341,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_OWN_LIGHTS", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
+        // Once the GPU has lost an order, nothing short runs right ahead of ray tracing (bridge/metal/ray-start.h). M3 and M4
+        // are the chips that lost work there. Not proven to help.
+        set(&mut entries, "HAYT_METAL_RAY_START", "1", ValueSource::HardwarePolicy("apple9-ray-start"));
         // The wires' shift is settled at submission, so they no longer flash. 32 soft draws a wire, the HDR knee and soft
         // edges were played on Apple family 9 (M3 Max) and 10 (M5 Pro) elsewhere; their GPU time is not measured.
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple9-wires"));
@@ -3268,7 +3273,9 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "1");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "4");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "1");
+                            assert_eq!(resolved.get("HAYT_METAL_RAY_START"), "1");
                         } else {
+                            assert_eq!(resolved.get("HAYT_METAL_RAY_START"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "1");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "0");

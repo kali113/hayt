@@ -528,6 +528,8 @@ pub(crate) struct RenderTargets {
     pub(crate) blend: [u64; 8],
     /// A vertex pipeline's `MTLPrimitiveTopologyClass`.
     pub(crate) topology: u64,
+    /// Its drawings may go side by side, each to a layer of its own ([`bridge::APART`]).
+    pub(crate) apart: bool,
 }
 
 #[cfg(windows)]
@@ -771,8 +773,13 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.compute_pipeline_tagged(dxil, 0)
+    }
+
+    /// `flags`: [`bridge::TRACES_RAYS`].
+    pub(crate) fn compute_pipeline_tagged(&self, dxil: &[u8], flags: u64) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: cached_kind(),
+            kind: cached_kind() | flags,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -813,7 +820,7 @@ fn render_args(
         *to = *from;
     }
     let (kind, first, geometry) = match first {
-        Program::Vertex(v) => (1, v, None),
+        Program::Vertex(v) => (1 | if targets.apart { bridge::APART } else { 0 }, v, None),
         Program::Mesh(m) => (2, m, None),
         Program::Geometry { vertex, geometry } => (3, vertex, Some(geometry)),
     };

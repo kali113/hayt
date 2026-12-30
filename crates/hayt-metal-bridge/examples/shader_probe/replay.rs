@@ -1,6 +1,6 @@
 //! Saturated or timestamp-paced playback of live compiler attempts.
 use hayt_metal_bridge::{
-    bridge::{self, Bridge, Call, ONLY_CACHED, PipelineArgs, ReleaseArgs, text},
+    bridge::{self, Bridge, Call, ONLY_CACHED, PipelineArgs, ReleaseArgs, TRACES_RAYS, text},
     pipeline_trace,
 };
 use hayt_shader::emit::trace::{self, Kind, Output, ResultRef};
@@ -19,7 +19,7 @@ fn pipeline(
 ) -> (String, bool) {
     let a = job.attempt;
     let start = epoch.elapsed().as_nanos();
-    let (ok, handle, threads, convert, build, err) = if a.kind & !ONLY_CACHED == 0 {
+    let (ok, handle, threads, convert, build, err) = if a.kind & !(ONLY_CACHED | TRACES_RAYS) == 0 {
         // SAFETY: all fields are integer types or byte arrays.
         let mut p: PipelineArgs = unsafe { std::mem::zeroed() };
         p.kind = a.kind;

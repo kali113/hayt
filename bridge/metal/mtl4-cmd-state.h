@@ -483,6 +483,7 @@ static void mtl4_capture_scope_frame_boundary(void) API_AVAILABLE(macos(26.0))
 }
 
 #include "mtl4-queue-recovery.h"
+#include "ray-start.h"
 
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
@@ -497,6 +498,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
     if (iogpu == 5) return 0;
+    ray_start_error(serial);
     fg_present_stop(NO);
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
