@@ -116,6 +116,10 @@ pub mod frame;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hair_rows;
+/// mac: the title's mask of the sun's shadow, kept for the made frames.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod sun_mask;
 pub mod pause;
 // mac: the lamps with new shadows follow the GPU's time (`HAYT_LAMP_SHADOWS`); plain std, so its tests run everywhere.
 pub mod lamps;

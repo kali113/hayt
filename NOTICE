@@ -80,6 +80,10 @@ Adapted code
 - crates/hayt-gpu/src/descriptor/inline.rs: the placed-view shape table
   indexed by hash instead of a second copy, adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/fg-sun.h and crates/hayt-gpu/src/sun_mask.rs: the car's shadow
+  in made frames from the title's own mask of the sun's shadow, adapted from
+  Silica (https://github.com/Silica01/Silica, commit 0cf12f4,
+  GPL-3.0-or-later), changed for Hayt's frame generation.
 - crates/hayt-shader/src/resource/nested.rs: the waterfall loop over textures
   inside one over samplers, adapted from work by alexesprit (GPL-3.0-or-later),
   changed for Hayt.

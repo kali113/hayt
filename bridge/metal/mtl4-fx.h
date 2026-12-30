@@ -1081,6 +1081,9 @@ static BOOL present_mtl4_body_impl(
         NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
         fg_snap_w = 0;
         fg_snap_h = 0;
+        id<MTLTexture> sun_now = nil, sun_before = nil; // the title's mask of the sun's shadow of both pictures (fg-sun.h)
+        fg_sun_take(&sun_now, &sun_before);
+        if (sun_now && (sun_now.width != snap_w || sun_now.height != snap_h)) sun_now = sun_before = nil;
         BOOL rs_handled = NO;
         if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
             NSUInteger in_w = snap_w, in_h = snap_h;
@@ -1726,6 +1729,25 @@ static BOOL present_mtl4_body_impl(
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h);
                                 });
+                            }
+                            // The car's shadow, over whatever made the picture. Not where it is a real one shown again.
+                            if (sun_now && !repeated && !reset_fg && !cut) {
+                                const BOOL thirds = projected && settle && later_c;
+                                const FGSunPass sun = {
+                                    .current = cur_c, .previous = prev_c, .ui = split && !layered ? src : nil, .motion = fg_motion_snap,
+                                    .now = sun_now, .before = sun_before, .cover = layered ? fg_scene_cover : nil,
+                                    .cut = projected && settle ? fg_flow_scene : nil, .sx = mv_sx, .sy = mv_sy,
+                                };
+                                size_t *used = &fguused;
+                                u64 (^push)(const void *, size_t) = ^u64(const void *bytes, size_t length) {
+                                    return mtl4_pres_push(fgubuf, used, bytes, length, fg_retain, NULL);
+                                };
+                                id<MTL4ArgumentTable> table = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
+                                id<MTLFence> wait = fg_async ? nil : mtl4_fence;
+                                fg_sun_encode(cb_fg4, table, &sun, out_c, thirds ? 2.0f / 3.0f : 0.5f, push, wait);
+                                if (thirds) fg_sun_encode(cb_fg4, table, &sun, later_c, 1.0f / 3.0f, push, wait);
+                                [fg_retain addObject:sun_now];
+                                [fg_retain addObject:sun_before];
                             }
                             if (fg_gth) {
                                 [cb_fg4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)fg_gth atIndex:1];
