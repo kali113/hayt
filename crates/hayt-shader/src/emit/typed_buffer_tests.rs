@@ -60,7 +60,7 @@ fn lowered() -> lower::Lowered {
     lowered_with(Default::default())
 }
 
-fn lowered_with(mac: lower::Mac) -> lower::Lowered {
+pub(super) fn lowered_with(mac: lower::Mac) -> lower::Lowered {
     let range = |kind, slot| UsedResource {
         kind,
         root: RootType::Table,

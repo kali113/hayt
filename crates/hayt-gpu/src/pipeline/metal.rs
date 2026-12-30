@@ -1469,7 +1469,9 @@ fn own_kernel(cs: &Shader, hair: &[u8]) -> Option<Vec<u8>> {
     }
     let t = cs.translated()?;
     let plain_edges = crate::postfx::asked().gradient;
-    match hayt_shader::own_compute::replacement(&cs.hash, &t.host, &t.used, hair, plain_edges)? {
+    let options = cs.options.unwrap_or_else(crate::shader_cache::runtime_options);
+    let typed_one = options.shader_clean & hayt_shader::emit::clean::TYPED_ONE != 0;
+    match hayt_shader::own_compute::replacement(&cs.hash, &t.host, &t.used, hair, plain_edges, typed_one)? {
         Ok(own) => Some(own),
         Err(why) => {
             static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

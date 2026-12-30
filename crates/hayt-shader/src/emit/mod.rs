@@ -366,6 +366,8 @@ mod synthetic_tests;
 #[cfg(test)]
 mod typed_buffer_tests;
 #[cfg(test)]
+pub(crate) mod own_compute_tests;
+#[cfg(test)]
 mod uav_size_tests;
 #[cfg(windows)]
 pub mod validator;

@@ -8,7 +8,7 @@
 //! The kernels are in `bridge/metal/own/`. The bytes made here are an `"HMSL"` envelope, laid out as the `"HAIR"` one (`emit::air::metallib`) with the
 //! source in the library's place; the bridge compiles it (`bridge-pipelines.h`).
 
-use crate::emit::HostShader;
+use crate::emit::{HostShader, VIEW_STRIDES};
 use crate::emit::air::HAIR_MAGIC;
 use crate::native::{ResourceType, RootType, UsedResource};
 
@@ -26,6 +26,10 @@ enum Sampler {
     Linear,
     /// The nearest texel.
     Point,
+    /// The nearest texel, clamped at the edges.
+    PointClamp,
+    /// Clamped at the edges, whatever its filter (the kernel only gathers through it).
+    Clamp,
 }
 
 /// The descriptors a kernel reaches through one table: the user-data dword that holds the table, and the byte
@@ -46,6 +50,9 @@ struct Program {
     translated: Translation,
     tables: &'static [Table],
     samplers: &'static [Sampler],
+    /// It reads typed buffers, so its translation asks the view-stride table (root SRV `t255`) each view's kind,
+    /// except with `clean::TYPED_ONE`.
+    typed: bool,
 }
 
 enum Translation {
@@ -53,7 +60,7 @@ enum Translation {
     Threads(u32),
 }
 
-const PROGRAMS: [Program; 3] = [
+const PROGRAMS: [Program; 5] = [
     Program {
         hash: "488b12f581b37bfc",
         source: include_str!("../../../bridge/metal/own/hidden_pixels.metal"),
@@ -61,6 +68,7 @@ const PROGRAMS: [Program; 3] = [
         translated: Translation::Group([8, 8, 1]),
         tables: &[Table { user: 5, reads: &[0, 32, 64, 96, 128, 160, 256], writes: &[192, 224] }],
         samplers: &[],
+        typed: false,
     },
     Program {
         hash: "fd46520032208bed",
@@ -72,6 +80,7 @@ const PROGRAMS: [Program; 3] = [
             Table { user: 5, reads: &[0, 32, 64, 128], writes: &[96] },
         ],
         samplers: &[Sampler::LinearClamp],
+        typed: false,
     },
     Program {
         hash: "577248728544d74b",
@@ -83,6 +92,35 @@ const PROGRAMS: [Program; 3] = [
             Table { user: 5, reads: &[0, 32, 64, 96, 128, 160, 224], writes: &[192] },
         ],
         samplers: &[Sampler::Linear, Sampler::Point],
+        typed: false,
+    },
+    Program {
+        hash: "117143a278e9a631",
+        source: include_str!("../../../bridge/metal/own/sky_occlusion.metal"),
+        threads: [8, 8, 1],
+        translated: Translation::Group([8, 8, 1]),
+        tables: &[
+            Table { user: 4, reads: &[1536, 1792, 2080, 3008, 3936], writes: &[] },
+            Table { user: 5, reads: &[32, 64, 96, 128, 160, 256, 288], writes: &[192, 224] },
+        ],
+        samplers: &[Sampler::PointClamp, Sampler::Clamp],
+        typed: true,
+    },
+    Program {
+        hash: "8cb27ccf2d50c606",
+        source: include_str!("../../../bridge/metal/own/probe_light.metal"),
+        threads: [8, 8, 1],
+        translated: Translation::Threads(64),
+        tables: &[
+            Table { user: 4, reads: &[736, 896, 1120, 1216, 2080, 2560], writes: &[] },
+            Table {
+                user: 5,
+                reads: &[0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 512],
+                writes: &[320, 352, 384, 416, 448],
+            },
+        ],
+        samplers: &[Sampler::LinearClamp],
+        typed: true,
     },
 ];
 
@@ -103,26 +141,33 @@ pub fn hashes() -> impl Iterator<Item = &'static str> {
 /// (`host` and `used`, `hair` its Direct-AIR envelope). `None`: no kernel is written for it. An error says where
 /// the translation's interface is not the one the kernel was written against. `plain_edges`: the title's screen
 /// gradient is left out of the programs that make it (`HAYT_DARK_EDGES=0`), so the brightness grid leaves it
-/// out too.
+/// out too. `typed_one`: the translation was made with `clean::TYPED_ONE`.
 pub fn replacement(
     hash: &str,
     host: &HostShader,
     used: &[UsedResource],
     hair: &[u8],
     plain_edges: bool,
+    typed_one: bool,
 ) -> Option<Result<Vec<u8>, String>> {
     let p = PROGRAMS.iter().find(|p| p.hash == hash)?;
-    Some(check(p, host, used, hair).map(|()| built(p, plain_edges)))
+    Some(check(p, host, used, hair, typed_one).map(|()| built(p, plain_edges, typed_one)))
 }
 
 /// The envelope of the kernel for program `hash`, whatever its translation: for the GPU test
 /// (`tools/tests/own-compute.sh`) and for [`replacement`], which checks the interface first.
-pub fn payload(hash: &str, plain_edges: bool) -> Option<Vec<u8>> {
-    PROGRAMS.iter().find(|p| p.hash == hash).map(|p| built(p, plain_edges))
+pub fn payload(hash: &str, plain_edges: bool, typed_one: bool) -> Option<Vec<u8>> {
+    PROGRAMS.iter().find(|p| p.hash == hash).map(|p| built(p, plain_edges, typed_one))
 }
 
-fn built(p: &Program, plain_edges: bool) -> Vec<u8> {
-    let define = if plain_edges && p.hash == "fd46520032208bed" { "#define NO_DARK_EDGES 1\n" } else { "" };
+fn built(p: &Program, plain_edges: bool, typed_one: bool) -> Vec<u8> {
+    let mut define = String::new();
+    if plain_edges && p.hash == "fd46520032208bed" {
+        define.push_str("#define NO_DARK_EDGES 1\n");
+    }
+    if typed_one {
+        define.push_str("#define TYPED_ONE 1\n");
+    }
     envelope(p.threads, &format!("{define}{COMMON}{}", p.source))
 }
 
@@ -155,9 +200,10 @@ fn threads_of(hair: &[u8]) -> Option<[u32; 3]> {
     n.next().is_none().then_some(out)
 }
 
-fn check(p: &Program, host: &HostShader, used: &[UsedResource], hair: &[u8]) -> Result<(), String> {
-    if !host.root_cbvs.is_empty() || !host.root_srvs.is_empty() || !host.root_uavs.is_empty() {
-        return Err("it binds root views".into());
+fn check(p: &Program, host: &HostShader, used: &[UsedResource], hair: &[u8], typed_one: bool) -> Result<(), String> {
+    let srvs: &[u8] = if p.typed && !typed_one { &[VIEW_STRIDES] } else { &[] };
+    if !host.root_cbvs.is_empty() || host.root_srvs != srvs || !host.root_uavs.is_empty() {
+        return Err(format!("it binds root views other than {srvs:?}"));
     }
     let beyond = [
         ("title memory", host.memory || host.memory_writes),
@@ -222,6 +268,8 @@ fn check(p: &Program, host: &HostShader, used: &[UsedResource], hair: &[u8]) -> 
             Sampler::LinearClamp => linear && s.address[..2] == [3, 3],
             Sampler::Linear => linear,
             Sampler::Point => point,
+            Sampler::PointClamp => point && s.address[..2] == [3, 3],
+            Sampler::Clamp => s.address[..2] == [3, 3],
         };
         // A comparison or a reduction filter is another thing altogether.
         if !fits || s.filter >> 7 != 0 {
@@ -294,12 +342,15 @@ mod tests {
         host.static_samplers = p
             .samplers
             .iter()
-            .map(|s| sampler(if *s == Sampler::Point { 0 } else { 0x15 }))
+            .map(|s| sampler(if matches!(s, Sampler::Point | Sampler::PointClamp) { 0 } else { 0x15 }))
             .collect();
         let group = match p.translated {
             Translation::Group(g) => g,
             Translation::Threads(n) => [n, 1, 1],
         };
+        if p.typed {
+            host.root_srvs = vec![VIEW_STRIDES];
+        }
         (host, used, wrap_hair("main", group, b"MTLB"))
     }
 
@@ -308,7 +359,7 @@ mod tests {
         for p in &PROGRAMS {
             let (host, used, hair) = translation(p);
             assert!(has(p.hash));
-            let made = replacement(p.hash, &host, &used, &hair, false).unwrap().unwrap();
+            let made = replacement(p.hash, &host, &used, &hair, false, false).unwrap().unwrap();
             assert_eq!(&made[..4], b"HMSL");
             let n = |at: usize| u32::from_le_bytes(made[at..at + 4].try_into().unwrap()) as usize;
             assert_eq!(16 + n(4) + n(8) + n(12), made.len());
@@ -318,14 +369,35 @@ mod tests {
             assert!(json.contains(&format!("\"tg_size\":[{x},{y},{z}]")) && json.contains("\"heaps\":5"), "{json}");
         }
         let (host, used, hair) = translation(&PROGRAMS[0]);
-        assert_eq!(replacement("0000000000000000", &host, &used, &hair, false), None);
+        assert_eq!(replacement("0000000000000000", &host, &used, &hair, false, false), None);
+    }
+
+    /// The check against what Hayt's translator really says of a program: one that reads constant buffers and a
+    /// texture and writes another through two tables at user-data dwords 4 and 5, with two immediate samplers.
+    #[test]
+    fn hayts_translation_of_such_a_program_passes() {
+        let (host, used) = crate::emit::own_compute_tests::translated_tables();
+        let hair = crate::emit::air::extract_hair_part(&host.dxil).expect("lowered to AIR");
+        let p = Program {
+            hash: "",
+            source: "",
+            threads: [32, 1, 1],
+            translated: Translation::Group([32, 1, 1]),
+            tables: &[
+                Table { user: 4, reads: &[3232], writes: &[] },
+                Table { user: 5, reads: &[32, 256], writes: &[192] },
+            ],
+            samplers: &[Sampler::LinearClamp, Sampler::PointClamp],
+            typed: false,
+        };
+        check(&p, &host, &used, hair, false).unwrap();
     }
 
     #[test]
     fn the_screen_gradient_goes_out_of_the_grid_only() {
         let text = |p: &Program, plain| {
             let (host, used, hair) = translation(p);
-            String::from_utf8_lossy(&replacement(p.hash, &host, &used, &hair, plain).unwrap().unwrap()).into_owned()
+            String::from_utf8_lossy(&replacement(p.hash, &host, &used, &hair, plain, false).unwrap().unwrap()).into_owned()
         };
         assert!(text(&PROGRAMS[1], true).contains("#define NO_DARK_EDGES 1\n"));
         assert!(!text(&PROGRAMS[1], false).contains("#define NO_DARK_EDGES"));
@@ -339,9 +411,17 @@ mod tests {
         let refused = |change: &dyn Fn(&mut HostShader, &mut Vec<UsedResource>, &mut Vec<u8>)| {
             let (mut host, mut used, mut hair) = translation(p);
             change(&mut host, &mut used, &mut hair);
-            replacement(p.hash, &host, &used, &hair, false).unwrap().unwrap_err()
+            replacement(p.hash, &host, &used, &hair, false, false).unwrap().unwrap_err()
         };
         assert!(refused(&|h, _, _| h.root_srvs.push(255)).contains("root views"));
+        // A typed program: the table's root view, or with `TYPED_ONE` none.
+        let sky = &PROGRAMS[3];
+        let (mut host, used, hair) = translation(sky);
+        assert!(replacement(sky.hash, &host, &used, &hair, false, true).unwrap().is_err());
+        host.root_srvs.clear();
+        let made = replacement(sky.hash, &host, &used, &hair, false, true).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&made).contains("#define TYPED_ONE 1\n"));
+        assert!(replacement(sky.hash, &host, &used, &hair, false, false).unwrap().is_err());
         assert!(refused(&|h, _, _| h.view_marks = true).contains("view marks"));
         assert!(refused(&|h, _, _| h.memory = true).contains("title memory"));
         assert!(refused(&|h, _, _| h.user_data[0].index = 6).contains("no table at user-data dword 4"));

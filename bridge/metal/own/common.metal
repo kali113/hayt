@@ -17,6 +17,8 @@ struct Out2 { texture2d<float, access::write> t; ulong pad; };
 struct Out3 { texture3d<float, access::write> t; ulong pad; };
 struct InOut2 { texture2d<float, access::read_write> t; ulong pad; };
 struct SamplerSlot { sampler s; float bias; uint pad; };
+// The programs that reach typed buffers have the view-stride table's address before the samplers' (the root SRV), but
+// not with TYPED_ONE: they declare their own.
 struct Top { uint ud[8]; constant SamplerSlot *samplers; };
 
 static uint slot_of(uint table, uint at) { return min((table + at) >> 5, HEAP_SLOTS - 1); }
@@ -41,3 +43,51 @@ static float4 load4(BufferSlot b, uint off) { return float4(load3(b, off), load1
 
 // HLSL's clamp where the ends may cross, which MSL's leaves undefined.
 static float held(float x, float lo, float hi) { return fmin(fmax(x, lo), hi); }
+
+// --- Typed buffers ----------------------------------------------------------------------------------------------
+// As the translation reads and writes them (`emit::lower::buffer`, `typed_kind`): the view-stride table (root SRV
+// t255, a dword a heap slot) says by bit 31 that a view has an integer format, and such a view goes through the
+// signed integer overload, whether the format is signed or not; every other view through the float one. Bits 22 to
+// 29 are a gap in elements (`Options::typed_gap`; zero without it). With `clean::TYPED_ONE` (TYPED_ONE here) the
+// translation asks no table and takes the float overload for every view; so does this.
+
+template <typename T, access A> struct TypedSlot { texture_buffer<T, A> t; ulong pad; };
+
+#ifdef TYPED_ONE
+struct Strides {};
+#else
+struct Strides { device const uint *words; };
+#endif
+
+// Whether the view `at` bytes into the table is an integer one; its gap is added to `index`.
+static bool integer_view(Strides strides, uint table, uint at, thread uint &index)
+{
+#ifdef TYPED_ONE
+    return false;
+#else
+    const uint word = strides.words[slot_of(table, at)];
+    index += (word >> 22) & 0xff;
+    return (word >> 31) != 0;
+#endif
+}
+
+// The element's four channels as bits. `A`: read for a shader resource view, read_write for an unordered one.
+template <access A>
+static uint4 typed_load(device const uchar *heap, Strides strides, uint table, uint at, uint index)
+{
+    typedef TypedSlot<float, A> Real;
+    typedef TypedSlot<int, A> Whole;
+    if (integer_view(strides, table, at, index))
+        return as_type<uint4>(TEXTURE(Whole, table, at).t.read(index));
+    return as_type<uint4>(TEXTURE(Real, table, at).t.read(index));
+}
+
+static void typed_store(device const uchar *heap, Strides strides, uint table, uint at, uint index, uint4 value)
+{
+    typedef TypedSlot<float, access::read_write> Real;
+    typedef TypedSlot<int, access::read_write> Whole;
+    if (integer_view(strides, table, at, index))
+        TEXTURE(Whole, table, at).t.write(as_type<int4>(value), index);
+    else
+        TEXTURE(Real, table, at).t.write(as_type<float4>(value), index);
+}
