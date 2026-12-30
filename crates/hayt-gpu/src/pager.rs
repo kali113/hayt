@@ -57,23 +57,38 @@
 //! release, where the card never reads the arena (its buffers there have
 //! pieces of the layer's own). On Metal the GPU reads title memory in
 //! place, through a Metal buffer over its pages, and a buffer per hand-out
-//! would be ten thousand and more. So the arena is cut in steps of 32 MiB,
-//! as `HAYT_METAL_LAZY_RESIDENCY` cuts a large commit of the title's: a
-//! step is made memory whole when the first page in it is handed out, and
-//! when its last page has gone back and it has stood empty for [`IDLE`] it
-//! goes back to the system, on a thread of the allocator's ([`reaper`]),
-//! under no lock of the title's ([`commit_step`], [`decommit_step`]). Fresh
+//! would be ten thousand and more. So the arena is cut in steps of 2 MiB
+//! ([`step_pages`]), and what is committed at once, with one buffer, is a
+//! [`Piece`]: one step, or for a block of more than a step the steps its
+//! chunk lies in, so that nothing handed out lies across two buffers (a
+//! second GPU address of the same memory). Blocks of up to 2 MiB and small
+//! pages share steps page by page ([`Shared`]): a step stays in memory whole
+//! while one page of it is handed out, and a block of a power of two of
+//! pages for a chunk that fills part of it kept the rest from everyone. A
+//! piece that has stood empty for [`IDLE`] goes back to the system, but for
+//! the newest [`keep_steps`], on a thread of the allocator's ([`reaper`]),
+//! under no lock of the title's ([`commit_step`], [`decommit_step`]). A
+//! hand-out that needs the range of an empty piece in another shape replaces
+//! it at once only where that needs no wait ([`replaceable`]); else it takes
+//! another place and the thread gives the piece back ([`Commit`]). Fresh
 //! pages mapped over a range are the one way pages go back here: Wine makes
 //! `MEM_RESET` and `DiscardVirtualMemory` a `madvise(MADV_DONTNEED)`, which
 //! on macOS under Rosetta frees nothing.
 //!
+//! A piece's buffer is not in the GPU's memory until something hands it to
+//! GPU work (`HAYT_METAL_LAZY_RESIDENCY`), so what the title never gives the
+//! GPU is never wired; one that textures can be placed in
+//! (`HAYT_DIRECT_TEXTURES`) is resident from the start.
+//! The small steps, the shared ones and the empty ones kept are adapted from
+//! earlier GPL-3.0-or-later projects (see NOTICE).
+//!
 //! The CPU's chunks come from the arena's lower half and the GPU's from its
 //! upper half, each half with a buddy allocator of its own, not
-//! one over all of it. A step of the GPU's half shows the pages of a Metal
+//! one over all of it. A piece of the GPU's half shows the pages of a Metal
 //! buffer of its own, as the pool's pages were shown in the title's
-//! windows. A step of the CPU's half is the title's own pages under a wrap
-//! that is never handed to GPU work and never resident: ordinary memory,
-//! not wired.
+//! windows. A piece of the CPU's half is the title's own pages under a wrap
+//! that is not resident until handed to GPU work, which most never are:
+//! ordinary memory, not wired.
 //!
 //! Not here: pieces, ray-tracing structures' ends and
 //! texture events at a release (this
@@ -82,7 +97,7 @@
 //! cards.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -181,7 +196,7 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// Whether `at`, in the arena, lies in its GPU half (as [`State::new`] halves it).
 fn in_gpu_half(at: usize) -> bool {
     let (base, pages) = (ARENA[0].load(Relaxed), (ARENA[1].load(Relaxed) / PAGE) as u32);
-    at.wrapping_sub(base) >= (pages / 2 / STEP_PAGES * STEP_PAGES) as usize * PAGE
+    at.wrapping_sub(base) >= (pages / 2 / step_pages() * step_pages()) as usize * PAGE
 }
 
 /// The address in the arena of `at`, which the title may name in its GPU window ([`WINDOW_B`]); any
@@ -198,24 +213,24 @@ pub(crate) fn names(at: usize) -> [usize; 2] {
     [at, if in_arena(at, 1) { in_window_b(at).unwrap_or(at) } else { at }]
 }
 
-/// mac (`HAYT_DIRECT_TEXTURES`): where the `len` bytes at `at` lie, if wholly in one committed step
+/// mac (`HAYT_DIRECT_TEXTURES`): where the `len` bytes at `at` lie, if wholly in one committed piece
 /// of the arena's GPU half in whose buffer textures can be placed.
 pub(crate) fn placing(at: usize, len: usize) -> Option<crate::metal::direct::Place> {
     let at = arena_address(at);
     if !in_arena(at, len) {
         return None;
     }
-    let offset = (at - ARENA[0].load(Relaxed)) % STEP;
-    let heap = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&(at - offset))?.clone();
+    let (start, heap) = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).range(..=at).next_back().map(|(&s, h)| (s, h.clone()))?;
+    let offset = at - start;
     (heap.placing() && offset + len <= heap.size()).then_some(crate::metal::direct::Place { at, heap, offset })
 }
 
-/// Whether a texture still holds the buffer of the step at `at` (`HAYT_DIRECT_TEXTURES`).
+/// Whether a texture still holds the buffer of the piece at `at` (`HAYT_DIRECT_TEXTURES`).
 fn held(at: usize) -> bool {
     HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|h| Arc::strong_count(h) > 1)
 }
 
-/// The empty steps kept for a texture in them when the reaper last looked.
+/// The empty pieces kept for a texture in them when the reaper last looked.
 static HELD_STEPS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn held_steps() -> usize {
@@ -234,7 +249,7 @@ pub(crate) fn handed_out(at: usize) -> Option<bool> {
     let Some(page) = st.page_of(arena_address(at)) else { return Some(false) };
     let slot = (arena_address(at) - st.address(page)) / SLOT;
     let small = st.small.get(&page).is_some_and(|s| s.used & 1 << slot != 0);
-    Some(small || st.blocks.range(..=page).next_back().is_some_and(|(&first, b)| page < first + (1 << b.order)))
+    Some(small || st.blocks.range(..=page).next_back().is_some_and(|(&first, b)| page < first + st.held(b.order as usize, b.committed)))
 }
 
 /// The front end replaced the pager's entry points; `title` is where the
@@ -652,21 +667,97 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
-/// mac: what is committed and wrapped at once, in bytes and in pages.
-const STEP: usize = 32 << 20;
-const STEP_PAGES: u32 = (STEP / PAGE) as u32;
-/// mac: how long a step stands with no page handed out before it goes back
-/// to the system ([`tick`]).
+/// mac: the pages of a step, the grain the arena is committed in ([`Piece`]): `HAYT_ARENA_STEP_MB`, a power of two
+/// from 1 to 32 MiB, 2 unless set. A step stays in memory whole while one page of it is handed out; the earlier
+/// projects measured (16 GB Mac, one drive each) 2650 MB held in steps of 2 MiB against 3090 in steps of 32.
+fn step_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| step_asked(std::env::var("HAYT_ARENA_STEP_MB").ok().as_deref()))
+}
+
+/// `HAYT_ARENA_STEP_MB` as pages; what is no power of two from 1 to 32 is 2 MiB.
+fn step_asked(value: Option<&str>) -> u32 {
+    let mb = value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|mb| mb.is_power_of_two() && *mb <= 32);
+    mb.unwrap_or(2) * ((1 << 20) / PAGE) as u32
+}
+
+/// mac: how long a piece stands with no page handed out before it goes back
+/// to the system ([`reaper`]).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// mac: a step of the arena: its pages handed out (or resting), whether it
-/// is committed, and since when it has had none handed out.
-#[derive(Clone, Copy, Default)]
-struct Step {
+/// mac: how many empty steps stay committed for the next hand-outs instead of going back after [`IDLE`]:
+/// `HAYT_ARENA_KEEP_MB`, 128 unless set (`HardwarePolicy`: more with more memory). With small steps driving gives
+/// memory back and takes it again within seconds, and each commit is made under the title's lock.
+fn keep_steps() -> usize {
+    let mb: usize = std::env::var("HAYT_ARENA_KEEP_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128);
+    mb.min(1 << 20) * (1 << 20) / (step_pages() as usize * PAGE)
+}
+
+/// mac: the pieces of 2 MiB (a step's, if that is smaller) that blocks of up to that size and small pages share page by
+/// page, by their first page, with the pages handed out in each. A block still starts at a multiple of its power of two
+/// of pages, and takes its chunk's pages only. The fullest piece it fits in is taken, so that the emptier ones run
+/// empty and go back, and a new one of the buddy allocator's only if none has room.
+#[derive(Default)]
+struct Shared {
+    used: BTreeMap<u32, u32>,
+}
+
+impl Shared {
+    fn bits(pages: u32) -> u32 {
+        u32::MAX >> (32 - pages)
+    }
+
+    /// Where `pages` pages (1 to 2^`order`) at a multiple of 2^`order` fit in a piece of `size` pages.
+    fn fit(used: u32, size: u32, order: usize, pages: u32) -> Option<u32> {
+        (0..size).step_by(1 << order).find(|&at| used & Self::bits(pages) << at == 0)
+    }
+
+    fn take(&mut self, size: u32, order: usize, pages: u32) -> Option<u32> {
+        let room = |(&first, &used): (&u32, &u32)| Some((first, used.count_ones(), Self::fit(used, size, order, pages)?));
+        // Of equally full ones the lowest.
+        let (first, _, at) =
+            self.used.iter().filter_map(room).max_by_key(|&(first, full, _)| (full, std::cmp::Reverse(first)))?;
+        *self.used.get_mut(&first)? |= Self::bits(pages) << at;
+        Some(first + at)
+    }
+
+    /// The pages go back; true if the piece from `first` is empty by that, and gone from here.
+    fn give(&mut self, first: u32, page: u32, pages: u32) -> bool {
+        let Some(used) = self.used.get_mut(&first) else { return false };
+        *used &= !(Self::bits(pages) << (page - first));
+        let empty = *used == 0;
+        if empty {
+            self.used.remove(&first);
+        }
+        empty
+    }
+}
+
+/// mac: the places a hand-out tries when the lowest one is over a piece that cannot be used now ([`Commit::Busy`]).
+const TRIES: usize = 8;
+
+/// mac: what [`State::commit`] did with a hand-out's pages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Commit {
+    Done,
+    /// The place holds a piece that is being decommitted, or an empty one of another shape that cannot be
+    /// replaced yet: another place may do.
+    Busy,
+    /// The host would not give or take back the memory.
+    Refused,
+}
+
+/// mac: a run of steps committed at once, which has one buffer.
+#[derive(Clone, Copy)]
+struct Piece {
+    steps: u32,
+    /// Its pages handed out (or resting).
     live: u32,
-    committed: bool,
     decommitting: bool,
+    /// Since when it has had none handed out.
     idle: Option<std::time::Instant>,
+    /// It stood in the way of a hand-out: it goes back with the next round, idle or kept as it may be.
+    wanted: bool,
 }
 
 struct State {
@@ -676,12 +767,21 @@ struct State {
     half: u32,
     /// The halves' allocators (CPU, GPU), each over its own pages from 0.
     buddy: [Buddy; 2],
-    /// mac: the steps, by `page / STEP_PAGES`.
-    steps: Vec<Step>,
-    /// mac: how a step is committed and wrapped, and unwrapped and
-    /// decommitted ([`commit_step`], [`decommit_step`]; tests count instead).
+    /// mac: the pages of a step ([`step_pages`]) and the empty steps kept ([`keep_steps`]).
+    grain: u32,
+    keep: usize,
+    /// mac: the shared pieces of the halves (CPU, GPU).
+    shared: [Shared; 2],
+    /// mac: what is committed, by its first step.
+    pieces: BTreeMap<u32, Piece>,
+    /// mac: how a piece is committed and wrapped, and unwrapped and
+    /// decommitted ([`commit_step`], [`decommit_step`]; tests count instead);
+    /// `reshaper`: the same with no wait for the GPU ([`reshape_step`]),
+    /// for the pieces `replaceable` names ([`replaceable`]).
     committer: fn(usize, usize, bool) -> bool,
     decommitter: fn(usize, usize) -> bool,
+    reshaper: fn(usize, usize) -> bool,
+    replaceable: fn(usize) -> bool,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
@@ -700,13 +800,13 @@ struct State {
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
 fn settle_resting(
     resting: &mut Vec<(u32, usize, u32)>,
-    mut written: impl FnMut(u32, usize) -> bool,
+    mut written: impl FnMut(u32, usize, u32) -> bool,
     mut release: impl FnMut(u32, usize, u32),
 ) {
     let mut i = 0;
     while i < resting.len() {
         let (page, order, committed) = resting[i];
-        if written(page, order) {
+        if written(page, order, committed) {
             i += 1;
         } else {
             // Resting ranges are independent; their order does not affect release.
@@ -725,15 +825,21 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 impl State {
     fn new(base: usize, pages: u32) -> State {
         // The halves meet on a step's edge.
-        let half = (pages / 2) / STEP_PAGES * STEP_PAGES;
+        let grain = step_pages();
+        let half = (pages / 2) / grain * grain;
         State {
             base,
             pages,
             half,
             buddy: [Buddy::new(half), Buddy::new(pages - half)],
-            steps: vec![Step::default(); pages.div_ceil(STEP_PAGES) as usize],
+            grain,
+            keep: keep_steps(),
+            shared: Default::default(),
+            pieces: BTreeMap::new(),
             committer: commit_step,
             decommitter: decommit_step,
+            reshaper: reshape_step,
+            replaceable,
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -758,6 +864,96 @@ impl State {
         }
     }
 
+    /// The pages of a shared piece, which lies in one step.
+    fn shared_pages(&self) -> u32 {
+        self.grain.min(32)
+    }
+
+    fn shares(&self, order: usize) -> bool {
+        1u32 << order <= self.shared_pages()
+    }
+
+    /// The pages a block of 2^`order` pages keeps from others: its chunk's `committed` ones in a shared piece, else all.
+    fn held(&self, order: usize, committed: u32) -> u32 {
+        if self.shares(order) { committed } else { 1 << order }
+    }
+
+    /// Room for a block of 2^`order` pages with a chunk of `committed`: in a shared piece, or one of its own.
+    fn take_room(&mut self, order: usize, committed: u32, gpu: bool) -> Option<u32> {
+        if !self.shares(order) {
+            return self.take(order, gpu);
+        }
+        let size = self.shared_pages();
+        if let Some(page) = self.shared[usize::from(gpu)].take(size, order, committed) {
+            return Some(page);
+        }
+        let first = self.take(size.trailing_zeros() as usize, gpu)?;
+        self.shared[usize::from(gpu)].used.insert(first, Shared::bits(committed));
+        Some(first)
+    }
+
+    /// The room of such a block goes back.
+    fn free_room(&mut self, page: u32, order: usize, committed: u32) {
+        if !self.shares(order) {
+            return self.free(page, order);
+        }
+        // The halves meet on a step's edge, so a shared piece starts at a multiple of its pages in both.
+        let first = page / self.shared_pages() * self.shared_pages();
+        if self.shared[usize::from(page >= self.half)].give(first, page, committed) {
+            self.free(first, self.shared_pages().trailing_zeros() as usize);
+        }
+    }
+
+    /// Takes a room a hand-out cannot use now out of the way until it has its place: the whole step of a shared
+    /// piece that holds nothing else, so that no other room in it is tried. What [`State::give_back`] takes.
+    fn set_aside(&mut self, page: u32, order: usize, committed: u32) -> (u32, usize, u32) {
+        if self.shares(order) {
+            let size = self.shared_pages();
+            let first = page / size * size;
+            let shared = &mut self.shared[usize::from(page >= self.half)];
+            if shared.used.get(&first) == Some(&(Shared::bits(committed) << (page - first))) {
+                shared.used.remove(&first);
+                // No committed pages: a block of the buddy allocator's.
+                return (first, size.trailing_zeros() as usize, 0);
+            }
+        }
+        (page, order, committed)
+    }
+
+    /// A room set aside goes back.
+    fn give_back(&mut self, (page, order, committed): (u32, usize, u32)) {
+        if committed == 0 {
+            self.free(page, order);
+        } else {
+            self.free_room(page, order, committed);
+        }
+    }
+
+    /// Room for a block of 2^`order` pages with a chunk of `committed`, its pages committed: the lowest such place,
+    /// or where that one is busy the next, up to [`TRIES`] of them. None (nothing taken) if there is none.
+    fn place(&mut self, order: usize, committed: u32, gpu: bool) -> Option<u32> {
+        let mut aside = Vec::new();
+        let mut placed = None;
+        for _ in 0..TRIES {
+            let Some(page) = self.take_room(order, committed, gpu) else { break };
+            match self.commit(page, committed) {
+                Commit::Done => {
+                    placed = Some(page);
+                    break;
+                }
+                Commit::Busy => aside.push(self.set_aside(page, order, committed)),
+                Commit::Refused => {
+                    self.free_room(page, order, committed);
+                    break;
+                }
+            }
+        }
+        for room in aside {
+            self.give_back(room);
+        }
+        placed
+    }
+
     fn address(&self, page: u32) -> usize {
         self.base + page as usize * PAGE
     }
@@ -769,28 +965,24 @@ impl State {
         (page < self.pages).then_some(page)
     }
 
-    /// Whether a storage read still writes the block of 2^`order` pages at
+    /// Whether a storage read still writes one of the `pages` pages from
     /// `page`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
-    fn written(&self, page: u32, order: usize) -> bool {
-        Self::written_at(self.base, page, order)
-    }
-
-    fn written_at(base: usize, page: u32, order: usize) -> bool {
+    fn written_at(base: usize, page: u32, pages: u32) -> bool {
         add(IN_FLIGHT_ASKS, 1);
-        in_flight(base + page as usize * PAGE, PAGE << order)
+        in_flight(base + page as usize * PAGE, pages as usize * PAGE)
     }
 
     /// A block nothing holds any more, its first `committed` pages
     /// committed, goes back to the free ones and its pages to the system,
     /// unless a storage read still writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
-        if self.written(page, order) {
+        if Self::written_at(self.base, page, self.held(order, committed)) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
             self.decommit(page, committed);
-            self.free(page, order);
+            self.free_room(page, order, committed);
         }
     }
 
@@ -802,140 +994,186 @@ impl State {
         let base = self.base;
         let mut resting = std::mem::take(&mut self.resting);
         let mut done = Vec::new();
-        settle_resting(&mut resting, |page, order| Self::written_at(base, page, order), |page, order, committed| {
-            done.push((page, order, committed));
-        });
+        let written = |page, order, committed| Self::written_at(base, page, self.held(order, committed));
+        settle_resting(&mut resting, written, |page, order, committed| done.push((page, order, committed)));
         self.resting = resting;
         for (page, order, committed) in done {
             self.decommit(page, committed);
-            self.free(page, order);
+            self.free_room(page, order, committed);
         }
     }
 
-    /// The steps `pages` pages from `page` lie in, with the pages of each.
-    fn steps_of(page: u32, pages: u32) -> impl Iterator<Item = (usize, u32)> {
-        let end = page + pages;
-        (page / STEP_PAGES..end.div_ceil(STEP_PAGES)).map(move |s| {
-            let (from, to) = ((s * STEP_PAGES).max(page), ((s + 1) * STEP_PAGES).min(end));
-            (s as usize, to - from)
-        })
+    /// The range of `steps` steps from `first` in the arena.
+    fn piece_range(&self, first: u32, steps: u32) -> (usize, usize) {
+        let step = self.grain as usize * PAGE;
+        let from = first as usize * step;
+        (self.base + from, (steps as usize * step).min(self.pages as usize * PAGE - from))
     }
 
-    /// A step's range in the arena.
-    fn step_range(&self, step: usize) -> (usize, usize) {
-        let from = step * STEP;
-        (self.base + from, STEP.min(self.pages as usize * PAGE - from))
+    /// The pieces the steps `[from, to)` touch, by their first step.
+    fn pieces_in(&self, from: u32, to: u32) -> Vec<(u32, Piece)> {
+        let before = self.pieces.range(..from).next_back().filter(|&(&first, p)| first + p.steps > from);
+        before.into_iter().chain(self.pieces.range(from..to)).map(|(&first, &p)| (first, p)).collect()
     }
 
-    /// Counts `pages` pages from `page`, which a hand-out takes from the
-    /// free ones, as handed out, their steps committed and wrapped that are
-    /// not (mac: not the pages themselves); false if the host
-    /// refused, and then nothing is counted.
-    fn commit(&mut self, page: u32, pages: u32) -> bool {
-        for (step, _) in Self::steps_of(page, pages) {
-            if self.steps[step].decommitting {
-                return false;
-            }
-            if self.steps[step].committed {
-                continue;
-            }
-            let (at, len) = self.step_range(step);
-            if !(self.committer)(at, len, step as u32 * STEP_PAGES >= self.half) {
-                return false;
-            }
-            self.steps[step].committed = true;
-            add(COMMITS, 1);
-            COMMITTED.fetch_add(len as u64, Relaxed);
+    /// A piece that is not committed yet: `steps` steps from `first`, with nothing handed out. False if the host
+    /// refused.
+    fn add_piece(&mut self, first: u32, steps: u32) -> bool {
+        let (at, len) = self.piece_range(first, steps);
+        if !(self.committer)(at, len, first * self.grain >= self.half) {
+            return false;
         }
-        for (step, n) in Self::steps_of(page, pages) {
-            let s = &mut self.steps[step];
-            if s.live == 0 && s.idle.take().is_some() {
-                IDLE_STEPS.fetch_sub(1, Relaxed);
-            }
-            s.live += n;
-        }
-        for edge in edges_across(page, pages) {
-            if let Some(c) = CROSSING.get(edge) {
-                c.fetch_add(1, Relaxed);
-            }
-        }
+        let piece = Piece { steps, live: 0, decommitting: false, idle: Some(std::time::Instant::now()), wanted: false };
+        self.pieces.insert(first, piece);
+        IDLE_PIECES.fetch_add(1, Relaxed);
+        note_piece(first, steps, true);
+        add(COMMITS, 1);
+        COMMITTED.fetch_add(len as u64, Relaxed);
         true
     }
 
+    /// The piece at `first` went back to the system.
+    fn drop_piece(&mut self, first: u32) {
+        let Some(p) = self.pieces.remove(&first) else { return };
+        note_piece(first, p.steps, false);
+        add(DECOMMITS, 1);
+        COMMITTED.fetch_sub(self.piece_range(first, p.steps).1 as u64, Relaxed);
+    }
+
+    /// Counts `pages` pages from `page`, which a hand-out takes from the
+    /// free ones, as handed out, in one piece that holds them all: the one
+    /// there, or a new one of just the steps they lie in, the empty ones over
+    /// those going first (mac: not the pages themselves). Unless done,
+    /// nothing is counted. Busy: nothing is changed either, but the empty
+    /// ones in the way that cannot be replaced yet are marked for the reaper.
+    fn commit(&mut self, page: u32, pages: u32) -> Commit {
+        let (from, to) = (page / self.grain, (page + pages).div_ceil(self.grain));
+        let there = self.pieces_in(from, to);
+        if there.iter().any(|(_, p)| p.decommitting) {
+            return Commit::Busy;
+        }
+        // One in use that holds them all, or an empty one of just these steps, stays as it is.
+        let holds = |&(first, p): &(u32, Piece)| {
+            if p.live != 0 { first <= from && first + p.steps >= to } else { first == from && p.steps == to - from }
+        };
+        let kept = match there.as_slice() {
+            [one] if holds(one) => Some(one.0),
+            _ => None,
+        };
+        let first = match kept {
+            Some(first) => first,
+            None => {
+                // A piece in use that holds only some of them cannot be: the buddy allocator's blocks are aligned.
+                let mut busy = false;
+                for &(first, p) in &there {
+                    if p.live != 0 {
+                        busy = true;
+                    } else if !(self.replaceable)(self.piece_range(first, p.steps).0) {
+                        busy = true;
+                        if let Some(p) = self.pieces.get_mut(&first) {
+                            p.wanted = true;
+                        }
+                    }
+                }
+                if busy {
+                    return Commit::Busy;
+                }
+                for &(first, p) in &there {
+                    let (at, len) = self.piece_range(first, p.steps);
+                    let gone = (self.reshaper)(at, len);
+                    // Forgotten also where the host refused: what it was is half gone, and its next use makes it anew.
+                    IDLE_PIECES.fetch_sub(1, Relaxed);
+                    self.drop_piece(first);
+                    if !gone {
+                        return Commit::Refused;
+                    }
+                }
+                if !self.add_piece(from, to - from) {
+                    return Commit::Refused;
+                }
+                from
+            }
+        };
+        if let Some(p) = self.pieces.get_mut(&first) {
+            if p.live == 0 && p.idle.take().is_some() {
+                IDLE_PIECES.fetch_sub(1, Relaxed);
+            }
+            p.wanted = false;
+            p.live += pages;
+        }
+        Commit::Done
+    }
+
     /// The `pages` pages from `page`, of a block that goes back to the free
-    /// ones, are handed out no more; a step left with none stands idle from
+    /// ones, are handed out no more; a piece left with none stands idle from
     /// now, and goes back to the system after [`IDLE`] ([`reaper`]).
     fn decommit(&mut self, page: u32, pages: u32) {
-        for edge in edges_across(page, pages) {
-            if let Some(c) = CROSSING.get(edge) {
-                c.fetch_sub(1, Relaxed);
-            }
-        }
-        for (step, n) in Self::steps_of(page, pages) {
-            let s = &mut self.steps[step];
-            s.live = s.live.saturating_sub(n);
-            if s.live == 0 && s.committed && s.idle.is_none() {
-                s.idle = Some(std::time::Instant::now());
-                IDLE_STEPS.fetch_add(1, Relaxed);
+        let step = page / self.grain;
+        if let Some((_, p)) = self.pieces.range_mut(..=step).next_back() {
+            p.live = p.live.saturating_sub(pages);
+            if p.live == 0 && p.idle.is_none() {
+                p.idle = Some(std::time::Instant::now());
+                IDLE_PIECES.fetch_add(1, Relaxed);
             }
         }
     }
 
-    /// Marks idle steps eligible for decommit and returns their `(step, at, len)`
-    /// tuples plus the decommitter so the caller can invoke `VirtualFree` /
-    /// Metal unwrap outside the pager lock.
-    fn collect_reap(&mut self, before: std::time::Instant) -> (Vec<(usize, usize, usize)>, fn(usize, usize) -> bool) {
-        let mut due = Vec::new();
+    /// Marks up to `most` idle pieces as going back and returns their `(first step, at, len)` plus the decommitter,
+    /// so that the caller can invoke `VirtualFree` / Metal unwrap outside the pager lock. The longest idle go first,
+    /// but [`State::keep`] empty steps stay committed for the next hand-outs; one that stood in the way of a hand-out
+    /// ([`Piece::wanted`]) goes first, however new.
+    fn collect_reap(&mut self, before: std::time::Instant, most: usize) -> (Vec<(u32, usize, usize)>, fn(usize, usize) -> bool) {
         let mut held_count = 0usize;
-        for step in 0..self.steps.len() {
-            let s = self.steps[step];
-            if !(s.committed && !s.decommitting && s.live == 0) {
-                continue;
-            }
-            let (at, len) = self.step_range(step);
+        let mut left = 0usize;
+        let mut idle = Vec::new();
+        for (&first, p) in self.pieces.iter().filter(|(_, p)| !p.decommitting && p.live == 0) {
             // One a texture still lies in stays until the texture is gone (`HAYT_DIRECT_TEXTURES`).
-            if held(at) {
+            if held(self.piece_range(first, p.steps).0) {
                 held_count += 1;
                 continue;
             }
-            if !s.idle.is_some_and(|since| since <= before) {
-                continue;
+            left += p.steps as usize;
+            if let Some(since) = p.idle.filter(|&since| p.wanted || since <= before) {
+                idle.push((!p.wanted, since, first, p.steps));
             }
-            self.steps[step].decommitting = true;
-            self.steps[step].idle = None;
-            IDLE_STEPS.fetch_sub(1, Relaxed);
-            due.push((step, at, len));
         }
         HELD_STEPS.store(held_count, Relaxed);
+        idle.sort_unstable();
+        let mut due = Vec::new();
+        for (unwanted, _, first, steps) in idle {
+            if due.len() == most {
+                break;
+            }
+            if unwanted && left.saturating_sub(steps as usize) < self.keep {
+                continue;
+            }
+            left -= steps as usize;
+            if let Some(p) = self.pieces.get_mut(&first) {
+                p.decommitting = true;
+                p.idle = None;
+                IDLE_PIECES.fetch_sub(1, Relaxed);
+            }
+            let (at, len) = self.piece_range(first, steps);
+            due.push((first, at, len));
+        }
         (due, self.decommitter)
     }
 
-    /// Finalizes steps whose off-lock decommit completed.
-    fn finish_reap(&mut self, results: &[(usize, usize, bool)]) -> usize {
-        let mut gone = 0;
-        for &(step, len, ok) in results {
-            if ok {
-                self.steps[step] = Step::default();
-                add(DECOMMITS, 1);
-                COMMITTED.fetch_sub(len as u64, Relaxed);
-                gone += 1;
-            } else {
-                // Refused (said): stays committed and is not asked again.
-                self.steps[step].decommitting = false;
-            }
+    /// Finalizes pieces whose off-lock decommit completed. One the host refused (said) is unwrapped and forgotten
+    /// too: its next hand-out makes it anew.
+    fn finish_reap(&mut self, results: &[(u32, bool)]) -> usize {
+        for &(first, _) in results {
+            self.drop_piece(first);
         }
-        gone
+        results.iter().filter(|r| r.1).count()
     }
 
-    /// mac: the steps that have stood empty since before `before` go back
+    /// Gives the pieces with no page handed out since before `before` back
     /// to the system: unwrapped, then decommitted. How many went.
     #[cfg(test)]
     fn reap(&mut self, before: std::time::Instant) -> usize {
-        let (due, decommitter) = self.collect_reap(before);
-        let results: Vec<(usize, usize, bool)> = due
-            .into_iter()
-            .map(|(step, at, len)| (step, len, decommitter(at, len)))
-            .collect();
+        let (due, decommitter) = self.collect_reap(before, usize::MAX);
+        let results: Vec<(u32, bool)> = due.into_iter().map(|(first, at, len)| (first, decommitter(at, len))).collect();
         self.finish_reap(&results)
     }
 
@@ -944,16 +1182,11 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.take(order, kind == Kind::Gpu) else {
+        let committed = (round64k(bytes) / PAGE as u64) as u32;
+        let Some(page) = self.place(order, committed, kind == Kind::Gpu) else {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
-            self.free(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
-        }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
         Some(self.address(page))
@@ -977,12 +1210,14 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
+        // In a shared piece the pages past the chunk's are others'.
+        let len = self.held(b.order as usize, b.committed) as usize * PAGE;
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
         // The Metal ray-tracing structures named in the block end (`HAYT_METAL_RT_FREE`).
-        crate::metal::rt::released(address, PAGE << b.order);
+        crate::metal::rt::released(address, len);
         if kind == Kind::Gpu {
-            crate::metal::direct::released(address, PAGE << b.order);
+            crate::metal::direct::released(address, len);
         }
         Some(b)
     }
@@ -1029,15 +1264,10 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.take(0, gpu) else {
+        let Some(page) = self.place(0, 1, gpu) else {
             refuse(REFUSED_ROOM, asked);
             return None;
         };
-        if !self.commit(page, 1) {
-            self.free(page, 0);
-            refuse(REFUSED_ROOM, asked);
-            return None;
-        }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -1755,21 +1985,19 @@ pub(crate) fn line(frames: f64) {
     }
     // Not waited for: the thread that gives steps back holds the lock while it waits for the GPU.
     let Ok(g) = STATE.try_lock() else { return };
-    let (counted, resting, steps) = g.as_ref().map_or((0, 0, [0usize; 5]), |s| {
-        let mut steps = [0usize; 5];
-        for (i, step) in s.steps.iter().enumerate() {
-            let gpu = usize::from(i as u32 * STEP_PAGES >= s.half);
-            if step.committed {
-                steps[gpu] += 1;
-                if step.live == 0 {
-                    steps[2 + gpu] += 1;
-                }
-                if gpu == 0 && !crate::metal::memory::step_waits(s.step_range(i).0) {
-                    steps[4] += 1;
-                }
+    let (counted, resting, pieces) = g.as_ref().map_or((0, 0, [0usize; 6]), |s| {
+        let mut pieces = [0usize; 6];
+        for (&first, p) in &s.pieces {
+            let gpu = usize::from(first * s.grain >= s.half);
+            pieces[gpu] += 1;
+            if p.live == 0 {
+                pieces[2 + gpu] += 1;
+            }
+            if !waits(s.piece_range(first, p.steps).0) {
+                pieces[4 + gpu] += 1;
             }
         }
-        (s.counted, s.resting.len(), steps)
+        (s.counted, s.resting.len(), pieces)
     });
     drop(g);
     let (used, budget) = title_use();
@@ -1779,10 +2007,10 @@ pub(crate) fn line(frames: f64) {
          blocks, {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made \
          small pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}, {:.1} asks whether a read writes a block); now in use {:.1} MB by its \
-         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of 32 MiB \
-         committed now: {} of the CPU's half ({} of them empty, {} resident because GPU work was handed them), {} of the \
-         GPU's half ({} empty), {:.0} MB in all; \
-         since the last line {} steps committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
+         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's pieces (steps of {} \
+         MiB) committed now: {} of the CPU's half ({} of them empty, {} resident), {} of the \
+         GPU's half ({} empty, {} resident), {:.0} MB in all; \
+         since the last line {} pieces committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
          broken invariants since the start {}",
         c[BLOCKS_CPU],
         c[BLOCKS_GPU],
@@ -1805,11 +2033,13 @@ pub(crate) fn line(frames: f64) {
         mb(counted),
         mb(used),
         mb(budget),
-        steps[0],
-        steps[2],
-        steps[4],
-        steps[1],
-        steps[3],
+        (step_pages() as usize * PAGE) >> 20,
+        pieces[0],
+        pieces[2],
+        pieces[4],
+        pieces[1],
+        pieces[3],
+        pieces[5],
         mb(COMMITTED.load(Relaxed)),
         n[COMMITS],
         n[DECOMMITS],
@@ -1818,31 +2048,30 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-/// mac: by step's edge, the hand-outs standing now whose committed pages
-/// lie across it (blocks of over 32 MiB): with none, nothing the title was
-/// handed lies across that edge ([`within_step`]).
-static CROSSING: [AtomicU32; EDGES] = [const { AtomicU32::new(0) }; EDGES];
-/// The steps' edges there are counts for: an arena of 64 GiB.
-const EDGES: usize = 2048;
+/// mac: by step, the piece that holds it: its first step (high half) and its steps; 0 for none. Read by
+/// [`within_step`] with no lock.
+static PIECE_AT: [AtomicU64; STEPS_NOTED] = [const { AtomicU64::new(0) }; STEPS_NOTED];
+/// The steps there are entries for: an arena of 64 GiB in steps of 2 MiB.
+const STEPS_NOTED: usize = 1 << 15;
 
-/// The edges (by the step that begins at each) that `pages` pages from
-/// `page` lie across.
-fn edges_across(page: u32, pages: u32) -> std::ops::Range<usize> {
-    if pages == 0 {
-        return 0..0;
+/// Notes in [`PIECE_AT`] that the piece of `steps` steps from `first` is there, or is gone.
+fn note_piece(first: u32, steps: u32, there: bool) {
+    let piece = if there { u64::from(first) << 32 | u64::from(steps) } else { 0 };
+    for at in PIECE_AT.iter().skip(first as usize).take(steps as usize) {
+        at.store(piece, Relaxed);
     }
-    (page / STEP_PAGES + 1) as usize..((page + pages - 1) / STEP_PAGES + 1) as usize
 }
 
 /// mac: the window `[lo, hi)` the Metal backend would look for wraps in
 /// around the address `at` of a view whose length it does not know
-/// (`crate::metal::memory::translate_root_view`), cut to the step `at` lies
-/// in: for an address in the arena, at each of the step's two edges that no
-/// hand-out lies across. Otherwise as it came. The steps are buffers of their own, wrapped
-/// side by side, and a window that ran over two had a third buffer made
-/// over both: 64 MiB each, made and released as the wraps changed, which
-/// the GPU's driver answered by unwiring and wiring gigabytes (the picture
-/// went black or white, and command buffers faulted).
+/// (`crate::metal::memory::translate_root_view`), cut to the piece `at` lies
+/// in (its step, if none) for an address in the arena: nothing handed out
+/// lies across a piece's edge. Otherwise as it came. The pieces are buffers
+/// of their own, wrapped side by side, and a window that ran over two had a
+/// third buffer made over both (steps of 32 MiB then): 64 MiB each, made and
+/// released as the wraps changed, which the GPU's driver answered by
+/// unwiring and wiring gigabytes (the picture went black or white, and
+/// command buffers faulted).
 pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     let (mut base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
     // An address in the GPU window is cut the same way, there.
@@ -1853,19 +2082,22 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     if size == 0 || at < base || at - base >= size {
         return (lo, hi);
     }
-    let step = (at - base) / STEP;
-    let clean = |edge: usize| CROSSING.get(edge).is_some_and(|c| c.load(Relaxed) == 0);
-    let from = base + step * STEP;
-    (if clean(step) { lo.max(from) } else { lo }, if clean(step + 1) { hi.min(from + STEP) } else { hi })
+    let step = step_pages() as usize * PAGE;
+    let i = (at - base) / step;
+    let Some(piece) = PIECE_AT.get(i).map(|p| p.load(Relaxed)) else { return (lo, hi) };
+    let (first, steps) = if piece == 0 { (i, 1) } else { ((piece >> 32) as usize, piece as u32 as usize) };
+    (lo.max(base + first * step), hi.min(base + (first + steps) * step))
 }
 
 /// mac (diagnostics): the Metal backend makes a buffer over the run of
 /// wraps `[first, first + run)` for a range of `len` bytes at `at` that one
-/// wrap does not hold. In the arena that is a range across a step's edge:
+/// wrap does not hold. In the arena that is a range across a piece's edge:
 /// the first 48 are said, with what the allocator handed out there.
 pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
     static SAID: AtomicUsize = AtomicUsize::new(0);
-    if ARENA[1].load(Relaxed) == 0 || run < STEP || SAID.fetch_add(1, Relaxed) >= 48 {
+    // Outside the arena only the large ones.
+    let least = if in_arena(at, 1) { 2 * step_pages() as usize * PAGE } else { 32 << 20 };
+    if ARENA[1].load(Relaxed) == 0 || run < least || SAID.fetch_add(1, Relaxed) >= 48 {
         return;
     }
     if !in_arena(at, 1) {
@@ -1904,42 +2136,39 @@ pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
         len = format_args!("{len:#x}"),
         run = format_args!("{first:#x}+{run:#x}"),
         gpu_half,
-        "streamed memory: a range that runs over a step's edge of the arena got a buffer of its own over both steps; \
-         at its start lies {held}"
+        "streamed memory: a range that runs over a piece's edge of the arena got a buffer of its own over the pieces it \
+         lies in; at its start lies {held}"
     );
 }
 
-/// mac: steps standing idle now ([`State::decommit`]): with none [`reaper`]
+/// mac: pieces standing idle now ([`State::decommit`]): with none [`reaper`]
 /// takes no lock.
-static IDLE_STEPS: AtomicUsize = AtomicUsize::new(0);
+static IDLE_PIECES: AtomicUsize = AtomicUsize::new(0);
 
-/// mac: the thread that gives steps back: twice a second, the steps that
-/// have stood empty for [`IDLE`] go back to the system. A thread of its own,
+/// mac: the thread that gives pieces back: twice a second, those that have
+/// stood empty for [`IDLE`] go back to the system. A thread of its own,
 /// under no lock of the title's: the unwrap waits for the GPU's work that
-/// names the step, and on the presenting thread that wait never ended (the
-/// work it waited for is submitted by that thread). The allocator's lock is
-/// held meanwhile, so a hand-out waits for it; the frame line does not
-/// ([`line`]).
+/// names the piece, and on the presenting thread that wait never ended (the
+/// work it waited for is submitted by that thread).
 fn reaper() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if IDLE_STEPS.load(Relaxed) == 0 {
+        if IDLE_PIECES.load(Relaxed) == 0 {
             HELD_STEPS.store(0, Relaxed);
             continue;
         }
         let Some(before) = std::time::Instant::now().checked_sub(IDLE) else { continue };
-        let started = std::time::Instant::now();
-        let batch = state().as_mut().map(|s| s.collect_reap(before));
-        let Some((due, decommitter)) = batch else { continue };
-        if due.is_empty() {
-            continue;
-        }
-        let results: Vec<(usize, usize, bool)> = due
-            .into_iter()
-            .map(|(step, at, len)| (step, len, decommitter(at, len)))
-            .collect();
-        let gone = state().as_mut().map_or(0, |s| s.finish_reap(&results));
-        if gone != 0 {
+        // A few at a time: a hand-out that comes to lie in one of them meanwhile is refused.
+        loop {
+            let started = std::time::Instant::now();
+            let batch = state().as_mut().map(|s| s.collect_reap(before, 8));
+            let Some((due, decommitter)) = batch.filter(|(due, _)| !due.is_empty()) else { break };
+            let results: Vec<(u32, bool)> =
+                due.into_iter().map(|(first, at, len)| (first, decommitter(at, len))).collect();
+            let gone = state().as_mut().map_or(0, |s| s.finish_reap(&results));
+            if gone == 0 {
+                break;
+            }
             add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         }
     }
@@ -1953,28 +2182,38 @@ static DIRECT: AtomicBool = AtomicBool::new(false);
 /// ([`open`]); 0 where the arena is both windows.
 static WINDOW_B: AtomicUsize = AtomicUsize::new(0);
 
-/// mac: where the step at `at` is shown in the GPU window, if that is a
+/// mac: where the piece at `at` is shown in the GPU window, if that is a
 /// reservation of its own.
 fn in_window_b(at: usize) -> Option<usize> {
     let b = WINDOW_B.load(Relaxed);
     (b != 0).then(|| b + (at - ARENA[0].load(Relaxed)))
 }
 
-/// mac: the Metal buffers whose pages the committed steps of the GPU's half
-/// show, by the step's address.
+/// mac: the Metal buffers whose pages the committed pieces of the GPU's half
+/// show, by the piece's address.
 static HEAPS: Mutex<BTreeMap<usize, Arc<crate::alias::MetalPhysicalHeap>>> = Mutex::new(BTreeMap::new());
 
-/// mac: makes the step `[at, at + len)` of the arena memory the title and
+/// mac: whether the piece at `at` is not in the GPU's memory: nothing has handed it to GPU work yet.
+fn waits(at: usize) -> bool {
+    match HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&at) {
+        Some(heap) => crate::metal::memory::section_waits(heap.slice(0).0),
+        None => crate::metal::memory::step_waits(at),
+    }
+}
+
+/// mac: makes the piece `[at, at + len)` of the arena memory the title and
 /// the GPU can use; false if the host refused (said).
 ///
 /// One of the GPU's half (`gpu`), in a direct reservation: a Metal buffer of
-/// the step's size is made, resident for its life, and its pages are shown
-/// in the step, as the pool's pages were shown in the title's windows; the
-/// GPU reads the buffer, not a wrap of the title's pages. (As first built
-/// every step was the title's own committed pages under a wrap. With 1.5
-/// GiB of such wraps for the GPU's half, macOS took them out of memory for
-/// seconds at a time in every run, 3.3 GiB at once, and the picture was
-/// black meanwhile.)
+/// the piece's size is made, of its own, so that its memory goes back to the
+/// system with it, resident from the first GPU work that is handed it
+/// (`HAYT_METAL_LAZY_RESIDENCY`) and for its life; its pages are shown in the
+/// piece, as the pool's pages were shown in the title's windows; the GPU
+/// reads the buffer, not a wrap of the title's pages. (As first built every
+/// step was the title's own committed pages under a wrap. With 1.5 GiB of
+/// such wraps for the GPU's half, macOS took them out of memory for seconds
+/// at a time in every run, 3.3 GiB at once, and the picture was black
+/// meanwhile.)
 ///
 /// One of the CPU's half: its pages committed (they are, in a direct
 /// reservation) and wrapped, not resident until something hands it to GPU
@@ -1986,7 +2225,14 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
     if gpu && direct {
         // `HAYT_DIRECT_TEXTURES`: one that textures can be placed in; the ordinary one if the device refuses.
         let placing = if crate::metal::direct::on() { crate::alias::MetalPhysicalHeap::new_placing(len) } else { None };
-        let Some(heap) = placing.or_else(|| crate::alias::MetalPhysicalHeap::new(len)) else {
+        let own = || {
+            let heap = crate::alias::MetalPhysicalHeap::new_lazy(len)?;
+            if !crate::metal::memory::lazy_residency() {
+                crate::metal::memory::resident_now(heap.slice(0).0, 0);
+            }
+            Some(heap)
+        };
+        let Some(heap) = placing.or_else(own) else {
             tracing::error!(len, "streamed memory: no Metal buffer for a step of the arena; the hand-out is refused");
             return false;
         };
@@ -2043,14 +2289,34 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
     true
 }
 
-/// mac: the step `[at, at + len)`, in which nothing is handed out and no
+/// mac: the piece `[at, at + len)`, in which nothing is handed out and no
 /// storage read writes, goes back to the system. One that shows a Metal
 /// buffer's pages: no new GPU work finds it from now, fresh pages take its
 /// place in the reservation, and the buffer is released once the GPU's work
 /// is past it. One of the title's own pages: its wrap goes (after the GPU's
-/// work that names it), then its pages. False if the host refused (said):
-/// it stays as it is.
+/// work that names it), then its pages. False if the host refused (said).
 fn decommit_step(at: usize, len: usize) -> bool {
+    give_step(at, len, true)
+}
+
+/// mac: whether the empty piece at `at` can go back with no wait for the GPU: a Metal buffer of the GPU's half in a
+/// direct reservation, which lives until the GPU's work is past it, or a wrap of the title's pages that no GPU work
+/// was ever handed. None where CPU completion writes are drained at an unwrap (`HAYT_CPU_WRITE_DRAIN=1`): that waits.
+fn replaceable(at: usize) -> bool {
+    if crate::metal::queue::cpu_write_drain_on() {
+        return false;
+    }
+    let own = DIRECT.load(Relaxed) && HEAPS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&at);
+    own || crate::metal::memory::step_never_handed(at)
+}
+
+/// mac: [`decommit_step`] for a hand-out that needs the range in a piece of another shape, under the title's lock:
+/// only for a piece [`replaceable`] names, so with no wait for the GPU ([`reaper`] says why none may be there).
+fn reshape_step(at: usize, len: usize) -> bool {
+    give_step(at, len, false)
+}
+
+fn give_step(at: usize, len: usize, wait: bool) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
     let heap = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
     if heap.is_some() {
@@ -2058,15 +2324,17 @@ fn decommit_step(at: usize, len: usize) -> bool {
         if let Some(b) = in_window_b(at) {
             let _ = crate::metal::memory::unwrap_deferred(b, len);
             crate::watch::title_memory_remapped(b, len);
-            // SAFETY: the step's place in the second reservation, ours.
+            // SAFETY: the piece's place in the second reservation, ours.
             unsafe { crate::alias::metal_detach_view(b, len) };
         }
-    } else {
+    } else if wait {
         crate::metal_memory_unmapping(at, len);
+    } else {
+        let _ = crate::metal::memory::unwrap_deferred(at, len);
     }
     crate::watch::title_memory_remapped(at, len);
     let done = if DIRECT.load(Relaxed) {
-        // SAFETY: a step of the arena's committed reservation that nothing is handed out in.
+        // SAFETY: a piece of the arena's committed reservation that nothing is handed out in.
         unsafe { crate::alias::metal_detach_view(at, len) }
     } else {
         // SAFETY: as above, of the arena's reservation.
@@ -2077,7 +2345,7 @@ fn decommit_step(at: usize, len: usize) -> bool {
         tracing::error!(
             at = format_args!("{at:#x}"),
             len = format_args!("{len:#x}"),
-            "streamed memory: the host refused to give a step of the arena back; it stays committed"
+            "streamed memory: the host refused to give a step of the arena back"
         );
     }
     done
@@ -2090,22 +2358,36 @@ mod tests {
 
     /// The allocator's state is the process's: the tests that use it take turns.
     static TURN: Mutex<()> = Mutex::new(());
-    static STEPS_COMMITTED: AtomicUsize = AtomicUsize::new(0);
-    static STEPS_GONE: AtomicUsize = AtomicUsize::new(0);
+    /// The pieces committed (address, length, of the GPU's half), and those gone (address, length, waited for).
+    static MADE: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+    static GONE: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+    /// The pieces (by address) the GPU was handed, and whether the host refuses to take one back.
+    static HANDED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    static HOST_REFUSES: AtomicBool = AtomicBool::new(false);
 
-    fn counted_commit(_: usize, _: usize, _: bool) -> bool {
-        STEPS_COMMITTED.fetch_add(1, Relaxed);
+    fn counted_replaceable(at: usize) -> bool {
+        !HANDED.lock().unwrap().contains(&at)
+    }
+
+    fn counted_commit(at: usize, len: usize, gpu: bool) -> bool {
+        MADE.lock().unwrap().push((at, len, gpu));
         true
     }
 
-    fn counted_decommit(_: usize, _: usize) -> bool {
-        STEPS_GONE.fetch_add(1, Relaxed);
+    fn counted_decommit(at: usize, len: usize) -> bool {
+        GONE.lock().unwrap().push((at, len, true));
         true
     }
 
-    /// An arena of 1 GiB at an address nothing is read at, its steps counted
-    /// instead of committed, and a title whose counters are ours, with a
-    /// budget of `budget` bytes and no lock.
+    fn counted_reshape(at: usize, len: usize) -> bool {
+        GONE.lock().unwrap().push((at, len, false));
+        !HOST_REFUSES.load(Relaxed)
+    }
+
+    const MIB: usize = 1 << 20;
+
+    /// An arena of 1 GiB at an address nothing is read at, in steps of 2 MiB, its pieces counted instead of
+    /// committed and none kept, and a title whose counters are ours, with a budget of `budget` bytes and no lock.
     fn arena(budget: u64) -> (&'static Title, usize) {
         const BASE: usize = 0x70_0000_0000;
         let counters: &'static mut [u64; 3] = Box::leak(Box::new([0, budget, 0]));
@@ -2122,15 +2404,27 @@ mod tests {
             categories: 0,
         }));
         let mut st = State::new(BASE, (1 << 30) / PAGE as u32);
-        (st.committer, st.decommitter) = (counted_commit, counted_decommit);
+        assert_eq!(st.grain as usize * PAGE, 2 * MIB, "the tests are of steps of 2 MiB");
+        (st.committer, st.decommitter, st.reshaper) = (counted_commit, counted_decommit, counted_reshape);
+        st.replaceable = counted_replaceable;
+        HANDED.lock().unwrap().clear();
+        HOST_REFUSES.store(false, Relaxed);
+        COMMITTED.store(0, Relaxed);
+        st.keep = 0;
         ARENA[0].store(BASE, Relaxed);
         ARENA[1].store(1 << 30, Relaxed);
         *state() = Some(st);
-        IDLE_STEPS.store(0, Relaxed);
-        CROSSING.iter().for_each(|c| c.store(0, Relaxed));
-        STEPS_COMMITTED.store(0, Relaxed);
-        STEPS_GONE.store(0, Relaxed);
+        IDLE_PIECES.store(0, Relaxed);
+        PIECE_AT.iter().for_each(|p| p.store(0, Relaxed));
+        MADE.lock().unwrap().clear();
+        GONE.lock().unwrap().clear();
+        BREACHES.store(0, Relaxed);
         (title, BASE)
+    }
+
+    fn close() {
+        *state() = None;
+        ARENA[1].store(0, Relaxed);
     }
 
     /// A resource map of the title's shape: the chunks' sizes, the virtual
@@ -2154,101 +2448,353 @@ mod tests {
         unsafe { (t.used as *const u64).read() }
     }
 
-    /// mac: the CPU's chunks come from the lower half and the GPU's from the
-    /// upper, a step is committed when its first page is handed out, and the
-    /// title's count is kept as its pager keeps it.
+    fn block(bytes: usize, kind: Kind) -> usize {
+        state().as_mut().unwrap().block(bytes as u64, kind).unwrap()
+    }
+
+    fn unblock(at: usize, bytes: usize, kind: Kind) {
+        assert!(state().as_mut().unwrap().unblock(at, bytes as u64, kind, "test").is_some());
+    }
+
+    fn reap_all() -> usize {
+        state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1))
+    }
+
+    /// mac: the CPU's chunks come from the lower half and the GPU's from the upper, a block of more than a step
+    /// has one piece of just the steps its chunk lies in, smaller ones share a step, and the title's count is kept
+    /// as its pager keeps it.
     #[test]
-    fn chunks_come_from_their_halves_and_commit_their_steps() {
+    fn chunks_come_from_their_halves_and_commit_their_pieces() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let (title, base) = arena(64 << 20);
-        let half = base + (512 << 20);
-        // A virtual block of 100 KiB and a small one; a physical block of 40 MiB and a small one.
-        let mut m = map(&[100 << 10, 5000], &[40 << 20, 9000]);
+        let half = base + 512 * MIB;
+        // A virtual block of 100 KiB and a small one; a physical block of 39 MiB and a small one.
+        let mut m = map(&[100 << 10, 5000], &[39 << 20, 9000]);
         // SAFETY: a map of the title's shape, ours.
         assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_ok());
         let at: Vec<usize> = (0..4).map(|i| destination(&m, i)).collect();
-        assert!(at[0] >= base && at[0] < half && at[1] >= base && at[1] < half, "the CPU's chunks in the lower half");
-        assert!(at[2] >= half && at[3] >= half, "the GPU's chunks in the upper half");
+        assert_eq!(at[0], base);
+        assert!(at[1] > base && at[1] < base + 2 * MIB, "the small page lies in the block's step: {:#x}", at[1]);
         assert_eq!(at[2], half, "the lowest free block that fits");
-        // The 40 MiB block lies across the edge between its two steps: a window there is cut at the step's
-        // start and left as it comes at that edge; past the block, at the edge it does not reach.
-        assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + (48 << 20)));
-        assert_eq!(within_step(half + STEP + 100, half - (8 << 20), half + (80 << 20)), (half - (8 << 20), half + 2 * STEP));
+        assert_eq!(at[3], half + 64 * MIB, "a step of its own after the large block");
         assert_eq!(destination(&m, 0), u64::from_le_bytes(m[8..16].try_into().unwrap()) as usize, "the map's base");
-        // Blocks by their 64 KiB, a small page each for the two classes.
-        assert_eq!(used(title), (128 << 10) + (40 << 20) + 2 * (64 << 10));
-        // One step for the CPU's two; for the GPU's the block's two (40 MiB
-        // of the 64 MiB block are committed) and the small page's, which
-        // lies after the block.
-        assert_eq!(STEPS_COMMITTED.load(Relaxed), 4);
-        // Given back: the count goes to nothing and every step stands idle.
+        assert_eq!(used(title), (128 << 10) + (39 << 20) + 2 * (64 << 10));
+        // One step for the CPU's two; the block's 20 (of the buddy block's 32) in one piece, and the small page's.
+        assert_eq!(
+            *MADE.lock().unwrap(),
+            [(base, 2 * MIB, false), (half, 40 * MIB, true), (half + 64 * MIB, 2 * MIB, true)]
+        );
+        // A window inside the large piece is cut at its edges only, also away from its first step.
+        assert_eq!(within_step(half + 100, half - 8 * MIB, half + 80 * MIB), (half, half + 40 * MIB));
+        assert_eq!(within_step(half + 11 * MIB, half + 8 * MIB, half + 80 * MIB), (half + 8 * MIB, half + 40 * MIB));
+        // With no piece it is cut at the step.
+        assert_eq!(within_step(half + 50 * MIB, half, half + 80 * MIB), (half + 50 * MIB, half + 52 * MIB));
+        assert_eq!(within_step(base - 1, 0, usize::MAX), (0, usize::MAX), "outside the arena as it came");
+        // Given back: the count goes to nothing and every piece stands idle.
         // SAFETY: as above.
         unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
         assert_eq!(used(title), 0);
-        assert_eq!(IDLE_STEPS.load(Relaxed), 4);
-        let now = std::time::Instant::now();
+        assert_eq!(IDLE_PIECES.load(Relaxed), 3);
         let st_reaped = |before| state().as_mut().unwrap().reap(before);
-        assert_eq!(st_reaped(now - Duration::from_secs(3600)), 0, "not before they have stood idle");
-        assert_eq!(st_reaped(now + Duration::from_secs(1)), 4);
-        assert_eq!((STEPS_GONE.load(Relaxed), IDLE_STEPS.load(Relaxed)), (4, 0));
+        assert_eq!(st_reaped(Instant::now() - Duration::from_secs(3600)), 0, "not before they have stood idle");
+        assert_eq!(reap_all(), 3);
+        assert_eq!((GONE.lock().unwrap().len(), IDLE_PIECES.load(Relaxed)), (3, 0));
+        assert_eq!(within_step(half + 11 * MIB, half, half + 80 * MIB), (half + 10 * MIB, half + 12 * MIB));
         assert_eq!(BREACHES.load(Relaxed), 0);
-        *state() = None;
-        ARENA[1].store(0, Relaxed);
+        close();
     }
 
-    /// A step handed out of again before it went back stays, a map over the
-    /// budget is refused whole, and a block a storage read still writes
-    /// rests until the read is done.
+    /// Blocks of less than a step share it page by page, in the fullest one they fit in, and one given back takes
+    /// nothing of its neighbours with it.
     #[test]
-    fn a_step_in_use_again_stays_and_a_block_under_a_read_rests() {
+    fn blocks_share_the_fullest_step_page_by_page() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let (title, base) = arena(8 << 20);
-        let half = base + (512 << 20);
-        let mut a = map(&[], &[1 << 20]);
-        // SAFETY: maps of the title's shape, ours.
-        unsafe {
-            assert!(alloc_map_locked(a.as_mut_ptr(), Locked::of(title)).is_ok());
-            free_map_locked(a.as_mut_ptr(), Locked::of(title));
-        }
-        assert_eq!(IDLE_STEPS.load(Relaxed), 1);
-        let mut b = map(&[], &[2 << 20]);
-        // SAFETY: as above.
-        assert!(unsafe { alloc_map_locked(b.as_mut_ptr(), Locked::of(title)) }.is_ok());
-        assert_eq!((destination(&b, 0), IDLE_STEPS.load(Relaxed), STEPS_COMMITTED.load(Relaxed)), (half, 0, 1));
-        // What the title has and what not, as `HAYT_DIRECT_TEXTURES` asks.
-        assert_eq!([half, half + (2 << 20) - 1, half + (2 << 20), base].map(handed_out), [Some(true), Some(true), Some(false), Some(false)]);
-        assert_eq!([base, half - 1, half, half + STEP].map(in_gpu_half), [false, false, true, true]);
-        let held = state();
-        assert_eq!(std::thread::spawn(move || handed_out(half)).join().unwrap(), None, "not waited for");
-        drop(held);
-        // No hand-out lies across a step's edge: a window around an address in the arena ends with its step.
-        assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + STEP));
-        assert_eq!(within_step(base - 1, 0, usize::MAX), (0, usize::MAX), "outside the arena as it came");
-        assert_eq!(state().as_mut().unwrap().reap(std::time::Instant::now() + Duration::from_secs(60)), 0);
+        let (_, base) = arena(64 << 20);
+        // 20 pages (a block of 32 by the buddy allocator), then 12 (of 16), which does not fit behind them.
+        let a = block(20 * PAGE, Kind::Cpu);
+        let b = block(12 * PAGE, Kind::Cpu);
+        assert_eq!((a, b), (base, base + 2 * MIB));
+        // 8 pages fit in both: behind the 20 (the fuller), at a multiple of 8.
+        let c = block(8 * PAGE, Kind::Cpu);
+        assert_eq!(c, base + 24 * PAGE);
+        let held = |at: usize| handed_out(at).unwrap();
+        assert_eq!([a + 20 * PAGE - 1, a + 20 * PAGE, c, b + 12 * PAGE].map(held), [true, false, true, false]);
+        // The first goes: its step stays for the neighbour, its pages are free for the next of that size.
+        unblock(a, 20 * PAGE, Kind::Cpu);
+        assert!(!held(a) && held(c));
+        assert_eq!(reap_all(), 0, "both steps have pages handed out");
+        // 16 pages fit in either step: the fuller one now (12 pages against 8).
+        let d = block(16 * PAGE, Kind::Cpu);
+        assert_eq!(d, b + 16 * PAGE);
+        unblock(c, 8 * PAGE, Kind::Cpu);
+        unblock(d, 16 * PAGE, Kind::Cpu);
+        unblock(b, 12 * PAGE, Kind::Cpu);
+        assert_eq!(reap_all(), 2);
+        // The emptied steps are the buddy allocator's again.
+        assert_eq!(block(4 * MIB, Kind::Cpu), base);
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        close();
+    }
+
+    /// An empty piece of another shape makes way with no wait for the GPU, and one a storage read still writes
+    /// does not: its block rests until the read is done.
+    #[test]
+    fn an_empty_piece_of_another_shape_makes_way() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (title, base) = arena(64 << 20);
+        let half = base + 512 * MIB;
+        let big = block(20 * MIB, Kind::Gpu);
+        unblock(big, 20 * MIB, Kind::Gpu);
+        MADE.lock().unwrap().clear();
+        let small = block(3 * MIB, Kind::Gpu);
+        assert_eq!(small, half);
+        assert_eq!(*GONE.lock().unwrap(), [(half, 20 * MIB, false)], "not waited for");
+        assert_eq!(*MADE.lock().unwrap(), [(half, 4 * MIB, true)]);
+        // The same shape again stays as it is.
+        unblock(small, 3 * MIB, Kind::Gpu);
+        assert_eq!(IDLE_PIECES.load(Relaxed), 1);
+        assert_eq!(block(3 * MIB, Kind::Gpu), half);
+        assert_eq!((MADE.lock().unwrap().len(), GONE.lock().unwrap().len(), IDLE_PIECES.load(Relaxed)), (1, 1, 0));
+        // A read into it, not finished: given back, it rests and its piece is neither reaped nor reshaped.
+        read_enqueued(half + 4096, 65536);
+        unblock(half, 3 * MIB, Kind::Gpu);
+        let other = block(MIB, Kind::Gpu);
+        assert!(other >= half + 4 * MIB, "not handed out again under the read: {other:#x}");
+        assert_eq!(reap_all(), 0);
+        read_finished(half + 4096, 65536);
+        assert_eq!(block(3 * MIB, Kind::Gpu), half, "free again once the read is done");
         // Over the budget: refused, the title told, nothing handed out.
+        // SAFETY: the test's own counter.
+        unsafe { (title.budget as *mut u64).write(2 << 20) };
         let mut over = map(&[4 << 20], &[4 << 20]);
-        // SAFETY: as above.
+        // SAFETY: a map of the title's shape, ours.
         assert!(unsafe { alloc_map_locked(over.as_mut_ptr(), Locked::of(title)) }.is_err());
         // SAFETY: the test's own flag.
         assert_eq!(unsafe { (title.starved as *const u8).read() }, 1);
-        assert_eq!(used(title), 2 << 20);
-        // A read into the block, not finished: given back, it rests.
-        read_enqueued(half + 4096, 65536);
-        // SAFETY: as above.
-        unsafe { free_map_locked(b.as_mut_ptr(), Locked::of(title)) };
-        assert_eq!(used(title), 0, "The title's count leaves at the release");
-        let mut c = map(&[], &[2 << 20]);
-        // SAFETY: as above.
-        assert!(unsafe { alloc_map_locked(c.as_mut_ptr(), Locked::of(title)) }.is_ok());
-        assert_ne!(destination(&c, 0), half, "not handed out again under the read");
-        read_finished(half + 4096, 65536);
-        let mut d = map(&[], &[2 << 20]);
-        // SAFETY: as above.
-        assert!(unsafe { alloc_map_locked(d.as_mut_ptr(), Locked::of(title)) }.is_ok());
-        assert_eq!(destination(&d, 0), half, "free again once the read is done");
         assert_eq!(BREACHES.load(Relaxed), 0);
-        *state() = None;
-        ARENA[1].store(0, Relaxed);
+        close();
+    }
+
+    /// The pieces' counters are what the pieces say, and no live page lies outside one.
+    fn balanced() {
+        let g = state();
+        let st = g.as_ref().unwrap();
+        assert_eq!(IDLE_PIECES.load(Relaxed), st.pieces.values().filter(|p| p.idle.is_some()).count());
+        let bytes: usize = st.pieces.iter().map(|(&f, p)| st.piece_range(f, p.steps).1).sum();
+        assert_eq!(COMMITTED.load(Relaxed), bytes as u64);
+        assert!(st.pieces.values().all(|p| p.live != 0 || p.idle.is_some() || p.decommitting));
+    }
+
+    /// With everything given back and reaped, nothing is committed and the allocators are as new.
+    fn as_new() {
+        reap_all();
+        balanced();
+        let g = state();
+        let st = g.as_ref().unwrap();
+        assert_eq!((st.pieces.len(), COMMITTED.load(Relaxed), IDLE_PIECES.load(Relaxed)), (0, 0, 0));
+        assert!(st.shared.iter().all(|s| s.used.is_empty()), "a shared step left taken");
+        assert_eq!(st.buddy[0].free, Buddy::new(st.half).free, "the CPU's half has all its room back");
+        assert_eq!(st.buddy[1].free, Buddy::new(st.pages - st.half).free, "and the GPU's");
+    }
+
+    /// An empty piece the GPU was handed is not replaced in place: the block lands elsewhere, and the piece goes
+    /// with the reaper's next round, waited for, however new it is.
+    #[test]
+    fn a_piece_the_gpu_was_handed_is_left_to_the_reaper() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, base) = arena(64 << 20);
+        let a = block(2 * MIB, Kind::Cpu);
+        assert_eq!(a, base);
+        HANDED.lock().unwrap().insert(a);
+        unblock(a, 2 * MIB, Kind::Cpu);
+        state().as_mut().unwrap().keep = 100;
+        let b = block(4 * MIB, Kind::Cpu);
+        assert_eq!(b, base + 4 * MIB, "not over the piece");
+        assert!(GONE.lock().unwrap().is_empty(), "nothing replaced");
+        balanced();
+        // The room set aside came back.
+        assert_eq!(block(PAGE, Kind::Gpu), base + 512 * MIB);
+        let long_ago = Instant::now() - Duration::from_secs(3600);
+        assert_eq!(state().as_mut().unwrap().reap(long_ago), 1);
+        assert_eq!(*GONE.lock().unwrap(), [(a, 2 * MIB, true)], "waited for");
+        unblock(b, 4 * MIB, Kind::Cpu);
+        unblock(base + 512 * MIB, PAGE, Kind::Gpu);
+        state().as_mut().unwrap().keep = 0;
+        as_new();
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        close();
+    }
+
+    /// Small blocks and slots set the whole step aside, not one room of it after another.
+    #[test]
+    fn a_busy_step_is_set_aside_whole() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (title, base) = arena(64 << 20);
+        let big = block(4 * MIB, Kind::Cpu);
+        HANDED.lock().unwrap().insert(big);
+        unblock(big, 4 * MIB, Kind::Cpu);
+        let small = state().as_mut().unwrap().slots(&Locked::of(title), 1, false).unwrap();
+        assert_eq!(small, base + 4 * MIB);
+        unslot_one(title, small);
+        as_new();
+        close();
+    }
+
+    fn unslot_one(title: &'static Title, at: usize) {
+        state().as_mut().unwrap().unslot(&Locked::of(title), at, 1, "test");
+    }
+
+    /// The tries are bounded: past them the hand-out is refused, and every room set aside comes back.
+    #[test]
+    fn a_hand_out_gives_up_and_gives_back_every_room() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, base) = arena(64 << 20);
+        let at: Vec<usize> = (0..TRIES + 1).map(|_| block(2 * MIB, Kind::Cpu)).collect();
+        at.iter().for_each(|&a| unblock(a, 2 * MIB, Kind::Cpu));
+        let due = state().as_mut().unwrap().collect_reap(Instant::now() + Duration::from_secs(1), usize::MAX).0;
+        assert_eq!(due.len(), TRIES + 1);
+        assert_eq!(state().as_mut().unwrap().block(2 * MIB as u64, Kind::Cpu), None);
+        state().as_mut().unwrap().finish_reap(&due.iter().map(|d| (d.0, true)).collect::<Vec<_>>());
+        assert_eq!(block(2 * MIB, Kind::Cpu), base);
+        unblock(base, 2 * MIB, Kind::Cpu);
+        as_new();
+        close();
+    }
+
+    /// A reshape or a commit the host refuses leaves the maps and counts whole, and the room free.
+    #[test]
+    fn a_refused_reshape_leaves_the_counts_whole() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, base) = arena(64 << 20);
+        let a = block(2 * MIB, Kind::Cpu);
+        let b = block(2 * MIB, Kind::Cpu);
+        unblock(a, 2 * MIB, Kind::Cpu);
+        unblock(b, 2 * MIB, Kind::Cpu);
+        HOST_REFUSES.store(true, Relaxed);
+        assert_eq!(state().as_mut().unwrap().block(4 * MIB as u64, Kind::Cpu), None);
+        balanced();
+        assert_eq!(state().as_ref().unwrap().pieces.len(), 1, "the one tried is gone, the other stays");
+        HOST_REFUSES.store(false, Relaxed);
+        state().as_mut().unwrap().committer = |_, _, _| false;
+        assert_eq!(state().as_mut().unwrap().block(4 * MIB as u64, Kind::Cpu), None);
+        balanced();
+        state().as_mut().unwrap().committer = counted_commit;
+        assert_eq!(block(4 * MIB, Kind::Cpu), base);
+        unblock(base, 4 * MIB, Kind::Cpu);
+        as_new();
+        close();
+    }
+
+    /// The newest empty steps stay for the next hand-outs, and one on its way back is passed over.
+    #[test]
+    fn empty_steps_are_kept_and_one_going_back_is_not_handed_out() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, base) = arena(64 << 20);
+        state().as_mut().unwrap().keep = 3;
+        let at: Vec<usize> = (0..6).map(|_| block(2 * MIB, Kind::Cpu)).collect();
+        at.iter().for_each(|&a| unblock(a, 2 * MIB, Kind::Cpu));
+        assert_eq!(reap_all(), 3);
+        // The longest idle went.
+        assert_eq!(GONE.lock().unwrap().iter().map(|g| g.0).collect::<Vec<_>>(), at[..3]);
+        assert_eq!(reap_all(), 0, "three stay");
+        state().as_mut().unwrap().keep = 0;
+        let due = state().as_mut().unwrap().collect_reap(Instant::now() + Duration::from_secs(1), 8).0;
+        assert_eq!(due.len(), 3);
+        // Three are gone; the next three places are on their way back, and the fourth hand-out goes past them.
+        let got: Vec<usize> = (0..4).map(|_| block(2 * MIB, Kind::Cpu)).collect();
+        assert_eq!(got, [base, at[1], at[2], base + 12 * MIB]);
+        state().as_mut().unwrap().finish_reap(&due.iter().map(|d| (d.0, true)).collect::<Vec<_>>());
+        got.iter().for_each(|&a| unblock(a, 2 * MIB, Kind::Cpu));
+        as_new();
+        close();
+    }
+
+    /// Random hand-outs and releases: every live one lies whole in one piece, no two overlap, and each piece's
+    /// count is the pages handed out in it.
+    #[test]
+    fn every_hand_out_lies_in_one_piece() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, base) = arena(1 << 40);
+        state().as_mut().unwrap().keep = 4;
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut live: Vec<(usize, usize, Kind)> = Vec::new();
+        let mut going: Vec<(u32, usize, usize)> = Vec::new();
+        let (mut waited, mut reshaped) = (0, 0);
+        for turn in 0..3000 {
+            // The GPU is handed pieces now and then, and the reaper's rounds overlap hand-outs.
+            if turn % 11 == 0 {
+                let g = state();
+                let st = g.as_ref().unwrap();
+                let at: Vec<usize> = st.pieces.iter().map(|(&f, p)| st.piece_range(f, p.steps).0).collect();
+                let mut handed = HANDED.lock().unwrap();
+                if !at.is_empty() {
+                    handed.insert(at[next(at.len() as u64) as usize]);
+                }
+                if turn % 55 == 0 {
+                    handed.clear();
+                }
+            }
+            if turn % 53 == 0 {
+                let done: Vec<(u32, bool)> = going.drain(..).map(|d| (d.0, true)).collect();
+                waited += done.len();
+                state().as_mut().unwrap().finish_reap(&done);
+            }
+            if live.len() < 40 || next(2) == 0 && live.len() < 120 {
+                let pages = 1 + if next(10) == 0 { next(200) } else { next(32) } as usize;
+                let kind = if next(2) == 0 { Kind::Cpu } else { Kind::Gpu };
+                if let Some(at) = state().as_mut().unwrap().block((pages * PAGE) as u64, kind) {
+                    live.push((at, pages * PAGE, kind));
+                }
+            } else {
+                let (at, len, kind) = live.swap_remove(next(live.len() as u64) as usize);
+                unblock(at, len, kind);
+            }
+            if turn % 97 == 0 {
+                going.extend(state().as_mut().unwrap().collect_reap(Instant::now() + Duration::from_secs(1), 8).0);
+            }
+            balanced();
+            reshaped = GONE.lock().unwrap().len();
+            let g = state();
+            let st = g.as_ref().unwrap();
+            let pieces: Vec<(usize, usize, u32)> =
+                st.pieces.iter().map(|(&f, p)| (st.piece_range(f, p.steps).0, st.piece_range(f, p.steps).1, p.live)).collect();
+            assert!(pieces.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "pieces overlap");
+            let mut sorted = live.clone();
+            sorted.sort_unstable_by_key(|l| l.0);
+            assert!(sorted.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "hand-outs overlap at turn {turn}");
+            for &(at, len, _) in &pieces {
+                let held: usize = live.iter().filter(|l| l.0 >= at && l.0 < at + len).map(|l| l.1).sum();
+                let counted: u32 = st.pieces[&(((at - base) / (2 * MIB)) as u32)].live;
+                assert_eq!(held, counted as usize * PAGE, "turn {turn}");
+            }
+            for &(at, len, _) in &live {
+                assert!(pieces.iter().any(|p| at >= p.0 && at + len <= p.0 + p.1), "{at:#x}+{len:#x} at turn {turn}");
+                assert!(within_step(at, 0, usize::MAX).1 >= at + len);
+            }
+        }
+        assert!(waited > 0 && reshaped > 0, "both ways a piece goes were taken: {waited}, {reshaped}");
+        state().as_mut().unwrap().finish_reap(&going.iter().map(|d| (d.0, true)).collect::<Vec<_>>());
+        live.drain(..).for_each(|(at, len, kind)| unblock(at, len, kind));
+        state().as_mut().unwrap().keep = 0;
+        as_new();
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        close();
+    }
+
+    #[test]
+    fn a_step_is_a_power_of_two_up_to_32_mib() {
+        assert_eq!(step_asked(None), 32);
+        assert_eq!(step_asked(Some("32")), 512);
+        assert_eq!(step_asked(Some(" 4 ")), 64);
+        for wrong in ["0", "3", "64", "x", ""] {
+            assert_eq!(step_asked(Some(wrong)), 32, "{wrong:?}");
+        }
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
@@ -2265,7 +2811,7 @@ mod tests {
 
         settle_resting(
             &mut resting,
-            |page, _| page % 2 == 0,
+            |page, _, _| page % 2 == 0,
             |page, _, _| {
                 released[released_count] = page;
                 released_count += 1;
@@ -2281,7 +2827,7 @@ mod tests {
         for _ in 0..32 {
             settle_resting(
                 &mut resting,
-                |_, _| true,
+                |_, _, _| true,
                 |_, _, _| panic!("in-flight entries must remain"),
             );
             assert_eq!(resting.capacity(), capacity);
