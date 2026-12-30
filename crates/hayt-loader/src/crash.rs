@@ -337,14 +337,22 @@ static STEP_OVER_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// How often [`STEP_OVER_POOLS`] stepped over a trap.
 static POOL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Stepped over without being asked, where the bytes match: the overflow
-/// trap of the title's append into a fixed 96 KB double-buffered packet
-/// channel (`int3 ; jmp` back to the append's own "no room" return, so the
-/// packet is dropped). The title's loading-screen loop waits only 100 ms for
-/// the channel to be drained, then writes anyway; with the title's code
-/// translated on ARM64 the drain fell behind about 15 s into the start and
-/// the trap ended the title.
-const KNOWN_TRAPS: &[(usize, [u8; 3])] = &[(0x4DC_BC9D, [0xCC, 0xEB, 0xEA])];
+/// Stepped over without being asked, where the bytes match:
+///
+/// - The overflow trap of the title's append into a fixed 96 KB
+///   double-buffered packet channel (`int3 ; jmp` back to the append's own
+///   "no room" return, so the packet is dropped). The title's loading-screen
+///   loop waits only 100 ms for the channel to be drained, then writes
+///   anyway; with the title's code translated on ARM64 the drain fell behind
+///   about 15 s into the start and the trap ended the title.
+/// - The trap of the wait for the streaming round a point (`int3 ; jmp` to
+///   the function's way out). The title looks each frame whether the streaming
+///   still moves; with its pool refused at the highest pressure and the same
+///   requests as at the last look it took the wait for one that never ends and
+///   stopped. Nothing else stands behind the trap: it looks again next frame,
+///   and what it waits for still has to come.
+const KNOWN_TRAPS: [(usize, [u8; 3]); 2] =
+    [(0x4DC_BC9D, [0xCC, 0xEB, 0xEA]), (0x227_9DAA, [0xCC, 0xEB, 0x94])];
 
 /// Whether the `int3` at `offset` of an image may be stepped over, with
 /// `code` what stands there: one of [`KNOWN_TRAPS`] only where its bytes are
@@ -1389,11 +1397,13 @@ mod tests {
 
     #[test]
     fn a_known_trap_is_stepped_over_only_where_its_bytes_are() {
-        let (offset, bytes) = KNOWN_TRAPS[0];
-        assert_eq!(step_over_list(""), [offset]);
-        assert_eq!(step_over_list("0x10, pool,20"), [0x10, 0x20, offset]);
-        assert!(may_step(offset, bytes));
-        assert!(!may_step(offset, [0xCC, 0x31, 0xC0]));
+        let offsets = KNOWN_TRAPS.map(|(offset, _)| offset);
+        assert_eq!(step_over_list(""), offsets);
+        assert_eq!(step_over_list("0x10, pool,20"), [&[0x10, 0x20], &offsets[..]].concat());
+        for (offset, bytes) in KNOWN_TRAPS {
+            assert!(may_step(offset, bytes));
+            assert!(!may_step(offset, [0xCC, 0x31, 0xC0]));
+        }
         assert!(may_step(0x10, [0xCC, 0x90, 0x90]), "asked for");
     }
 
@@ -1404,6 +1414,9 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc};
         const SIZE: usize = 0x500_0000;
         report_crashes();
+        // The wait for the streaming goes to the end of its function's way out.
+        let (at, [_, jump, by]) = KNOWN_TRAPS[1];
+        assert_eq!((jump, (at + 3).wrapping_add_signed(isize::from(by as i8))), (0xEB, 0x227_9D41));
         let (offset, bytes) = KNOWN_TRAPS[0];
         // SAFETY: addresses kept for the test's life, and one page of code of
         // ours in them, called with the signature it was written for.
