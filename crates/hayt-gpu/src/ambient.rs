@@ -72,12 +72,14 @@ static FOLLOWED: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
 
 /// The title passed shader container `container` for the first time, `hash`
 /// as logged: remembered if its program is one the stand-in follows.
-/// Nothing while the stand-in is off.
+/// Nothing while the stand-in is off, but the resolve for the contact shadows.
 pub(crate) fn note_program(hash: &str, container: &[u8]) {
-    if !on() {
+    // The contact shadows follow the resolve alone, with the stand-in off (rays on).
+    let contact = !on() && crate::contact_shadows::on();
+    if !on() && !contact {
         return;
     }
-    let role = set::role_of(container);
+    let role = set::role_of(container) & if contact { RESOLVES } else { !0 };
     // The estimate's own programs (none while it is off).
     let more = crate::ambient_estimate::role_of(container);
     if role | more != 0 {
@@ -89,9 +91,9 @@ pub(crate) fn note_program(hash: &str, container: &[u8]) {
 
 /// What a title pipeline of the shaders with these hashes is to the
 /// stand-in (bits of `RESOLVES` and its siblings; 0: nothing, and always
-/// while the stand-in is off).
+/// while the stand-in is off, but the resolve for the contact shadows).
 pub(crate) fn role<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
-    if !on() {
+    if !on() && !crate::contact_shadows::on() {
         return 0;
     }
     let followed = FOLLOWED.lock().unwrap_or_else(|e| e.into_inner());
