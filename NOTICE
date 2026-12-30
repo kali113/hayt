@@ -134,6 +134,12 @@ Adapted code
   0796eb3, GPL-3.0-or-later), which names larp-macos
   (https://git.gtahub.st/baghdady92usa/larp-macos, commit 7ee22266,
   GPL-3.0-or-later) for the idea; changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/root_powers.rs: a power of -1.5 by a
+  reciprocal root, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3, GPL-3.0-or-later),
+  which names larp-macos (https://git.gtahub.st/baghdady92usa/larp-macos,
+  commit 7ee22266, GPL-3.0-or-later) for the idea; changed for Hayt's legacy
+  products.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the

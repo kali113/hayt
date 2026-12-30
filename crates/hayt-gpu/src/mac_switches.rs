@@ -1627,6 +1627,12 @@ pub(crate) fn light_descalar() -> bool {
     true
 }
 
+/// A power of -1.5 is the cube of a reciprocal root, not a logarithm and an exponential
+/// (`hayt_shader::emit::Options::root_powers`). Always on.
+pub(crate) fn root_powers() -> bool {
+    true
+}
+
 /// In a loop, a logarithm or the like of where a round starts is the last round's of where it ended
 /// (`hayt_shader::emit::Options::last_step`). Always on.
 pub(crate) fn last_step() -> bool {
