@@ -196,7 +196,14 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// Whether `at`, in the arena, lies in its GPU half (as [`State::new`] halves it).
 fn in_gpu_half(at: usize) -> bool {
     let (base, pages) = (ARENA[0].load(Relaxed), (ARENA[1].load(Relaxed) / PAGE) as u32);
-    at.wrapping_sub(base) >= (pages / 2 / step_pages() * step_pages()) as usize * PAGE
+    at.wrapping_sub(base) >= half_of(pages) as usize * PAGE
+}
+
+/// The first page of the GPU's half of an arena of `pages`: a multiple of 32 MiB, the largest step, whatever the step is,
+/// so that a large block of either half starts at a multiple of its own size (up to 32 MiB) as it did in steps of that.
+fn half_of(pages: u32) -> u32 {
+    const EDGE: u32 = (32 << 20) / PAGE as u32;
+    pages / 2 / EDGE * EDGE
 }
 
 /// The address in the arena of `at`, which the title may name in its GPU window ([`WINDOW_B`]); any
@@ -826,7 +833,7 @@ impl State {
     fn new(base: usize, pages: u32) -> State {
         // The halves meet on a step's edge.
         let grain = step_pages();
-        let half = (pages / 2) / grain * grain;
+        let half = half_of(pages);
         State {
             base,
             pages,
@@ -2425,6 +2432,16 @@ mod tests {
     fn close() {
         *state() = None;
         ARENA[1].store(0, Relaxed);
+    }
+
+    /// The halves meet on an edge that a block of up to 32 MiB keeps its alignment over, and that every step has.
+    #[test]
+    fn the_gpus_half_starts_where_large_blocks_can() {
+        for pages in [0u32, 1023, 1024, 16384, 63632, 131072, 131073] {
+            let half = half_of(pages);
+            assert!(half <= pages / 2 && pages / 2 - half < 512, "{pages}");
+            assert!((half as usize * PAGE).is_multiple_of(32 * MIB), "{pages}");
+        }
     }
 
     /// A resource map of the title's shape: the chunks' sizes, the virtual
