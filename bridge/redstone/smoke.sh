@@ -81,7 +81,6 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--size") && i + 1 < argc) { if (sscanf(argv[++i], "%dx%d", &W, &H) != 2) W = H = 0; }
             else if (!strcmp(argv[i], "--render") && i + 1 < argc) { if (sscanf(argv[++i], "%dx%d", &SW, &SH) != 2) SW = SH = 0; }
         }
-        unsetenv("HAYT_REDSTONE_LINEAR");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!queue) end(false, 0, 0, 0, false, "no graphics chip");

@@ -696,7 +696,7 @@ static NTSTATUS present(void *p)
         if (a->refit | atomic_exchange(&refit_now, 0)) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
-        int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
+        int want_fg = (((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && a->texture
                        && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
@@ -706,8 +706,9 @@ static NTSTATUS present(void *p)
         HaytFGPresent *job = nil;
         BOOL drop = NO;
         // Room for two made pictures: each gets its own time, so neither the spacing nor a display of variable rate is in the way.
-        BOOL thirds = use_mtl4 && mfx_fg_enabled && mfx_fg_ok && mtl4_fg_thirds_now();
-        if (thirds || (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available()))
+        // They come from MetalFX's settle step; AMD Redstone makes one.
+        BOOL thirds = use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !mfx_redstone_enabled && mtl4_fg_thirds_now();
+        if (thirds || (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available()))
             job = fg_present_acquire_for(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, thirds, &drop);
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
@@ -830,7 +831,7 @@ static NTSTATUS present(void *p)
             fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
                     a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
         BOOL layered = split && fg_scene_shown;
-        rs_fg_scene_next(src, a->pq != 0);
+        if (mfx_redstone_enabled) rs_fg_scene_next(src, a->pq != 0);
         fg_composite_target = nil;
         if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
         int fg_seeded_this_frame = 0;
@@ -861,6 +862,7 @@ static NTSTATUS present(void *p)
                     ? -1
                     : (!rs_hud_init(&rs_hud, device) ? -1
                        : redstone_ready(rs_net_fmt, out_w, out_h, in_w, in_h, rs_why, sizeof rs_why));
+                hud_note_rs_building(rs_st == 0);
                 if (rs_st < 0) {
                     if (rs_net_fmt == MTLPixelFormatInvalid)
                         snprintf(rs_why, sizeof rs_why, "unsupported pixel format %lu", (unsigned long)src.pixelFormat);
@@ -899,6 +901,31 @@ static NTSTATUS present(void *p)
                         }
                         drawable_interp = nil;
                     } else {
+                        u64 now_fg = now_ns();
+                        double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
+                            ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+                        double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                        fg_prev_time_ns = now_fg;
+                        if (elapsed_s > 0.25) {
+                            fg_need_reset = 1;
+                            rs_reset = 1;
+                            fg_ema_dt = 1.0 / 30.0;
+                        } else {
+                            double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+                            fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
+                        }
+                        int hitch_skip = fg_hitch_skip_on();
+                        int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                        int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
+                        if (skip_interp) {
+                            fg_seed_dst = fg_prev_color;
+                            fg_seeded_this_frame = 1;
+                            fg_need_reset = 1;
+                            rs_need_history_reset = 1;
+                            rs_work_prev_valid = 0;
+                            rs_prev_layered = (int)rs_layered;
+                            drawable_interp = nil;
+                        } else {
                         NSMutableArray *rs_retain = [NSMutableArray new];
                         id<MTLTexture> rs_cur = mfx_ensure_private_tex(
                             &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -969,6 +996,7 @@ static NTSTATUS present(void *p)
                                 if (made < 0) {
                                     fprintf(stderr, "hayt_metal: AMD Redstone failed on Metal 3 (%s); falling back to MetalFX\n", make_why);
                                     mfx_redstone_enabled = 0;
+                                    hud_note_rs_building(0);
                                     drawable_interp = nil;
                                 } else {
                                     rs_need_history_reset = 0;
@@ -1011,21 +1039,42 @@ static NTSTATUS present(void *p)
                                 draw_panels(ienc, iviewport);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
+                                double half_dt = fg_ema_dt * 0.35;
+                                if (half_dt < 0.004) half_dt = 0.004;
+                                if (half_dt > 0.014) half_dt = 0.014;
+                                if (!bail_hold && spacing_enabled()) {
+                                    int was_slow = spacing_slow;
+                                    int vrr_high = spacing_display_vrr_high_hz();
+                                    int rs_spacing_reset = fg_need_reset || rs_reset;
+                                    spacing_slow = spacing_active_for(was_slow && !rs_spacing_reset, fg_ema_dt, vrr_high);
+                                    if (spacing_slow) {
+                                        spacing_note_active(vrr_high);
+                                        half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
+                                                               rs_spacing_reset || !was_slow);
+                                    }
+                                } else if (spacing_slow && !spacing_enabled()) {
+                                    spacing_slow = 0;
+                                    os_unfair_lock_lock(&spacing_lock);
+                                    spacing_delay(&spacing, 0, 1);
+                                    os_unfair_lock_unlock(&spacing_lock);
+                                }
+                                if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
-                                fg_note_shown();
-                                u64 rs_seq = ++fg_interp_count;
-                                if (rs_seq == 1) {
+                                fg_note_shown_kind(HUD_FG_REDSTONE);
+                                ++fg_interp_count;
+                                static dispatch_once_t rs_m3_active_once;
+                                dispatch_once(&rs_m3_active_once, ^{
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (m3, %lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
                                             rs_layered ? "layer" : (rs_learnt_ready ? "learnt" : "learning"),
                                             a->pq ? ", HDR10" : ", SDR");
-                                }
+                                });
                                 fg_need_reset = 0;
                                 rs_prev_layered = (int)rs_layered;
-                                fg_paced_real = 1;
-                                fg_pace_dt = fg_ema_dt > 0.0 ? fg_ema_dt * 0.5 : (1.0 / 60.0);
+                                fg_paced_real = bail_hold ? 0 : 1;
+                                fg_pace_dt = bail_hold ? 0.0 : half_dt;
                                 present_src = split ? src : rs_cur;
                                 id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
                                 u64 tmp_u;
@@ -1050,6 +1099,7 @@ static NTSTATUS present(void *p)
                             }
                         } else {
                             drawable_interp = nil;
+                        }
                         }
                     }
                 }
@@ -1369,17 +1419,25 @@ static NTSTATUS present(void *p)
                                 }];
                                 if (!bail_hold && spacing_enabled()) {
                                     int was_slow = spacing_slow;
-                                    spacing_slow = spacing_active(was_slow && !reset_fg, fg_ema_dt);
-                                    if (spacing_slow)
+                                    int vrr_high = spacing_display_vrr_high_hz();
+                                    spacing_slow = spacing_active_for(was_slow && !reset_fg, fg_ema_dt, vrr_high);
+                                    if (spacing_slow) {
+                                        spacing_note_active(vrr_high);
                                         half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
                                                                reset_fg || !was_slow);
+                                    }
+                                } else if (spacing_slow && !spacing_enabled()) {
+                                    spacing_slow = 0;
+                                    os_unfair_lock_lock(&spacing_lock);
+                                    spacing_delay(&spacing, 0, 1);
+                                    os_unfair_lock_unlock(&spacing_lock);
                                 }
                                 al_sends(al_frame, 0);
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 AL_PART_M3(cb_interp);
                                 commit_timed(cb_interp);
-                                fg_note_shown();
+                                fg_note_shown_kind(HUD_FG_METALFX);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and keep the original composite for the paced real frame.
@@ -1418,7 +1476,7 @@ static NTSTATUS present(void *p)
                 (void)snap_w; (void)snap_h;
                 drawable_interp = nil;
 #endif
-            } else {
+            } else if (!rs_handled) {
                 // Frames without a temporal depth/MV snapshot (e.g. menus): reset history.
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
@@ -1486,7 +1544,9 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            id<MTLTexture> htex = update_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok,
+            int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
+                : ((mfx_fg_enabled && mfx_fg_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+            id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil,
                                                  target.width, viewport.width, viewport.height);
             if (htex) {
                 fg_hud_last = hud;

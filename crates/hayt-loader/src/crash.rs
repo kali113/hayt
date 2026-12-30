@@ -1308,7 +1308,8 @@ fn module_of(address: usize) -> Option<String> {
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+    let name = crate::prepare::redact_prepared_name(name);
     Some(format!("{name}+{:#x}", address - module as usize))
 }
 

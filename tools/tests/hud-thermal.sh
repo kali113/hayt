@@ -105,7 +105,7 @@ int main(void)
         int level = hud_read_thermal_level();
         check(level >= 0 && level <= 4, "live hud_read_thermal_level() in [0, 4]");
 
-        // 3. Rasterize 3 HUD states at 2x Retina scale
+        // 3. Rasterize 5 HUD states at 2x Retina scale
         const char *out_dir = getenv("HAYT_HUD_TEST_OUT");
         if (out_dir && *out_dir) {
             [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
@@ -121,6 +121,8 @@ int main(void)
         s1.fps_tier = 0;
         s1.thermal_level = 0;
         s1.scale_half = 4;
+        strcpy(s1.upscale_str, "MFX TEMP");
+        s1.upscale_style = HUD_UPSCALE_STYLE_MFX;
         strcpy(s1.runtime_str, "CROSSARCH");
         test_state("hud-normal", &s1);
 
@@ -131,22 +133,49 @@ int main(void)
         strcpy(s2.ram_str, "16.8 GB");
         s2.fg_active = 1;
         s2.fg_armed = 1;
+        s2.fg_kind = HUD_FG_METALFX;
         s2.thermal_level = 2;
+        strcpy(s2.upscale_str, "FSR4 LITE");
+        s2.upscale_style = HUD_UPSCALE_STYLE_FSR4;
         strcpy(s2.runtime_str, "MAST");
-        test_state("hud-fg-heat2", &s2);
+        test_state("hud-mfx-fg-fsr4", &s2);
 
         struct hud_state s3 = s2;
-        s3.compiling = 1;
-        s3.bar_permille = 680;
-        strcpy(s3.runtime_str, "FEX");
-        strcpy(s3.pipe_left_str, "Pipelines 42 left · 180 done");
-        strcpy(s3.pipe_right_str, "0:14 · ETA 0:04");
-        test_state("hud-compiling", &s3);
+        s3.fg_kind = HUD_FG_REDSTONE;
+        s3.thermal_level = 1;
+        strcpy(s3.upscale_str, "FSR4 LITE-RG");
+        s3.upscale_style = HUD_UPSCALE_STYLE_FSR4;
+        test_state("hud-redstone-rg", &s3);
+
+        struct hud_state s4 = s1;
+        strcpy(s4.fps_str, "60.0");
+        strcpy(s4.ms_str, "16.7");
+        strcpy(s4.cpu_str, "18%");
+        strcpy(s4.ram_str, "11.4 GB");
+        s4.fg_active = 0;
+        s4.fg_armed = 1;
+        s4.fg_kind = HUD_FG_REDSTONE;
+        s4.fg_building = 1;
+        s4.upscale_idle = 1;
+        strcpy(s4.upscale_str, "MFX TEMP");
+        s4.upscale_style = HUD_UPSCALE_STYLE_MFX;
+        strcpy(s4.runtime_str, "MAST");
+        test_state("hud-redstone-init", &s4);
+
+        struct hud_state s5 = s2;
+        s5.compiling = 1;
+        s5.bar_permille = 680;
+        strcpy(s5.upscale_str, "BILINEAR");
+        s5.upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
+        strcpy(s5.runtime_str, "FEX");
+        strcpy(s5.pipe_left_str, "Pipelines 42 left · 180 done");
+        strcpy(s5.pipe_right_str, "0:14 · ETA 0:04");
+        test_state("hud-compiling", &s5);
 
         // 4. Compile live Metal shader library from PRESENT_SOURCE
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
-            printf("hud-thermal.sh: ok (live thermal=%d [%s], 3 Retina HUD states rasterized, no Metal device)\n",
+            printf("hud-thermal.sh: ok (live thermal=%d [%s], 5 Retina HUD states rasterized, no Metal device)\n",
                    level, hud_thermal_name(level));
             return 0;
         }
@@ -160,7 +189,7 @@ int main(void)
         check([lib newFunctionWithName:@"fps_hud_vertex"] != nil, "fps_hud_vertex present");
         check([lib newFunctionWithName:@"fps_hud_fragment"] != nil, "fps_hud_fragment present");
 
-        printf("hud-thermal.sh: ok (live thermal=%d [%s], 3 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
+        printf("hud-thermal.sh: ok (live thermal=%d [%s], 5 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
                level, hud_thermal_name(level));
     }
     return 0;

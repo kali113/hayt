@@ -10,6 +10,10 @@ int main(void) {
     assert(!spacing_active(0, .037) && !spacing_active(0, .044));
     assert(spacing_active(0, .050) && spacing_active(1, .044));
     assert(!spacing_active(1, .040));
+    assert(spacing_active_for(0, .033, 1) && spacing_active_for(0, .016, 1));
+    assert(!spacing_active_for(0, .037, 0) && !spacing_active_for(0, .044, 0));
+    assert(spacing_active_for(0, .050, 0) && spacing_active_for(1, .044, 0));
+    assert(!spacing_active_for(1, .040, 0));
     FGSpacing s = {0};
     assert(spacing_delay(&s, .025, 1) == .025);
     // The display shows frames 8 ms earlier than requested.

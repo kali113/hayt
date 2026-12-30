@@ -51,6 +51,9 @@ done
 step "Clean-room benchmark suite unit tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "test_*.py" -v
 
+step "Redstone converter self-tests (no AMD file)"
+"$PYTHON_BIN" -I -B bridge/redstone/pruefen/test_redstone.py
+
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
@@ -141,7 +144,10 @@ for test_script in \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \
     tools/tests/barrier-chains.sh \
-    tools/tests/draw-runs.sh
+    tools/tests/draw-runs.sh \
+    tools/tests/redstone-net.sh \
+    tools/tests/redstone-camera.sh \
+    tools/tests/redstone-hud.sh
 do
     step "$test_script"
     sh "$test_script"

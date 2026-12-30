@@ -1101,6 +1101,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
+                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
                             }
                         }
                     }
@@ -1318,6 +1319,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
+                                hud_note_upscaler(HUD_UP_MFX_SPATIAL);
                             }
                         }
                     }
@@ -1338,6 +1340,7 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     compute_dirty = 0;
+                    hud_note_upscaler(HUD_UP_BILINEAR);
                 }
                 break;
             }
@@ -1402,7 +1405,8 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
-                if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o, w, at + len, a->words)) {
+#if HAYT_HAVE_MTL4FX // fg-scene.h comes with mtl4-fx.h
+                if (mfx_redstone_enabled && fg_scene_pass(o, w, at + len, a->words)) {
                     id<MTLTexture> scene = OBJ(o[0]), slayer = fg_scene_layer;
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     id<MTLTexture> cur_c = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -1427,6 +1431,7 @@ static NTSTATUS submit(void *p)
                     }
                     fg_scene_layer = nil;
                 }
+#endif
                 // HAYT_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
                 { static int big = -1; static _Atomic int said;
                   if (big < 0) { const char *e = getenv("HAYT_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }

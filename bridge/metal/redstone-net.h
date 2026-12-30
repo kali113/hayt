@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Makes the pictures in between of AMD's ML Frame Generation ("Redstone") from the folder that Setup makes on this Mac out of AMD's own file
-// (tools/macos/redstone/). Nothing of AMD's is in here: the folder's plan.json says which program runs when, on what and how often, and this
+// (bridge/redstone/). Nothing of AMD's is in here: the folder's plan.json says which program runs when, on what and how often, and this
 // file reads it, checks it and puts the steps into a command buffer. Not a header for others: redstone-glue.h, the short test
-// (tools/macos/redstone/smoke.sh) and the test without a graphics chip (tools/macos/tests/redstone-net.sh) include it, each as Objective-C++.
+// (bridge/redstone/smoke.sh) and the test without a graphics chip (tools/tests/redstone-net.sh) include it, each as Objective-C++.
 #pragma once
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>

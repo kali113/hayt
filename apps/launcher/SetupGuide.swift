@@ -3,9 +3,6 @@ import SwiftUI
 private struct Prerequisites: Sendable {
     let tools: Bool
     let brew: Bool
-    let metal: Bool
-    let xcodeApp: URL?
-    let activeDevDir: String?
     let freeGB: Int?
     let autoLoader: URL?
     let signingMatch: String?
@@ -13,17 +10,6 @@ private struct Prerequisites: Sendable {
     let autoGptk: URL?
 
     static func inspect() -> Self {
-        func succeeds(_ command: String, _ arguments: [String], environment: [String: String]? = nil) -> Bool {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: command)
-            process.arguments = arguments
-            if let environment { process.environment = environment }
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            do { try process.run() } catch { return false }
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        }
         func output(_ command: String, _ arguments: [String]) -> String? {
             let process = Process()
             let pipe = Pipe()
@@ -153,35 +139,10 @@ private struct Prerequisites: Sendable {
         }
         let bytes = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         let activeDevDir = output("/usr/bin/xcode-select", ["-p"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var xcodeApp: URL? = nil
-        let defaultXcode = URL(fileURLWithPath: "/Applications/Xcode.app/Contents/Developer")
-        var xcodeDirFlag: ObjCBool = false
-        if FileManager.default.fileExists(atPath: defaultXcode.path, isDirectory: &xcodeDirFlag), xcodeDirFlag.boolValue {
-            xcodeApp = defaultXcode
-        } else if let apps = try? FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: "/Applications"),
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            xcodeApp = apps
-                .filter { $0.lastPathComponent.hasPrefix("Xcode") && $0.pathExtension == "app" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                .map { $0.appendingPathComponent("Contents/Developer") }
-                .first { url in
-                    var isDir: ObjCBool = false
-                    return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-                }
-        }
-        var metal = succeeds("/usr/bin/xcrun", ["-f", "metal"])
-        if !metal, let xcodeApp {
-            var env = ProcessInfo.processInfo.environment
-            env["DEVELOPER_DIR"] = xcodeApp.path
-            metal = succeeds("/usr/bin/xcrun", ["-f", "metal"], environment: env)
-        }
         return Self(tools: activeDevDir != nil,
                     brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
                         fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, metal: metal, xcodeApp: xcodeApp, activeDevDir: activeDevDir, freeGB: bytes.map { $0 >> 30 },
+                    }, freeGB: bytes.map { $0 >> 30 },
                     autoLoader: autoLoader,
                     signingMatch: signingMatch, udid: udid, autoGptk: autoGptk)
     }
@@ -409,65 +370,56 @@ struct SetupGuide: View {
     /// The optional FSR 4 upscaler: offered once Hayt itself is set up, and skippable.
     @ViewBuilder var fsr: some View {
         let installed = s.fsrInstalled
+        let needsUpdate = s.fsrNeedsUpdate
         let recent = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
         Panel {
             HStack {
                 Text("FSR 4 upscaler").font(.title3.bold())
-                Text("Optional").font(.callout).foregroundStyle(.secondary)
+                Text(needsUpdate ? "Update required" : "Optional").font(.callout).foregroundStyle(needsUpdate ? spiceGlow : .secondary)
                 Spacer()
                 if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running) }
-                else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
+                else if fsrSkipped && !needsUpdate { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.tools != true) }
             }
             if installed {
-                row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
+                row("Installed (v5.3). Graphics → Upscaler uses FSR 4 Lite unless you choose another."
                     + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
-                if !s.fsrReducedGrid {
-                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
             } else if !recent {
                 Text("FSR 4 needs macOS 26 or newer. MetalFX temporal upscales on this Mac.").foregroundStyle(.secondary)
             } else if s.settingUp {
                 Button("View progress") { showSession() }.buttonStyle(.link)
             } else {
-                if fsrSkipped {
+                if needsUpdate {
+                    row("Outdated FSR 4 runtime detected (v4.7 or earlier). Reinstall to update to v5.3 before playing with FSR 4.", false)
+                    Text("Or switch Graphics → Upscaler to MetalFX temporal if you prefer not to update right now.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if fsrSkipped {
                     Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
                 } else {
-                    Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
+                    Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes seconds (no full Xcode needed) and downloads 74 MB from a community Metal port’s v5.3 release; about 270 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
                          + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Graphics → Upscaler."))
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let info = prerequisites, !info.metal {
-                    if let xcode = info.xcodeApp {
-                        row("Xcode Metal toolchain", false)
-                        if info.activeDevDir == xcode.path {
-                            command("xcodebuild -downloadComponent MetalToolchain")
-                        } else {
-                            command("DEVELOPER_DIR=\(xcode.path) xcodebuild -downloadComponent MetalToolchain")
-                        }
-                    } else {
-                        row("Xcode + Metal toolchain (required for optional FSR 4)", false)
-                        Text("FSR 4 compiles AMD’s neural graphs with Apple’s Metal toolchain, which requires full Xcode.app (Command Line Tools alone do not include it). Base Hayt with MetalFX temporal does not need Xcode. Install Xcode from the App Store, then run:")
-                            .font(.callout).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        command("xcodebuild -downloadComponent MetalToolchain")
-                    }
+                if let info = prerequisites, !info.tools {
+                    row("Xcode Command Line Tools", false)
+                    command("xcode-select --install")
                 }
-                if !fsrSkipped {
+                if needsUpdate || !fsrSkipped {
                     HStack {
-                        Button("Install FSR 4") { confirmFSR = true }
+                        Button(needsUpdate ? "Update to FSR 4 v5.3" : "Install FSR 4") { confirmFSR = true }
                             .buttonStyle(.borderedProminent)
-                            .disabled(s.running || prerequisites?.metal != true)
-                        Button("Skip for now") { fsrSkipped = true }
+                            .disabled(s.running || prerequisites?.tools != true)
+                        if !needsUpdate {
+                            Button("Skip for now") { fsrSkipped = true }
+                        }
                     }
                 }
             }
         }
-        .alert(installed ? "Reinstall FSR 4?" : "Install FSR 4?", isPresented: $confirmFSR) {
+        .alert(installed ? "Reinstall FSR 4?" : needsUpdate ? "Update FSR 4 to v5.3?" : "Install FSR 4?", isPresented: $confirmFSR) {
             Button("Cancel", role: .cancel) {}
             Button("Download and install") { fsrSkipped = false; s.installFSR(); showSession() }
         } message: {
-            Text("This runs bridge/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v4.7 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep Hayt open.")
+            Text("This runs bridge/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v5.3 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep Hayt open.")
         }
     }
 

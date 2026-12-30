@@ -40,7 +40,7 @@ struct hayt_bridge_config {
     uint64_t fg_scene;
     uint64_t fg_hitch_skip;
     uint64_t fg_ui_split;
-    uint64_t fg_spacing;
+    uint64_t fg_spacing; // 0=off, 1=on, 2=auto (VRR or >=115 Hz)
     uint64_t fg_flow_div;
     uint64_t hdr_enabled;
     uint64_t wire_overlay;

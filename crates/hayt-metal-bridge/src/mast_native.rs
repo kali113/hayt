@@ -1151,8 +1151,11 @@ pub fn fast_acosf_core(x: f32) -> Option<f32> {
     if x == -1.0 {
         return Some(core::f32::consts::PI);
     }
+    if x == 0.0 {
+        return Some(core::f32::consts::FRAC_PI_2);
+    }
     let s = (1.0 - xd * xd).sqrt();
-    let mag = if xd >= 0.0 {
+    let mag = if xd > 0.0 {
         atan_pos_f64(s / xd)
     } else {
         core::f64::consts::PI - atan_pos_f64(s / (-xd))
@@ -3379,6 +3382,42 @@ mod tests {
         }
         assert_eq!(fast_asinf_core(1.1), None);
         assert_eq!(fast_acosf_core(-1.1), None);
+        // Signed zero, subnormal, and near-boundary regression checks.
+        assert_eq!(
+            fast_acosf_core(-0.0f32).unwrap().to_bits(),
+            core::f32::consts::FRAC_PI_2.to_bits()
+        );
+        for &u in &[
+            -1.0f32,
+            -f32::from_bits(0x3f7f_ffff),
+            -f32::from_bits(1),
+            -0.0f32,
+            0.0f32,
+            f32::from_bits(1),
+            f32::from_bits(0x3f7f_ffff),
+            1.0f32,
+        ] {
+            let got = fast_acosf_core(u).unwrap();
+            let want = u.acos();
+            assert!(
+                got.to_bits().abs_diff(want.to_bits()) <= 1,
+                "acosf({u:?} / {:#010x}): got={got:?} ({:#010x}) want={want:?} ({:#010x})",
+                u.to_bits(),
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+        assert_eq!(fast_asinf_core(-0.0f32).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fast_atanf_core(-0.0f32).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fast_sinf_core(-0.0f32).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fast_cosf_core(-0.0f32).unwrap().to_bits(), 1.0f32.to_bits());
+        assert_eq!(fast_tanf_core(-0.0f32).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fast_expf_core(-0.0f32).unwrap().to_bits(), 1.0f32.to_bits());
+        assert_eq!(fast_exp2f_core(-0.0f32).unwrap().to_bits(), 1.0f32.to_bits());
+        assert_eq!(fast_powf_core(-0.0f32, 1.0f32).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(fast_powf_core(-0.0f32, 2.0f32).unwrap().to_bits(), 0.0f32.to_bits());
+        assert_eq!(fast_powf_core(-0.0f32, 0.5f32).unwrap().to_bits(), 0.0f32.to_bits());
+        assert_eq!(fast_lroundf_core(-0.0f32), Some(0));
         for &y in &[-3.5f32, -1.0, -0.0, 0.0, 1.0, 3.5] {
             for &x in &[-3.5f32, -1.0, -0.0, 0.0, 1.0, 3.5] {
                 if let Some(got) = fast_atan2f_core(y, x) {

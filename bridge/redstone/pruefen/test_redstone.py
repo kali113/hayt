@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Der Umwandler fuer AMDs ML Frame Generation, ohne Grafikkarte und ohne AMDs Datei: mit einem kleinen eigenen SPIR-V-Programm, einem ausgedachten Modell und einer Attrappe
-fuer spirv-cross.   /usr/bin/python3 -I -B tools/macos/redstone/pruefen/test_redstone.py
+fuer spirv-cross.   /usr/bin/python3 -I -B bridge/redstone/pruefen/test_redstone.py
 REDSTONE_DLL=/pfad/amd_fidelityfx_framegeneration_vk.dll nimmt die echte Datei dazu (nur gelesen; REDSTONE_SPIRV_CROSS nennt ein anderes spirv-cross)."""
 from array import array
 import hashlib
@@ -212,8 +212,12 @@ class Weights(unittest.TestCase):
 class Sizes(unittest.TestCase):
     def test_table(self):
         """Feldgroessen und Gruppen jeder Ausgabe gegen die zweite Rechnung"""
-        self.assertEqual(set(KNOWN), set(layout.DISPLAYS))
+        self.assertTrue(set(KNOWN).issubset(set(layout.DISPLAYS)))
         bank = {k: 0 for k in ('pyramid', 'edge', 'blocks', 'lift', 'residual', 'decoder', 'model')}
+        for display in layout.DISPLAYS:
+            table = layout.sizes(display)
+            self.assertEqual(len(table), 92, display)
+            self.assertTrue(all(w > 0 and h > 0 for w, h in table), display)
         for display, (sha, groups) in KNOWN.items():
             table = layout.sizes(display)
             self.assertEqual(len(table), 92)
@@ -304,6 +308,10 @@ class Plan(unittest.TestCase):
             for name, text, std in (('net-m5', net_text.m5(), '4.1'), ('net-simd', net_text.simd(), '3.1')):
                 path = Path(d)/(name+'.metal')
                 path.write_text(text)
+                # Xcode before macOS 27 does not know Metal 4.1; the bridge does not take that way there either.
+                if subprocess.run(['xcrun', 'metal', '-std=metal'+std, '-x', 'metal', '-fsyntax-only', os.devnull], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode:
+                    self.assertEqual(std, '4.1')
+                    continue
                 for display in layout.DISPLAYS:
                     call = ['xcrun', 'metal', '-std=metal'+std, '-fno-fast-math']+macros(display)+[str(path)]
                     r = subprocess.run(call+['-E', '-P'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)

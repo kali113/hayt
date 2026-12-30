@@ -3,7 +3,7 @@
 #   sh bridge/redstone/install.sh
 # Downloads AMD's FidelityFX SDK 2.4.0 frame-generation DLL and Khronos SPIRV-Cross
 # (pinned SHA-256) into a temporary directory, extracts and converts the model and
-# shaders into ~/Library/Application Support/Hayt/redstone (or HAYT_REDSTONE_ROOT),
+# shaders into ~/Library/Application Support/Hayt/redstone,
 # checks the converted folder on this Mac's GPU via smoke.sh, and deletes AMD's DLL.
 # Nothing from AMD or generated from it ever enters the git repository.
 # Safe to run again: an up-to-date folder is kept; a stale one is rebuilt from amd/.
@@ -14,8 +14,7 @@ repo=$(cd "$here/../.." && pwd)
 [ -f "$repo/tools/macos/host-banner.sh" ] && sh "$repo/tools/macos/host-banner.sh" "$repo" >&2 || true
 
 default_root="$HOME/Library/Application Support/Hayt/redstone"
-root="${HAYT_REDSTONE_ROOT:-$default_root}"
-case "$root" in /*) ;; *) echo "redstone: HAYT_REDSTONE_ROOT must be an absolute path" >&2; exit 1 ;; esac
+root="$default_root"
 
 python_bin=""
 for cand in /usr/bin/python3 python3; do

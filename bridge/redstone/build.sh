@@ -13,7 +13,7 @@ if [ "${1:-}" = "--check" ]; then
     shift
 fi
 
-folder="${1:-${HAYT_REDSTONE_ROOT:-$default_root}}"
+folder="${1:-$default_root}"
 out="${2:-}"
 
 python3 -E -s -B - "$here" "$folder" <<'PY'

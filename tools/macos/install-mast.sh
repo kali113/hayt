@@ -17,12 +17,12 @@ say() { print -nP "%F{cyan}==>%f "; print -r -- "$*"; }
 warn() { print -nP "%F{yellow}note:%f " >&2; print -r -- "$*" >&2; }
 die() { print -nP "%F{red}error:%f " >&2; print -r -- "$*" >&2; exit 1; }
 
-MAST_VERSION="1.0.3"
+MAST_VERSION="1.0.40"
 MAST_TEAM_ID="TQK8H7V7RP"
 MAST_DMG_ARM64_URL="https://github.com/metalsharp/mast/releases/download/v${MAST_VERSION}/Mast-${MAST_VERSION}-arm64.dmg"
-MAST_DMG_ARM64_SHA="aa4df7498e8260d8a6243b425766b8ca1d6c63b2e152ef4aac6cb9cff35e55b5"
+MAST_DMG_ARM64_SHA="6f38665042bd09b063748e455d3963772c8428b764c1df535f3b010c5976e511"
 MAST_DMG_X64_URL="https://github.com/metalsharp/mast/releases/download/v${MAST_VERSION}/Mast-${MAST_VERSION}-x86_64.dmg"
-MAST_DMG_X64_SHA="cbe81e38d92387afab327f802362ae8d6b7ee0553a68fb71090ebcf682cb4b73"
+MAST_DMG_X64_SHA="5744f629e6dc4fd896a7dea65276f026935cb0554ef69992b62f501658d1f5a9"
 
 # 1. Machine and tool checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
@@ -97,6 +97,19 @@ verify_mast_app() {
   if [[ $team != "$MAST_TEAM_ID" ]]; then
     die "unexpected TeamIdentifier '$team' for $app (expected $MAST_TEAM_ID)"
   fi
+}
+
+mast_app_version() {
+  local app="$1"
+  [[ -f "$app/Contents/Info.plist" ]] || return 0
+  /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist" 2>/dev/null || true
+}
+
+mast_version_lt() {
+  local installed="$1" wanted="$2"
+  [[ -n $installed && -n $wanted ]] || return 1
+  autoload -Uz is-at-least
+  ! is-at-least "$wanted" "$installed"
 }
 
 mast_has_disable_lib_val() {
@@ -345,9 +358,21 @@ install_or_upgrade_mast() {
   if [[ ${HAYT_MAST_DIRECT_DMG:-0} != 1 ]]; then
     if [[ $action == upgrade ]]; then
       say "upgrading Mast Framework via Homebrew cask (metalsharp/tap/mast)"
+      local tap_repo
+      tap_repo="$(brew --repository metalsharp/tap 2>/dev/null || true)"
+      if [[ -n $tap_repo && -d "$tap_repo/.git" ]]; then
+        git -C "$tap_repo" pull --ff-only --quiet 2>/dev/null || true
+      fi
       if HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade --cask metalsharp/tap/mast \
         || HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask --force metalsharp/tap/mast; then
         installed=1
+        local upgraded_app upgraded_ver
+        upgraded_app="$(find_mast_app || true)"
+        upgraded_ver="${upgraded_app:+$(mast_app_version "$upgraded_app")}"
+        if [[ -n $upgraded_ver ]] && mast_version_lt "$upgraded_ver" "$MAST_VERSION"; then
+          warn "Homebrew cask left Mast ${upgraded_ver}; falling back to direct signed release DMG"
+          installed=0
+        fi
       else
         warn "Homebrew cask upgrade failed; falling back to direct signed release DMG"
       fi
@@ -369,8 +394,18 @@ mast_fw=""
 if mast_fw="$(find_mast_fw)"; then
   say "Mast Framework already installed at $mast_fw"
   if mast_app="$(find_mast_app)"; then
-    verify_mast_app "$mast_app"
-    say "verified Mast.app signature (TeamID $MAST_TEAM_ID)"
+    installed_ver="$(mast_app_version "$mast_app")"
+    if [[ -z ${HAYT_MAST_DIR:-} && ( "$mast_fw" == "/Applications/Mast.app/"* || "$mast_fw" == "$HOME/Applications/Mast.app/"* ) ]] \
+      && mast_version_lt "$installed_ver" "$MAST_VERSION"; then
+      say "upgrading Mast Framework ($installed_ver -> ${MAST_VERSION}+)"
+      install_or_upgrade_mast upgrade
+      mast_fw="$(find_mast_fw)" || die "Mast Framework was not found after upgrade"
+      mast_app="$(find_mast_app)" || true
+    fi
+    if [[ -n ${mast_app:-} ]]; then
+      verify_mast_app "$mast_app"
+      say "verified Mast.app signature (TeamID $MAST_TEAM_ID)"
+    fi
   fi
 else
   install_or_upgrade_mast install
@@ -436,18 +471,25 @@ say "building Metal bridge for Mast (cc=${cc_arg:t})"
 HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64" "$cc_arg" \
   || die "Metal bridge build failed"
 
-# Optional FSR 4 bridge if FSR 4 runtime is already installed.
+# Base FSR 4 v5.3 upscaler setup (source-only, no full Xcode required; non-fatal if offline).
 fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${HAYT_FSR4_ROOT:-${fsr_noted:-}}"
 if [[ -z $fsr_root ]]; then
-  for cand in \
-    "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v4.7" \
-    "$HOME/Library/Application Support/fsr4-native-macos"; do
-    [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && { fsr_root="$cand"; break; }
-  done
+  cand="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
+  [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && fsr_root="$cand"
 fi
-if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]]; then
-  say "building FSR 4 Metal bridge for Mast"
+fsr_just_installed=0
+if [[ -z $fsr_root ]]; then
+  say "setting up FSR 4 v5.3 upscaler (source-only, no full Xcode required)"
+  if sh "$ROOT/bridge/fsr4/install.sh"; then
+    fsr_just_installed=1
+    fsr_root="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || printf '%s' "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3")"
+  else
+    warn "FSR 4 v5.3 setup failed; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
+  fi
+fi
+if [[ $fsr_just_installed -eq 0 && -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] && sh "$ROOT/bridge/fsr4/build.sh" --check "$fsr_root" >/dev/null 2>&1; then
+  say "building FSR 4 v5.3 Metal bridge for Mast"
   HAYT_BRIDGE_ARCH=arm64 HAYT_FSR4_ROOT="$fsr_root" HAYT_BUILD_FSR4=1 \
     sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64-fsr4" "$cc_arg" \
     && printf '%s\n' "$fsr_root" > "$ROOT/target/metal-arm64-fsr4/fsr4-root" \
@@ -459,6 +501,12 @@ fi
 say "building native ARM64 Mast bridge (hayt-native)"
 sh "$ROOT/tools/macos/build-mast-native.sh" "$ROOT/target/metal-arm64" \
   || die "native ARM64 Mast bridge build failed"
+
+if [[ ! -f "$HOME/Library/Application Support/Hayt/redstone/plan.json" ]]; then
+  say "setting up AMD Redstone frame generation"
+  sh "$ROOT/bridge/redstone/install.sh" \
+    || warn "AMD Redstone setup failed; MetalFX frame generation will be used until sh bridge/redstone/install.sh succeeds"
+fi
 
 # 7. Build x86_64 Windows runtime (hayt-rt.exe) and native host CLI (hayt).
 say "building x86_64 runtime (hayt-rt.exe)"

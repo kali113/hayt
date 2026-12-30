@@ -325,15 +325,6 @@ static void fps_overlay_toggle_hotkey(void)
     fprintf(stderr, "hayt_metal: FPS HUD %s (F9)\n", next ? "shown" : "hidden");
 }
 
-// When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
-// presents at beside the title's). Written and read on the presenting thread.
-static u64 fg_shown_ts[64];
-static unsigned fg_shown_head;
-static void fg_note_shown(void)
-{
-    fg_shown_ts[fg_shown_head++ & 63] = now_ns();
-}
-
 // The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
 static _Atomic u64 hud_pipes_left, hud_pipes_done;
 
@@ -364,16 +355,34 @@ static int hud_read_thermal_level(void)
     return (int)[NSProcessInfo processInfo].thermalState;
 }
 
+enum hud_fg_kind {
+    HUD_FG_NONE = 0,
+    HUD_FG_METALFX = 1,
+    HUD_FG_REDSTONE = 2,
+};
+
+enum hud_upscale_style {
+    HUD_UPSCALE_STYLE_NONE = 0,
+    HUD_UPSCALE_STYLE_FSR4 = 1,
+    HUD_UPSCALE_STYLE_MFX = 2,
+    HUD_UPSCALE_STYLE_NEUTRAL = 3,
+};
+
 struct hud_state {
     char fps_str[16];
     char ms_str[16];
     char cpu_str[16];
     char ram_str[16];
     char runtime_str[16];
+    char upscale_str[20];
     char pipe_left_str[40];
     char pipe_right_str[32];
     int fg_active;
     int fg_armed;
+    int fg_kind;       // enum hud_fg_kind
+    int fg_building;   // 1 while Redstone compiles its neural graph in the background
+    int upscale_style; // enum hud_upscale_style
+    int upscale_idle;  // 1 when last upscaler has not run recently (menu / paused)
     int fps_tier;      // 0 good (>=28), 1 warn (20..28), 2 bad (<20)
     int thermal_level; // -1 unavailable, 0..4 macOS thermal pressure
     int compiling;
@@ -495,7 +504,17 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     const CGFloat sc = st->scale_half >= 2 ? (CGFloat)st->scale_half * 0.5 : 2.0;
 
     // Build all text lines first so the pill fits its exact typographic width cleanly.
-    CTLineRef l_fg_badge = st->fg_active ? hud_make_line("FG", f_badge, 0.03, 0.07, 0.11, 1.0, cs_srgb) : NULL;
+    const char *fg_badge_txt = "FG";
+    CGFloat fg_tr = 0.03, fg_tg = 0.07, fg_tb = 0.11, fg_ta = 1.0;
+    CGFloat fg_fr = 0.22, fg_fg = 0.78, fg_fb = 0.98, fg_fa = 0.96;
+    if (st->fg_kind == HUD_FG_REDSTONE) {
+        fg_badge_txt = "REDSTONE";
+        fg_tr = 0.99; fg_tg = 0.99; fg_tb = 1.00; fg_ta = 1.0;
+        fg_fr = 0.90; fg_fg = 0.24; fg_fb = 0.22; fg_fa = 0.96;
+    } else if (st->fg_kind == HUD_FG_METALFX) {
+        fg_badge_txt = "MFX FG";
+    }
+    CTLineRef l_fg_badge = st->fg_active ? hud_make_line(fg_badge_txt, f_badge, fg_tr, fg_tg, fg_tb, fg_ta, cs_srgb) : NULL;
     CGFloat fps_r = 0.96, fps_g = 0.98, fps_b = 1.0;
     if (!st->fg_active) {
         if (st->fps_tier == 0) { fps_r = 0.30; fps_g = 0.91; fps_b = 0.54; }
@@ -506,8 +525,22 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CTLineRef l_fps_u = hud_make_line("FPS", f_label, 1.0, 1.0, 1.0, 0.48, cs_srgb);
     CTLineRef l_ms = hud_make_line(st->ms_str, f_ms, 0.94, 0.96, 0.98, 0.96, cs_srgb);
     CTLineRef l_ms_u = hud_make_line("ms", f_label, 1.0, 1.0, 1.0, 0.48, cs_srgb);
+    const char *fg_idle_txt = "FG idle";
+    CGFloat fi_tr = 0.55, fi_tg = 0.82, fi_tb = 0.96, fi_ta = 0.72;
+    CGFloat fi_fr = 0.22, fi_fg = 0.78, fi_fb = 0.98, fi_fa = 0.12;
+    CGFloat fi_sr = 0.35, fi_sg = 0.80, fi_sb = 0.98, fi_sa = 0.32;
+    if (st->fg_kind == HUD_FG_REDSTONE) {
+        fg_idle_txt = st->fg_building ? "REDSTONE init" : "REDSTONE idle";
+        fi_tr = 1.00; fi_tg = 0.68; fi_tb = 0.60; fi_ta = 0.92;
+        fi_fr = 0.92; fi_fg = 0.28; fi_fb = 0.24; fi_fa = 0.16;
+        fi_sr = 0.98; fi_sg = 0.42; fi_sb = 0.34; fi_sa = 0.44;
+    } else if (st->fg_kind == HUD_FG_METALFX) {
+        fg_idle_txt = "MFX FG idle";
+        fi_ta = 0.82;
+        fi_sa = 0.34;
+    }
     CTLineRef l_fg_idle = (!st->fg_active && st->fg_armed)
-        ? hud_make_line("FG idle", f_badge, 0.55, 0.82, 0.96, 0.72, cs_srgb) : NULL;
+        ? hud_make_line(fg_idle_txt, f_badge, fi_tr, fi_tg, fi_tb, fi_ta, cs_srgb) : NULL;
     CTLineRef l_f9 = hud_make_line("F9", f_badge, 1.0, 1.0, 1.0, 0.72, cs_srgb);
     CTLineRef l_hide = hud_make_line("Hide", f_hint, 1.0, 1.0, 1.0, 0.48, cs_srgb);
 
@@ -519,6 +552,26 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     char tbuf[8];
     snprintf(tbuf, sizeof(tbuf), "%d", st->thermal_level > 9 ? 9 : (st->thermal_level < 0 ? 0 : st->thermal_level));
     CTLineRef l_heat_v = st->thermal_level >= 0 ? hud_make_line(tbuf, f_val, 0.92, 0.94, 0.97, 0.94, cs_srgb) : NULL;
+
+    CGFloat up_r = 0.86, up_g = 0.89, up_b = 0.94, up_a = 0.86;
+    CGFloat up_fr = 1.00, up_fg = 1.00, up_fb = 1.00, up_fa = 0.08;
+    CGFloat up_sr = 1.00, up_sg = 1.00, up_sb = 1.00, up_sa = 0.24;
+    if (st->upscale_style == HUD_UPSCALE_STYLE_FSR4) {
+        up_r = 1.00; up_g = 0.78; up_b = 0.44; up_a = 0.96;
+        up_fr = 0.98; up_fg = 0.56; up_fb = 0.16; up_fa = 0.16;
+        up_sr = 1.00; up_sg = 0.64; up_sb = 0.24; up_sa = 0.42;
+    } else if (st->upscale_style == HUD_UPSCALE_STYLE_MFX) {
+        up_r = 0.78; up_g = 0.84; up_b = 1.00; up_a = 0.96;
+        up_fr = 0.42; up_fg = 0.56; up_fb = 1.00; up_fa = 0.16;
+        up_sr = 0.54; up_sg = 0.66; up_sb = 1.00; up_sa = 0.40;
+    }
+    if (st->upscale_idle) {
+        up_a *= 0.62;
+        up_fa *= 0.55;
+        up_sa *= 0.65;
+    }
+    CTLineRef l_upscale = st->upscale_str[0]
+        ? hud_make_line(st->upscale_str, f_badge, up_r, up_g, up_b, up_a, cs_srgb) : NULL;
 
     CGFloat rt_r = 0.88, rt_g = 0.91, rt_b = 0.95, rt_a = 0.90;
     CGFloat rt_fr = 1.00, rt_fg = 1.00, rt_fb = 1.00, rt_fa = 0.10;
@@ -542,13 +595,14 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGFloat w_fg_idle = l_fg_idle ? (hud_line_width(l_fg_idle) + 10.0) : 0.0;
     CGFloat w_f9_cap = hud_line_width(l_f9) + 9.0;
     CGFloat w_hint = w_f9_cap + 4.0 + hud_line_width(l_hide);
+    CGFloat w_up_badge = l_upscale ? (hud_line_width(l_upscale) + 10.0) : 0.0;
     CGFloat w_rt_badge = l_runtime ? (hud_line_width(l_runtime) + 10.0) : 0.0;
 
-    CGFloat row1_left = (l_fg_badge ? w_fg_badge + 6.0 : 0.0)
+    CGFloat w_fg_slot = l_fg_badge ? (w_fg_badge + 6.0) : (l_fg_idle ? (w_fg_idle + 6.0) : 0.0);
+    CGFloat row1_left = w_fg_slot
                       + hud_line_width(l_fps) + 3.0 + hud_line_width(l_fps_u)
                       + 9.0 + 1.0 + 9.0
-                      + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u)
-                      + (l_fg_idle ? 8.0 + w_fg_idle : 0.0);
+                      + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u);
     CGFloat row1_w = row1_left + 16.0 + w_hint;
 
     CGFloat row2_w = hud_line_width(l_cpu_k) + 3.5 + hud_line_width(l_cpu_v)
@@ -557,8 +611,11 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     if (l_heat_k) {
         row2_w += 14.0 + hud_line_width(l_heat_k) + 4.5 + 5.5 + 3.5 + hud_line_width(l_heat_v);
     }
-    if (l_runtime) {
-        row2_w += 14.0 + w_rt_badge;
+    CGFloat badges_w = 0.0;
+    if (l_upscale) badges_w += w_up_badge;
+    if (l_runtime) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_rt_badge;
+    if (badges_w > 0.0) {
+        row2_w += 14.0 + badges_w;
     }
 
     CGFloat row3_w = st->compiling ? (hud_line_width(l_pipe_l) + 16.0 + hud_line_width(l_pipe_r)) : 0.0;
@@ -585,6 +642,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         if (l_ram_v) CFRelease(l_ram_v);
         if (l_heat_k) CFRelease(l_heat_k);
         if (l_heat_v) CFRelease(l_heat_v);
+        if (l_upscale) CFRelease(l_upscale);
         if (l_runtime) CFRelease(l_runtime);
         if (l_pipe_l) CFRelease(l_pipe_l);
         if (l_pipe_r) CFRelease(l_pipe_r);
@@ -610,6 +668,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         if (l_ram_v) CFRelease(l_ram_v);
         if (l_heat_k) CFRelease(l_heat_k);
         if (l_heat_v) CFRelease(l_heat_v);
+        if (l_upscale) CFRelease(l_upscale);
         if (l_runtime) CFRelease(l_runtime);
         if (l_pipe_l) CFRelease(l_pipe_l);
         if (l_pipe_r) CFRelease(l_pipe_r);
@@ -650,10 +709,21 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     if (l_fg_badge) {
         CGRect br = CGRectMake(x, h_pt - 10.0 - 14.5, w_fg_badge, 14.5);
         hud_rounded_rect_path(ctx, br, 4.0);
-        CGContextSetRGBFillColor(ctx, 0.22, 0.78, 0.98, 0.96);
+        CGContextSetRGBFillColor(ctx, fg_fr, fg_fg, fg_fb, fg_fa);
         CGContextFillPath(ctx);
         hud_draw_line(ctx, l_fg_badge, x + 5.0, r1_base - 2.0, h_pt);
         x += w_fg_badge + 6.0;
+    } else if (l_fg_idle) {
+        CGRect ir = CGRectMake(x, h_pt - 10.0 - 14.5, w_fg_idle, 14.5);
+        hud_rounded_rect_path(ctx, ir, 4.0);
+        CGContextSetRGBFillColor(ctx, fi_fr, fi_fg, fi_fb, fi_fa);
+        CGContextFillPath(ctx);
+        hud_rounded_rect_path(ctx, ir, 4.0);
+        CGContextSetRGBStrokeColor(ctx, fi_sr, fi_sg, fi_sb, fi_sa);
+        CGContextSetLineWidth(ctx, 1.0 / sc);
+        CGContextStrokePath(ctx);
+        hud_draw_line(ctx, l_fg_idle, x + 5.0, r1_base - 2.0, h_pt);
+        x += w_fg_idle + 6.0;
     }
     hud_draw_line(ctx, l_fps, x, r1_base, h_pt);
     x += hud_line_width(l_fps) + 3.0;
@@ -669,19 +739,6 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     x += hud_line_width(l_ms) + 2.5;
     hud_draw_line(ctx, l_ms_u, x, r1_base - 0.5, h_pt);
     x += hud_line_width(l_ms_u);
-
-    if (l_fg_idle) {
-        x += 8.0;
-        CGRect ir = CGRectMake(x, h_pt - 10.5 - 13.5, w_fg_idle, 13.5);
-        hud_rounded_rect_path(ctx, ir, 3.5);
-        CGContextSetRGBFillColor(ctx, 0.22, 0.78, 0.98, 0.12);
-        CGContextFillPath(ctx);
-        hud_rounded_rect_path(ctx, ir, 3.5);
-        CGContextSetRGBStrokeColor(ctx, 0.35, 0.80, 0.98, 0.32);
-        CGContextSetLineWidth(ctx, 1.0 / sc);
-        CGContextStrokePath(ctx);
-        hud_draw_line(ctx, l_fg_idle, x + 5.0, r1_base - 2.0, h_pt);
-    }
 
     // Right-aligned F9 Hide hint.
     CGFloat hx = w_pt - pad_x - w_hint;
@@ -732,8 +789,9 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         hud_draw_line(ctx, l_heat_v, x2, r2_base, h_pt);
     }
 
+    CGFloat rx_right = w_pt - pad_x;
     if (l_runtime) {
-        CGFloat rx = w_pt - pad_x - w_rt_badge;
+        CGFloat rx = rx_right - w_rt_badge;
         CGRect rr = CGRectMake(rx, h_pt - 30.5 - 13.5, w_rt_badge, 13.5);
         hud_rounded_rect_path(ctx, rr, 3.5);
         CGContextSetRGBFillColor(ctx, rt_fr, rt_fg, rt_fb, rt_fa);
@@ -743,6 +801,19 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         CGContextSetLineWidth(ctx, 1.0 / sc);
         CGContextStrokePath(ctx);
         hud_draw_line(ctx, l_runtime, rx + 5.0, r2_base, h_pt);
+        rx_right = rx - 5.0;
+    }
+    if (l_upscale) {
+        CGFloat ux = rx_right - w_up_badge;
+        CGRect ur = CGRectMake(ux, h_pt - 30.5 - 13.5, w_up_badge, 13.5);
+        hud_rounded_rect_path(ctx, ur, 3.5);
+        CGContextSetRGBFillColor(ctx, up_fr, up_fg, up_fb, up_fa);
+        CGContextFillPath(ctx);
+        hud_rounded_rect_path(ctx, ur, 3.5);
+        CGContextSetRGBStrokeColor(ctx, up_sr, up_sg, up_sb, up_sa);
+        CGContextSetLineWidth(ctx, 1.0 / sc);
+        CGContextStrokePath(ctx);
+        hud_draw_line(ctx, l_upscale, ux + 5.0, r2_base, h_pt);
     }
 
     // Optional pipeline compile status row + smooth rounded progress bar.
@@ -785,6 +856,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     if (l_ram_v) CFRelease(l_ram_v);
     if (l_heat_k) CFRelease(l_heat_k);
     if (l_heat_v) CFRelease(l_heat_v);
+    if (l_upscale) CFRelease(l_upscale);
     if (l_runtime) CFRelease(l_runtime);
     if (l_pipe_l) CFRelease(l_pipe_l);
     if (l_pipe_r) CFRelease(l_pipe_r);
@@ -800,6 +872,124 @@ static unsigned hud_tex_idx;
 static struct hud_state hud_prev_state;
 static int hud_prev_valid;
 static id<MTLTexture> fg_hud_tex;
+
+// When frame generation presented each of its last made frames, and which engine produced it, for the counter.
+// Written and read on the presenting thread.
+static u64 fg_shown_ts[64];
+static uint8_t fg_shown_kind[64];
+static unsigned fg_shown_head;
+static void fg_note_shown_kind(int kind)
+{
+    unsigned slot = fg_shown_head++ & 63u;
+    fg_shown_ts[slot] = now_ns();
+    fg_shown_kind[slot] = (uint8_t)kind;
+}
+static void fg_note_shown(void)
+{
+    fg_note_shown_kind(HUD_FG_METALFX);
+}
+
+static _Atomic int hud_fg_rs_building;
+static void hud_note_rs_building(int building)
+{
+    atomic_store_explicit(&hud_fg_rs_building, building ? 1 : 0, memory_order_relaxed);
+}
+
+enum hud_upscale_actual {
+    HUD_UP_NONE = 0,
+    HUD_UP_FSR4 = 1,
+    HUD_UP_MFX_TEMPORAL = 2,
+    HUD_UP_MFX_SPATIAL = 3,
+    HUD_UP_BILINEAR = 4,
+};
+static _Atomic int hud_upscale_last;
+static _Atomic u64 hud_upscale_last_ns;
+static void hud_note_upscaler(int kind)
+{
+    atomic_store_explicit(&hud_upscale_last, kind, memory_order_relaxed);
+    atomic_store_explicit(&hud_upscale_last_ns, now_ns(), memory_order_relaxed);
+}
+
+static const char *hud_fsr4_label(void)
+{
+    static dispatch_once_t once;
+    static const char *label = "FSR4 LITE";
+    dispatch_once(&once, ^{
+        const char *m = getenv("HAYT_FSR4_MODE");
+        if (!m || !*m || strcasecmp(m, "lite") == 0) label = "FSR4 LITE";
+        else if (strcasecmp(m, "lite-rg") == 0) label = "FSR4 LITE-RG";
+        else if (strcasecmp(m, "lite-pixfix") == 0) label = "FSR4 PIXFIX";
+        else if (strcasecmp(m, "full") == 0) label = "FSR4 FULL";
+        else if (strcasecmp(m, "full-rg") == 0) label = "FSR4 FULL-RG";
+        else if (strcasecmp(m, "full-exact") == 0) label = "FSR4 EXACT";
+        else if (strcasecmp(m, "full-lossy") == 0) label = "FSR4 LOSSY";
+        else label = "FSR4";
+    });
+    return label;
+}
+
+static int hud_bridge_upscaler_configured(void)
+{
+    static dispatch_once_t once;
+    static int configured;
+    dispatch_once(&once, ^{
+        const char *e = getenv("HAYT_FIDELITYFX_METALFX");
+        if (!e) return;
+        while (*e == ' ' || *e == '\t' || *e == '\r' || *e == '\n') e++;
+        size_t len = strlen(e);
+        while (len > 0 && (e[len - 1] == ' ' || e[len - 1] == '\t' || e[len - 1] == '\r' || e[len - 1] == '\n')) len--;
+        configured = (len == 8 && strncmp(e, "temporal", 8) == 0)
+                  || (len == 7 && strncmp(e, "spatial", 7) == 0)
+                  || (len == 8 && strncmp(e, "bilinear", 8) == 0)
+                  || (len == 1 && e[0] == '1');
+    });
+    return configured;
+}
+
+static void hud_set_upscaler_state(struct hud_state *st, int kind, int idle)
+{
+    switch (kind) {
+    case HUD_UP_FSR4:
+        snprintf(st->upscale_str, sizeof(st->upscale_str), "%s", hud_fsr4_label());
+        st->upscale_style = HUD_UPSCALE_STYLE_FSR4;
+        break;
+    case HUD_UP_MFX_TEMPORAL:
+        snprintf(st->upscale_str, sizeof(st->upscale_str), "MFX TEMP");
+        st->upscale_style = HUD_UPSCALE_STYLE_MFX;
+        break;
+    case HUD_UP_MFX_SPATIAL:
+        snprintf(st->upscale_str, sizeof(st->upscale_str), "MFX SPATIAL");
+        st->upscale_style = HUD_UPSCALE_STYLE_MFX;
+        break;
+    case HUD_UP_BILINEAR:
+        snprintf(st->upscale_str, sizeof(st->upscale_str), "BILINEAR");
+        st->upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
+        break;
+    default:
+        st->upscale_str[0] = '\0';
+        st->upscale_style = HUD_UPSCALE_STYLE_NONE;
+        break;
+    }
+    st->upscale_idle = idle ? 1 : 0;
+}
+
+static void hud_fill_upscaler(struct hud_state *st, u64 now, int present_scaled)
+{
+    int last_up = atomic_load_explicit(&hud_upscale_last, memory_order_relaxed);
+    u64 last_ns = atomic_load_explicit(&hud_upscale_last_ns, memory_order_relaxed);
+    int recent = (last_up != HUD_UP_NONE && last_ns != 0 && now >= last_ns && (now - last_ns) <= 1500000000ull);
+    if (recent) {
+        hud_set_upscaler_state(st, last_up, 0);
+    } else if (present_scaled) {
+        hud_set_upscaler_state(st, HUD_UP_MFX_SPATIAL, 0);
+    } else if (last_up != HUD_UP_NONE) {
+        hud_set_upscaler_state(st, last_up, 1);
+    } else if (!hud_bridge_upscaler_configured()) {
+        snprintf(st->upscale_str, sizeof(st->upscale_str), "GAME");
+        st->upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
+        st->upscale_idle = 0;
+    }
+}
 
 static const char *hud_runtime_label(void)
 {
@@ -840,12 +1030,13 @@ static float hud_compute_scale(float target_w)
 // Compute HUD metrics, re-rasterizing only when displayed values or scale change (max 5 Hz).
 // Returns the ready-to-bind 1:1 Retina texture and populates `hud` with exact pixel coordinates.
 static id<MTLTexture> update_fps_hud(
-    struct fps_hud_uniform *hud, int fg_armed,
+    struct fps_hud_uniform *hud, int fg_armed_kind, int present_scaled,
     float target_w, float view_w, float view_h)
 {
     static u64 ts[64];
     static int head = 0, count = 0;
     static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
+    static int disp_fg_kind = HUD_FG_NONE;
     static u64 last_update = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
     static int disp_thermal = -1;
@@ -872,8 +1063,19 @@ static id<MTLTexture> update_fps_hud(
             disp_fps = (double)(n - 1) / dt;
             disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
             int made = 0;
-            for (int i = 0; i < 64; i++) if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) made++;
+            u64 newest_fg_ts = 0;
+            int newest_fg_kind = HUD_FG_NONE;
+            for (int i = 0; i < 64; i++) {
+                if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) {
+                    made++;
+                    if (fg_shown_ts[i] >= newest_fg_ts) {
+                        newest_fg_ts = fg_shown_ts[i];
+                        newest_fg_kind = (int)fg_shown_kind[i];
+                    }
+                }
+            }
             disp_shown = made ? (double)(n - 1 + made) / dt : -1.0;
+            disp_fg_kind = made ? newest_fg_kind : HUD_FG_NONE;
             last_update = now;
         }
     }
@@ -937,9 +1139,10 @@ static id<MTLTexture> update_fps_hud(
     float sc = hud_compute_scale(target_w);
     st.scale_half = (int)lrintf(sc * 2.0f);
     if (st.scale_half < 2) st.scale_half = 2;
-    st.fg_armed = fg_armed ? 1 : 0;
+    st.fg_armed = fg_armed_kind != HUD_FG_NONE ? 1 : 0;
     st.thermal_level = disp_thermal;
     snprintf(st.runtime_str, sizeof(st.runtime_str), "%s", hud_runtime_label());
+    hud_fill_upscaler(&st, now, present_scaled);
 
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
@@ -947,13 +1150,20 @@ static id<MTLTexture> update_fps_hud(
         if (disp_shown >= 0.0) {
             double g = disp_shown > 999.9 ? 999.9 : disp_shown;
             st.fg_active = 1;
+            st.fg_kind = disp_fg_kind ? disp_fg_kind : (fg_armed_kind ? fg_armed_kind : HUD_FG_METALFX);
             snprintf(st.fps_str, sizeof(st.fps_str), "%.1f", g);
         } else {
+            st.fg_kind = fg_armed_kind;
+            st.fg_building = (fg_armed_kind == HUD_FG_REDSTONE)
+                && atomic_load_explicit(&hud_fg_rs_building, memory_order_relaxed);
             snprintf(st.fps_str, sizeof(st.fps_str), "%.1f", f);
         }
         snprintf(st.ms_str, sizeof(st.ms_str), "%.1f", m);
         st.fps_tier = (disp_fps >= 28.0) ? 0 : (disp_fps >= 20.0 ? 1 : 2);
     } else {
+        st.fg_kind = fg_armed_kind;
+        st.fg_building = (fg_armed_kind == HUD_FG_REDSTONE)
+            && atomic_load_explicit(&hud_fg_rs_building, memory_order_relaxed);
         snprintf(st.fps_str, sizeof(st.fps_str), "--.-");
         snprintf(st.ms_str, sizeof(st.ms_str), "--.-");
         st.fps_tier = 0;
