@@ -1508,6 +1508,14 @@ static void mfx_prewarm(void)
     struct mfx_temporal_key key;
     const char *mode = getenv("HAYT_FIDELITYFX_METALFX");
     const char *hint = getenv("HAYT_METALFX_PREWARM");
+#ifdef HAYT_HAVE_FSR4
+    // HAYT_FSR4_PREPARE (on unless 0): the same for FSR 4, whose first frame else compiles its kernels inside the
+    // world's first submission. The kind of frame is the last run's.
+    if (fsr4_requested() && archive_root) {
+        NSString *kind = [archive_root stringByAppendingPathComponent:@"fsr4-frame.key"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ hayt_fsr4_prepare(device, kind); });
+    }
+#endif
     if (hint && !strcmp(hint, "0")) return;
     if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
         ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;

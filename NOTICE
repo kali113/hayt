@@ -228,6 +228,12 @@ fork are GPL-3.0-or-later. See LICENSE.
   GPL-3.0-or-later) and florida-driving-sim (GPL-3.0-or-later), changed for
   Hayt.
 
+- bridge/fsr4/build.sh (`hayt_fsr4_prepare`) and its call in
+  bridge/metal/bridge-pipelines.h: FSR 4's kernels and pipelines made at the
+  start for the last run's kind of frame, adapted from Silica
+  (https://github.com/Silica01/Silica, commit 08c8645, GPL-3.0-or-later),
+  changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
