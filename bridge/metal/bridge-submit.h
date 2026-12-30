@@ -40,6 +40,7 @@ static void draw_runs_note(const u64 *w, u64 words)
 }
 #include "mtl4-cmd-state.h"
 #include "fg-sun.h"
+#include "fg-wires.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"

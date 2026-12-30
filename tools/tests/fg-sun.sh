@@ -1,7 +1,9 @@
 #!/bin/sh
-# The car's shadow in made frames (bridge/metal/fg-sun.h), on made-up pictures: a car keeps its place while the road runs
-# out from under it, and its shadow stays with it. The made picture has the shadow torn without the pass and whole with
-# it; a shadow that lies on the road, the HUD and frames without a mask are left as they were. No Wine, no title files.
+# What made frames take from the title, on made-up pictures. The car's shadow (bridge/metal/fg-sun.h): a car keeps its
+# place while the road runs out from under it, and its shadow stays with it; the made picture has the shadow torn without
+# the pass and whole with it, and a shadow that lies on the road, the HUD and frames without a mask are left as they were.
+# Whole wires (bridge/metal/fg-wires.h): a thin line that moves, whose depth is in pieces, is dashed in the made picture
+# without the wires' depth and unbroken with it. No Wine, no title files.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d)
@@ -52,6 +54,7 @@ static uint64_t mtl4_pres_push(id<MTLBuffer> b, size_t *used, const void *p, siz
 #include "tools/metal/fg-projection/projected.h"
 #include "bridge/metal/fg-settle.h"
 #include "bridge/metal/fg-sun.h"
+#include "bridge/metal/fg-wires.h"
 static BOOL fg_shadow_checks(void) { return NO; }
 static void mtl4_fg_project_sync_residency(void)
 {
@@ -121,6 +124,93 @@ static double torn(const uint32_t *made, float back)
     for (int y = END + SHADOW - FALL / 2; y < END + SHADOW + FALL / 2; y++) for (int x = LEFT + 40; x < LEFT + WIDE - 40; x++, n++)
         sum += fabs(value(made[y * OW + x]) - colour(x, y, moved, 0.3f));
     return sum / n;
+}
+// A camera that rises past a ground in two steps and a wire against the sky, between them in nearness. The depth has the
+// wire in one piece of six; the overlay's depth has it whole. Motion in drawn pixels is -40 times the nearness.
+enum { BAND = H / 2, NEARER = 3 * H / 4, WIRE = 150, WIRE_STEP = 12 };
+static const float FAR_D = 0.05f, NEAR_D = 0.2f, WIRE_D = 0.15f;
+static float ground(int y) { return y < BAND ? 0.0f : y < NEARER ? FAR_D : NEAR_D; }
+static int wire_row(int frame) { return WIRE + (frame - 1) * WIRE_STEP; }
+static void wires(void)
+{
+    const MTLPixelFormat f = MTLPixelFormatRGBA8Unorm;
+    id<MTLTexture> pic[3] = { picture(f, OW, OH), picture(f, OW, OH), picture(f, OW, OH) }, ui = picture(f, OW, OH), made = picture(f, OW, OH);
+    id<MTLTexture> depth = picture(MTLPixelFormatR32Float, W, H), motion = picture(MTLPixelFormatRG32Float, W, H);
+    id<MTLTexture> whole = picture(MTLPixelFormatR32Float, OW, OH), near = picture(MTLPixelFormatR32Float, W, H);
+    uint32_t *px = malloc(OW * OH * 4);
+    float *z = malloc(W * H * 4), *m = calloc(W * H, 8), *wz = malloc(OW * OH * 4), *got = malloc(W * H * 4);
+    assert(fg_wire_init());
+    for (int n = 0; n < 3; n++) {
+        for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) {
+            const float d = ground(y / 2);
+            float c = d == 0 ? 0.75f : 0.3f + 0.8f * grain(x, y + 4096 - (int)lroundf(n * 80 * d));
+            if (y >= wire_row(n) && y < wire_row(n) + 2) c = 0.1f;
+            px[y * OW + x] = pixel(c);
+        }
+        put(pic[n], px, 4);
+    }
+    put(ui, px, 4);
+    int dashes[2] = { 0, 0 };
+    for (int with = 0; with < 2; with++) {
+        for (int part = 0; part < 2; part++) {
+            const int row = wire_row(part + 1);
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                const int piece = y == row / 2 && (x / 4) % 6 == 0;
+                const float d = piece ? WIRE_D : ground(y);
+                z[y * W + x] = d;
+                m[2 * (y * W + x) + 1] = -40 * d;
+            }
+            put(depth, z, 4); put(motion, m, 8);
+            for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) wz[y * OW + x] = y >= row && y < row + 2 ? WIRE_D : 0;
+            put(whole, wz, 4);
+            begin();
+            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setArgumentTable:at];
+            [at setTexture:whole.gpuResourceID atIndex:0];
+            [at setTexture:near.gpuResourceID atIndex:1];
+            [ce setComputePipelineState:fg_wire_near_pso];
+            [ce dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [ce endEncoding];
+            size_t used = 0;
+            size_t *u = &used;
+            if (with) assert(fg_wire_encode(cb, at, depth, motion, near, 1, 1, 500, 1, YES,
+                                            ^u64(const void *p, size_t len) { return mtl4_pres_push(numbers, u, p, len, nil, NULL); }, mtl4_fence));
+            used = 4096;
+            assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui, made, depth, motion, 1.0f, 1.0f,
+                                          60.0f, YES, !part, [NSMutableArray new], 0, YES, NO, NO, nil));
+            go();
+        }
+        // The wire halfway, column by column.
+        get(made, px);
+        const int mid = wire_row(1) + WIRE_STEP / 2;
+        for (int x = 20; x < OW - 20; x++) dashes[with] += value(px[mid * OW + x]) > 0.4f && value(px[(mid + 1) * OW + x]) > 0.4f;
+    }
+    printf("fg-sun: the wire halfway is missing in %d of %d columns without its depth, %d with\n", dashes[0], OW - 40, dashes[1]);
+    assert(dashes[0] > (OW - 40) / 4 && dashes[1] < (OW - 40) / 50);
+    // The last part's copies: the gap has the wire's depth and the motion the camera gives it, all else is as it was.
+    [depth getBytes:got bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    float *moved = malloc(W * H * 8);
+    [motion getBytes:moved bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    const int row = wire_row(2) / 2, gap = 4 * 24 + 12; // between two pieces
+    assert(fabsf(got[row * W + gap] - WIRE_D) < 1e-6f && fabsf(moved[2 * (row * W + gap) + 1] + 40 * WIRE_D) < 0.3f
+           && fabsf(moved[2 * (row * W + gap)]) < 0.3f);
+    for (int y = 0; y < H; y++) if (y != row) for (int x = 0; x < W; x++)
+        assert(got[y * W + x] == ground(y) && moved[2 * (y * W + x) + 1] == -40 * ground(y));
+    // Motion no camera gives: nothing is changed.
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        z[y * W + x] = ground(y);
+        m[2 * (y * W + x)] = (float)((x / 8 * 37 + y / 8 * 91) % 41 - 20);
+        m[2 * (y * W + x) + 1] = (float)((x / 8 * 53 + y / 8 * 29) % 37 - 18);
+    }
+    put(depth, z, 4); put(motion, m, 8);
+    begin();
+    size_t used = 0;
+    size_t *u = &used;
+    assert(fg_wire_encode(cb, at, depth, motion, near, 1, 1, 500, 1, YES, ^u64(const void *p, size_t len) { return mtl4_pres_push(numbers, u, p, len, nil, NULL); }, nil));
+    go();
+    [depth getBytes:got bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    assert(!memcmp(got, z, W * H * 4));
+    free(px); free(z); free(m); free(wz); free(got); free(moved);
 }
 int main(void)
 {
@@ -237,6 +327,7 @@ int main(void)
         mend(p, made, 0.5f);
         get(made, out);
         assert(!memcmp(out, had, OW * OH * 4));
+        wires();
     }
     return 0;
 }
