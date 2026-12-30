@@ -60,5 +60,8 @@ else
     say "=== game parts skipped: no .exe given"
 fi
 
+part "BCPack texture unpacking and changed-byte compare speed (about 10 minutes)" \
+    bash tools/macos/mac-batch-bcpack.sh
+
 say ""
 say "Done. Send back: $results"
