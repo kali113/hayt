@@ -134,7 +134,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `HAYT_AUDIO_CUSHION_MS` | `20` under `HAYT_WINE_ARM64=1` (managed in `crates/hayt-core/src/run_config.rs`): a 20 ms reserve in front of CoreAudio for the title's output stream. `0` turns it off |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
-| `FEX_HOSTFEATURES=disableafp` | Auto-set for ARM64 Wine on Apple family 9 (M3 and M4; measured by its author on an M4 only): FEX does not use the chip's alternate floating-point mode, so it does not write `FPCR` at every call between the title and native code. The first start after the change translates the title's code again |
+| `FEX_HOSTFEATURES=disableafp,disablerpres` | Auto-set for ARM64 Wine on Apple family 9 (M3 and M4; measured by its author on an M4 only): FEX does not use the chip's alternate floating-point mode, so it does not write `FPCR` at every call between the title and native code. `disablerpres` goes with it: without that mode the chip's estimates of 1/x and 1/√x have 8 good bits, not the 12 of x86, so FEX divides as on an M1. The first start after the change translates the title's code again |
 | `HAYT_CACHE_DIR` | Override `%LOCALAPPDATA%\hayt\cache` (must be outside the repository; `hayt` normalizes POSIX paths to `Z:\...`) |
 | `HAYT_ARM64_SEED_CACHE=0` | Skip automatic APFS copy-on-write seeding of a fresh ARM64 prefix cache from `target/wineprefix-play` in `./setup.sh --wine` |
 

@@ -1702,9 +1702,11 @@ fn arm64_wine_runtime_env(
         ("WINEDLLOVERRIDES", overrides),
     ];
     // Without AFP the translator does not write FPCR each time the title calls native code. Apple family 9 (M3 and
-    // M4); its author measured it on an M4 only. A value of one's own wins.
+    // M4); its author measured it on an M4 only. RPRES goes with it: its estimates of 1/x and 1/sqrt(x) have the 12 bits
+    // that x86's have only in AFP's mode, else 8, and the translator would take those for good. It divides then, as on an
+    // M1. A value of one's own wins.
     if gpu_family == 9 && existing("FEX_HOSTFEATURES").is_none() {
-        env.push(("FEX_HOSTFEATURES", "disableafp".to_owned()));
+        env.push(("FEX_HOSTFEATURES", "disableafp,disablerpres".to_owned()));
     }
     env
 }
@@ -3085,7 +3087,7 @@ mod tests {
         assert_eq!(defaults["FEX_DISABLEL2CACHE"], "1");
         assert_eq!(defaults["FEX_DISKCACHEMAXFILESIZE"], "4294967296");
         assert_eq!(defaults["WINEDEBUG"], "-all");
-        assert_eq!(defaults["FEX_HOSTFEATURES"], "disableafp");
+        assert_eq!(defaults["FEX_HOSTFEATURES"], "disableafp,disablerpres");
         for family in [7, 8, 10] {
             assert!(arm64_wine_runtime_env(family, |_| None).iter().all(|(k, _)| *k != "FEX_HOSTFEATURES"));
         }
