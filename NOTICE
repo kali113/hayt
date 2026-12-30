@@ -89,6 +89,18 @@ Adapted code
   projects, changed for Hayt; always on, with no switch.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
+- crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
+  title's own crashes, changed for Hayt. The load workers' phase, the early
+  constants upload and the entity scan's bounds are adapted from clancy by
+  ka1qux (https://github.com/ka1qux/clancy-larp, commit 1d7c05df3) and from
+  Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), as is the
+  bound of the record pool. The rest is adapted from Tequila
+  (https://github.com/recompdev/tequila), which has the record pool and the
+  room for objects from Darner by trustno1-coder, and the interior bounds,
+  entity parts, vehicle positions and menu pages from Suspect
+  (https://github.com/DKSus17/Suspect) and PengVIn by PengVIn, whose fixes
+  name mythical-larp and VIne-xmem as sources. All GPL-3.0-or-later.
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
   dynamic bottom-level acceleration structures and skipping in-place refits for
   non-opaque geometries, adapted from Florida Driving Sim by

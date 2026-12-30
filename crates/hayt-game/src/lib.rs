@@ -32,6 +32,7 @@ pub mod subrender;
 pub mod subrender_hooks;
 pub mod tables;
 pub mod title_fixes;
+pub mod title_guards;
 #[cfg(any(windows, test))]
 pub mod vehicle_notch;
 #[cfg(windows)]
