@@ -94,7 +94,7 @@ struct Rows {
 class Moves {
 public:
     // w, h: the finest field of the first network, an eighth of the picture in whole squares of 32 points
-    Moves(unsigned w, unsigned h, unsigned threads = 4) : W(w), H(h), strips(threads), crew(threads), flow(size_t(w) * h * 4)
+    Moves(unsigned w, unsigned h, unsigned threads = 4) : W(w), H(h), strips(threads), crew(threads), flow(size_t(w) * h * 4), room(size_t(threads) * w * ROOM)
     {
         for (int i = 0; i < 2; i++) { eight[i].resize(size_t(w) * h * 8); ninth[i].resize(size_t(w) * h); }
     }
@@ -102,7 +102,7 @@ public:
     // The two pictures (three channels each) and what Look has found in each of them (six channels each), kept for all three moves
     void take(const Rows &pictures, const Rows &features)
     {
-        in_rows(H, [&](unsigned y) {
+        in_rows(H, [&](unsigned y, unsigned) {
             for (unsigned i = 0; i < 2; i++) {
                 const __fp16 *c[9];
                 for (unsigned k = 0; k < 9; k++) c[k] = k < 3 ? pictures.line(3 * i + k, y) : features.line(6 * i + k - 3, y);
@@ -121,14 +121,11 @@ public:
     // found: what Look gave, a quarter as wide and high as the field here. to: half as wide and high, every point the mean of the four it stands for
     void half(const Rows &found, const Rows &to)
     {
-        in_rows(H / 2, [&](unsigned y) {
-            std::vector<__fp16> room(size_t(W) * 18);
+        in_rows(H / 2, [&](unsigned y, unsigned strip) {
             for (unsigned k = 0; k < 2; k++) {
                 for (unsigned c = 0; c < 4; c++) larger<4>(found, c, 2 * y + k, 4, way(c, 2 * y + k));
                 __fp16 *moved[18];
-                for (unsigned c = 0; c < 18; c++) moved[c] = &room[size_t(c) * W];
-                std::vector<__fp16> other;
-                if (k) { other.resize(room.size()); for (unsigned c = 0; c < 18; c++) moved[c] = &other[size_t(c) * W]; }
+                for (unsigned c = 0; c < 18; c++) moved[c] = spare(strip, c);
                 move(2 * y + k, moved);
                 for (unsigned c = 0; c < 18; c++) {
                     __fp16 *out = to.line(c, y);
@@ -146,9 +143,9 @@ public:
     // found: what Flow2 gave, half as wide and high
     void full(const Rows &found, const Rows &to)
     {
-        in_rows(H, [&](unsigned y) {
-            std::vector<__fp16> more(W);
-            for (unsigned c = 0; c < 4; c++) { larger<2>(found, c, y, 2, more.data()); add(way(c, y), more.data()); }
+        in_rows(H, [&](unsigned y, unsigned strip) {
+            __fp16 *const more = spare(strip, 0);
+            for (unsigned c = 0; c < 4; c++) { larger<2>(found, c, y, 2, more); add(way(c, y), more); }
             along(y, to);
             beside<2>(found, 1, y, to);
         });
@@ -156,7 +153,7 @@ public:
     // found: what Flow3 gave
     void again(const Rows &found, const Rows &to)
     {
-        in_rows(H, [&](unsigned y) {
+        in_rows(H, [&](unsigned y, unsigned) {
             for (unsigned c = 0; c < 4; c++) add(way(c, y), found.line(c, y));
             along(y, to);
             for (unsigned c = 0; c < 9; c++) memcpy(to.line(19 + c, y), found.line(4 + c, y), W * sizeof(__fp16));
@@ -165,7 +162,7 @@ public:
     // found: what Flow4 gave. to: the way from the middle to the picture before (x, y) and to the one behind (x, y), in points of this field
     void last(const Rows &found, const Rows &to)
     {
-        in_rows(H, [&](unsigned y) {
+        in_rows(H, [&](unsigned y, unsigned) {
             for (unsigned c = 0; c < 4; c++) { add(way(c, y), found.line(c, y)); memcpy(to.line(c, y), way(c, y), W * sizeof(__fp16)); }
         });
     }
@@ -173,7 +170,10 @@ public:
 private:
     unsigned W, H, strips;
     Crew crew;
-    std::vector<__fp16> flow, eight[2], ninth[2];                       // eight: the first eight channels of a point beside each other
+    enum { ROOM = 18 };                                                 // rows that a strip needs to work in
+    std::vector<__fp16> flow, room, eight[2], ninth[2];                 // eight: the first eight channels of a point beside each other
+    // Made once for every strip: a thread with a deadline must not wait for the lock of the title's memory, and nothing has to be set to 0 first.
+    __fp16 *spare(unsigned strip, unsigned row) { return &room[(size_t(strip) * ROOM + row) * W]; }
 
     __fp16 *way(unsigned c, unsigned y) { return &flow[(size_t(c) * H + y) * W]; }
     void add(__fp16 *to, const __fp16 *more) const { for (unsigned x = 0; x < W; x += 8) vst1q_f16(to + x, vaddq_f16(vld1q_f16(to + x), vld1q_f16(more + x))); }
@@ -181,7 +181,7 @@ private:
     template <typename F> void in_rows(unsigned rows, F what)
     {
         const unsigned n = strips;
-        crew.all(n, [&](unsigned i) { for (unsigned y = rows * i / n; y < rows * (i + 1) / n; y++) what(y); });
+        crew.all(n, [&](unsigned i) { for (unsigned y = rows * i / n; y < rows * (i + 1) / n; y++) what(y, i); });
     }
 
     // Eight rows of eight become eight columns.
