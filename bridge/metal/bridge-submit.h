@@ -2302,8 +2302,8 @@ static NTSTATUS submit(void *p)
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
                 if (hold_cached) ap = hold_cached;
-                static const MTLSize tgs[10] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}
+                static const MTLSize tgs[11] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}
                 };
                 // The stream counts 8x8 shading tiles. Combine 4x4 of them;
                 // ambient_raise bounds-checks the last partial row and column.
@@ -2332,8 +2332,8 @@ static NTSTATUS submit(void *p)
                     [compute setBytes:spiral length:sizeof spiral atIndex:4];
                 }
                 if (store_depth || use_depth || hold_cached) [compute setBuffer:ambient_depth offset:0 atIndex:3];
-                if (o[0] >= 8) {
-                    if (!o[1]) break;
+                if (o[0] >= 8 && !o[1]) break;
+                if (o[0] == 8 || o[0] == 9) {
                     contact_keep_room(OBJ(o[1]));
                     if (!contact_kept) break;
                     [compute setBuffer:contact_kept offset:0 atIndex:3];

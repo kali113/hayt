@@ -169,7 +169,9 @@ let runProfile = Option("PROFILE", "Profile",
 let coreGraphics = [
     Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", controlStyle: .segmented),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
-    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
+    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)"),
+    Option("PATH_TRACING", "Path tracing (early)", "sun:Sun shadows|0:Off",
+           "First stage only: sharp ray-traced sun and moon shadows. Needs Hardware rays. Costs frame rate.")
 ]
 let quick = [
     Option("SKIP_MOVIES", "Skip movies", "intro:Intro movies|all:All movies",

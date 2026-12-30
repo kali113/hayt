@@ -187,6 +187,10 @@ Adapted code
   GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
+- crates/hayt-gpu/src/path_tracing.rs and the sun_trace kernel of
+  bridge/metal/contact-source.h: traced sun shadows, after the sun shadow
+  pass of Tequila's path tracing (https://github.com/recompdev/tequila,
+  GPL-3.0-or-later), which has it from larp-more-better; rewritten for Hayt.
 - crates/hayt-gpu/src/contact_shadows.rs and bridge/metal/contact-source.h:
   ray-traced contact shadows, a Metal rewrite of the standalone ray-traced
   ambient occlusion of Tequila (https://github.com/recompdev/tequila,

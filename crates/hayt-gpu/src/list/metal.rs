@@ -2790,8 +2790,13 @@ impl Recording {
         LOGGED.call_once(|| tracing::info!(size, "Metal initialized probe ray directions before evaluation"));
     }
 
-    /// Before the title's indirect resolve: its last light without the contact shadows.
-    fn contact_restore(&mut self) {
+    /// Ahead of a dispatch: the traced sun shadows once the programs that write the mask are through, and ahead
+    /// of the title's indirect resolve its last light without the contact shadows.
+    fn traced_before(&mut self) {
+        if crate::path_tracing::waiting() && !crate::pipeline::sun_mask(self.pipeline as This) {
+            let held = crate::path_tracing::sun(&mut self.current.stream, &mut self.current.keep);
+            self.current.structures.extend(held);
+        }
         if crate::contact_shadows::on()
             && crate::pipeline::ambient_role(self.pipeline as This) & crate::ambient::RESOLVES != 0
         {
@@ -2804,6 +2809,9 @@ impl Recording {
     fn ambient(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use hayt_shader::native::ResourceType;
+        if crate::pipeline::sun_mask(self.pipeline as This) {
+            crate::path_tracing::mask_written();
+        }
         let contact = crate::contact_shadows::on();
         if !crate::ambient_estimate::on() && !contact {
             return;
@@ -3825,7 +3833,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.note_hair_rows(p);
         r.flush_pending_clears("dispatch_with");
         r.end_pass();
-        r.contact_restore();
+        r.traced_before();
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
         let heaps = r.heap_handles();
@@ -5240,7 +5248,7 @@ impl Recording {
             self.note_hair_rows(p);
             self.flush_pending_clears("indirect");
             self.end_pass();
-            self.contact_restore();
+            self.traced_before();
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
             self.pending_twin_uses.clear();

@@ -881,6 +881,8 @@ pub fn run(
     );
     // SAFETY: the mapped title image, which stays mapped.
     unsafe { hayt_gpu::contact_shadows::title_at(image.base()) };
+    // SAFETY: the same.
+    unsafe { hayt_gpu::path_tracing::title_at(image.base()) };
     // mac (`HAYT_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if hayt_hle::bvh::wanted() {

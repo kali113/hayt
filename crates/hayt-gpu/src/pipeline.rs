@@ -122,6 +122,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]
                 crate::alpha_light::note_program(stage, &full.to_hex()[..16], bytes);
+                // The programs that write the sun's shadow mask (`crate::path_tracing`; nothing while it is off).
+                #[cfg(windows)]
+                crate::path_tracing::note_program(&full.to_hex()[..16], bytes);
                 // mac: upscaler programs (`crate::render_size`; nothing
                 // while `HAYT_RENDER_SIZE_LOG` is off).
                 #[cfg(windows)]
@@ -1065,6 +1068,9 @@ struct Pipeline {
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
     alpha_light: bool,
+    /// Whether the program writes the sun's shadow mask ([`crate::path_tracing`]; false while it is off).
+    #[cfg(windows)]
+    sun_mask: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1253,6 +1259,12 @@ pub(crate) fn ambient_role(this: This) -> u8 {
 #[cfg(windows)]
 pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
+}
+
+/// Whether the title pipeline's program writes the sun's shadow mask.
+#[cfg(windows)]
+pub(crate) fn sun_mask(this: This) -> bool {
+    !this.is_null() && pipeline(this).sun_mask
 }
 
 /// mac: the title pipeline's shader hashes, as logged
@@ -1495,6 +1507,8 @@ fn hand_out(
     };
     #[cfg(windows)]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
+    let sun_mask = crate::path_tracing::follows(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1510,6 +1524,8 @@ fn hand_out(
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        sun_mask,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

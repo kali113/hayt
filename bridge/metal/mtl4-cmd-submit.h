@@ -2942,8 +2942,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
                 if (hold_cached) ap = hold_cached;
-                static const MTLSize tgs[10] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}
+                static const MTLSize tgs[11] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}, {8, 8, 1}
                 };
                 MTLSize groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], (NSUInteger)o[6]);
                 MTLSize threads = tgs[o[0]];
@@ -3010,7 +3010,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [at_c setAddress:M4_TLAB(spiral, sizeof(spiral)) atIndex:4];
                 }
                 if (store_depth || use_depth || hold_cached) [at_c setAddress:ambient_depth.gpuAddress atIndex:3];
-                if (o[0] >= 8 && o[1]) {
+                if ((o[0] == 8 || o[0] == 9) && o[1]) {
                     contact_keep_room(OBJ(o[1]));
                     if (!contact_kept) break;
                     [at_c setAddress:contact_kept.gpuAddress atIndex:3];

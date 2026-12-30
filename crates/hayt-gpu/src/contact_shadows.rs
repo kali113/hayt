@@ -42,7 +42,7 @@ const RADIUS: f32 = 1.5;
 const STRENGTH: f32 = 0.7;
 const MASK: u32 = 0xDA;
 
-static TITLE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static TITLE: AtomicUsize = AtomicUsize::new(0);
 static FRAME: AtomicU32 = AtomicU32::new(0);
 /// The light image that holds shadows now, to be put back.
 static SHADED: Mutex<Option<Arc<MetalTexture>>> = Mutex::new(None);
@@ -74,7 +74,7 @@ pub unsafe fn title_at(base: usize) {
 }
 
 /// A value of this process, or `None` where nothing is mapped: the title's pointers are read from another thread.
-fn read<T: Copy>(at: usize) -> Option<T> {
+pub(crate) fn read<T: Copy>(at: usize) -> Option<T> {
     let mut value = std::mem::MaybeUninit::<T>::uninit();
     let mut got = 0;
     // SAFETY: the kernel checks the source; the destination is as large as is asked for.
@@ -87,7 +87,7 @@ fn read<T: Copy>(at: usize) -> Option<T> {
 
 /// What the kernel needs of the camera: the ray through a pixel and the depth's two numbers.
 #[derive(Debug)]
-struct Lens {
+pub(crate) struct Lens {
     rays: [[f32; 3]; 3],
     depth_num: f32,
     depth_add: f32,
@@ -122,7 +122,7 @@ fn lens(matrix: [[f32; 4]; 4], [a, b, fov_degrees, aspect]: [f32; 4]) -> Option<
 }
 
 /// The camera of the first viewport and the near top level's address.
-fn view() -> Option<(Lens, u64)> {
+pub(crate) fn view() -> Option<(Lens, u64)> {
     let base = TITLE.load(Ordering::Acquire);
     if base == 0 {
         return None;
@@ -139,15 +139,16 @@ fn view() -> Option<(Lens, u64)> {
 }
 
 /// The kernel's `Contact`, which ends in the address of the structure's header.
-fn constants(lens: &Lens, size: [u32; 2], frame: u32, scene: u64) -> [u8; 88] {
+pub(crate) fn constants(lens: &Lens, size: [u32; 2], frame: u32, scene: u64, to_sun: [f32; 3]) -> [u8; 88] {
     let mut bytes = [0u8; 88];
     let mut at = 0;
     let mut put = |word: u32| {
         bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
         at += 4;
     };
-    for ray in lens.rays {
-        ray.iter().chain([&0.0]).for_each(|v| put(v.to_bits()));
+    // The sun's direction rides in the fourth places (`sun_trace` alone reads them).
+    for (ray, sun) in lens.rays.iter().zip(to_sun) {
+        ray.iter().chain([&sun]).for_each(|v| put(v.to_bits()));
     }
     [lens.depth_num, lens.depth_add, RADIUS, STRENGTH].iter().for_each(|v| put(v.to_bits()));
     [size[0], size[1], frame, MASK].into_iter().for_each(&mut put);
@@ -166,7 +167,7 @@ fn light_view(light: &MetalTexture) -> Option<crate::metal::Handle> {
     light.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)).map(|v| v.handle)
 }
 
-fn groups(size: [u32; 2]) -> [u32; 3] {
+pub(crate) fn groups(size: [u32; 2]) -> [u32; 3] {
     [size[0].div_ceil(8), size[1].div_ceil(8), 1]
 }
 
@@ -176,7 +177,7 @@ pub(crate) fn restore(stream: &mut crate::metal::Stream, keep: &mut Vec<Arc<Meta
     let Some(view) = light_view(&light) else { return };
     let lens = Lens { rays: [[0.0; 3]; 3], depth_num: 0.0, depth_add: 0.0 };
     let size = [light.width, light.height];
-    stream.ambient(9, view, 0, 0, groups(size), &constants(&lens, size, 0, 0));
+    stream.ambient(9, view, 0, 0, groups(size), &constants(&lens, size, 0, 0, [0.0; 3]));
     keep.push(light);
 }
 
@@ -200,7 +201,7 @@ pub(crate) fn shade(
     let held = held?;
     let size = [light.width, light.height];
     let frame = FRAME.fetch_add(1, Ordering::Relaxed);
-    stream.ambient(8, view, depth_view, 0, groups(size), &constants(&lens, size, frame, header));
+    stream.ambient(8, view, depth_view, 0, groups(size), &constants(&lens, size, frame, header, [0.0; 3]));
     *SHADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(light.clone());
     keep.push(light);
     keep.push(depth);
@@ -242,7 +243,7 @@ mod tests {
     #[test]
     fn the_constants_end_in_the_header_s_address() {
         let lens = lens(LEVEL, [0.1, 1000.0, 60.0, 1.7]).unwrap();
-        let bytes = constants(&lens, [640, 360], 7, 0x1122_3344_5566_7788);
+        let bytes = constants(&lens, [640, 360], 7, 0x1122_3344_5566_7788, [0.0, 0.0, 1.0]);
         assert_eq!(bytes[64..68], 640u32.to_le_bytes());
         assert_eq!(bytes[80..], 0x1122_3344_5566_7788u64.to_le_bytes());
     }

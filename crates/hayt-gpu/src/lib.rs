@@ -33,6 +33,9 @@ mod ambient_estimate;
 // Ray-traced contact shadows (`HAYT_CONTACT_SHADOWS`).
 #[cfg(windows)]
 pub mod contact_shadows;
+// Path tracing in stages (`HAYT_PATH_TRACING`).
+#[cfg(windows)]
+pub mod path_tracing;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ambient_estimate_set;

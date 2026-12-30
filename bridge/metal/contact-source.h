@@ -1,4 +1,5 @@
-// Ray-traced contact shadows (crates/hayt-gpu/src/contact_shadows.rs): K_AMBIENT passes 8 and 9.
+// Ray-traced contact shadows (crates/hayt-gpu/src/contact_shadows.rs): K_AMBIENT passes 8 and 9; traced sun
+// shadows (crates/hayt-gpu/src/path_tracing.rs): pass 10.
 //
 // The tracing kernel is a Metal rewrite of the standalone ray-traced ambient occlusion of Tequila
 // (https://github.com/recompdev/tequila, GPL-3.0-or-later; see NOTICE), shaders/pt/pt_standalone_ao.hlsl
@@ -86,6 +87,33 @@ static const char *CONTACT_SOURCE =
     "    }\n"
     "    float open = 1.0f - strength * saturate(occluded * 0.5f);\n"
     "    if (open < 1.0f) light.write(uint4(pack9995(unpack9995(word) * open)), at);\n"
+    "}\n"
+    // Path tracing, stage 1: one ray a texel towards the sun or the moon. Only a blocked one is written,
+    // as dark, so the mask keeps the title's own shadows (leaves, clouds) everywhere else.
+    "kernel void sun_trace(constant Contact &c [[buffer(2)]], texture2d<float, access::write> mask [[texture(0)]],\n"
+    "                      texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "    if (at.x >= c.width || at.y >= c.height) return;\n"
+    "    if (!(depth.read(at).x > 0.0f)) return;\n"
+    "    int2 p = int2(at);\n"
+    "    float3 P = position(c, depth, p);\n"
+    "    float3 n = cross(step_along(c, depth, p, int2(1, 0), P), step_along(c, depth, p, int2(0, 1), P));\n"
+    "    float len = length(n);\n"
+    "    if (!(len > 0.0f) || !isfinite(len)) return;\n"
+    "    n /= len;\n"
+    "    if (dot(n, P) > 0.0f) n = -n;\n"
+    "    float3 to_sun = float3(c.ray_x.w, c.ray_y.w, c.ray_z.w);\n"
+    "    if (!(dot(n, to_sun) > 0.0f)) return;\n"
+    "    float z = abs(dot(P, -normalize(c.ray_z.xyz)));\n"
+    "    ray r;\n"
+    "    r.origin = P * 0.9995f + n * max(0.015f, 0.0025f * z);\n"
+    "    r.direction = to_sun;\n"
+    "    r.min_distance = 0.02f;\n"
+    "    r.max_distance = c.radius;\n"
+    "    intersector<triangle_data, instancing> trace;\n"
+    "    trace.assume_geometry_type(geometry_type::triangle);\n"
+    "    trace.set_opacity_cull_mode(opacity_cull_mode::non_opaque);\n"
+    "    trace.accept_any_intersection(true);\n"
+    "    if (trace.intersect(r, c.scene->top, c.mask).type != intersection_type::none) mask.write(float4(0.0f), at);\n"
     "}\n"
     "kernel void contact_restore(constant Contact &c [[buffer(2)]], device const uint *kept [[buffer(3)]],\n"
     "                            texture2d<uint, access::write> light [[texture(0)]], uint2 at [[thread_position_in_grid]]) {\n"
