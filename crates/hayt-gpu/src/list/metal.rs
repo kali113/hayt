@@ -2617,6 +2617,9 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        if p.traces && crate::mac_switches::metal_rt_lane() {
+            self.current.stream.pass_traces();
+        }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
@@ -3852,6 +3855,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let reach = barrier_reach();
         let known = reach && r.dispatch_reach(p);
         let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
+        if crate::mac_switches::metal_rt_lane() && !p.traces {
+            r.current.stream.no_rays();
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if reach {
@@ -5241,6 +5247,9 @@ impl Recording {
             }
             self.initialize_probe_rays(p);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            if crate::mac_switches::metal_rt_lane() && !p.traces {
+                self.current.stream.no_rays();
+            }
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);

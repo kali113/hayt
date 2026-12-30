@@ -112,6 +112,10 @@ pub(crate) struct MetalPipeline {
     pub(crate) heap_ray_queries: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
     pub(crate) heap_only_rtas: bool,
+    /// A program of its may be given a ray structure: what it records waits for structures built beside the drawing
+    /// (`bridge/metal/rt-lane.h`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) traces: bool,
 }
 
 /// Releases a Metal handle once no recorded or running command buffer may use it.
@@ -978,6 +982,9 @@ impl MetalPipeline {
         let host: Vec<(&hayt_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = super::layout::layout(&host, compute.is_some(), true);
+        // (Asked only where the answer is used: a lean shader's container is read from the disk for it.)
+        let traces = !crate::mac_switches::metal_rt_lane()
+            || stages.iter().zip(&host).any(|((s, _), (h, _))| may_trace(h, s.dxil().as_deref()));
         let stage_samplers = |lay: &Layout, v: Visibility| {
             if prebuild {
                 return 0;
@@ -1043,6 +1050,7 @@ impl MetalPipeline {
                     overlay: Default::default(),
                     heap_ray_queries,
                     heap_only_rtas,
+                    traces,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -1444,8 +1452,19 @@ impl MetalPipeline {
             overlay: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
+            traces,
         }))
     }
+}
+
+/// Whether a stage may be given a ray structure: its container `dxil` asks for ray queries, or `host` binds one of the
+/// structure views' slots (a replacement's `t248` to `t251`, and the positions' views beside them). The container is
+/// [`Shader::dxil`]'s, not `host`'s, which is empty once a lean shader has set it aside (`HAYT_LEAN_SHADERS`, on at
+/// 16 GB). A container that cannot be read counts as one that asks: a ray that does not wait would read a structure
+/// that is still being built.
+fn may_trace(host: &hayt_shader::emit::HostShader, dxil: Option<&[u8]>) -> bool {
+    dxil.and_then(hayt_shader::emit::asks_ray_queries).unwrap_or(true)
+        || host.root_srvs.iter().chain(&host.root_uavs).any(|&slot| crate::shader_replace::is_rtas_slot(slot))
 }
 
 /// Parses a comma-separated list of compute shader hashes for
