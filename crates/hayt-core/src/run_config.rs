@@ -1515,7 +1515,7 @@ pub fn redstone_math_for_host(gpu_family: u32) -> u64 {
 }
 
 /// `HardwarePolicy`: Redstone's two networks may go to the Neural Engine on Apple 9 (M3/M4) and newer. The bridge
-/// still only does so where Setup's test on that very Mac found it right and faster than the graphics chip.
+/// still only does so where Setup's test on that very Mac found it right and in time.
 pub fn redstone_neural_for_host(gpu_family: u32) -> bool {
     gpu_family >= 9
 }

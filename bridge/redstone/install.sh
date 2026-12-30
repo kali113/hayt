@@ -8,7 +8,7 @@
 # Nothing from AMD or generated from it ever enters the git repository.
 # Safe to run again: an up-to-date folder is kept; a stale one is rebuilt from amd/.
 # On M3 and newer (Apple 9+) it then prepares both networks for the Neural Engine at each output size and
-# tests them there. They are only used where they are right and faster than this Mac's graphics chip; after
+# tests them there. They are only used where they are right and done in time; after
 # a macOS update run this again, until then the graphics chip does all of it as before.
 # Needs macOS 15+ (Metal 3.1+; M5 uses Metal 4.1), Xcode Command Line Tools, Python 3.9+.
 set -eu

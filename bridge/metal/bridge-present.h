@@ -672,6 +672,7 @@ static BOOL fg_drawable_fallback(void)
 
 static void mfx_prewarm(void);
 #include "command-errors.h"
+#include "redstone-late.h"
 
 static NTSTATUS present(void *p)
 {
@@ -697,12 +698,15 @@ static NTSTATUS present(void *p)
                        && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+        // Not while the last one is still on its way over the Neural Engine.
+        if (rl_in_turn && !rl_free()) want_fg = 0;
         u64 before_fg = pace_on() ? now_ns() : 0;
         BOOL use_mtl4 = mtl4_cmd_active() && mtl4_fx_enabled()
             && !replay_request(a->frame) && !frame_levels_on();
         HaytFGPresent *job = nil;
         BOOL drop = NO;
-        if (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available())
+        // A picture over the Neural Engine is handed over by the presents' own thread (redstone-late.h), so it needs no presenter beside that.
+        if (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available() && !rl_on())
             job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
@@ -771,6 +775,7 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
+        if (mfx_redstone_enabled) rl_paced(start, a->waited_ns);
         id<MTLTexture> target = job ? job->picture[FG_PRESENT_REAL] : drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;

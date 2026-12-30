@@ -423,15 +423,17 @@ class Folder(unittest.TestCase):
 
     @unittest.skipUnless(CLANG and platform.machine() == 'arm64', 'needs clang++ and an Apple chip')
     def test_what_the_test_refuses(self):
-        """neural.sh sagt nein, wenn die Zahlen falsch sind und wenn in Wahrheit der Prozessor rechnet: Core ML gibt ihm ohne ein Wort, was die Neural Engine nicht kann, und die Zahlen stimmen dann."""
-        faelle = ((3.3, 4.32, 1.8, ''), (3.0, 15.33, 4.4, ''), (24.1, 8, 3, 'the numbers are too far off'), (0.4, 40, 160, 'macOS calculates them on the processor'),
-                  (3, 12, 11, 'macOS calculates them on the processor'), (float('nan'), 5, 2, 'the numbers are too far off'), (3, float('nan'), 1, 'macOS calculates them on the processor'))
-        program = '#include "redstone-neural.h"\n#include <cmath>\nint main() {\n'+''.join('puts(rsneural::refused(%s, %s, %s).c_str());\n' % tuple('NAN' if x != x else repr(float(x)) for x in f[:3]) for f in faelle)+'}'
+        """neural.sh sagt nein, wenn die Zahlen falsch sind wenn es zu lange dauert und wenn in Wahrheit der Prozessor rechnet: Core ML gibt ihm ohne ein Wort, was die Neural Engine nicht kann, und die Zahlen stimmen dann."""
+        spaet = 'both take 20.0 ms for a picture, and even at 15 frames a second there is only time for 19.0'
+        faelle = ((3.3, 4.32, 1.8, 5, ''), (3.0, 15.33, 4.4, 18.9, ''), (24.1, 8, 3, 9, 'the numbers are too far off'), (0.4, 40, 160, 40, 'macOS calculates them on the processor'),
+                  (3, 12, 11, 12, 'macOS calculates them on the processor'), (float('nan'), 5, 2, 5, 'the numbers are too far off'), (3, float('nan'), 1, 5, 'macOS calculates them on the processor'),
+                  (3, 15, 4, 20, spaet))
+        program = '#include "redstone-neural.h"\n#include <cmath>\nint main() {\n'+''.join('puts(rsneural::refused(%s, %s, %s, %s).c_str());\n' % tuple('NAN' if x != x else repr(float(x)) for x in f[:4]) for f in faelle)+'}'
         with tempfile.TemporaryDirectory() as d:
             r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'objective-c++', '-', '-framework', 'CoreML',
                                 '-framework', 'CoreVideo', '-framework', 'IOSurface', '-framework', 'Foundation', '-o', d+'/test'], input=program.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(r.returncode, 0, r.stdout.decode()[:2000])
-            self.assertEqual(subprocess.run([d+'/test'], stdout=subprocess.PIPE).stdout.decode().split('\n')[:-1], [f[3] for f in faelle])
+            self.assertEqual(subprocess.run([d+'/test'], stdout=subprocess.PIPE).stdout.decode().split('\n')[:-1], [f[4] for f in faelle])
 
     @unittest.skipUnless(CLANG and platform.machine() == 'arm64', 'needs clang++ and an Apple chip')
     def test_engine(self):
@@ -463,8 +465,8 @@ int main(int, char **argv)
             r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'c++', '-', '-o', test], input=program.encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(r.returncode, 0, r.stdout.decode()[:2000])
-            for tested, says in (({}, 'Setup has not tested'), ({'ok': False, **here}, 'did not pass'), ({'ok': True, 'chip': here['chip']}, 'another chip or another macOS'),
-                                 ({'ok': True, **here, 'build': '1A1'}, 'another chip or another macOS'), ({'ok': True, **here, 'chip': 'Apple M0'}, 'another chip or another macOS')):
+            for tested, says in (({}, 'Setup has not tested'), ({'ok': True, **here}, 'by an earlier version'), ({'v': 2, 'ok': False, **here}, 'did not pass'), ({'v': 2, 'ok': True, 'chip': here['chip']}, 'another chip or another macOS'),
+                                 ({'v': 2, 'ok': True, **here, 'build': '1A1'}, 'another chip or another macOS'), ({'v': 2, 'ok': True, **here, 'chip': 'Apple M0'}, 'another chip or another macOS')):
                 (folder/'redstone.json').write_text(json.dumps(dict(mark, tested=tested)))
                 said = subprocess.run([test, library, str(folder)], stdout=subprocess.PIPE).stdout.decode().split('|')
                 self.assertEqual((said[0], said[-1]), ('0', '1'))
@@ -477,13 +479,15 @@ class Setup(unittest.TestCase):
     MAC = {'chip': 'Apple M4', 'build': '26A1'}
     ALONE, BESIDE = {'ok': True, 'paced': 6.0}, {'ok': True, 'ms': 14.0, 'neural': {'acts': [1, 0.3, 0.7], 'calls': [3, 2]}}
 
-    def test_only_where_it_is_faster(self):
-        self.assertEqual(setup.neural_urteil(self.ALONE, self.BESIDE), {'ok': True, 'why': '', 'chip_ms': 12.0, 'neural_ms': 6.3})
-        for beside in (dict(self.BESIDE, ms=8.3), dict(self.BESIDE, ms=1.0)):
+    def test_only_where_the_chip_has_less_to_do(self):
+        self.assertEqual(setup.neural_urteil(self.ALONE, self.BESIDE), {'ok': True, 'why': '', 'chip_ms': 12.0, 'neural_ms': 6.0})
+        # Langsamer als die Karte darf sie sein: Das Spiel wartet nicht auf sie.
+        self.assertTrue(setup.neural_urteil(self.ALONE, dict(self.BESIDE, ms=5.0))['ok'])
+        for beside in (dict(self.BESIDE, ms=2.0), dict(self.BESIDE, ms=1.0)):
             said = setup.neural_urteil(self.ALONE, beside)
             self.assertFalse(said['ok'])
-            self.assertIn('on the graphics chip', said['why'])
-        for alone, beside in ((dict(self.ALONE, paced=12), self.BESIDE), ({'ok': False, 'why': 'x'}, self.BESIDE), (self.ALONE, {'ok': False, 'why': 'x'}), ({}, {}), (self.ALONE, {'ok': True}),
+            self.assertIn('less to do', said['why'])
+        for alone, beside in (({'ok': False, 'why': 'x'}, self.BESIDE), (self.ALONE, {'ok': False, 'why': 'x'}), ({}, {}), (self.ALONE, {'ok': True}),
                               ({'ok': True}, self.BESIDE), (self.ALONE, dict(self.BESIDE, ms='14')), (self.ALONE, dict(self.BESIDE, neural={'acts': [1, 2], 'calls': [3, 2]}))):
             said = setup.neural_urteil(alone, beside)
             self.assertTrue(said['ok'] is False and said['why'], (alone, beside))
@@ -502,7 +506,7 @@ class Setup(unittest.TestCase):
             sizes = ['%dx%d' % s for s in layout.DISPLAYS]
             self.assertEqual(self.asked, [(p, s) for s in sizes for p in ('neural.sh', 'smoke.sh')])
             self.assertEqual({s: json.loads((root/'neural'/s/'redstone.json').read_text())['tested']['ok'] for s in sizes}, {s: s != self.slow for s in sizes})
-            self.assertTrue(any('2560x1440: both networks stay on the graphics chip: both networks take' in s for s in said), said)
+            self.assertTrue(any('2560x1440: both networks stay on the graphics chip: the graphics chip would not have less to do' in s for s in said), said)
             self.assertTrue((root/'neural/redstone-engine.dylib').is_file())
             for s in sizes:
                 self.assertEqual(neural.check(root, s)[0], 0)
@@ -531,16 +535,17 @@ class Setup(unittest.TestCase):
             if neural.check(root, size)[0]:
                 neural.make(root, size)
             return done(0, json.dumps(self.ALONE))
-        return done(0, json.dumps(dict(self.BESIDE, ms=5.0 if size == self.slow else 14.0)))
+        return done(0, json.dumps(dict(self.BESIDE, ms=1.5 if size == self.slow else 14.0)))
 
     def test_the_words_agree(self):
         """Was die Proben schreiben, was Setup daraus liest und eintraegt, und was die Bruecke davon liest"""
         self.assertIn('\\"paced\\":%.2f', (HERE/'neural.sh').read_text())
         for word in ('\\"neural\\":{\\"acts\\":[', '\\"calls\\":['):
             self.assertIn(word, (HERE/'smoke.sh').read_text())
-        self.assertIn('tested[@"chip_ms"]', (BRIDGE/'redstone-glue.h').read_text())
+        self.assertIn('tested[@"neural_ms"]', (BRIDGE/'redstone-glue.h').read_text())
         self.assertIn('"/neural/redstone-engine.dylib"', (BRIDGE/'redstone-glue.h').read_text())
-        for word in ('tested[@"ok"]', 'tested[@"chip"]', 'tested[@"build"]'):
+        self.assertIn('enum { TESTED = %d };' % setup.NEURAL_PROBE_V, (BRIDGE/'redstone-neural.h').read_text())
+        for word in ('tested[@"v"]', 'tested[@"ok"]', 'tested[@"chip"]', 'tested[@"build"]'):
             self.assertIn(word, (BRIDGE/'redstone-neural.h').read_text())
 
 

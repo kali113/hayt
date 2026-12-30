@@ -28,6 +28,7 @@ from stuecke import Stueck
 NAME, ORDNER, MARKE = 'AMD Redstone', 'redstone', 'redstone.json'
 WERKZEUG = Path(__file__).resolve().parent
 UMWANDELN, PROBE = WERKZEUG/'convert.py', WERKZEUG/'smoke.sh'
+NEURAL_PROBE_V = 2  # welche Probe das war: dieselbe Zahl steht in redstone-neural.h (TESTED). Eine aeltere zaehlt nicht mehr
 NEURAL, NEURAL_PROBE, NEURAL_BIBLIOTHEK, NEURAL_ORDNER = WERKZEUG/'neural.py', WERKZEUG/'neural.sh', WERKZEUG/'engine.sh', 'neural'
 SDK = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/'      # AMD FidelityFX SDK 2.4.0
 DLL = Stueck("AMD's frame generation file", 'd002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4', 36806928, SDK+'Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll')
@@ -170,14 +171,15 @@ def neural_stand(o, groesse, mac):
     if lauf([sys.executable, '-E', '-s', '-B', NEURAL, '--check', o, groesse], 60).returncode:
         return 'offen'
     probe = lesen(Path(o)/NEURAL_ORDNER/groesse).get('tested')
-    if not isinstance(probe, dict) or not mac['build'] or (probe.get('chip'), probe.get('build')) != (mac['chip'], mac['build']):
+    if not isinstance(probe, dict) or not mac['build'] or (probe.get('v'), probe.get('chip'), probe.get('build')) != (NEURAL_PROBE_V, mac['chip'], mac['build']):
         return 'offen'
     return 'gut' if probe.get('ok') is True else 'nein'
 
 
 def neural_urteil(allein, daneben):
     """Was die beiden Proben ergeben. `allein`: neural.sh, die Netze allein im Takt eines Spiels. `daneben`: smoke.sh --neural, dieselben Bilder auf beiden Wegen.
-    Die Karte wartet in der Bruecke auf die Neural Engine (redstone-lane.h). Es lohnt sich also nur, wenn beide Netze dort weniger Zeit brauchen als auf der Karte."""
+    Das Spiel rechnet waehrenddessen weiter (redstone-late.h). Die Neural Engine muss also nicht schneller sein als die Karte, nur rechtzeitig fertig: ob sie das ist, sagt neural.sh, und in der Bruecke
+    jedes Bild (redstone-turn.h). chip_ms: so lange hat die Karte je Bild dann nichts zu tun."""
     zahl = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1e4 else None
     for probe in (allein, daneben):
         if probe.get('ok') is not True:
@@ -187,9 +189,9 @@ def neural_urteil(allein, daneben):
     ganz, takt = zahl(daneben.get('ms')), zahl(allein.get('paced'))
     if len(akte) != 3 or len(rufe) != 2 or None in (*akte, *rufe, ganz, takt):
         return {'ok': False, 'why': 'its test gave no times'}
-    karte, dort = round(ganz-sum(akte), 3), round(max(sum(rufe), takt)+akte[1], 3)      # der mittlere Akt liegt zwischen den Netzen und zaehlt in der Bruecke mit
-    if karte <= 0 or dort >= karte:
-        return {'ok': False, 'why': 'both networks take %.1f ms there and %.1f ms on the graphics chip' % (dort, max(karte, 0)), 'chip_ms': max(karte, 0), 'neural_ms': dort}
+    karte, dort = round(ganz-sum(akte), 3), round(max(sum(rufe), takt), 3)
+    if karte <= 0:
+        return {'ok': False, 'why': 'the graphics chip would not have less to do', 'chip_ms': 0, 'neural_ms': dort}
     return {'ok': True, 'why': '', 'chip_ms': karte, 'neural_ms': dort}
 
 
@@ -201,7 +203,7 @@ def neural_eine(o, groesse, mac):
         proben.append(antwort(r.stdout) or {'ok': False, 'why': (r.stderr.strip().splitlines() or ['code %d' % r.returncode])[-1][-300:]})
         if proben[-1].get('ok') is not True:
             break
-    ergebnis = dict(neural_urteil(proben[0], proben[-1] if len(proben) > 1 else {'ok': True}), **mac)
+    ergebnis = dict(neural_urteil(proben[0], proben[-1] if len(proben) > 1 else {'ok': True}), v=NEURAL_PROBE_V, **mac)
     if (Path(o)/NEURAL_ORDNER/groesse/MARKE).is_file():
         eintragen(Path(o)/NEURAL_ORDNER/groesse, ergebnis)
     return ergebnis
@@ -230,7 +232,7 @@ def neural(o, sag=print):
             stand = neural_stand(o, groesse, mac)
         probe = lesen(n/groesse).get('tested') or {}
         if stand == 'gut':
-            sag('redstone: %s: both networks on the Neural Engine, %.1f ms instead of %.1f ms on the graphics chip' % (groesse, probe['neural_ms'], probe['chip_ms']))
+            sag('redstone: %s: both networks can go to the Neural Engine: %.1f ms there, and the graphics chip has %.1f ms less to do for a made picture' % (groesse, probe['neural_ms'], probe['chip_ms']))
         else:
             sag('redstone: %s: both networks stay on the graphics chip: %s' % (groesse, probe.get('why') or 'the models could not be made'))
 

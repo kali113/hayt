@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A thread with work that has to be done by a certain time, for the two sides of AMD Redstone's way over the Neural Engine: the thread that leads a picture through (redstone-glue.h) and the
+// A thread with work that has to be done by a certain time, for the two sides of AMD Redstone's way over the Neural Engine: the thread that leads a picture through (redstone-late.h) and the
 // helpers that move the numbers between the models (redstone-moves.h). C and C++. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //
 // Under a title there are more threads than processors. Without a deadline the next step after a model waits until one of them makes room. It is what macOS has for sound as well. How much it helps was
