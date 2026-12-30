@@ -29,6 +29,7 @@ int rs_engine_run(void *me, int which, char *why, size_t n) { snprintf(why, n, "
 C
 cat > "$work/test.mm" <<'MM'
 #include "redstone-net.h"
+#include "redstone-times.h"
 #include "redstone-engine.h"
 static int bad = 0, checked = 0;
 static void is(bool good, const std::string &what) { checked++; if (!good) { bad++; printf("not so: %s\n", what.c_str()); } }
@@ -76,7 +77,7 @@ static std::string shorter(std::string s) { return s.rfind("Redstone ", 0) == 0 
     if (quiet) { if (!broken_check) memset([(Thing *)flags contents], 0, 128); return; }
     tell(rsnet::text("%lux%lux%lu]", (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.depth)); (void)t;
 }
-- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { tell(rsnet::text("grid%lux%lu]", (unsigned long)g.width, (unsigned long)g.height)); (void)t; }
+- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { tell(rsnet::text("grid%lux%lu%s]", (unsigned long)g.width, (unsigned long)g.height, t.width * t.height * t.depth <= 1024 ? "" : " TOO-MANY-AT-ONCE")); }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(Thing *)b indirectBufferOffset:(NSUInteger)at threadsPerThreadgroup:(MTLSize)t { tell(rsnet::text("%s+%lu]", shorter(name(b)).c_str(), (unsigned long)at)); (void)t; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { tell(scope == (MTLBarrierScopeBuffers | MTLBarrierScopeTextures) ? "|" : "half-a-barrier"); }
 - (void)waitForFence:(id)f { tell("wait"); (void)f; }
@@ -114,7 +115,7 @@ static std::string shorter(std::string s) { return s.rfind("Redstone ", 0) == 0 
 - (id)commandBuffer { Commands *c = [Commands new]; Chip *chip = self.device; c.device = chip; c.commandQueue = self; c->quiet = quiet; c->broken_check = chip->broken_check; c->fails = chip->fails; return c; }
 @end
 @implementation Library
-- (id)newFunctionWithName:(NSString *)n { if (![text containsString:[NSString stringWithFormat:@"<%@>", n]]) return nil; Thing *f = [Thing new]; f.label = n; return f; }
+- (id)newFunctionWithName:(NSString *)n { if (![text containsString:[NSString stringWithFormat:@"<%@>", n]] && ![text containsString:[NSString stringWithFormat:@"kernel void %@(", n]]) return nil; Thing *f = [Thing new]; f.label = n; return f; }
 @end
 @implementation Chip
 - (BOOL)supportsFamily:(MTLGPUFamily)f { return f <= 1000 + family; }
@@ -474,6 +475,99 @@ int main(int argc, char **argv)
         } else is(false, why);
         rs_close(net);
 
+        // Pictures at other times than the middle (redstone-times.h): the plan's own steps that move a picture to the middle, told another time, and then ours.
+        {
+            const auto hex = [](float v) { uint32_t u; memcpy(&u, &v, 4); return rsnet::text("%x", u); };
+            const auto numbers = [](float part, uint32_t back) { NSMutableString *s = [NSMutableString new]; uint32_t v[16] = { 0, 0, 0, 0, 0, back, 0, 0, 0, 0, 1 }; memcpy(v + 4, &part, 4);
+                for (size_t i = 0; i < sizeof v; i++) [s appendFormat:@"%02x", ((const uint8_t *)v)[i]]; return s; };
+            NSString *const one = @R"({"at":"392 clear","source":"picture","kernel":"clear","groups":[80,45,1],"threads":[8,8,1],"bind":[["texture",0,"PLACE"]]},
+                {"at":"392","source":"picture","kernel":"move","groups":[80,45,1],"threads":[8,8,1],"bind":[["const",0,"NUMBERS"],["texture",0,"FROM"],["texture",1,"DEEP"],["sampler",0,"nearest"],["texture",2,"PLACE"]]},)";
+            // For M1 and M2 it goes through a buffer, and one more step takes it out of there.
+            NSString *const four = @R"({"at":"392 clear","source":"picture","kernel":"clear32","groups":[80,45,1],"threads":[8,8,1],"bind":[["buffer",1,"lists"]]},
+                {"at":"392 near","source":"picture","kernel":"near32","groups":[80,45,1],"threads":[8,8,1],"bind":[["const",0,"NUMBERS"],["texture",0,"FROM"],["texture",1,"DEEP"],["buffer",1,"lists"]]},
+                {"at":"392 motion","source":"picture","kernel":"motion32","groups":[80,45,1],"threads":[8,8,1],"bind":[["const",0,"NUMBERS"],["texture",0,"FROM"],["texture",1,"DEEP"],["buffer",1,"lists"]]},
+                {"at":"392 out","source":"picture","kernel":"out32","groups":[80,45,1],"threads":[8,8,1],"bind":[["buffer",1,"lists"],["texture",0,"PLACE"]]},)";
+            const auto moves = [](NSString *form, NSString *place, NSString *with, NSString *from) { return instead(instead(instead(instead(form, @"PLACE", place), @"NUMBERS", with), @"FROM", from), @"DEEP", [from isEqual:@"motion_back"] ? @"depth_before" : @"depth_now"); };
+            const auto all_moves = [&](NSString *form) { return [@[ moves(form, @"splat_now", @"splat_full", @"motion_now"), moves(form, @"splat_before", @"splat_back", @"motion_back"), moves(form, @"splat_now", @"splat_half", @"motion_now") ] componentsJoinedByString:@""]; };
+            NSString *const third = @" {\"at\":\"3\",\"source\":";
+            NSString *const wide = instead(instead(instead(SIZED, @"STEPS1", instead(steps(@"deep"), third, [all_moves(one) stringByAppendingString:third])), @"STEPS2", instead(steps(@"net"), third, [all_moves(one) stringByAppendingString:third])),
+                                           @"STEPS3", instead(steps(@"net"), third, [all_moves(four) stringByAppendingString:third]));
+            NSString *const pictures = @R"("splat":{"format":"RG32Uint","size":[64,36],"atomic":true},"motion_back":{"format":"RG16Float","size":[64,36]},"depth_now":{"format":"R32Float","size":[64,36]},"depth_before":{"format":"R32Float","size":[64,36]},"flow_before":{"format":"RG16Float","size":[240,135]},"flow_now":{"format":"RG16Float","size":[240,135]},
+                "splat_before":{"format":"RG32Uint","size":[640,360],"atomic":true},"splat_now":{"format":"RG32Uint","size":[640,360],"atomic":true}})";
+            NSString *const sizes = [NSString stringWithFormat:@"\"sizes\":\"0100000002000000\",\"splat_full\":\"%@\",\"splat_back\":\"%@\",\"splat_half\":\"%@\"", numbers(1, 0), numbers(0.5f, 1), numbers(0.5f, 0)];
+            NSString *const wanted = instead(instead(instead(instead(wide, @"\"swap\":[[\"motion_now\",\"motion_before\"]]", @"\"swap\":[[\"motion_now\",\"motion_before\"],[\"depth_now\",\"depth_before\"]]"), @"\"splat\":{\"format\":\"RG32Uint\",\"size\":[64,36],\"atomic\":true}}", pictures), @"\"sizes\":\"0100000002000000\"", sizes), @"\"scratch\":1024", @"\"scratch\":3151512");
+            const auto folder_of = [&](NSString *display) {
+                make_folder(instead(instead(PLAN, @"SIZED", display), @"LARGER", instead(instead(display, @"[640,360]", @"[853,480]"), @"\"scratch\":3151512", @"\"scratch\":4167384")));
+                put(@"picture.metal", words(@"<dilate> <dilate_jitter> <carry> <blend> <own_begin> <own_narrow> <own_end> <clear> <move> <clear32> <near32> <motion32> <out32>")); finish();
+            };
+            std::string wrong;
+            net = open(c); is(net && !rsnet::times_open(net, wrong) && wrong == "the plan names its pictures otherwise", "a plan without what it needs: " + wrong); rs_close(net);
+            const struct { NSString *from, *to; const char *says; } odd[] = {
+                { @"\"scratch\":3151512", @"\"scratch\":3151511", "keeps its shares elsewhere" }, { @"[640,360]", @"[640,361]", "moves pictures otherwise" }, { numbers(0.5f, 0), numbers(0.25f, 0), "does not move a picture to the middle" },
+                { @"[\"const\",0,\"splat_half\"]", @"[\"const\",0,\"splat_full\"]", "no steps that move a picture" }, { @"[\"texture\",2,\"splat_before\"]", @"[\"texture\",2,\"splat\"]", "moves a picture elsewhere" },
+                { @"\"kernel\":\"clear\",\"groups\":[80,45,1],\"threads\":[8,8,1],\"bind\":[[\"texture\",0,\"splat_before\"]]", @"\"kernel\":\"clear\",\"groups\":[80,45,1],\"threads\":[8,8,1],\"bind\":[[\"texture\",0,\"splat\"]]", "does not empty the place" },
+                { @"[\"const\",0,\"splat_half\"],", @"[\"const\",0,\"splat_half\"],[\"const\",5,\"sizes\"],", "by more numbers" } };
+            for (const auto &o : odd) {
+                is(![instead(wanted, o.from, o.to) isEqual:wanted], std::string("the test changes the plan: ") + o.says);
+                folder_of(instead(wanted, o.from, o.to)); net = open(c); wrong.clear();
+                is(net && !rsnet::times_open(net, wrong) && wrong.find(o.says) != std::string::npos, std::string("a plan that does it otherwise: ") + o.says + ", but: " + wrong + why); rs_close(net);
+            }
+            folder_of(wanted);
+            Thing *const other = texture(c, MTLPixelFormatBGRA8Unorm, 1920, 1080, @"other");
+            const struct { const char *way; RSSize size; MTLPixelFormat format; const char *macros; } cases[] = { { "simd", USUAL, MTLPixelFormatBGRA8Unorm, "RS_H=1080 RS_W=1920" }, { "simd32", USUAL, MTLPixelFormatBGRA8Unorm, "RS_H=1080 RS_W=1920" },
+                { "m5", USUAL, MTLPixelFormatRGBA16Float, "RS_H=1080 RS_PQ=1 RS_W=1920" }, { "simd", { 2560, 1440, 1280, 720 }, MTLPixelFormatBGRA8Unorm, "RS_H=1440 RS_W=2560" } };
+            for (const auto &one_case : cases) {
+                const char *const way = one_case.way;
+                const unsigned w = one_case.size.shown_w, h = one_case.size.shown_h;
+                const float unit = h / 1080.0f;
+                const std::string what_for = rsnet::text("%s %ux%u: ", way, w, h);
+                Chip *const c = chip(strcmp(way, "m5") ? 9 : 10);
+                Thing *d = texture(c, MTLPixelFormatR32Float, 1280, 720, @"d"), *m = texture(c, MTLPixelFormatRG16Float, 1280, 720, @"m"), *camera = [c newBufferWithLength:208 options:MTLResourceStorageModeShared], *fence = [Thing new];
+                camera.label = @"cam"; fence.device = c;
+                Thing *a = texture(c, one_case.format, w, h, @"A"), *b = texture(c, one_case.format, w, h, @"B"), *out = texture(c, one_case.format, w, h, @"out"), *other = texture(c, one_case.format, w, h, @"other"),
+                      *less = texture(c, one_case.format, 1280, 720, @"less");
+                in = {}; f = rs_frame(); queue = [Queue new]; queue.device = c;
+                in.depth = (id<MTLTexture>)d; in.motion = (id<MTLTexture>)m; in.output = (id<MTLTexture>)out; in.camera = (id<MTLBuffer>)camera; in.fence = (id<MTLFence>)fence;
+                net = open(c, way, one_case.size, one_case.format); is(net, what_for + why); if (!net) break;
+                [c->macros removeAllObjects];
+                const std::shared_ptr<rsnet::Times> times = rsnet::times_open(net, wrong);
+                is(times && [c->macros containsObject:@(one_case.macros)], what_for + "the step is made for this size and format: " + wrong);
+                if (!times) { rs_close(net); break; }
+                for (int side = 0; side < 2; side++) is(times->moved[side].usage & MTLTextureUsageShaderAtomic, what_for + "a moved picture is written like the plan's own, by atomics");
+                const auto at = [&](float t, Thing *to, bool want, const char *what, Thing *middle) { told.clear(); Commands *cb = [queue commandBuffer]; const char *no = ""; const bool got = rsnet::times_put(net, *times, (id<MTLCommandBuffer>)cb, t, (id<MTLTexture>)a,
+                    (id<MTLTexture>)b, (id<MTLTexture>)middle, (id<MTLTexture>)to, (id<MTLFence>)fence, no); is(got == want && (got || (told.empty() && no[0])), what_for + rsnet::text("%s: %d (%s)", what, got, no)); };
+                in.color_before = nil; in.color = (id<MTLTexture>)a; at(0.25f, other, false, "before there is any picture", out);
+                go(0, "the first picture"); at(0.25f, other, false, "and with one alone there is none between", out);
+                in.color_before = (id<MTLTexture>)a; in.color = (id<MTLTexture>)b; go(1, "the second one");
+                const bool turned = has("t1=motion_before");                                                    // where this picture's motion and depth went
+                const std::string its = turned ? "t0=motion_before t1=depth_before" : "t0=motion_now t1=depth_now", last = turned ? "t0=motion_back t1=depth_now" : "t0=motion_back t1=depth_before";
+                const auto moved = [&](float t) {
+                    const std::string part[2] = { hex(t) + ",1", hex(1 - t) + ",0" }, from[2] = { last, its }, place[2] = { "before, at another time", "now, at another time" };
+                    std::string s;
+                    for (int side = 0; side < 2; side++) {
+                        const std::string n = " n0=0,0,0,0," + part[side] + " " + from[side];
+                        s += (side ? " " : "") + (strcmp(way, "simd32") ? "[clear t0=" + place[side] + " 80x45x1] [move" + n + " s0=nearest t2=" + place[side] + " 80x45x1]" :
+                            "[clear32 b1=lists+0 80x45x1] [near32" + n + " b1=lists+0 80x45x1] [motion32" + n + " b1=lists+0 80x45x1] [out32 b1=lists+0 t0=" + place[side] + " 80x45x1]");
+                    }
+                    return s;
+                };
+                const auto numbers_of = [&](float t) { return " n0=" + hex(t) + "," + hex(1.5f * unit) + "," + hex(0.65f) + "," + hex(unit) + rsnet::text(" grid%ux%u] signal end", w, h); };
+                for (const float t : { 0.25f, 0.75f }) {
+                    at(t, other, true, "with the picture in the middle", out);
+                    is(all() == rsnet::text("begin wait [rb_shares b0=scratch+0 t0=shares grid%ux%u] ", (w + 15) / 16 * 4, (h + 15) / 16 * 4) + moved(t) + " [rb_between t0=A t1=B t2=flow_before t3=flow_now t4=splat_before t5=splat_now t6=out t7=shares "
+                        "t8=before, at another time t9=now, at another time t10=other" + numbers_of(t), what_for + "all of it, in this order: " + all());
+                }
+                for (const float t : { 0.0f, 1.0f, -1.0f, NAN, INFINITY }) at(t, other, false, "no time between two pictures", out);
+                at(0.25f, other, false, "without the picture in the middle", nil);
+                at(0.25f, out, false, "into the picture in the middle", out); at(0.25f, a, false, "into a real one", out); at(0.25f, b, false, "into the other real one", out); at(0.25f, less, false, "into a smaller one", out); at(0.25f, other, false, "out of a smaller one", less);
+                { told.clear(); Commands *cb = [queue commandBuffer]; cb.status = MTLCommandBufferStatusCommitted; const char *no = "";
+                  is(!rsnet::times_put(net, *times, (id<MTLCommandBuffer>)cb, 0.25f, (id<MTLTexture>)a, (id<MTLTexture>)b, (id<MTLTexture>)out, (id<MTLTexture>)other, nil, no) && told.empty(), "a command buffer that is on its way"); }
+                f.reset = 1; go(0, "a cut"); at(0.25f, other, false, "nothing lies between two scenes", out);
+                f.reset = 0; go(1, "the picture behind it"); at(0.25f, other, true, "has one between again", out);
+                rs_close(net);
+            }
+        }
+
         // The camera's numbers: there and back again is nothing, and a step sideways moves what is near.
         RSFrame x = rs_frame(), y = rs_frame();
         const float turn = 0.1f; y.right[0] = cosf(turn); y.right[2] = -sinf(turn); y.forward[0] = sinf(turn); y.forward[2] = cosf(turn); y.position[0] = 0.5f;
@@ -516,3 +610,11 @@ MM
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O1 -dynamiclib "$work/engine.c" -o "$work/redstone-engine.dylib"
 mkdir "$work/folder"
 "$work/test" "$work/folder" "$work/redstone-engine.dylib" 2> "$work/said" || { head -40 "$work/said"; exit 1; }
+# The stand-ins do not compile anything: our own texts for more than one picture between two are done here, the first one for a picture of each kind.
+if xcrun -sdk macosx -f metal > /dev/null 2>&1; then
+    sed -n '/R"METAL(/,/)METAL"/p' "$here/redstone-times.h" | sed '1d;$d' > "$work/times.metal"
+    [ "$(grep -c '^kernel void rb_' "$work/times.metal")" = 2 ] || { echo "not so: the text of redstone-times.h"; exit 1; }
+    for more in "" -DRS_PQ=1; do
+        xcrun -sdk macosx metal -Wall -Werror -fmetal-math-mode=relaxed -DRS_W=1920 -DRS_H=1080 $more -c -o "$work/times.air" "$work/times.metal" || exit 1
+    done
+fi

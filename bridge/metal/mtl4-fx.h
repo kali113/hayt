@@ -14,6 +14,7 @@
 #if HAYT_HAVE_MTL4FX
 
 #include "fg-on-step-show.h"
+#include "redstone-row.h"
 
 #ifndef GT_MFX_TEMPORAL
 #define GT_MFX_TEMPORAL 0x4F7000ull
@@ -94,6 +95,37 @@ static void present_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void 
     });
 }
 
+// The same for pictures that are drawn to the deferred presenter's textures while others are on their way over the Neural Engine (redstone-late.h): from then on all of them are handed to the display queue
+// in turn. A line of its own, for the presenter stands in the other one until the window has something to draw to.
+static void compose_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void (^give)(void)) API_AVAILABLE(macos(12.0))
+{
+    static dispatch_queue_t line;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        line = dispatch_queue_create("hayt.compose", dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    });
+    dispatch_async(line, ^{
+        @autoreleasepool {
+            if (ev) [ev waitUntilSignaledValue:value timeoutMS:(u64)limit_s * 1000ull];
+            give();
+        }
+    });
+}
+
+// Ahead of a present and of submit_lock: `own` says that it goes to the deferred presenter's textures. Where that changes, all that is in one of the two lines goes first, or a picture could overtake one.
+static void mtl4_presents_change(BOOL own)
+{
+    static BOOL was;
+    if (was == own) return;
+    was = own;
+    if (!rl_in_turn) return;
+    dispatch_semaphore_t through = dispatch_semaphore_create(0);
+    if (own) present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(through); });
+    else compose_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(through); });
+    dispatch_semaphore_wait(through, dispatch_time(DISPATCH_TIME_NOW, FG_PRESENTER_STALL_MS * NSEC_PER_MSEC));
+}
+
 static BOOL mtl4_fg_present_available(void)
 {
     // The existing deferred-submit option can have not-yet-enqueued display work.
@@ -109,6 +141,14 @@ static BOOL mtl4_fg_thirds_now(void)
 {
     if (!mtl4_fg_present_available() || !fg_settle_third_pso || fg_settle_mode() != 1) return NO;
     return fg_present_thirds_room(fg_settled_last, fg_ema_dt);
+}
+
+// HAYT_REDSTONE_FG_FACTOR=3 or 4: how many pictures AMD Redstone makes ahead of this frame, 0: one, the ordinary way.
+static unsigned mtl4_fg_row_now(void)
+{
+    if (redstone_pictures() < 3 || rs_row_broken || !mtl4_fx_is_ready || !mfx_fg_mtl4_ok || present_when_done()) return 0;
+    const int made = fg_present_row_room(redstone_pictures() - 1, rs_row_able, fg_ema_dt);
+    return made > 1 ? (unsigned)made : 0;
 }
 
 static id<MTLTexture> fg_later_out; // the second made picture, under submit_lock
@@ -1048,7 +1088,9 @@ static BOOL present_mtl4_body_impl(
     int disp_ip_slot = -1;
     id<MTLTexture> disp_cur_c = nil;
     id<MTLTexture> disp_out_c = nil;
-    id<MTLTexture> disp_later = nil; // the second made picture
+    id<MTLTexture> disp_more[FG_ROW_MOST - 1] = { nil }; // the made pictures behind the first one
+    unsigned disp_more_n = 0;
+    BOOL disp_row_able = NO;
     id<MTLTexture> disp_prev_c = nil;
     id<MTLTexture> disp_depth_tex = nil;
     id<MTLTexture> disp_motion_tex = nil;
@@ -1114,6 +1156,7 @@ static BOOL present_mtl4_body_impl(
                     && fg_prev_fmt == (u64)src.pixelFormat;
                 int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
                 if (atomic_exchange(&rl_anew, 0)) rs_need_history_reset = 1;
+                const BOOL rs_many = redstone_pictures() > 2 && !rs_row_broken && redstone_times_ready(rs_net_fmt, out_w, out_h) > 0;
                 int rs_reset = fg_need_reset || fg_snap_reset || rs_layer_flip || rs_need_history_reset;
                 if (!rs_prev_ok || !made_target) {
                     // Not where the picture on its way over the Neural Engine still reads: then the next one begins the history.
@@ -1227,6 +1270,8 @@ static BOOL present_mtl4_body_impl(
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
                             ? rs_depth[!rs_turn] : nil;
                         int made = 0;
+                        unsigned rs_n = 1; // so many pictures are made
+                        id<MTLTexture> rs_more[RL_MORE] = { nil };
                         int rs_show_real = (!rs_layered && !rs_learnt_ready);
                         if (rs_show_real) {
                             // Learnt HUD is not ready yet: show the real picture, never a moved HUD.
@@ -1249,9 +1294,12 @@ static BOOL present_mtl4_body_impl(
                                                          1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
                             char make_why[256] = "";
                             // The Neural Engine calculates both networks and the title goes on meanwhile, or all of it is the graphics chip's.
-                            struct rl_place *place = job ? NULL : rl_takes();
+                            rl_own = job != nil;
+                            struct rl_place *place = job && !job->row ? NULL : rl_takes();
                             const int late_which[3] = { RL_WHOLE, RL_COVER, RL_OVERLAY };
                             __unsafe_unretained id<MTLTexture> late_of[3] = { rs_layered ? src : nil, rs_layered ? fg_scene_cover : nil, overlay_plane };
+                            const BOOL rs_marks = rs_many && job && job->row && rs_layered && !a->pq
+                                && rs_marks_find(rcb, rs_hud.fence, src, rs_cur, rs_motion, frame_id, rs_reset);
                             made = -1;
                             if (place && mfx_ensure_private_tex(&place->made, &place->w, &place->h, &place->format, &place->usage, out_w, out_h, src.pixelFormat,
                                                                 rs_col_u | MTLTextureUsageRenderTarget, rs_retain)
@@ -1269,7 +1317,26 @@ static BOOL present_mtl4_body_impl(
                                 made_target = nil;
                             } else {
                                 rs_need_history_reset = 0;
-                                if (ahead) {
+                                if (made > 0 && rs_many && job && job->row
+                                    && rs_row_targets(ahead ? place : NULL, job->row - 1, out_w, out_h, src.pixelFormat, rs_net_fmt, rs_col_u, rs_retain, rs_more)) {
+                                    if (ahead) rs_dst = place->made;
+                                    id<MTLTexture> const rs_all[FG_ROW_MOST] = { rs_dst, rs_more[0], rs_more[1] };
+                                    id<MTLCommandBuffer> const rs_into = ahead ? ahead->acts[1] : rcb;
+                                    id<MTLFence> const rs_behind = ahead ? ahead->fence : rs_hud.fence;
+                                    id<MTLTexture> const rs_whole = !ahead ? src : rs_layered ? place->copy[RL_WHOLE] : rs_cur;
+                                    id<MTLTexture> const rs_cover = ahead ? place->copy[RL_COVER] : fg_scene_cover;
+                                    rs_n = rs_row_put(rs_into, rs_behind, ahead ? ahead->way : NULL, job->row, rs_wprev, rs_wcur, rs_net_out, rs_all,
+                                                      ^(id<MTLTexture> from, id<MTLTexture> into, float t) {
+                                        if (rs_marks) rs_marks_put(rs_into, rs_behind, from, rs_whole, rs_cur, rs_cover, into, t);
+                                        else if (rs_layered) rs_hud_encode_put_layer(&rs_hud, rs_into, rs_behind, from, rs_whole, rs_cur, rs_cover, into, a->pq != 0);
+                                        else rs_hud_encode_put_learnt(&rs_hud, rs_into, rs_behind, from, rs_whole, into);
+                                    });
+                                    if (ahead) {
+                                        ahead->more = (int)rs_n - 1;
+                                        present_src = rs_whole;
+                                        if (overlay_plane) overlay_plane = place->copy[RL_OVERLAY];
+                                    }
+                                } else if (ahead) {
                                     // The HUD goes on top behind the third act, from what the title does not draw to meanwhile.
                                     rs_dst = place->made;
                                     if (rs_layered)
@@ -1307,6 +1374,9 @@ static BOOL present_mtl4_body_impl(
                                 disp_ip_slot = ip_slot;
                                 disp_cur_c = rs_cur;
                                 disp_out_c = rs_dst;
+                                disp_more_n = rs_n - 1;
+                                for (unsigned i = 0; i < disp_more_n; i++) disp_more[i] = rs_more[i];
+                                disp_row_able = rs_many && !rs_show_real;
                                 disp_prev_c = rs_prev;
                                 disp_depth_tex = r_depth;
                                 disp_motion_tex = rs_motion;
@@ -1323,7 +1393,7 @@ static BOOL present_mtl4_body_impl(
                                 disp_bail_hold = bail_hold;
                                 fg_paced_real = bail_hold ? 0 : 1;
                                 fg_pace_dt = bail_hold ? 0.0 : half_dt;
-                                ++fg_interp_count;
+                                fg_interp_count += rs_n;
                                 static dispatch_once_t rs_active_once;
                                 dispatch_once(&rs_active_once, ^{
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s, hud=%s%s)\n",
@@ -1487,7 +1557,7 @@ static BOOL present_mtl4_body_impl(
                         id<MTLTexture> out_c = mfx_ensure_private_tex(
                             &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                             out_w, out_h, src.pixelFormat, out_u, fg_retain);
-                        id<MTLTexture> later_c = job && job->thirds && project && fg_settle_now()
+                        id<MTLTexture> later_c = job && job->row && project && fg_settle_now()
                             ? mfx_ensure_private_tex(&fg_later_out, &fg_later_w, &fg_later_h, &fg_later_fmt, &fg_later_usage,
                                                      out_w, out_h, src.pixelFormat, out_u, fg_retain) : nil;
                         int fg_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -1808,8 +1878,9 @@ static BOOL present_mtl4_body_impl(
                             disp_ip_slot = ip_slot;
                             disp_cur_c = cur_c;
                             disp_out_c = out_c;
-                            disp_later = projected && settle && !reset_fg ? later_c : nil;
-                            if (disp_later) {
+                            if (projected && settle && !reset_fg && later_c) {
+                                disp_more[0] = later_c;
+                                disp_more_n = 1;
                                 static dispatch_once_t m4_thirds_notice;
                                 dispatch_once(&m4_thirds_notice, ^{
                                     fprintf(stderr, "hayt_metal: FG factor 3 active (mtl4, %lux%lu to %lux%lu)\n",
@@ -1861,6 +1932,7 @@ static BOOL present_mtl4_body_impl(
 
     if (mfx_fg_enabled && !fg_disp_ready) fg_made_note(FG_MADE_NONE);
     fg_settled_last = disp_settled;
+    rs_row_able = disp_row_able;
 
     if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
         int seed_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -1929,7 +2001,7 @@ static BOOL present_mtl4_body_impl(
     hg_tell(q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
     // So are they from the first picture on that went over the Neural Engine: a made one waits there until it is done, and the title's own behind it.
-    const int in_turn = !job && (present_when_done() || rl_in_turn);
+    const int in_turn = rl_in_turn || (!job && present_when_done());
     const u64 fg_wait_val = (fg_async_committed && mtl4_fg_done_val > 0 && mtl4_fg_ev) ? mtl4_fg_done_val : 0;
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^drop_made)(void) = nil; // in its place, when it is late
@@ -1943,15 +2015,18 @@ static BOOL present_mtl4_body_impl(
         ? visual_shot_next_path() : nil;
     BOOL made_submitted = fg_disp_ready && made_target;
     unsigned made_count = 0;
-    if (made_submitted) for (unsigned made_i = 0; made_i < (disp_later ? 2u : 1u); made_i++) {
-        const unsigned made_image = made_i ? FG_PRESENT_LATER : FG_PRESENT_MADE;
+    if (made_submitted) for (unsigned made_i = 0; made_i < 1 + disp_more_n; made_i++) {
+        const unsigned made_image = fg_present_order[made_i];
         if (made_i) {
-            // (disp_later is only there with a job that has room for it)
+            // (there are only more of them with a job that has room for each)
             int later_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
-            if (!mtl4_wait_sem(mtl4_pres_sem[later_slot], "present_fg_disp")) break;
+            if (!mtl4_wait_sem(mtl4_pres_sem[later_slot], "present_fg_disp")) {
+                for (; made_i < 1 + disp_more_n; made_i++) rl_drawn(ahead);
+                break;
+            }
             disp_ip_slot = later_slot;
-            disp_out_c = disp_later;
-            made_target = job->picture[FG_PRESENT_LATER];
+            disp_out_c = disp_more[made_i - 1];
+            made_target = job->picture[made_image];
         }
         id<MTL4CommandAllocator> ialloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[disp_ip_slot];
         id<MTL4CommandBuffer> cb_i4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[disp_ip_slot];
@@ -1978,6 +2053,7 @@ static BOOL present_mtl4_body_impl(
             residency_commit_dirty(NULL);
             id<MTL4ComputeCommandEncoder> sbc = [cb_i4 computeCommandEncoder];
             if (mtl4_disp_fence_armed) [sbc waitForFence:mtl4_disp_fence beforeEncoderStages:MTLStageBlit];
+            if (ahead && made_i) [sbc waitForFence:ifence beforeEncoderStages:MTLStageBlit]; // the one before it has the same two textures
             [sbc copyFromTexture:disp_out_c toTexture:fx4_in];
             [sbc updateFence:ifence afterEncoderStages:MTLStageBlit];
             [sbc endEncoding];
@@ -2155,7 +2231,16 @@ static BOOL present_mtl4_body_impl(
         al_sends(frame_id, 0);
         if (job) {
             dispatch_group_enter(job->users);
-            hg_hand(dq4, cb_i4, iopts);
+            if (!in_turn) hg_hand(dq4, cb_i4, iopts);
+            else {
+                void (^const others)(id<MTL4CommandQueue>) = show_made;
+                show_made = ^(id<MTL4CommandQueue> to) {
+                    if (others) others(to);
+                    interp_commit_ns = now_ns();
+                    idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+                    hg_hand(to, cb_i4, iopts);
+                };
+            }
         } else {
             if (before_fg) pace_display(drawable_interp, frame_id, 1);
             id<CAMetalDrawable> made = drawable_interp;
@@ -2173,10 +2258,13 @@ static BOOL present_mtl4_body_impl(
         if (ahead) {
             // Written down and never handed over: what it holds is free at once.
             NSMutableArray *unres = disp_i_unres;
+            void (^const others)(void) = drop_made;
             drop_made = ^{
+                if (others) others();
                 for (id<MTLAllocation> al in unres) unresident(al);
                 al_part_over(al_i, 0, 0, 0);
                 al_pair_over('k', frame_id, 0, 0, 0);
+                if (job) fg_present_composed(job, made_image, NO);
                 rl_drawn(ahead);
                 dispatch_semaphore_signal(isem);
             };
@@ -2188,15 +2276,19 @@ static BOOL present_mtl4_body_impl(
 
     // Stage 3b: compose the rendered picture on the display queue.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+    void (^const turn)(void (^)(void)) = ^(void (^give)(void)) {
+        if (job) compose_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), give);
+        else present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), give);
+    };
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
-        if (job && made_submitted) {
+        if (job && made_submitted && !in_turn) {
             u64 disp_done = atomic_fetch_add_explicit(&mtl4_disp_val, 1, memory_order_acq_rel) + 1;
             mtl4_disp_done_val = disp_done;
             hg_tell(dq4, mtl4_disp_ev, disp_done);
         }
         rl_drawn(ahead); // the title's own is not drawn
         if (show_made)
-            present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
+            turn(^{
                 if (ahead && !rl_settled(ahead)) { drop_made(); return; }
                 pthread_mutex_lock(&mtl4_disp_commit_lock);
                 id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
@@ -2369,46 +2461,47 @@ static BOOL present_mtl4_body_impl(
     mtl4_disp_done_val = ahead ? 0 : disp_done;
     __block double real_hold = fg_paced_real ? fg_pace_dt : 0; // behind the made one
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
-        hg_picture(to, drawable);
+        if (!job) hg_picture(to, drawable);
         hg_hand(to, cb_r4, ropts);
-        hg_show(to, drawable, real_hold, 0, mtl4_disp_ev, disp_done);
+        // This event protects FG inputs consumed by composition on the display queue.
+        // Output slot reuse is separately protected through the last copy.
+        if (job) hg_tell(to, mtl4_disp_ev, disp_done);
+        else hg_show(to, drawable, real_hold, 0, mtl4_disp_ev, disp_done);
         mtl4_capture_scope_frame_boundary();
     };
     if (drawable) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
     if (drawable_interp) [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
+    void (^const show_in_turn)(void) = ^{
+        const BOOL late = ahead && !rl_settled(ahead);
+        if (late) {
+            if (drop_made) drop_made();
+            real_hold = 0; // there is nothing ahead of it, and it has waited already
+        }
+        // The queue as it is now: a fault may have replaced it since.
+        pthread_mutex_lock(&mtl4_disp_commit_lock);
+        id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
+        rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+        real_commit_ns = now_ns();
+        hg_wait(to, mtl4_xev, handoff_val);
+        if (fg_wait_val > 0 && mtl4_fg_ev) hg_wait(to, mtl4_fg_ev, fg_wait_val);
+        if (show_made && !late) show_made(to);
+        show(to);
+        pthread_mutex_unlock(&mtl4_disp_commit_lock);
+    };
     if (job) {
         dispatch_group_enter(job->users);
-        hg_hand(dq4, cb_r4, ropts);
-        // This event protects FG inputs consumed by composition on dq4.
-        // Output slot reuse is separately protected through the last copy.
-        hg_tell(dq4, mtl4_disp_ev, disp_done);
-        mtl4_capture_scope_frame_boundary();
+        if (in_turn) turn(show_in_turn);
+        else show(dq4);
         dispatch_group_enter(job->users);
         double hold = fg_paced_real ? fg_pace_dt : 0;
         double each = fg_ema_dt;
-        BOOL thirds = job->thirds, fresh = disp_reset_fg;
+        BOOL row = job->row != 0, fresh = disp_reset_fg;
         present_in_turn(nil, 0, 0, ^{
-            if (thirds) fg_present_thirds(job, made_count, each, fresh);
+            if (row) fg_present_thirds(job, made_count, each, fresh);
             else fg_present_pair(job, made_submitted, hold);
         });
     } else if (in_turn) {
-        present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
-            const BOOL late = ahead && !rl_settled(ahead);
-            if (late) {
-                drop_made();
-                real_hold = 0; // there is nothing ahead of it, and it has waited already
-            }
-            // The queue as it is now: a fault may have replaced it since.
-            pthread_mutex_lock(&mtl4_disp_commit_lock);
-            id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
-            rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
-            real_commit_ns = now_ns();
-            hg_wait(to, mtl4_xev, handoff_val);
-            if (fg_wait_val > 0 && mtl4_fg_ev) hg_wait(to, mtl4_fg_ev, fg_wait_val);
-            if (show_made && !late) show_made(to);
-            show(to);
-            pthread_mutex_unlock(&mtl4_disp_commit_lock);
-        });
+        turn(show_in_turn);
     } else {
         show(dq4);
     }
@@ -2439,6 +2532,8 @@ static BOOL present_mtl4_body(
 static int mtl4_fx_enabled(void) { return 0; }
 static BOOL mtl4_fg_present_available(void) { return NO; }
 static BOOL mtl4_fg_thirds_now(void) { return NO; }
+static unsigned mtl4_fg_row_now(void) { return 0; }
+static void mtl4_presents_change(BOOL own) { (void)own; }
 static BOOL fg_risk_wanted(void) { return YES; }
 static void mtl4_fx_init(void) {}
 static void mtl4_fg_project_release(void) {}

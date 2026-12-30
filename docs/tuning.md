@@ -411,6 +411,7 @@ If memory is tight or textures turn to coloured noise:
 | `HAYT_FSR4_KERNELS` | (empty) | On M3 and M4 (Apple family 9) FSR 4 runs Hayt's version of the port's simdgroup kernels: the same output byte for byte in less GPU time (`full` 5.89 to 5.05 ms, measured on an M4 Pro with 16 GPU cores only). `port` runs the port's own; `hayt` runs these on M1 and M2 (families 7 and 8) too, where they are not measured. M5 uses neither |
 | `HAYT_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
 | `HAYT_METALFX_FG_FACTOR` | `3` on Apple families 9 and 10, `2` on other GPUs | `3` makes two frames between every two rendered ones where the display has three refreshes for each rendered frame: 90 shown from 30 rendered. `2` makes one. See [Two generated frames](#two-generated-frames-x3) |
+| `HAYT_REDSTONE_FG_FACTOR` | `2` | With `HAYT_METALFX_FG=redstone`: `3` or `4` shows up to so many frames for each rendered one, where the display has a refresh for each of them. `2` makes one between every two. See [AMD Redstone x3 and x4](#amd-redstone-x3-and-x4) |
 | `HAYT_METALFX_FG_SPACING` | `1` on Apple family 10 (M5), `auto` on other GPUs | Targets half the smoothed render interval, with feedback from actual drawable presentation times. Requests stay within 4–35 ms. `auto` (or `2`) enables closed-loop 50/50 spacing at all framerates on VRR or high-refresh (>=115 Hz) displays while leaving fixed 60 Hz displays on stock pacing (keeping the deferred presenter active). `1` forces spacing on for Apple 10 or fixed-refresh low-FPS runs (starts at 46 ms per rendered frame and stops below 42 ms). `0` goes back to the fixed 0.35× delay. |
 | `HAYT_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
 | `HAYT_METALFX_FG_SCENE` | on with `HAYT_METALFX_FG_SETTLE=1` and HDR10 | Applies to: Apple families 9 and 10 (M4 and M5), the Metal 4 presenter. Frames are made from the scene as it was before the title laid its HUD over it, and the HUD goes on top unchanged, so no HUD pixel moves with the scene behind it. The log says `FG scene: frames are made without the HUD` once, and counts such frames in its `FG last 600 frames` lines. Where the title's passes are not found, or with `0`, the HUD's place is learnt as before (`HAYT_METALFX_FG_SETTLE_UNSPLIT`) |
@@ -587,6 +588,16 @@ MetalFX makes the middle frame only, so both are made by the settle step, which 
 This has not been measured in Hayt yet. In the project it comes from, on Apple family 10 (one M5 Pro, 1080p output, 30 rendered frames a second), it took 2.8 ms more GPU time for each rendered frame, and the rendered frame reached the screen about 11 ms later than with `2`. The built-in display cannot show 90 frames a second evenly. It was not measured on Apple family 9.
 
 `HAYT_METALFX_FG_FACTOR=2` goes back to one generated frame. With `HAYT_PACE_32=1` the lines `pace32 thirds` tell when the pictures of a frame were ready and due.
+
+### AMD Redstone x3 and x4
+
+`HAYT_REDSTONE_FG_FACTOR=3` makes two frames between every two rendered ones with AMD Redstone, `4` makes three. The default is `2`, one frame, on every chip, and nothing changes with it. It needs the Metal 4 presenter, `HAYT_MTL4_PRESENT_WHEN_DONE=0` and a display with a refresh for every frame: at 120 Hz up to 30 rendered frames a second for x4 and 40 for x3, at 60 Hz 15 and 20. Where there is less room it makes fewer, and the log says so (`AMD Redstone 4x: 3 made between every two`). The change is made after eight frames in a row that ask for it.
+
+AMD's networks run once for each rendered frame, as with `2`, on the Neural Engine or the graphics chip, and make the frame in the middle. The others are made from that one and the two rendered ones, by the motion that the networks and the title found. Each is drawn to a texture, the deferred presenter gives each its own time, and one that comes too late is left out. The rendered frame shows later than with `2`, and the game itself does not get faster. The frames take two to three more textures of the output size for each of the presenter's two sets, and as many again where they are made.
+
+With SDR output, where the scene is known without its HUD, marks that go with the world (an arrow over a head, a button beside a door) are moved to each frame's time. With HDR10 they stay where the next rendered frame has them.
+
+This has not been run or measured in Hayt on any chip.
 
 ### Texture data and shader cache
 

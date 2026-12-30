@@ -14,13 +14,16 @@
 #include "redstone-turn.h"
 #include "redstone-deadline.h"
 
+enum { RL_MORE = 2 };                               // made pictures beside the first, with HAYT_REDSTONE_FG_FACTOR=3 or 4 (fg-rows.h)
 enum { RL_WHOLE, RL_COVER, RL_OVERLAY, RL_DEPTH, RL_DEPTH_BEFORE, RL_MOTION, RL_COPIES };
 // What a picture on its way has for itself. Two of them take turns: the title's own picture may still be drawn from the one when the next picture begins.
 struct rl_place {
     id<MTLTexture> made;                            // what the window gets, with the HUD
     u64 w, h, format, usage;                        // of that, for mfx_ensure_private_tex
+    id<MTLTexture> more[RL_MORE];                   // and the ones that show behind it
+    u64 more_is[RL_MORE][4];
     id<MTLTexture> copy[RL_COPIES];
-    _Atomic int drawn;                              // how many of its two pictures the display queue is not through with
+    _Atomic int drawn;                              // how many of its pictures the display queue is not through with
     double since;
 };
 static struct rl_place rl_places[2];
@@ -34,6 +37,7 @@ static int rl_at;                                   // the last one given away. 
     id<MTLFence> fence, draws;                      // within the third act, and within its drawing. Of its own: an update that was never handed over would hold up who waits for it later
     dispatch_semaphore_t settled;                   // it is known what becomes of it
     u64 value;                                      // of rl_event when the first act is done
+    int more;                                       // so many made pictures behind the first
     double from[3], to[3];                          // of the acts, on the graphics chip
     _Atomic int back[3], shows, parts;              // back: 1 an act is over, -1 it was lost. parts: who still has to do with it
 }
@@ -55,6 +59,8 @@ static _Atomic int rl_lost;                         // the chip lost an order of
 static _Atomic int rl_anew;                         // and the history has to begin anew
 static _Atomic int rl_watches;                      // this way is there, so what the chip does counts
 static _Atomic u64 rl_shown;                        // when the last made picture went to the window, for the counter
+static _Atomic int rl_shown_more;                   // and how many went with it
+static int rl_own;                                  // the next one is drawn to textures of the presenter's own (fg-presenter.h): no picture of the window waits for it. Said by who asks rl_takes, under submit_lock
 static double rl_pace = 1 / 30.0;                   // how long the title takes for a picture of its own (s), without what the window held it up for longer than the chip had work (rt_paced)
 static double rl_every;                             // and from one of its pictures to the next, 0: not known
 
@@ -164,7 +170,7 @@ static void *rl_thread(void *none)
 static int rl_free(void)
 {
     const u64 at = atomic_exchange(&rl_shown, 0);
-    if (at) {
+    for (int i = at ? atomic_load(&rl_shown_more) : -1; i >= 0; i--) {
         const unsigned slot = fg_shown_head++ & 63u;
         fg_shown_ts[slot] = at;
         fg_shown_kind[slot] = HUD_FG_REDSTONE;
@@ -204,6 +210,7 @@ static struct rl_place *rl_takes(void)
     struct rl_place *const p = &rl_places[!rl_at];
     if (rl_drawing(p)) return NULL;
     char line[300];
+    rl_turn.late = rl_own;
     const int takes = rt_takes(&rl_turn, rl_now(), redstone_neural_takes(), rl_pace, line, sizeof line);
     rl_says(line);
     if (!takes) return NULL;
@@ -298,10 +305,11 @@ static void rl_goes(HaytAhead *a, id<MTLCommandBuffer> cb, u64 called)
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { rl_back(a, 0, done); }];
     a->job.asked = called * 1e-9;
     a->job.given = rl_now();
-    // The title's own picture shows half a picture behind the made one, so nobody waits longer than that behind the first act.
-    a->job.last = rt_done(&rl_turn, a->job.asked, a->job.given, 0, 0.5 * rl_pace);
+    // The title's own picture shows half a picture behind the made one, so nobody waits longer than that behind the first act. With textures of our own all of them show later: then it only has to be over
+    // before the next one begins.
+    a->job.last = rt_done(&rl_turn, a->job.asked, a->job.given, 0, (rl_own ? 0.8 : 0.5) * rl_pace);
     a->place->since = a->job.given;
-    atomic_store(&a->place->drawn, 2);
+    atomic_store(&a->place->drawn, 2 + a->more);
     rl_at = (int)(a->place - rl_places);
     rl_in_turn = 1;
     rt_begins(&rl_turn, &a->job);
@@ -353,7 +361,7 @@ static int rl_settled(HaytAhead *a)
         dispatch_semaphore_wait(a->settled, DISPATCH_TIME_FOREVER);            // by now, or whoever was faster says so at once
     }
     const int shows = atomic_load(&a->shows);
-    if (shows) atomic_store(&rl_shown, now_ns());
+    if (shows) { atomic_store(&rl_shown_more, a->more); atomic_store(&rl_shown, now_ns()); }
     return shows;
 }
 static void rl_drawn(HaytAhead *a) { if (a) atomic_fetch_sub(&a->place->drawn, 1); }
