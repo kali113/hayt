@@ -108,6 +108,9 @@ struct CommunityTests {
     }
 
     static func main() throws {
+        // The expectations below are those of an M3 or newer, where FSR 4 Lite is the default upscaler:
+        // say so, whatever chip the test runs on (a CI Mac is an older one).
+        Settings.fsrDefaultOnChip = true
         try fileTests()
         // The built-in sets mirror tools/community/seed.sql: ids unique, every switch shareable and shell-safe.
         precondition(!builtinConfigs.isEmpty, "built-in configs are missing")
