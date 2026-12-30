@@ -1,8 +1,9 @@
 //! Mesh shader output signatures, counts and lane indices.
 
 use super::{Attr, Bin, HashMap, Lower, SigElement, V, Why, pred};
+use crate::emit::bitcode::Term;
 use crate::emit::mesh_size;
-use crate::emit::shader::{Mesh, Shader};
+use crate::emit::shader::{Mesh, PULL_INDEX_BYTES, PULL_RECORD, PULL_RING, Shader};
 
 /// Semantic key `(UPPERCASE_NAME, index)` -> 4-bit absolute channel mask of
 /// arbitrary (`kind == 0`) inputs read by the paired pixel shader.
@@ -814,6 +815,18 @@ impl Lower<'_> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.x.mac.mesh_pull {
+            // Mac (`Options::mesh_pull`): no counts to set; every thread's primitive starts
+            // culled in the scratch ring, as the draw takes every thread's of every group.
+            if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims) {
+                return Err(why);
+            }
+            let thread = self.mesh_thread();
+            let pull = Pull::start(&mut self.s, thread, mesh.max_primitives.min(threads));
+            pull.indices(&mut self.s, self.cur, [pull.first; 3]);
+            self.pull = Some(pull);
+            return Ok(());
+        }
         let void = self.s.t.void;
         let e = self.s.entry;
         let p = set_mesh_counts(&mut self.s, mesh, threads);
@@ -851,6 +864,315 @@ impl Lower<'_> {
         self.flat = Some(f);
         f
     }
+}
+
+/// Where each output element of a vertex is in the scratch ring (bytes from the vertex's
+/// start; none for an element without a register), and the bytes of a vertex: the elements one
+/// after another, four bytes a component.
+pub(crate) fn pull_places(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
+    let mut bytes = 0;
+    let places = outputs
+        .iter()
+        .map(|e| {
+            e.row.map(|_| {
+                let at = bytes;
+                bytes += 4 * u32::from(e.cols);
+                at
+            })
+        })
+        .collect();
+    (places, bytes.max(4))
+}
+
+/// Why a mesh program with these outputs stays on the mesh route, if it does.
+pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement]) -> Option<&'static str> {
+    if !prims.is_empty() {
+        return Some("mesh pull: per-primitive outputs");
+    }
+    if !outputs.iter().any(|e| e.kind == 3 && e.row.is_some()) {
+        return Some("mesh pull: no position");
+    }
+    if outputs.iter().any(|e| !matches!(e.kind, 0 | 3)) {
+        return Some("mesh pull: a system value besides the position (clip distances and the like)");
+    }
+    None
+}
+
+/// What a mesh thread needs to write its vertex and its primitive to the scratch ring, made in
+/// the entry block. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+///
+/// The draw's record (root SRV `t`[`PULL_RECORD`]) holds the byte of its first vertex, of its
+/// first index and its first vertex's number; thread `t` of group `g` has slot
+/// `g * threads + t`, and its primitive's indices count vertices from the ring's start.
+#[derive(Clone)]
+pub(crate) struct Pull {
+    ring: V,
+    /// The bytes of this thread's vertex and of its primitive's indices.
+    vertex: V,
+    index: V,
+    /// The number of the group's first vertex.
+    pub(crate) first: V,
+    thread: V,
+    threads: u32,
+    primitives: u32,
+    places: Vec<Option<u32>>,
+}
+
+impl Pull {
+    pub(crate) fn start(s: &mut Shader, thread: V, primitives: u32) -> Pull {
+        let e = s.entry;
+        let record = s.root_srv_handle(PULL_RECORD);
+        let ring = s.root_uav_handle(PULL_RING, false);
+        let [x, y, z] = s.threads.expect("mesh");
+        let threads = x * y * z;
+        let (i32t, undef) = (s.t.i32, s.m.undef(s.t.i32));
+        let (ret, mask, align, zero) = (s.t.res_ret_i32, s.m.i8(0x7), s.m.i32(4), s.m.i32(0));
+        let loaded = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[record, zero, undef, mask, align]);
+        let [vertices_at, indices_at, first] = [0, 1, 2].map(|k| s.m.extract(e, loaded, k));
+        let component = s.m.i32(0);
+        let group = s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[component]);
+        let size = s.m.i32(threads);
+        let in_draw = s.m.bin(e, Bin::Mul, group, size);
+        let slot = s.m.bin(e, Bin::Add, in_draw, thread);
+        let places = pull_places(&s.outputs);
+        let (stride, index_bytes) = (s.m.i32(places.1), s.m.i32(PULL_INDEX_BYTES));
+        let v = s.m.bin(e, Bin::Mul, slot, stride);
+        let vertex = s.m.bin(e, Bin::Add, vertices_at, v);
+        let i = s.m.bin(e, Bin::Mul, slot, index_bytes);
+        let index = s.m.bin(e, Bin::Add, indices_at, i);
+        let first = s.m.bin(e, Bin::Add, first, in_draw);
+        Pull { ring, vertex, index, first, thread, threads, primitives, places: places.0 }
+    }
+
+    /// One to four dwords at byte `at` of the ring.
+    fn store(&self, s: &mut Shader, block: usize, at: V, values: &[V]) {
+        let (undef, void) = (s.m.undef(s.t.i32), s.t.void);
+        let mut args = vec![self.ring, at, undef];
+        args.extend(values);
+        args.resize(3 + 4, undef);
+        args.push(s.m.i8((1u8 << values.len()) - 1));
+        args.push(s.m.i32(4));
+        s.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    /// This thread's primitive's indices.
+    pub(crate) fn indices(&self, s: &mut Shader, block: usize, indices: [V; 3]) {
+        self.store(s, block, self.index, &indices);
+    }
+
+    /// This thread's primitive as the program exports it: corners `corners` (numbers in the
+    /// group, held below the group's size), or culled. A primitive past the mesh's count is
+    /// not drawn by the mesh route either.
+    pub(crate) fn primitive(&self, s: &mut Shader, block: usize, culled: V, corners: [V; 3]) {
+        let mut cull = culled;
+        if self.primitives < self.threads {
+            let limit = s.m.i32(self.primitives);
+            let past = s.m.cmp(block, pred::IUGE, self.thread, limit);
+            cull = s.m.bin(block, Bin::Or, cull, past);
+        }
+        let last = s.m.i32(self.threads - 1);
+        // (The group's first vertex, from the number of its first: see `start`.)
+        let indices = corners.map(|c| {
+            let over = s.m.cmp(block, pred::IUGT, c, last);
+            let c = s.m.select(block, over, last, c);
+            let i = s.m.bin(block, Bin::Add, self.first, c);
+            s.m.select(block, cull, self.first, i)
+        });
+        self.indices(s, block, indices);
+    }
+
+    /// Channels of this thread's vertex (output element, channel, the bits; sorted), in
+    /// neighbouring runs.
+    pub(crate) fn vertex(&self, s: &mut Shader, block: usize, stores: &[(usize, u8, V)]) {
+        let mut i = 0;
+        while i < stores.len() {
+            let (id, col, _) = stores[i];
+            let mut n = 1;
+            while n < 4 && i + n < stores.len() && stores[i + n].0 == id && usize::from(stores[i + n].1) == usize::from(col) + n {
+                n += 1;
+            }
+            // (An element without a register has no place: nothing reads it.)
+            if let Some(place) = self.places[id] {
+                let values: Vec<V> = stores[i..i + n].iter().map(|s| s.2).collect();
+                let byte = s.m.i32(place + 4 * u32::from(col));
+                let at = s.m.bin(block, Bin::Add, self.vertex, byte);
+                self.store(s, block, at, &values);
+            }
+            i += n;
+        }
+    }
+}
+
+/// The vertex program of a mesh program with these outputs: the same output signature, each
+/// element loaded from the scratch ring (root SRV `t`[`PULL_RING`]) at `SV_VertexID` times the
+/// bytes of a vertex plus the element's place. The indices count from the ring's start and the
+/// draw's base vertex is 0.
+pub(crate) fn pull_vertex_program(outputs: &[SigElement], bounds_check: bool) -> (Vec<u8>, u32) {
+    let (places, stride) = pull_places(outputs);
+    let mut s = Shader::new(false);
+    s.inputs.push(SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    });
+    let kept: Vec<(&SigElement, u32)> = outputs.iter().zip(&places).filter_map(|(e, p)| p.map(|p| (e, p))).collect();
+    s.outputs = kept.iter().map(|(e, _)| SigElement { usage: (1u8 << e.cols) - 1, ..(*e).clone() }).collect();
+    let b = s.entry;
+    let (void, i32t) = (s.t.void, s.t.i32);
+    let undef = s.m.undef(i32t);
+    let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), undef];
+    let vertex = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+    let ring = s.root_srv_handle(PULL_RING);
+    let bytes = s.m.i32(stride);
+    let base = s.m.bin(b, Bin::Mul, vertex, bytes);
+    for (id, &(e, place)) in kept.iter().enumerate() {
+        let (load, ret, store) = if e.comp == 9 {
+            ("rawBufferLoad.f32", s.t.res_ret, "storeOutput.f32")
+        } else {
+            ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32")
+        };
+        let byte = s.m.i32(place);
+        let at = s.m.bin(b, Bin::Add, base, byte);
+        let (mask, align) = (s.m.i8(((1u16 << e.cols) - 1) as u8), s.m.i32(4));
+        let loaded = s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align]);
+        let values: Vec<V> = (0..e.cols).map(|c| s.m.extract(b, loaded, u32::from(c))).collect();
+        for (c, x) in values.into_iter().enumerate() {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(c as u8), x];
+            s.op(b, store, Attr::NoUnwind, void, 5, &args);
+        }
+    }
+    s.m.terminate(b, Term::Ret);
+    (s.finish_with_air(0, true, bounds_check), stride)
+}
+
+/// The layout of the scratch ring, shared by the preparing program and the host: the bytes of a
+/// pass's claim (reset at each pass), the count of draws that did not fit (kept), a record a
+/// draw of the pass, then the draws' vertices and indices.
+pub const PULL_CURSOR_AT: u32 = 0;
+/// See [`PULL_CURSOR_AT`].
+pub const PULL_OVERFLOWS_AT: u32 = 4;
+/// Where the records start.
+pub const PULL_RECORDS_AT: u32 = 256;
+/// Bytes of a record: vertices at, indices at, first vertex; at 16 the groups the compute form
+/// is dispatched with; at 32 the arguments of the indexed draw.
+pub const PULL_RECORD_BYTES: u32 = 64;
+/// See [`PULL_RECORD_BYTES`].
+pub const PULL_DISPATCH_AT: u32 = 16;
+/// See [`PULL_RECORD_BYTES`].
+pub const PULL_DRAW_AT: u32 = 32;
+
+/// The preparing program's constants, in order: the byte of the draw's record, of the data's
+/// start and its length, the mesh program's threads a group, the bytes of a vertex, the most
+/// groups the ring holds, the groups of a direct draw, and 0; or 1 where the groups are read from
+/// the title's record (root SRV `t0`) instead, 2 where a record of `(x, 0, 0)` counts as
+/// `(x, 1, 1)` there, as the list's clamp counts it (`HAYT_METAL_MESH_N00`).
+pub const PULL_PREP_CONSTANTS: u32 = 8;
+
+/// The program that claims a draw's place in the ring, one thread a draw: root SRV `t0` the
+/// title's indirect record (any buffer for a direct draw), root UAV `u0` the ring. A draw that
+/// does not fit is given no groups and a draw of no index, and counted. Adapted from earlier
+/// GPL-3.0-or-later projects (see NOTICE).
+pub(crate) fn pull_prep_program(bounds_check: bool) -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    s.user_data = PULL_PREP_CONSTANTS;
+    let e = s.entry;
+    let cb = s.user_data_handle();
+    let record = s.root_srv_handle(0);
+    let ring = s.root_uav_handle(0, false);
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let undef = s.m.undef(i32t);
+    let mut constants = [undef; PULL_PREP_CONSTANTS as usize];
+    for row in 0..PULL_PREP_CONSTANTS / 4 {
+        let r = s.m.i32(row);
+        let loaded = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb, r]);
+        for k in 0..4 {
+            constants[(row * 4 + k) as usize] = s.m.extract(e, loaded, k);
+        }
+    }
+    let [job, data, size, threads, stride, most, direct, indirect] = constants;
+    let (zero, one, four, x65535) = (s.m.i32(0), s.m.i32(1), s.m.i32(4), s.m.i32(65535));
+    let mask = s.m.i8(0x7);
+    let loaded = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 139, &[record, zero, undef, mask, four]);
+    // As the list's clamp counts a mesh record's groups.
+    let [x, y, z] = [0, 1, 2].map(|k| s.m.extract(e, loaded, k));
+    let least = |s: &mut Shader, a: V, b: V| {
+        let under = s.m.cmp(e, pred::IULT, a, b);
+        s.m.select(e, under, a, b)
+    };
+    let x = least(&mut s, x, x65535);
+    let two = s.m.i32(2);
+    let n00 = s.m.cmp(e, pred::EQ, indirect, two);
+    let wide = s.m.cmp(e, pred::NE, x, zero);
+    let lone = s.m.bin(e, Bin::And, n00, wide);
+    let y = least(&mut s, y, one);
+    let y = s.m.select(e, lone, one, y);
+    let z = least(&mut s, z, one);
+    let z = s.m.select(e, lone, one, z);
+    let xy = s.m.bin(e, Bin::Mul, x, y);
+    let read = s.m.bin(e, Bin::Mul, xy, z);
+    let from_record = s.m.cmp(e, pred::NE, indirect, zero);
+    let groups = s.m.select(e, from_record, read, direct);
+    let some = s.m.cmp(e, pred::NE, groups, zero);
+    let fits = s.m.cmp(e, pred::IULE, groups, most);
+    let slots = s.m.bin(e, Bin::Mul, groups, threads);
+    let twelve = s.m.i32(PULL_INDEX_BYTES);
+    let each = s.m.bin(e, Bin::Add, stride, twelve);
+    let bytes = s.m.bin(e, Bin::Mul, slots, each);
+    // (A vertex of slack: the first vertex is a whole number of vertices from the ring's start.)
+    let need = s.m.bin(e, Bin::Add, bytes, stride);
+    let may = s.m.bin(e, Bin::And, some, fits);
+    let claim = s.m.select(e, may, need, zero);
+    let add = |s: &mut Shader, at: u32, value: V| {
+        let (op, at) = (s.m.i32(0), s.m.i32(at));
+        s.op(e, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[ring, op, at, undef, undef, value])
+    };
+    let before = add(&mut s, PULL_CURSOR_AT, claim);
+    let room = s.m.bin(e, Bin::Sub, size, claim);
+    let inside = s.m.cmp(e, pred::IULE, before, room);
+    let placed = s.m.bin(e, Bin::And, may, inside);
+    // A claim past the end is given back, so later smaller draws still fit.
+    let back = s.m.bin(e, Bin::Sub, zero, claim);
+    let back = s.m.select(e, inside, zero, back);
+    add(&mut s, PULL_CURSOR_AT, back);
+    let not = s.m.bool(true);
+    let unplaced = s.m.bin(e, Bin::Xor, placed, not);
+    let lost = s.m.bin(e, Bin::And, some, unplaced);
+    let lost = s.m.select(e, lost, one, zero);
+    add(&mut s, PULL_OVERFLOWS_AT, lost);
+    let base = s.m.bin(e, Bin::Add, data, before);
+    let base = s.m.select(e, placed, base, data);
+    let up = s.m.bin(e, Bin::Sub, stride, one);
+    let up = s.m.bin(e, Bin::Add, base, up);
+    let first = s.m.bin(e, Bin::UDiv, up, stride);
+    let vertices_at = s.m.bin(e, Bin::Mul, first, stride);
+    let vertex_bytes = s.m.bin(e, Bin::Mul, slots, stride);
+    let indices_at = s.m.bin(e, Bin::Add, vertices_at, vertex_bytes);
+    let three = s.m.i32(3);
+    let count = s.m.bin(e, Bin::Mul, slots, three);
+    let start = s.m.bin(e, Bin::UDiv, indices_at, four);
+    let [groups, count, start] = [groups, count, start].map(|v| s.m.select(e, placed, v, zero));
+    let ran = s.m.select(e, placed, one, zero);
+    let store = |s: &mut Shader, byte: u32, values: [V; 4]| {
+        let offset = s.m.i32(byte);
+        let at = s.m.bin(e, Bin::Add, job, offset);
+        let (all, align) = (s.m.i8(0xF), s.m.i32(4));
+        let args = [ring, at, undef, values[0], values[1], values[2], values[3], all, align];
+        s.op(e, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    };
+    store(&mut s, 0, [vertices_at, indices_at, first, zero]);
+    store(&mut s, PULL_DISPATCH_AT, [groups, ran, ran, zero]);
+    store(&mut s, PULL_DRAW_AT, [count, ran, start, zero]);
+    store(&mut s, PULL_DRAW_AT + 16, [zero, zero, zero, zero]);
+    s.m.terminate(e, Term::Ret);
+    s.finish_with_air(PULL_PREP_CONSTANTS, true, bounds_check)
 }
 
 #[cfg(test)]

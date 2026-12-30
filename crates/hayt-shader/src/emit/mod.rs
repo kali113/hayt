@@ -341,6 +341,8 @@ pub use rect::{CONSERVATIVE_MARGIN, Culled, conservative_gs, only_flat_inputs, r
 mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
+#[cfg(test)]
+mod mesh_pull_tests;
 mod mesh_size;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
@@ -392,6 +394,7 @@ pub use shader::{
     ATOMIC_LOCKS_GAVE_UP_AT, DESC_ENTRY_BYTES, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
+    PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
@@ -802,6 +805,11 @@ pub struct UserData {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
+    /// A mesh program emitted as a compute program that writes its vertices and
+    /// indices to a scratch ring, with the vertex program that reads them back
+    /// (in a part of the container, [`pull_split`]). The translation differs, so the shader cache
+    /// keys on it.
+    pub mesh_pull: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1465,6 +1473,49 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
 }
 
+pub use lower::{
+    PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
+};
+
+/// The container of the program that claims a pulled draw's place in the ring (`lower::mesh`).
+pub fn mesh_pull_prep(bounds_check: bool) -> Vec<u8> {
+    lower::pull_prep_program(bounds_check)
+}
+
+/// Takes the vertex program out of a [`Options::mesh_pull`] translation (the cache keeps the
+/// two together): the bytes of a vertex and its container.
+pub fn pull_split(host: &mut HostShader) -> Option<(u32, Vec<u8>)> {
+    let (data, rest) = take_part(&host.dxil, PULL_PART)?;
+    host.dxil = rest;
+    let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    Some((stride, data[4..].to_vec()))
+}
+
+/// `container` with part [`PULL_PART`]: the stride and the vertex program's container.
+pub(crate) fn with_pull_part(container: &[u8], stride: u32, vertex: &[u8]) -> Vec<u8> {
+    let Ok(c) = crate::dxbc::Container::parse(container) else { return container.to_vec() };
+    let mut data = stride.to_le_bytes().to_vec();
+    data.extend_from_slice(vertex);
+    let mut parts: Vec<(&[u8; 4], &[u8])> = c.parts.iter().map(|p| (&p.fourcc.0, p.data)).collect();
+    parts.push((PULL_PART, &data));
+    container::build(&parts)
+}
+
+/// Part `fourcc` of `container` and the container without it.
+fn take_part(container: &[u8], fourcc: &[u8; 4]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let c = crate::dxbc::Container::parse(container).ok()?;
+    let data = c.parts.iter().find(|p| &p.fourcc.0 == fourcc)?.data.to_vec();
+    let parts: Vec<(&[u8; 4], &[u8])> = c.parts.iter().filter(|p| &p.fourcc.0 != fourcc).map(|p| (&p.fourcc.0, p.data)).collect();
+    Some((data, container::build(&parts)))
+}
+
+/// Whether a [`Options::mesh_pull`] translation writes nothing but the ring: a mesh program
+/// with writes of its own would run them ahead of the draws before it in the pass, so it stays
+/// on the mesh route.
+pub fn pull_only_writes_ring(host: &HostShader) -> bool {
+    !host.memory_writes && !host.heap_writes && host.root_uavs == [PULL_RING]
+}
+
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
     // (A console wave of 32 lanes is one host wave there.)
@@ -2053,6 +2104,7 @@ fn emit_form_with_fused(
             agx_fast_valu: options.agx_fast_valu,
             air_direct: options.air_direct,
             air_bounds_check: options.air_bounds_check,
+            mesh_pull: options.mesh_pull,
             native_atomics,
             hair_order,
             dual_source: options.dual_source,

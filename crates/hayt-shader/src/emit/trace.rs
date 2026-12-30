@@ -195,6 +195,7 @@ options! {
     texture_width_waterfall,
     lds_bounds_elision,
     wave64_ballot_reuse,
+    mesh_pull,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.

@@ -880,6 +880,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.air_bounds_check {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -1051,6 +1059,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         native_atomics: crate::mac_switches::native_atomics(),
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
+        mesh_pull: false,
         reflection_limit: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,

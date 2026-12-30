@@ -388,6 +388,8 @@ Left click is the right trigger and right click the left trigger, each a full pr
 | 32 GB | Nothing; as 24 GB |
 | 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
 
+**M1 and M2 (Apple GPU families 7 and 8): mesh programs as compute.** These chips have no mesh stage in the GPU, so Hayt runs a mesh program as a compute program before its render pass and draws what it wrote with a plain indexed draw (`HAYT_METAL_MESH_PULL`, the scratch ring's size in MiB: 384 below 20 GB, 512 from there, 0 on other chips; `0` turns it off). Same picture. Mesh programs with per-primitive outputs, clip or cull distances, layer or viewport outputs or writes of their own stay mesh draws, as do linked pairs and draws of more than one record or with a count. The ring is used one pass at a time and is allocated at the first such draw; if that fails, the mesh route stays. **If a pass ever needs more than the ring, the draws that do not fit draw nothing** until the CPU sees the GPU's count (the few frames in flight), and every mesh draw goes back to the mesh route for the rest of the run, with one `did not fit the scratch ring` line. The gain is the original author's figure on one M2 Pro (11.5 ms less GPU time a frame); it has not been measured with Hayt, nor on an M1. `tools/tests/mesh-pull.sh` compares both routes on the GPU.
+
 If memory is tight or textures turn to coloured noise:
 
 | Variable | Effect |

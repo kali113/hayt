@@ -138,7 +138,8 @@ fn lowered_with(
     .unwrap()
 }
 
-const EARLY: Mac = Mac {
+pub(super) const EARLY: Mac = Mac {
+    mesh_pull: false,
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
@@ -336,6 +337,7 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
+    mesh_pull: false,
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
