@@ -79,6 +79,18 @@ impl Default for FuncSummary {
     }
 }
 
+impl FuncSummary {
+    /// Whether callers may call this function as `fc_<rva>`, with its arguments as C arguments.
+    fn direct(&self) -> bool {
+        self.fast_call
+            && (self.reads.g & !0x316u16) == 0
+            && self.reads.x == 0
+            && self.reads.xh == 0
+            && self.mod_regs.x == 0
+            && self.mod_regs.xh == 0
+    }
+}
+
 #[derive(Default)]
 pub struct Unit {
     pub c: String,
@@ -783,6 +795,119 @@ pub fn compute_summaries(
     out
 }
 
+/// Clears `fast_call` wherever the `fc_<rva>` form cannot be emitted. A caller writes a direct call from the callee's
+/// summary alone, so the summary must be true: a function that leaves by anything but `ret` (a conditional tail call,
+/// running into the next function), or that needs `Cpu *c` for one of its own calls, has no `fc_` form. Clearing one
+/// can take the form from its callers, so this repeats until nothing changes.
+pub fn settle_fast_calls(
+    ctx: &Ctx,
+    funcs: &[FuncIn],
+    summaries: &mut std::collections::HashMap<u64, FuncSummary>,
+) {
+    loop {
+        let candidates: Vec<&FuncIn> = funcs
+            .iter()
+            .filter(|f| summaries.get(&f.begin_va).is_some_and(FuncSummary::direct))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let now = Ctx {
+            image_base: ctx.image_base,
+            is_func: ctx.is_func,
+            is_ro_data: ctx.is_ro_data,
+            summaries: Some(&*summaries),
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let failed: Vec<u64> = std::thread::scope(|sc| {
+            let handles: Vec<_> = candidates
+                .chunks(candidates.len().div_ceil(threads))
+                .map(|part| {
+                    let now = &now;
+                    sc.spawn(move || {
+                        part.iter()
+                            .filter(|f| !has_direct_form(now, f))
+                            .map(|f| f.begin_va)
+                            .collect::<Vec<u64>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        });
+        if failed.is_empty() {
+            return;
+        }
+        for va in failed {
+            if let Some(s) = summaries.get_mut(&va) {
+                s.fast_call = false;
+            }
+        }
+    }
+}
+
+/// Whether lifting `f` gives a `fc_<rva>` that compiles and leaves only by returning.
+fn has_direct_form(ctx: &Ctx, f: &FuncIn) -> bool {
+    use iced_x86::FlowControl as FC;
+    let rva = f.begin_va - ctx.image_base;
+    let Ok(out) = lift_function(ctx, f) else {
+        return false;
+    };
+    if !out.contains(&format!("u64 fc_{rva:x}(u64 r1,")) {
+        return false;
+    }
+    let Some((body, _wrapper)) = out.split_once(&format!("void f_{rva:x}(Cpu *c)")) else {
+        return false;
+    };
+    // The wrapper's own `noinline` attribute may precede it; it names no `c`.
+    if uses_cpu(body) || body.contains("return;") || body.contains("goto JT;") {
+        return false;
+    }
+    // Running on past the last decoded instruction, or over a gap, would be written as a return.
+    let seen = reachable(f);
+    !f.ins.iter().enumerate().any(|(k, i)| {
+        seen.contains(&i.ip())
+            && !matches!(i.flow_control(), FC::Return | FC::UnconditionalBranch | FC::IndirectBranch)
+            && !matches!(i.mnemonic(), Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Hlt)
+            && f.ins.get(k + 1).is_none_or(|n| n.ip() != i.next_ip())
+    })
+}
+
+/// Whether C code names the variable `c`, outside comments and string literals.
+fn uses_cpu(code: &str) -> bool {
+    let b = code.as_bytes();
+    let word = |x: u8| x.is_ascii_alphanumeric() || x == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"/*") {
+            i += 2;
+            while i < b.len() && !b[i..].starts_with(b"*/") {
+                i += 1;
+            }
+            i += 2;
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if word(b[i]) {
+            let from = i;
+            while i < b.len() && word(b[i]) {
+                i += 1;
+            }
+            if &b[from..i] == b"c" {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn parse_reg_ident(tok: &str) -> Option<(u8, u8)> {
     let (kind, rest) = if let Some(rest) = tok.strip_prefix("xh") {
         (2u8, rest)
@@ -1484,7 +1609,7 @@ impl L<'_> {
             OpKind::NearBranch64 => {
                 let t = i.near_branch_target();
                 if let Some(s) = self.ctx.summaries.and_then(|m| m.get(&t)) {
-                    if s.fast_call && (s.reads.g & !0x316u16) == 0 && s.reads.x == 0 && s.reads.xh == 0 && s.mod_regs.x == 0 && s.mod_regs.xh == 0 {
+                    if s.direct() {
                         // Direct call passing Win64 argument regs + rsp as real C arguments, returning rax (Part B.3).
                         self.emit(&format!("/*FC_CALL:{t:#x}*/{{ {push} {}; {}(c); {}; }}", self.sp_call(), name(t, self.ctx.image_base), self.rl_call()));
                         return Ok(());
@@ -3131,7 +3256,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let mut self_fc = ctx
         .summaries
         .and_then(|m| m.get(&f.begin_va))
-        .is_some_and(|s| s.fast_call && (s.reads.g & !0x316u16) == 0 && s.reads.x == 0 && s.reads.xh == 0);
+        .is_some_and(FuncSummary::direct);
     // Conservative check: reject `fc_` at call site `k` if any register in `mod_regs` besides `{r0, r4}` is
     // live after `k`. In `self_fc` functions only `r0` escapes at `ret`; otherwise use dirty-at-exit regs.
     {
@@ -3663,6 +3788,81 @@ mod tests {
     use super::*;
     use iced_x86::code_asm::*;
     use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
+
+    fn made(at: u64, build: impl FnOnce(&mut CodeAssembler)) -> Vec<Instruction> {
+        let mut a = CodeAssembler::new(64).unwrap();
+        build(&mut a);
+        let bytes = a.assemble(at).unwrap();
+        Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect()
+    }
+
+    /// A caller writes `fc_<rva>(..)` from the callee's summary alone, so every summary that asks for one must get one.
+    #[test]
+    fn a_direct_call_is_only_written_where_the_callee_has_that_form() {
+        const BASE: u64 = 0x1_4000_0000;
+        let [other, cond, over_cond, clobber, keeps, over_keeps] = [1, 2, 3, 4, 5, 6].map(|n| BASE + n * 0x1000);
+        let code = [
+            (other, made(other, |a| {
+                a.mov(eax, 1).unwrap();
+                a.ret().unwrap();
+            })),
+            // A conditional tail call.
+            (cond, made(cond, |a| {
+                a.mov(eax, ecx).unwrap();
+                a.test(ecx, ecx).unwrap();
+                a.je(other).unwrap();
+                a.ret().unwrap();
+            })),
+            (over_cond, made(over_cond, |a| {
+                a.call(cond).unwrap();
+                a.add(eax, 2).unwrap();
+                a.ret().unwrap();
+            })),
+            (clobber, made(clobber, |a| {
+                a.mov(r8d, ecx).unwrap();
+                a.mov(eax, r8d).unwrap();
+                a.ret().unwrap();
+            })),
+            // Reads `r8` after a callee that changes it, so this call cannot be a direct one.
+            (keeps, made(keeps, |a| {
+                a.mov(r8d, 5).unwrap();
+                a.call(clobber).unwrap();
+                a.add(eax, r8d).unwrap();
+                a.ret().unwrap();
+            })),
+            (over_keeps, made(over_keeps, |a| {
+                a.call(keeps).unwrap();
+                a.add(eax, 3).unwrap();
+                a.ret().unwrap();
+            })),
+        ];
+        let is_func = |va: u64| code.iter().any(|(at, _)| *at == va);
+        let fins: Vec<FuncIn> = code
+            .iter()
+            .map(|(at, ins)| FuncIn {
+                begin_va: *at,
+                end_va: ins.last().unwrap().next_ip(),
+                ins,
+                tables: Default::default(),
+                extra: vec![],
+                landing_pads: vec![],
+                entries: vec![],
+            })
+            .collect();
+        let mut summaries = compute_summaries(&fins, &is_func);
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro_data: None, summaries: None };
+        settle_fast_calls(&ctx, &fins, &mut summaries);
+        let direct: Vec<bool> = fins.iter().map(|f| summaries[&f.begin_va].direct()).collect();
+        assert_eq!(direct, [true, false, false, true, false, false]);
+        let ctx = Ctx { summaries: Some(&summaries), ..ctx };
+        let c = lift_part(&ctx, &fins).c;
+        for f in &fins {
+            let rva = f.begin_va - BASE;
+            if c.contains(&format!("= fc_{rva:x}(")) || c.contains(&format!("(void)fc_{rva:x}(")) {
+                assert!(c.contains(&format!("u64 fc_{rva:x}(u64 r1,")), "{c}");
+            }
+        }
+    }
 
     #[test]
     fn an_inner_entry_is_the_body_entered_at_its_label() {

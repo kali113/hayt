@@ -391,7 +391,14 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
     let is_func = |va: u64| starts.contains(&va);
     let ro_ranges = ro_data_ranges(img);
     let is_ro = |va: u64| ro_ranges.iter().any(|&(b, e)| va >= b && va < e);
-    let summaries = lift::compute_summaries(&fins, &is_func);
+    let mut summaries = lift::compute_summaries(&fins, &is_func);
+    let base_ctx = lift::Ctx {
+        image_base: base,
+        is_func: &is_func,
+        is_ro_data: Some(&is_ro),
+        summaries: None,
+    };
+    lift::settle_fast_calls(&base_ctx, &fins, &mut summaries);
     let mut unit = lift::lift_unit(
         &lift::Ctx {
             image_base: base,
@@ -485,7 +492,14 @@ pub fn lift_image_split(
             entries: entries.get(&f.begin).cloned().unwrap_or_default(),
         })
         .collect();
-    let summaries = lift::compute_summaries(&all_fins, &is_func);
+    let mut summaries = lift::compute_summaries(&all_fins, &is_func);
+    let base_ctx = lift::Ctx {
+        image_base: base,
+        is_func: &is_func,
+        is_ro_data: Some(&is_ro),
+        summaries: None,
+    };
+    lift::settle_fast_calls(&base_ctx, &all_fins, &mut summaries);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
