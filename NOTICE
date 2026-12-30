@@ -56,6 +56,10 @@ Adapted code
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/metal/memory.rs and crates/hayt-gpu/src/watch.rs: the
+  write watch keeps its blocks open while a Metal buffer is made over them,
+  adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
+  GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-gpu/src/descriptor/inline.rs: the placed-view shape table
   indexed by hash instead of a second copy, adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.

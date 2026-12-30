@@ -2191,6 +2191,18 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<super::Wrapped> {
+    // The watch opens its own blocks and guards none here until the buffer
+    // is made. Opened and put back below like any other read-only page, a
+    // block that a write fault opened in between was read-only again while
+    // the watch held it for open: the title's next write there was nobody's
+    // and ended the game.
+    let _open = crate::watch::kept_open(at, len);
+    with_others_writable(at, len, || if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) })
+}
+
+/// `make` with the read-only pages of `[at, at + len)` writable, and their
+/// protection put back after.
+fn with_others_writable<T>(at: usize, len: usize, make: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -2213,7 +2225,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<
         }
         here = region_end.max(here + 1);
     }
-    let made = if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) };
+    let made = make();
     for (from, bytes, old) in changed {
         let mut was = 0;
         // SAFETY: as above.
@@ -3863,6 +3875,77 @@ mod tests {
         assert_eq!(coalesce_ranges(&[(0x5_0000, 0)]), vec![(0x5_0000, 1)], "a length of 0 counts as 1");
         assert_eq!(coalesce_ranges(&[(usize::MAX, 0x1_0000)]), vec![], "nothing past the address space");
         assert!(coalesce_ranges(&[]).is_empty());
+    }
+
+    /// A write fault that opens a block while a buffer is made over it leaves
+    /// the block open, and the write is seen.
+    #[test]
+    fn a_block_that_a_write_opens_while_a_buffer_is_made_stays_open() {
+        use crate::watch::{self, tests::fault_taken};
+        const P: usize = 64 << 10;
+        let base = watch::tests::pool(2);
+        let t = watch::track(base, 2 * P, true).expect("a pool is tracked");
+        let guarded = |at: usize| watch::page_state(at / P).0;
+        for kept in [false, true] {
+            t.take(base, base + 2 * P);
+            assert!(guarded(base) && guarded(base + P), "kept open: {kept}");
+            {
+                let _open = kept.then(|| watch::kept_open(base, 2 * P).expect("something is guarded"));
+                // The write was made just before; its fault is taken only now.
+                with_others_writable(base, 2 * P, || assert!(fault_taken(base)));
+            }
+            assert!(!guarded(base), "the watch holds it for open, kept open: {kept}");
+            // Without the watch the block is read-only by now, and the next
+            // write is nobody's.
+            assert_eq!(fault_taken(base), kept);
+            if !kept {
+                // As it was before: guarded by the watch's own means, then
+                // opened by a write.
+                t.take(base, base + P);
+            }
+            // SAFETY: the pool is this test's.
+            unsafe { (base as *mut u32).write_volatile(7) };
+            assert!(t.take(base, base + P).contains(&(base, base + P)), "the write is seen, kept open: {kept}");
+        }
+        drop(t);
+    }
+
+    /// The same with real faults: one thread writes all the while others
+    /// guard the memory and make buffers over it.
+    #[test]
+    fn a_thread_writes_on_while_buffers_are_made_over_its_memory() {
+        use crate::watch;
+        const P: usize = 64 << 10;
+        let base = watch::tests::pool(4);
+        let t = watch::track(base, 4 * P, true).expect("a pool is tracked");
+        let (stop, writes) = (AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let n = writes.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: the pool is this test's.
+                    unsafe { ((base + n as usize % 4 * P) as *mut u32).write_volatile(n as u32) };
+                }
+            });
+            for _ in 0..2000 {
+                t.take(base, base + 4 * P);
+                let _open = watch::kept_open(base, 4 * P);
+                with_others_writable(base, 4 * P, || {
+                    let from = std::time::Instant::now();
+                    while from.elapsed() < std::time::Duration::from_micros(20) {}
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(writes.load(Ordering::Relaxed) > 0);
+        drop(t);
+    }
+
+    /// Memory the guards hold nothing of costs a look and no more.
+    #[test]
+    fn memory_nobody_watches_is_not_held_open() {
+        let base = crate::watch::tests::pool(1);
+        assert!(crate::watch::kept_open(base, 64 << 10).is_none());
     }
 
     #[test]
