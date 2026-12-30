@@ -173,6 +173,7 @@ options! {
     cross_page_reads,
     halves_uniform_strict,
     uniform_first,
+    first_active,
     halves_order,
     fenced_counts,
     fast_math,

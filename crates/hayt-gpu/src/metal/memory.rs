@@ -2876,9 +2876,7 @@ fn reap_batch(
             }
         });
     }
-    for handle in objects {
-        m.release(handle);
-    }
+    m.release_many(&objects);
     for at in memories {
         // SAFETY: memory of ours, no longer read.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };

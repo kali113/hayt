@@ -706,6 +706,24 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// Releases handles the library handed out, all in one call.
+    pub(crate) fn release_many(&self, handles: &[Handle]) {
+        #[repr(C)]
+        struct Args {
+            handles: u64,
+            count: u64,
+        }
+        match handles {
+            [] => {}
+            &[one] => self.release(one),
+            many => {
+                let mut a = Args { handles: many.as_ptr() as u64, count: many.len() as u64 };
+                // SAFETY: entry 35's struct (`struct release_many_args`); the handles are no longer used.
+                unsafe { self.bridge.call(Call::ReleaseMany, &mut a) };
+            }
+        }
+    }
+
     /// Aliases `[src, src + size)` onto `[target, target + size)` in this task
     /// via native `mach_vm_remap` on the Unix side.
     ///

@@ -1616,15 +1616,15 @@ impl Store {
         }
         let frame = crate::frame::current();
         #[cfg(not(windows))]
-        let (target, over) = (0, 0);
+        let (target, room, over) = (0, 0, 0);
         #[cfg(windows)]
-        let (target, over) = (
-            crate::metal::governor::figures().map_or(0, |f| f.target()),
-            crate::metal::governor::over(),
-        );
+        let (target, room, over) = {
+            let figures = crate::metal::governor::figures();
+            (figures.map_or(0, |f| f.target()), figures.map_or(0, |f| f.room()), crate::metal::governor::over())
+        };
         if over > 0 || self.looked != Some(frame) {
             self.looked = Some(frame);
-            self.limit = kept_limit_under_pressure(target, kept_cap(), over);
+            self.limit = kept_limit_with_room(target, kept_cap(), over, room + self.kept_bytes, kept_most());
         }
         self.trim_to_limit(frame);
     }
@@ -1663,6 +1663,33 @@ fn kept_limit_under_pressure(target: u64, cap: Option<u64>, over: u64) -> u64 {
     kept_limit(target, cap).saturating_sub(over)
 }
 
+/// What is left free under the governor's target before kept levels take more than their fixed ceiling, so that
+/// streaming has room without the governor letting go of anything.
+const KEPT_ROOM: u64 = 1536 << 20;
+
+/// [`kept_limit_under_pressure`], and up to `most` (0: never more) while the device has more than [`KEPT_ROOM`] free.
+/// `free` counts what is kept as free, so the ceiling does not move as the store fills.
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+fn kept_limit_with_room(target: u64, cap: Option<u64>, over: u64, free: u64, most: u64) -> u64 {
+    let base = kept_limit_under_pressure(target, cap, over);
+    if base == 0 || over > 0 || target == 0 {
+        return base;
+    }
+    base.max(free.saturating_sub(KEPT_ROOM).min(most))
+}
+
+/// `HAYT_METAL_KEPT_MIPS_MOST_MB` (by the Mac's memory): how far spare memory raises the ceiling; 0 with an explicit
+/// `HAYT_KEPT_MIPS_MB`, which holds as it is.
+fn kept_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        if parse_kept_cap(std::env::var("HAYT_KEPT_MIPS_MB").ok().as_deref()).is_some() {
+            return 0;
+        }
+        parse_kept_cap(std::env::var("HAYT_METAL_KEPT_MIPS_MOST_MB").ok().as_deref()).unwrap_or(0)
+    })
+}
+
 /// `HAYT_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 /// When unset or unreadable, falls back to `HAYT_METAL_KEPT_MIPS_MB` (treating
 /// `0` there as unset so `run_config`'s default preserves automatic scaling).
@@ -1695,7 +1722,24 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, kept_limit_under_pressure, parse_kept_cap, resolve_kept_cap};
+    use super::{KEPT_ROOM, kept_limit, kept_limit_under_pressure, kept_limit_with_room, parse_kept_cap, resolve_kept_cap};
+
+    #[test]
+    fn spare_memory_raises_the_ceiling_and_pressure_takes_it_back() {
+        const MIB: u64 = 1 << 20;
+        let (target, cap, most) = (15_340 * MIB, Some(320 * MIB), 2048 * MIB);
+        let limit = |over, free| kept_limit_with_room(target, cap, over, free, most);
+        assert_eq!(limit(0, 3200 * MIB), 3200 * MIB - KEPT_ROOM);
+        assert_eq!(limit(0, 9000 * MIB), most);
+        assert_eq!(limit(0, 500 * MIB), 320 * MIB, "little is free: the fixed ceiling");
+        assert_eq!(limit(100 * MIB, 320 * MIB), 220 * MIB);
+        assert_eq!(limit(500 * MIB, 320 * MIB), 0);
+        assert_eq!(kept_limit_with_room(target, cap, 0, 9000 * MIB, 0), 320 * MIB, "not on this Mac");
+        assert_eq!(kept_limit_with_room(target, Some(0), 0, 9000 * MIB, most), 0, "none kept at all");
+        assert_eq!(kept_limit_with_room(0, None, 0, 9000 * MIB, most), 128 * MIB, "the device's memory is not known");
+        // A larger fixed ceiling is never lowered.
+        assert_eq!(kept_limit_with_room(target, Some(4096 * MIB), 0, 9000 * MIB, most), 4096 * MIB);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
