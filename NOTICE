@@ -56,6 +56,11 @@ Adapted code
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/aside.rs and its use in
+  crates/hayt-gpu/src/metal/texture.rs: write watches of textures no longer
+  shown are let go on a thread of their own, adapted from Silica
+  (https://github.com/Silica01/Silica, commit 08c8645, GPL-3.0-or-later),
+  changed for Hayt.
 - crates/hayt-gpu/src/kept_by_wrap.rs and its use in
   crates/hayt-gpu/src/descriptor/metal.rs and crates/hayt-gpu/src/metal/memory.rs:
   kept buffer view entries go only with their own title memory, adapted from

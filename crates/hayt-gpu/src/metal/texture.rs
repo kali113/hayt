@@ -1377,6 +1377,19 @@ static VIEWED: RwLock<Vec<ViewedEntry>> = RwLock::new(Vec::new());
 static TRACKERS_TAKEN: AtomicU64 = AtomicU64::new(0);
 static TRACKERS_SWEPT: AtomicU64 = AtomicU64::new(0);
 
+/// Lets go of the write watches of textures nothing shows any more, aside: each gives its pages write access
+/// back with system calls, and the title's submission waited for all of them. The textures have given them up
+/// already ([`MetalTexture::take_tracked`]): until they are gone, a write into their pages costs a fault and
+/// marks nothing anyone reads, as between a texture's last view and the sweep that finds it. Pages another
+/// texture watches meanwhile keep their guard.
+static UNTRACK: crate::aside::Aside<crate::watch::Tracked> = crate::aside::Aside::new(
+    "untrack",
+    // It holds the watch's locks, which the title's threads wait for: as urgent as they are.
+    || _ = super::bridge::promote_current_thread_qos(false),
+    // `HAYT_WATCH_BATCHES`: in one hold of the guard lock (`Tracked::drop_many`).
+    |gone| if crate::watch::batches() { crate::watch::Tracked::drop_many(gone) } else { drop(gone) },
+);
+
 /// `HAYT_METAL_VIEWED_SCAN=1`: [`refresh_viewed`]
 /// goes through [`VIEWED`] under its read lock, passing over each texture
 /// whose tracker's bit it keeps and the write watch calls clean, and takes
@@ -2016,16 +2029,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     };
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
     // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
-    // `HAYT_WATCH_BATCHES`: in one hold of the
-    // guard lock (`Tracked::drop_many`).
-    if crate::watch::batches() {
-        let trackers: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
-        crate::watch::Tracked::drop_many(trackers);
-    } else {
-        for t in to_detach {
-            t.detach_tracked();
-        }
-    }
+    // The trackers go on a thread of their own ([`UNTRACK`]).
+    UNTRACK.give(to_detach.iter().filter_map(|t| t.take_tracked()).collect());
     if compact && sweep {
         TRACKERS_SWEPT.store(TRACKERS_TAKEN.load(Ordering::Acquire), Ordering::Relaxed);
     }
