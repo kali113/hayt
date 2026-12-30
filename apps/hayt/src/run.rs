@@ -974,6 +974,9 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::steady_areas::install(image.base(), image.info().size_of_image as usize) };
+    // A model's mesh changes blend over 400 ms (`HAYT_LOD_CROSSFADE`).
+    // SAFETY: the title is mapped and none of its threads runs yet.
+    unsafe { crate::lod_fade::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,

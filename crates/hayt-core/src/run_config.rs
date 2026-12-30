@@ -855,6 +855,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_WATCH_SUBPAGES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH_RECHECK", category: SettingCategory::EngineBaseline, default_value: "360", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MIPS_ON_CARD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_LOD_CROSSFADE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TEXTURE_FADE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PAGER_ARENA", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RESIDENCY_KEEP", category: SettingCategory::EngineBaseline, default_value: "250", affects_shader_cache: false },
@@ -1752,6 +1753,12 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-24gb-idle"));
+    }
+
+    // The wide blend bands of grouped models draw two meshes for as long as an object stays in one: GPU time that
+    // Apple families 7 and 8 and 16 GB Macs are not given. Single models blend everywhere. Not measured.
+    if h.gpu_family < 9 || h.ram_gb <= 16 {
+        set(&mut entries, "HAYT_LOD_CROSSFADE", "single", ValueSource::HardwarePolicy("lod-crossfade-single"));
     }
 
     // The 16 GB safe profile keeps bounds checks, so joined buffer reads stay off there.
@@ -3555,6 +3562,15 @@ mod tests {
     #[test]
     fn redstone_neural_from_apple9_on() {
         assert_eq!([7, 8, 9, 10, 11].map(redstone_neural_for_host), [false, false, true, true, true]);
+    }
+
+    #[test]
+    fn wide_lod_blend_bands_need_apple9_and_more_than_16gb() {
+        for (family, ram, value) in [(7, 64, "single"), (8, 24, "single"), (9, 16, "single"), (10, 16, "single"), (9, 24, "1"), (10, 64, "1")] {
+            let host = HostCaps { gpu_family: family, ram_gb: ram, ..HostCaps::default() };
+            let resolved = resolve(&ResolveInput { host, ..Default::default() });
+            assert_eq!(resolved.get("HAYT_LOD_CROSSFADE"), value, "apple{family} {ram} GB");
+        }
     }
 
     #[test]

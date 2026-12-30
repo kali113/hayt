@@ -114,6 +114,10 @@ Adapted code
   coming in over 250 ms, adapted from LarpSandwich Native by MochaMishu by way
   of Tequila (https://github.com/recompdev/tequila, commit 4d901129,
   GPL-3.0-or-later), written anew for Hayt's mip handles and Metal.
+- apps/hayt/src/lod_fade.rs: a model's change of mesh blended over 400 ms and
+  grouped models' wider blend bands, adapted from LarpSandwich Native by
+  MochaMishu by way of Tequila (https://github.com/recompdev/tequila, commit
+  4d901129, GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-shader/src/emit/full_reflections.rs: the wider cache of
   reflection texels for the three programs of the first temporal resolve,
   adapted from NEAT v0.2.0

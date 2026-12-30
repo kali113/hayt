@@ -27,6 +27,8 @@ mod hooks;
 mod inspect;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod job_batches;
+// A model's level of detail changes over 400 ms (`HAYT_LOD_CROSSFADE`).
+mod lod_fade;
 mod mods;
 // The title's mip streaming replaced whole (`HAYT_MIPS_ON_CARD`).
 #[cfg(windows)]
