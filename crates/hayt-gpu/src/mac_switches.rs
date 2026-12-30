@@ -1621,6 +1621,12 @@ pub(crate) fn join_reads() -> u8 {
     })
 }
 
+/// Each lane of a compute loop over light masks takes its own next light
+/// (`hayt_shader::emit::Options::light_descalar`). Always on.
+pub(crate) fn light_descalar() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod shader_clean_tests {
     use super::{lighter_shaders, shader_clean_passes, shader_clean_passes_with_superopt};
