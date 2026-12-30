@@ -53,6 +53,7 @@ PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "
 
 step "Redstone converter self-tests (no AMD file)"
 "$PYTHON_BIN" -I -B bridge/redstone/pruefen/test_redstone.py
+"$PYTHON_BIN" -I -B bridge/redstone/pruefen/test_neural.py
 
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
@@ -146,6 +147,9 @@ for test_script in \
     tools/tests/barrier-chains.sh \
     tools/tests/draw-runs.sh \
     tools/tests/redstone-net.sh \
+    tools/tests/redstone-turn.sh \
+    tools/tests/redstone-late.sh \
+    tools/tests/neural-bench.sh \
     tools/tests/redstone-camera.sh \
     tools/tests/redstone-hud.sh
 do

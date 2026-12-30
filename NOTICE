@@ -178,6 +178,14 @@ Adapted third-party GPL-3.0-or-later code
 - AMD Redstone frame generation setup/converter (bridge/redstone/) and Metal
   implementation (bridge/metal/redstone*.h) are adapted from HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+  So is the way over the Apple Neural Engine (bridge/redstone/coreml.py,
+  neural*.py, neural.sh, engine.sh, bridge/metal/redstone-neural.h,
+  redstone-engine.h, redstone-moves.h, redstone-deadline.h, redstone-spare.h,
+  redstone-turn.h, redstone-late.h, the acts in redstone-net.h and
+  tools/tests/redstone-turn.sh). That project
+  credits the idea and the first working version of it to 6e656f73.
+  The Core ML models are written on the user's Mac from AMD's model there and
+  are never part of this repository.
 
 No game files
 -------------

@@ -351,7 +351,7 @@ class Convert(unittest.TestCase):
     def test_made_by(self):
         code, out = run('--made-by')
         self.assertEqual((code, out.strip()), (0, convert.made_by()))
-        self.assertEqual(sorted(convert.PARTS), sorted(p.name for p in HERE.glob('*.py') if p.name not in ('setup.py', 'stuecke.py')))
+        self.assertEqual(sorted(convert.PARTS), sorted(p.name for p in HERE.glob('*.py') if p.name not in ('setup.py', 'stuecke.py', 'coreml.py', 'neural.py', 'neural_text.py')))
 
     def test_wrong_file(self):
         (self.folder/'a.dll').write_bytes(b'MZ')

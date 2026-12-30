@@ -39,6 +39,10 @@ pub const REDSTONE_MATH_M5: u64 = 1;
 pub const REDSTONE_MATH_SIMD: u64 = 2;
 pub const REDSTONE_MATH_SIMD32: u64 = 3;
 
+/// Whether Redstone's networks may go to the Neural Engine: `reserved[0]` byte 2 (`HardwarePolicy` selects it).
+pub const REDSTONE_NEURAL_SHIFT: u32 = 16;
+pub const REDSTONE_NEURAL_MASK: u64 = 0xff;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -227,8 +231,14 @@ impl BridgeConfig {
 
     /// Packs the `HardwarePolicy`-selected Redstone math mode into byte 1 of `reserved[0]`.
     pub fn set_redstone_math(&mut self, math: u64) {
-        self.reserved[0] = (self.reserved[0] & FG_KIND_MASK)
+        self.reserved[0] = (self.reserved[0] & !(REDSTONE_MATH_MASK << REDSTONE_MATH_SHIFT))
             | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
+    }
+
+    /// Packs the `HardwarePolicy` choice for the Neural Engine into byte 2 of `reserved[0]`.
+    pub fn set_redstone_neural(&mut self, allowed: bool) {
+        self.reserved[0] = (self.reserved[0] & !(REDSTONE_NEURAL_MASK << REDSTONE_NEURAL_SHIFT))
+            | (u64::from(allowed) << REDSTONE_NEURAL_SHIFT);
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -314,6 +324,11 @@ mod tests {
         assert_eq!(rs.fg_enabled, 1);
         assert_eq!(rs.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
         assert_eq!((rs.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+        rs.set_redstone_neural(true);
+        rs.set_redstone_math(REDSTONE_MATH_M5);
+        assert_eq!(rs.reserved[0], FG_KIND_REDSTONE | REDSTONE_MATH_M5 << 8 | 1 << 16);
+        rs.set_redstone_neural(false);
+        assert_eq!(rs.reserved[0], FG_KIND_REDSTONE | REDSTONE_MATH_M5 << 8);
         assert_eq!(rs.reserved[2], 0);
         assert_eq!(rs.reserved[3], 0);
     }
