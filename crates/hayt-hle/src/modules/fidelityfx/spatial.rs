@@ -201,6 +201,13 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
     OK
 }
 
+/// The vertical field of view in degrees, from radians (or degrees, where it is too large for radians); `None` where
+/// the title gives none.
+fn fov_degrees(raw: f32) -> Option<f32> {
+    (raw.is_finite() && raw > 0.0)
+        .then(|| if raw <= std::f32::consts::PI { raw.to_degrees() } else { raw }.clamp(1.0, 179.0))
+}
+
 /// The camera planes, the
 /// vertical field of view and the frame time the title gives its
 /// FidelityFX dispatch, as MetalFX frame interpolation wants them (near
@@ -224,16 +231,7 @@ fn normalize_camera(
     if infinite || !far.is_finite() || far <= near || far > 1e6 {
         far = (near * 100_000.0).clamp(10_000.0, 1e6);
     }
-    let fov_deg = if raw_fov_rad.is_finite() && raw_fov_rad > 0.0 {
-        let deg = if raw_fov_rad <= std::f32::consts::PI {
-            raw_fov_rad.to_degrees()
-        } else {
-            raw_fov_rad
-        };
-        deg.clamp(1.0, 179.0)
-    } else {
-        60.0
-    };
+    let fov_deg = fov_degrees(raw_fov_rad).unwrap_or(60.0);
     let dt_s = if raw_frame_ms.is_finite() && raw_frame_ms > 0.0 {
         (raw_frame_ms * 1e-3).clamp(0.001, 0.25)
     } else {
@@ -253,6 +251,10 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let mut output = [d.rest[6], d.rest[7]];
         if output == [0; 2] { output = ctx.max_output; }
         if (0..2).any(|i| input[i] > ctx.max_render[i] || output[i] > ctx.max_output[i]) { return PARAMETER; }
+        // The mouse's stick goes by how far the view has narrowed for aiming.
+        if let Some(fov) = fov_degrees(f32::from_bits(d.rest[15])) {
+            hayt_gpu::external::set_field_of_view(fov);
+        }
         let m = mode();
         if m == UpscaleMode::Bilinear {
             if !hayt_gpu::external::spatial_upscale(d.list.cast(), d.resources[0].resource.cast(), d.resources[6].resource.cast(), input, output) {

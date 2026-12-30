@@ -107,7 +107,7 @@ After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE
 | Input | On foot |
 |---|---|
 | W A S D, G (held) | Move, walk |
-| Mouse | Camera (direct on supported builds) |
+| Mouse | Camera (direct on supported builds; elsewhere through the right stick, by the title's own stick curves on foot and with a weapon up, so the camera still turns as far as the hand goes) |
 | Left / right button | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
 | Tab (held) + mouse | Weapon wheel; Q or Mouse5 turns its page |
@@ -134,7 +134,7 @@ Use **WASD** to drive while the arrows navigate the phone. Up opens the phone an
 
 **Flying:** W / S throttle, A / D (or keypad 7 / 9) rudder, the mouse pitches and rolls (pull it down to climb; Alt held looks around), keypad 8 / 5 and 4 / 6 too (F10's "Fly the plane with" set to keys gives I / K pitch, J / L roll and I J K L the camera instead), Space or keypad 0 fire, G gear.
 
-**Map:** drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint.
+**Map:** the mouse moves the crosshair, about as far as the pointer would go over the screen. Drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint. A button held since before the map opened does nothing on it.
 
 In **Hayt.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. In the game, F10’s Keys page changes them too: pick an action, press Enter, then the new key or mouse button (Esc cancels, Backspace restores the default, Delete unbinds). A change works as soon as the menu closes; the on-screen button prompts show it from the next start. Keys set this way show as "yours", and later default changes leave them alone.
 

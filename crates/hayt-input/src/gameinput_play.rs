@@ -9,7 +9,8 @@
 //!   `HAYT_WHEEL_SLOTS` gives the slots' angles in degrees clockwise from the top, for keys 1 to 8.
 //! - While Tab holds the wheel open the mouse points the stick, and it stays where you leave it.
 //! - Held, the drag keys give a stick to the mouse (puzzles); Alt gives the mouse to the right stick.
-//! - On the map the mouse pans, the wheel zooms, left click is A, right click B, middle click X.
+//! - On the map the mouse moves the crosshair, the left button held drags the map, the wheel zooms, left and right
+//!   click are A, middle click X.
 //! - `[` and `]` make the mouse look slower and faster.
 
 use std::sync::LazyLock;
@@ -144,6 +145,10 @@ pub(super) struct Play {
     map_click_until: u64,
     /// The drag's travel not yet given to the stick (mouse points), so a drag moves the map steadily.
     map_pan: (f32, f32),
+    /// The map was open at the last poll, and the mouse buttons down since before it opened: a shot or an aim, not
+    /// a click on it.
+    on_map: bool,
+    map_stale: Vec<u8>,
     /// Where the mouse has put the flying stick, and when.
     fly: ((f32, f32), u64),
     /// Where the mouse has turned the sticks while `spin` is held; `None` until it moves in this hold.
@@ -228,8 +233,18 @@ impl Play {
             zoom: 1.0,
         };
 
+        if !title.map {
+            self.on_map = false;
+            self.map_drag = None;
+            self.map_click_until = 0;
+        }
         if title.map {
-            // The mouse pans, the wheel zooms, the buttons are A / B / X.
+            if !std::mem::replace(&mut self.on_map, true) {
+                self.map_stale = vec![MOUSE_LEFT, MOUSE_RIGHT, MOUSE_MIDDLE];
+            }
+            self.map_stale.retain(|vk| down.contains(vk));
+            let clicked = |vk: u8| down.contains(&vk) && !self.map_stale.contains(&vk);
+            // The mouse moves the crosshair, the wheel zooms, the buttons are A / X.
             let mut buttons = 0;
             for &(action, bits) in BUTTONS {
                 let bits = if action == "menu" && menu_back { B } else { bits };
@@ -249,13 +264,13 @@ impl Play {
             // As on a web map: the right button places the waypoint (A at the map's cursor), the middle one is X;
             // Escape and Backspace go back.
             for (vk, bits) in [(MOUSE_RIGHT, A), (MOUSE_MIDDLE, X)] {
-                if down.contains(&vk) {
+                if clicked(vk) {
                     buttons |= bits;
                 }
             }
             // The left button held drags the map; let go soon after going down, with the mouse hardly moved, it is
-            // a click: A (a waypoint, a pick). The mouse moved with no button held leaves the map where it is.
-            let left = down.contains(&MOUSE_LEFT);
+            // a click: A (a waypoint, a pick).
+            let left = clicked(MOUSE_LEFT);
             match (left, self.map_drag) {
                 (true, None) => self.map_drag = Some((now, motion.0.hypot(motion.1))),
                 (true, Some((since, moved))) => self.map_drag = Some((since, moved + motion.0.hypot(motion.1))),
@@ -296,12 +311,14 @@ impl Play {
                 self.map_pan = (0.0, 0.0);
                 (0.0, 0.0)
             };
+            // Else the mouse moves the crosshair over it, by the left stick.
+            let (aim_x, aim_y) = if left { (0.0, 0.0) } else { mouse_stick };
             let out = PadState {
                 buttons,
                 right_trigger: f32::from(u8::from(scroll & LEFT != 0)),
                 left_trigger: f32::from(u8::from(scroll & RIGHT != 0)),
-                left_x: (axis("move_right", "move_left") - pan_x).clamp(-1.0, 1.0),
-                left_y: (axis("move_up", "move_down") - pan_y).clamp(-1.0, 1.0),
+                left_x: (axis("move_right", "move_left") + aim_x - pan_x).clamp(-1.0, 1.0),
+                left_y: (axis("move_up", "move_down") + aim_y - pan_y).clamp(-1.0, 1.0),
                 ..Default::default()
             };
             return (
@@ -714,10 +731,7 @@ mod tests {
     fn on_the_map_a_drag_pans_and_a_click_is_a() {
         let mut play = Play::default();
         let mut at = |down: &[u8], motion: (f32, f32), t: u64| play.apply(PadState::default(), down, MAP, motion, t);
-        // The mouse alone moves nothing.
-        let (pad, look) = at(&[], (6.0, 0.0), 0);
-        assert_eq!((pad.buttons, pad.left_x), (0, 0.0));
-        assert!(look.paused);
+        assert!(at(&[], (0.0, 0.0), 0).1.paused);
         // Held and moved: the map is dragged, no A; a small move still gets past the dead zone, and the stored
         // travel keeps paying out while the button is held.
         let (pad, _) = at(&[MOUSE_LEFT], (6.0, 0.0), 10_000);
@@ -737,6 +751,35 @@ mod tests {
         assert_eq!(at(&[], (0.0, 0.0), 1_300_000).0.buttons & A, 0);
         // The right button places the waypoint: A, not back.
         assert_eq!(at(&[MOUSE_RIGHT], (0.0, 0.0), 2_000_000).0.buttons & (A | B), A);
+    }
+
+    #[test]
+    fn on_the_map_the_mouse_moves_the_crosshair() {
+        let mut play = Play::default();
+        let mouse = PadState { right_x: 0.5, right_y: -0.25, ..Default::default() };
+        let (pad, look) = play.apply(mouse, &[], MAP, (6.0, 3.0), 0);
+        assert!(look.paused);
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y, pad.buttons), (0.5, -0.25, 0.0, 0.0, 0));
+        // The keys go on top, and a drag is the map's alone.
+        assert_eq!(play.apply(mouse, b"D", MAP, (6.0, 3.0), 8_000).0.left_x, 1.0);
+        assert_eq!(play.apply(mouse, &[MOUSE_LEFT], MAP, (6.0, 0.0), 16_000).0.left_x, -0.5);
+    }
+
+    /// Whoever opens the map with a mouse button down has shot or aimed, and sets no waypoint with it.
+    #[test]
+    fn a_button_from_before_the_map_is_no_click_on_it() {
+        let mut play = Play::default();
+        let mut at = |down: &[u8], title, t| play.apply(PadState::default(), down, title, (0.0, 0.0), t).0.buttons & A;
+        for (n, button) in [MOUSE_LEFT, MOUSE_RIGHT].into_iter().enumerate() {
+            let t = n as u64 * 1_000_000;
+            at(&[button], FOOT, t);
+            assert_eq!(at(&[button], MAP, t + 8_000), 0);
+            assert_eq!(at(&[], MAP, t + 16_000), 0);
+            // The next click counts.
+            let down = at(&[button], MAP, t + 24_000);
+            assert_eq!(down | at(&[], MAP, t + 32_000), A);
+            at(&[], FOOT, t + 40_000);
+        }
     }
 
     #[test]

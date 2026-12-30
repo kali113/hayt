@@ -335,7 +335,8 @@ When `HAYT_UPSCALER` or a custom render scale is applied without `HAYT_OUTPUT`, 
 |---|---|---|
 | `HAYT_KEYMAP` | `pc` | `legacy` brings back the older keyboard table |
 | `HAYT_MOUSE_PAD` | on | `0` turns mouse look off |
-| `HAYT_MOUSE_SENS`, `HAYT_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
+| `HAYT_MOUSE_SENS` | `1` | Mouse look speed |
+| `HAYT_MOUSE_DEADZONE` | | Any value (`0` to `0.45`) replaces the title's measured stick curves with a plain velocity stick that starts past this dead zone, where the mouse drives a stick instead of the camera itself (`HAYT_MOUSE_CAMERA=stick`, the Xbox layout, an unrecognised executable, the map) |
 | `HAYT_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `HAYT_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
 | `HAYT_PAD_RUMBLE` | `0` | `1` turns XInput rumble on |
