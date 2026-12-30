@@ -4430,6 +4430,7 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
         }
         return None;
     };
+    let mut runs: crate::metal::once::Runs = Vec::new();
     let mut entry_runs: Vec<(usize, u32, usize, u32)> = Vec::new();
     for (k, (&(heap, index), &entry)) in last_entries.iter().enumerate() {
         // SAFETY: inside the staging memory, page-aligned.
@@ -4446,13 +4447,9 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
         let h = &heaps[&heap];
         let to = u64::from(first) * entry_size as u64;
         let len = u64::from(n) * entry_size as u64;
-        stream.copy((buffer, (k * entry_size) as u64), (h.handle, to), len);
+        runs.push((h.handle, to, (k * entry_size) as u64, len));
         if !h.sampler {
-            stream.copy(
-                (buffer, (tex_off + k * entry_size) as u64),
-                (h.handle, hayt_shader::emit::TEX_HEAP_BYTE_OFFSET + to),
-                len,
-            );
+            runs.push((h.handle, hayt_shader::emit::TEX_HEAP_BYTE_OFFSET + to, (tex_off + k * entry_size) as u64, len));
         }
     }
     if !last_addrs.is_empty() {
@@ -4468,11 +4465,7 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
         for (heap, first, k, n) in addr_runs {
             if let Some((_, addresses, _)) = &heaps[&heap].memory {
                 let to = u64::from(first) * addr_size as u64;
-                stream.copy(
-                    (buffer, (addr_off + k * addr_size) as u64),
-                    (addresses.handle(), to),
-                    u64::from(n) * addr_size as u64,
-                );
+                runs.push((addresses.handle(), to, (addr_off + k * addr_size) as u64, u64::from(n) * addr_size as u64));
             }
         }
     }
@@ -4489,16 +4482,15 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
         for (heap, first, k, n) in stride_runs {
             if let Some(strides) = &heaps[&heap].strides {
                 let to = u64::from(first) * stride_size as u64;
-                stream.copy(
-                    (buffer, (stride_off + k * stride_size) as u64),
-                    (strides.handle(), to),
-                    u64::from(n) * stride_size as u64,
-                );
+                runs.push((strides.handle(), to, (stride_off + k * stride_size) as u64, u64::from(n) * stride_size as u64));
             }
         }
     }
+    let once = crate::metal::once::Once::Entries { buffer, runs };
+    once.record(stream, false);
     stream.barrier();
     staging.keep(published);
+    staging.once(once);
     Some(staging)
 }
 

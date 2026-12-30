@@ -644,6 +644,7 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
         return None;
     };
     let runs = coalesce_entry_runs(&sorted_entries);
+    let mut copies: super::once::Runs = Vec::new();
     let mut elem_idx = 0usize;
     for t in &live {
         let table_base = elem_idx;
@@ -657,14 +658,13 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
             let first_entry = resolved[run_start].0;
             let dst_byte_off = ((LEVEL1 + 2 * first_entry) * 4) as u64;
             let src_byte_off = ((table_base + run_start) * elem_size) as u64;
-            stream.copy(
-                (src_buf, src_byte_off),
-                (t.dwords.handle(), dst_byte_off),
-                (run_len * elem_size) as u64,
-            );
+            copies.push((t.dwords.handle(), dst_byte_off, src_byte_off, (run_len * elem_size) as u64));
         }
     }
+    let once = super::once::Once::Entries { buffer: src_buf, runs: copies };
+    once.record(stream, false);
     stream.barrier();
+    staging.once(once);
     GPU_PAGE_PATCH_ENTRIES.fetch_add(resolved.len() as u64, Ordering::Relaxed);
     GPU_PAGE_PATCH_BATCHES.fetch_add(1, Ordering::Relaxed);
     staging.keep_page_patches(PagePatchPublished { entries: sorted_entries, _keep_tables: live });

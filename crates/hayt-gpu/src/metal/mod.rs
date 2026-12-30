@@ -18,6 +18,9 @@ pub(crate) mod governor;
 #[cfg(windows)]
 pub(crate) mod memory;
 pub(crate) mod mipcard;
+// What only one submission brings to the card is brought again if the GPU lost it.
+#[cfg(windows)]
+pub(crate) mod once;
 #[cfg(windows)]
 pub(crate) mod pages;
 #[cfg(windows)]

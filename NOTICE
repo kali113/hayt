@@ -180,6 +180,12 @@ Adapted code
   section 7 b):
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
+- crates/hayt-gpu/src/metal/once.rs and its use in queue.rs, texture.rs and
+  mipcard.rs (what a GPU error lost is brought to the card again), adapted from
+  HybridMac (GPL-3.0-or-later), Copyright (C) 2026 bobaknabe, and changed for
+  Hayt. Under that project's additional term (GPL version 3, section 7 b):
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
 - crates/hayt-formats/src/texture/render.rs and the maps of pools and rivers in
   crates/hayt-gpu/src/texback.rs (`HAYT_WATER_FLOW`), adapted from HybridMac
   (GPL-3.0-or-later), Copyright (C) 2026 bobaknabe, and changed for Hayt. Under

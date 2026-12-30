@@ -212,6 +212,8 @@ struct Owed {
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
     staging: Vec<super::texture::Staging>,
+    /// How often what it brings to the card was brought again already ([`super::once`]).
+    tries: u32,
 }
 
 /// Per-segment CPU completion write ranges paired with that segment's
@@ -950,7 +952,10 @@ fn complete() -> bool {
         let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
-            out.push(c.owed.pop_front().unwrap().1);
+            let mut owed = c.owed.pop_front().unwrap().1;
+            // Here, where they come in their order, whichever thread pays.
+            once_ended(&mut owed, m.errors());
+            out.push(owed);
         }
         out
     };
@@ -967,6 +972,120 @@ fn complete() -> bool {
         COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     true
+}
+
+/// What has to be brought to the card again after an error ([`super::once`]).
+struct Again {
+    /// The errors counted when the last submission ended.
+    errors: u64,
+    /// An error was counted, and nothing has been brought again since: what ends now may be lost.
+    open: bool,
+    kept: super::once::Kept<Vec<super::texture::Staging>>,
+    /// The title's textures uploaded by what may be lost.
+    fed: Vec<std::sync::Weak<super::texture::MetalTexture>>,
+}
+
+static AGAIN: Mutex<Again> =
+    Mutex::new(Again { errors: 0, open: false, kept: super::once::Kept::new(), fed: Vec::new() });
+/// [`Again::open`], looked at before every submission.
+static AGAIN_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Submission `owed` has ended, with `errors` counted so far: what only it brings to the card is kept while it may be lost.
+/// Told of all submissions in their order, under the completion lock.
+fn once_ended(owed: &mut Owed, errors: u64) {
+    let mut again = AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if errors != again.errors {
+        again.errors = errors;
+        again.open = true;
+        AGAIN_OPEN.store(true, Ordering::Release);
+    }
+    if !again.open {
+        return;
+    }
+    let fed = owed.segments.iter().flat_map(|(s, _)| s.fed()).chain(owed.staging.iter().flat_map(super::texture::Staging::fed));
+    again.fed.extend(fed.cloned());
+    let (once, mut rest): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut owed.staging).into_iter().partition(|s| !s.kept().is_empty());
+    if once.is_empty() {
+        again.kept.lost_empty();
+    } else {
+        rest.extend(again.kept.ended(true, owed.tries, once).into_iter().flatten());
+    }
+    // (What is given up goes with `owed`, outside the locks.)
+    owed.staging = rest;
+}
+
+/// Before the submit thread hands the bridge the next work: after an error it lets the GPU run dry, and what lost
+/// submissions alone would have brought to the card is brought again, ahead of all that reads it ([`super::once`]).
+fn bring_again(m: &super::Metal) {
+    if !AGAIN_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    /// How long a submission waits for the GPU to run dry, and how long none does after that one: errors that keep coming
+    /// must not have every submission wait.
+    const PATIENCE: Duration = Duration::from_millis(200);
+    const REST: Duration = Duration::from_millis(250);
+    static WAITED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    if waited.is_some_and(|t| t.elapsed() < REST) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    m.wait(last, PATIENCE);
+    // What an ended submission brought is known once the completion thread has taken it.
+    while !COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).owed.is_empty() {
+        *waited = Some(std::time::Instant::now());
+        if began.elapsed() >= PATIENCE {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    *waited = Some(std::time::Instant::now());
+    let (kept, given_up, fed) = {
+        let mut again = AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        again.open = false;
+        AGAIN_OPEN.store(false, Ordering::Release);
+        (again.kept.take(), again.kept.given_up(), std::mem::take(&mut again.fed))
+    };
+    let mut anew: Vec<_> = fed.iter().filter_map(std::sync::Weak::upgrade).collect();
+    anew.sort_unstable_by_key(|t| Arc::as_ptr(t) as usize);
+    anew.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let anew = anew.iter().filter(|t| t.upload_anew()).count();
+    let (submissions, tries) = kept.as_ref().map_or((0, 0), |(jobs, tries)| (jobs.len(), *tries));
+    let (mut stream, mut staging, mut count) = (super::Stream::default(), Vec::new(), [0; 3]);
+    for job in kept.into_iter().flat_map(|(jobs, _)| jobs) {
+        for once in job.iter().flat_map(super::texture::Staging::kept) {
+            // Each may read or write what the one before it wrote.
+            stream.barrier();
+            once.record(&mut stream, true);
+            let n = once.count();
+            count = std::array::from_fn(|i| count[i] + n[i]);
+        }
+        staging.extend(job);
+    }
+    if count == [0; 3] && anew == 0 {
+        return;
+    }
+    stream.barrier();
+    let serial = (count != [0; 3]).then(|| m.submit_words(stream.sealed(), 0).ok()).flatten();
+    tracing::warn!(
+        serial,
+        submissions,
+        tries,
+        levels = count[0],
+        levels_taken_over = count[1],
+        entry_bytes = count[2],
+        textures_uploaded_anew = anew,
+        given_up,
+        "metal: after a GPU error, what lost submissions alone would have brought to the card is brought again"
+    );
+    if let Some(serial) = serial {
+        let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+        c.last = c.last.max(serial);
+        owe(&mut c.owed, serial, Owed { serial, staging, tries, ..Default::default() });
+        OWING.notify_one();
+    }
 }
 
 fn pay(owed: Owed) {
@@ -1644,6 +1763,7 @@ fn workers() {
                             }
                             continue;
                         }
+                        bring_again(m);
                         let res = m.submit_words(words.payload(&mut scratch), stood(joined));
                         if scratch.capacity() > 128 * 1024 {
                             scratch = Vec::new();
@@ -1681,6 +1801,7 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging, .. } => {
+                        bring_again(m);
                         let res = m.submit_words(stream.sealed(), stood(joined));
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

@@ -249,6 +249,11 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
+    /// The title's textures it uploads.
+    pub(crate) fn fed(&self) -> impl Iterator<Item = &std::sync::Weak<MetalTexture>> {
+        self.staging.iter().flat_map(crate::metal::texture::Staging::fed)
+    }
+
     /// Expands any recorded rectangle-list input-layout vertex buffers and fills
     /// any unwrapped buffer-to-texture staging uploads from live title memory
     /// before submission.
@@ -5477,7 +5482,7 @@ impl Recording {
     /// Brings copy source `t` up to date with what the title wrote into its
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
-    fn fresh(&mut self, t: &MetalTexture) {
+    fn fresh(&mut self, t: &Arc<MetalTexture>) {
         if let Some(staging) = t.refresh_now(crate::frame::current(), &mut self.current.stream) {
             self.current.staging.push(staging);
         }
@@ -5487,7 +5492,7 @@ impl Recording {
     /// skipped it while `live_slots == 0` and it was never uploaded, so partial
     /// GPU copies into it never leave sibling CPU-written mips/texels stale once
     /// `gpu_wrote` runs.
-    fn fresh_dst_if_skipped(&mut self, t: &MetalTexture) {
+    fn fresh_dst_if_skipped(&mut self, t: &Arc<MetalTexture>) {
         if t.skipped_unuploaded() {
             self.end_pass();
             self.fresh(t);
