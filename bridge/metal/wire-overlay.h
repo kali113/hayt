@@ -211,7 +211,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    if (c <= 0.0f) return;\n"
     "    list_wire(wires, p, z);\n"
     "    float4 v = dst.read(p);\n"
-    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
+    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(v, p);\n"
     "}\n"
     "kernel void wire_resolve_rgb9e5(texture2d<half, access::read> cov [[texture(0)]],\n"
@@ -235,7 +235,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    if (c <= 0.0f) return;\n"
     "    list_wire(wires, p, z);\n"
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
-    "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
+    "    v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
     "}\n";
 
