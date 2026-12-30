@@ -92,6 +92,9 @@ mod mask_count;
 // mac: `HAYT_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+/// Full-screen 16:9 films on wider outputs.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod video_aspect;
 // mac (`HAYT_METAL_RT`): the title's descriptions of its ray-tracing structures, read at its calls.
 #[cfg(windows)]
 mod rt;

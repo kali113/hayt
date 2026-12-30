@@ -108,6 +108,13 @@ Adapted code
   render size, since the title draws none at the full size, adapted from
   WinMac (https://github.com/sahib453/WinMac, commits 0fce871 and 812f4a9 by
   sahib453, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/video_aspect.rs and its use in
+  crates/hayt-gpu/src/list/metal.rs: full-screen 16:9 films fitted on wider
+  outputs, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  eaada174 by SimoneBuccolieri, GPL-3.0-or-later) and from Florida Driving Sim
+  by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which takes it
+  from WinMac #657, changed for Hayt.
 - crates/hayt-ultrawide/src/wide.rs: on outputs wider than 16:9, no side bars
   in cutscenes, the HUD's and menus' contents in the 16:9 middle, whole pages
   and title cards at their 16:9 size, adapted from larp-more-better by
