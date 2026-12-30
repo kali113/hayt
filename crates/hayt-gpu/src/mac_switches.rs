@@ -1627,6 +1627,12 @@ pub(crate) fn light_descalar() -> bool {
     true
 }
 
+/// What a branch proved about several conditions together is not asked again of each
+/// (`hayt_shader::emit::Options::guard_chains`). Always on.
+pub(crate) fn guard_chains() -> bool {
+    true
+}
+
 /// A number compared with one constant after another is looked up in a table
 /// (`hayt_shader::emit::Options::number_chains`). Always on.
 pub(crate) fn number_chains() -> bool {

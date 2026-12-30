@@ -144,6 +144,11 @@ Adapted code
   comparisons with constants as a table, adapted from ZverDVD by Animacustoms
   (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/bitcode/opt/guard_chains.rs: guards a branch on
+  all their conditions settled, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has the idea from HybridMac by bobaknabe (commit
+  9921af4; its additional term below); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the

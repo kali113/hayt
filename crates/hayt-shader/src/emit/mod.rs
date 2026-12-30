@@ -1025,6 +1025,9 @@ pub struct Options {
     /// takes its own next light (`bitcode::opt::light_descalar`): the same
     /// results. The shader cache keys on it. Mac.
     pub light_descalar: bool,
+    /// What a branch proved about several conditions together is not asked again of each
+    /// (`bitcode::opt::guard_chains`): the same results. The shader cache keys on it. Mac.
+    pub guard_chains: bool,
     /// A number compared with one constant after another is looked up in a table
     /// (`bitcode::opt::number_chains`): the same results. The shader cache keys on it. Mac.
     pub number_chains: bool,
@@ -1787,6 +1790,7 @@ fn emit_pruned(
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
     let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
     let _light_descalar = shader::LightDescalarScope::new(options.light_descalar);
+    let _guard_chains = shader::GuardChainsScope::new(options.guard_chains);
     let _number_chains = shader::NumberChainsScope::new(options.number_chains);
     let _root_powers = shader::RootPowersScope::new(options.root_powers);
     let _last_step = shader::LastStepScope::new(options.last_step);
