@@ -777,6 +777,8 @@ pub(crate) struct Recording {
     /// last draw's arguments start.
     runs: merge::PassRuns,
     args_word: usize,
+    /// The sun shadow mask written by the dispatches just recorded, not yet copied ([`crate::sun_mask`]).
+    sun_pending: Option<Arc<MetalTexture>>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
@@ -871,6 +873,7 @@ impl Default for Recording {
             pull: Default::default(),
             runs: Default::default(),
             args_word: 0,
+            sun_pending: None,
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
@@ -1565,6 +1568,7 @@ impl Recording {
         self.flush_pending_rt_collecting();
         self.flush_pending_clears("close_with");
         self.end_pass();
+        self.copy_sun_mask();
         if !self.texback_targets.is_empty() {
             self.current.stream.barrier();
             for target in self.texback_targets.drain(..) {
@@ -3958,6 +3962,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.note_hair_rows(p);
         r.flush_pending_clears("dispatch_with");
         r.end_pass();
+        r.sun_mask_ends(p);
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
         let heaps = r.heap_handles();
@@ -4026,6 +4031,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_fixes = arg_fixes;
         r.ambient(p);
         r.alpha_light(p);
+        r.sun_mask_written(p);
     });
 }
 
@@ -5378,6 +5384,7 @@ impl Recording {
             self.note_hair_rows(p);
             self.flush_pending_clears("indirect");
             self.end_pass();
+            self.sun_mask_ends(p);
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
             self.pending_twin_uses.clear();
@@ -5412,6 +5419,7 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             self.ambient(p);
             self.alpha_light(p);
+            self.sun_mask_written(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
@@ -5677,6 +5685,49 @@ impl Recording {
     /// textures, formats of different texel sizes, regions past a wrap.
     fn copy_region(&mut self, dst: &super::CopyLocation, at: [u32; 3], src: &super::CopyLocation, source_box: Option<[u32; 6]>) -> bool {
         self.copy_region_inner(dst, at, src, source_box, true)
+    }
+
+    /// Before a dispatch of `p`: the mask its predecessors wrote is copied, unless `p` writes on into it.
+    fn sun_mask_ends(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        if self.sun_pending.is_some() && !p.stages.first().is_some_and(|s| crate::sun_mask::writes(&s.0.hash)) {
+            self.copy_sun_mask();
+        }
+    }
+
+    /// Records the copy of the pending mask for the made frames.
+    fn copy_sun_mask(&mut self) {
+        let Some(t) = self.sun_pending.take() else { return };
+        self.current.stream.barrier();
+        let size = u64::from(t.width) | (u64::from(t.height) << 32);
+        self.current.stream.clear_uav(crate::sun_mask::KEEP, t.handle, 0, size, 1, [0; 4]);
+        self.current.stream.barrier();
+        self.current.keep.push(t);
+    }
+
+    /// After a dispatch of `p`: notes the image it wrote if it is one of the title's sun shadow programs.
+    fn sun_mask_written(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        if !p.stages.first().is_some_and(|s| crate::sun_mask::writes(&s.0.hash)) || !crate::sun_mask::on() {
+            return;
+        }
+        let (slot, offset) = crate::sun_mask::MASK;
+        let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
+        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
+        let placed = crate::descriptor::host::placed_texture(&pin);
+        let mask = match placed.as_ref().unwrap_or(&pin) {
+            &View::Unordered(r, ..) if r != 0 => r as This,
+            _ => return,
+        };
+        let Some(t) = crate::metal::texture::texture(mask) else { return };
+        if t.kind != crate::metal::texture::kind::TWO {
+            return;
+        }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(width = t.width, height = t.height, format = t.format, "metal: the sun shadow mask is kept for made frames"));
+        if self.sun_pending.as_ref().is_some_and(|had| had.handle != t.handle) {
+            self.copy_sun_mask();
+        }
+        self.sun_pending = Some(t);
     }
 
     /// Tracks the hair colour-row lookup textures bound by a hair resolve dispatch.
