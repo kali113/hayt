@@ -454,4 +454,15 @@ mod tests {
         plain.m.terminate(plain.entry, super::super::bitcode::Term::Ret);
         assert!(!make_host(plain.finish()).uses_ray_queries());
     }
+
+    /// A container that is not there says neither yes nor no: whoever must not miss a ray takes it for a yes.
+    #[test]
+    fn a_container_set_aside_does_not_say_there_are_no_rays() {
+        let mut plain = Shader::new(false);
+        plain.m.terminate(plain.entry, super::super::bitcode::Term::Ret);
+        let plain = plain.finish();
+        assert_eq!(super::super::asks_ray_queries(&plain), Some(false));
+        assert_eq!(super::super::asks_ray_queries(&[]), None);
+        assert_eq!(super::super::asks_ray_queries(&plain[..plain.len() / 2]), None);
+    }
 }

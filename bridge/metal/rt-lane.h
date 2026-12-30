@@ -17,7 +17,7 @@
 // failed: all is encoded in the one order, as before. Every other family ignores the marks and is encoded as before.
 #ifndef HAYT_RT_LANE_H
 #define HAYT_RT_LANE_H
-#include "hayt-family.h"
+// (hayt_family is hayt-family.h's, which the bridge has before this.)
 
 // Header bits of the stream's commands, above their kind and length (crates/hayt-gpu/src/metal/stream.rs).
 #define RL_BESIDE  (1ull << 32) // a structure command that may run beside
