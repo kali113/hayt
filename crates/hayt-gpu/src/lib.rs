@@ -263,6 +263,9 @@ pub mod pager;
 mod sampler;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod light_limits;
 
 /// Translation settings shared by a launch and its offline shader pass.
 #[cfg(any(windows, target_os = "macos"))]
