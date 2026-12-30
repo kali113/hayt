@@ -6,6 +6,9 @@ ausgefuehrt und danach geloescht. Unser Umwandler (bridge/redstone/convert.py) m
 Anordnung, mit dem Uebersetzer spirv-cross von Khronos. Der muss genau die Fassung sein, mit der wir geprueft haben: Ein anderer schreibt anderen Text,
 und das merkt der Umwandler an seinen Pruefsummen. Dann baut Setup diesen einen aus dem Quelltext, ohne Homebrew.
 
+In neural/ darin liegen beide Netze noch einmal als Core-ML-Modelle fuer die Neural Engine, ein Ordner je Ausgabe (neural.py), und die Bibliothek, die sie rechnen laesst
+(engine.sh). neural() macht und prueft sie. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+
 Alles liegt in ~/Library/Application Support/Hayt/redstone. In amd/ darin bleibt, was aus AMDs Datei gebraucht wird: So macht ein Update den Rest neu, ohne Frage und ohne Netz."""
 import concurrent.futures
 import contextlib
@@ -25,6 +28,7 @@ from stuecke import Stueck
 NAME, ORDNER, MARKE = 'AMD Redstone', 'redstone', 'redstone.json'
 WERKZEUG = Path(__file__).resolve().parent
 UMWANDELN, PROBE = WERKZEUG/'convert.py', WERKZEUG/'smoke.sh'
+NEURAL, NEURAL_PROBE, NEURAL_BIBLIOTHEK, NEURAL_ORDNER = WERKZEUG/'neural.py', WERKZEUG/'neural.sh', WERKZEUG/'engine.sh', 'neural'
 SDK = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/'      # AMD FidelityFX SDK 2.4.0
 DLL = Stueck("AMD's frame generation file", 'd002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4', 36806928, SDK+'Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll')
 LIZENZ = Stueck("AMD's licence", '410f9c138e766e846acf2dc93db768198def0293a017d7e3296815b451688dbe', 65681, SDK+'docs/license.md')      # nennt diese Datei unter der MIT-Lizenz
@@ -147,6 +151,88 @@ def pruefen(o):
     if not (Path(o)/MARKE).is_file():
         return 'fehlt' if not (Path(o)/'amd/model.bin').is_file() else 'alt'
     return {0: 'gut', 3: 'alt'}.get(umwandler('--check', o)[0], 'kaputt')
+
+
+# ---- Neural Engine ------------------------------------------------------------------------------------------------------
+def dieser_mac():
+    """Chip und Fassung von macOS, fuer die eine Probe gilt: dieselben Worte, die redstone-neural.h liest"""
+    return {n: lauf(['/usr/sbin/sysctl', '-n', k], 10).stdout.strip() for n, k in (('chip', 'machdep.cpu.brand_string'), ('build', 'kern.osversion'))}
+
+
+def neural_erlaubt(chip):
+    """Apple 9 und neuer, also ab M3. Dieselbe Grenze wie redstone_neural_for_host in run_config.rs"""
+    m = re.match(r'Apple M(\d+)\b', chip)
+    return bool(m) and int(m.group(1)) >= 3
+
+
+def neural_stand(o, groesse, mac):
+    """'gut', 'nein' (hier schon geprobt, mit dieser Fassung und diesem macOS, und nicht genommen) oder 'offen'"""
+    if lauf([sys.executable, '-E', '-s', '-B', NEURAL, '--check', o, groesse], 60).returncode:
+        return 'offen'
+    probe = lesen(Path(o)/NEURAL_ORDNER/groesse).get('tested')
+    if not isinstance(probe, dict) or not mac['build'] or (probe.get('chip'), probe.get('build')) != (mac['chip'], mac['build']):
+        return 'offen'
+    return 'gut' if probe.get('ok') is True else 'nein'
+
+
+def neural_urteil(allein, daneben):
+    """Was die beiden Proben ergeben. `allein`: neural.sh, die Netze allein im Takt eines Spiels. `daneben`: smoke.sh --neural, dieselben Bilder auf beiden Wegen.
+    Die Karte wartet in der Bruecke auf die Neural Engine (redstone-lane.h). Es lohnt sich also nur, wenn beide Netze dort weniger Zeit brauchen als auf der Karte."""
+    zahl = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1e4 else None
+    for probe in (allein, daneben):
+        if probe.get('ok') is not True:
+            return {'ok': False, 'why': str(probe.get('why') or 'its test gave no answer')}
+    n = daneben.get('neural') if isinstance(daneben.get('neural'), dict) else {}
+    akte, rufe = [zahl(x) for x in n.get('acts') or ()], [zahl(x) for x in n.get('calls') or ()]
+    ganz, takt = zahl(daneben.get('ms')), zahl(allein.get('paced'))
+    if len(akte) != 3 or len(rufe) != 2 or None in (*akte, *rufe, ganz, takt):
+        return {'ok': False, 'why': 'its test gave no times'}
+    karte, dort = round(ganz-sum(akte), 3), round(max(sum(rufe), takt)+akte[1], 3)      # der mittlere Akt liegt zwischen den Netzen und zaehlt in der Bruecke mit
+    if karte <= 0 or dort >= karte:
+        return {'ok': False, 'why': 'both networks take %.1f ms there and %.1f ms on the graphics chip' % (dort, max(karte, 0)), 'chip_ms': max(karte, 0), 'neural_ms': dort}
+    return {'ok': True, 'why': '', 'chip_ms': karte, 'neural_ms': dort}
+
+
+def neural_eine(o, groesse, mac):
+    """Eine Ausgabe machen, proben, das Ergebnis eintragen. Rueckgabe: das Ergebnis"""
+    proben = []
+    for cmd in (['/bin/sh', NEURAL_PROBE, o, '--size', groesse, '--json'], ['/bin/sh', PROBE, o, '--size', groesse, '--json', '--neural']):
+        r = lauf(cmd, 300)
+        proben.append(antwort(r.stdout) or {'ok': False, 'why': (r.stderr.strip().splitlines() or ['code %d' % r.returncode])[-1][-300:]})
+        if proben[-1].get('ok') is not True:
+            break
+    ergebnis = dict(neural_urteil(proben[0], proben[-1] if len(proben) > 1 else {'ok': True}), **mac)
+    if (Path(o)/NEURAL_ORDNER/groesse/MARKE).is_file():
+        eintragen(Path(o)/NEURAL_ORDNER/groesse, ergebnis)
+    return ergebnis
+
+
+def neural(o, sag=print):
+    """Nach dem Rest, und nichts davon haelt Redstone auf: Was nicht geht, rechnet die Karte wie immer."""
+    import layout
+    mac = dieser_mac()
+    if not neural_erlaubt(mac['chip']):
+        return
+    n = Path(o)/NEURAL_ORDNER
+    n.mkdir(exist_ok=True)
+    neu = n/'redstone-engine.neu'
+    r = lauf(['/bin/sh', NEURAL_BIBLIOTHEK, neu], 300)
+    if r.returncode:
+        neu.unlink(missing_ok=True)
+        return sag('redstone: the Neural Engine is not used, its library was not built: %s' % (r.stderr.strip().splitlines() or ['code %d' % r.returncode])[0][:200])
+    os.replace(neu, n/'redstone-engine.dylib')
+    for w, h in layout.DISPLAYS:
+        groesse = '%dx%d' % (w, h)
+        stand = neural_stand(o, groesse, mac)
+        if stand == 'offen':
+            sag('redstone: testing both networks on the Neural Engine at %s' % groesse)
+            neural_eine(o, groesse, mac)
+            stand = neural_stand(o, groesse, mac)
+        probe = lesen(n/groesse).get('tested') or {}
+        if stand == 'gut':
+            sag('redstone: %s: both networks on the Neural Engine, %.1f ms instead of %.1f ms on the graphics chip' % (groesse, probe['neural_ms'], probe['chip_ms']))
+        else:
+            sag('redstone: %s: both networks stay on the graphics chip: %s' % (groesse, probe.get('why') or 'the models could not be made'))
 
 
 # ---- spirv-cross --------------------------------------------------------------------------------------------------------

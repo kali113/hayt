@@ -1514,6 +1514,12 @@ pub fn redstone_math_for_host(gpu_family: u32) -> u64 {
     }
 }
 
+/// `HardwarePolicy`: Redstone's two networks may go to the Neural Engine on Apple 9 (M3/M4) and newer. The bridge
+/// still only does so where Setup's test on that very Mac found it right and faster than the graphics chip.
+pub fn redstone_neural_for_host(gpu_family: u32) -> bool {
+    gpu_family >= 9
+}
+
 /// Resolve a complete run configuration following the strict linear precedence order.
 pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     let mut entries: BTreeMap<String, ResolvedEntry> = BTreeMap::new();
@@ -3153,5 +3159,10 @@ mod tests {
         assert_eq!(redstone_math_for_host(9), 2);
         assert_eq!(redstone_math_for_host(10), 1);
         assert_eq!(redstone_math_for_host(11), 1);
+    }
+
+    #[test]
+    fn redstone_neural_from_apple9_on() {
+        assert_eq!([7, 8, 9, 10, 11].map(redstone_neural_for_host), [false, false, true, true, true]);
     }
 }

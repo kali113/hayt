@@ -12,6 +12,7 @@ extern "C" {
 // Configure from reserved[0] of hayt_bridge_config:
 //   low byte (& 0xff): kind (0/1 = MetalFX, 2 = AMD Redstone)
 //   byte 1 ((>> 8) & 0xff): math (0 = auto, 1 = m5, 2 = simd [M3/M4], 3 = simd32 [M1/M2])
+//   byte 2 ((>> 16) & 0xff): 1 = both networks may be calculated by the Neural Engine, where Setup found that faster on this Mac
 void redstone_configure(uint64_t mode);
 // Whether reserved[0] asks for AMD Redstone.
 int redstone_asked(void);

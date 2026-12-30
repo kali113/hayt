@@ -29,6 +29,12 @@ Every run resolves settings in deterministic order (later layers override earlie
 | **macOS 26** | Coded fallback forces `HAYT_METAL_MTL4_COMPILER=0` (`macos26-mtl4-compiler-crash`) while keeping Metal 4 command queues active. |
 | **macOS 27+** | Full Metal 4 command queues and compiler, Native ARM64 Wine 12 (`arm64-crossarch` / `arm64-fex`), and external Mast Framework (`arm64-mast`). |
 
+### AMD Redstone on the Neural Engine (Apple 9 and newer)
+
+With `HAYT_METALFX_FG=redstone`, `HardwarePolicy` lets AMD Redstone's two networks run on the Neural Engine on Apple 9 (M3 / M4) and newer. There is no switch for it. `sh bridge/redstone/install.sh` writes the Core ML models on the Mac, checks their numbers, and times both ways at every output size. The bridge uses a size only if it passed on that chip and macOS build **and** was faster than the graphics chip; run the script again after a macOS update.
+
+The graphics chip waits for the Neural Engine inside a generated picture, so the gain is the difference between the two, not all of the networks' time. A picture that is late (twice the graphics chip's own time, 25 ms at most) is replaced by the real one. After repeated lateness, or if the Neural Engine turns out slower in the title, the graphics chip takes over for 5 s and up to 300 s; after an error or a hang, for the rest of the session. The log says so on lines with `Neural Engine`. While this is active, GPU times of generated pictures include the wait. Hayt has not measured this on any chip yet.
+
 ## Startup Manifest & Reproducibility Hashes
 
 Every launch logs a single-line manifest:

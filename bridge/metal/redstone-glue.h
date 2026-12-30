@@ -5,17 +5,23 @@
 #import <Metal/Metal.h>
 #include "redstone.h"
 #include "redstone-net.h"
+#include "redstone-engine.h"
+#include "redstone-lane.h"
+#include "redstone-deadline.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -199,6 +205,12 @@ kernel void rs_camera(texture2d<float, access::read> depth [[texture(0)]], textu
     out.pictures += 1;
 }
 
+// The title's own picture in place of a made one that did not come in time. How many groups, says a buffer that the processor writes: none where the made one counts.
+kernel void rs_repeat(texture2d<float, access::read> from [[texture(0)]], texture2d<float, access::write> to [[texture(1)]], uint2 at [[thread_position_in_grid]])
+{
+    if (at.x < to.get_width() && at.y < to.get_height()) to.write(from.read(at), at);
+}
+
 struct Wires { uint groups[3]; uint count; uint2 at[1]; };
 struct Reach { float z_scale; float z_bias; float over_x; float over_y; uint w; uint h; };
 // Whole wires (redstone.h) in our depth and motion. They stand still in the world, so they move by the camera just found; without one they stay out.
@@ -238,12 +250,19 @@ struct Pictures {
     Config config = {};
     __strong id<MTLBuffer> camera = nil;
     float tx = 0, ty = 0;                        // half the view as the last picture had it
+    // The way over the Neural Engine; without a lane there is none. The engine is let go of behind the net, which looks at its memory.
+    std::shared_ptr<rsengine::Engine> engine;
+    std::unique_ptr<rslane::Lane> lane;
+    __strong id<MTLSharedEvent> asks = nil, answers = nil;      // the graphics chip is through with an act; it may begin with the next one
+    __strong id<MTLBuffer> repeats = nil;        // for rs_repeat: how many groups, for REPEATS pictures one after the other
+    std::mutex answering;                        // `answers` only ever goes up
+    uint64_t value = 0;                          // of both events so far, and with it which place in `repeats` is next. Under the bridge's submit lock
     ~Pictures() { rs_close(net); }
 };
 
 id<MTLDevice> gpu;
 std::string folder;
-__strong id<MTLComputePipelineState> take_program[2], camera_program, wires_program;
+__strong id<MTLComputePipelineState> take_program[2], camera_program, wires_program, repeat_program;
 std::atomic<int> programs{0};                    // 0 not asked for, 1 being made, 2 there, 3 not to be had
 
 std::mutex lock;                                 // the five below, handed over by the thread that makes them
@@ -278,15 +297,15 @@ void make_programs()
             MTLCompileOptions *options = [MTLCompileOptions new];
             options.mathMode = MTLMathModeSafe;  // it asks for numbers that are none
             id<MTLLibrary> library = [gpu newLibraryWithSource:[NSString stringWithFormat:@"%s%s%s", HEAD, CAMERA, PROGRAMS] options:options error:&error];
-            NSString *const names[4] = { @"rs_take_depth", @"rs_take_r32f", @"rs_camera", @"rs_wires" };
-            id<MTLComputePipelineState> all[4] = { nil, nil, nil, nil };
-            for (int i = 0; i < 4 && library; i++) {
+            NSString *const names[5] = { @"rs_take_depth", @"rs_take_r32f", @"rs_camera", @"rs_wires", @"rs_repeat" };
+            id<MTLComputePipelineState> all[5] = { nil, nil, nil, nil, nil };
+            for (int i = 0; i < 5 && library; i++) {
                 id<MTLFunction> function = [library newFunctionWithName:names[i]];
                 if (function) all[i] = [gpu newComputePipelineStateWithFunction:function error:&error];
             }
-            const bool good = all[0] && all[1] && all[2] && all[3];
+            const bool good = all[0] && all[1] && all[2] && all[3] && all[4];
             if (!good) fprintf(stderr, "hayt_metal: Redstone's own programs were not made: %s\n", error.localizedDescription.UTF8String ?: "?");
-            take_program[0] = all[0]; take_program[1] = all[1]; camera_program = all[2]; wires_program = all[3];
+            take_program[0] = all[0]; take_program[1] = all[1]; camera_program = all[2]; wires_program = all[3]; repeat_program = all[4];
             programs.store(good ? 2 : 3, std::memory_order_release);
         }
     });
@@ -295,6 +314,7 @@ void make_programs()
 // Configured once from reserved[0] of hayt_bridge_config (no new env switch):
 //   low byte: 2 = AMD Redstone (0/1 = MetalFX)
 //   byte 1: math policy (0 = auto, 1 = m5, 2 = simd [M3/M4], 3 = simd32 [M1/M2])
+//   byte 2: 1 = both networks may go to the Neural Engine (HardwarePolicy: Apple 9 and newer)
 std::atomic<uint64_t> g_mode{0};
 
 const char *way_asked()
@@ -312,6 +332,185 @@ const char *way_asked()
 const char *way_said(const char *name)
 {
     return !strcmp(name, "m5") ? "the chip's neural cores" : !strcmp(name, "simd32") ? "the way for M1 and M2" : "the way for M3 and M4";
+}
+
+// ---- Over the Neural Engine -----------------------------------------------------------------------------------------------------------------------------------
+// The graphics chip gets a picture's three acts in the caller's one command buffer, with a shared event between two of them, so for the caller nothing is different. In between a thread
+// of ours has both networks calculated (redstone-neural.h). redstone-lane.h says which picture goes this way and until when it is waited for. Everything behind that picture on the same queue waits with
+// it: that is why Setup only allows this way where it is faster than the graphics chip's own (bridge/redstone/setup.py, neural).
+// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+enum { REPEATS = 8 };
+
+double seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+void log_line(const std::string &line) { if (!line.empty()) fprintf(stderr, "hayt_metal: %s\n", line.c_str()); }
+
+struct Ahead {
+    std::shared_ptr<Pictures> with;
+    rslane::Job job;
+    uint64_t value = 0;                          // of `asks` behind act 0, one more behind act 1; and of `answers` ahead of act 1 and of act 2
+    NSUInteger repeat = 0;                       // its place in `repeats`
+};
+std::atomic<double> calculating{0};              // since when the Neural Engine has been at it, 0: it is not
+
+struct Hands {
+    Ahead &a;
+    double now() const { return seconds(); }
+    void busy(double since) const { calculating.store(since); }
+    bool reached(int act) const
+    {
+        // In small steps: after an error of the graphics chip the event may not come at all, and then the order's own report ends this (over).
+        for (const double by = now() + 10; a.job.is == rslane::Open;) {
+            if ([a.with->asks waitUntilSignaledValue:a.value + uint64_t(act) timeoutMS:4]) return a.job.is == rslane::Open;
+            if (now() > by) { a.job.lost = true; return false; }
+        }
+        return false;
+    }
+    bool calculates(int network, std::string &why) const { return network ? a.with->engine->second(why) : a.with->engine->first(why); }
+    void made() const { memset(static_cast<char *>(a.with->repeats.contents) + a.repeat, 0, sizeof(MTLDispatchThreadgroupsIndirectArguments)); }
+    void go(int act) const
+    {
+        const uint64_t to = a.value + uint64_t(act) - 1;
+        const std::lock_guard<std::mutex> hold(a.with->answering);
+        if (a.with->answers.signaledValue < to) a.with->answers.signaledValue = to;
+    }
+};
+
+// The thread that leads the pictures through, one after the other in the graphics chip's order. Made with the first of them, and it stays.
+struct Leader {
+    std::mutex lock;
+    std::condition_variable comes;
+    std::deque<std::shared_ptr<Ahead>> next;
+};
+Leader &leader()
+{
+    static Leader *const it = [] {
+        Leader *const l = new Leader;            // never gone: its thread may outlive everything else here
+        std::thread([l] {
+            pthread_setname_np("hayt-neural");
+            if (!rs_deadline(3, 10)) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            for (;;) {
+                std::shared_ptr<Ahead> a;
+                {
+                    std::unique_lock<std::mutex> hold(l->lock);
+                    l->comes.wait(hold, [l] { return !l->next.empty(); });
+                    a = std::move(l->next.front());
+                    l->next.pop_front();
+                }
+                @autoreleasepool {
+                    Hands hands{ *a };
+                    std::string line;
+                    rslane::leads(*a->with->lane, a->job, hands, line);
+                    log_line(line);
+                }
+            }
+        }).detach();
+        return l;
+    }();
+    return *it;
+}
+// The clock of a picture: it does not ask that thread, for that one may hang in Core ML.
+MTLSharedEventListener *clocks()
+{
+    static MTLSharedEventListener *const it = [[MTLSharedEventListener alloc] initWithDispatchQueue:
+        dispatch_queue_create("hayt.neural.clock", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))];
+    return it;
+}
+
+// What Setup's test wrote down beside the models: how long the graphics chip takes for both networks here, in seconds. 0: nothing of that kind
+double tested_budget(const std::string &files)
+{
+    NSData *data = [NSData dataWithContentsOfFile:@((files + "/redstone.json").c_str())];
+    id all = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id tested = [all isKindOfClass:NSDictionary.class] ? all[@"tested"] : nil, ms = [tested isKindOfClass:NSDictionary.class] ? tested[@"chip_ms"] : nil;
+    return [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 && [ms doubleValue] < 1000 ? [ms doubleValue] * 1e-3 : 0;
+}
+bool neural_asked() { return ((g_mode.load(std::memory_order_relaxed) >> 16) & 0xffu) == 1u; }
+
+// In the background, before anybody makes a picture with it: it adds to what the net has. Without the Neural Engine everything is as it was.
+void open_engine(Pictures &with)
+{
+    const auto began = std::chrono::steady_clock::now();
+    const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size, library = folder + "/neural/redstone-engine.dylib";
+    std::string why;
+    const double budget = tested_budget(files);
+    if (![gpu supportsFamily:MTLGPUFamilyApple9]) why = "this chip is older than Apple 9";
+    else if (!(budget > 0)) why = "Setup has not prepared or not allowed it for this size (sh bridge/redstone/install.sh)";
+    // Until this is back there are no made pictures at all, so it has an end. Setup's test opened the same files on this Mac before.
+    else if ((with.engine = rsengine::opened(library.c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why))) {
+        RSSurface surfaces[rsnet::SURFACES];
+        for (int i = 0; i < rsnet::SURFACES; i++) surfaces[i].surface = with.engine->surface(i, surfaces[i].w, surfaces[i].h);
+        with.asks = [gpu newSharedEvent];
+        with.answers = [gpu newSharedEvent];
+        with.repeats = [gpu newBufferWithLength:REPEATS * sizeof(MTLDispatchThreadgroupsIndirectArguments) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        char wrong[400] = "";
+        if (!with.asks || !with.answers || !with.repeats) why = "no memory";
+        else if (!rs_neural_open(with.net, @(folder.c_str()), @(files.c_str()), surfaces, wrong, sizeof wrong)) why = wrong[0] ? wrong : "no reason given";
+        else with.lane = std::make_unique<rslane::Lane>(budget);
+        if (!with.lane) with.engine = nullptr;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    if (with.lane) fprintf(stderr, "hayt_metal: AMD Redstone's networks for %s are on the Neural Engine, opened in %.0f ms\n", size.c_str(), ms);
+    else fprintf(stderr, "hayt_metal: AMD Redstone's networks for %s stay on the graphics chip: %s\n", size.c_str(), why.c_str());
+}
+
+// Puts a picture into `commands` this way. As rs_encode, and after a -1 nothing was put in.
+int encode_ahead(const std::shared_ptr<Pictures> &with, id<MTLCommandBuffer> commands, const RSInput &in, const RSFrame &frame)
+{
+    char wrong[300] = "";
+    rsnet::Turn turn;
+    const int got = rs_act(with->net, 0, commands, &in, &frame, turn, wrong, sizeof wrong);
+    if (got <= 0) { with->lane->forgets(); return got; }
+    const std::shared_ptr<Ahead> a = std::make_shared<Ahead>();
+    a->with = with;
+    a->value = with->value + 1;
+    a->repeat = NSUInteger(with->value / 2 % REPEATS) * sizeof(MTLDispatchThreadgroupsIndirectArguments);
+    with->value += 2;
+    // Unless somebody says otherwise, the title's own picture is shown.
+    const MTLDispatchThreadgroupsIndirectArguments all = { { (with->config.width + 7) / 8, (with->config.height + 7) / 8, 1 } };
+    memcpy(static_cast<char *>(with->repeats.contents) + a->repeat, &all, sizeof all);
+    bool whole = true;
+    turn.in.fence = in.fence;                    // rs_act took it out, for callers with another queue. This one has one queue and one fence for all of it
+    for (int act = 1; act < rsnet::ACTS; act++) {
+        [commands encodeSignalEvent:with->asks value:a->value + uint64_t(act) - 1];
+        [commands encodeWaitForEvent:with->answers value:a->value + uint64_t(act) - 1];
+        whole = whole && rs_act(with->net, act, commands, nullptr, nullptr, turn, wrong, sizeof wrong) == 1;
+    }
+    id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+    e.label = @"Redstone, if it was late";
+    if (in.fence) [e waitForFence:in.fence];
+    [e setComputePipelineState:repeat_program];
+    [e setTexture:in.color atIndex:0];
+    [e setTexture:in.output atIndex:1];
+    [e dispatchThreadgroupsWithIndirectBuffer:with->repeats indirectBufferOffset:a->repeat threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (in.fence) [e updateFence:in.fence];
+    [e endEncoding];
+    if (!whole) {
+        fprintf(stderr, "hayt_metal: AMD Redstone: a made picture is left out: %s\n", wrong);
+        Hands hands{ *a };
+        rslane::expires(a->job, hands);
+    }
+    // Its time begins when the first act is over, by a clock of its own.
+    const int64_t time = int64_t(with->lane->deadline() * 1e9);
+    [with->asks notifyListener:clocks() atValue:a->value block:^(id<MTLSharedEvent> event, uint64_t reached) {
+        (void)event; (void)reached;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, time), clocks().dispatchQueue, ^{
+            Hands hands{ *a };
+            rslane::expires(a->job, hands);
+        });
+    }];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusCompleted) return;
+        a->job.lost = true;
+        Hands hands{ *a };
+        rslane::expires(a->job, hands);
+    }];
+    Leader &l = leader();
+    {
+        const std::lock_guard<std::mutex> hold(l.lock);
+        l.next.push_back(a);
+    }
+    l.comes.notify_one();
+    return 1;
 }
 
 } // namespace
@@ -390,7 +589,8 @@ extern "C" int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uin
             fresh->camera = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             const bool good = fresh->net && fresh->camera;
-            const std::string how = good ? way_said(rs_way(fresh->net)) : "", error = wrong[0] ? wrong : "no memory";
+            if (good && neural_asked()) open_engine(*fresh);
+            const std::string how = good ? std::string(way_said(rs_way(fresh->net))) + (fresh->lane ? ", both networks on the Neural Engine" : "") : "", error = wrong[0] ? wrong : "no memory";
             if (good) {
                 auto *state = static_cast<State *>(fresh->camera.contents);
                 memset(state, 0, sizeof *state);
@@ -467,7 +667,14 @@ extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redston
         [e dispatchThreadgroupsWithIndirectBuffer:wires indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     };
     char wrong[300] = "";
-    const int got = rs_encode(with->net, commands, &in, &frame, wrong, sizeof wrong);
+    int got = -1;
+    if (with->lane) {
+        std::string line;
+        const bool ahead = with->lane->takes(seconds(), calculating.load(), line);
+        log_line(line);
+        if (ahead) got = encode_ahead(with, commands, in, frame);
+    }
+    if (got < 0) got = rs_encode(with->net, commands, &in, &frame, wrong, sizeof wrong);
     if (got < 0) { say(why, room, std::string("AMD Redstone refused a picture: ") + wrong); return -1; }
     with->tx = tx;
     with->ty = ty;
