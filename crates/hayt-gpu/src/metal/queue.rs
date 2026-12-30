@@ -1409,6 +1409,7 @@ fn upload_viewed() {
         && !crate::descriptor::metal::has_late()
         && !super::pages::has_pending_gpu_patches()
         && !crate::mips::has_ops()
+        && !(full && super::mipcard::fading())
     {
         return;
     }
@@ -1426,6 +1427,10 @@ fn upload_viewed() {
     // slots an exchange writes again take their entries late, below.
     if crate::mips::on() {
         staging.extend(super::mipcard::drain(&mut uploads));
+        // `HAYT_TEXTURE_FADE`: the frame's clamps of the textures fading in.
+        if full {
+            super::mipcard::advance_fades(std::time::Instant::now(), crate::descriptor::metal::set_clamps);
+        }
     }
     // `HAYT_METAL_LATE_ENTRIES` and deferred-forget descriptor patches: after the uploads, the entries
     // of slots that waited for them, followed by any GPU-ordered page-table patches.

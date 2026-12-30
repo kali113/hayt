@@ -25,8 +25,9 @@
 //! attempt (`HAYT_METAL_TEX_VIEW_LEVELS`) lacked.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use hayt_formats::texture::{Dimension, Layout};
 
@@ -34,6 +35,7 @@ use hayt_formats::texture::{Dimension, Layout};
 use super::Stream;
 #[cfg(windows)]
 use super::texture::{MetalTexture, Staging};
+use super::mip_fade::{self, Book};
 #[cfg(windows)]
 use crate::mips::Op;
 use crate::resource::ResourceDesc;
@@ -255,6 +257,158 @@ fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
     f(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
 }
 
+impl Entry {
+    /// The finest title level its texture shows.
+    fn finest(&self) -> Option<u32> {
+        self.shown.as_ref().map(|(h, first)| (*first).max(h.first))
+    }
+}
+
+pub(crate) use super::mip_fade::title_clamp;
+
+/// The metadata word of a view of description `desc` starting at level
+/// `level` under a fade's `floor` (`mip_fade::clamp_bits`).
+pub(crate) fn fade_clamp(desc: &[u32], level: u32, floor: f32) -> u32 {
+    mip_fade::clamp_bits(title_clamp(desc), level, floor)
+}
+
+/// The fades going (`mip_fade`). Taken under the registry's lock or alone,
+/// never the other way round.
+static FADES: Mutex<Option<Book>> = Mutex::new(None);
+/// How many are going, so that a frame with none takes no lock.
+static FADING: AtomicUsize = AtomicUsize::new(0);
+static FADES_BEGUN: AtomicU64 = AtomicU64::new(0);
+static FADES_PAST_CAP: AtomicU64 = AtomicU64::new(0);
+
+fn with_fades<R>(f: impl FnOnce(&mut Book) -> R) -> R {
+    let mut book = FADES.lock().unwrap_or_else(|e| e.into_inner());
+    let book = book.get_or_insert_with(Book::default);
+    let out = f(book);
+    FADING.store(book.len(), Relaxed);
+    out
+}
+
+/// `HAYT_TEXTURE_FADE` (on; `0`: a finer level comes in one frame).
+fn fade_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("HAYT_TEXTURE_FADE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "HAYT_TEXTURE_FADE: a streamed texture's finer levels come in over 250 ms");
+        on
+    })
+}
+
+/// Whether any fade waits for the frame's clamps ([`advance_fades`]).
+pub(crate) fn fading() -> bool {
+    FADING.load(Relaxed) != 0
+}
+
+/// The drain's exchange: `hosted`, from title level `first`, is `handle`'s
+/// texture from `now`. A fade begins where that is finer than what the handle
+/// showed, or another handle of the same texture of the title's (another
+/// level set of it, the one a slot stands in with). The slots to write again;
+/// none for a handle released since.
+fn shows(handle: u64, hosted: Arc<Hosted>, first: u32, now: Instant, fade: bool) -> Vec<((usize, u32), Slot)> {
+    with_registry(|r| {
+        let Some(e) = r.get(&handle) else { return Vec::new() };
+        let (ident, new) = (e.ident, first.max(hosted.first));
+        if fade {
+            let before = match e.finest() {
+                Some(level) => Some((level, handle)),
+                None if ident != 0 => with_by_ident(|b| b.get(&ident).copied()).and_then(|o| Some((r.get(&o)?.finest()?, o))),
+                None => None,
+            };
+            with_fades(|f| {
+                let from = match before {
+                    Some((level, of)) => Some((level as f32).max(f.floor(of, now))),
+                    None if ident != 0 => f.recall(ident, now),
+                    None => None,
+                };
+                match f.begin(handle, from.unwrap_or(0.0), new, now) {
+                    Ok(true) => FADES_BEGUN.fetch_add(1, Relaxed),
+                    Ok(false) => 0,
+                    Err(()) => FADES_PAST_CAP.fetch_add(1, Relaxed),
+                };
+            });
+        }
+        let Some(e) = r.get_mut(&handle) else { return Vec::new() };
+        if e.shown.is_none() && e.first_null != 0 {
+            note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
+        }
+        if ident != 0 {
+            with_by_ident(|b| b.insert(ident, handle));
+        }
+        e.shown = Some((hosted, first));
+        e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
+    })
+}
+
+/// What became of a clamp given to a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Clamped {
+    Written,
+    /// The GPU has an entry of the slot's still to write: given again next
+    /// frame.
+    Later,
+    /// The slot holds another record now.
+    Stale,
+}
+
+/// A slot's clamp: where it is, the record it was made from, the entry's
+/// metadata word.
+pub(crate) type Clamp = ((usize, u32), u64, u32);
+
+/// Once a frame: gives every slot of a fading handle its clamp at `now`
+/// through `write`, the last one included, after which the fade ends. No lock
+/// is held over `write` (a heap's stripe lock comes before the registry's).
+pub(crate) fn advance_fades(now: Instant, mut write: impl FnMut(&[Clamp]) -> Vec<Clamped>) {
+    if !fading() {
+        return;
+    }
+    let work: Vec<(u64, bool, bool, Vec<Clamp>)> = with_registry(|r| {
+        with_fades(|f| {
+            f.going()
+                .map(|(handle, fade)| {
+                    let floor = fade.floor(now);
+                    let clamps = r.get(&handle).and_then(|e| {
+                        let finest = e.finest()?;
+                        Some(
+                            e.slots
+                                .iter()
+                                .map(|(&at, (key, _, desc))| {
+                                    let level = first_mip(&desc[..10]).max(finest);
+                                    let bits = fade_clamp(&desc[..10], level, floor.unwrap_or(0.0));
+                                    (at, *key, bits)
+                                })
+                                .collect(),
+                        )
+                    });
+                    (handle, floor.is_none(), fade.overdue(now), clamps.unwrap_or_default())
+                })
+                .collect()
+        })
+    });
+    for (handle, done, overdue, clamps) in work {
+        let became = write(&clamps);
+        let waits = became.contains(&Clamped::Later);
+        if became.contains(&Clamped::Stale) {
+            with_registry(|r| {
+                if let Some(e) = r.get_mut(&handle) {
+                    for (&(at, key, _), _) in clamps.iter().zip(&became).filter(|(_, b)| **b == Clamped::Stale) {
+                        // Unless the slot was made at this handle again meanwhile.
+                        if e.slots.get(&at).is_some_and(|s| s.0 == key) {
+                            e.slots.remove(&at);
+                        }
+                    }
+                }
+            });
+        }
+        if done && (!waits || overdue) {
+            with_fades(|f| f.end(handle));
+        }
+    }
+}
+
 /// `handle` is handed out: known from here on, showing nothing, so that a
 /// slot made at it before its first exchange is noted and written then.
 pub(crate) fn handle_made(handle: u64, ident: u64) {
@@ -280,12 +434,22 @@ pub(crate) fn handle_released(handle: u64) {
         if let Some(e) = &gone
             && e.ident != 0
         {
-            with_by_ident(|b| {
-                if b.get(&e.ident) == Some(&handle) {
+            let was_shown = with_by_ident(|b| {
+                let was = b.get(&e.ident) == Some(&handle);
+                if was {
                     b.remove(&e.ident);
                 }
+                was
             });
+            if was_shown && let Some(finest) = e.finest() {
+                let now = Instant::now();
+                with_fades(|f| {
+                    let level = (finest as f32).max(f.floor(handle, now));
+                    f.leave(e.ident, level, now);
+                });
+            }
         }
+        with_fades(|f| f.end(handle));
         gone
     });
     drop(gone);
@@ -322,26 +486,28 @@ pub(crate) fn take_null_waits() -> [u64; 5] {
     std::array::from_fn(|i| NULL_WAITS[i].swap(0, Relaxed))
 }
 
-/// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
+/// mac: the texture `handle` shows now (none before its first exchange), with the first level its views may show
+/// and the fade's floor at this moment (`mip_fade`; 0: none), and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value).
 #[cfg(windows)]
-pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<(Arc<MetalTexture>, u32)>, u64, bool) {
-    let visible = |e: &Entry| {
+pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<(Arc<MetalTexture>, u32, f32)>, u64, bool) {
+    let visible = |of: u64, e: &Entry| {
         let (h, first) = e.shown.as_ref()?;
-        Some((h.texture()?.clone(), if *first > h.first { *first } else { 0 }))
+        let floor = if fading() { with_fades(|f| f.floor(of, Instant::now())) } else { 0.0 };
+        Some((h.texture()?.clone(), if *first > h.first { *first } else { 0 }, floor))
     };
     with_registry(|r| {
         let Some(e) = r.get(&handle) else { return (None, 0, false) };
         let ident = e.ident;
-        if let Some(t) = visible(e) {
+        if let Some(t) = visible(handle, e) {
             return (Some(t), ident, false);
         }
         if !stand_in || ident == 0 {
             return (None, ident, false);
         }
         let other = with_by_ident(|b| b.get(&ident).copied());
-        let t = other.filter(|&o| o != handle).and_then(|o| visible(r.get(&o)?));
+        let t = other.filter(|&o| o != handle).and_then(|o| visible(o, r.get(&o)?));
         let stood = t.is_some();
         (t, ident, stood)
     })
@@ -474,20 +640,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 // Made here if no read needed it (a change of kept levels
                 // alone), so that the slots find it.
                 let _ = hosted.texture();
-                let slots: Vec<((usize, u32), Slot)> = with_registry(|r| match r.get_mut(&handle) {
-                    // Released since: nothing shows it.
-                    None => Vec::new(),
-                    Some(e) => {
-                        if e.shown.is_none() && e.first_null != 0 {
-                            note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
-                        }
-                        if e.ident != 0 {
-                            with_by_ident(|b| b.insert(e.ident, handle));
-                        }
-                        e.shown = Some((hosted, first));
-                        e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
-                    }
-                });
+                let slots = shows(handle, hosted, first, Instant::now(), fade_on());
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
                 let (made_now, stale) = crate::descriptor::metal::remake_mip_batch(&slots);
@@ -515,11 +668,13 @@ pub(crate) fn figures() -> String {
     let (made, gone) = (MADE.load(Relaxed), GONE.load(Relaxed));
     let (made_bytes, gone_bytes) = (MADE_BYTES.load(Relaxed), GONE_BYTES.load(Relaxed));
     format!(
-        "the handles' textures since the start: {made} made, {gone} gone, {} standing with {:.1} MiB; Metal made none for {}, mip operations deferred {}",
+        "the handles' textures since the start: {made} made, {gone} gone, {} standing with {:.1} MiB; Metal made none for {}, mip operations deferred {}; fades begun {}, past the cap {}",
         made.saturating_sub(gone),
         made_bytes.saturating_sub(gone_bytes) as f64 / (1 << 20) as f64,
         NOT_MADE.load(Relaxed),
         DEFERRED.load(Relaxed),
+        FADES_BEGUN.load(Relaxed),
+        FADES_PAST_CAP.load(Relaxed),
     )
 }
 
@@ -551,6 +706,88 @@ mod tests {
             let (shown, id, stood) = shown_and_ident(b, true);
             assert!(shown.is_none() && id == 0 && !stood, "a released handle shows nothing");
         }
+    }
+
+    fn hosted(first: u32) -> Arc<Hosted> {
+        Arc::new(Hosted {
+            key: [0; 14],
+            first,
+            mips: 10,
+            slices: 1,
+            width: 512,
+            height: 512,
+            depth: 1,
+            bytes: 0,
+            #[cfg(windows)]
+            texture: OnceLock::new(),
+        })
+    }
+
+    /// The fade from the exchange to the last clamp: another level set of the
+    /// same texture brings finer levels, its slot's clamp falls to none; a
+    /// write that has to wait keeps the fade until it lands.
+    #[test]
+    fn finer_levels_of_a_texture_fade_in_and_end() {
+        let (a, b, ident) = (0x7_2000_0001_u64, 0x7_2000_0002_u64, 0x8000_00cd_0000_0001_u64);
+        handle_made(a, ident);
+        handle_made(b, ident);
+        let at = (0x10_usize, 4_u32);
+        let mut desc = [0; 16];
+        desc[..10].copy_from_slice(&[98, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0]);
+        slot_made(b, at.0, at.1, 77, &[0; 14], &desc);
+        let start = Instant::now();
+        let later = |ms| start + std::time::Duration::from_millis(ms);
+        assert!(shows(a, hosted(3), 3, start, true).is_empty(), "the first it shows: nothing to fade from");
+        assert_eq!(with_fades(|f| f.floor(a, start)), 0.0);
+        assert_eq!(shows(b, hosted(0), 0, start, true).len(), 1);
+        assert_eq!(with_fades(|f| f.floor(b, start)), 3.0, "from the other handle's finest");
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let write = |answer: Clamped| {
+            let seen = &seen;
+            move |clamps: &[Clamp]| {
+                seen.borrow_mut().extend(clamps.iter().filter(|c| c.0 == at).map(|c| (c.1, f32::from_bits(c.2))));
+                vec![answer; clamps.len()]
+            }
+        };
+        // (Other tests' fades may be going too: only this slot is looked at.)
+        advance_fades(later(125), write(Clamped::Written));
+        assert_eq!(seen.borrow_mut().pop(), Some((77, 1.5)));
+        advance_fades(later(300), write(Clamped::Later));
+        assert_eq!(seen.borrow_mut().pop(), Some((77, 0.0)));
+        advance_fades(later(316), write(Clamped::Written));
+        assert_eq!(seen.borrow_mut().pop(), Some((77, 0.0)), "the last clamp is given again until it lands");
+        advance_fades(later(332), write(Clamped::Written));
+        assert_eq!(seen.borrow_mut().pop(), None, "then the fade is over");
+
+        // A coarser level set, then finer again with the switch off: no fade.
+        assert_eq!(shows(b, hosted(2), 2, later(400), true).len(), 1);
+        assert_eq!(with_fades(|f| f.floor(b, later(400))), 0.0);
+        shows(b, hosted(0), 0, later(401), false);
+        assert_eq!(with_fades(|f| f.floor(b, later(401))), 0.0);
+        // A stale slot is dropped from the handle.
+        shows(b, hosted(3), 3, later(500), true);
+        shows(b, hosted(1), 1, later(501), true);
+        advance_fades(later(502), write(Clamped::Stale));
+        assert!(with_registry(|r| r[&b].slots.is_empty()));
+        handle_released(a);
+        handle_released(b);
+        assert_eq!(with_fades(|f| f.floor(b, later(503))), 0.0, "a released handle's fade ends");
+    }
+
+    /// The old level set released before the new one is shown: still faded
+    /// from what it showed.
+    #[test]
+    fn a_fade_remembers_the_level_set_just_released() {
+        let (a, b, ident) = (0x7_3000_0001_u64, 0x7_3000_0002_u64, 0x8000_00ef_0000_0001_u64);
+        handle_made(a, ident);
+        shows(a, hosted(2), 2, Instant::now(), true);
+        handle_released(a);
+        handle_made(b, ident);
+        let now = Instant::now();
+        shows(b, hosted(0), 0, now, true);
+        assert_eq!(with_fades(|f| f.floor(b, now)), 2.0);
+        handle_released(b);
     }
 
     /// mac: how long handles stayed null, by bucket.

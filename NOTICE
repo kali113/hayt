@@ -108,6 +108,12 @@ Adapted code
   render size, since the title draws none at the full size, adapted from
   WinMac (https://github.com/sahib453/WinMac, commits 0fce871 and 812f4a9 by
   sahib453, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/metal/mip_fade.rs and its use in
+  crates/hayt-gpu/src/metal/mipcard.rs and
+  crates/hayt-gpu/src/descriptor/metal.rs: a streamed texture's finer levels
+  coming in over 250 ms, adapted from LarpSandwich Native by MochaMishu by way
+  of Tequila (https://github.com/recompdev/tequila, commit 4d901129,
+  GPL-3.0-or-later), written anew for Hayt's mip handles and Metal.
 - crates/hayt-shader/src/emit/full_reflections.rs: the wider cache of
   reflection texels for the three programs of the first temporal resolve,
   adapted from NEAT v0.2.0

@@ -17,6 +17,7 @@ pub(crate) mod format;
 pub(crate) mod governor;
 #[cfg(windows)]
 pub(crate) mod memory;
+mod mip_fade;
 pub(crate) mod mipcard;
 #[cfg(windows)]
 pub(crate) mod pages;

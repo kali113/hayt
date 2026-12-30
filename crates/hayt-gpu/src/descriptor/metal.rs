@@ -37,6 +37,7 @@ use super::{VIEW_TAG, View, view_at};
 
 mod batches;
 use crate::kept_by_wrap::{OfWrap, Shard};
+use crate::metal::mipcard::{Clamp, Clamped};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
@@ -3542,6 +3543,31 @@ impl MetalHeap {
         self.set_slot(index, entry, None, late, old);
     }
 
+    /// `HAYT_TEXTURE_FADE`: the metadata word (the LOD clamp) of slot
+    /// `index`'s texture half, if the slot still holds record `key`. The one
+    /// word is stored at once, under work the GPU already has: the same
+    /// texture, all of whose levels are filled, so such work at most samples
+    /// a little finer than it was recorded to. While the GPU has an entry of
+    /// the slot's to write, that entry would overwrite it: not written.
+    fn set_clamp(&self, index: u32, key: u64, bits: u32) -> Clamped {
+        if self.sampler || index >= self.count {
+            return Clamped::Stale;
+        }
+        let i = index as usize;
+        let _slot = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+        let bit = 1u64 << (i & 63);
+        if self.keys[i].load(Ordering::Acquire) != key || self.tex_bits[i >> 6].load(Ordering::Relaxed) & bit == 0 {
+            return Clamped::Stale;
+        }
+        if (self.late_bits[i >> 6].load(Ordering::Acquire) | self.deferred_forget_bits[i >> 6].load(Ordering::Acquire)) & bit != 0 {
+            return Clamped::Later;
+        }
+        // SAFETY: `index < count`; `Slot16` is two aligned `u64`s.
+        let words = unsafe { &*self.tex_entries.add(i).cast::<[AtomicU64; 2]>() };
+        words[1].store(u64::from(bits), Ordering::Release);
+        Clamped::Written
+    }
+
     /// `HAYT_MIPS_ON_CARD`, [`remake_mip_batch`]: applies a slice of slot
     /// remakes belonging to one stripe of this heap under a single stripe lock,
     /// reusing computed [`Entry`] results for identical `(resource, desc)`
@@ -4253,6 +4279,19 @@ pub(crate) fn has_late() -> bool {
     HAS_LATE.load(Ordering::Acquire)
 }
 
+/// [`MetalHeap::set_clamp`] over heaps by address; what became of each.
+pub(crate) fn set_clamps(clamps: &[Clamp]) -> Vec<Clamped> {
+    let heaps: Vec<Option<Arc<MetalHeap>>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        clamps.iter().map(|((heap, _), ..)| live.as_ref().and_then(|l| l.get(heap)?.upgrade())).collect()
+    };
+    heaps
+        .iter()
+        .zip(clamps)
+        .map(|(h, &((_, index), key, bits))| h.as_ref().map_or(Clamped::Stale, |h| h.set_clamp(index, key, bits)))
+        .collect()
+}
+
 /// `HAYT_MIPS_ON_CARD`: batched remake of mip-handle slots across heaps.
 /// Resolves live heaps once, groups slot updates by `(heap, stripe)` so
 /// `BUILDING.read()` and each stripe lock are acquired once per batch/group,
@@ -4635,7 +4674,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 if stood {
                     MIP_STOOD_IN.fetch_add(1, Ordering::Relaxed);
                 }
-                let made = shown.and_then(|(t, first)| {
+                let made = shown.and_then(|(t, first, fade)| {
                     let held = t.drop.max(first);
                     let mut e = texture_entry_of(t, std::ptr::null(), words, *unordered, meta, first)?;
                     // Diagnostics (`HAYT_MIPS_VIEW_FLOOR=<n>`, unset: 0): the view shows no level
@@ -4643,6 +4682,11 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     // from a fault (the levels are on the card all the same).
                     let floor = crate::metal::mipcard::view_floor();
                     let starts = crate::metal::mipcard::first_mip(&desc[..10]).max(held);
+                    // A finer level coming in (`HAYT_TEXTURE_FADE`): the view's clamp, which
+                    // [`MetalHeap::set_clamp`] then lowers frame by frame.
+                    if !*unordered && fade > starts as f32 {
+                        e.metadata = u64::from(crate::metal::mipcard::fade_clamp(&desc[..10], starts, fade));
+                    }
                     if floor > starts && e.metadata == 0 {
                         e.metadata = u64::from(((floor - starts) as f32).to_bits());
                     }
@@ -5309,22 +5353,9 @@ fn texture_entry_of(
     let min_lod_bits = if unordered {
         0u32
     } else {
-        let w = &d[4..];
-        let raw = match dimension {
-            2 | 8 | 9 => w[2],
-            4 => w[3],
-            3 | 10 => w[4],
-            5 => w[5],
-            _ => 0,
-        };
-        let clamp = f32::from_bits(raw);
-        crate::metal::texture::note_lod_clamp(&t, clamp);
+        crate::metal::texture::note_lod_clamp(&t, crate::metal::mipcard::title_clamp(d));
         crate::metal::texture::note_view_words(&t, d);
-        if clamp.is_finite() && clamp > 0.0 {
-            (clamp - level as f32).max(0.0).to_bits()
-        } else {
-            0
-        }
+        crate::metal::mipcard::fade_clamp(d, level, 0.0)
     };
     Some(Entry { gpu: 0, view: view.resource_id, metadata: u64::from(min_lod_bits) })
 }
@@ -8152,6 +8183,25 @@ mod tests {
         assert!(!late(), "and the slot takes entries at once again");
         h.set(5, entry(50), false, None);
         assert_eq!(read(5), entry(50));
+    }
+
+    /// A fade's clamp is stored in the texture half alone, only for the record
+    /// the slot holds, and not under a late entry.
+    #[test]
+    fn a_fades_clamp_waits_for_the_slots_late_entry() {
+        let h = MetalHeap::bare(8);
+        h.keys[3].store(9, Ordering::Release);
+        assert_eq!(h.set_clamp(3, 9, 5), Clamped::Stale, "no texture");
+        h.tex_bits[0].fetch_or(1 << 3, Ordering::Release);
+        assert_eq!(h.set_clamp(3, 8, 5), Clamped::Stale, "another record");
+        assert_eq!(h.set_clamp(3, 9, 5), Clamped::Written);
+        // SAFETY: inside the entries.
+        assert_eq!(unsafe { (*h.tex_entries.add(3)).hi }, 5);
+        h.late_bits[0].fetch_or(1 << 3, Ordering::Release);
+        assert_eq!(h.set_clamp(3, 9, 7), Clamped::Later);
+        // SAFETY: inside the entries.
+        assert_eq!(unsafe { (*h.tex_entries.add(3)).hi }, 5);
+        h.late_bits[0].store(0, Ordering::Release);
     }
 
     #[test]
