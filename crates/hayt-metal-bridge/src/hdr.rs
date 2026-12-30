@@ -17,6 +17,39 @@
 #[cfg(any(windows, test))]
 const HDR10: u32 = 12;
 
+/// Where the title keeps the paper white its tone curve runs at (i32, nits); 0 where not known.
+#[cfg(windows)]
+static TITLE_PAPER_WHITE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records that place, for a build whose code around it was compared.
+///
+/// `address` must stay readable for as long as the title runs.
+#[cfg(windows)]
+pub fn register_title_paper_white(address: usize) {
+    TITLE_PAPER_WHITE.store(address, std::sync::atomic::Ordering::Release);
+}
+
+/// The paper white the title draws its HDR10 picture at now, in nits, for the bridge to bring the HUD under it to
+/// [`paper_white`] (`bridge/metal/hdr-hud.h`); 0 where not known (the bridge then takes the title's own 300).
+pub fn title_paper_white() -> u64 {
+    #[cfg(windows)]
+    {
+        let at = TITLE_PAPER_WHITE.load(std::sync::atomic::Ordering::Acquire);
+        if at != 0 {
+            // SAFETY: a word of the title's data (`register_title_paper_white`), written by its other threads.
+            let nits = unsafe { (*(at as *const std::sync::atomic::AtomicI32)).load(std::sync::atomic::Ordering::Relaxed) };
+            return held(nits);
+        }
+    }
+    0
+}
+
+/// A word that is no paper white (not yet written, or another layout) counts as not known.
+#[cfg(any(windows, test))]
+fn held(nits: i32) -> u64 {
+    if (80..=1000).contains(&nits) { nits as u64 } else { 0 }
+}
+
 /// What the title and the layer were told, decided once.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -162,6 +195,15 @@ mod tests {
         assert_eq!(luminance(1000.0, Some("bright"))[1], 1000.0);
         assert_eq!(luminance(1000.0, Some("NaN"))[1], 1000.0);
         assert_eq!(luminance(1000.0, Some("inf"))[1], 1000.0);
+    }
+
+    #[test]
+    fn hdr_title_paper_white_is_nits_or_unknown() {
+        assert_eq!(held(300), 300);
+        assert_eq!(held(465), 465);
+        for wrong in [0, -1, 79, 1001, i32::MAX] {
+            assert_eq!(held(wrong), 0, "{wrong}");
+        }
     }
 
     #[test]

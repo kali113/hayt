@@ -658,7 +658,7 @@ static void discord_rpc_start(void)
 
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done, pq; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done, pq, title_white; };
 static BOOL fg_drawable_fallback(void)
 {
     static dispatch_once_t once;
@@ -837,6 +837,7 @@ static NTSTATUS present(void *p)
                     a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
         BOOL layered = split && fg_scene_shown;
         if (mfx_redstone_enabled) rs_fg_scene_next(src, a->pq != 0);
+        hdr_hud_next(src, a->pq != 0, a->title_white);
         fg_composite_target = nil;
         if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
         int fg_seeded_this_frame = 0;
@@ -1027,6 +1028,7 @@ static NTSTATUS present(void *p)
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
                                 [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+                                hdr_tone_bind(ienc);
                                 [ienc setFragmentTexture:rs_dst atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
@@ -1383,6 +1385,7 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentBytes:&linear length:sizeof(linear) atIndex:0];
                                 } else {
                                     [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+                                    hdr_tone_bind(ienc);
                                 }
                                 [ienc setFragmentTexture:iscaled ?: out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1539,6 +1542,7 @@ static NTSTATUS present(void *p)
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (pipeline) {
             [encoder setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
+            hdr_tone_bind(encoder);
             [encoder setFragmentTexture:scaled ?: plane atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
@@ -1579,8 +1583,11 @@ static NTSTATUS present(void *p)
                 inputs[@"depth"] = fg_depth_r32f;
                 inputs[@"motion"] = fg_motion_snap;
             }
+            // A capture is replayed elsewhere: without this screen's roll-off (hdr-tone.h).
+            id<MTLRenderPipelineState> captured = a->pq && hdr_present_pq[0] ? hdr_present_pq[linear ? 1 : 0]
+                : linear ? present_linear_pipeline : pipeline;
             if (!current || !replay_capture(path, a->frame, commands, inputs, target.width, target.height,
-                    linear, fit, linear ? present_linear_pipeline : pipeline,
+                    linear, fit, captured,
                     replayGuard && !scaled ? fg_guard_pipeline : nil, fence, NO))
                 fprintf(stderr, "frame capture unavailable: check output directory, existing frame, plane and texture formats\n");
         }

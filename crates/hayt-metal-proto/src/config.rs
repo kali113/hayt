@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
 /// Current Metal bridge ABI version (matches `ABI` in `bridge-preamble.h`).
-pub const BRIDGE_ABI_VERSION: u64 = 42;
+pub const BRIDGE_ABI_VERSION: u64 = 43;
 
 /// Current `BridgeConfig` struct schema version.
 pub const BRIDGE_CONFIG_VERSION: u64 = 1;

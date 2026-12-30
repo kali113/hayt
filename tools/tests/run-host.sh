@@ -27,7 +27,7 @@ test -f "$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 export BRIDGE_DYLIB="$TMP/metal-arm64/arm64-unix/hayt_metal.dylib"
 export BRIDGE_MAST_DYLIB="$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 
-step "Rust <-> Obj-C BridgeConfig ABI 42 parity"
+step "Rust <-> Obj-C BridgeConfig ABI 43 parity"
 sh tools/tests/bridge-abi-parity.sh
 
 step "CLI config resolver & doctor --json"
@@ -139,6 +139,7 @@ for test_script in \
     tools/tests/mast-bridge-abi.sh \
     tools/tests/mast-native-abi.sh \
     tools/tests/hdr-present.sh \
+    tools/tests/hdr-tone.sh \
     tools/tests/ambient-hold-cache.sh \
     tools/tests/tile-kinds.sh \
     tools/tests/metal-occlusion.sh \

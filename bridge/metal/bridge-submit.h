@@ -40,6 +40,7 @@ static void draw_runs_note(const u64 *w, u64 words)
 }
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
+#include "hdr-hud.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"
 
@@ -1403,6 +1404,25 @@ static NTSTATUS submit(void *p)
                                 }
                             }
                         }
+                    }
+                }
+                // HDR10: the HUD's layer to the paper white before it goes over the scene (hdr-hud.h).
+                {
+                    id<MTLTexture> hud = hdr_hud_pass(o, w, at + len, a->words);
+                    id<MTLRenderPipelineState> dim = hud ? hdr_hud_pipeline(hud.pixelFormat) : nil;
+                    if (dim) {
+                        END_ACCEL END_COMPUTE END_BLIT END_RENDER
+                        MTLRenderPassDescriptor *hp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        hdr_hud_attach(hp.colorAttachments[0], hud);
+                        id<MTLRenderCommandEncoder> he = [commands renderCommandEncoderWithDescriptor:hp];
+                        if (!skip_fence_wait) [he waitForFence:fence beforeStages:ALL_RENDER];
+                        skip_fence_wait = 0;
+                        const float k = hdr_hud_blend(hud.pixelFormat);
+                        [he setRenderPipelineState:dim];
+                        [he setBlendColorRed:k green:k blue:k alpha:1];
+                        [he drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [he updateFence:fence afterStages:ALL_RENDER];
+                        [he endEncoding];
                     }
                 }
 #if HAYT_HAVE_MTL4FX // fg-scene.h comes with mtl4-fx.h

@@ -265,6 +265,9 @@ static void visual_shot_encode_m3(
     if (!senc) return;
     if (fence) [senc waitForFence:fence beforeStages:MTLRenderStageFragment];
     [senc setRenderPipelineState:pipe];
+#ifdef HDR_TONE_RING // hdr-tone.h, where the bridge has it
+    hdr_tone_bind(senc);
+#endif
     [senc setFragmentTexture:src atIndex:0];
     [senc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     if (overlay_tex && overlay_pipe) {

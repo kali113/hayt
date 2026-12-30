@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verifies display-bars.h policy, Call::Nop ABI 42 query (entry 1), and
+# Verifies display-bars.h policy, Call::Nop ABI 43 query (entry 1), and
 # Call::WindowDisplay pre-init display enumeration/epoch (entry 32, ops 1 & 2)
 # against the compiled ARM64 Metal bridge.
 set -eu
@@ -55,12 +55,12 @@ int main(int argc, char **argv) {
     uint32_t (**calls)(void *) = dlsym(lib, "__wine_unix_call_funcs");
     assert(calls != NULL);
 
-    // 2. Entry 1 (nop): NULL is a no-op; non-NULL writes HAYT_BRIDGE_ABI_VERSION (42).
+    // 2. Entry 1 (nop): NULL is a no-op; non-NULL writes HAYT_BRIDGE_ABI_VERSION (43).
     assert(calls[1](NULL) == 0);
     u64 abi = 0;
     assert(calls[1](&abi) == 0);
     assert(abi == HAYT_BRIDGE_ABI_VERSION);
-    assert(abi == 42u);
+    assert(abi == 43u);
 
     // 3. Entry 32 (window_display) op 1 (list displays) works pre-init without a device/layer.
     struct window_display_args list;

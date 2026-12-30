@@ -118,6 +118,8 @@ static void hdr_tag_layer(CAMetalLayer *l)
         CGColorSpaceRelease(pq);
     }
     l.wantsExtendedDynamicRangeContent = YES;
+    // No tone mapping by macOS: highlights are rolled off by hdr-tone.h alone.
+    l.EDRMetadata = nil;
 }
 
 // Put before PRESENT_SOURCE for HDR10 output. HDR_OUT 1: `out_colour()` makes an SDR colour BT.2020 PQ with

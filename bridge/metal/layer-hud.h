@@ -1258,11 +1258,14 @@ static void fit_fps_hud_rect(struct fps_hud_uniform *hud, id<MTLTexture> tex, fl
 // present_linear_fragment come twice: converting an SDR picture to PQ, or showing the title's HDR10 plane as it is.
 // hdr_pick_present puts the pair for this present's picture in present_pipeline and present_linear_pipeline.
 static id<MTLRenderPipelineState> hdr_present_sdr[2], hdr_present_pq[2];
+// The HDR10 pair with the highlights rolled off (hdr-tone.h), used while the screen has less room than the picture.
+static id<MTLRenderPipelineState> hdr_present_tone[2];
 static id<MTLRenderPipelineState> hdr_pick_present(int pq)
 {
     if (hdr_present_pq[0]) {
-        present_pipeline = pq ? hdr_present_pq[0] : hdr_present_sdr[0];
-        present_linear_pipeline = pq ? hdr_present_pq[1] : hdr_present_sdr[1];
+        const int tone = pq && hdr_present_tone[0] && hdr_tone_next(hdr_tone_headroom(), hdr_tone_source());
+        present_pipeline = !pq ? hdr_present_sdr[0] : tone ? hdr_present_tone[0] : hdr_present_pq[0];
+        present_linear_pipeline = !pq ? hdr_present_sdr[1] : tone ? hdr_present_tone[1] : hdr_present_pq[1];
     }
     return present_pipeline;
 }
@@ -1298,6 +1301,16 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
         if (!present_pipeline || !present_linear_pipeline || !hdr_present_pq[0] || !hdr_present_pq[1]) {
             fprintf(stderr, "hayt_metal: HAYT_HDR: HDR10 present pipelines failed: %s\n", e.localizedDescription.UTF8String ?: "?");
             hdr_present_pq[0] = nil;
+        }
+        // Without these the picture is clipped at the screen's headroom, as before.
+        id<MTLLibrary> toned = hdr_library([PRESENT_SOURCE stringByAppendingString:HDR_TONE_SOURCE], 0, &e);
+        d.fragmentFunction = [toned newFunctionWithName:@"tone_present_fragment"];
+        hdr_present_tone[0] = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+        d.fragmentFunction = [toned newFunctionWithName:@"tone_present_linear_fragment"];
+        hdr_present_tone[1] = d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+        if (!hdr_present_tone[0] || !hdr_present_tone[1]) {
+            fprintf(stderr, "hayt_metal: HAYT_HDR: no highlight roll-off: %s\n", e.localizedDescription.UTF8String ?: "?");
+            hdr_present_tone[0] = nil;
         }
     }
     // Reject inconsistent intermediate colors in the existing presentation

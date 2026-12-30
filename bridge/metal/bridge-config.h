@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#define HAYT_BRIDGE_ABI_VERSION 42u
+#define HAYT_BRIDGE_ABI_VERSION 43u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
 // Frame generation kind and Redstone math packed into reserved[0] (ABI 42 unchanged;

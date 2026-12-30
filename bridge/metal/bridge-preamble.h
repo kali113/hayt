@@ -521,6 +521,8 @@ static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
+// hdr-hud.h: after each present, the next frame starts.
+static void hdr_hud_next(id<MTLTexture> src, BOOL pq, u64 title_white);
 @class HaytFGPresent;
 static BOOL mtl4_fg_present_available(void);
 static BOOL mtl4_fg_thirds_now(void);

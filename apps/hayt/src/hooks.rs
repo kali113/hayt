@@ -764,6 +764,8 @@ pub fn title_settings(base: usize) {
     ];
     if group_matches(base, &group) && place_group(base, &group) {
         hayt_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        // HDR10: where the title keeps the paper white it draws at, for the HUD (bridge/metal/hdr-hud.h).
+        hayt_metal_bridge::hdr::register_title_paper_white(base + m.hdr_paper_white);
         tracing::debug!("hook: title frame settings manager detoured (motion blur)");
     }
 }

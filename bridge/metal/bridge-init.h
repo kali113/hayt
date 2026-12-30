@@ -546,6 +546,7 @@ static void install_left_title(NSWindow *window)
 
 #include "hdr.h"
 #include "display-control.h"
+#include "hdr-tone.h"
 #include "layer-hud.h"
 
 

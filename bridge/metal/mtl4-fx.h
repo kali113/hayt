@@ -1019,6 +1019,11 @@ static BOOL present_mtl4_body_impl(
     id<MTL4ArgumentTable> at_v = (id<MTL4ArgumentTable>)mtl4_at_pres_v;
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
     u64 frame_id = a->frame;
+    // The roll-off's numbers of this present (hdr-tone.h), for its real and made pictures alike.
+    if (hdr_tone_buffer) {
+        [at_f setAddress:hdr_tone_buffer.gpuAddress + hdr_tone_offset() atIndex:3];
+        residency_commit_dirty(NULL);
+    }
 
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     int filter = pipeline ? present_filter() : 0;
@@ -1034,6 +1039,7 @@ static BOOL present_mtl4_body_impl(
     // The scene was taken before its HUD went over it: fg_curr_color has it, fg_scene_cover the HUD's alpha (fg-scene.h).
     BOOL layered = split && fg_scene_shown;
     fg_scene_next(src, a->pq != 0);
+    hdr_hud_next(src, a->pq != 0, a->title_white);
     fg_composite_target = nil;
     if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
 

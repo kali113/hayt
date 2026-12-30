@@ -1928,6 +1928,34 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_R4();
+                // HDR10: the HUD's layer to the paper white before it goes over the scene (hdr-hud.h).
+                {
+                    id<MTLTexture> hud = hdr_hud_pass(o, w, at + len, a->words);
+                    id<MTLRenderPipelineState> dim = hud ? hdr_hud_pipeline(hud.pixelFormat) : nil;
+                    if (dim) {
+                        M4_END_CE4();
+                        MTL4RenderPassDescriptor *hp = [MTL4RenderPassDescriptor new];
+                        hdr_hud_attach(hp.colorAttachments[0], hud);
+                        id<MTL4RenderCommandEncoder> he = [cb4 renderCommandEncoderWithDescriptor:hp];
+                        if (!he) { ok = 0; break; }
+                        [he waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
+                        if (mtl4_rfence_armed) [he waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
+                        if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+                            [he barrierAfterQueueStages:MTLStageAll beforeStages:M4_ALL_RENDER
+                                      visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+                            mtl4_need_queue_bar = 0;
+                        }
+                        const float k = hdr_hud_blend(hud.pixelFormat);
+                        [he setRenderPipelineState:dim];
+                        [he setBlendColorRed:k green:k blue:k alpha:1];
+                        [he drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [he updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
+                        [he endEncoding];
+                        mtl4_rfence_armed = 0;
+                        mtl4_last_was_render = 0;
+                        mtl4_render_bar_pending = 0;
+                    }
+                }
                 // The scene and its HUD's cover, before the one goes over the other (fg-scene.h).
                 if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o, w, at + len, a->words)) {
                     id<MTLTexture> scene = OBJ(o[0]), layer = fg_scene_layer;
@@ -2281,6 +2309,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             u64 cph2 = fg_composite_pipeline(o2, w, tmp_pos + nl, a->words);
                             if (cph2 && objc_getAssociatedObject(OBJ(cph2), &fg_composite_tag) && o2[0]) break;
                         }
+                        if (hdr_hud_over(o2, w, tmp_pos + nl, a->words)) break;
                         if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o2, w, tmp_pos + nl, a->words)) {
                             fg_scene_layer = nil;
                             break;

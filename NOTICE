@@ -188,6 +188,12 @@ command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
 Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.
+- bridge/metal/hdr-tone.h, bridge/metal/hdr-hud.h, their use in layer-hud.h,
+  bridge-submit.h and mtl4-cmd-submit.h, and tools/tests/hdr-tone.sh: the
+  roll-off of HDR10 highlights into the screen's headroom and the title's HUD
+  at its own brightness, adapted from WinMac (https://github.com/sahib453/WinMac,
+  commits b55362d, cdb2ad2, e134895 and 9e468c5, GPL-3.0-or-later), changed for
+  Hayt: always on with HDR output, with no switches of their own.
 - crates/hayt-loader/src/crash.rs: stepping over the trap of the title's full
   packet channel, adapted from the same fork (commit d8f5418 by MarvinCdr,
   GPL-3.0-or-later), changed for Hayt: on every runtime, where the bytes match.

@@ -1360,6 +1360,7 @@ impl Metal {
             pipes_left: crate::pipeline::making(),
             pipes_done: crate::pipeline::made_so_far(),
             pq: u64::from(pq),
+            title_white: if pq { crate::hdr::title_paper_white() } else { 0 },
             ..Default::default()
         };
         // SAFETY: the entry's struct.

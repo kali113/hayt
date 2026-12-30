@@ -449,6 +449,9 @@ pub struct PresentArgs {
     /// 1 when `texture` is the title's HDR10 plane (BT.2020 PQ): shown as it is
     /// on the HDR10 layer; 0 for an SDR picture (`HAYT_HDR`, `crate::hdr`).
     pub pq: u64,
+    /// With `pq`: the paper white the title draws that plane at, in nits; 0 where not known
+    /// (`crate::hdr::title_paper_white`).
+    pub title_white: u64,
 }
 
 /// `hdr_display`'s (entry 30): what HDR10 output can show, in nits; `on` 0 for
