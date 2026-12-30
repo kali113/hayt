@@ -19,6 +19,25 @@ static inline id<MTLBuffer> hayt_rog_anchor_get(void)
     }
     return hayt_rog_anchor_buf;
 }
+#include "draw-runs.h"
+
+// HAYT_METAL_CPU_TIMES: the draws of the last 5 s, and how many of them could share a draw call. Under submit_lock.
+static void draw_runs_note(const u64 *w, u64 words)
+{
+    static struct draw_runs sum;
+    static u64 since;
+    draw_runs_count(w, words, &sum);
+    const u64 now = now_ns();
+    if (!since) since = now;
+    if (now - since < 5000000000ull) return;
+    const u64 mesh = sum.mesh_depth + sum.mesh_color + sum.mesh_pixel;
+    fprintf(stderr, "hayt_metal: draw runs (5 s, Apple family %d): %llu draws (%llu mesh, %llu indirect), %llu draw calls | joinable as they are %llu"
+            " | mesh dispatches that differ from the one before in arguments only %llu: depth-only %llu, with colour %llu, pixel arguments too %llu"
+            " | %llu draws left if all were merged\n", gpu_family - 1000, sum.draws, sum.mesh, sum.indirect, sum.records, sum.joinable,
+            mesh, sum.mesh_depth, sum.mesh_color, sum.mesh_pixel, sum.draws - sum.joinable - mesh);
+    memset(&sum, 0, sizeof(sum));
+    since = now;
+}
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
@@ -39,6 +58,7 @@ static NTSTATUS submit(void *p)
             if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
         }
         fg_ui_note_stream(w, a->words);
+        if (ct_on()) draw_runs_note(w, a->words);
         id<MTLCommandBuffer> commands = nil;
         // HAYT_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;

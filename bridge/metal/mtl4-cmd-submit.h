@@ -330,6 +330,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
         }
         fg_ui_note_stream(w, a->words);
+        if (ct_on()) draw_runs_note(w, a->words);
         mtl4_check_queue_health_locked();
 
         if (atomic_load(&mtl4_gpu_halted)) {
