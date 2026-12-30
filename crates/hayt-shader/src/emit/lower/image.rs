@@ -607,7 +607,12 @@ impl<'a> Lower<'a> {
                 if *unorm || op == 81 {
                     return Err("a cube sample with texel coordinates or a level query");
                 }
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+                let at = |k: usize| inst.read(Reg::V(*regs.get(first + grads + k)?));
+                let direct = if *a16 { None } else { self.cube_source(site, [at(0), at(1), at(2)]) };
+                let dir = match direct {
+                    Some(id) => [self.fsrc(id, 0)?, self.fsrc(id, 1)?, self.fsrc(id, 2)?],
+                    None => self.cube_direction(cs[0], cs[1], cs[2]),
+                };
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {

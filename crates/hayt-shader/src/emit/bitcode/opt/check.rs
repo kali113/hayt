@@ -832,6 +832,14 @@ fn run_as(m: &Module, seed: u64, by_lanes: bool) -> (Vec<Event>, bool) {
                             0 => 0xFFFF_FFFF,
                             x => u64::from(x.trailing_zeros()),
                         },
+                        // What `bits` knows of: a thread's place in its group, minima, bit counts.
+                        ("dx.op.threadIdInGroup.i32", &[95, axis]) if m.group_size.is_some() => {
+                            let size = m.group_size.map_or(1, |t| t[axis as usize % 3].max(1));
+                            hash(seed, &w) % u64::from(size)
+                        }
+                        ("dx.op.binary.i32", &[39, x, y]) => x.max(y),
+                        ("dx.op.binary.i32", &[40, x, y]) => x.min(y),
+                        ("dx.op.unaryBits.i32", &[31, x]) => u64::from(x.count_ones()),
                         _ => hash(seed, &w),
                     };
                     let read = matches!(effects[*f as usize], Effect::Reads | Effect::Lanes);

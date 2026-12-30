@@ -716,6 +716,12 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_HAIR_ORDER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AGX_FAST_VALU", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
+    // (Unset, so off, except on Apple family 9: other families keep their shader caches.)
+    SettingSpec { key: "HAYT_TYPED_ONE", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_SLOT_NULLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_CUBE_DIRECT", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_SHADER_BITS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_OWN_LIGHTS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FSR4_KERNELS", category: SettingCategory::HardwarePolicy, default_value: "hayt", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
@@ -1608,6 +1614,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple9-native-lod-bias"));
+        // Lighter translated shaders. Measured on an M3 Max only; other chips of this family (M3, M3 Pro, M4) and
+        // other families are not. HAYT_SLOT_NULLS needs HAYT_METAL_BOUNDS=0 (checked below).
+        set(&mut entries, "HAYT_TYPED_ONE", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
+        set(&mut entries, "HAYT_SLOT_NULLS", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
+        set(&mut entries, "HAYT_CUBE_DIRECT", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
+        set(&mut entries, "HAYT_SHADER_BITS", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
+        set(&mut entries, "HAYT_OWN_LIGHTS", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
@@ -2079,6 +2092,18 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         });
     }
 
+    // Slots without a buffer view are left to the heap only where reads are not bounds-checked.
+    if entries.get("HAYT_SLOT_NULLS").is_some_and(|e| e.value == "1")
+        && entries.get("HAYT_METAL_BOUNDS").is_none_or(|e| e.value.trim() != "0")
+    {
+        set(&mut entries, "HAYT_SLOT_NULLS", "0", ValueSource::Fallback("slot-nulls-need-no-bounds"));
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_SLOT_NULLS".to_owned(),
+            message: "turned off: it needs HAYT_METAL_BOUNDS=0".to_owned(),
+        });
+    }
+
     // Apple 7/8 safety: warn if user explicitly disabled converter bounds checks
     if h.gpu_family <= 8
         && entries
@@ -2246,6 +2271,10 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
+                        }
+                        // Invariant 4b: the lighter shaders are on for Apple 9 alone
+                        for key in ["HAYT_TYPED_ONE", "HAYT_SLOT_NULLS", "HAYT_CUBE_DIRECT", "HAYT_SHADER_BITS", "HAYT_OWN_LIGHTS"] {
+                            assert_eq!(resolved.get(key), if gpu_family == 9 { "1" } else { "" }, "{key}");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
@@ -2624,6 +2653,24 @@ mod tests {
         env.insert("HAYT_MERGE_MESH_ROWS".to_owned(), "1".to_owned());
         let set = resolve(&ResolveInput { explicit_env: env, ..Default::default() });
         assert_ne!(base.shader_option_bitmask(), set.shader_option_bitmask());
+    }
+
+    #[test]
+    fn slot_nulls_go_with_bounds_checks() {
+        let host = HostCaps { gpu_family: 9, ..Default::default() };
+        let at = |bounds: &str| {
+            resolve(&ResolveInput {
+                host: host.clone(),
+                explicit_env: BTreeMap::from([("HAYT_METAL_BOUNDS".to_owned(), bounds.to_owned())]),
+                ..Default::default()
+            })
+        };
+        assert_eq!(at("0").get("HAYT_SLOT_NULLS"), "1");
+        let checked = at("1");
+        assert_eq!(checked.get("HAYT_SLOT_NULLS"), "0");
+        assert_eq!(checked.get("HAYT_TYPED_ONE"), "1");
+        assert!(checked.diagnostics.iter().any(|d| d.key == "HAYT_SLOT_NULLS"));
+        assert_ne!(at("0").shader_option_bitmask(), checked.shader_option_bitmask());
     }
 
     #[test]

@@ -679,8 +679,8 @@ fn lighting_options(stage: &str, hash: &str) -> Option<hayt_shader::emit::Option
         return None;
     }
     let mut options = crate::shader_cache::runtime_options();
-    if options.shader_clean == 0 {
-        options.shader_clean = hayt_shader::emit::clean::ALL;
+    if options.shader_clean & !hayt_shader::emit::clean::SWITCHED == 0 {
+        options.shader_clean |= hayt_shader::emit::clean::ALL;
     }
     // Both shortcuts retain the original float results. The translation
     // cache keys on these flags and the cleanup mask.
@@ -710,8 +710,8 @@ fn ray_clean_options(stage: &str, container: &[u8]) -> Option<hayt_shader::emit:
         return None;
     }
     let mut options = crate::shader_cache::runtime_options();
-    if options.shader_clean == 0 {
-        options.shader_clean = hayt_shader::emit::clean::ALL;
+    if options.shader_clean & !hayt_shader::emit::clean::SWITCHED == 0 {
+        options.shader_clean |= hayt_shader::emit::clean::ALL;
     }
     tracing::info!(program = %name, passes = options.shader_clean, "HAYT_RAY_CLEAN");
     Some(options)

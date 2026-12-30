@@ -51,6 +51,15 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- crates/hayt-shader/src/emit/bitcode/opt/bits.rs and own_lights.rs,
+  crates/hayt-shader/src/emit/lower/cube.rs, cube_direct_tests.rs, and the
+  matching parts of the emitter, its tests and
+  crates/hayt-gpu/src/mac_switches.rs: lighter translated shaders for Apple
+  GPU family 9 (`HAYT_TYPED_ONE`, `HAYT_SLOT_NULLS`, `HAYT_CUBE_DIRECT`,
+  `HAYT_SHADER_BITS`, `HAYT_OWN_LIGHTS`), adapted from Rasmusmart57's WinMac
+  contribution (https://github.com/sahib453/WinMac/pull/813,
+  GPL-3.0-or-later), changed for Hayt's passes, Direct-AIR and
+  HardwarePolicy.
 
 Included third-party material
 -----------------------------

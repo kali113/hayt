@@ -276,6 +276,8 @@ mod container;
 #[cfg(test)]
 mod cube_array_tests;
 #[cfg(test)]
+mod cube_direct_tests;
+#[cfg(test)]
 mod code_table_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.
 pub mod root;
@@ -1215,6 +1217,18 @@ pub mod clean {
     pub const JOIN: u32 = super::bitcode::opt::JOIN;
     /// Opt-in peephole superoptimization and constant folding (`HAYT_SUPEROPT=1`).
     pub const SUPEROPT: u32 = super::bitcode::opt::SUPEROPT;
+    /// Typed buffers are read and written through their float view alone.
+    pub const TYPED_ONE: u32 = super::bitcode::opt::TYPED_ONE;
+    /// A read-only buffer's slot is not asked whether it holds a buffer view.
+    pub const SLOT_NULLS: u32 = super::bitcode::opt::SLOT_NULLS;
+    /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
+    pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
+    /// Each lane walks the lights its own mask holds.
+    pub const OWN_LIGHTS: u32 = super::bitcode::opt::OWN_LIGHTS;
+    /// Integers whose bits nothing reads go, and checks the ranges of values settle.
+    pub const BITS: u32 = super::bitcode::opt::BITS;
+    /// What has a switch of its own instead of a place in [`ALL`] or in a mask of passes.
+    pub const SWITCHED: u32 = super::bitcode::opt::LOWERING | super::bitcode::opt::ASKED;
     /// Every pass there is, those only run when named included.
     pub const MODULE: u32 = super::bitcode::opt::MODULE;
     /// The passes a program gets when none are named.
@@ -1677,7 +1691,8 @@ fn set_halves_report(form: &str, reads: &[&'static str]) {
 /// `HAYT_METAL_BOUNDS=0` paths unchanged.
 fn effective_shader_clean(options: Options) -> u32 {
     if options.air_direct && options.air_bounds_check {
-        options.shader_clean & !clean::JOIN
+        // (A slot without a buffer has no size to check against: `SLOT_NULLS` is for unchecked reads.)
+        options.shader_clean & !(clean::JOIN | clean::SLOT_NULLS)
     } else {
         options.shader_clean
     }

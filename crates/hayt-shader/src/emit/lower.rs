@@ -29,6 +29,7 @@ mod atomics;
 mod buffer;
 mod bvh;
 mod code_table;
+mod cube;
 mod cube_array;
 pub use cube_array::reads_cube_array;
 mod pages;

@@ -48,7 +48,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::LOWERING))))
     }
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn clean_in_tests() -> u32 {
         };
         match n {
             Some(1) => opt::ALL,
-            Some(n) => n & opt::MODULE,
+            Some(n) => n & (opt::MODULE | opt::LOWERING),
             None => 0,
         }
     })
@@ -884,11 +884,12 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        let passes = self.clean & opt::MODULE;
+        self.m.group_size = self.threads;
         self.m.meet_together = MEET_TOGETHER.with(std::cell::Cell::get);
         self.m.one_wave = self.threads.is_some_and(|t| t.iter().product::<u32>() <= 64);
         #[cfg(test)]
-        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
+        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() & opt::MODULE != 0))
             .then(|| opt::check::before(&mut self.m, passes, self.threads));
         if passes != 0 {
             self.m.optimise(passes);
@@ -1332,7 +1333,7 @@ impl Shader {
         let bitcode = self.m.write_with_uses(uses);
         #[cfg(test)]
         if let Some(before) = check {
-            opt::check::after(&self.m, before, &bitcode, clean_in_tests() != 0);
+            opt::check::after(&self.m, before, &bitcode, clean_in_tests() & opt::MODULE != 0);
         }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

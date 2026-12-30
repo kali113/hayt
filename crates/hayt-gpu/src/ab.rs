@@ -60,7 +60,7 @@ pub(crate) const SWITCHES: [&str; 20] = [
 pub(crate) const NOTHING: &str = "none";
 
 /// Switches asked for often that a toggle cannot flip, and why.
-const REFUSED: [(&str, &str); 7] = [
+const REFUSED: [(&str, &str); 12] = [
     (
         "HAYT_ASYNC_",
         "the async set (cached by several dependents, a thread started once)",
@@ -87,6 +87,26 @@ const REFUSED: [(&str, &str); 7] = [
     ),
     (
         "HAYT_SHADER_CLEAN",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "HAYT_TYPED_ONE",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "HAYT_SLOT_NULLS",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "HAYT_CUBE_DIRECT",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "HAYT_SHADER_BITS",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "HAYT_OWN_LIGHTS",
         "it changes shader translation (separate runs, in blocks)",
     ),
 ];

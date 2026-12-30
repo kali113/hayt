@@ -314,6 +314,8 @@ pub(crate) struct Module {
     pub lane_reads: Vec<(V, V)>,
     /// Whether the thread group is one console wave, so that what a wave's lanes hold alike all its threads do.
     pub one_wave: bool,
+    /// The thread group's size, where the program has one, for [`opt::BITS`].
+    pub group_size: Option<[u32; 3]>,
     /// Opt-in (`HAYT_MEET_TOGETHER=1`): merge consecutive independent hand-overs onto one barrier.
     pub meet_together: bool,
 }

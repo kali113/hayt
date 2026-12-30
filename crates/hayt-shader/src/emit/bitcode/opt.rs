@@ -51,6 +51,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::structure::Map;
 
+mod bits;
 #[cfg(test)]
 pub(crate) mod check;
 mod counted_loops;
@@ -65,6 +66,7 @@ mod meet;
 mod meet_tests;
 mod meet_together;
 mod need;
+mod own_lights;
 mod same;
 mod superopt;
 mod typed_fuse;
@@ -98,10 +100,30 @@ pub const FLAT: u32 = 256;
 pub const JOIN: u32 = 512;
 /// Bit-exact peephole superoptimization & constant-folding pass ([`superopt`]).
 pub const SUPEROPT: u32 = 1024;
+/// Not a pass: a typed buffer is read and written through its float view alone, whatever its format's kind
+/// (`Lower::typed_kind`, `HAYT_TYPED_ONE=1`). This and the next two are here because the translation's key has these
+/// bits.
+pub const TYPED_ONE: u32 = 1 << 21;
+/// Not a pass: a raw or structured shader view at a computed heap index is read without looking the slot up in the
+/// view-stride table (`Lower::buffer_guard`, `HAYT_SLOT_NULLS=1`).
+pub const SLOT_NULLS: u32 = 1 << 22;
+/// Not a pass: a cube lookup whose face, s and t the program works out of one direction is given that direction
+/// (`Lower::cube_source`, `HAYT_CUBE_DIRECT=1`).
+pub const CUBE_DIRECT: u32 = 1 << 23;
+/// A loop over the bits of a wave's masks together becomes one over each lane's own ([`own_lights`],
+/// `HAYT_OWN_LIGHTS=1`).
+pub const OWN_LIGHTS: u32 = 1 << 24;
+/// Integers whose bits nothing reads, and checks the ranges of values settle ([`bits`], `HAYT_SHADER_BITS=1`).
+pub const BITS: u32 = 1 << 25;
+/// The bits that are not passes.
+pub const LOWERING: u32 = TYPED_ONE | SLOT_NULLS | CUBE_DIRECT;
+/// Passes with a switch of their own, not part of [`ALL`] nor of a mask of passes.
+pub const ASKED: u32 = OWN_LIGHTS | BITS;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | FLAT | JOIN | SUPEROPT;
+pub const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | FLAT | JOIN | SUPEROPT | ASKED;
 /// The passes a program gets when none are named: every default pass (SUPEROPT stays opt-in).
-pub const ALL: u32 = MODULE & !SUPEROPT;
+pub const ALL: u32 = MODULE & !(SUPEROPT | ASKED);
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -318,6 +340,10 @@ impl Module {
             self.meet();
         }
         self.clean(passes);
+        // Before branches go: the loops are looked for as the first clean-up leaves them.
+        if passes & OWN_LIGHTS != 0 && self.own_lights() != 0 {
+            self.clean(passes);
+        }
         // Fewer branches: what that leaves on one way is cleaned with the rest.
         for _ in 0..3 {
             let mut changed = passes & JOIN != 0 && self.split_joins();
@@ -326,6 +352,22 @@ impl Module {
                 break;
             }
             self.clean(passes);
+        }
+        if passes & BITS != 0 {
+            // A check settled takes code away, and with it readers of bits.
+            for _ in 0..3 {
+                let settled = self.settle_ranges();
+                if settled {
+                    self.clean(passes);
+                }
+                let dropped = self.drop_unread_bits();
+                if dropped {
+                    self.clean(passes);
+                }
+                if !settled && !dropped {
+                    break;
+                }
+            }
         }
     }
 
