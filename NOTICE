@@ -213,6 +213,10 @@ fork are GPL-3.0-or-later. See LICENSE.
   archives when shaders are prepared, each file once, adapted from WinMac
   (https://github.com/sahib453/WinMac, commits 8da2246 and 9881293 by iMonZ,
   GPL-3.0-or-later), changed for Hayt's warm stamp and shader listing.
+- apps/hayt/src/run.rs (`missing_archive`): naming a startup archive that is
+  missing from a package folder, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commit ab99128 by Coderunner07,
+  GPL-3.0-or-later).
 
 Included third-party material
 -----------------------------
