@@ -12,7 +12,7 @@
 #include <string.h>
 
 // 0 off, 1 on, 2 swap.
-static int fg_settle_mode(void)
+static __attribute__((unused)) int fg_settle_mode(void)
 {
     static int mode = -1;
     if (mode < 0) {
@@ -35,14 +35,14 @@ static int fg_settle_mode(void)
 // HAYT_METALFX_FG_SETTLE_UNSPLIT=1 (opt-in): the step also makes the frame when the HUD is already in the one picture
 // presented and no HUD pass was found. What stays against its motion is kept still (`stays`); MetalFX would move it. The
 // HUD's place is also learnt over many frames (`wmHudSeen`); `pair` goes without that, by the two pictures alone.
-static int fg_settle_unsplit_on(void)
+static __attribute__((unused)) int fg_settle_unsplit_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("HAYT_METALFX_FG_SETTLE_UNSPLIT"); on = e && (!strcmp(e, "1") || !strcmp(e, "pair")); }
     return on;
 }
 
-static BOOL fg_settle_learns(void)
+static __attribute__((unused)) BOOL fg_settle_learns(void)
 {
     const char *e = getenv("HAYT_METALFX_FG_SETTLE_UNSPLIT");
     return e && !strcmp(e, "1");
