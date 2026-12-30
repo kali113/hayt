@@ -39,6 +39,21 @@ struct UpdateTests {
         let nsMirrored = Release.newest(lsRemote: nsTags, mirror: "https://mirror.invalid/Hayt.git", tagPrefix: nsPrefix)
         precondition(nsMirrored?.tag_name == "v0.1.10" && nsMirrored?.mirrorTagPrefix == nsPrefix)
 
+        func published(_ tag: String, zip: Bool = true, prerelease: Bool = false) -> Release {
+            Release(tag_name: tag, assets: zip ? [.init(name: "Hayt-\(tag)-macOS-arm64.zip", digest: "sha256:example")] : [],
+                    draft: false, prerelease: prerelease)
+        }
+        let all = [published("v0.1.0"), published("v0.3.0"), published("v0.2.0"), published("v0.2.1", zip: false),
+                   published("v0.2.2", prerelease: true), published("v0.1.10"), published("v0.1.9"), published("v0.1.2"),
+                   published("v0.1.1"), published("v0.4.0")]
+        precondition(Release.earlier(all, than: "0.3.0").map(\.tag_name) == ["v0.2.0", "v0.1.10", "v0.1.9", "v0.1.2", "v0.1.1"])
+        precondition(Release.earlier(all, than: "0.1.0").isEmpty)
+
+        let going = Updater()
+        precondition(going.bannerRelease == nil)
+        going.goingBack = release("v0.1.0")
+        precondition(going.showsBanner && going.bannerRelease?.tag_name == "v0.1.0")
+
         let now = Date(timeIntervalSince1970: 10_000)
         precondition(Updater.shouldAutoCheck(now: now, lastChecked: nil, cooldown: 900))
         precondition(!Updater.shouldAutoCheck(now: now, lastChecked: now.addingTimeInterval(-899), cooldown: 900))

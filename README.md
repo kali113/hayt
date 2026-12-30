@@ -42,6 +42,8 @@ One setup step powers **both** `Hayt.app` and the `./target/release/hayt` CLI �
 2. Open `Hayt.app`. If macOS blocks the unnotarized build, allow it in **System Settings → Privacy & Security → Open Anyway**, or clear quarantine with `xattr -dr com.apple.quarantine <extracted-folder>` (see [START HERE.txt](START%20HERE.txt)).
 3. Click **Finish setup** inside `Hayt.app` — it configures Mast `1.0.40+` (or ARM64 Wine 12), installs **FSR 4 v5.3** and **AMD Redstone** out of the box (falling back to MetalFX if offline), builds the runtime/bridges and `./target/release/hayt` CLI, and links `/Applications/Hayt.app` for Spotlight & Launchpad.
 
+Hayt.app updates itself from new releases. If one is worse for you, **Hayt → Go Back to an Earlier Version…** in the menu bar installs one of the five releases before it (not in a Git checkout).
+
 **Option B — Build from source (`git clone`):**
 
 ```bash

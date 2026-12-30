@@ -23,6 +23,17 @@ struct HaytApp: App {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in session.refreshMemorySnapshot() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in session.refreshDisplays() }
+                .confirmationDialog("Go back to an earlier version?",
+                                    isPresented: Binding(get: { updater.earlier != nil }, set: { if !$0 { updater.earlier = nil } }),
+                                    presenting: updater.earlier) { releases in
+                    ForEach(releases, id: \.tag_name) { release in
+                        Button("Install \(release.tag_name) & Restart") { updater.goBack(to: release) }
+                            .disabled(session.profile.isolated || session.running)
+                    }
+                    Button("Cancel", role: .cancel) { updater.earlier = nil }
+                } message: { _ in
+                    Text("Your saves and hayt.toml stay. Hayt will offer the newer version again.")
+                }
         }
         .defaultSize(width: 1000, height: 760)
         .windowStyle(.hiddenTitleBar)
@@ -33,6 +44,10 @@ struct HaytApp: App {
                     updater.check(manual: true)
                     NSApp.windows.first { $0.title == "Hayt" }?.makeKeyAndOrderFront(nil)
                 }.disabled(updater.checking || updater.installing)
+                Button("Go Back to an Earlier Version…") {
+                    updater.loadEarlier()
+                    NSApp.windows.first { $0.title == "Hayt" }?.makeKeyAndOrderFront(nil)
+                }.disabled(session.profile.isolated || session.running || updater.checking || updater.installing)
             }
         }
     }
@@ -106,7 +121,7 @@ struct Launcher: View {
             VStack(spacing: 0) {
                 header
                 Divider().overlay(Color.white.opacity(0.06))
-                if let release = updater.available, updater.showsBanner {
+                if let release = updater.bannerRelease {
                     HStack(spacing: 10) {
                         if updater.installing {
                             ProgressView().controlSize(.small)

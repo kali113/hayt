@@ -40,10 +40,21 @@ struct Release: Decodable {
     var archive: String { "Hayt-\(tag_name)-macOS-arm64.zip" }
     var digest: String? { assets.first { $0.name == archive }?.digest }
 
+    /// A published `vMAJOR.MINOR.PATCH` release, not a draft or prerelease.
+    private var stable: Bool {
+        !draft && !prerelease && tag_name.range(of: #"^v[0-9]+[.][0-9]+[.][0-9]+\z"#, options: .regularExpression) != nil
+    }
+
     func newer(than current: String) -> Bool {
-        guard !draft, !prerelease,
-              tag_name.range(of: #"^v[0-9]+[.][0-9]+[.][0-9]+\z"#, options: .regularExpression) != nil else { return false }
-        return current.compare(String(tag_name.dropFirst()), options: .numeric) == .orderedAscending
+        stable && current.compare(String(tag_name.dropFirst()), options: .numeric) == .orderedAscending
+    }
+
+    /// The releases older than `current` that can be installed again: each has its ZIP and checksum. Newest first.
+    static func earlier(_ releases: [Release], than current: String, count: Int = 5) -> [Release] {
+        let older = releases.filter {
+            $0.stable && $0.digest != nil && String($0.tag_name.dropFirst()).compare(current, options: .numeric) == .orderedAscending
+        }.sorted { $0.tag_name.compare($1.tag_name, options: .numeric) == .orderedDescending }
+        return Array(older.prefix(count))
     }
 
     func install(in directory: URL, resources: URL) async throws {
@@ -140,6 +151,10 @@ final class Updater: ObservableObject {
     @Published var checking = false
     @Published var installing = false
     @Published var notice: String?
+    /// The releases to choose from, while the launcher asks which one to go back to.
+    @Published var earlier: [Release]?
+    /// The earlier release being installed.
+    @Published var goingBack: Release?
 
     private var lastETag: String?
     private var lastCheckedAt: Date?
@@ -149,8 +164,14 @@ final class Updater: ObservableObject {
     nonisolated static let focusCheckCooldown: TimeInterval = 15 * 60
 
     var showsBanner: Bool {
+        if goingBack != nil { return true }
         guard let rel = available else { return false }
         return installing || dismissedTag != rel.tag_name
+    }
+
+    /// The release the banner is about.
+    var bannerRelease: Release? {
+        showsBanner ? goingBack ?? available : nil
     }
 
     nonisolated static func shouldAutoCheck(now: Date, lastChecked: Date?, cooldown: TimeInterval) -> Bool {
@@ -244,9 +265,56 @@ final class Updater: ObservableObject {
         }
     }
 
+    /// Asks GitHub for the last five releases older than this one; the launcher then offers them.
+    func loadEarlier() {
+        guard !checking, !installing else { return }
+        // A Git checkout keeps its sources: update.sh would only rebuild the launcher from them.
+        guard !FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) else {
+            notice = "This Hayt folder is a Git checkout. To go back, check out the earlier release tag and run ./setup.sh."
+            return
+        }
+        checking = true
+        Task {
+            defer { checking = false }
+            guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
+                notice = "Can’t read the installed version."
+                return
+            }
+            do {
+                let url = URL(string: "https://api.github.com/repos/dartersfloss/hayt/releases?per_page=30")!
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                try Release.validate(response)
+                let found = Release.earlier(try JSONDecoder().decode([Release].self, from: data), than: version)
+                if found.isEmpty {
+                    notice = "There is no release earlier than v\(version) to go back to."
+                } else {
+                    earlier = found
+                }
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
+    }
+
+    func goBack(to release: Release) {
+        guard !installing, !checking else { return }
+        earlier = nil
+        goingBack = release
+        install(release)
+    }
+
     func install() {
-        guard let release = available, !installing, !checking,
-              let resources = Bundle.main.resourceURL else { return }
+        guard let release = available else { return }
+        install(release)
+    }
+
+    private func install(_ release: Release) {
+        guard !installing, !checking, let resources = Bundle.main.resourceURL else {
+            goingBack = nil
+            return
+        }
         installing = true
         Task {
             do {
@@ -259,12 +327,13 @@ final class Updater: ObservableObject {
                     _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
                     NSApp.terminate(nil)
                 } catch {
-                    notice = "Update installed. Quit and reopen Hayt.app to finish."
+                    notice = "\(release.tag_name) is installed. Quit and reopen Hayt.app to finish."
                 }
             } catch {
-                notice = "Update failed. \(error.localizedDescription)"
+                notice = "Installing \(release.tag_name) failed. \(error.localizedDescription)"
             }
             installing = false
+            goingBack = nil
         }
     }
 }
