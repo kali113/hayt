@@ -17,6 +17,8 @@
 //!   frame rate ([`saves`]).
 //! - Sound: the sound lock given back where there is no sound device
 //!   ([`sound`]).
+//! - Renderer: a pass without its target or its effect, when the renderer is
+//!   made anew ([`renderer`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -27,6 +29,7 @@ mod loading;
 mod menus;
 mod objects;
 mod records;
+mod renderer;
 mod saves;
 mod sound;
 #[cfg(all(test, windows))]
@@ -120,7 +123,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 11] = [
+    let guards: [(&str, Place); 12] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -132,6 +135,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("menu pages", menus::place),
         ("save's wait", saves::place),
         ("sound lock", sound::place),
+        ("renderer's pass", renderer::place),
     ];
     let count = guards.len();
     let mut placed = 0;
