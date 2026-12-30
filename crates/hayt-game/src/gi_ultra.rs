@@ -94,11 +94,15 @@ const STOCK_X_HEAP: u64 = 2199 << 20;
 /// 3,584 MiB (`0xe000_0000`), safely below the 32-bit allocator ceiling (`0xfff0_0000`).
 const PRO_X_HEAP: u64 = 3584 << 20;
 
-/// Returns whether Series X Pro graphics at this output size needs a larger render-target heap.
+/// Series X's page pool with the Pro graphics, in pages of 64 KB: 1,024 MiB in place of 710. The title asked for 0x320d
+/// pages as it starts there and stops where the pool has fewer.
+pub const PRO_X_PAGES: u32 = 16384;
+
+/// Returns whether Series X Pro graphics at this output size needs a larger render-target heap (and page pool).
 pub fn needs_pro_rt_heap(pro_look: bool, series_x: bool, output_size: Option<(u32, u32)>) -> bool {
     pro_look
         && series_x
-        && output_size.is_none_or(|(w, h)| u64::from(w) * u64::from(h) > 2560 * 1440)
+        && output_size.is_none_or(|(w, h)| u64::from(w) * u64::from(h) >= 2560 * 1440)
 }
 
 /// Raises the Series X render-target heap entry from stock (or ultrawide-grown below 3,584 MiB) to `PRO_X_HEAP`.
@@ -278,7 +282,7 @@ mod tests {
         assert!(needs_pro_rt_heap(true, true, None));
         assert!(needs_pro_rt_heap(true, true, Some((3840, 2160))));
         assert!(needs_pro_rt_heap(true, true, Some((3440, 1440))));
-        assert!(!needs_pro_rt_heap(true, true, Some((2560, 1440))));
+        assert!(needs_pro_rt_heap(true, true, Some((2560, 1440))));
         assert!(!needs_pro_rt_heap(true, true, Some((1920, 1080))));
         assert!(!needs_pro_rt_heap(false, true, Some((3840, 2160))));
         assert!(!needs_pro_rt_heap(true, false, Some((3840, 2160))));

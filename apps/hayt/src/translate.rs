@@ -294,11 +294,8 @@ pub fn run(
     let total = Mutex::new(Tally::default());
     let started = std::time::Instant::now();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -478,13 +475,7 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
             let key = hayt_gpu::pipeline::canonical_path_for_hash(&root.to_string_lossy());
             files.push((key, meta.len(), modified.as_nanos()));
         } else if root.is_dir() {
-            for entry in walkdir::WalkDir::new(root)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
+            for entry in crate::discovery::files(root) {
                 let p = entry.path();
                 if skip_for_warm_stamp(p) {
                     continue;
@@ -685,11 +676,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
     let metal_counts = [const { AtomicUsize::new(0) }; 4];
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);

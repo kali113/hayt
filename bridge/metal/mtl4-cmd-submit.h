@@ -20,6 +20,7 @@
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
 #include "barrier-chains.h"
+#include "slot-room.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -412,7 +413,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         // Pre-scan stream for TLAB, indirect scratch, rect expansion, and RT scratch budgets.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
-        int has_indirect_draws = 0;
+        int has_indirect_draws = 0, scan_drained = 0, just_drained = 0; // the next indirect dispatch is the first behind a K_DRAIN
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         static struct pass_scan pass_scan;
         pass_scan_begin(&pass_scan);
@@ -432,10 +433,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 tlab_bytes += (l - 1) * sizeof(u64);
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 bytes = clamp_bytes(w + i + 1, direct_ind_c);
+                u64 bytes = clamp_bytes(w + i + 1, direct_ind_c, scan_drained);
+                if (takes_drain(w + i + 1)) scan_drained = 0;
                 scratch_bytes += bytes;
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
                 else has_indirect_draws = 1;
+            } else if (k == K_DRAIN) {
+                scan_drained = 1;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
                 u64 stride = w[i + 4] & 0xffffffffu, max_r = w[i + 5];
@@ -562,15 +566,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
+        size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
+        if (want_tlab < (1u << 20)) want_tlab = (1u << 20);
+        slot_room(slot, want_tlab);
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot];
         id<MTL4CommandBuffer> cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot];
         [alloc reset];
         [cb4 beginCommandBufferWithAllocator:alloc];
         int cb_open = 1, mid_committed = 0;
 
-        // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
-        size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
-        if (want_tlab < (1u << 20)) want_tlab = (1u << 20);
         if (!mtl4_tlab_buf[slot] || mtl4_tlab_cap[slot] < want_tlab) {
             if (mtl4_tlab_buf[slot]) unresident(mtl4_tlab_buf[slot]);
             id<MTLBuffer> tb = [device newBufferWithLength:want_tlab
@@ -939,6 +944,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
     if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
+    slot_room(slot, want_tlab); \
     alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot]; \
     cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot]; \
     [alloc reset]; \
@@ -1613,7 +1619,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     M4_GT_OWN(o[8]);
-                    int direct = direct_dispatch(o, direct_ind_c);
+                    const int drained = just_drained;
+                    just_drained = 0;
+                    int direct = direct_behind(o, direct_ind_c, drained);
                     u64 ind_addr = 0;
                     if (direct) {
                         __unsafe_unretained id<MTLBuffer> ind_buf = OBJ(o[1]);
@@ -1653,7 +1661,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                int sdirect = direct_dispatch(w + si + 1, direct_ind_c);
+                                int sdirect = direct_behind(w + si + 1, direct_ind_c, drained && si == at);
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !sdirect) {
                                     n_jobs++;
                                     if (crossed_bar) crossed_merged++;
@@ -1676,7 +1684,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    int sdirect = direct_dispatch(co, direct_ind_c);
+                                    int sdirect = direct_behind(co, direct_ind_c, drained && si == at);
                                     if (!clamped_at[sk] && co[4] && co[1] && !sdirect) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
@@ -4401,6 +4409,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_DRAIN: {
                 if (len != 2) { ok = 0; break; }
+                just_drained = 1;
                 M4_FLUSH_MID_CB(o[0] != 0);
                 if (!ok) break;
                 if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {

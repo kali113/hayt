@@ -158,12 +158,8 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     // ordering across runs.
     let candidates: Vec<PathBuf> = paths
         .iter()
-        .flat_map(|root| {
-            walkdir::WalkDir::new(root)
-                .into_iter()
-                .filter_map(Result::ok)
-        })
-        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+        .flat_map(|root| crate::discovery::files(root))
+        .filter(|e| e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
         .map(|e| e.into_path())
         .collect();
     let io_workers = threads.clamp(1, 4).min(candidates.len().max(1));

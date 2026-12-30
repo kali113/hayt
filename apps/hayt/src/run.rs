@@ -917,6 +917,13 @@ pub fn run(
         matches!(console, Console::SeriesX),
         output_size,
     );
+    if grow_pro_heap {
+        let pages = hayt_game::gi_ultra::PRO_X_PAGES;
+        match hayt_ultrawide::grow_series_x_pages(image.base(), image.info().size_of_image as usize, pages) {
+            Ok(()) => println!("pro look       Series X page pool 710 -> {} MiB", pages >> 4),
+            Err(why) => println!("pro look       Series X page pool left as it is: {why}"),
+        }
+    }
     hayt_game::gi_ultra::install(
         image.base(),
         image.info().size_of_image as usize,
@@ -1023,12 +1030,30 @@ pub fn run(
     Ok(code)
 }
 
+/// The line for a package folder without its startup archive: the title then stops in its start-up with a bare
+/// breakpoint that names nothing. A folder without the manifest is a test program's: no line.
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+#[cfg(windows)]
+fn missing_archive(path: &Path) -> Option<String> {
+    let folder = path.parent()?;
+    folder.join("MicrosoftGame.Config").is_file().then(|| {
+        format!(
+            "warning: startup archive {} is missing: the title will stop during its start-up. The archives must sit in the folder of the executable, {}.",
+            path.display(),
+            folder.display()
+        )
+    })
+}
+
 #[cfg(windows)]
 fn check_startup_archive(path: &Path) -> Result<()> {
     use std::io::Read;
 
-    // Another title has no such archive: nothing to check.
+    // Another title has no such archive: a note where the folder is a title's package, else nothing to check.
     if !path.exists() && nested_package(path).is_none() {
+        if let Some(note) = missing_archive(path) {
+            println!("{note}");
+        }
         return Ok(());
     }
     // Some copies keep each package in a folder of its own name
@@ -1479,6 +1504,17 @@ mod tests {
         let nested = dir.join("appdata0").join("appdata0.rpf");
         std::fs::write(&nested, b"9FPR").unwrap();
         assert_eq!(super::nested_package(&flat), Some(nested));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_without_its_startup_archive_is_noted() {
+        let dir = std::env::temp_dir().join(format!("hayt-noarchive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("appdata0.rpf");
+        assert_eq!(super::missing_archive(&archive), None);
+        std::fs::write(dir.join("MicrosoftGame.Config"), b"<Game/>").unwrap();
+        assert!(super::missing_archive(&archive).unwrap().contains("appdata0.rpf is missing"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

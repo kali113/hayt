@@ -1968,6 +1968,15 @@ static inline int direct_dispatch(const u64 *o, int mode)
     return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
 }
 
+// The first indirect dispatch behind a K_DRAIN keeps its clamped copy: HAYT_DRAIN_BEFORE names the program whose stale
+// group count makes far scenery blink, and read by the GPU's front end it can still be the old one after the commit. A
+// copy made by a dispatch is not. `drained` is set by K_DRAIN and taken by the next indirect dispatch that has records.
+static inline int direct_behind(const u64 *o, int mode, int drained)
+{
+    return !drained && direct_dispatch(o, mode);
+}
+static inline int takes_drain(const u64 *o) { return o[0] == 2 && o[4]; }
+
 enum indirect_fence { IND_NONE, IND_BARRIER, IND_SWITCH };
 static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int changed, u64 previous, u64 buffer)
 {
@@ -1977,9 +1986,9 @@ static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int 
     return IND_NONE;
 }
 
-static inline u64 clamp_bytes(const u64 *o, int mode)
+static inline u64 clamp_bytes(const u64 *o, int mode, int drained)
 {
-    if (direct_dispatch(o, mode)) return 0;
+    if (direct_behind(o, mode, drained)) return 0;
     u64 stride = o[0] >= 4 ? 32 : 20;
     return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
 }

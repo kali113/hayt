@@ -209,6 +209,33 @@ fork are GPL-3.0-or-later. See LICENSE.
   PR #829 by james1238 (https://github.com/sahib453/WinMac,
   GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
   path. Its authors measured their version on one chip only (M3 Pro).
+- apps/hayt/src/discovery.rs (`files`): following links to the title's
+  archives when shaders are prepared, each file once, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 8da2246 and 9881293 by iMonZ,
+  GPL-3.0-or-later), changed for Hayt's warm stamp and shader listing.
+- apps/hayt/src/run.rs (`missing_archive`): naming a startup archive that is
+  missing from a package folder, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commit ab99128 by Coderunner07,
+  GPL-3.0-or-later).
+- crates/hayt-ultrawide/src/patches.rs (`grow_series_x_pages`) and
+  crates/hayt-game/src/gi_ultra.rs (`PRO_X_PAGES`): a larger page pool for the
+  Pro graphics on Series X, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commit 848f0d6 by gauner1986,
+  GPL-3.0-or-later), changed for Hayt's larger render-target heap.
+- bridge/metal/bridge-pipelines.h (`direct_behind`) and its use in
+  bridge-submit.h and mtl4-cmd-submit.h: the first indirect dispatch behind a
+  drain keeps its clamped arguments, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 89fe849 and 4731b8f,
+  GPL-3.0-or-later), changed for Hayt: in every mode.
+- bridge/metal/slot-room.h: command slots of the Metal 4 queue give their spare
+  memory back when the device is nearly full, adapted from the same fork
+  (commit a804fe9 by MarvinCdr), which has it after HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac), both GPL-3.0-or-later,
+  changed for Hayt.
+- tools/macos/patches-wine12/winebus-input-report-queue.patch (a patch to Wine,
+  LGPL-2.1-or-later like Wine): at most 32 unread controller reports, taken
+  unchanged from the same fork (commit 1e50922 by MarvinCdr, after WinMac's
+  pull request #695).
 
 Included third-party material
 -----------------------------
