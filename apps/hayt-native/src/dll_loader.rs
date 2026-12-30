@@ -79,6 +79,7 @@ pub fn compile(
         "-Wno-unused-variable",
         "-Wno-unused-but-set-variable",
         "-Wno-parentheses-equality",
+        "-Wno-incompatible-pointer-types",
     ];
     cflags.extend_from_slice(extra_cflags);
     let mut ldflags = vec!["-arch", "arm64", "-shared"];
@@ -118,7 +119,7 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
     }
     c_files.sort();
     let dylib = out_dir.join("guest.dylib");
-    compile(out_dir, &c_files, &dylib, &["-Wno-incompatible-pointer-types"], &[]).with_context(|| {
+    compile(out_dir, &c_files, &dylib, &[], &[]).with_context(|| {
         format!(
             "compiling lifted DLL {} ({n_lifted}/{n_funcs} lifted, {} stubs, {n_units} units)",
             dll_path.display(),
@@ -156,7 +157,7 @@ pub fn compile_unit_dylib(work: &Path) -> Result<PathBuf> {
         work,
         &srcs,
         &out,
-        &["-Wno-incompatible-pointer-types"],
+        &[],
         &["-undefined", "dynamic_lookup"],
     )
     .with_context(|| format!("compiling lifted unit.dylib in {}", work.display()))?;
