@@ -184,8 +184,7 @@ bridge/metal/cloud-motion.h, its use in bridge-submit.h, mtl4-cmd-submit.h,
 crates/hayt-gpu/src/list/metal.rs and metal/stream.rs, and
 tools/macos/tests/cloud-motion.sh. Credit, kept as the HybridMac licence asks:
 
-    Contains parts of HybridMac by bobaknabe,
-    https://github.com/TheHandsomeShr3k/HybridMac
+    Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
