@@ -48,6 +48,7 @@ mod steady_areas;
 mod steady_reflections;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sun_map;
+mod water_order;
 #[cfg(windows)]
 mod pager;
 #[cfg(any(windows, target_os = "macos"))]

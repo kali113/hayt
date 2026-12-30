@@ -988,6 +988,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::sun_map::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on in this A/B branch: ripples are kept in the frame they were made for.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { crate::water_order::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
