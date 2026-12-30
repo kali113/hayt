@@ -790,6 +790,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BARRIER_AFTER_PIPES", category: SettingCategory::EngineBaseline, default_value: "d511f57ab09c0a90,a1f6cdf8874960a9", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BARRIER_FILTER", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SCOPED_BARRIERS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_OWN_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DEPTH_TWIN_GROUPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SWEEP_SPREAD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },

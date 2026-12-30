@@ -60,6 +60,11 @@ Adapted code
   write watch keeps its blocks open while a Metal buffer is made over them,
   adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/own_compute.rs and bridge/metal/own/:
+  compute programs of our own for hidden pixels, the brightness grid and the
+  half-size light and haze, rewritten in Metal's language from the HLSL ones of
+  Silica (https://github.com/Silica01/Silica, commits 040e64a and 2b41509,
+  shaders/replace/, GPL-3.0-or-later), changed for Hayt.
 - apps/hayt/src/steady_areas.rs: places the title's scripts name now and then
   stay named in between, adapted from Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.

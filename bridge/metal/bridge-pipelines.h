@@ -139,6 +139,9 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
 {
     (void)vertex_output;
     static const uint32_t HAIR_MAGIC = 0x52494148u; // "HAIR"
+    // "HMSL": the same envelope with Metal source in the library's place (a compute program of our own,
+    // `hayt_shader::own_compute`).
+    static const uint32_t HMSL_MAGIC = 0x4c534d48u;
     if (len < 16 || !dxil) {
         atomic_fetch_add(&direct_air_fail, 1);
         snprintf(err, errlen, "expected Direct-AIR HAIR payload");
@@ -147,7 +150,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     const uint8_t *raw = (const uint8_t *)(uintptr_t)dxil;
     uint32_t h[4];
     memcpy(h, raw, 16);
-    if (h[0] != HAIR_MAGIC || (u64)16 + h[1] + h[2] + h[3] != len || h[1] == 0 || h[3] == 0) {
+    if ((h[0] != HAIR_MAGIC && h[0] != HMSL_MAGIC) || (u64)16 + h[1] + h[2] + h[3] != len || h[1] == 0 || h[3] == 0) {
         atomic_fetch_add(&direct_air_fail, 1);
         snprintf(err, errlen, "expected Direct-AIR HAIR payload");
         return nil;
@@ -181,12 +184,19 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     } else {
         entry = [[NSString alloc] initWithBytes:raw + 16 length:h[1] encoding:NSUTF8StringEncoding];
         reflected = probe_ref;
-        dispatch_data_t data = dispatch_data_create(raw + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         NSError *lib_err = nil;
-        library = [device newLibraryWithData:data error:&lib_err];
+        if (h[0] == HMSL_MAGIC) {
+            NSString *source = [[NSString alloc] initWithBytes:raw + 16 + h[1] + h[2] length:h[3] encoding:NSUTF8StringEncoding];
+            MTLCompileOptions *co = [MTLCompileOptions new];
+            co.mathMode = MTLMathModeSafe;
+            library = source ? [device newLibraryWithSource:source options:co error:&lib_err] : nil;
+        } else {
+            dispatch_data_t data = dispatch_data_create(raw + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            library = [device newLibraryWithData:data error:&lib_err];
+        }
         if (!library || !entry) {
             atomic_fetch_add(&direct_air_fail, 1);
-            snprintf(err, errlen, "direct AIR newLibraryWithData: %s",
+            snprintf(err, errlen, "%s: %s", h[0] == HMSL_MAGIC ? "Metal source" : "direct AIR newLibraryWithData",
                      lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }

@@ -1003,7 +1003,21 @@ impl MetalPipeline {
                 tracing::warn!(?shaders, "metal: compute shader missing Direct-AIR HAIR payload");
                 return refuse(2, "missing direct AIR compute shader", shaders);
             };
-            let final_res = m.compute_pipeline(hair);
+            // A kernel of our own in the translation's place, bound as it is.
+            let final_res = match own_kernel(&stages[0].0, hair) {
+                Some(own) => match m.compute_pipeline(&own) {
+                    Ok(p) => {
+                        tracing::info!(hash = %shaders[0].hash, "metal: compute program of our own in the translation's place");
+                        Ok(p)
+                    }
+                    Err(e) if crate::metal::not_cached() => Err(e),
+                    Err(e) => {
+                        tracing::warn!(hash = %shaders[0].hash, error = %e, "metal: our compute program refused; the translation is used");
+                        m.compute_pipeline(hair)
+                    }
+                },
+                None => m.compute_pipeline(hair),
+            };
             let heap_ray_queries = host[0].0.heap && host[0].0.uses_ray_queries();
             let structure_slots = hayt_shader::emit::queries::SLOT_STRUCTURE
                 ..hayt_shader::emit::queries::SLOT_STRUCTURE + hayt_shader::emit::queries::STRUCTURES;
@@ -1445,6 +1459,33 @@ impl MetalPipeline {
             heap_only_rtas: false,
         }))
     }
+}
+
+/// The kernel of our own for compute program `cs` (`hayt_shader::own_compute`), whose translation is `hair`:
+/// none without one, with `HAYT_OWN_COMPUTE=0`, or with a translation of another interface (said once a program).
+fn own_kernel(cs: &Shader, hair: &[u8]) -> Option<Vec<u8>> {
+    if !hayt_shader::own_compute::has(&cs.hash) || !own_compute_on(std::env::var("HAYT_OWN_COMPUTE").ok().as_deref()) {
+        return None;
+    }
+    let t = cs.translated()?;
+    let plain_edges = crate::postfx::asked().gradient;
+    match hayt_shader::own_compute::replacement(&cs.hash, &t.host, &t.used, hair, plain_edges)? {
+        Ok(own) => Some(own),
+        Err(why) => {
+            static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&cs.hash) {
+                said.push(cs.hash.clone());
+                tracing::info!(hash = %cs.hash, why, "metal: not our compute program here: the translation is used");
+            }
+            None
+        }
+    }
+}
+
+/// `HAYT_OWN_COMPUTE`: on unless `0`.
+fn own_compute_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// Parses a comma-separated list of compute shader hashes for
