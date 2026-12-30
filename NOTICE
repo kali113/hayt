@@ -87,6 +87,12 @@ Adapted code
   render size, since the title draws none at the full size, adapted from
   WinMac (https://github.com/sahib453/WinMac, commits 0fce871 and 812f4a9 by
   sahib453, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/full_reflections.rs: the wider cache of
+  reflection texels for the three programs of the first temporal resolve,
+  adapted from NEAT v0.2.0
+  (https://github.com/clemthohere/NEAT-Xbox-compatibility-layer, commit
+  0a8b11c, GPL-3.0-or-later) by way of tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
