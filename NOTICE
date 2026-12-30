@@ -117,6 +117,12 @@ command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
 Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.
+- crates/hayt-gpu/src/metal/wire_overlay.rs, its use in stream.rs, queue.rs and
+  list/metal.rs, and bridge/metal/wire-overlay.h: overhead wires whose shift is
+  settled at submission, and their smooth offsets, HDR knee and soft edges,
+  adapted from WinMac (https://github.com/sahib453/WinMac, commits 219b658,
+  fc6433c, 0335108 and 1a8172e by sahib453 and Rasmusmart57,
+  GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------
