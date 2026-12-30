@@ -343,6 +343,7 @@ mod memory_tests;
 mod mesh_probe_tests;
 mod mesh_size;
 mod postfx;
+mod probes;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod full_reflections;
 pub use full_reflections::{full_reflections_for, with_full_reflections};
@@ -1400,6 +1401,8 @@ fn prepare_for(
     postfx::apply(&mut native);
     // The water's fixes [`with_water_fixes`] asks for, likewise.
     water::apply(&mut native);
+    // The light probes' question as a loop ([`probes`]), likewise.
+    probes::apply(&mut native);
     // Full-resolution reflection patches [`with_full_reflections`] asks for.
     full_reflections::apply(&mut native);
     // Local shadow denoiser patch [`with_shadow_denoise`] asks for.

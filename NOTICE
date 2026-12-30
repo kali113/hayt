@@ -114,6 +114,11 @@ Adapted code
   (https://github.com/clemthohere/NEAT-Xbox-compatibility-layer, commit
   0a8b11c, GPL-3.0-or-later) by way of tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/probes.rs and probes_tests.rs: the light probes'
+  question about the eight cells about a point asked in a loop, adapted from
+  Tequila (https://github.com/recompdev/tequila, commit 4d901129,
+  GPL-3.0-or-later), which names Darner by trustno1-coder for it, changed for
+  Hayt: only the words from the loop's first one on are taken.
 - crates/hayt-core/src/run_config.rs: the barrier after the culling of distant
   lit windows, adapted from Florida Driving Sim by RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which has it
