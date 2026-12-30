@@ -234,6 +234,12 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/Silica01/Silica, commit 08c8645, GPL-3.0-or-later),
   changed for Hayt.
 
+- bridge/metal/bridge-pipelines.h (`release_many`) and
+  crates/hayt-gpu/src/mips.rs (`kept_limit_with_room`): expired handles let go
+  in one call and kept texture levels by the memory left, adapted from WinMac
+  (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5
+  by james1238, GPL-3.0-or-later), changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

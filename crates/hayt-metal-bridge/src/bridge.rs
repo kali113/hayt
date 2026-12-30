@@ -64,6 +64,8 @@ pub enum Call {
     AntiLag = 33,
     /// macOS does not read ahead in an open file (entry 34).
     ReadAheadOff = 34,
+    /// Many handles released in one call (entry 35).
+    ReleaseMany = 35,
 }
 
 /// `anti_lag`'s (index 33, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is

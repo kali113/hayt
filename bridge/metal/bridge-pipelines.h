@@ -8,13 +8,13 @@
 static _Atomic u64 tex_heap_free_gen = 1;
 
 static void conc_drop(u64 handle);
-static NTSTATUS release_handle(void *p)
+// Lets go of one handle, in the caller's autorelease pool. Whether it lay in a heap (1), and a texture there (2).
+static unsigned release_one(u64 handle)
 {
-    struct release_args *a = p;
-    conc_drop(a->handle);
-    shadowRelease(a->handle);
-    @autoreleasepool {
-        id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+    conc_drop(handle);
+    shadowRelease(handle);
+    {
+        id object = (__bridge_transfer id)(void *)(uintptr_t)handle;
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         const unsigned kind = release_kind(object);
@@ -39,20 +39,60 @@ static NTSTATUS release_handle(void *p)
             }
         }
         direct_released(object);
-        object = nil;
-        if (from_heap && is_tex) {
-            atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
-        }
-        if (from_heap) {
-            static _Atomic u64 heap_releases = 0;
-            static _Atomic u64 last_prune_ns = 0;
-            u64 now = now_ns(), last = atomic_load(&last_prune_ns);
-            if ((atomic_fetch_add(&heap_releases, 1) & 255) == 255 || now - last > 1000000000ull) {
-                atomic_store(&last_prune_ns, now);
-                prune_empty_tex_heaps();
+        return from_heap ? is_tex ? 3 : 1 : 0;
+    }
+}
+
+// After `count` things of a heap were let go, `textures` among them: caches of what is full look again, and empty heaps
+// go now and then.
+static void released_from_heaps(u64 count, int textures)
+{
+    if (textures) atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
+    if (!count) return;
+    static _Atomic u64 heap_releases = 0;
+    static _Atomic u64 last_prune_ns = 0;
+    u64 now = now_ns(), last = atomic_load(&last_prune_ns);
+    u64 before = atomic_fetch_add(&heap_releases, count);
+    if ((before + count) / 256 != before / 256 || now - last > 1000000000ull) {
+        atomic_store(&last_prune_ns, now);
+        prune_empty_tex_heaps();
+    }
+}
+
+static NTSTATUS release_handle(void *p)
+{
+    struct release_args *a = p;
+    @autoreleasepool {
+        unsigned what = release_one(a->handle);
+        released_from_heaps(what & 1, what & 2);
+    }
+    return 0;
+}
+
+// 35: release_handle for `count` handles at `handles` in one call: one way into the library and out, and the heaps looked
+// at once. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+struct release_many_args { u64 handles, count; };
+static NTSTATUS release_many(void *p)
+{
+    struct release_many_args *a = p;
+    const u64 *handles = (const u64 *)(uintptr_t)a->handles;
+    const u64 began = pace_on() ? now_ns() : 0;
+    u64 from_heaps = 0;
+    int textures = 0;
+    for (u64 base = 0; base < a->count; base += 256) {
+        @autoreleasepool {
+            for (u64 i = base; i < a->count && i < base + 256; i++) {
+                if (!handles[i]) continue;
+                unsigned what = release_one(handles[i]);
+                from_heaps += what & 1;
+                textures |= what & 2;
             }
         }
     }
+    @autoreleasepool {
+        released_from_heaps(from_heaps, textures);
+    }
+    if (began) pace_note(&pace_release, now_ns() - began);
     return 0;
 }
 

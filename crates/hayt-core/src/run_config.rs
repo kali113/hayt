@@ -868,6 +868,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BUF_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_KEPT_MIPS_MB", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_KEPT_MIPS_MOST_MB", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_KEPT_MIPS_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_MB", category: SettingCategory::HardwarePolicy, default_value: "512", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
@@ -2372,6 +2373,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
         set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        // Measured on one Apple 9 Mac with 18 GB only; 16 GB has nothing to spare.
+        if h.ram_gb > 16 {
+            set(&mut entries, "HAYT_METAL_KEPT_MIPS_MOST_MB", "2048", ValueSource::HardwarePolicy("ram-18gb-kept-mips"));
+        }
         if h.gpu_family >= 10 && h.ram_gb <= 18 {
             set(
                 &mut entries,
@@ -2403,6 +2408,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "128", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MOST_MB", "2048", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
@@ -3312,6 +3318,11 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
                         }
+                        // Spare memory raises that ceiling where the fixed one is small and there can be some
+                        assert_eq!(
+                            resolved.get("HAYT_METAL_KEPT_MIPS_MOST_MB"),
+                            if (17..36).contains(&ram_gb) { "2048" } else { "0" }
+                        );
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
                         // Invariant 9: ARM64 audio pacing is always active
@@ -4859,6 +4870,7 @@ mod tests {
         assert_eq!(m3_pro_18.get("HAYT_DRAW_SCALE"), "0.6");
         assert_eq!(m3_pro_18.get("HAYT_METAL_GOVERNOR"), "1");
         assert_eq!(m3_pro_18.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
+        assert_eq!(m3_pro_18.get("HAYT_METAL_KEPT_MIPS_MOST_MB"), "2048");
         assert_eq!(m3_pro_18.get("HAYT_LEAN_SHADERS"), "1");
         assert_eq!(m3_pro_18.get("HAYT_SPILL_SHADERS"), "1");
         assert_eq!(m3_pro_18.get("HAYT_DIRECT_TEXTURES"), "0");
