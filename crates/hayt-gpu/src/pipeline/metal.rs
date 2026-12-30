@@ -216,6 +216,8 @@ impl PullPipeline {
         let samplers = layout.root.for_stage(Visibility::All).samplers;
         let samplers = if samplers.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&samplers).unwrap_or(0) };
         let compute = MetalPipeline {
+            alias_before: false,
+            traces: true,
             compute: true,
             mesh: false,
             handle: made.handle,
@@ -399,6 +401,8 @@ impl MergeSource {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!(hash = %ms.hash, "HAYT_METAL_MERGE_DRAWS: first merged mesh program made"));
         let mesh = MetalPipeline {
+            alias_before: false,
+            traces: true,
             compute: false,
             mesh: true,
             handle: made.handle,
