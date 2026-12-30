@@ -41,6 +41,7 @@ use hayt_shader::emit::root::{ParamKind, Visibility};
 use hayt_shader::native::RootType;
 
 pub(crate) mod character_graph;
+mod merge;
 pub(crate) mod plan;
 
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
@@ -764,6 +765,10 @@ pub(crate) struct Recording {
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     /// `HAYT_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
+    /// `HAYT_METAL_MERGE_DRAWS`: the open pass's runs of mesh draws, and the stream's word where the
+    /// last draw's arguments start.
+    runs: merge::PassRuns,
+    args_word: usize,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
@@ -853,6 +858,8 @@ impl Default for Recording {
             deferred_seen: [[u32::MAX; 64]; 2],
             stage_args: Vec::new(),
             pass_wires: Vec::new(),
+            runs: Default::default(),
+            args_word: 0,
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
@@ -1202,6 +1209,7 @@ impl Recording {
             }
             self.current.stream.end_pass();
             self.reset_pass_state();
+            self.merge_runs();
             // `HAYT_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
                 let wires = std::mem::take(&mut self.pass_wires);
@@ -2490,6 +2498,7 @@ impl Recording {
             color_track.clear();
             layers = Self::no_target_layers(size);
         }
+        self.runs.begin(self.current.stream.word_len());
         self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
@@ -2728,6 +2737,7 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
+        self.args_word = s.word_len();
         for (stage, args, fixes) in &stages[..n_stages] {
             s.args(*stage, heaps, args);
             s.fix_bytes(fixes);
@@ -3465,6 +3475,9 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
             if !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
+                if y == 1 && z == 1 {
+                    r.merge_draw(p, crate::mesh_run::Groups::Direct(x));
+                }
             }
         }
     });
@@ -5381,6 +5394,9 @@ impl Recording {
         emit(&mut self.current.stream);
         if geometry.is_none() {
             self.capture_wire(p, &emit);
+        }
+        if kind == 3 && counted.is_none() && max == 1 {
+            self.merge_draw(p, crate::mesh_run::Groups::Record(records_va));
         }
         true
     }

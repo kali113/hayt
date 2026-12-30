@@ -187,6 +187,7 @@ options! {
     native_atomics,
     hair_order,
     dual_source,
+    mesh_run,
     no_read_marks,
     no_write_marks,
     host_read_marks,

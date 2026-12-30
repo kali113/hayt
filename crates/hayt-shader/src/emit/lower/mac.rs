@@ -323,6 +323,8 @@ pub(crate) struct Mac {
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
+    /// A mesh program for a run of merged draws (`emit::Options::mesh_run`).
+    pub mesh_run: bool,
     /// Optional fused Direct-AIR geometry expansion (not part of shader cache key).
     pub fused_geom: Option<super::super::air::FusedGeom>,
     pub reflection_limit: Option<u32>,

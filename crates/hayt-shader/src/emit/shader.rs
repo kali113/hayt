@@ -121,6 +121,9 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
+/// The root SRV slot (`t245` in [`ROOT_CBV_SPACE`]) of the table of a run of merged mesh draws
+/// (`emit::Options::mesh_run`).
+pub const RUN_TABLE: u8 = 245;
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits

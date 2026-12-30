@@ -103,6 +103,8 @@ impl StagePlan {
             let title_slot = views.clone().find(|(_, at)| *at == index).map(|(slot, _)| *slot);
             steps.push(Step::Address(match (title_slot, param.kind) {
                 (Some(hayt_shader::emit::VIEW_STRIDES), ParamKind::Srv) => Address::Strides,
+                // `HAYT_METAL_MERGE_DRAWS`: a run's table, written over the zeros by the recording.
+                (Some(hayt_shader::emit::RUN_TABLE), ParamKind::Srv) => Address::Nothing,
                 (Some(SLOT_TABLES), ParamKind::Srv) => Address::Lists,
                 (Some(SLOT_SHIFTS), ParamKind::Srv) => Address::Shifts,
                 (Some(s), ParamKind::Srv) => match crate::shader_replace::structure_view(host, s) {

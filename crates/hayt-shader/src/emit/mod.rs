@@ -341,6 +341,8 @@ pub use rect::{CONSERVATIVE_MARGIN, Culled, conservative_gs, only_flat_inputs, r
 mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
+#[cfg(test)]
+mod mesh_run_tests;
 mod mesh_size;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
@@ -386,11 +388,12 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use lower::{RUN_DIRECT, RUN_FIRST, RUN_GROUPS, RUN_GROUPS_MOST, RUN_MOST, RUN_SOURCE, RUN_SUM_CONSTANTS, RUN_USER};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, DESC_ENTRY_BYTES, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, RUN_TABLE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -1192,6 +1195,11 @@ pub struct Options {
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
+    /// A mesh program for a run of up to [`RUN_MOST`] neighbouring mesh draws that differ only in
+    /// their user data, drawn as one: its thread groups take their draw's group number and user
+    /// data from the run's table, root SRV `t`[`RUN_TABLE`] (`lower::mesh_run`). Other stages
+    /// ignore it. The shader cache keys on it. Mac.
+    pub mesh_run: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1330,6 +1338,12 @@ impl MeshOutputs {
             primitive_bytes: mesh_size::struct_bytes(prims),
         }
     }
+}
+
+/// Mac: the program that adds up the groups of a run of merged mesh draws ([`Options::mesh_run`]), as a
+/// container with its Direct-AIR part; its constants are [`RUN_SUM_CONSTANTS`] dwords.
+pub fn mesh_run_sum(bounds_check: bool) -> Vec<u8> {
+    lower::run_sum_program(bounds_check)
 }
 
 /// The declared outputs of a translated mesh shader: the counts from its
@@ -2061,6 +2075,7 @@ fn emit_form_with_fused(
             native_atomics,
             hair_order,
             dual_source: options.dual_source,
+            mesh_run: options.mesh_run,
             fused_geom,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,

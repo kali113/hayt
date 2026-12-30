@@ -388,6 +388,8 @@ Left click is the right trigger and right click the left trigger, each a full pr
 | 32 GB | Nothing; as 24 GB |
 | 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
 
+**M1 and M2 (Apple GPU families 7 and 8): neighbouring mesh draws as one.** These chips have no mesh stage in the GPU, and each mesh draw costs a fixed time however small it is (about 4 microseconds, the original author's figure on one M1 Max; not measured with Hayt, nor on another chip). Hayt draws a run of 4 to 128 neighbouring mesh draws that differ only in their root constants as one draw (`HAYT_METAL_MERGE_DRAWS`, on for these two families, off on other chips; `0` turns it off). The order of draws is kept where it could show: only depth-only draws with a nearest-wins or farthest-wins depth test, no stencil, no writes from their programs and the same pixel arguments are merged, and a run ends at any state change, barrier or other draw. A merged program is compiled on a thread of its own the first time a run asks for it; until then its draws stay apart. Not run in the title yet.
+
 If memory is tight or textures turn to coloured noise:
 
 | Variable | Effect |

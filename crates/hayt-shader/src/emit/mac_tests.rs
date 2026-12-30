@@ -138,7 +138,7 @@ fn lowered_with(
     .unwrap()
 }
 
-const EARLY: Mac = Mac {
+pub(super) const EARLY: Mac = Mac {
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
@@ -185,6 +185,7 @@ const EARLY: Mac = Mac {
     native_atomics: false,
     hair_order: false,
     dual_source: false,
+    mesh_run: false,
     fused_geom: None,
     reflection_limit: None,
     no_read_marks: false,
@@ -382,6 +383,7 @@ const WRITERS: Mac = Mac {
     native_atomics: false,
     hair_order: false,
     dual_source: false,
+    mesh_run: false,
     fused_geom: None,
     reflection_limit: None,
     no_read_marks: false,

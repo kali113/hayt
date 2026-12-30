@@ -48,6 +48,11 @@ pub(crate) mod lds_waits;
 mod loops;
 mod mac;
 mod mesh;
+mod mesh_run;
+pub(crate) use mesh_run::run_sum_program;
+#[cfg(test)]
+pub(crate) use mesh_run::{run_draw, run_sum};
+pub use mesh_run::{RUN_DIRECT, RUN_FIRST, RUN_GROUPS, RUN_GROUPS_MOST, RUN_MOST, RUN_SOURCE, RUN_SUM_CONSTANTS, RUN_USER};
 mod nested_image;
 mod quad_swap;
 mod thread_counts;
@@ -438,6 +443,10 @@ type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
 struct Lower<'a> {
     s: Shader,
+    /// Mac (`Options::mesh_run`): this thread group's draw of a merged run, and the user data
+    /// read of it.
+    run: Option<mesh_run::RunDraw>,
+    run_users: BTreeMap<u32, V>,
     /// A linked pair's plan (`mesh::plan_merge`), for the registers at the end.
     keep: Option<&'a KeptOutputs>,
     /// Group-lockstep lowering plan for single-wave loops (`emit::lockstep`).
@@ -1266,6 +1275,8 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             flat: None,
+            run: None,
+            run_users: BTreeMap::new(),
             no_barrier,
             split_barriers,
             half_outputs: half_outputs(&x.native.io),
@@ -1923,6 +1934,9 @@ impl<'a> Lower<'a> {
         let index = u.index;
         self.user_reads.insert(index, u);
         self.s.user_data = self.s.user_data.max(index + 1);
+        if self.mesh_run() {
+            return self.run_user(index);
+        }
         let h = match self.user_data {
             Some(h) => h,
             None => {
