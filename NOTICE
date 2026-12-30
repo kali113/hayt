@@ -262,6 +262,8 @@ Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/Hy
 Changed for Hayt on 30 December 2026:
 - crates/hayt-hle/src/modules/dstorage.rs: a read of the title's files that
   fails is tried again (commit c3e6b94).
+- crates/hayt-hle/src/modules/kernel.rs: the least priority a thread of the
+  title's gets (HAYT_THREAD_PRIORITY_FLOOR; commit bc88d69).
 
 No game files
 -------------

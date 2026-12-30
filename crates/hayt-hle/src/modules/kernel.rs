@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 //! Overrides of shared Windows APIs whose console meaning differs.
 //!
 //! Only the differences live here; everything else passes through to the
@@ -417,11 +418,35 @@ fn apply_priority_cap(priority: i32, cap: Option<i32>) -> i32 {
     }
 }
 
+/// The least priority a thread of the title's gets unless `HAYT_THREAD_PRIORITY_FLOOR` says otherwise:
+/// `THREAD_PRIORITY_BELOW_NORMAL`.
+const FLOOR: i32 = -1;
+
+/// `HAYT_THREAD_PRIORITY_FLOOR`: -15 to 0, [`FLOOR`] where it is unset or something else. -15: as the title asks.
+fn priority_floor_for(raw: Option<&str>) -> i32 {
+    raw.and_then(|v| v.trim().parse::<i32>().ok()).filter(|n| (-15..=0).contains(n)).unwrap_or(FLOOR)
+}
+
+fn priority_floor() -> i32 {
+    static LEAST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| priority_floor_for(std::env::var("HAYT_THREAD_PRIORITY_FLOOR").ok().as_deref()))
+}
+
+/// macOS starves a thread at the priority Wine gives `THREAD_PRIORITY_LOWEST` (22) for as long as others have work for
+/// every core. Measured elsewhere on Apple family 10 (M5 Pro) with a load of its own: such a thread, which wants a core
+/// every 9 ms, had one once in 3 s, and one a step higher more than 300 times. Windows lifts a thread that has waited
+/// for seconds, and the console has a core for it. The title's threads down there need little, but the player waits for
+/// what they do: they ask for what is to be loaded. `THREAD_MODE_BACKGROUND_*` stays as it is.
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+fn apply_priority_floor(priority: i32, floor: i32) -> i32 {
+    priority.max(floor)
+}
+
 /// Forwards `SetThreadPriority`, optionally capping priorities above
 /// `HAYT_THREAD_PRIORITY_CAP` (leaving `THREAD_MODE_BACKGROUND_*`
-/// `>= 0x10000` untouched) and logging each thread's first ask per `(tid, asked)`.
+/// `>= 0x10000` untouched), lifting those below `HAYT_THREAD_PRIORITY_FLOOR`, and logging each thread's first ask per `(tid, asked)`.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let applied = apply_priority_cap(priority, priority_cap());
+    let applied = apply_priority_floor(apply_priority_cap(priority, priority_cap()), priority_floor());
     host::note_priority(thread, priority, applied);
     host::set_thread_priority(thread, applied)
 }
@@ -941,5 +966,15 @@ mod tests {
         // THREAD_MODE_BACKGROUND_BEGIN / END pass through untouched.
         assert_eq!(apply_priority_cap(0x10000, Some(0)), 0x10000);
         assert_eq!(apply_priority_cap(0x20000, Some(0)), 0x20000);
+    }
+
+    #[test]
+    fn no_thread_of_the_titles_goes_below_the_floor() {
+        for (raw, floor) in [(None, -1), (Some(""), -1), (Some("x"), -1), (Some("1"), -1), (Some("-16"), -1), (Some(" -2 "), -2), (Some("0"), 0), (Some("-15"), -15)] {
+            assert_eq!(priority_floor_for(raw), floor, "{raw:?}");
+        }
+        let asked = [-15, -2, -1, 0, 1, 2, 15, 0x10000, 0x20000];
+        assert_eq!(asked.map(|p| apply_priority_floor(p, FLOOR)), [-1, -1, -1, 0, 1, 2, 15, 0x10000, 0x20000]);
+        assert_eq!(asked.map(|p| apply_priority_floor(p, -15)), asked);
     }
 }
