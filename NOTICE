@@ -266,6 +266,9 @@ Changed for Hayt on 30 December 2026:
   title's gets (HAYT_THREAD_PRIORITY_FLOOR; commit bc88d69).
 - bridge/metal/mtl4-cmd-state.h (rt_bottom4): a ray tracing geometry without a
   triangle has an address (commit 370b36a).
+- bridge/metal/dualsense-sticks.h, its use in dualsense.m and
+  tools/tests/dualsense-sticks.sh: a stick that macOS makes the D-pad stays a
+  stick (commits 4386e16, 72c9555).
 
 No game files
 -------------
