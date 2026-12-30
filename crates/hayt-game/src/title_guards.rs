@@ -13,6 +13,8 @@
 //! - Vehicles: a list that outgrows the title's buffer in a long pause
 //!   ([`vehicles`]).
 //! - Menus: a page that moved to another screen ([`menus`]).
+//! - Saves: as long a wait for a save's memory as on the console, at every
+//!   frame rate ([`saves`]).
 //!
 //! Each compares every byte it relies on before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -23,6 +25,7 @@ mod loading;
 mod menus;
 mod objects;
 mod records;
+mod saves;
 #[cfg(all(test, windows))]
 mod testing;
 mod vehicles;
@@ -87,7 +90,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 9] = [
+    let guards: [(&str, Place); 10] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -97,6 +100,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("entity parts", entities::place_parts),
         ("vehicle positions", vehicles::place),
         ("menu pages", menus::place),
+        ("save's wait", saves::place),
     ];
     let count = guards.len();
     let mut placed = 0;

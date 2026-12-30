@@ -100,7 +100,9 @@ Adapted code
   room for objects from Darner by trustno1-coder, and the interior bounds,
   entity parts, vehicle positions and menu pages from Suspect
   (https://github.com/DKSus17/Suspect) and PengVIn by PengVIn, whose fixes
-  name mythical-larp and VIne-xmem as sources. All GPL-3.0-or-later.
+  name mythical-larp and VIne-xmem as sources. The save's wait in
+  milliseconds came to Tequila from larp-more-better, and runs the title's own
+  functions here. All GPL-3.0-or-later.
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
   dynamic bottom-level acceleration structures and skipping in-place refits for
   non-opaque geometries, adapted from Florida Driving Sim by
