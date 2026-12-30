@@ -99,6 +99,14 @@ Adapted code
   from clancy-larp by ka1qux (https://github.com/ka1qux/clancy-larp, commit
   af36e19) and that from larp (https://git.larpcity.xyz/larpcity/larp),
   GPL-3.0-or-later, changed for Hayt's list of programs.
+- apps/hayt/src/picture_fixes.rs: no motion for a drawable's first place,
+  glass seen from under water and the exposure as the phone opens, adapted
+  from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim) and
+  clancy-larp by ka1qux (https://github.com/ka1qux/clancy-larp, commit
+  6420948), which name mandy (commit 8f69786 by OreoFR) for the first and
+  coroq (commits 761f18c and c8f3d20 by Coroq) for the other two, all
+  GPL-3.0-or-later, changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
