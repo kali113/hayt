@@ -23,6 +23,8 @@ thread_local! {
     static LAST_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `emit::Options::root_powers` for the programs this thread makes (mac).
     static ROOT_POWERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `emit::Options::number_chains` for the programs this thread makes (mac).
+    static NUMBER_CHAINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     pub(crate) static LOST_DISCARD: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -51,6 +53,7 @@ bool_scope!(TypedFuseScope, TYPED_FUSE);
 // Sets `emit::Options::light_descalar` for the programs this thread makes until
 // it is dropped (mac).
 bool_scope!(LightDescalarScope, LIGHT_DESCALAR);
+bool_scope!(NumberChainsScope, NUMBER_CHAINS);
 bool_scope!(RootPowersScope, ROOT_POWERS);
 bool_scope!(LastStepScope, LAST_STEP);
 
@@ -915,6 +918,13 @@ impl Shader {
                 });
             }
         }
+        // Mac (`Options::number_chains`): the chains as the lowering makes them,
+        // so that the clean-up finds what a table leaves unread.
+        let chains = NUMBER_CHAINS.with(std::cell::Cell::get)
+            && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none());
+        if chains {
+            self.m.tabulate_number_chains();
+        }
         // Mac: the clean-up passes, before anything is declared about the
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
@@ -933,6 +943,10 @@ impl Shader {
             && COUNTED_LOOPS.with(std::cell::Cell::get)
             && self.m.counted_loops(super::loop_limit()) > 0
         {
+            self.m.optimise(passes);
+        }
+        // And those the clean-up uncovered.
+        if chains && passes != 0 && self.m.tabulate_number_chains() != 0 {
             self.m.optimise(passes);
         }
         if self.first_lane {

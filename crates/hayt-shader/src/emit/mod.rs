@@ -1025,6 +1025,9 @@ pub struct Options {
     /// takes its own next light (`bitcode::opt::light_descalar`): the same
     /// results. The shader cache keys on it. Mac.
     pub light_descalar: bool,
+    /// A number compared with one constant after another is looked up in a table
+    /// (`bitcode::opt::number_chains`): the same results. The shader cache keys on it. Mac.
+    pub number_chains: bool,
     /// A power of -1.5 is the cube of a reciprocal root, not a logarithm and an exponential
     /// (`bitcode::opt::root_powers`): the last bits differ. The shader cache keys on it. Mac.
     pub root_powers: bool,
@@ -1784,6 +1787,7 @@ fn emit_pruned(
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
     let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
     let _light_descalar = shader::LightDescalarScope::new(options.light_descalar);
+    let _number_chains = shader::NumberChainsScope::new(options.number_chains);
     let _root_powers = shader::RootPowersScope::new(options.root_powers);
     let _last_step = shader::LastStepScope::new(options.last_step);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened

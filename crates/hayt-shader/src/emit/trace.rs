@@ -196,6 +196,7 @@ options! {
     lds_bounds_elision,
     wave64_ballot_reuse,
     light_descalar,
+    number_chains,
     root_powers,
     last_step,
 }

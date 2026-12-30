@@ -1627,6 +1627,12 @@ pub(crate) fn light_descalar() -> bool {
     true
 }
 
+/// A number compared with one constant after another is looked up in a table
+/// (`hayt_shader::emit::Options::number_chains`). Always on.
+pub(crate) fn number_chains() -> bool {
+    true
+}
+
 /// A power of -1.5 is the cube of a reciprocal root, not a logarithm and an exponential
 /// (`hayt_shader::emit::Options::root_powers`). Always on.
 pub(crate) fn root_powers() -> bool {

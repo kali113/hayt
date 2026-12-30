@@ -893,6 +893,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.number_chains {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"number chains 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -1052,6 +1060,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         texture_width_waterfall: crate::mac_switches::texture_width_waterfall(),
         join_reads: crate::mac_switches::join_reads(),
         light_descalar: crate::mac_switches::light_descalar(),
+        number_chains: crate::mac_switches::number_chains(),
         root_powers: crate::mac_switches::root_powers(),
         last_step: crate::mac_switches::last_step(),
         descriptor_as_data: descriptor_as_data(),
@@ -1941,6 +1950,7 @@ mod tests {
             hayt_shader::emit::Options { texture_width_waterfall: true, ..off },
             hayt_shader::emit::Options { join_reads: 2, ..off },
             hayt_shader::emit::Options { light_descalar: true, ..off },
+            hayt_shader::emit::Options { number_chains: true, ..off },
             hayt_shader::emit::Options { root_powers: true, ..off },
             hayt_shader::emit::Options { last_step: true, ..off },
             hayt_shader::emit::Options { shader_clean: hayt_shader::emit::clean::SUPEROPT, ..off },
