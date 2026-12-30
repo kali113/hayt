@@ -222,6 +222,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   Pro graphics on Series X, adapted from WinMac
   (https://github.com/sahib453/WinMac, commit 848f0d6 by gauner1986,
   GPL-3.0-or-later), changed for Hayt's larger render-target heap.
+- bridge/metal/bridge-pipelines.h (`direct_behind`) and its use in
+  bridge-submit.h and mtl4-cmd-submit.h: the first indirect dispatch behind a
+  drain keeps its clamped arguments, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 89fe849 and 4731b8f,
+  GPL-3.0-or-later), changed for Hayt: in every mode.
 
 Included third-party material
 -----------------------------
