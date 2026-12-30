@@ -978,6 +978,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::hair_shadows::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on in this A/B branch: the sun's shadow map keeps its full size.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { crate::sun_map::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,

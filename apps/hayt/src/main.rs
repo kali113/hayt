@@ -45,6 +45,8 @@ mod run;
 mod shader;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod steady_areas;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod sun_map;
 #[cfg(windows)]
 mod pager;
 #[cfg(any(windows, target_os = "macos"))]
