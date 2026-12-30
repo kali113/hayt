@@ -627,6 +627,8 @@ fn metal_prebuilt_tag() -> String {
             }
         }
     }
+    // As the switch or its default has it: the listed programs' pipelines are others.
+    h.update(crate::title_defaults::switch("HAYT_HALVES_LOCAL_FOR").unwrap_or_default().as_bytes());
     h.finalize().to_hex()[..32].to_owned()
 }
 

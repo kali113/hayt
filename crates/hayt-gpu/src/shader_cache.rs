@@ -238,6 +238,31 @@ pub fn halves_lds_order_for(container: &[u8]) -> bool {
     crate::mac_switches::lds_order_for(container)
 }
 
+/// `options` for the program in `container`: with its two 32-lane halves
+/// apart if `HAYT_HALVES_LOCAL_FOR` names it, that is without anything that
+/// hands values over between them, so that each half answers its cross-lane
+/// reads from its own lanes ([`halves_local`], without which nothing
+/// changes). The cache keys on every one of these options, so such a program
+/// has an entry of its own and all others keep theirs.
+pub fn halves_apart(container: &[u8], options: hayt_shader::emit::Options) -> hayt_shader::emit::Options {
+    if options.halves_local && crate::mac_switches::halves_local_for(container) {
+        no_hand_overs(options)
+    } else {
+        options
+    }
+}
+
+fn no_hand_overs(options: hayt_shader::emit::Options) -> hayt_shader::emit::Options {
+    hayt_shader::emit::Options {
+        halves_exchange: false,
+        halves_walk: false,
+        halves_whole_wave: false,
+        halves_group_skip: false,
+        halves_fast_first: false,
+        ..options
+    }
+}
+
 /// Whether lane reads across 32-lane halves are handed over through
 /// group-shared memory where every lane runs
 /// (`hayt_shader::emit::Options::halves_exchange`,
@@ -1180,6 +1205,8 @@ pub(crate) fn host_shader_with_path(
     }
     options.cube_arrays = crate::mac_switches::cube_arrays()
         && hayt_shader::emit::reads_cube_array(&blake3::hash(container).to_hex()[..16]);
+    // The halves of a listed program apart; before the whole-wave part below, which it turns off.
+    options = halves_apart(container, options);
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
@@ -1802,6 +1829,28 @@ mod tests {
         ] {
             assert_ne!(translation_build(off), translation_build(on));
         }
+    }
+
+    /// A program with its halves apart is another translation than with the
+    /// hand-overs, so its cache entry is another; without half-local reads,
+    /// or not listed, the options stay.
+    #[test]
+    fn the_cache_keys_on_halves_apart() {
+        let kept = hayt_shader::emit::Options {
+            halves_local: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_group_skip: true,
+            halves_fast_first: true,
+            ..Default::default()
+        };
+        let apart = no_hand_overs(kept);
+        assert_ne!(translation_build(kept), translation_build(apart));
+        let local = hayt_shader::emit::Options { halves_local: true, ..Default::default() };
+        assert_eq!(translation_build(apart), translation_build(local));
+        // No program has this hash.
+        assert_eq!(translation_build(kept), translation_build(halves_apart(b"a program", kept)));
     }
 
     /// The whole-wave switch without its LDS part is another translation,

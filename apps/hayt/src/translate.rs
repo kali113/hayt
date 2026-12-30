@@ -486,6 +486,8 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
     if hayt_gpu::full_reflections::on() {
         key.update(b"full reflections");
     }
+    let apart = hayt_core::title_defaults::switch("HAYT_HALVES_LOCAL_FOR").unwrap_or_default();
+    key.update(apart.as_bytes());
     key.update(b"air-direct");
     Some(dir.join(format!("warm-{}.done", key.finalize().to_hex())))
 }
@@ -868,7 +870,8 @@ fn translate(
     let size = bytes.get(0x18..0x1c).map_or(0, |b| {
         u32::from_le_bytes(b.try_into().expect("4")) as usize
     });
-    let lds_order = hayt_gpu::shader_cache::halves_lds_order_for(&bytes[..size.min(bytes.len())]);
+    let as_passed = &bytes[..size.min(bytes.len())];
+    let lds_order = hayt_gpu::shader_cache::halves_lds_order_for(as_passed);
     let Some(dxil) = container
         .part(FourCC::DXIL)
         .or(container.part(FourCC::ACCC))
@@ -962,6 +965,8 @@ fn translate(
                         code_table_loads: hayt_gpu::shader_cache::code_table_loads(),
                         ..Default::default()
                     };
+                    // As `run`: the halves of the listed programs apart (`HAYT_HALVES_LOCAL_FOR`).
+                    let marks = hayt_gpu::shader_cache::halves_apart(as_passed, marks);
                     let _ = (emit::uav_size_queries(), emit::code_table_loads());
                     let emitted = emit::emit_with(&container, &p, &program, &s, &i, &r, marks);
                     let sizes = emit::uav_size_queries();

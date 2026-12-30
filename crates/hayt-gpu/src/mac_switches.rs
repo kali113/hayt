@@ -707,6 +707,30 @@ pub(crate) fn halves_order_for(container: &[u8]) -> bool {
     order_matches(all, &only, container)
 }
 
+/// Whether the wave64 program in `container` runs with each 32-lane half as
+/// a wave of its own, without the hand-overs that keep the halves in step
+/// (`crate::shader_cache::halves_apart`): the programs `HAYT_HALVES_LOCAL_FOR`
+/// lists (by default those of the title profile's `[shaders]`, else
+/// `crate::title_defaults`); empty or `0`: none; `1`: every one, to measure.
+/// Approximate: a read across the halves sees only its own half, which is not
+/// what the console computes (`docs/halves-apart.md`).
+pub(crate) fn halves_local_for(container: &[u8]) -> bool {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    let (all, only) = RULE.get_or_init(|| {
+        let raw = crate::title_defaults::switch("HAYT_HALVES_LOCAL_FOR");
+        let rule = uav_size(raw.as_deref());
+        if rule.0 {
+            tracing::info!("HAYT_HALVES_LOCAL_FOR=1: every wave64 program runs its halves apart");
+        } else if !rule.1.is_empty() {
+            tracing::info!(count = rule.1.len(), programs = ?rule.1, "HAYT_HALVES_LOCAL_FOR: these programs run their halves apart");
+        } else if raw.as_deref().is_some_and(|v| !matches!(v.trim(), "" | "0")) {
+            tracing::warn!(value = ?raw, "HAYT_HALVES_LOCAL_FOR: not `1` or a comma list of 16-hex shader hashes; off");
+        }
+        rule
+    });
+    order_matches(*all, only, container)
+}
+
 fn order_rule(name: &'static str) -> (bool, Vec<String>) {
     static RULES: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, (bool, Vec<String>)>>> = OnceLock::new();
     let map = RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -2903,6 +2927,16 @@ pub(crate) mod tests {
         assert_eq!(whole_wave_lds(Some("0011223344556677, 8899AABBCCDDEEFF")), Some(two));
         // A list with a wrong entry is no list: every program, as unset.
         assert_eq!(whole_wave_lds(Some("0011223344556677,1")), None);
+    }
+
+    #[test]
+    fn the_halves_apart_default_is_a_list_the_switch_takes() {
+        let (all, only) = uav_size(crate::title_defaults::built_in().halves_local_for.as_deref());
+        assert!(!all);
+        assert_eq!(only.len(), 21);
+        // None of them gets waits for the other half as well.
+        let (_, ordered) = uav_size(crate::title_defaults::built_in().halves_lds_order.as_deref());
+        assert!(only.iter().all(|h| !ordered.contains(h)));
     }
 
     #[test]

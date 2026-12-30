@@ -1,6 +1,6 @@
 //! The defaults of the switches that name the title's shader programs:
 //! `HAYT_UAV_SIZE_LEVEL0`, `HAYT_HALVES_WHOLE_WAVE_LDS`,
-//! `HAYT_HALVES_LDS_ORDER`, `HAYT_TEXTURE_BACK`, and the program
+//! `HAYT_HALVES_LDS_ORDER`, `HAYT_HALVES_LOCAL_FOR`, `HAYT_TEXTURE_BACK`, and the program
 //! `HAYT_EXPOSURE_REALTIME` changes. They come from the user's title profile (its `[shaders]`, which
 //! `apps/hayt` gives here at start), else from the values built in, until
 //! every profile carries them; a switch set in the environment wins over
@@ -23,6 +23,10 @@ pub struct Defaults {
     /// a 64-lane wave where they share group memory: the four in which
     /// the brightness grid read wrong values at random without them.
     pub halves_lds_order: Option<String>,
+    /// The compute programs, by hash, whose two 32-lane halves of a 64-lane
+    /// wave run apart, without the hand-overs that keep them in step: less
+    /// GPU time, less exact (`docs/halves-apart.md`).
+    pub halves_local_for: Option<String>,
     pub no_depth_write: Option<String>,
     pub texture_back: Option<String>,
     /// The exposure program's hash (16 digits, as `shader translated` lines
@@ -42,6 +46,16 @@ pub fn built_in() -> Defaults {
         ),
         halves_lds_order: Some(
             "9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc,fd46520032208bed"
+                .into(),
+        ),
+        // 21 programs. Not in it, and not to be added back: programs in which one lane writes for
+        // the whole wave, so that apart one half's part is lost (`docs/halves-apart.md`).
+        halves_local_for: Some(
+            "0a5d4f9047b3dce4,11eeb27c2d15980d,136986812880cead,17af15c4015cb4b6,191ecaed66eea3b1,\
+             2809db6c31de483d,2cc4c197ee29e291,2cfa4a6ad9ef005a,31d703207b51549a,55679a0547649d0b,\
+             65de113e23fa4fdd,7168dd781ca7efb9,71883e40620a567a,7b2c3c1db2298f44,804b342cb4b9d1e9,\
+             a53a7977fe762268,ab5455fc6abb804f,b7953a05b189dfc1,bad01f53f53248e5,c4183d3cbee28e8e,\
+             fdd56d97a806bcca"
                 .into(),
         ),
         no_depth_write: None,
@@ -78,6 +92,7 @@ fn default_of(d: &Defaults, name: &str) -> Option<String> {
         "HAYT_UAV_SIZE_LEVEL0" => d.uav_size_level0.clone(),
         "HAYT_HALVES_WHOLE_WAVE_LDS" => d.halves_whole_wave_lds.clone(),
         "HAYT_HALVES_LDS_ORDER" => d.halves_lds_order.clone(),
+        "HAYT_HALVES_LOCAL_FOR" => d.halves_local_for.clone(),
         "HAYT_NO_DEPTH_WRITE" => d.no_depth_write.clone(),
         "HAYT_TEXTURE_BACK" => d.texture_back.clone(),
         _ => None,
@@ -104,6 +119,31 @@ mod tests {
         let lds = Defaults { halves_lds_order: Some("c".into()), ..Default::default() };
         assert_eq!(default_of(&lds, "HAYT_HALVES_LDS_ORDER").as_deref(), Some("c"));
         assert_eq!(default_of(&lds, "HAYT_UAV_SIZE_LEVEL0"), None);
+        assert_eq!(default_of(&lds, "HAYT_HALVES_LOCAL_FOR"), None);
+        let apart = Defaults { halves_local_for: Some("d".into()), ..Default::default() };
+        assert_eq!(default_of(&apart, "HAYT_HALVES_LOCAL_FOR").as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn the_programs_with_their_halves_apart_leave_out_those_that_lose_a_half() {
+        let list = built_in().halves_local_for.unwrap();
+        let programs: std::collections::BTreeSet<&str> = list.split(',').collect();
+        assert_eq!((programs.len(), list.split(',').count()), (21, 21));
+        assert!(programs.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        for out in [
+            // One lane writes for the whole wave.
+            "2f03a2df10503cef",
+            "d3e5b737ea7cc150",
+            "0c028454b58543f0",
+            "51e19585b4753814",
+            "2da4beb386509b77",
+            "5c6224a6bc3a4066",
+            // Suspected of flickering tree shadows in sunlight.
+            "be6ce5d849d51127",
+            "922e1d0ee1e19a85",
+        ] {
+            assert!(!programs.contains(out), "{out}");
+        }
     }
 
     #[test]

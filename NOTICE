@@ -41,6 +41,11 @@ Adapted code
   programs that get the LDS order, and the per-program key for it, adapted
   from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed
   for Hayt.
+- The same three files and docs/halves-apart.md: `HAYT_HALVES_LOCAL_FOR`, the
+  per-program switch that runs the halves of a 64-lane wave apart, its list of
+  21 programs, the program names and the notes on what it changes, adapted from
+  Silica (https://github.com/Silica01/Silica, commits d940542 and 51d3320,
+  GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-shader/src/emit/air/lower/graphics.rs,
   crates/hayt-shader/src/emit/air/lower/tex.rs and bridge/metal/: TBDR
   raster-order-group 0 ordering with per-texture fences for Apple GPU family

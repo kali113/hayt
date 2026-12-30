@@ -384,6 +384,7 @@ pub struct Shaders {
     pub uav_size_level0: Option<String>,
     pub halves_whole_wave_lds: Option<String>,
     pub halves_lds_order: Option<String>,
+    pub halves_local_for: Option<String>,
     pub no_depth_write: Option<String>,
     pub texture_back: Option<String>,
     pub exposure: Option<Exposure>,

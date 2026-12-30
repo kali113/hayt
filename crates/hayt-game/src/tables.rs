@@ -609,6 +609,8 @@ pub fn shaders(profile: Option<&Profile>) -> Result<(hayt_core::title_defaults::
             uav_size_level0: s.uav_size_level0,
             halves_whole_wave_lds: s.halves_whole_wave_lds,
             halves_lds_order: s.halves_lds_order,
+            // A profile written before the switch has no list of its own.
+            halves_local_for: s.halves_local_for.or_else(|| hayt_core::title_defaults::built_in().halves_local_for),
             no_depth_write: s.no_depth_write,
             texture_back: s.texture_back,
             exposure: s.exposure.map(|e| (e.program, e.step_byte)),

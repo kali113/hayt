@@ -1069,6 +1069,9 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_FLUSH_OVERLAPPING", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HALVES_ACROSS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_HALVES_LDS_ORDER", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
+    // Unset: the list in `title_defaults` (on). Each program's own translation key covers it, so it is kept out of the
+    // key all shaders share: turning it off or on makes only the listed programs' translations again.
+    SettingSpec { key: "HAYT_HALVES_LOCAL_FOR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HALVES_UNIFORM_STRICT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_HALVES_WHOLE_WAVE_LDS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_RT_CHECK", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1780,6 +1783,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 });
                 set(&mut entries, k, v, ValueSource::ExplicitEnv);
             }
+        } else if k == "HAYT_HALVES_LOCAL_FOR" && v.trim().is_empty() {
+            // Empty turns it off. Empty values are not handed to the child, which would then take its built-in list.
+            set(&mut entries, k, "0", ValueSource::ExplicitEnv);
         } else {
             set(&mut entries, k, v, ValueSource::ExplicitEnv);
         }
@@ -2641,6 +2647,22 @@ mod tests {
         // key (`mac_switches::key`) covers turning it on for one.
         let base = resolve(&ResolveInput::default());
         assert!(!base.env_map().contains_key("HAYT_HALVES_LDS_ORDER"));
+    }
+
+    #[test]
+    fn the_halves_apart_list_is_known_and_empty_turns_it_off() {
+        let base = resolve(&ResolveInput::default());
+        // Unset, the child takes its built-in list.
+        assert!(!base.env_map().contains_key("HAYT_HALVES_LOCAL_FOR"));
+        for (given, handed) in [("", "0"), (" ", "0"), ("0", "0"), ("0123456789abcdef", "0123456789abcdef")] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_HALVES_LOCAL_FOR".to_owned(), given.to_owned());
+            let r = resolve(&ResolveInput { explicit_env: env, ..Default::default() });
+            assert!(!r.has_conflicts(), "{:?}", r.diagnostics);
+            assert_eq!(r.env_map().get("HAYT_HALVES_LOCAL_FOR").map(String::as_str), Some(handed));
+            // The other programs' translations stay.
+            assert_eq!(r.shader_option_bitmask(), base.shader_option_bitmask());
+        }
     }
 
     #[test]
