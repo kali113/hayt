@@ -1426,10 +1426,26 @@ static void test_usb_worker(void)
     assert(!stream.connection && usb_paused);
 }
 
+// Anti-lag's fresh read comes from the game's input thread, mostly with no USB audio and so no usb_queue.
+static void test_fresh_read_without_usb(void)
+{
+    assert(!usb_queue);
+    __block bool done = false;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        Sample a = {.op = 14, .motors = {1, 2, 3, 4}};
+        assert(!wm_dualsense_call(&a) && a.op == 14 && a.motors[3] == 4);
+        dispatch_async(dispatch_get_main_queue(), ^{ done = true; });
+    });
+    for (int i = 0; i < 100 && !done; i++)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, true);
+    assert(done && !usb_queue);
+}
+
 static void tests(void)
 {
     Sample unknown = {.op = UINT64_MAX};
     assert(wm_dualsense_call(&unknown) != 0 && !timer);
+    test_fresh_read_without_usb();
     test_stop_handles();
     test_grips();
     test_pulse_timing();
