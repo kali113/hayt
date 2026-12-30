@@ -673,6 +673,7 @@ static BOOL fg_drawable_fallback(void)
 static void mfx_prewarm(void);
 #include "command-errors.h"
 #include "redstone-late.h"
+#include "slow-note.h"
 
 static NTSTATUS present(void *p)
 {
@@ -691,6 +692,7 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         res_note_present();
+        slow_note_present();
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();

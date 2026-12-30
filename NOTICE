@@ -269,6 +269,9 @@ Changed for Hayt on 30 December 2026:
 - bridge/metal/dualsense-sticks.h, its use in dualsense.m and
   tools/tests/dualsense-sticks.sh: a stick that macOS makes the D-pad stays a
   stick (commits 4386e16, 72c9555).
+- bridge/metal/slow-note.h, its use in bridge-present.h and
+  tools/tests/slow-note.sh: a note over the picture when macOS keeps the GPU
+  slow after an error (commit e8da152).
 
 No game files
 -------------
