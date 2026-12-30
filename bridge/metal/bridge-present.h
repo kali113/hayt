@@ -713,11 +713,13 @@ static NTSTATUS present(void *p)
         HaytFGPresent *job = nil;
         BOOL drop = NO;
         // Room for two made pictures: each gets its own time, so neither the spacing nor a display of variable rate is in the way.
-        // They come from MetalFX's settle step; AMD Redstone makes one.
+        // They come from MetalFX's settle step.
         BOOL thirds = use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !mfx_redstone_enabled && mtl4_fg_thirds_now();
-        // A picture over the Neural Engine is handed over by the presents' own thread (redstone-late.h), so it needs no presenter beside that.
-        if (thirds || (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available() && !rl_on()))
-            job = fg_present_acquire_for(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, thirds, &drop);
+        // AMD Redstone makes two or three where HAYT_REDSTONE_FG_FACTOR asks for them and the display has room, also over the Neural Engine.
+        const unsigned row = thirds ? 2 : use_mtl4 && mfx_redstone_enabled ? mtl4_fg_row_now() : 0;
+        // Otherwise a picture over the Neural Engine is handed over by the presents' own thread (redstone-late.h), so it needs no presenter beside that.
+        if (row || (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available() && !rl_on()))
+            job = fg_present_acquire_for(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, row, &drop);
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {
@@ -726,6 +728,8 @@ static NTSTATUS present(void *p)
             if (before_fg) pace_frame(a->frame, a->pipes_left, 0, 0, 0);
             return 0;
         }
+        mtl4_presents_change(job != nil);
+        const u64 job_held = job ? now_ns() - asked : 0;
         id<CAMetalDrawable> drawable_interp = (!job && want_fg) ? [layer nextDrawable] : nil;
         u64 before_real = !job && before_fg && want_fg ? now_ns() : before_fg;
         id<CAMetalDrawable> drawable = job ? nil : [layer nextDrawable];
@@ -788,7 +792,7 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        if (mfx_redstone_enabled) rl_paced(start, a->waited_ns);
+        if (mfx_redstone_enabled) rl_paced(start, job ? job_held : a->waited_ns);
         id<MTLTexture> target = job ? job->picture[FG_PRESENT_REAL] : drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;

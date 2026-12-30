@@ -528,6 +528,8 @@ struct present_args;
 @class HaytFGPresent;
 static BOOL mtl4_fg_present_available(void);
 static BOOL mtl4_fg_thirds_now(void);
+static unsigned mtl4_fg_row_now(void);
+static void mtl4_presents_change(BOOL own);
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,

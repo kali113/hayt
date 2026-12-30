@@ -13,7 +13,10 @@ extern "C" {
 //   low byte (& 0xff): kind (0/1 = MetalFX, 2 = AMD Redstone)
 //   byte 1 ((>> 8) & 0xff): math (0 = auto, 1 = m5, 2 = simd [M3/M4], 3 = simd32 [M1/M2])
 //   byte 2 ((>> 16) & 0xff): 1 = both networks may be calculated by the Neural Engine, where Setup found it right and in time on this Mac
+//   byte 3 ((>> 24) & 0xff): 3 or 4 = so many pictures shown for each of the title's, where the display has room for them (fg-rows.h); anything else = 2
 void redstone_configure(uint64_t mode);
+// How many pictures that asks for: 2, 3 or 4.
+int redstone_pictures(void);
 // Whether reserved[0] asks for AMD Redstone.
 int redstone_asked(void);
 // Its files exist in ~/Library/Application Support/Hayt/redstone and this Mac can run them; else `why` says what is missing.
@@ -64,6 +67,14 @@ int redstone_act(struct redstone_ahead *of, int act, id<MTLCommandBuffer> comman
 // Calculates network 0 (when act 0 is done) or 1 (when act 1 is), on the thread that calls. 0: it failed (`why`). Not under the submit lock.
 int redstone_network(struct redstone_ahead *of, int which, char *why, size_t room);
 void redstone_let_go(struct redstone_ahead *of);
+
+// Pictures at other times than the middle, out of the one that the networks made (redstone-times.h).
+// 1 it can, for pictures of this format and size, 0 not yet (the first question has it made in the background), -1 never.
+int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t h);
+// Writes the picture at `t` (0 to 1) between `before` and `now` into `out`, which is like `middle`: the `out` of the last redstone_make, or of the last act 2 of `of` (NULL: the first of these). Behind that
+// in the same command buffer. `fence`: waited for before and updated behind it. 0: nothing was put in (`why`).
+int redstone_times(id<MTLCommandBuffer> commands, struct redstone_ahead *of, float t, id<MTLTexture> before, id<MTLTexture> now, id<MTLTexture> middle, id<MTLTexture> out,
+                   id<MTLFence> fence, char *why, size_t room);
 
 // How many of the points looked at fit the camera's movement as it was found, 0 to 1, a few pictures ago.
 float redstone_camera_share(void);

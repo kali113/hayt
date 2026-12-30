@@ -24,6 +24,8 @@
 #define HAYT_REDSTONE_MATH_SIMD32 3ULL
 #define HAYT_REDSTONE_NEURAL_SHIFT 16u
 #define HAYT_REDSTONE_NEURAL_MASK 0xffULL
+#define HAYT_REDSTONE_PICTURES_SHIFT 24u
+#define HAYT_REDSTONE_PICTURES_MASK 0xffULL
 
 struct hayt_bridge_config {
     uint64_t version;

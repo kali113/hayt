@@ -1,11 +1,14 @@
 // Offscreen composition ownership and late drawable presentation for Metal 4 FG.
 #pragma once
 #include "fg-thirds.h"
+#include "fg-rows.h"
 
 static void note_present_error(NSError *error);
 
 enum { FG_PRESENT_SLOTS = 2, FG_PRESENT_MADE = 0, FG_PRESENT_REAL = 1,
-       FG_PRESENT_LATER = 2, FG_PRESENT_PICTURES = 3 }; // LATER: the second made picture, with room for two (fg-thirds.h)
+       FG_PRESENT_LATER = 2, FG_PRESENT_LAST = 3, FG_PRESENT_PICTURES = 4 }; // LATER, LAST: the second and the third made picture, with room for them (fg-thirds.h, fg-rows.h)
+// The made pictures in the order they show.
+static const unsigned fg_present_order[FG_ROW_MOST] = { FG_PRESENT_MADE, FG_PRESENT_LATER, FG_PRESENT_LAST };
 enum { FG_SLOT_WAIT_MS = 50, FG_PRESENTER_STALL_MS = 500 };
 
 struct fg_present_surface {
@@ -25,7 +28,7 @@ struct fg_present_surface {
     u64 epoch;
     u64 frame;
     BOOL trace;
-    BOOL thirds; // room for two made pictures
+    unsigned row; // room for so many made pictures, each with its own time; 0: the ordinary pair
     CAMetalLayer *surface;
     id<MTLTexture> picture[FG_PRESENT_PICTURES];
     id<MTLResidencySet> residency;
@@ -255,16 +258,37 @@ static BOOL fg_present_thirds_room(BOOL able, double dt)
     return on;
 }
 
+// The same for AMD Redstone, which makes up to `most` pictures (fg-rows.h): how many this frame has room for.
+static int fg_present_row_room(int most, BOOL able, double dt)
+{
+    static FGRowGate gate;
+    os_unfair_lock_lock(&fg_present_lock);
+    struct fg_present_surface geometry = fg_present_surface;
+    BOOL usable = geometry.thirds && !fg_present_failed;
+    os_unfair_lock_unlock(&fg_present_lock);
+    if (!usable) {
+        gate = (FGRowGate){0};
+        return 1;
+    }
+    int was = gate.made > 1 ? gate.made : 1, made = fg_row_gate(&gate, most, able, dt, geometry.fastest_ns * 1e-9);
+    static unsigned said;
+    if (was != made && said++ < 24)
+        fprintf(stderr, "hayt_metal: AMD Redstone %dx: %d made between every two (%.1f ms a rendered frame, display %.1f Hz)\n",
+                made + 1, made, dt * 1e3, 1e9 / geometry.fastest_ns);
+    return made;
+}
+
 // Called before submit_lock and before any drawable request. A full pool is
 // backpressure, not permission for a later inline frame to overtake this pair.
+// `row`: 2 or 3 made pictures that each get a time of their own, 0: the ordinary pair.
 static HaytFGPresent *fg_present_acquire_for(CAMetalLayer *camera, MTLPixelFormat format, u64 frame,
-                                            BOOL want_fg, BOOL trace, BOOL thirds, BOOL *drop)
+                                            BOOL want_fg, BOOL trace, unsigned row, BOOL *drop)
 {
     os_unfair_lock_lock(&fg_present_lock);
     struct fg_present_surface geometry = fg_present_surface;
     u64 epoch = fg_present_epoch;
     BOOL enabled = (want_fg || fg_present_active) && !fg_present_failed
-        && (geometry.supported || (thirds && geometry.thirds)) && geometry.format == format;
+        && (geometry.supported || (row && geometry.thirds)) && geometry.format == format;
     os_unfair_lock_unlock(&fg_present_lock);
     if (!enabled) {
         // Don't move acquisition back to the submit worker while the window is covered.
@@ -318,19 +342,20 @@ static HaytFGPresent *fg_present_acquire_for(CAMetalLayer *camera, MTLPixelForma
     os_unfair_lock_unlock(&fg_present_lock);
 
     if (slot->picture[0].width != geometry.width || slot->picture[0].height != geometry.height
-        || slot->picture[0].pixelFormat != format || (thirds && !slot->picture[FG_PRESENT_LATER])) {
+        || slot->picture[0].pixelFormat != format || (row && !slot->picture[fg_present_order[row - 1]])) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                           width:geometry.width height:geometry.height mipmapped:NO];
         d.storageMode = MTLStorageModePrivate;
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> made = [device newTextureWithDescriptor:d];
         id<MTLTexture> real = [device newTextureWithDescriptor:d];
-        id<MTLTexture> later = thirds ? [device newTextureWithDescriptor:d] : nil;
+        id<MTLTexture> later = row > 1 ? [device newTextureWithDescriptor:d] : nil;
+        id<MTLTexture> last = row > 2 ? [device newTextureWithDescriptor:d] : nil;
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = thirds ? 3 : 2;
+        rd.initialCapacity = row ? row + 1 : 2;
         rd.label = @"Hayt FG composition pair";
         id<MTLResidencySet> pair_set = [device newResidencySetWithDescriptor:rd error:nil];
-        if (!made || !real || (thirds && !later) || !pair_set) {
+        if (!made || !real || (row > 1 && !later) || (row > 2 && !last) || !pair_set) {
             fg_present_stop(YES);
             fg_present_release(index, epoch);
             return nil;
@@ -339,11 +364,13 @@ static HaytFGPresent *fg_present_acquire_for(CAMetalLayer *camera, MTLPixelForma
         [pair_set addAllocation:made];
         [pair_set addAllocation:real];
         if (later) [pair_set addAllocation:later];
+        if (last) [pair_set addAllocation:last];
         [pair_set commit];
         slot->residency = pair_set;
         slot->picture[FG_PRESENT_MADE] = made;
         slot->picture[FG_PRESENT_REAL] = real;
         slot->picture[FG_PRESENT_LATER] = later;
+        slot->picture[FG_PRESENT_LAST] = last;
     }
 
     HaytFGPresent *job = [HaytFGPresent new];
@@ -351,7 +378,7 @@ static HaytFGPresent *fg_present_acquire_for(CAMetalLayer *camera, MTLPixelForma
     job->epoch = epoch;
     job->frame = frame;
     job->trace = trace;
-    job->thirds = thirds;
+    job->row = row;
     job->surface = camera;
     for (unsigned k = 0; k < FG_PRESENT_PICTURES; k++) job->picture[k] = slot->picture[k];
     job->residency = slot->residency;
@@ -368,7 +395,7 @@ static HaytFGPresent *fg_present_acquire_for(CAMetalLayer *camera, MTLPixelForma
 static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat format, u64 frame,
                                         BOOL want_fg, BOOL trace, BOOL *drop)
 {
-    return fg_present_acquire_for(camera, format, frame, want_fg, trace, NO, drop);
+    return fg_present_acquire_for(camera, format, frame, want_fg, trace, 0, drop);
 }
 
 static void fg_present_composed(HaytFGPresent *job, unsigned image, BOOL ok)
@@ -520,16 +547,15 @@ static void fg_present_pair(HaytFGPresent *job, BOOL made, double hold)
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
 
-// The same with room for two made pictures; `made` of them were composed. A layer has three drawables at most, one of them
-// on the screen, so each is asked for only when its picture is next. presentAfterMinimumDuration is no use for three: it
+// The same with room for two or three made pictures; `made` of them were composed. A layer has three drawables at most, one of them
+// on the screen, so each is asked for only when its picture is next. presentAfterMinimumDuration is no use for these: it
 // rounds each wait up to the display's next step. `fresh`: the history started over.
 static void fg_present_thirds(HaytFGPresent *job, unsigned made, double dt, BOOL fresh)
 {
-    static const unsigned order[] = { FG_PRESENT_MADE, FG_PRESENT_LATER };
     unsigned images[FG_PRESENT_PICTURES];
     int count = 0;
     for (unsigned i = 0; i < made; i++)
-        if (fg_present_wait(job, order[i])) images[count++] = order[i];
+        if (fg_present_wait(job, fg_present_order[i])) images[count++] = fg_present_order[i];
     if (fg_present_wait(job, FG_PRESENT_REAL)) images[count++] = FG_PRESENT_REAL;
     if (fresh) fg_present_clock = (FGThirdsClock){0};
     if (count) {

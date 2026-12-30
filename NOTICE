@@ -406,6 +406,16 @@ Adapted third-party GPL-3.0-or-later code
   credits the idea and the first working version of it to 6e656f73.
   The Core ML models are written on the user's Mac from AMD's model there and
   are never part of this repository.
+- AMD Redstone x3 and x4 (`HAYT_REDSTONE_FG_FACTOR`): bridge/metal/redstone-times.h,
+  redstone-marks.h, redstone-row.h and fg-rows.h, and what uses them in
+  redstone-glue.h, redstone-late.h, redstone-spare.h, redstone-turn.h,
+  fg-presenter.h and mtl4-fx.h, are adapted from HybridMac (GPL-3.0-or-later),
+  Copyright (C) 2026 bobaknabe, and changed for Hayt on 2026-12-30: Hayt's own
+  deferred presenter shows the pictures, and the marks are laid over by a
+  compute step. Under that project's additional terms (GPL version 3,
+  section 7 b and c):
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
 
 HybridMac credit, changes of 30 December 2026 (GPL-3.0-or-later, version 3, section 7 b)
 ----------------------------------------------------------------------------------------

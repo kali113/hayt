@@ -856,6 +856,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FACTOR", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
+    // The player's choice alone: 2 on every chip.
+    SettingSpec { key: "HAYT_REDSTONE_FG_FACTOR", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     // Metal 3 queue for the Metal 4 queue's ray-structure commands (Apple 7-8 policy below; bridge-config.h reserved[2..4]).
@@ -4422,6 +4424,23 @@ mod tests {
     #[test]
     fn redstone_neural_from_apple9_on() {
         assert_eq!([7, 8, 9, 10, 11].map(redstone_neural_for_host), [false, false, true, true, true]);
+    }
+
+    #[test]
+    fn redstone_makes_one_picture_unless_the_player_asks_for_more() {
+        let resolved = |family: u32, env: BTreeMap<String, String>| {
+            resolve(&ResolveInput {
+                host: HostCaps { gpu_family: family, redstone_installed: true, ..HostCaps::default() },
+                explicit_env: env,
+                ..ResolveInput::default()
+            })
+        };
+        for family in 7..=10 {
+            assert_eq!(resolved(family, BTreeMap::new()).get("HAYT_REDSTONE_FG_FACTOR"), "2", "apple{family}");
+        }
+        let four = resolved(10, BTreeMap::from([("HAYT_REDSTONE_FG_FACTOR".to_owned(), "4".to_owned())]));
+        assert_eq!(four.get("HAYT_REDSTONE_FG_FACTOR"), "4");
+        assert_eq!(four.get("HAYT_METALFX_FG_FACTOR"), "3");
     }
 
     #[test]

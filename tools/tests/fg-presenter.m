@@ -245,9 +245,14 @@ static void test_state(PresenterTestLayer *layer)
     assert(fg_present_surface.thirds);
     drop = NO;
     assert(!fg_present_acquire(layer, layer.pixelFormat, 0, YES, NO, &drop) && !drop);
-    HaytFGPresent *three = fg_present_acquire_for(layer, layer.pixelFormat, 0, YES, NO, YES, &drop);
+    HaytFGPresent *three = fg_present_acquire_for(layer, layer.pixelFormat, 0, YES, NO, 2, &drop);
     assert(three && !drop && three->picture[FG_PRESENT_LATER] && three->residency.allocationCount == 3);
     fg_present_producer_done(three);
+    drain_slots();
+    // And three, with a fourth.
+    HaytFGPresent *four = fg_present_acquire_for(layer, layer.pixelFormat, 0, YES, NO, 3, &drop);
+    assert(four && !drop && four->row == 3 && four->picture[FG_PRESENT_LATER] && four->picture[FG_PRESENT_LAST] && four->residency.allocationCount == 4);
+    fg_present_producer_done(four);
     drain_slots();
     fg_present_stop(NO);
     screen.maximumRefreshInterval = 1.0 / 60;

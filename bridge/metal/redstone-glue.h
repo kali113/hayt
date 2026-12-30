@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #include "redstone.h"
 #include "redstone-net.h"
+#include "redstone-times.h"
 #include "redstone-engine.h"
 #include <algorithm>
 #include <atomic>
@@ -241,6 +242,8 @@ struct Pictures {
     float tx = 0, ty = 0;                        // half the view as the last picture had it
     std::shared_ptr<rsengine::Engine> engine;    // the Neural Engine's side, let go of behind the net, which looks at its memory
     double takes = 0;                            // what both networks took there in Setup's test, at the pace of a title (s)
+    std::shared_ptr<rsnet::Times> times;         // what makes pictures at other times than the middle; there when `timed` says 2
+    std::atomic<int> timed{0};                   // 0 not asked for, 1 being made, 2 there, 3 not to be had
     ~Pictures() { rs_close(net); }
 };
 
@@ -302,6 +305,7 @@ void make_programs()
 //   low byte: 2 = AMD Redstone (0/1 = MetalFX)
 //   byte 1: math policy (0 = auto, 1 = m5, 2 = simd [M3/M4], 3 = simd32 [M1/M2])
 //   byte 2: 1 = both networks may go to the Neural Engine (HardwarePolicy: Apple 9 and newer)
+//   byte 3: 3 or 4 = so many pictures shown for each of the title's (HAYT_REDSTONE_FG_FACTOR)
 std::atomic<uint64_t> g_mode{0};
 
 const char *way_asked()
@@ -361,6 +365,12 @@ void open_engine(Pictures &with)
 extern "C" void redstone_configure(uint64_t mode)
 {
     g_mode.store(mode, std::memory_order_relaxed);
+}
+
+extern "C" int redstone_pictures(void)
+{
+    const unsigned n = (g_mode.load(std::memory_order_relaxed) >> 24) & 0xffu;
+    return n == 3 || n == 4 ? int(n) : 2;
 }
 
 extern "C" int redstone_asked(void)
@@ -599,6 +609,37 @@ extern "C" int redstone_network(struct redstone_ahead *of, int which, char *why,
 }
 
 extern "C" void redstone_let_go(struct redstone_ahead *of) { delete of; }
+
+// ---- At other times than the middle (redstone-times.h) ----
+extern "C" int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t h)
+{
+    const std::shared_ptr<Pictures> with = there();
+    if (!with || with->config.format != format || with->config.width != w || with->config.height != h) return 0;
+    int is = 0;
+    if (!with->timed.compare_exchange_strong(is, 1)) return is == 2 ? 1 : is == 3 ? -1 : 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            std::string wrong;
+            with->times = rsnet::times_open(with->net, wrong);
+            if (with->times) fprintf(stderr, "hayt_metal: AMD Redstone: ready for more than one picture between every two at %ux%u\n", with->config.width, with->config.height);
+            else fprintf(stderr, "hayt_metal: AMD Redstone makes one picture between every two, not more: %s\n", wrong.c_str());
+            with->timed.store(with->times ? 2 : 3, std::memory_order_release);
+        }
+    });
+    return 0;
+}
+
+extern "C" int redstone_times(id<MTLCommandBuffer> commands, struct redstone_ahead *of, float t, id<MTLTexture> before, id<MTLTexture> now, id<MTLTexture> middle, id<MTLTexture> out,
+                              id<MTLFence> fence, char *why, size_t room)
+{
+    const std::shared_ptr<Pictures> with = of ? of->with : there();
+    if (!with || with->timed.load(std::memory_order_acquire) != 2) { say(why, room, "it was not ready"); return 0; }
+    if (of && (of->turn.number != with->net->turns || of->turn.next != rsnet::ACTS)) { say(why, room, "the picture in the middle is not the last one, or not done"); return 0; }
+    const char *wrong = "";
+    if (!rsnet::times_put(with->net, *with->times, commands, t, before, now, middle, out, fence, wrong)) { say(why, room, wrong); return 0; }
+    [commands addCompletedHandler:^(id<MTLCommandBuffer>) { (void)with; }];      // the net stays until the chip is through with it
+    return 1;
+}
 
 extern "C" float redstone_camera_share(void) { return share.load(); }
 
