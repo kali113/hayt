@@ -1564,6 +1564,60 @@ mod tests {
         assert_eq!((stream.word_len(), stream.fixups.len(), stream.commands()), (from, 7, 9));
     }
 
+    /// One pass after another, each with work put ahead of it and a run drawn as one behind a draw
+    /// that stays (as `HAYT_METAL_MESH_PULL` and `HAYT_METAL_MERGE_DRAWS` leave them): every address
+    /// is that of its own command's arguments.
+    #[test]
+    fn edits_of_pass_after_pass_keep_their_own_addresses() {
+        let mut stream = Stream::default();
+        let draw = |s: &mut Stream, tag: u8| {
+            s.args(RenderStage::Mesh, (3, 4), &[tag; 16]);
+            s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000 * u64::from(tag), len: 4 }]);
+            s.draw_mesh([1, 1, 1], [32, 1, 1]);
+        };
+        let mut want = Vec::new();
+        for pass in 0..3u8 {
+            let tag = |k: u8| 10 * pass + k;
+            let from = stream.word_len();
+            stream.render_pipeline(2, 0);
+            draw(&mut stream, tag(1));
+            let a = stream.word_len();
+            draw(&mut stream, tag(2));
+            draw(&mut stream, tag(3));
+            let b = stream.word_len();
+            draw(&mut stream, tag(4));
+            stream.end_pass();
+            let (mut ahead, mut merged) = (Stream::default(), Stream::default());
+            ahead.barrier();
+            for k in [5, 6] {
+                let arguments = [tag(k); 16];
+                ahead.indirect(Indirect::Dispatch { pipeline: 7, threads: [3, 1, 1], heaps: (3, 4), arguments: &arguments }, (5, 64), 12, 1, None, 0);
+                ahead.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000 * u64::from(tag(k)), len: 4 }]);
+            }
+            ahead.barrier();
+            draw(&mut merged, tag(7));
+            stream.edit(from, &[(from..from, ahead), (a..b, merged)]);
+            want.extend([5, 6, 1, 7, 4].map(|k| (u64::from(tag(k)), 0x1000 * u64::from(tag(k)) + 3)));
+        }
+        let (words, bytes) = stream.resolved(|va, _, _| (va + 1, va + 2, 0, va + 3, None)).expect("something moved");
+        let base = bytes.as_ptr() as u64;
+        let (mut seen, mut at, mut commands) = (Vec::new(), 0, 0);
+        while at < words.len() {
+            let address = match words[at] & 0xffff {
+                k if k == Kind::Args as u64 => at + 2,
+                k if k == Kind::Indirect as u64 => at + 12,
+                _ => 0,
+            };
+            if address != 0 {
+                let arguments = bytes[((words[address] - base) / 16) as usize];
+                seen.push((u64::from(arguments as u8), (arguments >> 64) as u64));
+            }
+            at += (words[at] >> 16) as usize;
+            commands += 1;
+        }
+        assert_eq!((seen, commands), (want, stream.commands()));
+    }
+
     #[test]
     fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {
         let mut stream = Stream::default();
