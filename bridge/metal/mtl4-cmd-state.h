@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // Metal 4 live command path runtime state, ring allocators, argument tables,
 // fault circuit breaker, disjoint blit hazard tracking, RT descriptors,
 // cross-queue interop helpers, and MTL4CounterHeap GPU timestamp pool.
@@ -948,6 +949,10 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
             u64 vlen = g[11] ? g[11] : (vb.length - g[1]);
             if (g[1] + vlen > vb.length) vlen = vb.length - g[1];
             d.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress + g[1], vlen);
+        } else if (vb) {
+            // Built with no triangle, as its place lies behind the buffer's end. Metal asks for an address that is not 0 there
+            // too (MTL4AccelerationStructure.h).
+            d.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress, vb.length);
         }
         d.vertexStride = (NSUInteger)g[2];
         d.vertexFormat = (MTLAttributeFormat)g[3];

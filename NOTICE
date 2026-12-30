@@ -264,6 +264,8 @@ Changed for Hayt on 30 December 2026:
   fails is tried again (commit c3e6b94).
 - crates/hayt-hle/src/modules/kernel.rs: the least priority a thread of the
   title's gets (HAYT_THREAD_PRIORITY_FLOOR; commit bc88d69).
+- bridge/metal/mtl4-cmd-state.h (rt_bottom4): a ray tracing geometry without a
+  triangle has an address (commit 370b36a).
 
 No game files
 -------------
