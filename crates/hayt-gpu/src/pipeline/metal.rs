@@ -1466,8 +1466,6 @@ impl MetalPipeline {
     }
 }
 
-/// Parses a comma-separated list of compute shader hashes for
-/// `HAYT_METAL_BARRIER_AFTER_PIPES` (case-insensitive, trimmed).
 /// The meshlet cull and the program that packs the instances after it. Both reach the instance counts through a view of
 /// one physical section, and the culls before them count through a raw view of all geometry memory: another GPU address
 /// of the same memory, whose words a barrier without `MTL4VisibilityOptionResourceAlias` need not show. With the old
@@ -1480,6 +1478,8 @@ fn reads_counts_elsewhere(hash: &str) -> bool {
     ALIAS_BEFORE.iter().any(|h| h.eq_ignore_ascii_case(hash))
 }
 
+/// Parses a comma-separated list of compute shader hashes for
+/// `HAYT_METAL_BARRIER_AFTER_PIPES` (case-insensitive, trimmed).
 fn parse_barrier_after_pipes(raw: &str) -> std::collections::HashSet<String> {
     raw.split(',')
         .map(|s| s.trim().to_ascii_lowercase())
