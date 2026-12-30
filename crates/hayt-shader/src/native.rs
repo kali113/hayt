@@ -456,12 +456,14 @@ thread_local! {
     pub static CODE_EDITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whole code words of a program and what stands there instead, as long; they are in it exactly `places` times.
+/// Whole code words of a program and what stands there instead, as long; they are in it exactly `places` times, or,
+/// with `at`, at that byte of it, wherever else they are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeEdit {
     pub old: Vec<u8>,
     pub new: Vec<u8>,
     pub places: usize,
+    pub at: Option<usize>,
 }
 
 /// Makes [`CODE_EDITS`] in the one program that has all the old words as often as they say.
@@ -473,9 +475,12 @@ fn code_edit(programs: &mut [NativeProgram]) {
     });
 }
 
-/// All of `edits`, or none: whether every one's old words are in `code` as often as it says.
+/// All of `edits`, or none: whether every one's old words are in `code` as often as it says, or where it says.
 fn make_edits(code: &mut [u8], edits: &[CodeEdit]) -> bool {
     let found = |edit: &CodeEdit| {
+        if let Some(at) = edit.at {
+            return code.get(at..).is_some_and(|c| c.starts_with(&edit.old)).then(|| vec![at]);
+        }
         let words = code.windows(edit.old.len()).step_by(4).enumerate();
         let at: Vec<usize> = words.filter(|(_, w)| *w == edit.old).map(|(i, _)| i * 4).collect();
         (at.len() == edit.places).then_some(at)
@@ -851,7 +856,7 @@ pub(crate) mod tests {
 
     #[test]
     fn code_words_change_everywhere_they_are_expected_or_nowhere() {
-        let edit = |old: u8, new: u8, places| CodeEdit { old: vec![old; 4], new: vec![new; 4], places };
+        let edit = |old: u8, new: u8, places| CodeEdit { old: vec![old; 4], new: vec![new; 4], places, at: None };
         let own: Vec<u8> = [1u8, 2, 1, 3].iter().flat_map(|&w| [w; 4]).collect();
         let mut code = own.clone();
         assert!(make_edits(&mut code, &[edit(1, 7, 2), edit(3, 9, 1)]));
@@ -860,6 +865,16 @@ pub(crate) mod tests {
         for wrong in [vec![edit(1, 7, 1)], vec![edit(1, 7, 3)], vec![edit(1, 7, 2), edit(5, 9, 1)]] {
             let mut code = own.clone();
             assert!(!make_edits(&mut code, &wrong));
+            assert_eq!(code, own);
+        }
+        // At one place alone, though the word is at another too; or not there.
+        let there = |at| [CodeEdit { at: Some(at), ..edit(1, 7, 1) }];
+        let mut code = own.clone();
+        assert!(make_edits(&mut code, &there(8)));
+        assert_eq!(code.iter().step_by(4).copied().collect::<Vec<_>>(), [1, 2, 7, 3]);
+        for at in [4, 14, 16, 400] {
+            let mut code = own.clone();
+            assert!(!make_edits(&mut code, &there(at)));
             assert_eq!(code, own);
         }
     }

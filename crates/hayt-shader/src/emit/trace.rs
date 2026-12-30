@@ -3,7 +3,7 @@ use super::{self as emit, Culled, FusedGeom, HostShader, Options, Strips, cache}
 use crate::native::{CODE_EDITS, CodeEdit};
 use std::borrow::Cow;
 
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 const MAX_INPUT: usize = 64 << 20;
 
 #[derive(Clone, Copy, Default)]
@@ -240,6 +240,7 @@ impl Request<'_> {
                 );
                 for edit in edits {
                     out.extend((edit.places as u64).to_le_bytes());
+                    out.extend(edit.at.map_or(u64::MAX, |at| at as u64).to_le_bytes());
                     put(&mut out, &edit.old);
                     put(&mut out, &edit.new);
                 }
@@ -325,6 +326,8 @@ fn read_request<'a>(
             while !r.0.is_empty() {
                 let places =
                     usize::try_from(u64::from_le_bytes(r.take(8)?.try_into().ok()?)).ok()?;
+                let at = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+                let at = if at == u64::MAX { None } else { Some(usize::try_from(at).ok()?) };
                 let (old, new) = (r.bytes()?, r.bytes()?);
                 if places == 0
                     || old.is_empty()
@@ -338,6 +341,7 @@ fn read_request<'a>(
                     old: old.to_vec(),
                     new: new.to_vec(),
                     places,
+                    at,
                 });
             }
             Kind::Single(Context {
@@ -532,6 +536,7 @@ mod tests {
             old: vec![0; 4],
             new: vec![1; 4],
             places: 1,
+            at: Some(8),
         }];
         let mut data = HEADER.to_vec();
         data.extend(VERSION.to_le_bytes());

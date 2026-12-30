@@ -1196,15 +1196,16 @@ fn positions_pool() -> bool {
 }
 
 /// Code words of a program to replace before it is translated; the changed program is cached under a key of its own.
-/// `HAYT_RAIN_LAYER`'s two ([`RAIN_LAYER`]) and `HAYT_GLASS_SMOOTH`'s one ([`falloff_words`]).
+/// The sun's shadow tiles' two ([`SHADOW_TILE`]), always; `HAYT_RAIN_LAYER`'s two ([`RAIN_LAYER`]) and
+/// `HAYT_GLASS_SMOOTH`'s one ([`falloff_words`]).
 fn code_edits(container: &[u8]) -> Option<Vec<hayt_shader::native::CodeEdit>> {
     let (rain, glass) = (crate::mac_switches::rain_layer(), crate::mac_switches::glass_smooth());
-    if !rain && glass.is_none() {
-        return None;
-    }
     let hash = blake3::hash(container).to_hex();
     let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let edit = |old: &[u32], new: &[u32], places| hayt_shader::native::CodeEdit { old: bytes(old), new: bytes(new), places };
+    let edit = |old: &[u32], new: &[u32], places| hayt_shader::native::CodeEdit { old: bytes(old), new: bytes(new), places, at: None };
+    if let Some(&(_, at)) = SHADOW_TILE.iter().find(|(h, _)| hash.starts_with(h)) {
+        return Some(vec![hayt_shader::native::CodeEdit { at: Some(at), ..edit(&[OVER_THE_DEPTHS], &[S_NOP], 1) }]);
+    }
     if let Some(times) = glass.filter(|_| hash.starts_with(GLASS_RESOLVE)) {
         return Some(falloff_words(times).iter().map(|(old, new, places)| edit(old, new, *places)).collect());
     }
@@ -1212,6 +1213,18 @@ fn code_edits(container: &[u8]) -> Option<Vec<hayt_shader::native::CodeEdit>> {
     let edits: Vec<_> = of_program.map(|(_, old, new)| edit(&[*old], &[*new], 1)).collect();
     (!edits.is_empty()).then_some(edits)
 }
+
+/// Two of the sun's shadow programs (`CS_ShadowUnifiedClearRaster` and `CS_ShadowUnifiedClearRT`, groups of 16x16,
+/// four waves of 64) and the byte of each's code where a wave with no marked pixel goes round finding its smallest and
+/// its largest depth. A wave of 64 runs here as two halves of 32, which put together what each found at a barrier the
+/// whole group comes to; none can stand behind that branch, so each half was left with its own answer, the lower
+/// half's was written, and rows 2, 3, 6, 7, 10, 11, 14 and 15 of a tile were lost. Without the branch every wave makes
+/// both depths and the halves exchange as anywhere else; a wave without marked pixels still stores neither, which the
+/// program asks again before it does.
+const SHADOW_TILE: [(&str, usize); 2] = [("0c028454b58543f0", 0x6D0 + 24), ("eab96ed5d1684967", 0x704 + 24)];
+/// `s_cbranch_scc1` over the 47 words of it.
+const OVER_THE_DEPTHS: u32 = 0xBF85_002F;
+const S_NOP: u32 = 0xBF80_0000;
 
 /// `HAYT_GLASS_SMOOTH`: the program that makes the reflections on glass, traced at half size each way, full size and
 /// blends them with the frames before (`CS_TemporalResolve1_Alpha`).
@@ -1357,7 +1370,7 @@ pub(crate) fn host_shader_with_path(
             };
             hayt_shader::native::CODE_EDITS.set(Vec::new());
             if edits.is_some() {
-                tracing::info!(hash = %&blake3::hash(c).to_hex()[..16], changed = hayt_shader::native::CODE_EDITED.take(), "a program changed for HAYT_RAIN_LAYER or HAYT_GLASS_SMOOTH translated");
+                tracing::info!(hash = %&blake3::hash(c).to_hex()[..16], changed = hayt_shader::native::CODE_EDITED.take(), "a program with changed code words translated");
             }
             made
         };
@@ -1817,6 +1830,19 @@ mod tests {
         let code: Vec<u8> = words.iter().chain(&[ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
         let insts = hayt_shader::gfx10::decode(&code).expect("whole instructions");
         insts[..insts.len() - 1].iter().map(|i| i.name().unwrap_or("?").to_owned()).collect()
+    }
+
+    /// What goes in the sun's shadow tiles is a branch over words of the program, inside it, and a padding instruction.
+    #[test]
+    fn the_shadow_tiles_branch_is_one_of_scc() {
+        for ((hash, at), len) in super::SHADOW_TILE.into_iter().zip([2560, 2624]) {
+            assert!(hash.len() == 16 && at % 4 == 0);
+            let over = 4 * (super::OVER_THE_DEPTHS & 0xFFFF) as usize;
+            assert!(at + 4 + over < len, "{hash}");
+        }
+        let name = |word: u32| hayt_shader::gfx10::decode(&word.to_le_bytes()).expect("decodes")[0].name().unwrap_or("").to_owned();
+        assert_eq!([super::OVER_THE_DEPTHS, super::S_NOP].map(name), ["s_cbranch_scc1", "s_nop"]);
+        assert!(super::code_edits(b"any other program").is_none());
     }
 
     /// `HAYT_GLASS_SMOOTH` changes the literal of the title's own multiplication and nothing else.
