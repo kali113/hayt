@@ -604,6 +604,14 @@ In Hayt.app, choose **Graphics → Prepare recent pipelines** for the same one-t
 
 ---
 
+### Picture changes for a person to compare
+
+Always on in this branch, without a switch: compare it with a build of the branch it comes from. None has been run in the title or measured in Hayt.
+
+| What | Where | What changes, and what it trades |
+|---|---|---|
+| Wind smoothed 4 times | Every Apple family | The title smooths the pressure of its wind 10 times a frame; the first 4 are done. Plants, cloth and smoke may move a little differently. Its authors measured 1.2 to 0.4 ms of GPU time a frame, standing, on Apple family 10 only |
+
 ### DualSense launch defaults
 
 In Hayt.app, open **Controls**. Just below **Control layout**, choose **Configure…**

@@ -735,6 +735,8 @@ pub(crate) struct Recording {
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
     pipeline: usize,
+    /// Where the list is in a row of the wind's steps (`crate::wind_steps`).
+    wind_row: crate::wind_steps::Row,
     /// Graphics (0) and compute (1) root arguments.
     roots: [Vec<Root>; 2],
     /// The view and sampler heaps.
@@ -838,6 +840,7 @@ impl Default for Recording {
             current: Segment::default(),
             arg_fixes: ArgFixes::default(),
             pipeline: 0,
+            wind_row: Default::default(),
             roots: [Vec::new(), Vec::new()],
             heaps: [0; 2],
             heap_spans: [None; 2],
@@ -3790,6 +3793,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         // A dispatch of no groups runs nothing: it ends no pass and takes no encoder.
         if groups.contains(&0) {
+            return;
+        }
+        // The wind's pressure is smoothed fewer times.
+        if r.wind_row.leaves_out(crate::pipeline::is_wind_step(r.pipeline as This)) {
             return;
         }
         let Some(p) = crate::metal::metal()

@@ -1065,6 +1065,9 @@ struct Pipeline {
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
     alpha_light: bool,
+    /// mac: whether its program is the wind's step (`crate::wind_steps`).
+    #[cfg(windows)]
+    wind_step: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1253,6 +1256,13 @@ pub(crate) fn ambient_role(this: This) -> u8 {
 #[cfg(windows)]
 pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
+}
+
+/// mac: whether the title pipeline's program is the wind's step
+/// (`crate::wind_steps`).
+#[cfg(windows)]
+pub(crate) fn is_wind_step(this: This) -> bool {
+    !this.is_null() && pipeline(this).wind_step
 }
 
 /// mac: the title pipeline's shader hashes, as logged
@@ -1495,6 +1505,8 @@ fn hand_out(
     };
     #[cfg(windows)]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
+    let wind_step = shaders.iter().any(|s| s.hash.starts_with(crate::wind_steps::PROGRAM));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1510,6 +1522,8 @@ fn hand_out(
         ray_pass,
         #[cfg(windows)]
         alpha_light,
+        #[cfg(windows)]
+        wind_step,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

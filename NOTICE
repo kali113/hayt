@@ -180,6 +180,11 @@ Adapted code
   section 7 b):
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
+- crates/hayt-gpu/src/wind_steps.rs and its use in pipeline.rs and
+  list/metal.rs: fewer steps of the title's wind pressure, adapted from Silica
+  (https://github.com/Silica01/Silica, commit d940542, GPL-3.0-or-later),
+  which WinMac has too (https://github.com/sahib453/WinMac, commit 98853f52),
+  changed for Hayt: always on, with no switch.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
