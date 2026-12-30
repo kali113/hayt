@@ -83,6 +83,10 @@ Adapted code
   tools/macos/tests/anti-lag.sh: the anti-lag scheme (holding the title ahead
   of its look at the controller), adapted from earlier GPL-3.0-or-later
   projects, changed for Hayt; always on, with no switch.
+- crates/hayt-game/src/gi_ultra.rs: the water's reflections kept at half the
+  render size, since the title draws none at the full size, adapted from
+  WinMac (https://github.com/sahib453/WinMac, commits 0fce871 and 812f4a9 by
+  sahib453, GPL-3.0-or-later), changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
