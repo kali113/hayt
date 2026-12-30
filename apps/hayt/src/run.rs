@@ -964,6 +964,10 @@ pub fn run(
             hayt_gpu::pro_look::no_ray_finds() && !hayt_hle::bvh::wanted(),
         )
     };
+    // Always: places the title's scripts name now and then stay named in between.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { crate::steady_areas::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,

@@ -39,6 +39,8 @@ mod ray_scene;
 mod replay;
 mod run;
 mod shader;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod steady_areas;
 #[cfg(windows)]
 mod pager;
 #[cfg(any(windows, target_os = "macos"))]
