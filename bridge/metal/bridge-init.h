@@ -30,6 +30,11 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            // Shader preparation only (never while the title runs): let Metal's compiler take
+            // every core. Without this it limits how many pipelines it compiles at once.
+            if (a->flags & 2) {
+                if (@available(macOS 13.3, *)) device.shouldMaximizeConcurrentCompilation = YES;
+            }
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             drain_shared_ev = [device newSharedEvent];
