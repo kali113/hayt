@@ -232,6 +232,11 @@ Adapted code
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), which has it from
   larp-more-better (GPL-3.0-or-later), changed for Hayt's loader.
 
+- crates/hayt-gpu/src/ray_rooms.rs: hardware rays only inside rooms, adapted
+  from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later): how it tells a room, and when it switches.
+
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
 The ray-structure path on a Metal 3 queue (`HAYT_MTL4_RT_M3`,

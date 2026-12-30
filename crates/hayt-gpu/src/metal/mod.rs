@@ -1443,6 +1443,8 @@ impl Metal {
         }
         // `HAYT_METAL_RT`: its counters' line, once a second.
         rt::tick();
+        // `HAYT_RAYS_INDOORS`: whether the camera is in a room.
+        crate::ray_rooms::tick();
         // `HAYT_HEAP_PROFILE`: its lines, every ten seconds.
         crate::heapprof::tick();
         let mut args = PresentArgs {

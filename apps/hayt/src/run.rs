@@ -988,6 +988,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { crate::sun_map::install(image.base(), image.info().size_of_image as usize) };
+    // By chip: hardware rays only inside rooms (`HAYT_RAYS_INDOORS`).
+    // SAFETY: mapped title image, which stays mapped; only read.
+    #[cfg(windows)]
+    unsafe { hayt_gpu::ray_rooms::install(image.base(), image.info().size_of_image as usize) };
     // Always-on in this A/B branch: ripples are kept in the frame they were made for.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

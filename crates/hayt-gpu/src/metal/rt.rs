@@ -659,6 +659,11 @@ pub(crate) fn top_gen() -> u64 {
     TOP_GEN.load(Ordering::Acquire)
 }
 
+/// What a view of a top level gives has changed without a build ([`crate::ray_rooms`]).
+pub(crate) fn tops_changed() {
+    TOP_GEN.fetch_add(1, Ordering::Release);
+}
+
 /// The structure named `at`.
 pub(crate) fn structure(at: u64) -> Option<Arc<Built>> {
     if at == 0 {
@@ -2977,6 +2982,7 @@ static EMPTY_MADE: OnceLock<Option<Empty>> = OnceLock::new();
 /// submits GPU work, so safe to call under descriptor-heap locks.
 pub(crate) fn header_now(title: u64) -> u64 {
     if title != 0
+        && !crate::ray_rooms::missing()
         && let Some(built) = structure(title).filter(|b| b.top)
         && let Some(header) = built.header()
     {
@@ -3120,7 +3126,7 @@ pub(crate) fn empty_header() -> Option<u64> {
 /// Header GPU address and lifetime guard of the built top level at `title` for
 /// resource-heap slots, without bumping `TRACED` or scanning `built.ranges`.
 pub(crate) fn top_for_heap(title: u64) -> Option<(u64, Kept)> {
-    if title == 0 {
+    if title == 0 || crate::ray_rooms::missing() {
         return None;
     }
     let built = structure(title).filter(|b| b.top)?;
@@ -3155,6 +3161,7 @@ pub(crate) fn traced(title: Option<u64>, k: u8, miss: bool) -> Option<(u64, u64,
         mask
     });
     if !miss
+        && !crate::ray_rooms::missing()
         && always_empty & (1 << (k & 3)) == 0
         && let Some(built) = title.and_then(structure).filter(|b| b.top)
         && let Some(header) = built.header()

@@ -606,7 +606,7 @@ In Hayt.app, choose **Graphics → Prepare recent pipelines** for the same one-t
 
 ### Picture changes for a person to compare
 
-Always on in this branch, without a switch: compare it with a build of the branch it comes from. None has been run in the title or measured in Hayt.
+Always on in this branch, without a switch (but for the last, which the chip sets): compare it with a build of the branch it comes from. None has been run in the title or measured in Hayt.
 
 | What | Where | What changes, and what it trades |
 |---|---|---|
@@ -619,6 +619,7 @@ Always on in this branch, without a switch: compare it with a build of the branc
 | Less noise in ray-traced light and reflections (ray tracing on) | Every Apple family | Four of the title's programs: indirect light in corners keeps its history, a reflection made of one ray no longer replaces what was gathered, pixels that just came into view take the light of their neighbours on the same surface for the first frames, and the light cache's own cells live long enough for its rays to come back. Slightly softer where something was just uncovered. More work for those pixels only; not measured. With `HAYT_FULL_REFLECTIONS=1` the half-size reflections' program keeps the title's own rules |
 | Steady reflections (ray tracing on) | Every Apple family | A car or post at the size where the title drops it from its ray-traced scene no longer leaves the reflections and comes back as the camera sways: once in, it stays until it is 15 % smaller (vehicles, people) or 8 % (the rest). A few more objects in the ray-traced scene |
 | Ripples in their own frame | Every Apple family | Two of the title's threads can write and swap the list of what disturbs small water in either order, so ripples and foam double in one frame and are missing in the next. They are kept back until their own frame's list is open, and the water pass keeps the count it read first. Costs up to 128 copies of 176 bytes per water pass and a lock at its end; ripples of a pass that came early show in the frame after, as when the title's order is right. |
+| Rays only inside rooms (`HAYT_RAYS_INDOORS`, with `RAYS=1`) | Set to 1 on base and Pro chips; Max, Ultra and unknown chips trace everywhere. `0` or `1` overrides it | Out of doors every ray misses at once, so reflections and indirect light there are what the title shows where a ray finds nothing. Rays go again the frame after the camera comes into a room and stop half a second after it leaves. Ray-tracing structures are still built out of doors, so only the rays' own time is saved. How many cores make rays affordable out of doors is not measured in Hayt. |
 
 ### DualSense launch defaults
 

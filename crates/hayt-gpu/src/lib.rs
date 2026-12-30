@@ -234,6 +234,10 @@ mod cones_smooth;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod low_angle;
+// Its rules are plain std, so their tests run everywhere.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod ray_rooms;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod wind_steps;

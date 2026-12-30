@@ -871,6 +871,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_KEPT_MIPS_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_MB", category: SettingCategory::HardwarePolicy, default_value: "512", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
+    // Hardware rays only inside rooms (crates/hayt-gpu/src/ray_rooms.rs; policy below).
+    SettingSpec { key: "HAYT_RAYS_INDOORS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_POSITIONS_MB", category: SettingCategory::HardwarePolicy, default_value: "512", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SLEEP_DIRECT", category: SettingCategory::HardwarePolicy, default_value: "audio", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AUDIO_CUSHION_MS", category: SettingCategory::HardwarePolicy, default_value: "20", affects_shader_cache: false },
@@ -2878,6 +2880,15 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         _ => {}
     }
 
+    // Hardware rays only inside rooms where the chip is known to be a base or Pro one, the ones
+    // with fewer GPU cores (not measured in Hayt). Max, Ultra and unknown chips trace everywhere.
+    if matches!(rays.as_str(), "1" | "hw")
+        && matches!(h.chip_tier, ChipTier::Base | ChipTier::Pro)
+        && not_explicit(&entries, "HAYT_RAYS_INDOORS")
+    {
+        set(&mut entries, "HAYT_RAYS_INDOORS", "1", ValueSource::HardwarePolicy("rays-indoors"));
+    }
+
     // Apple 7-8 (M1/M2) with Metal 4 and rays: Metal 4 cannot build ray structures on these GPUs
     // (the builds do nothing and every ray misses); the bridge builds them on a Metal 3 queue in
     // batches instead (HAYT_MTL4_RT_M3=2, HAYT_MTL4_RT_M3_LEAN=1; adapted from earlier
@@ -3815,6 +3826,28 @@ mod tests {
         let parsed = HostCaps::parse_override("gpu=apple10,ram=24,macos=27,form=desktop", &HostCaps::default()).unwrap();
         assert_eq!(parsed.form_factor, FormFactor::Desktop);
         assert_eq!(HostCaps::parse_override(&parsed.to_spec(), &HostCaps::default()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn base_and_pro_chips_trace_only_inside_rooms() {
+        let with = |chip_tier: ChipTier, env: &[(&str, &str)]| {
+            resolve(&ResolveInput {
+                host: HostCaps { chip_tier, ..HostCaps::default() },
+                explicit_env: env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+                ..Default::default()
+            })
+            .get("HAYT_RAYS_INDOORS")
+            .to_owned()
+        };
+        for (tier, indoors) in
+            [(ChipTier::Base, "1"), (ChipTier::Pro, "1"), (ChipTier::Max, "0"), (ChipTier::Ultra, "0"), (ChipTier::Unknown, "0")]
+        {
+            assert_eq!(with(tier, &[("HAYT_RAYS", "1")]), indoors, "{tier:?}");
+            assert_eq!(with(tier, &[("HAYT_RAYS", "0")]), "0", "{tier:?} without rays");
+            for asked in ["0", "1"] {
+                assert_eq!(with(tier, &[("HAYT_RAYS", "1"), ("HAYT_RAYS_INDOORS", asked)]), asked);
+            }
+        }
     }
 
     #[test]
