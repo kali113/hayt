@@ -309,7 +309,8 @@ static NTSTATUS make_pipeline(void *p)
     int warm_ir = (a->kind & WARM_IR_ONLY) != 0;
     int warm_ir_compute = (a->kind & WARM_IR_COMPUTE) != 0;
     not_cached = 0;
-    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY | WARM_IR_COMPUTE);
+    const unsigned rays = a->kind & TRACES_RAYS ? RAYS_BIND_BIT : 0;
+    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY | WARM_IR_COMPUTE | TRACES_RAYS);
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -463,7 +464,7 @@ static NTSTATUS make_pipeline(void *p)
         }
         if (cfn.is_direct_air) {
             objc_setAssociatedObject(pipeline, &direct_air_bind_key,
-                                     @((unsigned)(0x80u | (cfn.heap_mask & 7u))),
+                                     @((unsigned)(0x80u | (cfn.heap_mask & 7u)) | rays),
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         a->handle = hand_out(pipeline);

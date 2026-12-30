@@ -755,8 +755,13 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.compute_pipeline_tagged(dxil, 0)
+    }
+
+    /// `flags`: [`bridge::TRACES_RAYS`].
+    pub(crate) fn compute_pipeline_tagged(&self, dxil: &[u8], flags: u64) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: cached_kind(),
+            kind: cached_kind() | flags,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,

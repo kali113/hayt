@@ -643,6 +643,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int adj = 0, adj_bar = 0;
         u64 merged_passes_remaining = 0;
         int in_merged_gap = 0;
+        int rays_open = 0, rays_ahead = 0;             // ray-start.h: the open compute encoder traces rays; the last encoder did
         int lamp_layers = 0; uint32_t lamp_at = 0;     // lamp-grid.h: the layers of this pass, and the next one's number
         const u64 *merged_final_o = NULL;
         uint32_t merged_final_dc = 0;
@@ -686,7 +687,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             mtl4_rfence_armed = 0; \
         } \
         [r4 endEncoding]; \
-        r4 = nil; \
+        r4 = nil; rays_ahead = 0; \
         if (fg_pass_desc) { \
             fg_pass_note_m4_pass(fg_pass_desc, fg_pass_w, fg_pass_h, fg_pass_arr, fg_draw_writes, fg_draw_rev_z); \
             fg_pass_desc = nil; fg_pass_w = 0; fg_pass_h = 0; fg_pass_arr = 1; \
@@ -714,7 +715,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
         [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
         [ce4 endEncoding]; \
-        ce4 = nil; \
+        ce4 = nil; rays_ahead = rays_open; rays_open = 0; \
         mtl4_rfence_armed = 0; \
         mtl4_last_was_render = 0; \
         mtl4_render_bar_pending = 0; \
@@ -751,6 +752,20 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
         ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; mtl4_render_bar_pending = 0; M4_BLIT_RESET(); \
+    } \
+} while (0)
+// ray-start.h: ahead of a dispatch of `pipe`. If it traces rays, it begins an encoder, and what ran right ahead was not short.
+#define M4_RAY_START(pipe) do { \
+    if (ray_start_now() && ([(NSNumber *)objc_getAssociatedObject(OBJ(pipe), &direct_air_bind_key) unsignedIntValue] & RAYS_BIND_BIT)) { \
+        if (!rays_open && (ce4 || r4 || !rays_ahead)) { \
+            M4_OPEN_CE4(); \
+            if (!ok) break; \
+            ray_start_step(ce4, at_c); \
+            M4_END_CE4(); \
+        } \
+        M4_OPEN_CE4(); \
+        if (!ok) break; \
+        rays_open = 1; \
     } \
 } while (0)
 #define M4_PREP_DISPATCH() do { \
@@ -1180,6 +1195,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, o[0]); }
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
+                M4_RAY_START(o[0]);
+                if (!ok) break;
                 M4_GT_OWN(o[0]);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
@@ -1622,6 +1639,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    M4_RAY_START(o[8]);
+                    if (!ok) break;
                     M4_GT_OWN(o[8]);
                     int direct = direct_dispatch(o, direct_ind_c);
                     u64 ind_addr = 0;
@@ -4568,6 +4587,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_END_CE4
 #undef M4_OPEN_CE4
 #undef M4_LAMP_LAYER
+#undef M4_RAY_START
 #undef M4_PREP_DISPATCH
 #undef M4_PREP_BLIT
 #undef M4_PREP_ACCEL

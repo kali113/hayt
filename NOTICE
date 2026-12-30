@@ -278,6 +278,9 @@ Changed for Hayt on 30 December 2026:
   side_by_side in crates/hayt-gpu/src/pipeline/metal.rs and
   tools/tests/lamp-grid.sh: all cores sort the lamps into their grid
   (commits 36ede72, fed92d6, d456730).
+- bridge/metal/ray-start.h, its use in mtl4-cmd-state.h and mtl4-cmd-submit.h:
+  once an order was lost, nothing short runs right ahead of ray tracing on M3
+  and M4 (commits 4fc6aed, 50caa65).
 
 No game files
 -------------
