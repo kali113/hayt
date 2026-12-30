@@ -1,6 +1,8 @@
 #!/bin/sh
 # HAYT_METAL_AMBIENT_SMOOTH (bridge/metal/ambient-source.h): a box 0.3 m above a road, as a car stands on it. The shade in
 # front of it has far less grain with the smoothing in a single frame, is as dark on the whole, and the open road stays as it was.
+# Groups of 8x8 and 16x16 threads, which load their points once, give what a group too wide for that (32x2) reads from the textures,
+# also at the borders of a picture that ends inside a group.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/ambient-smooth.XXXXXX")
@@ -43,6 +45,12 @@ int main(void) { @autoreleasepool {
         if (k) { open = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"ambient_open"] error:&e]; small = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"ambient_small"] error:&e]; }
     }
     assert(raise[0] && raise[1] && open && small);
+    { // The bridge makes this one too, for the frames that reuse the gathered distances.
+        MTLCompileOptions *co = [MTLCompileOptions new]; co.mathMode = MTLMathModeSafe;
+        co.preprocessorMacros = @{ @"AMBIENT_SHADE": @1, @"AMBIENT_RECIP": @1, @"AMBIENT_SMOOTH": @1, @"AMBIENT_DEPTH_CACHE": @1 };
+        id<MTLLibrary> l = [d newLibraryWithSource:@(AMBIENT_SOURCE) options:co error:&e]; if (!l) { NSLog(@"%@", e); return 1; }
+        assert([d newComputePipelineStateWithFunction:[l newFunctionWithName:@"ambient_raise"] error:&e]);
+    }
     if (![d supportsFamily:MTLGPUFamilyApple7]) {
         puts("ambient-smooth: no Apple Silicon Metal device (paravirtual/headless); shaders compiled, skipping GPU dispatch");
         return 0;
@@ -77,6 +85,40 @@ int main(void) { @autoreleasepool {
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) shown[k][y][x] = level(px[y][x]);
     }
     double g[2], m[2]; int n[2]; for (int k = 0; k < 2; k++) grain(shown[k], &g[k], &m[k], &n[k]);
+    // The groups that hold their points against one that does not, with and without light to spread over the surface.
+    static uint32_t held[3][H][W]; static float field[160 * 90 * 12];
+    srand(7); for (int i = 0; i < 160 * 90 * 12; i++) field[i] = 0.2f + 0.3f * rand() / (float)RAND_MAX;
+    memcpy(points.contents, field, sizeof field);
+    for (int i = 0; i < CELLS * 4; i++) c[i] = 0.5f;
+    for (int i = 0; i < 4; i++) c[CELLS * 4 + i] = 0.5f;
+    const int shapes[3][2] = { { 32, 2 }, { 8, 8 }, { 16, 16 } };
+    for (int run = 0; run < 4; run++) {
+        const int w = run & 1 ? W - 5 : W, h = run & 1 ? H - 3 : H;
+        u[7] = w; u[8] = h; s[0] = run & 2 ? 0.8f : 0; s[17] = 0.5f; s[18] = 0.4f; s[19] = 2;
+        for (int i = 0; i < 3; i++) c[FLOOR_AT * 4 + i] = run & 2 ? 0.05f : 1; // else the floor hides the spread light
+        for (int g = 0; g < 3; g++) {
+            const NSUInteger gx = shapes[g][0], gy = shapes[g][1];
+            if (gx * gy > raise[1].maxTotalThreadsPerThreadgroup) { printf("groups of %lux%lu: not on this GPU\n", (unsigned long)gx, (unsigned long)gy); continue; }
+            memset(px, 0, sizeof px); [light replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 4];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            for (int pass = 0; pass < 3; pass++) {
+                id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder]; [en setComputePipelineState:pass == 0 ? small : pass == 1 ? open : raise[1]];
+                [en setBuffer:cells offset:0 atIndex:0]; [en setBuffer:points offset:0 atIndex:1]; [en setBytes:s length:sizeof s atIndex:2];
+                [en setTexture:light atIndex:0]; [en setTexture:depth atIndex:1]; [en setTexture:opened atIndex:3]; [en setTexture:every2 atIndex:4];
+                const NSUInteger tx = pass < 2 ? 8 : gx, ty = pass < 2 ? 8 : gy;
+                [en dispatchThreadgroups:MTLSizeMake((w + tx - 1) / tx, (h + ty - 1) / ty, 1) threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)]; [en endEncoding];
+            }
+            [cb commit]; [cb waitUntilCompleted]; assert(cb.status == MTLCommandBufferStatusCompleted);
+            [light getBytes:held[g] bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            float most = 0; int differ = 0;
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                const uint32_t a = held[0][y][x], b = held[g][y][x]; differ += a != b;
+                for (int k = 0; k < 27; k += 9) most = fmaxf(most, fabsf(((a >> k) & 511) * exp2f((float)(a >> 27) - 24) - ((b >> k) & 511) * exp2f((float)(b >> 27) - 24)));
+            }
+            printf("%dx%d, light %.1f, groups of %lux%lu: %d points differ, by %.4f at most\n", w, h, s[0], (unsigned long)gx, (unsigned long)gy, differ, most);
+            assert(most < 0.01f); // one step of the packed colour, for the compiler's own rounding
+        }
+    }
     float off = 0; for (int y = 500; y < H; y++) for (int x = 0; x < W; x++) off = fmaxf(off, fabsf(shown[1][y][x] - shown[0][y][x]));
     printf("grain in the shade %.4f, smoothed %.4f (%d and %d points); mean %.3f and %.3f; open road off by %.4f; %.3f and %.3f ms\n", g[0], g[1], n[0], n[1], m[0], m[1], off, ms[0], ms[1]);
     assert(g[1] < 0.35 * g[0] && fabs(m[1] - m[0]) < 0.03 && off < 0.01);
