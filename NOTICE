@@ -220,6 +220,11 @@ fork are GPL-3.0-or-later. See LICENSE.
 - crates/hayt-loader/src/path_table.rs: a path search's table emptied by its
   entries, adapted from WinMac (https://github.com/sahib453/WinMac, commit
   ea2450d4 by mattvicemusic, GPL-3.0-or-later), changed for Hayt's loader.
+- crates/hayt-loader/src/hidden_check.rs: the title's search for hidden objects
+  with less work, adapted from WinMac (https://github.com/sahib453/WinMac,
+  commits b47e090d by Petre and df66fd63 by mattvicemusic, which name earlier
+  GPL-3.0-or-later projects as its source; GPL-3.0-or-later), rewritten for
+  Hayt so that the same sums run in NEON.
 
 Included third-party material
 -----------------------------

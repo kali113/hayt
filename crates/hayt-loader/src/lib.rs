@@ -30,6 +30,7 @@
 mod crash;
 pub mod descriptor_sites;
 mod four;
+pub mod hidden_check;
 pub mod mixer_math;
 pub mod path_table;
 mod title_function;
