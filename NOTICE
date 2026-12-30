@@ -274,6 +274,9 @@ Changed for Hayt on 30 December 2026:
   slow after an error (commit e8da152).
 - bridge/metal/memory-short.h, its use in bridge-present.h: a line in the log when
   the Mac's memory is too full (commits 9f66d19, 6cbcd94, 0251b5c).
+- bridge/metal/bridge-present.h (picture_low, picture_viewport) and bridge-init.h
+  (look_for_camera_main): a 16:10 picture lies below a MacBook's camera
+  (commit 98ff411).
 
 No game files
 -------------

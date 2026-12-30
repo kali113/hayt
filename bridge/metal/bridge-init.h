@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // Part of Hayt's ARM64 Metal bridge (bridge-init.h); included in order by bridge.m.
 #pragma once
 #include "mast-bridge.h"
@@ -204,6 +205,23 @@ static void sync_mast_metal_layer_main(void)
     }
 }
 
+// The part of the layer's height that lies beside the camera of a MacBook's screen (picture_viewport). macOS keeps other
+// windows below the camera, but one that covers the screen goes up there. On the main thread. Mast's window lies below it.
+// This and picture_low are adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+static _Atomic float beside_camera;
+static void look_for_camera_main(void)
+{
+    NSView *view = (__bridge NSView *)metal_view;
+    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    const double strip = window.screen.safeAreaInsets.top, height = view.bounds.size.height;
+    float part = 0;
+    if (strip > 0 && height > 0) {
+        const double top = NSMaxY([window convertRectToScreen:[view convertRect:view.bounds toView:nil]]);
+        part = (float)(fmin(fmax(top - (NSMaxY(window.screen.frame) - strip), 0), strip) / height);
+    }
+    atomic_store_explicit(&beside_camera, part, memory_order_relaxed);
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer_main(void)
@@ -230,6 +248,7 @@ static CGSize fit_layer_main(void)
         fg_present_invalidate_surface();
         layer.drawableSize = pixels;
     }
+    look_for_camera_main();
     disp_presenter_surface_main();
     return layer.drawableSize;
 }

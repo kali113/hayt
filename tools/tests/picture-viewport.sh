@@ -6,9 +6,9 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/hayt-viewport.XXXXXX")"
 trap 'rm -f "$tmp/check.m" "$tmp/check"; rmdir "$tmp"' EXIT
 
 {
-    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
+    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>' '#include <stdatomic.h>' 'static _Atomic float beside_camera;'
     # The Objective-C source is embedded in the bridge's build script.
-    sed -n '/^static BOOL picture_fit_enabled(/,/^}/p; /^static MTLViewport picture_viewport(/,/^}/p' "$root/bridge/metal/bridge-present.h"
+    sed -n '/^static BOOL picture_fit_enabled(/,/^}/p; /^static BOOL picture_low(/,/^}/p; /^static MTLViewport picture_viewport(/,/^}/p' "$root/bridge/metal/bridge-present.h"
     cat <<'OBJC'
 static void check_shape(NSUInteger width, NSUInteger height, BOOL fit, NSUInteger pw, NSUInteger ph, MTLViewport expected)
 {
@@ -72,6 +72,16 @@ int main(void)
         check_shape(macs[i].w, macs[i].h, YES, 1920, 1200, macs[i].tall);
         check_shape(macs[i].w, macs[i].h, NO, 1920, 1200, (MTLViewport){0, 0, macs[i].w, macs[i].h, 0, 1});
     }
+    // A window that covers a MacBook's screen, the strip beside the camera included: a 16:10 picture lies below the camera, a
+    // 16:9 one stays in the middle, and one with no room below it too.
+    beside_camera = 32.f / 982;
+    check_shape(3024, 1964, YES, 1920, 1200, (MTLViewport){0, 74, 3024, 1890, 0, 1});
+    check_shape(3024, 1964, YES, 1920, 1080, (MTLViewport){0, 131, 3024, 1701, 0, 1});
+    check_shape(3024, 1964, NO, 1920, 1200, (MTLViewport){0, 0, 3024, 1964, 0, 1});
+    check_shape(3024, 1930, YES, 1920, 1200, (MTLViewport){0, 20, 3024, 1890, 0, 1});
+    beside_camera = 32.f / 1117;
+    check_shape(3456, 2234, YES, 1920, 1200, (MTLViewport){0, 74, 3456, 2160, 0, 1});
+    beside_camera = 0;
 }
 OBJC
 } > "$tmp/check.m"

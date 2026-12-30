@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // Part of Hayt's ARM64 Metal bridge (bridge-present.h); included in order by bridge.m.
 #pragma once
 static NTSTATUS panel(void *p)
@@ -363,6 +364,16 @@ static BOOL picture_fit_enabled(void)
     return !value || strcmp(value, "0") != 0;
 }
 
+// Whether the picture goes to the lower edge of the drawable instead of its middle, `hidden` rows of which lie beside a
+// camera: where all of it has room below the camera, but in the middle the camera would stand in it. One of 16:10 on a
+// MacBook Pro is 945 points high in a window of 982, so in the middle there are 18 above it, and the camera takes 32. One
+// of 16:9 has 65 and stays in the middle.
+static BOOL picture_low(double height, double picture, double hidden)
+{
+    const double rest = height - picture;
+    return hidden > 0 && rest >= hidden && rest < 2 * hidden;
+}
+
 // Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
 // shape is the presented texture's (`pw` x `ph`): a 16:10 or ultrawide output (HAYT_OUTPUT=1920x1200) fills a
 // screen of its shape instead of being squeezed into 16:9. 0 for either: 16:9.
@@ -372,7 +383,9 @@ static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fi
     double w = width, h = height;
     if (fit && (double)width * ph > (double)height * pw) w = fmax(1, floor(h * pw / ph));
     if (fit && (double)width * ph < (double)height * pw) h = fmax(1, floor(w * ph / pw));
-    return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };
+    const double hidden = ceil(height * (double)atomic_load_explicit(&beside_camera, memory_order_relaxed));
+    const double y = fit && picture_low(height, h, hidden) ? height - h : floor((height - h) / 2);
+    return (MTLViewport){ floor((width - w) / 2), y, w, h, 0, 1 };
 }
 
 static void set_picture_viewport(id<MTLRenderCommandEncoder> encoder, MTLViewport viewport)
