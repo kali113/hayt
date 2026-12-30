@@ -299,6 +299,17 @@ fork are GPL-3.0-or-later. See LICENSE.
   LGPL-2.1-or-later like Wine): at most 32 unread controller reports, taken
   unchanged from the same fork (commit 1e50922 by MarvinCdr, after WinMac's
   pull request #695).
+- tools/macos/patches-fex/0003-fexcore-shorter-immediates-avx-high-stores-fpcr.patch
+  (a patch to FEX-Emu, MIT), its place in tools/macos/build-fex-arm64.sh and
+  `FEX_HOSTFEATURES` in apps/hayt-cli/src/main.rs: shorter translated code,
+  taken from WinMac (https://github.com/sahib453/WinMac, commit d720ca1 by
+  Armen Atayan, GPL-3.0-or-later), the last changed for Hayt.
+- crates/hayt-gpu/src/pipeline/metal.rs (`ALIAS_BEFORE`),
+  crates/hayt-gpu/src/metal/stream.rs (`barrier_alias`) and their use in
+  crates/hayt-gpu/src/list/metal.rs: writes made visible at other GPU addresses
+  before two programs only, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 970b8a2 and e31bcc0 by kyrod,
+  GPL-3.0-or-later), changed for Hayt: recorded in the stream, always on.
 
 - crates/hayt-shader/src/emit/lower/first_active.rs and
   first_active_tests.rs (`HAYT_FIRST_ACTIVE_LANE`): the first active lane of a

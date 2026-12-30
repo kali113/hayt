@@ -101,6 +101,8 @@ pub(crate) struct MetalPipeline {
     /// names the exposure histogram's clear and `CS_DistanceWindowEmissivesCulling`,
     /// whose visibility list and draw arguments the title leaves unordered).
     pub(crate) barrier_after: bool,
+    /// Writes through other GPU addresses are made visible before it ([`ALIAS_BEFORE`]).
+    pub(crate) alias_before: bool,
     /// `HAYT_HAIR_BLUR`: how much of what it draws counts ([`crate::metal::hair_blur::share`]).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) hair_share: Option<f32>,
@@ -1027,6 +1029,7 @@ impl MetalPipeline {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
+                    let alias_before = reads_counts_elsewhere(&shaders[0].hash);
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -1048,6 +1051,7 @@ impl MetalPipeline {
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
                     barrier_after,
+                    alias_before,
                     hair_share: None,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
@@ -1452,6 +1456,7 @@ impl MetalPipeline {
             rect_inputs,
             static_samplers,
             barrier_after: false,
+            alias_before: false,
             hair_share,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
@@ -1463,6 +1468,18 @@ impl MetalPipeline {
 
 /// Parses a comma-separated list of compute shader hashes for
 /// `HAYT_METAL_BARRIER_AFTER_PIPES` (case-insensitive, trimmed).
+/// The meshlet cull and the program that packs the instances after it. Both reach the instance counts through a view of
+/// one physical section, and the culls before them count through a raw view of all geometry memory: another GPU address
+/// of the same memory, whose words a barrier without `MTL4VisibilityOptionResourceAlias` need not show. With the old
+/// counts far trees blink and small things lose their shadow. A list, not a rule: which memory a program reaches through
+/// its descriptor indices is known on the GPU only. In a build of the title with other programs nothing changes.
+/// Adapted from an earlier GPL-3.0-or-later project (see NOTICE).
+const ALIAS_BEFORE: [&str; 2] = ["4fb416369fc50b6e", "c1488f485ad606fb"];
+
+fn reads_counts_elsewhere(hash: &str) -> bool {
+    ALIAS_BEFORE.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
 fn parse_barrier_after_pipes(raw: &str) -> std::collections::HashSet<String> {
     raw.split(',')
         .map(|s| s.trim().to_ascii_lowercase())
@@ -1628,6 +1645,13 @@ mod tests {
         for (volume, in_order, layered) in [(false, false, false), (true, true, false), (true, false, true)] {
             assert!(!side_by_side(volume, in_order, layered));
         }
+    }
+
+    #[test]
+    fn two_programs_get_an_alias_barrier() {
+        assert!(super::ALIAS_BEFORE.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert!(super::reads_counts_elsewhere("C1488F485AD606FB") && super::reads_counts_elsewhere("4fb416369fc50b6e"));
+        assert!(!super::reads_counts_elsewhere("4fb41636") && !super::reads_counts_elsewhere(""));
     }
 
     #[test]
