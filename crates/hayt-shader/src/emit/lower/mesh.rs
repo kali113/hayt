@@ -1052,10 +1052,12 @@ pub(crate) fn pull_vertex_program(outputs: &[SigElement], bounds_check: bool) ->
     (s.finish_with_air(0, true, bounds_check), stride)
 }
 
-/// The layout of the scratch ring, shared by the preparing program and the host: the bytes of a
-/// pass's claim (reset at each pass), the count of draws that did not fit (kept), a record a
+/// The layout of the scratch ring, shared by the preparing program and the host: a pass's claim in
+/// [`PULL_CLAIM_BYTES`] (reset at each pass), the count of draws that did not fit (kept), a record a
 /// draw of the pass, then the draws' vertices and indices.
 pub const PULL_CURSOR_AT: u32 = 0;
+/// The ring is claimed in units of this many bytes.
+pub const PULL_CLAIM_BYTES: u32 = 64;
 /// See [`PULL_CURSOR_AT`].
 pub const PULL_OVERFLOWS_AT: u32 = 4;
 /// Where the records start.
@@ -1080,6 +1082,11 @@ pub const PULL_PREP_CONSTANTS: u32 = 8;
 /// does not fit is given no groups and a draw of no index, and counted. Adapted from earlier
 /// GPL-3.0-or-later projects (see NOTICE).
 pub(crate) fn pull_prep_program(bounds_check: bool) -> Vec<u8> {
+    pull_prep().finish_with_air(PULL_PREP_CONSTANTS, true, bounds_check)
+}
+
+/// [`pull_prep_program`], not yet written.
+pub(crate) fn pull_prep() -> Shader {
     let mut s = Shader::new(false);
     s.threads = Some([1, 1, 1]);
     s.user_data = PULL_PREP_CONSTANTS;
@@ -1128,20 +1135,37 @@ pub(crate) fn pull_prep_program(bounds_check: bool) -> Vec<u8> {
     let bytes = s.m.bin(e, Bin::Mul, slots, each);
     // (A vertex of slack: the first vertex is a whole number of vertices from the ring's start.)
     let need = s.m.bin(e, Bin::Add, bytes, stride);
+    // The ring is claimed in whole [`PULL_CLAIM_BYTES`], and nothing is claimed that is seen not to
+    // fit, so later smaller draws still do. The threads of a pass's draws run at once: one that
+    // finds the rest taken since it looked leaves its claim standing, as giving it back would hand
+    // out a second time what another thread claimed behind it. (In these units not even the sum of
+    // such claims comes round to 0.)
+    let (shift, slack) = (s.m.i32(PULL_CLAIM_BYTES.ilog2()), s.m.i32(PULL_CLAIM_BYTES - 1));
+    let units = s.m.bin(e, Bin::Add, need, slack);
+    let units = s.m.bin(e, Bin::LShr, units, shift);
+    let size = s.m.bin(e, Bin::LShr, size, shift);
     let may = s.m.bin(e, Bin::And, some, fits);
-    let claim = s.m.select(e, may, need, zero);
+    let whole = s.m.cmp(e, pred::IULE, units, size);
+    let last = s.m.bin(e, Bin::Sub, size, units);
+    let cursor = s.m.i32(PULL_CURSOR_AT);
+    let one_word = s.m.i8(1);
+    let taken = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 139, &[ring, cursor, undef, one_word, four]);
+    let taken = s.m.extract(e, taken, 0);
+    let inside = |s: &mut Shader, from: V| {
+        let behind = s.m.cmp(e, pred::IULE, from, last);
+        s.m.bin(e, Bin::And, whole, behind)
+    };
+    let seen = inside(&mut s, taken);
+    let may = s.m.bin(e, Bin::And, may, seen);
+    let claim = s.m.select(e, may, units, zero);
     let add = |s: &mut Shader, at: u32, value: V| {
         let (op, at) = (s.m.i32(0), s.m.i32(at));
         s.op(e, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[ring, op, at, undef, undef, value])
     };
     let before = add(&mut s, PULL_CURSOR_AT, claim);
-    let room = s.m.bin(e, Bin::Sub, size, claim);
-    let inside = s.m.cmp(e, pred::IULE, before, room);
-    let placed = s.m.bin(e, Bin::And, may, inside);
-    // A claim past the end is given back, so later smaller draws still fit.
-    let back = s.m.bin(e, Bin::Sub, zero, claim);
-    let back = s.m.select(e, inside, zero, back);
-    add(&mut s, PULL_CURSOR_AT, back);
+    let held = inside(&mut s, before);
+    let placed = s.m.bin(e, Bin::And, may, held);
+    let before = s.m.bin(e, Bin::Shl, before, shift);
     let not = s.m.bool(true);
     let unplaced = s.m.bin(e, Bin::Xor, placed, not);
     let lost = s.m.bin(e, Bin::And, some, unplaced);
@@ -1172,7 +1196,7 @@ pub(crate) fn pull_prep_program(bounds_check: bool) -> Vec<u8> {
     store(&mut s, PULL_DRAW_AT, [count, ran, start, zero]);
     store(&mut s, PULL_DRAW_AT + 16, [zero, zero, zero, zero]);
     s.m.terminate(e, Term::Ret);
-    s.finish_with_air(PULL_PREP_CONSTANTS, true, bounds_check)
+    s
 }
 
 #[cfg(test)]

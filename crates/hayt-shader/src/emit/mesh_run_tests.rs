@@ -11,15 +11,15 @@ use crate::{io, ir, resource, structure};
 
 /// What a program sees: its constants, its thread-group number, and its root buffers in dwords.
 #[derive(Default)]
-struct World {
-    constants: [u32; 4],
-    group: u32,
-    srvs: Vec<(u8, Vec<u32>)>,
-    uavs: Vec<(u8, Vec<u32>)>,
+pub(super) struct World {
+    pub(super) constants: [u32; 8],
+    pub(super) group: u32,
+    pub(super) srvs: Vec<(u8, Vec<u32>)>,
+    pub(super) uavs: Vec<(u8, Vec<u32>)>,
 }
 
 /// Runs `s` (one thread) on `w`: only what these programs are made of.
-fn run(s: &Shader, w: &mut World) {
+pub(super) fn run(s: &Shader, w: &mut World) {
     let (insts, blocks, consts, types, funcs) = (s.m.air_insts(), s.m.air_blocks(), s.m.air_consts(), s.m.air_types(), s.m.air_funcs());
     let mut vals: Vec<Vec<u32>> = vec![Vec::new(); insts.len()];
     let eval = |vals: &[Vec<u32>], v: V| -> Vec<u32> {
@@ -58,6 +58,9 @@ fn run(s: &Shader, w: &mut World) {
                         Bin::Shl => x << y,
                         Bin::And => x & y,
                         Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                        Bin::LShr => x >> y,
+                        Bin::UDiv => x / y,
                         _ => panic!("not used here"),
                     }]
                 }
@@ -100,14 +103,17 @@ fn run(s: &Shader, w: &mut World) {
                         let values: Vec<u32> = (4..args.len().min(8)).map(|k| one(args[k])).collect();
                         let to = &mut w.uavs.iter_mut().find(|b| b.0 == slot).expect("bound").1;
                         if atomic {
-                            to[at] = to[at].wrapping_add(values[2]);
+                            let old = to[at];
+                            to[at] = old.wrapping_add(values[2]);
+                            vals[i as usize] = vec![old];
+                            continue;
                         }
                         for k in (0..4).filter(|k| mask >> k & 1 != 0) {
                             to[at + k] = values[k];
                         }
                         vec![0]
                     } else if name.starts_with("dx.op.cbufferLoadLegacy") {
-                        w.constants.to_vec()
+                        w.constants[one(args[2]) as usize * 4..][..4].to_vec()
                     } else if name.starts_with("dx.op.groupId") {
                         vec![w.group]
                     } else {
@@ -140,7 +146,7 @@ fn table(sources: &[u32], stride: u32) -> Vec<u32> {
 
 /// The table after [`run_sum`], and the draws it left out.
 fn summed(table: Vec<u32>, records: Vec<u32>, n00: bool) -> (Vec<u32>, u32) {
-    let mut w = World { constants: [u32::from(n00), 0, 0, 0], srvs: vec![(0, records)], uavs: vec![(0, table), (1, vec![0])], ..World::default() };
+    let mut w = World { constants: [u32::from(n00), 0, 0, 0, 0, 0, 0, 0], srvs: vec![(0, records)], uavs: vec![(0, table), (1, vec![0])], ..World::default() };
     run(&run_sum(), &mut w);
     (w.uavs[0].1.clone(), w.uavs[1].1[0])
 }

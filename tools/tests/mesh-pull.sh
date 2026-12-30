@@ -226,11 +226,11 @@ for (first, then) in [(Route.mesh, Route.pull), (Route.pull, Route.mesh)] {
 }
 
 // A ring with room for the first two draws' 1 and 3 groups and not the 4 of the last: 3 threads *
-// 44 bytes + 32 a group count.
-let need = { (groups: Int) in groups * 3 * 44 + 32 }
+// 44 bytes + 32 a group count, claimed in whole 64 bytes.
+let need = { (groups: Int) in (groups * 3 * 44 + 32 + 63) / 64 * 64 }
 let tiny = need(1) + need(3) + need(2) + need(1) + 16
 let guardBytes = 4096
-// The draw that does not fit comes before the last one, which must still get the room it gave back.
+// The draw that does not fit comes before the last one, which must still fit: it claims nothing.
 var spill = draws
 spill.swapAt(4, 5)
 let small = frame(.pull, spill, dataAt + tiny + guardBytes, tiny)

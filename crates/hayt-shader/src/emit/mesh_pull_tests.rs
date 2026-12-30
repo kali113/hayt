@@ -198,3 +198,54 @@ fn writes_mesh_pull_metallibs() {
         std::fs::write(dir.join(format!("{name}.metallib")), metallib(&container)).unwrap();
     }
 }
+
+/// Claims for `draws` (their groups) one after another in a ring of `size` data bytes at 4096 whose
+/// cursor stands at `cursor`: what each draw's record holds, and the draws counted as lost.
+fn claimed(draws: &[u32], size: u32, cursor: u32) -> (Vec<Vec<u32>>, u32) {
+    use super::mesh_run_tests::{World, run};
+    let (threads, stride) = (3, 32);
+    let most = (size - stride) / (threads * (stride + super::PULL_INDEX_BYTES));
+    let prep = lower::pull_prep();
+    let mut ring = vec![0; 1024];
+    ring[super::PULL_CURSOR_AT as usize / 4] = cursor;
+    let mut records = Vec::new();
+    for (k, &groups) in draws.iter().enumerate() {
+        let at = super::PULL_RECORDS_AT + k as u32 * super::PULL_RECORD_BYTES;
+        // By turns direct, and from the title's record `(groups, 0, 0)`.
+        let record = k as u32 % 2;
+        let constants = [at, 4096, size, threads, stride, most, if record == 0 { groups } else { 7 }, 2 * record];
+        let mut w = World { constants, srvs: vec![(0, vec![groups, 0, 0])], uavs: vec![(0, ring)], ..World::default() };
+        run(&prep, &mut w);
+        ring = w.uavs.remove(0).1;
+        records.push(ring[at as usize / 4..][..16].to_vec());
+    }
+    (records, ring[super::PULL_OVERFLOWS_AT as usize / 4])
+}
+
+#[test]
+fn draws_get_places_of_their_own_inside_the_ring() {
+    let bytes = |groups: u32| (groups * 3 * 44 + 32).next_multiple_of(lower::PULL_CLAIM_BYTES);
+    // Room for all but the draw of four groups, which claims nothing: the last one still fits.
+    let draws = [1, 3, 0, 2, 4, 1];
+    let size = bytes(1) + bytes(3) + bytes(2) + bytes(1) + 16;
+    let (records, lost) = claimed(&draws, size, 0);
+    assert_eq!(lost, 1);
+    let mut end = 4096;
+    for (k, (&groups, r)) in draws.iter().zip(&records).enumerate() {
+        if groups == 0 || k == 4 {
+            assert_eq!((&r[4..7], &r[8..13]), (&[0; 3][..], &[0; 5][..]), "draw {k} draws nothing");
+            continue;
+        }
+        let (vertices, indices, first) = (r[0], r[1], r[2]);
+        assert!(vertices >= end && vertices == first * 32 && indices == vertices + groups * 3 * 32, "draw {k}: {r:?}");
+        assert_eq!((&r[4..7], &r[8..13]), (&[groups, 1, 1][..], &[groups * 9, 1, indices / 4, 0, 0][..]), "draw {k}");
+        end = indices + groups * 3 * 12;
+    }
+    assert!(end <= 4096 + size);
+    // A cursor past the end, as claims that lost a race leave it: nothing is placed, or claimed.
+    for cursor in [size / 64 - 1, size / 64, u32::MAX / 2] {
+        let (records, lost) = claimed(&[1, 2], size, cursor);
+        assert_eq!(lost, 2);
+        assert!(records.iter().all(|r| r[4..7] == [0; 3] && r[8..13] == [0; 5]));
+    }
+}

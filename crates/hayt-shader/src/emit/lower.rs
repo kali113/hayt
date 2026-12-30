@@ -51,7 +51,7 @@ mod mac;
 mod mesh;
 pub(crate) use mesh::pull_prep_program;
 #[cfg(test)]
-pub(crate) use mesh::pull_refused;
+pub(crate) use mesh::{PULL_CLAIM_BYTES, pull_prep, pull_refused};
 pub use mesh::{
     PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
 };
