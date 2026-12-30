@@ -35,6 +35,9 @@ part() {
     start=$(date +%s)
     { "$@" 2>&1; echo $? > "$tmp/rc"; } | tee "$tmp/out"
     # The end of a long output is where errors and totals are.
+    if [ "$(cat "$tmp/rc")" != 0 ]; then
+        grep -m 40 'error' "$tmp/out" | sed "s|$HOME|~|g" >> "$results"
+    fi
     tail -n 120 "$tmp/out" | sed "s|$HOME|~|g" >> "$results"
     say "--- $name: exit $(cat "$tmp/rc"), $(($(date +%s) - start)) s"
 }
@@ -60,10 +63,15 @@ else
     say "=== game parts skipped: no .exe given"
 fi
 
-part "BCPack texture unpacking and changed-byte compare speed (about 10 minutes)" \
-    bash tools/macos/mac-batch-bcpack.sh
+if grep -q detile "$HOME/hayt-mac-batch/bcpack/result.txt" 2>/dev/null; then
+    say ""
+    say "=== speed timings skipped: already measured, in ~/hayt-mac-batch/bcpack/result.txt"
+else
+    part "BCPack texture unpacking and changed-byte compare speed (about 10 minutes)" \
+        bash tools/macos/mac-batch-bcpack.sh
+fi
 
-part "Mac tests of the newest branches on a real chip (about 30 minutes)" \
+part "Mac tests of the newest branches on a real chip (about 40 minutes)" \
     bash tools/macos/mac-batch-host-tests.sh
 
 say ""
