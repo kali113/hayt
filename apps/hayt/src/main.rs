@@ -34,6 +34,8 @@ mod mips;
 #[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
 mod probe_spacing;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ray_scene;
 mod replay;
 mod run;
 mod shader;

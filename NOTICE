@@ -56,6 +56,10 @@ Adapted code
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- apps/hayt/src/ray_scene.rs: the title's scene for the rays rests while
+  nothing is built of it, found and measured by COROQ 1.5.1 (commits 43b9a8e
+  and d509653, GPL-3.0-or-later), adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-gpu/src/aside.rs and its use in
   crates/hayt-gpu/src/metal/texture.rs: write watches of textures no longer
   shown are let go on a thread of their own, adapted from Silica
