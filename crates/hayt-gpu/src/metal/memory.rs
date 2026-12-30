@@ -100,7 +100,7 @@ pub(crate) fn lazy_residency() -> bool {
     *ON.get_or_init(|| std::env::var("HAYT_METAL_LAZY_RESIDENCY").is_ok_and(|v| v != "0"))
 }
 
-/// mac (`HAYT_METAL_ALIAS_LAZY`): the buffers of physical sections made
+/// mac (`HAYT_METAL_ALIAS_LAZY`, and the pieces of `crate::pager`): the buffers of physical sections made
 /// without residency (`crate::alias::MetalPhysicalHeap::new_lazy`), each
 /// with its bytes and whether it has been made resident since.
 static LAZY_SECTIONS: RwLock<BTreeMap<Handle, (usize, bool)>> = RwLock::new(BTreeMap::new());
@@ -123,7 +123,7 @@ pub(crate) fn section_gone(handle: Handle) {
 }
 
 /// Whether `handle` is a section's buffer that is not resident yet.
-fn section_waits(handle: Handle) -> bool {
+pub(crate) fn section_waits(handle: Handle) -> bool {
     LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner()).get(&handle).is_some_and(|s| !s.1)
 }
 
@@ -2123,6 +2123,17 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
 /// its buffer still not resident (nothing has handed it to GPU work).
 pub(crate) fn step_waits(at: usize) -> bool {
     WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.load(Ordering::Acquire))
+}
+
+/// mac (`crate::pager`): whether the wrap that starts at `at` is one that no
+/// GPU work was ever handed: still not resident, handed out by no lookup
+/// (its own or a span's over it) and named in no page table.
+pub(crate) fn step_never_handed(at: usize) -> bool {
+    let id = match WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at) {
+        Some(w) if w.lazy.load(Ordering::Acquire) && !w.touched.load(Ordering::Acquire) => w.id,
+        _ => return false,
+    };
+    id.is_none_or(|id| super::pages::exposed_or_covered_ids(&[id]).is_empty())
 }
 
 /// [`wrap`]'s one range; `lazy`: its buffer is not resident until used.

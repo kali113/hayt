@@ -396,7 +396,9 @@ If memory is tight or textures turn to coloured noise:
 | `HAYT_METAL_BLIT_SCRATCH=1` | Experimental, off by default. Skip the CPU clear between allocation and paired GPU copies for block-compressed formats and depth planes. Set to 0 if those copies show artifacts. |
 | `HAYT_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
 | `HAYT_METAL_GOVERNOR=1` | Frees unused textures and trims idle upload/readback/rect staging buffer pools down to warm floors when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
-| `HAYT_METAL_BUF_HEAP_MB=<32..256>` | Size of each shared Metal buffer heap in MiB (default 256; 64 in the `16gb` set). Smaller heaps empty and return to macOS sooner when pager steps or idle staging chunks are released |
+| `HAYT_METAL_BUF_HEAP_MB=<32..256>` | Size of each shared Metal buffer heap in MiB (default 256; 64 in the `16gb` set). Smaller heaps empty and return to macOS sooner when idle staging chunks are released |
+| `HAYT_ARENA_STEP_MB=<1..32>` | The streamed memory (`HAYT_PAGER_ARENA`) is committed in steps of this size, a power of two, 2 unless set (32 before). Blocks of up to 2 MiB share steps page by page, a larger block has one buffer for the steps it lies in, and a step is wired only once the GPU is handed it (but with `HAYT_DIRECT_TEXTURES`, whose steps are wired from the start). The projects this comes from measured about 0.44 GB less held while driving on one 16 GB Mac; not measured here. Steps come and go more often: if driving hitches more, try 32 |
+| `HAYT_ARENA_KEEP_MB=<MB>` | Empty steps of the streamed memory kept for the next use: 128, 256 with 36 GB and more (`0`: none) |
 | `HAYT_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
 
 ---

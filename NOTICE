@@ -60,6 +60,11 @@ Adapted code
   write watch keeps its blocks open while a Metal buffer is made over them,
   adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/pager.rs: streamed memory in steps of 2 MiB, one
+  buffer for a block of more than a step, blocks of up to a step placed page
+  by page in the fullest step they fit in, and empty steps kept, adapted from
+  Silica (https://github.com/Silica01/Silica, commits 1072166 and dcd823e,
+  GPL-3.0-or-later), changed for Hayt.
 - apps/hayt/src/steady_areas.rs: places the title's scripts name now and then
   stay named in between, adapted from Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.

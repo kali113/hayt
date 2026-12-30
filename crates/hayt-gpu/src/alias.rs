@@ -849,7 +849,7 @@ impl MetalPhysicalHeap {
         Some(Self::over(crate::metal::metal()?.new_buffer(len)?, len, false))
     }
 
-    /// mac (`HAYT_METAL_ALIAS_LAZY`): as [`MetalPhysicalHeap::new`], but
+    /// mac (`HAYT_METAL_ALIAS_LAZY`, and the pieces of `crate::pager`): as [`MetalPhysicalHeap::new`], but
     /// the buffer is of its own and not resident until something hands a
     /// view of it to GPU work (`crate::metal::memory::section_lazy`): a
     /// page of it the title never writes is never wired, so it does not

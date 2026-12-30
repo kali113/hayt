@@ -960,6 +960,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_WATCH_RECHECK", category: SettingCategory::EngineBaseline, default_value: "360", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MIPS_ON_CARD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PAGER_ARENA", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_ARENA_STEP_MB", category: SettingCategory::EngineBaseline, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RESIDENCY_KEEP", category: SettingCategory::EngineBaseline, default_value: "250", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_ALIAS_SHARE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_ALIAS_LAZY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1199,6 +1200,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_PRO_LOOK_FOG", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_ARENA_KEEP_MB", category: SettingCategory::HardwarePolicy, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LEAN_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SPILL_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SKIP_LAUNCHER_BUILD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -2404,6 +2406,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_SPILL_SHADERS", "1", ValueSource::HardwarePolicy("ram-16gb-lean-shaders"));
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
+        set(&mut entries, "HAYT_ARENA_KEEP_MB", "256", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1024", ValueSource::HardwarePolicy("ram-48gb+"));
@@ -2411,6 +2414,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
     } else if h.ram_gb >= 36 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-36gb+"));
+        set(&mut entries, "HAYT_ARENA_KEEP_MB", "256", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
@@ -3361,6 +3365,9 @@ mod tests {
                             if (17..36).contains(&ram_gb) { "2048" } else { "0" }
                         );
                         assert_eq!(resolved.get("HAYT_RT_ROOM"), if ram_gb >= 24 { "1" } else { "0" });
+                        // Invariant 7b: streamed memory in 2 MiB steps everywhere; 36+ GB keeps more of them empty
+                        assert_eq!(resolved.get("HAYT_ARENA_STEP_MB"), "2");
+                        assert_eq!(resolved.get("HAYT_ARENA_KEEP_MB"), if ram_gb >= 36 { "256" } else { "128" });
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
                         // Invariant 9: ARM64 audio pacing is always active
