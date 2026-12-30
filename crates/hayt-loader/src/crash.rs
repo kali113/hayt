@@ -314,8 +314,8 @@ fn windows_version() -> String {
 
 /// The title's breakpoints a thread goes on behind
 /// (`HAYT_STEP_OVER=<hex offset>[,<hex offset>...]`, offsets into a title
-/// image; off unless set), with how often each was met. The word `pool` in
-/// the list is [`STEP_OVER_POOLS`].
+/// image) and those of [`KNOWN_TRAPS`], with how often each was met. The
+/// word `pool` in the list is [`STEP_OVER_POOLS`].
 ///
 /// The title asserts with `int3`, which ends it without a debugger. Some of
 /// those traps sit on a function's own way out: the allocate of a
@@ -336,6 +336,34 @@ static STEP_OVER: std::sync::OnceLock<Vec<(usize, std::sync::atomic::AtomicU64)>
 static STEP_OVER_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How often [`STEP_OVER_POOLS`] stepped over a trap.
 static POOL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stepped over without being asked, where the bytes match: the overflow
+/// trap of the title's append into a fixed 96 KB double-buffered packet
+/// channel (`int3 ; jmp` back to the append's own "no room" return, so the
+/// packet is dropped). The title's loading-screen loop waits only 100 ms for
+/// the channel to be drained, then writes anyway; with the title's code
+/// translated on ARM64 the drain fell behind about 15 s into the start and
+/// the trap ended the title.
+const KNOWN_TRAPS: &[(usize, [u8; 3])] = &[(0x4DC_BC9D, [0xCC, 0xEB, 0xEA])];
+
+/// Whether the `int3` at `offset` of an image may be stepped over, with
+/// `code` what stands there: one of [`KNOWN_TRAPS`] only where its bytes are
+/// the ones it was written for, any other offset because it was asked for.
+fn may_step(offset: usize, code: [u8; 3]) -> bool {
+    KNOWN_TRAPS.iter().find(|(at, _)| *at == offset).is_none_or(|(_, bytes)| *bytes == code)
+}
+
+/// The places to step over: those asked for (hex offsets, comma-separated),
+/// then [`KNOWN_TRAPS`].
+fn step_over_list(asked: &str) -> Vec<usize> {
+    let mut list: Vec<usize> = asked
+        .split(',')
+        .filter_map(|o| usize::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok())
+        .filter(|&o| o != 0)
+        .collect();
+    list.extend(KNOWN_TRAPS.iter().map(|(offset, _)| *offset));
+    list
+}
 
 /// Whether the bytes behind an `int3` are `xor r, r` of one register with
 /// itself (`31 /r` or `33 /r` with both fields the same, under any REX
@@ -398,6 +426,8 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
         at.checked_sub(*offset)
             .is_some_and(|base| base != 0 && IMAGE_BASES.iter().any(|b| b.load(Relaxed) == base))
     });
+    // SAFETY: three bytes of a mapped image's code, where the thread just ran.
+    let named = named.filter(|(offset, _)| may_step(*offset, unsafe { (at as *const [u8; 3]).read() }));
     let (offset, n) = if let Some((offset, count)) = named {
         (*offset, count.fetch_add(1, Relaxed) + 1)
     } else {
@@ -430,7 +460,7 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
         tracing::warn!(
             offset = format_args!("{offset:#x}"),
             n,
-            "stepped over the title's breakpoint (HAYT_STEP_OVER): the code behind the trap goes on"
+            "stepped over the title's breakpoint: the code behind the trap goes on"
         );
     }
     true
@@ -446,10 +476,8 @@ pub fn report_crashes() {
         {
             STEP_OVER_POOLS.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        asked
-            .split(',')
-            .filter_map(|o| usize::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok())
-            .filter(|&o| o != 0)
+        step_over_list(&asked)
+            .into_iter()
             .map(|o| (o, std::sync::atomic::AtomicU64::new(0)))
             .collect()
     });
@@ -950,7 +978,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { crate::empty_reads::answer(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
-    // A trap of the title's that `HAYT_STEP_OVER` lets it go on behind.
+    // A trap of the title's it goes on behind (`KNOWN_TRAPS`, `HAYT_STEP_OVER`).
     // SAFETY: the system passes valid exception pointers.
     if unsafe { step_over(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
@@ -1358,6 +1386,40 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_trap_is_stepped_over_only_where_its_bytes_are() {
+        let (offset, bytes) = KNOWN_TRAPS[0];
+        assert_eq!(step_over_list(""), [offset]);
+        assert_eq!(step_over_list("0x10, pool,20"), [0x10, 0x20, offset]);
+        assert!(may_step(offset, bytes));
+        assert!(!may_step(offset, [0xCC, 0x31, 0xC0]));
+        assert!(may_step(0x10, [0xCC, 0x90, 0x90]), "asked for");
+    }
+
+    /// The append's end as the title has it: the trap, then the jump back to
+    /// the return with nothing appended.
+    #[test]
+    fn the_full_packet_channel_answers_no_room() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc};
+        const SIZE: usize = 0x500_0000;
+        report_crashes();
+        let (offset, bytes) = KNOWN_TRAPS[0];
+        // SAFETY: addresses kept for the test's life, and one page of code of
+        // ours in them, called with the signature it was written for.
+        let answer = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(base, 0);
+            // `EB EA` jumps to 19 bytes before the trap: xor eax, eax; ret.
+            let back = base + offset - 19;
+            assert!(!VirtualAlloc(back as *const _, 32, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            std::ptr::copy_nonoverlapping([0x31u8, 0xC0, 0xC3].as_ptr(), back as *mut u8, 3);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + offset) as *mut u8, 3);
+            note_image(base, SIZE);
+            std::mem::transmute::<usize, extern "system" fn() -> u32>(base + offset)()
+        };
+        assert_eq!(answer, 0);
+    }
 
     #[test]
     fn skip_lists_take_hex_rvas() {

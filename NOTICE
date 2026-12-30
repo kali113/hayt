@@ -133,6 +133,9 @@ command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
 Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.
+- crates/hayt-loader/src/crash.rs: stepping over the trap of the title's full
+  packet channel, adapted from the same fork (commit d8f5418 by MarvinCdr,
+  GPL-3.0-or-later), changed for Hayt: on every runtime, where the bytes match.
 - crates/hayt-gpu/src/metal/wire_overlay.rs, its use in stream.rs, queue.rs and
   list/metal.rs, and bridge/metal/wire-overlay.h: overhead wires whose shift is
   settled at submission, and their smooth offsets, HDR knee and soft edges,
