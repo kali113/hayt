@@ -1027,6 +1027,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_RAY_OWN_LANES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_WATER_XOR", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CULL_AREA_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_CAMERA_TURN", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SMALL_ATOMICS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WAIT_EVENTS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TEXTURE_RECORDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -3387,5 +3388,21 @@ mod tests {
         assert_eq!(resolved.warning_count(), 0);
         assert!(!resolved.has_conflicts());
         assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
+    }
+
+    #[test]
+    fn camera_turn_defaults_on_and_overrides_cleanly() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_CAMERA_TURN"), "1");
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_CAMERA_TURN".to_owned(), "0".to_owned());
+        let off = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(off.get("HAYT_CAMERA_TURN"), "0");
+        assert_eq!(off.warning_count(), 0);
+        assert!(!off.has_conflicts());
+        assert_eq!(off.shader_option_bitmask(), base.shader_option_bitmask());
     }
 }

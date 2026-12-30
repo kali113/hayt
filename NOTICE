@@ -24,6 +24,10 @@ Adapted code
   adapted from munder6's WinMac contribution
   (https://github.com/sahib453/WinMac/pull/457, GPL-3.0-or-later), changed
   for Hayt's Metal 4 queues, handoff gate, and surface lifecycle.
+- apps/hayt/src/camera_turn.rs: keeping full camera turn in motion vectors
+  during fast camera pans, adapted from kali113's `ab/camera-turn` branch
+  and WinMac PR #752 (GPL-3.0-or-later), adding the `HAYT_CAMERA_TURN`
+  switch and config registration.
 - crates/hayt-shader/src/emit/bitcode.rs and the direct AIR lowering: keeping
   float operations beside an infinity or NaN constant out of fast math,
   adapted from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later),
