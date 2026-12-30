@@ -480,6 +480,8 @@ int main(void)
 {
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
+        // The car passes (fg-car.h) compile on any Metal 3 GPU, so they are checked where the step itself cannot run.
+        if (device) assert(fg_car_compile(device));
         if (!device || ![device supportsFamily:MTLGPUFamilyMetal4]) { puts("fg-settle: no Metal 4, the step not run"); return 0; }
         residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
         mtl4_fence = [device newFence]; mtl4_rfence = [device newFence];
