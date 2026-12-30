@@ -946,6 +946,10 @@ pub fn run(
     // SAFETY: mapped title image, stays mapped; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::mixer_math::install(image.base(), image.info().size_of_image as usize) };
+    // A path search's table emptied by its entries (`HAYT_PATH_TABLE`).
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::path_table::install(image.base(), image.info().size_of_image as usize) };
     // Always-on queue-turn backoff for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

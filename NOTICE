@@ -217,6 +217,9 @@ fork are GPL-3.0-or-later. See LICENSE.
   https://github.com/MarvinCdr/WinMac_M1_M2 (mixer_direct.rs), which has it
   from Silvex (https://github.com/zidhuship/silvex, Copyright (C) 2026
   Sidharth S and the WinMac contributors), all GPL-3.0-or-later.
+- crates/hayt-loader/src/path_table.rs: a path search's table emptied by its
+  entries, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  ea2450d4 by mattvicemusic, GPL-3.0-or-later), changed for Hayt's loader.
 
 Included third-party material
 -----------------------------

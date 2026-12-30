@@ -31,6 +31,7 @@ mod crash;
 pub mod descriptor_sites;
 mod four;
 pub mod mixer_math;
+pub mod path_table;
 mod title_function;
 #[cfg(windows)]
 mod after;
