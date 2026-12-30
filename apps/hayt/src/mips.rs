@@ -499,9 +499,11 @@ enum Warn {
     PoolOwed,
     /// A texture in the GPU's order put back for a reader of the title's.
     BackToTitle,
+    /// A texture with description flag 0x40 released with its memory field set.
+    ReleaseOfFlagged,
 }
 
-static WARNED: [AtomicBool; 13] = [const { AtomicBool::new(false) }; 13];
+static WARNED: [AtomicBool; 14] = [const { AtomicBool::new(false) }; 14];
 
 fn guards() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(hayt_loader::first_level::wanted);
@@ -1840,7 +1842,9 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// In place of `tex_release(texture)` for every texture: its
 /// resource object and owned memory given up now, the title's lines; and
 /// the layer told that the memory field no longer names a loaded handle
-/// (+0x18 is left as the title leaves it).
+/// (+0x18 is left as the title leaves it). Of one with description flag 0x40
+/// and memory (a script's picture given back) the title stops at a
+/// breakpoint, whose way on releases it as any other: that way is taken.
 extern "system" fn release(texture: u64) -> u64 {
     let t = at();
     let c = &t.m.calls;
@@ -1850,7 +1854,9 @@ extern "system" fn release(texture: u64) -> u64 {
     unsafe {
         let memory = get::<u64>(tex + 0x18);
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            warn(Warn::ReleaseOfFlagged, || {
+                format!("texture {tex:#x} with description flag 0x40 and memory {memory:#x} is released as any other")
+            });
         }
         // The parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
