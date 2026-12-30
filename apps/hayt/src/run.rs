@@ -957,6 +957,9 @@ pub fn run(
     // Always-on slower fade of streamed near geometry and props for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::fade_in::install(image.base(), image.info().size_of_image as usize) };
+    // Always-on longer change from flat trees to models for this A/B branch.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::tree_fade::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,

@@ -42,6 +42,7 @@ mod shader;
 mod pager;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
+mod tree_fade;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

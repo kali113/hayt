@@ -37,6 +37,9 @@ Adapted code
   over 15 frames, adapted from Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), which credits
   LarpSandwich Native by MochaMishu (GPL-3.0-or-later), changed for Hayt.
+- apps/hayt/src/tree_fade.rs: a tree's change from its flat picture to its model
+  over 10 metres, adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-input/src/gameinput_look.rs (and its use in gameinput.rs and
   gameinput_play.rs): the title's measured stick curves on foot, with a weapon
   up and on the map, the way back through them from the mouse, and the mouse
