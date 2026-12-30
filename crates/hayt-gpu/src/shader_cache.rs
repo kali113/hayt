@@ -909,6 +909,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.fenced_counts {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fenced counts 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -1087,6 +1095,8 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         uniform_first: crate::mac_switches::uniform_first(),
         halves_order: false,
+        // Per program ([`host_shader_with_path`]).
+        fenced_counts: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
@@ -1271,6 +1281,8 @@ pub(crate) fn host_shader_with_path(
     // The order switches, per program when they list hashes (mac).
     options.lds_order = crate::mac_switches::lds_order_for(container);
     options.halves_order = crate::mac_switches::halves_order_for(container);
+    // The counts of the far trees' groups, always in their programs (mac).
+    options.fenced_counts = hayt_shader::emit::counts_far_trees(&hash16);
     // The depth pyramid build's taps as minimum gathers (`HAYT_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     if options.min_gather_samples {
@@ -1959,6 +1971,7 @@ mod tests {
             hayt_shader::emit::Options { texture_width_waterfall: true, ..off },
             hayt_shader::emit::Options { join_reads: 2, ..off },
             hayt_shader::emit::Options { light_descalar: true, ..off },
+            hayt_shader::emit::Options { fenced_counts: true, ..off },
             hayt_shader::emit::Options { guard_chains: true, ..off },
             hayt_shader::emit::Options { number_chains: true, ..off },
             hayt_shader::emit::Options { root_powers: true, ..off },

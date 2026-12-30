@@ -1126,6 +1126,11 @@ pub struct Options {
     /// in programs whose lanes only load back their own stores.
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
+    /// In a console wave the host runs as halves, the halves also meet before
+    /// one lane alone writes group memory, and every such meeting fences
+    /// buffers: for the programs that count in buffers and then close a batch
+    /// ([`counts_far_trees`]). The shader cache keys on it. Mac.
+    pub fenced_counts: bool,
     /// The clean-up passes run over each translated module before it is
     /// written ([`clean`]: a set of its bits; 0, the default: none, the
     /// module as lowering made it). Every pass is exact: the program
@@ -1658,6 +1663,25 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// Whether the program whose container has the BLAKE3 `hash` (its first 16 hex
+/// digits) is one of the six that pick the groups of far trees to draw
+/// ([`Options::fenced_counts`]). Every thread of a group adds what it kept to
+/// counts in buffers, then one thread takes 1 off the batch's count, and the
+/// group that took the last one reads the counts and writes the draws. Where
+/// this comes from each was read for it: no lane alone adds anything between
+/// the meeting and that thread's write.
+pub fn counts_far_trees(hash: &str) -> bool {
+    const PROGRAMS: [&str; 6] = [
+        "1c4b3c0547e3e6fa",
+        "651c3e09492461e5",
+        "038bdace6570bb21",
+        "508bd37c5156bbe2",
+        "a80875c42562d595",
+        "67988243e32ad516",
+    ];
+    PROGRAMS.contains(&hash)
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -2064,6 +2088,7 @@ fn emit_form_with_fused(
             uniform_strict: options.halves_uniform_strict,
             uniform_first: options.uniform_first,
             halves_order: options.halves_order,
+            fenced_counts: options.fenced_counts,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,

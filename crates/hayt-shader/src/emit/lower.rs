@@ -205,6 +205,11 @@ pub(crate) struct Lowered {
     /// Group barriers written, of every kind.
     #[cfg(test)]
     pub barriers: usize,
+    /// The written barriers, buffer atomics and raw buffer loads, block by block: the block,
+    /// the function's name, and its first argument where that is a constant (a barrier's
+    /// mode).
+    #[cfg(test)]
+    pub order: Vec<(usize, String, Option<i64>)>,
     /// Exchanges across the halves (`exchange`), and those of them that
     /// hand over lane values.
     #[cfg(test)]
@@ -1133,6 +1138,13 @@ impl<'a> Lower<'a> {
                 // memory alone the halves meet, and a load can still miss the other's store.)
                 split_fenced = true;
             }
+            // Mac: the halves also meet before some lanes go on alone, and every such
+            // meeting fences buffers. (No halves, no meeting: a host wave runs the group
+            // as the console does.)
+            if x.mac.fenced_counts && !split_barriers.is_empty() {
+                split_barriers.extend(barriers::before_lone_writes(p, x.st));
+                split_fenced = true;
+            }
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -1825,6 +1837,8 @@ impl<'a> Lower<'a> {
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
             barriers: self.s.m.written_calls("dx.op.barrier"),
+            #[cfg(test)]
+            order: self.s.m.written_order(&["dx.op.barrier", "dx.op.atomicBinOp.i32", "dx.op.rawBufferLoad.f32"], 1),
             #[cfg(test)]
             exchanges: self.exchange.made,
             #[cfg(test)]

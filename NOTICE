@@ -154,6 +154,13 @@ Adapted code
   those too, adapted from ZverDVD by Animacustoms
   (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/lower/barriers.rs (`before_lone_writes`) and the
+  six programs it is for: the halves of a group meet before one thread closes
+  a batch of far trees, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has the fault, the fence and the list from
+  larp-macos (https://git.gtahub.st/baghdady92usa/larp-macos, commit
+  50e7f89c, GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the

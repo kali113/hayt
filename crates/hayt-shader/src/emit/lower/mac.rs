@@ -270,6 +270,9 @@ pub(crate) struct Mac {
     /// every lane of the group runs together ([`super::uav_order`],
     /// `emit::Options::halves_order`).
     pub halves_order: bool,
+    /// The halves meet before a lone lane writes group memory, and their
+    /// meetings fence buffers (`emit::Options::fenced_counts`).
+    pub fenced_counts: bool,
     /// Exact shortcuts in the float lowering where an operand is known: a
     /// minimum or maximum without the signed-zero fix-up (and the flush)
     /// that cannot change it, a legacy multiply without the zero tests

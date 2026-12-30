@@ -955,6 +955,21 @@ impl Module {
         blocks
     }
 
+    /// Mac: the written calls of functions named in `names`, block by block:
+    /// the block, the name, and argument `arg` where it is an integer constant.
+    #[cfg(test)]
+    pub fn written_order(&self, names: &[&str], arg: usize) -> Vec<(usize, String, Option<i64>)> {
+        let plan = self.plan();
+        let written = plan.layout.iter().flat_map(|&b| self.blocks[b].body.iter().map(move |&i| (b, i))).filter(|(_, i)| plan.live[*i as usize]);
+        written
+            .filter_map(|(b, i)| {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+                let name = &self.funcs[*f as usize].name;
+                names.contains(&name.as_str()).then(|| (b, name.clone(), args.get(arg).and_then(|&a| self.int_value(a))))
+            })
+            .collect()
+    }
+
     /// Calls of functions named `name` that [`Module::write`] writes in a
     /// block reached only through one arm of a runtime branch.
     #[cfg(test)]
