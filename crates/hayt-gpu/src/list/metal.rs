@@ -2790,12 +2790,22 @@ impl Recording {
         LOGGED.call_once(|| tracing::info!(size, "Metal initialized probe ray directions before evaluation"));
     }
 
+    /// Before the title's indirect resolve: its last light without the contact shadows.
+    fn contact_restore(&mut self) {
+        if crate::contact_shadows::on()
+            && crate::pipeline::ambient_role(self.pipeline as This) & crate::ambient::RESOLVES != 0
+        {
+            crate::contact_shadows::restore(&mut self.current.stream, &mut self.current.keep);
+        }
+    }
+
     /// Runs `HAYT_AMBIENT=estimate` passes on Metal right after matching
     /// compute dispatches (matching `draw::State::ambient`).
     fn ambient(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use hayt_shader::native::ResourceType;
-        if !crate::ambient_estimate::on() {
+        let contact = crate::contact_shadows::on();
+        if !crate::ambient_estimate::on() && !contact {
             return;
         }
         let role = crate::pipeline::ambient_role(self.pipeline as This);
@@ -2821,6 +2831,17 @@ impl Recording {
             };
             (texture != 0).then_some(texture as This)
         };
+        // With rays on the estimate's stand-ins are off; the contact shadows follow the title's own resolve.
+        if !crate::ambient_estimate::on() {
+            if role & crate::ambient::RESOLVES != 0
+                && let Some(light) = image(ResourceType::Uav, crate::ambient::LIGHT)
+                && let Some(depth) = image(ResourceType::Srv, crate::ambient::DEPTH)
+            {
+                let held = crate::contact_shadows::shade(&mut self.current.stream, &mut self.current.keep, light, depth);
+                self.current.structures.extend(held);
+            }
+            return;
+        }
         let s = &mut self.current.stream;
         let k = &mut self.current.keep;
         if role & crate::ambient_estimate::KEEPS != 0 {
@@ -3804,6 +3825,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.note_hair_rows(p);
         r.flush_pending_clears("dispatch_with");
         r.end_pass();
+        r.contact_restore();
         r.thread_counts = threads;
         r.pending_twin_uses.clear();
         let heaps = r.heap_handles();
@@ -5218,6 +5240,7 @@ impl Recording {
             self.note_hair_rows(p);
             self.flush_pending_clears("indirect");
             self.end_pass();
+            self.contact_restore();
             // Group counts come from the records: user data reads 0, every lane.
             self.thread_counts = [0; 3];
             self.pending_twin_uses.clear();

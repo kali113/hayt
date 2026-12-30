@@ -187,6 +187,11 @@ Adapted code
   GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
+- crates/hayt-gpu/src/contact_shadows.rs and bridge/metal/contact-source.h:
+  ray-traced contact shadows, a Metal rewrite of the standalone ray-traced
+  ambient occlusion of Tequila (https://github.com/recompdev/tequila,
+  GPL-3.0-or-later), with its places in the title; Tequila has them from
+  larp-more-better (GPL-3.0-or-later). Changed for Hayt.
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
   title's own crashes, changed for Hayt. The load workers' phase, the early
   constants upload and the entity scan's bounds are adapted from clancy by

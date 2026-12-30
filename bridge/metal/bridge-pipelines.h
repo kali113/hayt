@@ -1887,6 +1887,37 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 #include "ambient-source.h"
 
 #include "ambient-smooth.h"
+#include "contact-source.h"
+
+// K_AMBIENT passes 8 and 9: ray-traced contact shadows and the light put back (contact-source.h).
+static id<MTLBuffer> contact_kept; // one word a texel of the light image, as it was before the shadows
+
+static id<MTLComputePipelineState> contact_pipeline(u64 pass)
+{
+    static id<MTLComputePipelineState> made[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CONTACT_SOURCE] options:nil error:&e];
+        if (!l) fprintf(stderr, "hayt_metal: contact shadows library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        static NSString *names[2] = {@"contact_shade", @"contact_restore"};
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!made[i]) fprintf(stderr, "hayt_metal: %s failed: %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return made[pass - 8];
+}
+
+// The buffer of the kept light, large enough for `light`.
+static void contact_keep_room(id<MTLTexture> light)
+{
+    NSUInteger bytes = light.width * light.height * 4;
+    if (contact_kept && contact_kept.length >= bytes) return;
+    contact_kept = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (contact_kept) make_resident(contact_kept);
+}
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
@@ -1969,7 +2000,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 fprintf(stderr, "hayt_metal: ambient depth cache unavailable, using original pipelines\n");
         }
     });
-    return pass < 8 ? made[pass] : nil;
+    return pass < 8 ? made[pass] : pass < 10 ? contact_pipeline(pass) : nil;
 }
 
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)

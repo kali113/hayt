@@ -30,6 +30,9 @@ pub mod anti_lag;
 mod ambient;
 #[cfg(windows)]
 mod ambient_estimate;
+// Ray-traced contact shadows (`HAYT_CONTACT_SHADOWS`).
+#[cfg(windows)]
+pub mod contact_shadows;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ambient_estimate_set;
