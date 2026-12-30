@@ -734,12 +734,11 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
-    // SAFETY: the title's settings block, writable on the applying thread.
-    unsafe { hayt_hle::settings::applying(settings as *mut u8) };
     // SAFETY: original function with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    // SAFETY: the title's manager and its writable settings block, on the applying thread.
+    unsafe { hayt_hle::settings::applied(manager, settings as *mut u8, || original(manager, settings, flag)) }
 }
 
 extern "system" fn settings_asked(manager: usize) -> u64 {
@@ -752,8 +751,8 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
 }
 
 /// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
-/// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
-/// and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
+/// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`),
+/// the HDR sliders (`HAYT_HDR_SLIDERS`) and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
 pub fn title_settings(base: usize) {
     let Some(m) = hayt_game::hooks::hooks().settings.as_ref() else {
         return;
@@ -764,6 +763,7 @@ pub fn title_settings(base: usize) {
     ];
     if group_matches(base, &group) && place_group(base, &group) {
         hayt_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        hayt_hle::settings::hook_hdr_sliders(base + m.hdr_listener, base + m.hdr_paper_white);
         tracing::debug!("hook: title frame settings manager detoured (motion blur)");
     }
 }
