@@ -15,8 +15,10 @@
 //! - Menus: a page that moved to another screen ([`menus`]).
 //! - Saves: as long a wait for a save's memory as on the console, at every
 //!   frame rate ([`saves`]).
+//! - Sound: the sound lock given back where there is no sound device
+//!   ([`sound`]).
 //!
-//! Each compares every byte it relies on before it writes any, is placed or
+//! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
 //! `HAYT_TITLE_GUARDS=0` leaves all of them out.
 
@@ -26,6 +28,7 @@ mod menus;
 mod objects;
 mod records;
 mod saves;
+mod sound;
 #[cfg(all(test, windows))]
 mod testing;
 mod vehicles;
@@ -35,6 +38,18 @@ mod vehicles;
 struct Site {
     at: usize,
     bytes: &'static [u8],
+}
+
+/// Code of the title known by its FNV-1a alone: where it is, and how long.
+#[derive(Clone, Copy)]
+struct Known {
+    at: usize,
+    len: usize,
+    fnv: u64,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
 /// Where the title is mapped.
@@ -67,6 +82,21 @@ impl Title {
         }
         Ok(())
     }
+
+    /// [`Title::compare`] for code known by its hash.
+    ///
+    /// # Safety
+    /// As [`Title::compare`].
+    unsafe fn compare_known(self, known: &[Known]) -> Result<(), String> {
+        for k in known {
+            let at = self.address(k.at, k.len)?;
+            // SAFETY: inside the mapped image, by the check above.
+            if fnv1a(unsafe { std::slice::from_raw_parts(at as *const u8, k.len) }) != k.fnv {
+                return Err(format!("title+{:#x} is not the code this was written for", k.at));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether a count is one to say in the log: 1, 2, 4, 8, ...
@@ -90,7 +120,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 10] = [
+    let guards: [(&str, Place); 11] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -101,6 +131,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("vehicle positions", vehicles::place),
         ("menu pages", menus::place),
         ("save's wait", saves::place),
+        ("sound lock", sound::place),
     ];
     let count = guards.len();
     let mut placed = 0;
@@ -147,5 +178,14 @@ mod tests {
         assert!(compare(1, &[2, 3, 5]).unwrap_err().contains("not the code"));
         assert!(compare(2, &[3, 4, 5]).unwrap_err().contains("past the image"));
         assert!(compare(usize::MAX, &[1, 2]).unwrap_err().contains("past the image"));
+        // By its hash (FNV-1a's own test value for "a", and for nothing).
+        assert_eq!((fnv1a(b""), fnv1a(b"a")), (0xCBF2_9CE4_8422_2325, 0xAF63_DC4C_8601_EC8C));
+        let known = |at, len, fnv| {
+            // SAFETY: the array above.
+            unsafe { title.compare_known(&[Known { at, len, fnv }]) }
+        };
+        assert!(known(1, 2, fnv1a(&[2, 3])).is_ok());
+        assert!(known(1, 2, fnv1a(&[2, 4])).unwrap_err().contains("not the code"));
+        assert!(known(3, 2, fnv1a(&[4, 5])).unwrap_err().contains("past the image"));
     }
 }

@@ -171,6 +171,11 @@ Adapted code
   (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
   GPL-3.0-or-later), which has it from larp (commit c469b9a1,
   GPL-3.0-or-later); changed for Hayt.
+- crates/hayt-game/src/title_guards/sound.rs: the sound lock given back where
+  there is no sound device, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), which has it from larp (commit 18229595,
+  GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
