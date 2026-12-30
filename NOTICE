@@ -230,6 +230,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   e16ccbea by Petre, which names earlier GPL-3.0-or-later projects as its
   source; GPL-3.0-or-later), rewritten for Hayt so that the same sums run in
   NEON.
+- .cargo/config.toml, tools/macos/arm64ec-cc.sh and
+  crates/hayt-audio/src/dsp/convolve.rs: the ARM64EC build made for the M1 and
+  later, and its reverb in NEON, adapted from Silica
+  (https://github.com/Silica01/Silica, commit 8aac4bd, GPL-3.0-or-later),
+  changed for Hayt.
 
 Included third-party material
 -----------------------------
