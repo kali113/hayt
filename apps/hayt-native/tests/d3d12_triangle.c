@@ -15,7 +15,7 @@
  * Compiled with:
  *   x86_64-w64-mingw32-dlltool -d d3d12_xs.def -l libd3d12_xs.a
  *   x86_64-w64-mingw32-gcc -O2 -nostdlib -e _start -Wl,--subsystem,console \
- *       d3d12_triangle.c -L. -ld3d12_xs -lkernel32 -o d3d12_triangle.exe
+ *       d3d12_triangle.c -L. -ld3d12_xs -luser32 -lkernel32 -o d3d12_triangle.exe
  */
 
 #include <stdint.h>
@@ -69,6 +69,22 @@ __declspec(dllimport) int VirtualFree(void *addr, uint64_t size, UINT type);
 __declspec(dllimport) int VirtualProtect(const void *addr, uint64_t size, UINT new_prot, UINT *old_prot);
 __declspec(dllimport) uint64_t GetCurrentProcessId(void);
 __declspec(dllimport) void ExitProcess(UINT code);
+
+/* From user32 and kernel32: the window the frames are shown in. */
+typedef struct {
+    UINT cb_size, style;
+    void *wnd_proc;
+    int cls_extra, wnd_extra;
+    void *instance, *icon, *cursor, *background;
+    const char *menu_name, *class_name;
+    void *icon_sm;
+} WndClass;
+__declspec(dllimport) uint16_t RegisterClassExA(const WndClass *wc);
+__declspec(dllimport) HANDLE CreateWindowExA(UINT ex, const char *cls, const char *name, UINT style,
+    int x, int y, int w, int h, HANDLE parent, HANDLE menu, HANDLE instance, void *param);
+__declspec(dllimport) int64_t DefWindowProcA(HANDLE hwnd, UINT msg, uint64_t wp, int64_t lp);
+__declspec(dllimport) void Sleep(UINT ms);
+typedef HRESULT (*PresentFn)(void *this_ptr, UINT planes, const void *plane, const void *params);
 
 static inline void *vtbl_fn(void *obj, UINT slot) {
     void **vtbl = *(void ***)obj;
@@ -542,6 +558,30 @@ void _start(void) {
         }
         if (outside_ok != outside_total) {
             ExitProcess(60 + frame);
+        }
+    }
+    /* 14. A window, and the render target shown in it for a few seconds (PresentX, queue slot 30). */
+    {
+        WndClass wc = {0};
+        wc.cb_size = sizeof(wc);
+        wc.wnd_proc = (void *)DefWindowProcA;
+        wc.class_name = "hayt-test";
+        if (!RegisterClassExA(&wc)) {
+            ExitProcess(80);
+        }
+        HANDLE hwnd = CreateWindowExA(0, "hayt-test", "test", 0x10CF0000u /* overlapped, visible */,
+                                      0, 0, 640, 640, 0, 0, 0, 0);
+        if (!hwnd) {
+            ExitProcess(81);
+        }
+        void *resources[1] = { rt };
+        struct { uint64_t token; uint32_t count; uint32_t pad; void **resources; } plane = { 1, 1, 0, resources };
+        for (UINT i = 0; i < 600; i++) {
+            plane.token = i + 1;
+            if (((PresentFn)vtbl_fn(queue, 30))(queue, 1, &plane, 0) != 0) {
+                ExitProcess(82);
+            }
+            Sleep(16);
         }
     }
     CloseHandle(ev);

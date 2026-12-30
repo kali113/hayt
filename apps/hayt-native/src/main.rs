@@ -47,6 +47,8 @@ mod win32_core_ext;
 #[cfg(target_os = "macos")]
 mod win32_window;
 #[cfg(target_os = "macos")]
+mod window;
+#[cfg(target_os = "macos")]
 mod ws2_32;
 #[cfg(target_os = "macos")]
 mod xmem;
@@ -188,14 +190,41 @@ fn main() -> Result<()> {
             work_dir,
             log: _,
             quiet,
-        } => cmd_run(
-            &pe,
-            export.as_deref(),
-            &arg,
-            dll_dir.as_deref(),
-            work_dir.as_deref(),
-            quiet,
-        ),
+        } => {
+            let run = move || {
+                cmd_run(
+                    &pe,
+                    export.as_deref(),
+                    &arg,
+                    dll_dir.as_deref(),
+                    work_dir.as_deref(),
+                    quiet,
+                )
+            };
+            // AppKit needs the main thread, so the title runs on its own.
+            #[cfg(target_os = "macos")]
+            {
+                window::app_init();
+                std::thread::Builder::new()
+                    .name("title".to_owned())
+                    .stack_size(16 << 20)
+                    .spawn(move || {
+                        let code = match run() {
+                            Ok(()) => 0,
+                            Err(e) => {
+                                eprintln!("Error: {e:?}");
+                                1
+                            }
+                        };
+                        std::process::exit(code);
+                    })
+                    .context("starting the title's thread")?;
+                window::run();
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            run()
+        }
         Cmd::ProofB => cmd_proof_b(),
         Cmd::ProofBDraw { out } => cmd_proof_b_draw(&out),
         Cmd::ProofB2 => cmd_proof_b2(),

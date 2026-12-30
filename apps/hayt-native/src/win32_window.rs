@@ -53,7 +53,11 @@ struct WinMsg {
 struct WindowState {
     wnd_proc: u64,
     visible: bool,
+    width: i32,
+    height: i32,
 }
+
+const WS_VISIBLE: u32 = 0x1000_0000;
 
 static NEXT_ATOM: AtomicU64 = AtomicU64::new(0xc001);
 static NEXT_HWND: AtomicU64 = AtomicU64::new(0x0010_0000);
@@ -71,6 +75,20 @@ fn windows() -> &'static Mutex<HashMap<u64, WindowState>> {
 fn msg_queue() -> &'static Mutex<VecDeque<WinMsg>> {
     static Q: OnceLock<Mutex<VecDeque<WinMsg>>> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Puts `hwnd` on screen and tells the host's window queries about it.
+fn show_native(hwnd: u64) {
+    let found = windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hwnd)
+        .map(|s| (s.width, s.height, s.visible));
+    // Not under the lock: opening waits for the main thread.
+    if let Some((width, height, visible)) = found {
+        crate::window::open(width, height, visible);
+        hayt_platform::win32::set_native_window(hwnd, width, height, visible);
+    }
 }
 
 unsafe fn read_cstr(p: *const c_char) -> String {
@@ -103,11 +121,11 @@ extern "C" fn usr_create_window_ex_a(
     _ex_style: u32,
     class_name: *const c_char,
     _window_name: *const c_char,
-    _style: u32,
+    style: u32,
     _x: i32,
     _y: i32,
-    _w: i32,
-    _h: i32,
+    w: i32,
+    h: i32,
     _parent: u64,
     _menu: u64,
     _instance: u64,
@@ -124,7 +142,14 @@ extern "C" fn usr_create_window_ex_a(
     windows()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(hwnd, WindowState { wnd_proc, visible: false });
+        .insert(hwnd, WindowState {
+            wnd_proc,
+            visible: style & WS_VISIBLE != 0,
+            // `CW_USEDEFAULT` is negative.
+            width: if w > 0 { w } else { 1280 },
+            height: if h > 0 { h } else { 720 },
+        });
+    show_native(hwnd);
     msg_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back(WinMsg {
         hwnd,
         message: WM_CREATE,
@@ -141,6 +166,7 @@ extern "C" fn usr_show_window(hwnd: u64, cmd_show: i32) -> i32 {
     let prev = st.visible;
     st.visible = cmd_show != 0;
     drop(map);
+    show_native(hwnd);
     msg_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back(WinMsg {
         hwnd,
         message: WM_SHOWWINDOW,

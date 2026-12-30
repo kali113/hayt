@@ -1407,14 +1407,52 @@ pub unsafe extern "C" fn DispatchMessageW(_msg: *const c_void) -> isize {
     0
 }
 
+/// The one window the native host has: `(hwnd, width, height, visible)`.
+static NATIVE_WINDOW: std::sync::Mutex<Option<(u64, i32, i32, bool)>> = std::sync::Mutex::new(None);
+static WINDOW_FACTORY: std::sync::OnceLock<fn(u32, u32) -> u64> = std::sync::OnceLock::new();
+
+fn native_window() -> Option<(u64, i32, i32, bool)> {
+    *NATIVE_WINDOW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tells the window queries below about the host's window.
+pub fn set_native_window(hwnd: u64, width: i32, height: i32, visible: bool) {
+    *NATIVE_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd, width, height, visible));
+}
+
+/// Sets how [`open_native_window`] makes a window.
+pub fn set_window_factory(factory: fn(u32, u32) -> u64) {
+    let _ = WINDOW_FACTORY.set(factory);
+}
+
+/// A new window for the host, `None` in a program that shows none.
+pub fn open_native_window(width: u32, height: u32) -> Option<u64> {
+    WINDOW_FACTORY.get().map(|factory| factory(width, height))
+}
+
 #[unsafe(export_name = "EnumWindows")]
-pub unsafe extern "C" fn EnumWindows(_enum_func: *const c_void, _lparam: isize) -> i32 {
-    0
+pub unsafe extern "C" fn EnumWindows(enum_func: *const c_void, lparam: isize) -> i32 {
+    if let Some((hwnd, _, _, true)) = native_window()
+        && !enum_func.is_null()
+    {
+        // SAFETY: the caller passes a `WNDENUMPROC`.
+        let visit: unsafe extern "C" fn(*mut c_void, isize) -> i32 = unsafe { core::mem::transmute(enum_func) };
+        // SAFETY: a plain call of it.
+        unsafe { visit(hwnd as *mut c_void, lparam) };
+    }
+    1
 }
 
 #[unsafe(export_name = "GetClientRect")]
-pub unsafe extern "C" fn GetClientRect(_hwnd: *mut c_void, _rect: *mut c_void) -> i32 {
-    0
+pub unsafe extern "C" fn GetClientRect(hwnd: *mut c_void, rect: *mut c_void) -> i32 {
+    match native_window() {
+        Some((h, width, height, _)) if h == hwnd as u64 && !rect.is_null() => {
+            // SAFETY: the caller passes a `RECT`.
+            unsafe { rect.cast::<[i32; 4]>().write_unaligned([0, 0, width, height]) };
+            1
+        }
+        _ => 0,
+    }
 }
 
 #[unsafe(export_name = "GetMessageW")]
@@ -1424,15 +1462,23 @@ pub unsafe extern "C" fn GetMessageW(
     _msg_filter_min: u32,
     _msg_filter_max: u32,
 ) -> i32 {
-    -1
+    // `WM_QUIT`: AppKit's loop handles the window, so a Win32 message loop ends at once.
+    0
 }
 
 #[unsafe(export_name = "GetWindowThreadProcessId")]
 pub unsafe extern "C" fn GetWindowThreadProcessId(
-    _hwnd: *mut c_void,
-    _process_id: *mut u32,
+    hwnd: *mut c_void,
+    process_id: *mut u32,
 ) -> u32 {
-    0
+    if native_window().is_none_or(|w| w.0 != hwnd as u64) {
+        return 0;
+    }
+    if !process_id.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { process_id.write(std::process::id()) };
+    }
+    1
 }
 
 #[unsafe(export_name = "InternalGetWindowText")]
@@ -1445,8 +1491,8 @@ pub unsafe extern "C" fn InternalGetWindowText(
 }
 
 #[unsafe(export_name = "IsWindowVisible")]
-pub unsafe extern "C" fn IsWindowVisible(_hwnd: *mut c_void) -> i32 {
-    0
+pub unsafe extern "C" fn IsWindowVisible(hwnd: *mut c_void) -> i32 {
+    i32::from(native_window().is_some_and(|w| w.0 == hwnd as u64 && w.3))
 }
 
 #[unsafe(export_name = "SetWindowPos")]

@@ -7439,8 +7439,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
 }
 
 #[cfg(target_os = "macos")]
-fn make_window(_width: u32, _height: u32) -> windows::core::Result<HWND> {
-    panic!("hayt_gpu::host::make_window: Win32 HWND window creation not available on macOS ARM64");
+fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    hayt_platform::win32::open_native_window(width, height)
+        .map(|hwnd| HWND(hwnd as *mut _))
+        .ok_or_else(windows::core::Error::empty)
 }
 
 fn pump() {
