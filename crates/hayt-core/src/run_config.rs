@@ -977,6 +977,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_BIND_REUSE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HEAP_ASSIST", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_MESH_PULL", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MERGE_DRAWS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_MESH_N00", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_INT_CLEARS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_DEPTH_PLANE_COPY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -2322,6 +2323,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // their pass, through a scratch ring of this many MiB.
         let ring = if h.ram_gb < 20 { "384" } else { "512" };
         set(&mut entries, "HAYT_METAL_MESH_PULL", ring, ValueSource::HardwarePolicy("apple7-8-mesh-pull"));
+        // M1 and M2 have no mesh stage in their GPU, and every mesh draw costs them a fixed time:
+        // neighbours whose order cannot show are drawn as one.
+        set(&mut entries, "HAYT_METAL_MERGE_DRAWS", "1", ValueSource::HardwarePolicy("apple7-8-merge-draws"));
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -3850,6 +3854,14 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(resolved.get("HAYT_METAL_MESH_PULL"), ring, "family {gpu_family}, {ram_gb} GB");
+        }
+    }
+
+    #[test]
+    fn mesh_draws_are_merged_on_apple7_8_alone() {
+        for (gpu_family, merged) in [(7, "1"), (8, "1"), (9, "0"), (10, "0")] {
+            let resolved = resolve(&ResolveInput { host: HostCaps { gpu_family, ..HostCaps::default() }, ..Default::default() });
+            assert_eq!(resolved.get("HAYT_METAL_MERGE_DRAWS"), merged, "family {gpu_family}");
         }
     }
 

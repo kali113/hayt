@@ -41,6 +41,7 @@ use hayt_shader::emit::root::{ParamKind, Visibility};
 use hayt_shader::native::RootType;
 
 pub(crate) mod character_graph;
+mod merge;
 pub(crate) mod plan;
 mod pull;
 
@@ -767,6 +768,10 @@ pub(crate) struct Recording {
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
     /// `HAYT_METAL_MESH_PULL`: the open pass's pulled mesh draws.
     pull: pull::PullPass,
+    /// `HAYT_METAL_MERGE_DRAWS`: the open pass's runs of mesh draws, and the stream's word where the
+    /// last draw's arguments start.
+    runs: merge::PassRuns,
+    args_word: usize,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
@@ -857,6 +862,8 @@ impl Default for Recording {
             stage_args: Vec::new(),
             pass_wires: Vec::new(),
             pull: Default::default(),
+            runs: Default::default(),
+            args_word: 0,
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
@@ -1206,7 +1213,7 @@ impl Recording {
             }
             self.current.stream.end_pass();
             self.reset_pass_state();
-            self.pull_flush();
+            self.settle_mesh_draws();
             // `HAYT_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
                 let wires = std::mem::take(&mut self.pass_wires);
@@ -1216,6 +1223,28 @@ impl Recording {
             }
         }
         self.flush_query_resolves();
+    }
+
+    /// The pass has ended: its merged runs take their draws' places (`HAYT_METAL_MERGE_DRAWS`), and
+    /// what they and its pulled draws (`HAYT_METAL_MESH_PULL`) need done first goes ahead of it, in
+    /// one change of the stream: every place noted while the pass was open is of the words as they
+    /// were recorded.
+    fn settle_mesh_draws(&mut self) {
+        let start = self.runs.start;
+        let mut ahead = self.pull_block();
+        let mut edits = self.merge_runs(&mut ahead);
+        if edits.is_empty() && ahead.is_empty() {
+            return;
+        }
+        let moved = ahead.word_len();
+        edits.insert(0, (start..start, ahead));
+        self.current.stream.edit(start, &edits);
+        // (An open pass has no other command that is written again later.)
+        for write in &mut self.live_pass_writes {
+            if write.actions_word >= start {
+                write.actions_word += moved;
+            }
+        }
     }
 
     /// Closes the current segment (its pass ended, its stream sealed) into
@@ -2496,6 +2525,7 @@ impl Recording {
             layers = Self::no_target_layers(size);
         }
         self.pull.open(&self.current.stream);
+        self.runs.begin(self.current.stream.word_len());
         self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
@@ -2779,6 +2809,7 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
+        self.args_word = s.word_len();
         for (stage, args, fixes) in &stages[..n_stages] {
             match pulled {
                 Some((_, ring, _)) if *stage == RenderStage::Mesh => {
@@ -3528,6 +3559,9 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
             if !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
+                if y == 1 && z == 1 {
+                    r.merge_draw(p, crate::mesh_run::Groups::Direct(x));
+                }
             }
         }
     });
@@ -5454,6 +5488,9 @@ impl Recording {
         emit(&mut self.current.stream);
         if geometry.is_none() {
             self.capture_wire(p, &emit);
+        }
+        if kind == 3 && counted.is_none() && max == 1 {
+            self.merge_draw(p, crate::mesh_run::Groups::Record(records_va));
         }
         true
     }

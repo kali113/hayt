@@ -237,8 +237,21 @@ pub(crate) enum Fix {
     WrapOffset { unit: usize, byte: usize },
 }
 
+impl Fix {
+    /// In a stream whose words are `words` further on, and whose argument units `units`.
+    fn moved(self, words: usize, units: usize) -> Fix {
+        match self {
+            Fix::Place { handle, offset } => Fix::Place { handle: handle + words, offset: offset + words },
+            Fix::Gpu { word } => Fix::Gpu { word: word + words },
+            Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + units, byte },
+            Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + units, byte, first, uav },
+            Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + units, byte },
+        }
+    }
+}
+
 /// One argument-buffer fixup collected while building a stage's arguments.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArgFix {
     Gpu { byte: usize, va: u64, len: u64 },
     PairIndex { byte: usize, va: u64, first: u32, uav: bool },
@@ -1043,7 +1056,7 @@ impl Stream {
         );
     }
 
-    /// Where the next command starts: a place for [`Stream::splice`].
+    /// Where the next command starts.
     pub(crate) fn word_len(&self) -> usize {
         self.words.len()
     }
@@ -1053,42 +1066,69 @@ impl Stream {
         self.barriers
     }
 
-    /// Puts `other`'s commands ahead of the command that starts at word `at`
-    /// ([`Stream::word_len`] before it was recorded): work a render pass needs
-    /// done before it, known only once its draws are. The words from `at` on move
-    /// by the length returned. Not while a barrier is held.
-    pub(crate) fn splice(&mut self, at: usize, other: &Stream) -> usize {
-        let end = self.words.len();
-        let len = other.words.len();
-        if len == 0 {
-            return 0;
+    /// Puts whole commands in the place of others: for each range of words (whole commands, in
+    /// rising order, none over another, all at or past `from`, where a command starts), the
+    /// commands of a stream; an empty range puts them ahead of the command there. What the
+    /// commands taken out named goes with them. Not while a barrier is held, and the last command
+    /// is not amended after it ([`Stream::fix_place`] and the like).
+    pub(crate) fn edit(&mut self, from: usize, edits: &[(std::ops::Range<usize>, Stream)]) {
+        debug_assert!(self.held.is_none());
+        let place = crate::mesh_run::Edits::new(edits.iter().map(|(r, s)| (r.clone(), s.words.len())).collect());
+        // What was recorded from `from` on is at the end of each list, in order.
+        let patches = self.patches.split_off(self.patches.partition_point(|p| p.0 < from));
+        let unit = patches.first().map_or(self.bytes.len(), |p| p.1);
+        let mut first = self.fixups.len();
+        while first > 0
+            && match self.fixups[first - 1].fix {
+                Fix::Place { handle: word, .. } | Fix::Gpu { word } => word >= from,
+                Fix::Bytes { unit: u, .. } | Fix::PairIndex { unit: u, .. } | Fix::WrapOffset { unit: u, .. } => u >= unit,
+            }
+        {
+            first -= 1;
         }
-        debug_assert!(at <= end && self.held.is_none());
-        self.append(other);
-        self.words[at..].rotate_right(len);
-        // What `append` moved to the end now stands at `at`; what stood from `at` on, after it.
-        let place = |word: usize| {
-            if word >= end { word - end + at } else if word >= at { word + len } else { word }
-        };
-        for patch in &mut self.patches {
-            patch.0 = place(patch.0);
-        }
-        for fixup in &mut self.fixups {
-            match &mut fixup.fix {
-                Fix::Place { handle, offset } => (*handle, *offset) = (place(*handle), place(*offset)),
-                Fix::Gpu { word } => *word = place(*word),
-                Fix::Bytes { .. } | Fix::PairIndex { .. } | Fix::WrapOffset { .. } => {}
+        let fixups = self.fixups.split_off(first);
+        let words = self.words.split_off(from);
+        let mut at = from;
+        let mut gone = std::collections::HashSet::new();
+        for (word, unit) in patches {
+            match place.word(word) {
+                Some(word) => self.patches.push((word, unit)),
+                None => {
+                    gone.insert(unit);
+                }
             }
         }
-        for wire in &mut self.wires {
-            wire.0 = place(wire.0);
+        for f in fixups {
+            let fix = match f.fix {
+                Fix::Place { handle, offset } => place.word(handle).zip(place.word(offset)).map(|(handle, offset)| Fix::Place { handle, offset }),
+                Fix::Gpu { word } => place.word(word).map(|word| Fix::Gpu { word }),
+                Fix::Bytes { unit, .. } | Fix::PairIndex { unit, .. } | Fix::WrapOffset { unit, .. } => (!gone.contains(&unit)).then_some(f.fix),
+            };
+            self.fixups.extend(fix.map(|fix| Fixup { fix, ..f }));
         }
-        // (The last command is still the one that was last: nothing after it may be amended
-        // through `last_op`.)
-        self.last_op = self.words.len();
-        self.last_kept = self.bytes.len();
-        self.last_barrier = false;
-        len
+        self.wires.retain_mut(|w| place.word(w.0).map(|to| w.0 = to).is_some());
+        self.last_op = place.word(self.last_op).unwrap_or(self.last_op);
+        for (k, (range, new)) in edits.iter().enumerate() {
+            self.words.extend_from_slice(&words[at - from..range.start - from]);
+            debug_assert_eq!(self.words.len(), place.placed(k));
+            let mut out = range.start;
+            while out < range.end {
+                self.commands -= 1;
+                out += (words[out - from] >> 16 & 0xffff).max(1) as usize;
+            }
+            debug_assert_eq!(out, range.end, "a range of whole commands");
+            let (w, u) = (self.words.len(), self.bytes.len());
+            self.words.extend_from_slice(&new.words);
+            self.bytes.extend_from_slice(&new.bytes);
+            self.patches.extend(new.patches.iter().map(|&(word, unit)| (word + w, unit + u)));
+            self.fixups.extend(new.fixups.iter().map(|f| Fixup { fix: f.fix.moved(w, u), ..*f }));
+            self.commands += new.commands;
+            at = range.end;
+        }
+        self.words.extend_from_slice(&words[at - from..]);
+        // The next change relies on the order.
+        let tail = self.patches.partition_point(|p| p.0 < from);
+        self.patches[tail..].sort_unstable_by_key(|p| p.0);
     }
 
     /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
@@ -1104,13 +1144,7 @@ impl Stream {
         self.bytes.extend_from_slice(&other.bytes);
         self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
         self.fixups.extend(other.fixups.iter().map(|f| Fixup {
-            fix: match f.fix {
-                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
-                Fix::Gpu { word } => Fix::Gpu { word: word + w },
-                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
-                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
-                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
-            },
+            fix: f.fix.moved(w, u),
             ..*f
         }));
         self.wires.extend(other.wires.iter().map(|&(at, n, moved)| (at + w, n, moved)));
@@ -1478,46 +1512,56 @@ impl Stream {
 mod tests {
     use super::*;
 
-    /// Work put ahead of a pass stands before it, with its argument addresses and title-address
-    /// fixups, and what the pass recorded still has its own.
+    /// Commands put ahead of a pass and in the place of two draws: every command left keeps its
+    /// arguments and title addresses, the new ones have theirs, those taken out leave none.
     #[test]
-    fn a_splice_keeps_every_command_its_addresses_and_fixups() {
+    fn an_edit_keeps_every_command_its_addresses_and_fixups() {
         let mut stream = Stream::default();
-        stream.fill(1, 0, 4, 0);
-        let start = stream.word_len();
+        let draw = |s: &mut Stream, tag: u8| {
+            s.args(RenderStage::Mesh, (3, 4), &[tag; 16]);
+            s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000 * u64::from(tag), len: 4 }]);
+            s.indirect(Indirect::Mesh { threads: [32, 1, 1] }, (5, 64), 12, 1, None, 0);
+            s.fix_place(1, 2, 0x1000 * u64::from(tag) + 0x100, 12);
+        };
+        draw(&mut stream, 1);
+        let from = stream.word_len();
         stream.render_pipeline(2, 0);
-        stream.args(RenderStage::Vertex, (3, 4), &[0x11; 8]);
-        stream.indirect(Indirect::Draw { primitive: 3 }, (5, 64), 16, 1, None, 0);
-        stream.fix_place(1, 2, 0x9000, 16);
-        let after = stream.words()[start..].to_vec();
-        let mut block = Stream::default();
-        block.barrier();
-        block.dispatch(7, [1, 1, 1], (3, 4), &[0x22; 48], [1, 1, 1]);
-        block.fix_bytes(&[ArgFix::Gpu { byte: 32, va: 0xa000, len: 12 }]);
-        let moved = stream.splice(start, &block);
-        assert_eq!(moved, block.words().len());
-        assert_eq!(&stream.words()[start..start + moved], block.words());
-        assert_eq!(&stream.words()[start + moved..], &after[..]);
-        assert_eq!(stream.commands(), 6);
-        // Every title address resolved elsewhere: each is written where its command now is.
-        let (words, bytes) = stream
-            .resolved(|va, _, _| (va + 1, 0x40, 0, 0xfeed_0000 + va, None))
-            .expect("something moved");
-        let indirect = words.len() - 17;
-        assert_eq!((words[indirect + 2], words[indirect + 3]), (0x9001, 0x40));
-        // (The pass's arguments were kept first; the spliced dispatch's follow them.)
-        assert_eq!(bytes[1 + 2], u128::from(0xfeed_a000u64) | u128::from_le_bytes([0x22; 16]) << 64);
-        assert_eq!(bytes[0], u128::from_le_bytes({
-            let mut a = [0u8; 16];
-            a[..8].fill(0x11);
-            a
-        }));
-        // And the two argument addresses, once sealed, point at their own bytes.
-        let base = stream.bytes.as_ptr() as u64;
-        let sealed = stream.sealed().to_vec();
-        let dispatch_args = sealed[start + 1 + 4];
-        let pass_args = sealed[start + moved + 3 + 2];
-        assert_eq!((dispatch_args - base, pass_args - base), (16, 0));
+        let a = stream.word_len();
+        draw(&mut stream, 2);
+        draw(&mut stream, 3);
+        let b = stream.word_len();
+        draw(&mut stream, 4);
+        let (mut ahead, mut merged) = (Stream::default(), Stream::default());
+        ahead.barrier();
+        ahead.dispatch(7, [1, 1, 1], (3, 4), &[5; 16], [1, 1, 1]);
+        ahead.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x5000, len: 4 }]);
+        draw(&mut merged, 6);
+        stream.edit(from, &[(from..from, ahead), (a..b, merged)]);
+        assert_eq!(stream.commands(), 2 + 2 + 1 + 2 + 2);
+        let (words, bytes) = stream.resolved(|va, _, _| (va + 1, va + 2, 0, va + 3, None)).expect("something moved");
+        let base = bytes.as_ptr() as u64;
+        let mut seen = Vec::new();
+        let mut at = 0;
+        while at < words.len() {
+            let (kind, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+            let arguments = |word: usize| bytes[((words[at + word] - base) / 16) as usize];
+            seen.push(match kind {
+                13 => (13, arguments(2) as u8 as u64, (arguments(2) >> 64) as u64),
+                1 => (1, arguments(4) as u8 as u64, (arguments(4) >> 64) as u64),
+                21 => (21, words[at + 2], words[at + 3]),
+                _ => (kind, 0, 0),
+            });
+            at += len;
+        }
+        let drawn = |tag: u64| [(13, tag, 0x1000 * tag + 3), (21, 0x1000 * tag + 0x101, 0x1000 * tag + 0x102)];
+        let want = [&drawn(1)[..], &[(2, 0, 0), (1, 5, 0x5003), (7, 0, 0)], &drawn(6), &drawn(4)].concat();
+        assert_eq!(seen, want);
+        assert_eq!(stream.fixups.len(), 2 + 1 + 2 + 2);
+        // And again, further on: the order it relies on is still there.
+        let from = stream.word_len();
+        draw(&mut stream, 8);
+        stream.edit(from, &[(from..stream.word_len(), Stream::default())]);
+        assert_eq!((stream.word_len(), stream.fixups.len(), stream.commands()), (from, 7, 9));
     }
 
     #[test]

@@ -142,6 +142,9 @@ pub const PULL_RING: u8 = 246;
 pub const PULL_PART: &[u8; 4] = b"VPUL";
 /// Bytes of one primitive's three indices in the ring.
 pub const PULL_INDEX_BYTES: u32 = 12;
+/// The root SRV slot (`t245` in [`ROOT_CBV_SPACE`]) of the table of a run of merged mesh draws
+/// (`emit::Options::mesh_run`).
+pub const RUN_TABLE: u8 = 245;
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits

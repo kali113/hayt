@@ -24,9 +24,7 @@ pub(super) enum Groups {
 /// The pulled draws of the open pass, and what decides whether the next one may be.
 #[derive(Default)]
 pub(super) struct PullPass {
-    /// The stream's word where the pass starts.
-    start: usize,
-    /// Barriers recorded before it.
+    /// Barriers recorded before the pass.
     barriers: usize,
     /// Whether a draw of it so far writes memory or views.
     writes: bool,
@@ -46,9 +44,8 @@ struct Job {
 }
 
 impl PullPass {
-    /// A render pass starts at word `start` of `stream`.
+    /// A render pass starts at the end of `stream`.
     pub(super) fn open(&mut self, stream: &Stream) {
-        self.start = stream.word_len();
         self.barriers = stream.barriers();
         self.writes = false;
         self.jobs.clear();
@@ -132,22 +129,11 @@ impl Recording {
         self.pull.writes |= writes;
     }
 
-    /// The pass has ended: the claims and kernels of its pulled draws go ahead of it.
-    pub(super) fn pull_flush(&mut self) {
-        if self.pull.jobs.is_empty() {
-            return;
-        }
-        let jobs = std::mem::take(&mut self.pull.jobs);
-        let block = pull_block(&jobs);
-        let start = self.pull.start;
-        let moved = self.current.stream.splice(start, &block);
-        for write in &mut self.live_pass_writes {
-            if write.actions_word >= start {
-                write.actions_word += moved;
-            }
-        }
-        self.pull.jobs = jobs;
+    /// The pass has ended: the claims and kernels of its pulled draws, to go ahead of it.
+    pub(super) fn pull_block(&mut self) -> Stream {
+        let block = pull_block(&self.pull.jobs);
         self.pull.jobs.clear();
+        block
     }
 }
 

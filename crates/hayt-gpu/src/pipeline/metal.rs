@@ -118,6 +118,9 @@ pub(crate) struct MetalPipeline {
     /// `HAYT_METAL_MESH_PULL`: a mesh pipeline whose draws may run as compute.
     #[cfg(windows)]
     pub(crate) pull: Option<Box<PullPipeline>>,
+    /// `HAYT_METAL_MERGE_DRAWS`: a mesh pipeline whose neighbouring draws may run as one.
+    #[cfg(windows)]
+    pub(crate) merge: Option<Arc<MergeSlot>>,
 }
 
 /// `HAYT_METAL_MESH_PULL` ([`crate::metal::mesh_pull`]): a mesh pipeline's second form. Its
@@ -156,7 +159,7 @@ impl PullPipeline {
         if mesh.memory_writes || mesh.heap_writes || !mesh.root_uavs.is_empty() {
             return None;
         }
-        let mut options = ms.made_options();
+        let mut options = ms.translation_options();
         options.mesh_pull = true;
         let pulled = match ms.retranslate_with(options) {
             Ok(p) => p,
@@ -232,6 +235,7 @@ impl PullPipeline {
             heap_only_rtas: false,
             writes: false,
             pull: None,
+            merge: None,
         };
         // Triangles, whatever the mesh pipeline's state names.
         let targets = RenderTargets { topology: 3, ..*targets };
@@ -247,6 +251,176 @@ impl PullPipeline {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!(hash = %ms.hash, stride, "HAYT_METAL_MESH_PULL: first mesh program made as compute"));
         Some(Box::new(PullPipeline { compute, render, record_at, ring_at, stride }))
+    }
+}
+
+/// `HAYT_METAL_MERGE_DRAWS` ([`crate::mesh_run`]): a mesh pipeline's form for runs of
+/// draws, made on a thread of its own the first time a run asks for it; until then, and where it
+/// is refused, the draws stay apart.
+#[cfg(windows)]
+pub(crate) struct MergeSlot {
+    source: std::sync::Mutex<Option<MergeSource>>,
+    made: std::sync::OnceLock<Option<MergedPipeline>>,
+}
+
+/// What the merged form is made of.
+#[cfg(windows)]
+struct MergeSource {
+    /// The title pipeline's stages (the mesh program first) and its layout.
+    stages: Vec<(Arc<Shader>, Visibility)>,
+    root: hayt_shader::emit::root::RootLayout,
+    use_hair: [bool; 2],
+    targets: RenderTargets,
+}
+
+#[cfg(windows)]
+pub(crate) struct MergedPipeline {
+    /// The mesh program's merged form, with its own layout: its arguments are made as the mesh
+    /// stage's are. The pixel stage's are the title pipeline's.
+    pub(crate) mesh: MetalPipeline,
+    /// The byte into the mesh arguments of the address of the run's table.
+    pub(crate) table_at: usize,
+    /// The program that adds up a run's groups.
+    pub(crate) sum: Handle,
+    /// Where it counts the draws it left out.
+    pub(crate) lost: u64,
+}
+
+/// The program that adds up a run's groups, and the count of the draws it left out.
+#[cfg(windows)]
+struct RunSum {
+    program: Handle,
+    lost: crate::metal::SharedBuffer,
+}
+
+#[cfg(windows)]
+fn run_sum() -> Option<&'static RunSum> {
+    static SUM: std::sync::OnceLock<Option<RunSum>> = std::sync::OnceLock::new();
+    SUM.get_or_init(|| {
+        let m = crate::metal::metal()?;
+        let container = hayt_shader::emit::mesh_run_sum(crate::mac_switches::air_bounds_check());
+        let program = m
+            .compute_pipeline(hayt_shader::emit::air::extract_hair_part(&container)?)
+            .inspect_err(|e| tracing::warn!(error = %e, "HAYT_METAL_MERGE_DRAWS: the summing program was refused; mesh draws stay apart"))
+            .ok()?;
+        let lost = m.new_buffer(256)?;
+        // SAFETY: the buffer's first bytes; nothing uses it yet.
+        unsafe { std::ptr::write_bytes(lost.cpu as *mut u8, 0, 256) };
+        Some(RunSum { program: program.handle, lost })
+    })
+    .as_ref()
+}
+
+/// Whether runs may still be merged: not once a merged draw had to leave a draw out. The count is
+/// read once a frame.
+#[cfg(windows)]
+fn runs_whole(sum: &RunSum) -> bool {
+    use std::sync::atomic::AtomicBool;
+    static OFF: AtomicBool = AtomicBool::new(false);
+    static SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if SEEN.swap(frame, Ordering::Relaxed) != frame && !OFF.load(Ordering::Relaxed) {
+        // SAFETY: a live shared buffer; the GPU adds to this word atomically.
+        let draws = unsafe { std::ptr::read_volatile(sum.lost.cpu as *const u32) };
+        if draws != 0 {
+            OFF.store(true, Ordering::Relaxed);
+            tracing::warn!(draws, "HAYT_METAL_MERGE_DRAWS: a merged mesh draw had more groups than one may have and left draws out; mesh draws stay apart from here on");
+        }
+    }
+    !OFF.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+impl MergeSlot {
+    /// The merged form, if it is made; asked for if it was not yet.
+    pub(crate) fn ready(self: &Arc<Self>) -> Option<&MergedPipeline> {
+        if let Some(made) = self.made.get() {
+            return made.as_ref().filter(|_| run_sum().is_some_and(runs_whole));
+        }
+        if let Some(source) = self.source.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            static WORKER: crate::aside::Aside<(Arc<MergeSlot>, MergeSource)> =
+                crate::aside::Aside::new("hayt merge draws", || (), |asked| {
+                    for (slot, source) in asked {
+                        let _ = slot.made.set(source.make());
+                    }
+                });
+            WORKER.give(vec![(self.clone(), source)]);
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl MergeSource {
+    fn make(self) -> Option<MergedPipeline> {
+        use hayt_shader::emit::root::ParamKind;
+        let m = crate::metal::metal()?;
+        let sum = run_sum()?;
+        let ms = &self.stages[0].0;
+        let mut options = ms.translation_options();
+        options.mesh_run = true;
+        let merged = ms
+            .retranslate_with(options)
+            .inspect_err(|e| tracing::debug!(hash = %ms.hash, error = %e, "HAYT_METAL_MERGE_DRAWS: no merged form"))
+            .ok()?;
+        let translated = merged.translated()?;
+        let layout = super::layout::layout(&[(&translated.host, Visibility::Mesh)], false, true);
+        // Where each root parameter is in the argument buffer: 8-byte entries at 8-byte offsets
+        // after the constants. (A program that reads nothing of its draw has no table, and needs
+        // none: its draws are the same but for their number, which the table holds. Left apart.)
+        let table = layout.stages[0].root_srvs.iter().find(|(slot, _)| *slot == hayt_shader::emit::RUN_TABLE)?.1;
+        let mut table_at = 0usize;
+        for param in &layout.root.params[..table as usize] {
+            table_at = match param.kind {
+                ParamKind::Constants { dwords } => table_at + dwords as usize * 4,
+                _ => table_at.next_multiple_of(8) + 8,
+            };
+        }
+        let table_at = table_at.next_multiple_of(8);
+        let hair = direct_hair(&translated.host.dxil)?;
+        let containers = stage_containers(&self.stages, &self.root, self.use_hair, None)?;
+        let fragment = (containers.len() > 1).then(|| containers[1].as_ref());
+        let made = m
+            .render_pipeline(Program::Mesh(hair), fragment, &self.targets, &[])
+            .inspect_err(|e| tracing::warn!(hash = %ms.hash, error = %e, "HAYT_METAL_MERGE_DRAWS: a merged pipeline was refused"))
+            .ok()?;
+        for (s, _) in &self.stages {
+            Shader::release_dxil(s);
+        }
+        let samplers = layout.root.for_stage(Visibility::Mesh).samplers;
+        let samplers = if samplers.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&samplers).unwrap_or(0) };
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(hash = %ms.hash, "HAYT_METAL_MERGE_DRAWS: first merged mesh program made"));
+        let mesh = MetalPipeline {
+            compute: false,
+            mesh: true,
+            handle: made.handle,
+            render: Some(Arc::new(SharedRender::new(made.handle, made.threads, None))),
+            #[cfg(feature = "diagnostics")]
+            render_log: None,
+            threads: made.threads,
+            depth: 0,
+            raster: Raster::default(),
+            layout,
+            plans: vec![Default::default()],
+            stages: vec![(merged.clone(), Visibility::Mesh)],
+            geometry: None,
+            fused_geom: false,
+            grid_plain: None,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: vec![samplers],
+            barrier_after: false,
+            hair_share: None,
+            overlay_src: Default::default(),
+            overlay: Default::default(),
+            heap_ray_queries: false,
+            heap_only_rtas: false,
+            writes: false,
+            pull: None,
+            merge: None,
+        };
+        Some(MergedPipeline { mesh, table_at, sum: sum.program, lost: sum.lost.gpu })
     }
 }
 
@@ -1182,6 +1356,8 @@ impl MetalPipeline {
                     writes: false,
                     #[cfg(windows)]
                     pull: None,
+                    #[cfg(windows)]
+                    merge: None,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -1536,6 +1712,25 @@ impl MetalPipeline {
         let writes = stages.iter().any(|(s, _)| {
             s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
         });
+        // `HAYT_METAL_MERGE_DRAWS`: the mesh program as the title has it (not a linked pair's or a
+        // replacement), where the order of its draws cannot show.
+        #[cfg(windows)]
+        let merge = (is_mesh
+            && !prebuild
+            && crate::mesh_run::on()
+            && crate::mesh_run::order_free(&targets.colors, targets.alpha_to_coverage, depth_args.compare, depth_args.stencil != 0)
+            && !writes
+            && !has_geometry
+            && grid_plain.is_none()
+            && !use_glass_frag
+            && hair_share.is_none()
+            && mesh.is_some_and(|ms| Arc::ptr_eq(&stages[0].0, ms)))
+        .then(|| {
+            Arc::new(MergeSlot {
+                source: std::sync::Mutex::new(Some(MergeSource { stages: stages.clone(), root: layout.root.clone(), use_hair, targets })),
+                made: Default::default(),
+            })
+        });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
         // `HAYT_METAL_MESH_PULL`: the mesh program as the title has it (not a linked pair's),
         // with none of the variants that change what a pipeline draws.
@@ -1610,6 +1805,8 @@ impl MetalPipeline {
             writes,
             #[cfg(windows)]
             pull,
+            #[cfg(windows)]
+            merge,
         }))
     }
 }

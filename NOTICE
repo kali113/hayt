@@ -269,6 +269,18 @@ fork are GPL-3.0-or-later. See LICENSE.
   e4603ef by MarvinCdr, from ZverDVD's VICTORY_METAL_MESH_PULL,
   https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later), changed for
   Hayt's Direct-AIR lowering and command stream.
+- crates/hayt-shader/src/emit/lower/mesh_run.rs, crates/hayt-gpu/src/mesh_run.rs,
+  list/metal/merge.rs and `MergeSlot` in pipeline/metal.rs: neighbouring mesh
+  draws that differ only in their user data run as one on Apple GPU families 7
+  and 8, adapted from BareMetalVI
+  (https://github.com/BareMetalVI/BareMetalVI, pull request #1234, commits
+  5367ea3, 98fd1e1 and b560927 by macos-rmxkw, GPL-3.0-or-later), which
+  follows ZverDVD's VICTORY_MERGE_DRAWS
+  (https://github.com/Animacustoms/ZverDVD_M1_Max, GPL-3.0-or-later), and
+  informed by the run scanner of Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  scripts/build/metal-bridge-mesh.sh, GPL-3.0-or-later), changed for Hayt's Direct-AIR lowering and command
+  stream, and held to draws whose order cannot show.
 - crates/hayt-gpu/src/metal/wire_overlay.rs, its use in stream.rs, queue.rs and
   list/metal.rs, and bridge/metal/wire-overlay.h: overhead wires whose shift is
   settled at submission, and their smooth offsets, HDR knee and soft edges,
