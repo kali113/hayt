@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verifies Call::Configure (entry 31, ABI 42) in the compiled ARM64 Metal bridge
+# Verifies Call::Configure (entry 31, ABI 43) in the compiled ARM64 Metal bridge
 # AND verifies that g_bridge_cfg overrides getenv() when HAYT_* env vars are unset.
 set -eu
 
