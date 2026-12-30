@@ -4,7 +4,7 @@ on:
   workflow_call:
   pull_request:
   push:
-    branches: [main, ab/x3-combined]
+    branches: [main]
 
 permissions:
   contents: read
@@ -97,7 +97,4 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Run unified macOS host regression suite
-        run: |
-          sh tools/macos/build-metal-bridge.sh "$RUNNER_TEMP/metal-arm64" none
-          cargo build -p hayt-cli
-          for t in fg-settle fg-settle-hud fg-thirds fg-presenter fg-ui-bindings present-in-turn fg-ui-split mtl4-cmd; do echo "== $t"; sh tools/tests/$t.sh; done
+        run: sh tools/tests/run-host.sh
