@@ -209,6 +209,10 @@ fork are GPL-3.0-or-later. See LICENSE.
   PR #829 by james1238 (https://github.com/sahib453/WinMac,
   GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
   path. Its authors measured their version on one chip only (M3 Pro).
+- apps/hayt/src/discovery.rs (`files`): following links to the title's
+  archives when shaders are prepared, each file once, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 8da2246 and 9881293 by iMonZ,
+  GPL-3.0-or-later), changed for Hayt's warm stamp and shader listing.
 
 Included third-party material
 -----------------------------
