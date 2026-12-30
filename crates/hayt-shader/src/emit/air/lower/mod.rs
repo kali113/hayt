@@ -796,7 +796,9 @@ fn lower_module_impl(
     // Omit `contract`/`reassoc` binop flags (`0xf8`) on geometry stages so paired
     // depth-prepass and color-pass position math remains invariant; Fragment/Compute
     // keep full `0xf8`, and `air::opt` keeps `opt_fast_math` across all stages.
-    let is_geom_stage = gfx_spec.is_some_and(|s| matches!(s.stage, StageKind::Vertex | StageKind::Mesh));
+    // (And a mesh program run as compute, `Options::mesh_pull`.)
+    let is_geom_stage = dx.air_geometry_math()
+        || gfx_spec.is_some_and(|s| matches!(s.stage, StageKind::Vertex | StageKind::Mesh));
     let opt_fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
     let fast_math = if is_geom_stage { 0 } else { opt_fast_math };
     air.fast_math = fast_math != 0;
@@ -5932,6 +5934,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A mesh program run as compute (`Module::geometry_math`) takes the mesh stage's float
+    /// rules: lowered with fast flags set, it is the program lowered without them.
+    #[test]
+    fn a_pulled_mesh_program_takes_no_fast_flags() {
+        use crate::emit::bitcode::{Bin, Cast};
+        let build = |flags: u64, geometry: bool| -> Vec<u8> {
+            let mut m = DxModule::default();
+            (m.fast_math_flags, m.geometry_math) = (flags, geometry);
+            let (i32t, f32t) = (m.int(32), m.float());
+            let (i1t, i8t) = (m.int(1), m.int(8));
+            let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let i8p = m.ptr(i8t);
+            let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+            let void_t = m.void();
+            let bb = m.new_block();
+            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+            let bh_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+            let bh_f = m.function("dx.op.createHandleFromBinding", bh_ty, Some(Attr::ReadNone), false);
+            let st_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]);
+            let st_f = m.function("dx.op.rawBufferStore.f32", st_ty, Some(Attr::NoUnwind), false);
+            let (c0, c1, c4, c93, c140, c217) = (m.i32(0), m.i32(1), m.i32(4), m.i32(93), m.i32(140), m.i32(217));
+            let (c1_i8, fl, iu, fu) = (m.i8(1), m.bool(false), m.undef(i32t), m.undef(f32t));
+            let uav = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+            let h = m.call(bb, bh_f, vec![c217, uav, c0, fl]);
+            let id = m.call(bb, tid_f, vec![c93, c0]);
+            let x = m.cast(bb, Cast::UiToFp, id, f32t);
+            let tenth = m.f32(0.1f32.to_bits());
+            let y = m.bin(bb, Bin::Mul, x, tenth);
+            let z = m.bin(bb, Bin::Add, y, x);
+            m.call(bb, st_f, vec![c140, h, c0, iu, z, fu, fu, fu, c1_i8, c4]);
+            m.terminate(bb, DxTerm::Ret);
+            let slots = [TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+            lower_compute_module_opts(&m, [1, 1, 1], &slots, false).expect("lowers")
+        };
+        assert_eq!(build(0x19, true), build(0, false));
+        assert_ne!(build(0x19, false), build(0, false), "the flags would have shown");
     }
 
     /// Float-to-int casts clamp like D3D: NaN gives 0 and values past the

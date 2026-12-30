@@ -320,6 +320,8 @@ pub(crate) struct Mac {
     /// Emit explicit per-access heap buffer bounds checks in Direct-AIR when
     /// `HAYT_METAL_BOUNDS` is enabled; `false` matches `HAYT_METAL_BOUNDS=0` on Apple 9/10.
     pub air_bounds_check: bool,
+    /// A mesh program as compute (`emit::Options::mesh_pull`).
+    pub mesh_pull: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     pub native_atomics: bool,
@@ -330,6 +332,8 @@ pub(crate) struct Mac {
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
+    /// A mesh program for a run of merged draws (`emit::Options::mesh_run`).
+    pub mesh_run: bool,
     /// Optional fused Direct-AIR geometry expansion (not part of shader cache key).
     pub fused_geom: Option<super::super::air::FusedGeom>,
     pub reflection_limit: Option<u32>,

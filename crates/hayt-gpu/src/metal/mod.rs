@@ -17,6 +17,9 @@ pub(crate) mod format;
 pub(crate) mod governor;
 #[cfg(windows)]
 pub(crate) mod memory;
+// `HAYT_METAL_MESH_PULL`: mesh programs run as compute (Apple families 7 and 8).
+#[cfg(windows)]
+pub(crate) mod mesh_pull;
 pub(crate) mod mipcard;
 // What only one submission brings to the card is brought again if the GPU lost it.
 #[cfg(windows)]

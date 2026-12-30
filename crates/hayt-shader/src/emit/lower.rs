@@ -49,6 +49,17 @@ pub(crate) mod lds_waits;
 mod loops;
 mod mac;
 mod mesh;
+pub(crate) use mesh::pull_prep_program;
+#[cfg(test)]
+pub(crate) use mesh::{PULL_CLAIM_BYTES, pull_prep, pull_refused};
+pub use mesh::{
+    PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
+};
+mod mesh_run;
+pub(crate) use mesh_run::run_sum_program;
+#[cfg(test)]
+pub(crate) use mesh_run::{run_draw, run_sum};
+pub use mesh_run::{RUN_DIRECT, RUN_FIRST, RUN_GROUPS, RUN_GROUPS_MOST, RUN_MOST, RUN_SOURCE, RUN_SUM_CONSTANTS, RUN_USER};
 mod nested_image;
 mod quad_swap;
 mod thread_counts;
@@ -444,6 +455,12 @@ type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
 struct Lower<'a> {
     s: Shader,
+    /// Mac (`Options::mesh_pull`): this mesh thread's places in the scratch ring.
+    pull: Option<mesh::Pull>,
+    /// Mac (`Options::mesh_run`): this thread group's draw of a merged run, and the user data
+    /// read of it.
+    run: Option<mesh_run::RunDraw>,
+    run_users: BTreeMap<u32, V>,
     /// A linked pair's plan (`mesh::plan_merge`), for the registers at the end.
     keep: Option<&'a KeptOutputs>,
     /// Group-lockstep lowering plan for single-wave loops (`emit::lockstep`).
@@ -1285,6 +1302,9 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             flat: None,
+            pull: None,
+            run: None,
+            run_users: BTreeMap::new(),
             no_barrier,
             split_barriers,
             split_fenced,
@@ -1873,7 +1893,19 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
                 let ud_dwords = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-                self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
+                if self.pull.is_some() {
+                    // Mac (`Options::mesh_pull`): the mesh program ends as a compute program, its
+                    // outputs the vertex program's.
+                    let outputs = std::mem::take(&mut self.s.outputs);
+                    self.s.prims.clear();
+                    self.s.mesh = None;
+                    self.s.m.geometry_math = true;
+                    let (vertex, stride) = mesh::pull_vertex_program(&outputs, self.x.mac.air_bounds_check);
+                    let compute = self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, false, None);
+                    super::with_pull_part(&compute, stride, &vertex)
+                } else {
+                    self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
+                }
             },
             user_data,
             samplers: self.samplers,
@@ -1945,6 +1977,9 @@ impl<'a> Lower<'a> {
         let index = u.index;
         self.user_reads.insert(index, u);
         self.s.user_data = self.s.user_data.max(index + 1);
+        if self.mesh_run() {
+            return self.run_user(index);
+        }
         let h = match self.user_data {
             Some(h) => h,
             None => {

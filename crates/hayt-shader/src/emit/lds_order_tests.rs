@@ -18,6 +18,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
+    mesh_pull: false,
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
@@ -66,6 +67,7 @@ const ORDER: Mac = Mac {
     native_atomics: false,
     hair_order: false,
     dual_source: false,
+    mesh_run: false,
     fused_geom: None,
     reflection_limit: None,
     no_read_marks: false,

@@ -145,6 +145,11 @@ mod native_write_dests;
 // mac: things let go on a thread of their own; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod aside;
+// `HAYT_METAL_MERGE_DRAWS`: neighbouring mesh draws as one (Apple GPU families 7 and 8); what is
+// decided and laid out, plain, so its tests run everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mesh_run;
 // mac: buffer view entries kept until their own wrap goes; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod kept_by_wrap;

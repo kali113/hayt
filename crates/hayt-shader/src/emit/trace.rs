@@ -189,6 +189,7 @@ options! {
     native_atomics,
     hair_order,
     dual_source,
+    mesh_run,
     no_read_marks,
     no_write_marks,
     host_read_marks,
@@ -202,6 +203,7 @@ options! {
     number_chains,
     root_powers,
     last_step,
+    mesh_pull,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.

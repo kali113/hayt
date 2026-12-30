@@ -102,7 +102,14 @@ impl StagePlan {
             let views = binding.root_cbvs.iter().chain(&binding.root_srvs).chain(&binding.root_uavs);
             let title_slot = views.clone().find(|(_, at)| *at == index).map(|(slot, _)| *slot);
             steps.push(Step::Address(match (title_slot, param.kind) {
+                // `HAYT_METAL_MESH_PULL`: a pulled draw's record and the ring, written over
+                // the zeros by the recording.
+                (Some(hayt_shader::emit::PULL_RECORD), ParamKind::Srv) | (Some(hayt_shader::emit::PULL_RING), ParamKind::Uav) => {
+                    Address::Nothing
+                }
                 (Some(hayt_shader::emit::VIEW_STRIDES), ParamKind::Srv) => Address::Strides,
+                // `HAYT_METAL_MERGE_DRAWS`: a run's table, written over the zeros by the recording.
+                (Some(hayt_shader::emit::RUN_TABLE), ParamKind::Srv) => Address::Nothing,
                 (Some(SLOT_TABLES), ParamKind::Srv) => Address::Lists,
                 (Some(SLOT_SHIFTS), ParamKind::Srv) => Address::Shifts,
                 (Some(s), ParamKind::Srv) => match crate::shader_replace::structure_view(host, s) {
