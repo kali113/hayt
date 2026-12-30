@@ -1015,6 +1015,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_AMBIENT_FLOOR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AMBIENT_SETTLE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AMBIENT_REFLECT_FLOOR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_AMBIENT_OPEN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AMBIENT_SKY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_AMBIENT_RECIP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_AMBIENT_SHADE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -2066,6 +2067,8 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 ("HAYT_AMBIENT_SETTLE", "800,12"),
                 ("HAYT_AMBIENT_REFLECT_FLOOR", "0.15"),
                 ("HAYT_AMBIENT_SKY", "0.36,0.01,0.4"),
+                // The open sky's light outdoors (all families; the estimate's own, so never with rays).
+                ("HAYT_AMBIENT_OPEN", "0.55"),
                 ("HAYT_ALPHA_LIGHT", "0"),
                 ("HAYT_RAY_SKIP", "activate,shadow"),
                 ("HAYT_METAL_AMBIENT_RECIP", "1"),
@@ -2918,6 +2921,7 @@ mod tests {
         assert_eq!(hw.get("HAYT_RAY_SKIP"), "0");
         assert_eq!(hw.get("HAYT_AMBIENT"), "");
         assert_eq!(hw.get("HAYT_ALPHA_LIGHT"), "");
+        assert_eq!(hw.get("HAYT_AMBIENT_OPEN"), "");
 
         let mut off_env = BTreeMap::new();
         off_env.insert("HAYT_RAYS".to_owned(), "0".to_owned());
@@ -2928,6 +2932,7 @@ mod tests {
         });
         assert_eq!(off.get("HAYT_METAL_RT"), "0");
         assert_eq!(off.get("HAYT_AMBIENT"), "estimate");
+        assert_eq!(off.get("HAYT_AMBIENT_OPEN"), "0.55");
         assert_eq!(off.get("HAYT_ALPHA_LIGHT"), "0");
         assert_eq!(off.get("HAYT_RAY_SKIP"), "activate,shadow");
         assert_eq!(off.get("HAYT_METAL_AMBIENT_RECIP"), "1");

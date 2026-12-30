@@ -1845,8 +1845,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144 + 4 * 576 + 3 + 3 * 32) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_points = [device newBufferWithLength:160 * 90 * (48 + 4) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
         if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
         NSError *e = nil;

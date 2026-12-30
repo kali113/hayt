@@ -69,7 +69,7 @@ int main(void) { @autoreleasepool {
     [depth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:raw bytesPerRow:W * 4];
     id<MTLBuffer> cells = [d newBufferWithLength:(2 * CELLS + 2 + 288) * 16 options:0], points = [d newBufferWithLength:160 * 90 * 48 options:0];
     float *c = cells.contents; for (int i = 0; i < 3; i++) c[FLOOR_AT * 4 + i] = 1;
-    float s[30] = { 0, 1, 0.6f, near, tan_y }; s[6] = 1000; uint32_t *u = (uint32_t *)s; u[7] = W; u[8] = H; u[29] = 5;
+    float s[34] = { 0, 1, 0.6f, near, tan_y }; s[6] = 1000; uint32_t *u = (uint32_t *)s; u[7] = W; u[8] = H; u[29] = 5;
     double ms[2] = { 1e9, 1e9 };
     for (int r = 0; r < 24; r++) for (int k = 0; k < 2; k++) {
         memset(px, 0, sizeof px); [light replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 4];

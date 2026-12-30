@@ -255,6 +255,15 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         if let Some(fov) = fov_degrees(f32::from_bits(d.rest[15])) {
             hayt_gpu::external::set_field_of_view(fov);
         }
+        let reset = (d.rest[12] & 0xff) != 0;
+        let (near_plane, far_plane, fov_deg, delta_time) = normalize_camera(
+            f32::from_bits(d.rest[13]),
+            f32::from_bits(d.rest[14]),
+            f32::from_bits(d.rest[15]),
+            f32::from_bits(d.rest[10]),
+            ctx.flags,
+        );
+        hayt_gpu::external::camera(near_plane, fov_deg, reset);
         let m = mode();
         if m == UpscaleMode::Bilinear {
             if !hayt_gpu::external::spatial_upscale(d.list.cast(), d.resources[0].resource.cast(), d.resources[6].resource.cast(), input, output) {
@@ -264,19 +273,11 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             once!(info, ?input, ?output, "Metal bilinear upscaling recorded");
             return OK;
         }
-        let reset = (d.rest[12] & 0xff) != 0;
         let sharpen = (d.rest[8] & 0xff) != 0;
         let flags = u64::from(ctx.flags & 0xffff)
             | (u64::from(reset) << 16)
             | (u64::from(sharpen) << 17)
             | ((m as u64) << 18);
-        let (near_plane, far_plane, fov_deg, delta_time) = normalize_camera(
-            f32::from_bits(d.rest[13]),
-            f32::from_bits(d.rest[14]),
-            f32::from_bits(d.rest[15]),
-            f32::from_bits(d.rest[10]),
-            ctx.flags,
-        );
         let udesc = hayt_gpu::external::TemporalUpscale {
             color: d.resources[0].resource.cast(),
             depth: d.resources[1].resource.cast(),

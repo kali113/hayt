@@ -80,6 +80,12 @@ pub fn temporal_upscale(list: *const Object, desc: &TemporalUpscale) -> bool {
     crate::metal::on() && crate::list::metal::temporal_upscale(list, desc)
 }
 
+/// How the title's camera sees, as it tells its upscaler with every picture: the near plane, the vertical field of view in
+/// degrees, and whether the camera cut. The stand-in for traced light measures the picture by it (`HAYT_AMBIENT_OPEN`).
+pub fn camera(near_plane: f32, fov_deg: f32, cut: bool) {
+    crate::ambient_estimate::camera(near_plane, fov_deg, cut);
+}
+
 /// The title's vertical field of view in degrees, `f32` bits; 0 until its upscaler has been told one.
 static FIELD_OF_VIEW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 

@@ -978,6 +978,7 @@ It assumes that what is not on screen sends out what is on screen. It has no occ
 | Variable | Effect |
 | --- | --- |
 | `HAYT_AMBIENT=estimate` or `estimate:<share>` | Turns the estimate on, with that share of it (1). A share that is not a number above 0 counts as 1. |
+| `HAYT_AMBIENT_OPEN=<share>` | What the sun does not reach outdoors gets up to that share of the sky dome's light (0.55, on wherever the estimate is; `0`: none). See "The open sky" below. Native Metal only. |
 | `HAYT_AMBIENT_SETTLE=<ms>[,<jump>[,<fresh s>]]` | How the slow mean settles: by a time constant in milliseconds, a change by more than `jump` times at once (unset: `250,3`). `0`: 0.04 of the way a frame, which is about 8 s at 3 frames a second. |
 | `HAYT_AMBIENT_FLOOR=<share>` | The least any texel gets, as a share of the constant stand-in's light (0.3; the launcher sets 0.22). With the sky followed that is `share * gain * mean^power + least`: the sky's part cut to the share, the least level (the night's) whole; `HAYT_AMBIENT_SKY`, `_LEVEL` and `_TINT` say what that light is. 0: no floor. 1: never darker than the constant stand-in. |
 | `HAYT_AMBIENT_LEFT=<multiple>` | How much of what the title's resolve left counts: up to that many times the estimate's luminance, and the larger of the two is written. Unset or 0: the estimate replaces it. With it, `fresh` seconds after a jump the leftover counts for no more than the estimate. |
@@ -988,6 +989,12 @@ It assumes that what is not on screen sends out what is on screen. It has no occ
 | `HAYT_AMBIENT_PROBE=<n>` | Leaves the estimate's passes out in turn, each step for `n` frame lines, to measure what each costs on the GPU (below). |
 
 `HAYT_AMBIENT_SKY`, `_LEVEL`, `_TINT` and `_FILE` belong to the constant stand-in; with the estimate they only say what the floor is a share of. `HAYT_AMBIENT_LEFT` is no floor: it bounds what the title's resolve left by a multiple of the estimate, so where the estimate is next to nothing it keeps next to nothing.
+
+#### The open sky
+
+The light of what is on screen is, in a street's shade, the shade itself, which settles near black. The sky dome says how bright the sky is whichever way the camera looks, so the estimate also works out how much of it a place sees, from the depth image, and keeps that from picture to picture: sky that goes on to the top of the picture opens a place; a ceiling, or low walls close by that go past as the camera turns, close it; a picture of the ground changes nothing. What stands around a point shuts off part of the sky for it, and reflections may hold their part of that light. Which way is up follows from floors and walls, and the title's near plane and field of view (as it tells its upscaler) give the metres. A texel gets no more than the sky's light and no less than before, so nights, tunnels and rooms stay as they are.
+
+Known limits: a room stays too bright for a few seconds after its door; a hall entered with the camera held down is too bright until its ceiling has been in the picture once; a street seen only along its length gives the camera's pitch nothing to follow. The gather pass does more work (measured on an M5 Pro in a made-up scene: about 0.15 ms a frame; not measured on M1 or M2). `tools/tests/ambient-open.sh` runs the passes over made-up places.
 
 Hayt logs one line at start (`HAYT_AMBIENT=estimate: ...`), one line for each program it found by name, and one line the first time each part runs (`ambient estimate: the first light it keeps`, `the first image it writes`, `reflections held to the light around`, `the first volume of air it bounds`). With every frame line it logs what the estimate is:
 

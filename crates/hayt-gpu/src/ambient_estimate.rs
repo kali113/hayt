@@ -196,6 +196,35 @@ fn floor_share() -> f32 {
     *SET.get_or_init(|| set::floor(var("HAYT_AMBIENT_FLOOR").as_deref()))
 }
 
+/// The open sky's light outdoors, as a share of the sky dome's
+/// (`HAYT_AMBIENT_OPEN`, `set::open`; 0: none). The native Metal passes
+/// alone have it.
+fn open_share() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| set::open(var("HAYT_AMBIENT_OPEN").as_deref()))
+}
+
+/// The near plane and the vertical field of view in degrees the title last
+/// told its upscaler (an `f32` each; 0: none yet), and whether it has said
+/// since the last keeping that the camera cut.
+static CAMERA: AtomicU64 = AtomicU64::new(0);
+static CUT: AtomicBool = AtomicBool::new(false);
+
+/// The title told its upscaler how its camera sees, and with `cut` that this
+/// picture does not follow from the last one.
+pub(crate) fn camera(near: f32, fov_deg: f32, cut: bool) {
+    CAMERA.store((u64::from(near.to_bits()) << 32) | u64::from(fov_deg.to_bits()), Ordering::Relaxed);
+    if cut {
+        CUT.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What [`camera`] was last told.
+fn told() -> Option<[f32; 2]> {
+    let both = CAMERA.load(Ordering::Relaxed);
+    (both != 0).then(|| [f32::from_bits((both >> 32) as u32), f32::from_bits(both as u32)])
+}
+
 /// The probe: how many frame lines each of its steps lasts
 /// (`HAYT_AMBIENT_PROBE`, `set::probe`; `None`: no probe).
 fn probe() -> Option<u32> {
@@ -229,6 +258,12 @@ pub(crate) fn announce() {
             "{}",
             set::start_line(share, shade(), left(), air_bound(), settle(), reflect_part(), mix(), floor_share())
         );
+        if crate::metal::on() && open_share() > 0.0 {
+            tracing::info!(
+                "HAYT_AMBIENT_OPEN={}: what the sun does not reach outdoors gets up to that share of the sky's light",
+                open_share()
+            );
+        }
         if reflect_floor() > 0.0 {
             tracing::info!(
                 least = reflect_floor(),
@@ -1078,9 +1113,9 @@ mod noise_tests {
     }
 }
 
-/// The Metal passes' constants: those of [`set::constants`], and [`noise_tick`] behind them.
-fn constants_bytes(given: &set::Pass) -> Vec<u8> {
-    set::constants(given).into_iter().chain([noise_tick()]).flat_map(u32::to_le_bytes).collect()
+/// The Metal passes' constants now ([`set::metal_constants`]); `cut`: the camera cut.
+fn constants_bytes(given: &set::Pass, cut: bool) -> Vec<u8> {
+    set::metal_constants(given, noise_tick(), open_share(), set::metres(given.shade, told()), cut)
 }
 
 /// Metal equivalent of [`keep`]: averages `radiance` into the 64x36 cells and
@@ -1125,7 +1160,7 @@ pub(crate) fn metal_keep(
         sky_size,
         ..settings(share)
     };
-    let bytes = constants_bytes(&given);
+    let bytes = constants_bytes(&given, CUT.swap(false, Ordering::Relaxed));
     stream.ambient(0, 0, rad_view.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
     stream.ambient(1, 0, 0, sky_handle, [1, 1, 1], &bytes);
     {
@@ -1170,7 +1205,7 @@ pub(crate) fn metal_raise(
         flat: depth_view.is_none(),
         ..settings(share)
     };
-    let bytes = constants_bytes(&given);
+    let bytes = constants_bytes(&given, false);
     let dh = depth_view.map_or(0, |v| v.handle);
     if dh != 0 && left_out() & set::NO_GATHER == 0 {
         let rad_tex = METAL_RADIANCE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1181,7 +1216,7 @@ pub(crate) fn metal_raise(
             (Some(rt), Some(rv)) => {
                 keep.push(rt.clone());
                 let pg = set::Pass { sky_size: [rt.width, rt.height], ..given };
-                (rv.handle, constants_bytes(&pg))
+                (rv.handle, constants_bytes(&pg, false))
             }
             _ => (0, bytes.clone()),
         };
@@ -1223,7 +1258,7 @@ pub(crate) fn metal_air(
     let Some(view) = t.view((mtl::RG11B10_FLOAT, kind::THREE, 0, 1, 0, 1, 0)) else { return false };
     let slices = t.depth_or_layers.max(1);
     let given = set::Pass { size: [t.width, t.height], slices, ..settings(share) };
-    let bytes = constants_bytes(&given);
+    let bytes = constants_bytes(&given, false);
     stream.ambient(5, view.handle, 0, 0, [t.width.div_ceil(8), t.height.div_ceil(8), slices.div_ceil(2)], &bytes);
     keep.push(t);
     RECORDED[2].fetch_add(1, Ordering::Relaxed);
@@ -1260,7 +1295,7 @@ pub(crate) fn metal_hold(
         flat: depth_view.is_none(),
         ..settings(share)
     };
-    let bytes = constants_bytes(&given);
+    let bytes = constants_bytes(&given, false);
     let dh = depth_view.map_or(0, |v| v.handle);
     stream.ambient(6, view.handle, dh, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
     keep.push(t);
@@ -1305,7 +1340,7 @@ pub(crate) fn metal_hold_cloth(
         reflect_least: -1.0,
         ..settings(share)
     };
-    let bytes = constants_bytes(&given);
+    let bytes = constants_bytes(&given, false);
     let dh = depth_view.map_or(0, |v| v.handle);
     stream.ambient(6, view.handle, dh, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
     keep.push(t);
@@ -1350,7 +1385,7 @@ pub(crate) fn metal_hold_float(
         _ => (0, [0, 0], true),
     };
     let given = set::Pass { size: [t.width, t.height], flat, sky_size, ..settings(share) };
-    let bytes = constants_bytes(&given);
+    let bytes = constants_bytes(&given, false);
     stream.ambient(7, view.handle, dh, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
     keep.push(t);
     if dh != 0

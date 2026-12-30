@@ -151,6 +151,66 @@ pub(crate) fn reflect_floor(value: Option<&str>) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// What `HAYT_AMBIENT_OPEN` is when unset.
+pub(crate) const OPEN: f32 = 0.55;
+
+/// `HAYT_AMBIENT_OPEN=<share>`: the light the open sky gives what the sun
+/// does not reach outdoors, as a share of the sky dome's mean. 0: none, the
+/// estimate as it was. Native Metal only (`AMBIENT_SOURCE` in
+/// `bridge/metal/ambient-source.h`); [`SOURCE`] has nothing of it.
+///
+/// The estimate spreads the light of what is on screen. In a street's shade
+/// that is the shade itself: each frame's light is the ground's colour times
+/// the last frame's, so it settles at the floor and swings with every turn
+/// of the camera that has the sky in the picture. The dome says how bright
+/// the sky is whichever way the camera looks; what is missing is how much of
+/// it a place sees. That comes from the depth image and is kept from frame
+/// to frame:
+///
+/// - Sky that goes on to the top of the picture says the place is open, and
+///   only that does: walls that go up are a street's or a hall's, so without
+///   the sky they leave what was known. A ceiling that goes on to the top of
+///   the picture says it is not open, and so do low walls close by that go
+///   past as the camera turns, once nothing far away has been in the picture
+///   for a few seconds. One wall that stands still says next to nothing, a
+///   picture of the ground nothing at all. What is right at the eye, the
+///   roof of a car say, does not count, unless it is most of the picture.
+/// - Which way is up follows from floors and walls: they stand at right
+///   angles, so their normals agree on the camera's pitch, up to a quarter
+///   turn. A pitch no eye can have shows that it is one off.
+/// - What stands around a point, seen from it, shuts off its part of the
+///   sky, and a texel turned to the side or down sees less of it.
+///
+/// A texel gets no more than that light and no less than before. Tunnels,
+/// nights and rooms stay as they are; a room is brighter for the seconds it
+/// takes to see that it is one.
+pub(crate) fn open(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|s: &f32| s.is_finite() && *s >= 0.0)
+        .unwrap_or(OPEN)
+}
+
+/// How the depths the passes measure by their near plane and field of view
+/// (`crate::ambient_set::shade`: guesses, near enough for creases) become
+/// metres: a factor across the picture and one away from the eye. `camera`:
+/// the near plane and the vertical field of view in degrees the title last
+/// told its upscaler; without one the guesses stand.
+pub(crate) fn metres([_, _, near, tan_y]: [f32; 4], camera: Option<[f32; 2]>) -> [f32; 2] {
+    let told = camera.filter(|[near, fov]| (1e-3..=10.0).contains(near) && (5.0..=150.0).contains(fov));
+    match told.filter(|_| near > 0.0 && tan_y > 0.0) {
+        Some([own, fov]) => [own * (fov.to_radians() * 0.5).tan() / (near * tan_y), own / near],
+        None => [1.0; 2],
+    }
+}
+
+/// The bridge passes' constants (`AmbientSet` in `bridge/metal/ambient-source.h`): those of [`constants`], then the
+/// noise's number and the open sky's four: [`open`]'s share, [`metres`] across and away, and whether the camera cut.
+pub(crate) fn metal_constants(p: &Pass, tick: u32, open: f32, [wide, deep]: [f32; 2], cut: bool) -> Vec<u8> {
+    let sky = [open, wide, deep, f32::from(u8::from(cut))].map(f32::to_bits);
+    constants(p).into_iter().chain([tick]).chain(sky).flat_map(u32::to_le_bytes).collect()
+}
+
 /// What the floor is made of, as the passes are given it
 /// ([`Pass::sky`], [`Pass::floor`]): `share` of the constant stand-in's
 /// light, which is `level` times `tint`, or with `follow` (gain, least,
@@ -1935,6 +1995,66 @@ mod tests {
         assert!(SOURCE.contains("#define COARSE_P (COARSE_L + CCELLS)\n"));
         assert!(!SOURCE.contains("cy += 3"));
         assert!(SOURCE.contains("#define CELLS 2304\n") && SOURCE.contains("#define PX 160\n"));
+    }
+
+    #[test]
+    fn the_open_sky_is_on_and_measured_by_the_titles_camera() {
+        assert_eq!([open(None), open(Some("")), open(Some("x")), open(Some("-1")), open(Some("inf"))], [OPEN; 5]);
+        assert_eq!([open(Some("0")), open(Some(" 0.4 "))], [0.0, 0.4]);
+        let guess = [1.0, 0.6, 0.1, 0.45];
+        assert_eq!(metres(guess, None), [1.0; 2]);
+        // Twice the near plane: everything is twice as far as guessed; the same view: as much farther to the side.
+        let own = 2.0 * 0.45f32.atan().to_degrees();
+        let [wide, deep] = metres(guess, Some([0.2, own]));
+        assert!((wide - 2.0).abs() < 1e-4 && (deep - 2.0).abs() < 1e-5, "{wide} {deep}");
+        // Half the tangent: half as far to the side.
+        let [wide, deep] = metres(guess, Some([0.1, 2.0 * 0.225f32.atan().to_degrees()]));
+        assert!((wide - 0.5).abs() < 1e-4 && (deep - 1.0).abs() < 1e-5, "{wide} {deep}");
+        // What no camera has leaves the guesses.
+        for told in [[0.0, own], [f32::NAN, own], [0.2, 0.0], [0.2, 180.0], [0.2, f32::NAN]] {
+            assert_eq!(metres(guess, Some(told)), [1.0; 2]);
+        }
+    }
+
+    /// The bridge's kernels are fed by place: their `AmbientSet` is the shader's constant buffer, then the noise's number
+    /// and the open sky's four, and their two buffers hold what those kernels keep.
+    #[test]
+    fn the_bridge_reads_what_is_sent() {
+        let bridge = include_str!("../../../bridge/metal/ambient-source.h");
+        let body = bridge.split_once("struct AmbientSet {").and_then(|(_, rest)| rest.split_once("};")).unwrap().0;
+        let fields: Vec<&str> = body
+            .split(';')
+            .filter_map(|decl| decl.split_whitespace().rfind(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '_')))
+            .collect();
+        let mut sent = declared(SOURCE);
+        sent.extend(["tick", "open", "wide", "deep", "cut"].map(str::to_owned));
+        assert_eq!(fields, sent);
+        let p = Pass {
+            level: 1.0,
+            shade: [1.0, 0.6, 0.1, 0.45],
+            follow: 0.04,
+            most: 0.0,
+            size: [0; 2],
+            flat: false,
+            air: 0.0,
+            slices: 0,
+            jump: 0.0,
+            fresh: 0.0,
+            dt: 0.0,
+            held: 0.5,
+            mix: MIX,
+            sky: [0.0, 0.0, 1.0],
+            floor: [0.0; 3],
+            sky_size: [0; 2],
+            reflect_least: 0.0,
+        };
+        let bytes = metal_constants(&p, 7, 0.55, [1.5, 2.0], true);
+        assert_eq!(bytes.len(), 4 * fields.len());
+        let last: Vec<u8> = [7u32.to_le_bytes(), 0.55f32.to_le_bytes(), 1.5f32.to_le_bytes(), 2f32.to_le_bytes(), 1f32.to_le_bytes()].concat();
+        assert_eq!(bytes[bytes.len() - 20..], last);
+        let pipelines = include_str!("../../../bridge/metal/bridge-pipelines.h");
+        assert!(pipelines.contains("(2 * 2304 + 2 + 2 * 144 + 4 * 576 + 3 + 3 * 32) * 16"));
+        assert!(pipelines.contains("160 * 90 * (48 + 4)"));
     }
 
     #[test]

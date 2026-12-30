@@ -117,7 +117,7 @@ int main(void) {
             cp[0] = cp[2] * ((i % 16) - 8.0f) / 8.0f; cp[1] = cp[2] * (4.5f - (i / 16)) / 8.0f;
         }
 
-        float s[30] = {1.0f, 1.0f, 0.6f, 0.1f, 0.45f, 0.2f, 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0.5f, 0.2f, 1.2f, 0.2f, 2.5f, 0, 0, 0, 0, 0, 0, 0, 0, 0.15f, 0.0f};
+        float s[34] = {1.0f, 1.0f, 0.6f, 0.1f, 0.45f, 0.2f, 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0.5f, 0.2f, 1.2f, 0.2f, 2.5f, 0, 0, 0, 0, 0, 0, 0, 0, 0.15f, 0.0f};
         uint32_t *su = (uint32_t *)s; su[7] = W; su[8] = H;
 
         // Gather + Raise
@@ -190,7 +190,7 @@ int main(void) {
             }
             [lf0 replaceRegion:MTLRegionMake2D(0, 0, W / 2, H / 2) mipmapLevel:0 withBytes:finit bytesPerRow:(W / 2) * 8];
             [lf1 replaceRegion:MTLRegionMake2D(0, 0, W / 2, H / 2) mipmapLevel:0 withBytes:finit bytesPerRow:(W / 2) * 8];
-            float sf[30]; memcpy(sf, s, sizeof s);
+            float sf[34]; memcpy(sf, s, sizeof s);
             uint32_t *sfu = (uint32_t *)sf; sfu[7] = W / 2; sfu[8] = H / 2; sfu[26] = W; sfu[27] = H;
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
