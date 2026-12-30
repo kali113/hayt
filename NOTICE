@@ -334,6 +334,32 @@ fork are GPL-3.0-or-later. See LICENSE.
   in one call and kept texture levels by the memory left, adapted from WinMac
   (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5
   by james1238, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-loader/src/mixer_math.rs and four.rs: the title's tone filters
+  and resampler four samples at a time, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
+  mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that the same sums
+  run in NEON. The mixer mixing its blocks itself comes from the WinMac fork
+  https://github.com/MarvinCdr/WinMac_M1_M2 (mixer_direct.rs), which has it
+  from Silvex (https://github.com/zidhuship/silvex, Copyright (C) 2026
+  Sidharth S and the WinMac contributors), all GPL-3.0-or-later.
+- crates/hayt-loader/src/path_table.rs: a path search's table emptied by its
+  entries, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  ea2450d4 by mattvicemusic, GPL-3.0-or-later), changed for Hayt's loader.
+- crates/hayt-loader/src/hidden_check.rs: the title's search for hidden objects
+  with less work, adapted from WinMac (https://github.com/sahib453/WinMac,
+  commits b47e090d by Petre and df66fd63 by mattvicemusic, which name earlier
+  GPL-3.0-or-later projects as its source; GPL-3.0-or-later), rewritten for
+  Hayt so that the same sums run in NEON.
+- crates/hayt-loader/src/bone_matrices.rs: the title's bone matrices with less
+  work, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  e16ccbea by Petre, which names earlier GPL-3.0-or-later projects as its
+  source; GPL-3.0-or-later), rewritten for Hayt so that the same sums run in
+  NEON.
+- .cargo/config.toml, tools/macos/arm64ec-cc.sh and
+  crates/hayt-audio/src/dsp/convolve.rs: the ARM64EC build made for the M1 and
+  later, and its reverb in NEON, adapted from Silica
+  (https://github.com/Silica01/Silica, commit 8aac4bd, GPL-3.0-or-later),
+  changed for Hayt.
 
 Included third-party material
 -----------------------------

@@ -948,6 +948,23 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::title_loops::install(image.base(), image.info().size_of_image as usize) };
+    // The mixer's filters and resampler four samples at a time (`HAYT_MIXER_MATH`), its blocks mixed by its own thread
+    // (`HAYT_MIXER_DIRECT`).
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::mixer_math::install(image.base(), image.info().size_of_image as usize) };
+    // A path search's table emptied by its entries (`HAYT_PATH_TABLE`).
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::path_table::install(image.base(), image.info().size_of_image as usize) };
+    // The search for hidden objects with less work (`HAYT_HIDDEN_CHECK`).
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::hidden_check::install(image.base(), image.info().size_of_image as usize) };
+    // The bone matrices with less work (`HAYT_BONE_MATRICES`).
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::bone_matrices::install(image.base(), image.info().size_of_image as usize) };
     // Always-on queue-turn backoff for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
