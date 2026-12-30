@@ -10,13 +10,13 @@ pub mod dualsense;
 pub mod hdr;
 pub mod live;
 pub mod mast_native;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod mouse;
 pub mod overlay;
 
 #[cfg(windows)]
 pub use bridge::promote_current_thread_qos;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use mouse::{MetalMouse, metal_poll_mouse};
 
 /// Whether `HAYT_GPU=metal` asks for the native Metal backend (read once).
