@@ -1732,6 +1732,18 @@ fn effective_shader_clean(options: Options) -> u32 {
     }
 }
 
+/// A read of four past the end of a view may give 0 for dwords the view still
+/// holds where the converter checks bounds, for every program
+/// (`HAYT_METAL_BOUNDS=1`) or for this one (`HAYT_AIR_BOUNDS_FOR`), so reads
+/// are not joined there.
+fn effective_join_reads(options: Options) -> u8 {
+    if options.air_direct && options.air_bounds_check {
+        0
+    } else {
+        options.join_reads
+    }
+}
+
 fn emit_pruned(
     input: &EmitInput<'_>,
     options: Options,
@@ -1745,7 +1757,7 @@ fn emit_pruned(
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
-    let _join_reads = shader::JoinReadsScope::new(options.join_reads);
+    let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a

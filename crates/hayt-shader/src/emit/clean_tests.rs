@@ -156,3 +156,12 @@ fn effective_shader_clean_masks_join_only_for_direct_air_bounds_check() {
         full
     );
 }
+
+#[test]
+fn joined_reads_are_left_out_where_the_program_checks_bounds() {
+    let on = super::Options { join_reads: 2, ..Default::default() };
+    for (air_direct, air_bounds_check, level) in [(true, true, 0), (true, false, 2), (false, true, 2), (false, false, 2)] {
+        let options = super::Options { air_direct, air_bounds_check, ..on };
+        assert_eq!(super::effective_join_reads(options), level);
+    }
+}
