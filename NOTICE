@@ -60,6 +60,23 @@ Adapted code
   write watch keeps its blocks open while a Metal buffer is made over them,
   adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
   GPL-3.0-or-later), changed for Hayt.
+- apps/hayt/src/steady_areas.rs: places the title's scripts name now and then
+  stay named in between, adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- apps/hayt/src/ray_scene.rs: the title's scene for the rays rests while
+  nothing is built of it, found and measured by COROQ 1.5.1 (commits 43b9a8e
+  and d509653, GPL-3.0-or-later), adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-gpu/src/aside.rs and its use in
+  crates/hayt-gpu/src/metal/texture.rs: write watches of textures no longer
+  shown are let go on a thread of their own, adapted from Silica
+  (https://github.com/Silica01/Silica, commit 08c8645, GPL-3.0-or-later),
+  changed for Hayt.
+- crates/hayt-gpu/src/kept_by_wrap.rs and its use in
+  crates/hayt-gpu/src/descriptor/metal.rs and crates/hayt-gpu/src/metal/memory.rs:
+  kept buffer view entries go only with their own title memory, adapted from
+  Silica (https://github.com/Silica01/Silica, commit 08c8645,
+  GPL-3.0-or-later), changed for Hayt's canonical buffers.
 - crates/hayt-gpu/src/descriptor/inline.rs: the placed-view shape table
   indexed by hash instead of a second copy, adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.

@@ -14,6 +14,7 @@
 //! memory at addresses they compute find its wrap through the page table
 //! (`super::pages`), which wraps enter as they come and go.
 
+use crate::kept_by_wrap::GoneWraps;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -312,6 +313,22 @@ pub(crate) fn wrap_epoch() -> u64 {
 /// recorded segment (letting `queue::pump` skip `stream.resolved` otherwise).
 pub(crate) fn move_epoch() -> u64 {
     MOVE_EPOCH.load(Ordering::Acquire)
+}
+
+/// What a thread's kept buffer view entries are held against (`crate::descriptor::metal`), so that they go
+/// with their own memory and not whenever any memory does. Wraps go only under [`BUILDING`] held for writing.
+static GONE: GoneWraps = GoneWraps::new();
+
+/// Moves when a kept buffer view entry may be one of a wrap that went, or its memory got another buffer.
+/// Unlike [`move_epoch`], a wrap that arrives beside others does not move it: an entry kept lies whole in
+/// its own wrap or span.
+pub(crate) fn gone_stamp() -> u64 {
+    GONE.stamp()
+}
+
+/// The wraps that went.
+pub(crate) fn gone_wraps() -> &'static GoneWraps {
+    &GONE
 }
 
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
@@ -820,6 +837,8 @@ fn span_for_root_view(
                     sync_owned_index_from_spans(&spans);
                     OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
                     MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    // Memory under the span has this one buffer from now on.
+                    GONE.all_went();
                 }
                 Some((p, false))
             }
@@ -1910,6 +1929,8 @@ fn span(
                     sync_owned_index_from_spans(&spans);
                     OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
                     MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    // Memory under the span has this one buffer from now on.
+                    GONE.all_went();
                 }
                 None
             }
@@ -3185,6 +3206,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let exposed2 = super::pages::exposed_or_covered_ids(&recheck_pids);
         let pinned2 = crate::descriptor::metal::live_uses_in_batch(&recheck_wids);
         let mut unwired_ranges = Vec::new();
+        let mut unwired_wids = Vec::new();
         let mut total_bytes = 0u64;
         for (start, len, wid) in still_ok {
             let Some(w) = map.get(&start) else { continue };
@@ -3208,6 +3230,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 }
                 total_bytes = total_bytes.saturating_add(len as u64);
                 unwired_ranges.push((start, len));
+                unwired_wids.push(wid);
                 retired_handles.push(w.handle);
             }
         }
@@ -3218,6 +3241,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         WRAPS_REMOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        GONE.went(&unwired_wids);
         let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
         for (s, l) in unwired_ranges {
             prune_unwired_overlap_in(&mut unwired, s, l);
@@ -3678,6 +3702,7 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
             }
         }
     }
+    GONE.went(&gone_wids);
     if !gone_wids.is_empty() {
         let (views, deferred_slots, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(
             &gone_wids,

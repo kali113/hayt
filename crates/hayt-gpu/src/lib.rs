@@ -142,6 +142,12 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
+// mac: things let go on a thread of their own; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod aside;
+// mac: buffer view entries kept until their own wrap goes; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod kept_by_wrap;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(windows, target_os = "macos"))]
