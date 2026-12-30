@@ -51,6 +51,12 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- crates/hayt-gpu/src/metal/wire_overlay.rs, its use in stream.rs, queue.rs and
+  list/metal.rs, and bridge/metal/wire-overlay.h: overhead wires whose shift is
+  settled at submission, and their smooth offsets, HDR knee and soft edges,
+  adapted from WinMac (https://github.com/sahib453/WinMac, commits 219b658,
+  fc6433c, 0335108 and 1a8172e by sahib453 and Rasmusmart57,
+  GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

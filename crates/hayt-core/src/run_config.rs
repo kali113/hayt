@@ -926,6 +926,9 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_GLASS_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_ONCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_SPREAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_SMOOTH", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_KNEE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_EDGE", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SHADOWS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SLIDERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1608,9 +1611,16 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple9-native-lod-bias"));
-        // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
+        // #551: an Apple-10-only default remains off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
-        set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
+        // The wires' shift is settled at submission, so they no longer flash. 32 soft draws a wire, the HDR knee and soft
+        // edges were played on Apple family 9 (M3 Max) and 10 (M5 Pro) elsewhere; their GPU time is not measured.
+        set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple9-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_ONCE", "1", ValueSource::HardwarePolicy("apple9-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_SPREAD", "1", ValueSource::HardwarePolicy("apple9-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_SMOOTH", "1", ValueSource::HardwarePolicy("apple9-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_KNEE", "4", ValueSource::HardwarePolicy("apple9-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_EDGE", "1", ValueSource::HardwarePolicy("apple9-wires"));
     } else {
         // Apple family 10+ (M5+)
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple10-atomics"));
@@ -2232,7 +2242,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
                             assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "0");
                         }
-                        // Invariant 4: Apple 9 keeps Apple-10-only switches off by default (#551)
+                        // Invariant 4: Apple 9 keeps the Apple-10-only eviction off by default (#551) and draws smooth wires
                         if gpu_family == 9 {
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "1");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "hayt");
@@ -2245,7 +2255,16 @@ mod tests {
                                 if macos_major >= 26 { "1" } else { "0" }
                             );
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
-                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "1");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_ONCE"), "1");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SPREAD"), "1");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "1");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "4");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "1");
+                        } else {
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "0");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "1");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "0");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {

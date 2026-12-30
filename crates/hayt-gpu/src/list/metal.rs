@@ -3699,13 +3699,14 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             && depth.as_ref().is_some_and(|d| d.usage & 1 != 0 && d.resource_id != 0)
             && target.usage & 3 == 3;
         if wire_resolve && let Some(ref d) = depth {
-            crate::metal::wire_overlay::upscaled(desc.jitter);
+            let number = crate::metal::wire_overlay::upscaled(desc.jitter);
             r.current.wire_resolve = Some(crate::metal::wire_overlay::Target {
                 dst: target.handle,
                 depth_resource_id: d.resource_id,
                 input: desc.input_size,
                 output: desc.output_size,
                 jitter: desc.jitter,
+                number,
                 reversed: desc.flags & 0x8 != 0,
                 near: desc.near_plane,
             });
