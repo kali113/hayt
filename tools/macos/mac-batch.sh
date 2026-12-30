@@ -63,5 +63,8 @@ fi
 part "BCPack texture unpacking and changed-byte compare speed (about 10 minutes)" \
     bash tools/macos/mac-batch-bcpack.sh
 
+part "Mac tests of the newest branches on a real chip (about 30 minutes)" \
+    bash tools/macos/mac-batch-host-tests.sh
+
 say ""
 say "Done. Send back: $results"
