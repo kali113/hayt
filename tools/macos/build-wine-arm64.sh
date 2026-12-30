@@ -175,8 +175,12 @@ if [[ ! -d $SRC ]]; then
     echo "cloning upstream Wine ($WINE_ARM64_REF) into $SRC"
     git clone --branch "$WINE_ARM64_REF" --depth 1 "$WINE_ARM64_REPO" "$SRC"
 fi
+# FEX is built again when one of Hayt's patches to it is newer than the build, where its sources are still there.
+NEWEST_FEX_PATCH=( "$ROOT"/tools/macos/patches-fex/*.patch(Nom[1]) )
 if [[ ${SKIP_FEX_BUILD:-0} != 1 ]] && {
-    [[ ! -f $FEX_OUT/build-arm64ec/Bin/libarm64ecfex.dll ]] || [[ ! -f $FEX_OUT/build-unix/libarm64ecfex.so ]]
+    [[ ! -f $FEX_OUT/build-arm64ec/Bin/libarm64ecfex.dll ]] || [[ ! -f $FEX_OUT/build-unix/libarm64ecfex.so ]] || {
+        [[ -e $FEX_OUT/source/.git ]] && [[ "${NEWEST_FEX_PATCH[1]:-}" -nt $FEX_OUT/build-arm64ec/Bin/libarm64ecfex.dll ]]
+    }
 }; then
     "${0:A:h}/build-fex-arm64.sh"
 fi
