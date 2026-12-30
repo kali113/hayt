@@ -196,6 +196,7 @@ options! {
     lds_bounds_elision,
     wave64_ballot_reuse,
     light_descalar,
+    last_step,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.

@@ -19,6 +19,8 @@ thread_local! {
     static JOIN_READS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// `emit::Options::light_descalar` for the programs this thread makes (mac).
     static LIGHT_DESCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `emit::Options::last_step` for the programs this thread makes (mac).
+    static LAST_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     pub(crate) static LOST_DISCARD: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -47,6 +49,7 @@ bool_scope!(TypedFuseScope, TYPED_FUSE);
 // Sets `emit::Options::light_descalar` for the programs this thread makes until
 // it is dropped (mac).
 bool_scope!(LightDescalarScope, LIGHT_DESCALAR);
+bool_scope!(LastStepScope, LAST_STEP);
 
 /// Sets `emit::Options::join_reads` for the programs this thread makes until
 /// it is dropped (mac).
@@ -943,6 +946,10 @@ impl Shader {
         // Mac (`Options::light_descalar`): after the clean-up, which would undo it.
         if self.light_descalar && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
             self.m.light_descalar();
+        }
+        // Mac (`Options::last_step`): after the clean-up, which makes the two values one of a kind.
+        if LAST_STEP.with(std::cell::Cell::get) && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none()) {
+            self.m.last_step();
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.

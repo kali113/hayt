@@ -1627,6 +1627,12 @@ pub(crate) fn light_descalar() -> bool {
     true
 }
 
+/// In a loop, a logarithm or the like of where a round starts is the last round's of where it ended
+/// (`hayt_shader::emit::Options::last_step`). Always on.
+pub(crate) fn last_step() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod shader_clean_tests {
     use super::{lighter_shaders, shader_clean_passes, shader_clean_passes_with_superopt};

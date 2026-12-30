@@ -57,6 +57,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 pub(super) struct Global {
     pub(super) name: String,
     pub(super) ty: Ty,
@@ -203,6 +204,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 pub(super) struct Func {
     pub(super) name: String,
     pub(super) ty: Ty,
@@ -215,6 +217,7 @@ pub(super) struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -274,7 +277,7 @@ pub(crate) enum Votes {
     First,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Module {
     /// True when the shader performs no texture UAV stores/atomics, so explicit-LOD
     /// `textureLoad` / `sampleLevel` / `sampleGrad` calls are invariant across

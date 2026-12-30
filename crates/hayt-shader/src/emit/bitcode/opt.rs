@@ -62,6 +62,7 @@ mod first_lane;
 mod flat;
 mod join_reads;
 mod light_descalar;
+mod last_step;
 #[cfg(test)]
 mod group;
 mod logic;
