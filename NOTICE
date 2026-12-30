@@ -241,6 +241,12 @@ fork are GPL-3.0-or-later. See LICENSE.
   `FEX_HOSTFEATURES` in apps/hayt-cli/src/main.rs: shorter translated code,
   taken from WinMac (https://github.com/sahib453/WinMac, commit d720ca1 by
   Armen Atayan, GPL-3.0-or-later), the last changed for Hayt.
+- crates/hayt-gpu/src/pipeline/metal.rs (`ALIAS_BEFORE`),
+  crates/hayt-gpu/src/metal/stream.rs (`barrier_alias`) and their use in
+  crates/hayt-gpu/src/list/metal.rs: writes made visible at other GPU addresses
+  before two programs only, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 970b8a2 and e31bcc0 by kyrod,
+  GPL-3.0-or-later), changed for Hayt: recorded in the stream, always on.
 
 Included third-party material
 -----------------------------
