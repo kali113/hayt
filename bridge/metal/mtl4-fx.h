@@ -154,8 +154,10 @@ static unsigned mtl4_fg_row_now(void)
 static id<MTLTexture> fg_later_out; // the second made picture, under submit_lock
 static u64 fg_later_w, fg_later_h, fg_later_fmt, fg_later_usage;
 static void fg_flow_release(void);
+#include "fg-car.h"
 static void mtl4_fg_project_release(void)
 {
+    fg_car_release();
     if (fg_later_out) { defer_unresident(fg_later_out); fg_later_out = nil; }
     fg_flow_release();
     if (mtl4_proj_res_map) { defer_unresident(mtl4_proj_res_map); mtl4_proj_res_map = nil; }
@@ -264,7 +266,7 @@ static void mtl4_fx_init(void)
         }
         mtl4_at_pres_v = mtl4_make_arg_table(2, 0, 0, NO);
         mtl4_at_pres_f = mtl4_make_arg_table(4, 8, 0, NO);
-        mtl4_at_pres_c = mtl4_make_arg_table(7, 9, 0, NO);
+        mtl4_at_pres_c = mtl4_make_arg_table(8, 9, 0, NO);
         if (!mtl4_at_pres_v || !mtl4_at_pres_f || !mtl4_at_pres_c) return;
 
         id<MTL4CommandQueue> dq4 = [device newMTL4CommandQueue];
@@ -885,6 +887,9 @@ static BOOL fg_project_encode_mtl4(
         focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), second ? 1.0f / 6.0f : 0.0f
     };
 
+    // The car and camera jumps (fg-car.h) are looked for between two frames whose depth and motion are both there.
+    const BOOL cars = settle && fg_car_ready(device, w, h);
+    const BOOL car_now = cars && valid && !fg_project_no_depth;
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
     if (!ce) return NO;
     if (!fg_async) {
@@ -900,6 +905,8 @@ static BOOL fg_project_encode_mtl4(
                   visibilityOptions:MTL4VisibilityOptionDevice];
     }
     [ce fillBuffer:fg_project_map range:NSMakeRange(0, w * h * (settle ? 4 : 8)) value:0];
+    // What was said of who is played counts only while the frames follow each other.
+    if (cars && (!car_now || fg_car_fresh)) { [ce fillBuffer:fg_car_found range:NSMakeRange(0, FG_CAR_FOUND) value:0]; fg_car_fresh = NO; }
     [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
     [ce setArgumentTable:at_c];
@@ -924,6 +931,13 @@ static BOOL fg_project_encode_mtl4(
         bind();
         [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:shape];
     };
+    if (car_now) {
+        const FGCarParams car = { (float)w, (float)h, sx, sy, (uint32_t)reverse, 0, 0.5f, (float)h / focal };
+        fg_car_encode(ce, at_c, mtl4_pres_push(ubuf, uused, &car, sizeof(car), fg_retain, NULL), depth, mv,
+                      fg_project_depth, fg_project_motion, current, previous);
+        [fg_retain addObject:fg_car_seen[0]];
+        [fg_retain addObject:fg_car_seen[1]];
+    }
     if (settle) {
         float to[2] = { sx, sy };
         u64 to_addr = mtl4_pres_push(ubuf, uused, to, sizeof(to), fg_retain, NULL);
@@ -950,7 +964,7 @@ static BOOL fg_project_encode_mtl4(
     if (settle) {
         // Flow blocks across and down, luma's scale, and what is on: the flow, the scene check, the swap mode's dot, the
         // HUD being in the picture, the HUD's cover beside a scene without it (fg-scene.h).
-        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, (int32_t)fg_flow_div(), (fg_settle_mode() == 2 ? 7 : 3) | (unsplit ? 8 : 0) | (layered ? 16 : fg_shadow_checks() ? 32 : 0) };
+        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, (int32_t)fg_flow_div(), (fg_settle_mode() == 2 ? 7 : 3) | (unsplit ? 8 : 0) | (layered ? 16 : fg_shadow_checks() ? 32 : 0) | (car_now ? 64 : 0) };
         [at_c setAddress:fg_flow_field.gpuAddress atIndex:3];
         [at_c setAddress:fg_flow_scene.gpuAddress atIndex:4];
         [at_c setAddress:mtl4_pres_push(ubuf, uused, flow, sizeof(flow), fg_retain, NULL) atIndex:5];
@@ -959,6 +973,9 @@ static BOOL fg_project_encode_mtl4(
     [at_c setTexture:previous.gpuResourceID atIndex:3];
     if (settle) {
         [at_c setAddress:fg_hud_tiles.gpuAddress atIndex:6];
+        // (bound even where the passes could not be made: the settle step reads it only when they ran)
+        [at_c setAddress:(cars ? fg_car_found : fg_project_camera).gpuAddress atIndex:7];
+        if (cars) [fg_retain addObject:fg_car_found];
         [at_c setTexture:(layered ? fg_scene_cover : ui).gpuResourceID atIndex:8];
         if (layered && fg_retain) [fg_retain addObject:fg_scene_cover];
     }

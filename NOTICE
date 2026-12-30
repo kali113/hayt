@@ -459,6 +459,13 @@ Adapted third-party GPL-3.0-or-later code
   credits the idea and the first working version of it to 6e656f73.
   The Core ML models are written on the user's Mac from AMD's model there and
   are never part of this repository.
+- bridge/metal/fg-car.h (the kernels fo_lost, fo_cam and fo_car and their
+  helpers copied as they are; fc_prep cut down from fo_prep) and the car step
+  in bridge/metal/fg-settle-source.h that uses them: camera jumps and the turn
+  and shift of the player's car in made frames, adapted from Silica
+  (https://github.com/Silica01/Silica, tools/metal/bridge/fg-own.h at commit
+  35c970f, GPL-3.0-or-later), Copyright (C) 2026 Silica Dev and Silica
+  contributors and WinMac contributors, changed for Hayt on 2026-12-30.
 - AMD Redstone x3 and x4 (`HAYT_REDSTONE_FG_FACTOR`): bridge/metal/redstone-times.h,
   redstone-marks.h, redstone-row.h and fg-rows.h, and what uses them in
   redstone-glue.h, redstone-late.h, redstone-spare.h, redstone-turn.h,

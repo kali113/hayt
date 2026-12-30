@@ -597,6 +597,8 @@ MetalFX makes the middle frame only, so both are made by the settle step, which 
 
 This has not been measured in Hayt yet. In the project it comes from, on Apple family 10 (one M5 Pro, 1080p output, 30 rendered frames a second), it took 2.8 ms more GPU time for each rendered frame, and the rendered frame reached the screen about 11 ms later than with `2`. The built-in display cannot show 90 frames a second evenly. It was not measured on Apple family 9.
 
+With the settle step, made frames also look for two things it cannot tell on its own. Where the camera is somewhere else at once and the title does not say so, the rendered frame is shown in place of a mix. While the view swings about the car or the car slides, a turn and a shift are fitted to what goes with it and taken where they make both rendered frames show the same thing. The log says `FG car and camera jumps unavailable` if these passes could not be made. Not measured or judged in the title.
+
 `HAYT_METALFX_FG_FACTOR=2` goes back to one generated frame. With `HAYT_PACE_32=1` the lines `pace32 thirds` tell when the pictures of a frame were ready and due.
 
 ### AMD Redstone x3 and x4

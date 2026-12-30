@@ -255,6 +255,7 @@ static id<MTLTexture> fg_scene_cover;
 static u64 now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void make_resident(id<MTLAllocation> a) { [residency addAllocation:a]; [residency commit]; }
 static void defer_unresident(id<MTLAllocation> a) { (void)a; }
+static void residency_commit_dirty(void *q) { (void)q; }
 static uint64_t mtl4_pres_push(id<MTLBuffer> b, size_t *used, const void *p, size_t n, NSMutableArray *r, NSMutableArray **u)
 {
     (void)r; (void)u;
@@ -265,6 +266,7 @@ static uint64_t mtl4_pres_push(id<MTLBuffer> b, size_t *used, const void *p, siz
 }
 #include "tools/metal/fg-projection/projected.h"
 #include "bridge/metal/fg-settle.h"
+#include "bridge/metal/fg-car.h"
 static BOOL fg_shadow_checks(void) { return NO; }
 static void mtl4_fg_project_sync_residency(void)
 {
@@ -417,6 +419,63 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
 #undef HUD
     free(px); free(want); free(m);
 }
+// fg-car.h on made-up pictures: a car ahead turns in the picture above a world that stands still. The turn and shift it
+// finds must lead each place of the car where its motion does, and a second run on a car at rest must find nothing to do.
+static void car_turns(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
+                      dispatch_semaphore_t done)
+{
+    enum { X0 = 224, X1 = 416, Y0 = 162, Y1 = 288 };
+    const MTLRegion drawn = MTLRegionMake2D(0, 0, W, H), all = MTLRegionMake2D(0, 0, OW, OH);
+    id<MTLTexture> depth = picture(MTLPixelFormatR32Float, W, H), motion = picture(MTLPixelFormatRG32Float, W, H), shown = picture(MTLPixelFormatRGBA8Unorm, OW, OH);
+    float *z = malloc(W * H * 4), *m = malloc(W * H * 8);
+    uint32_t *px = malloc(OW * OH * 4);
+    for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(grain(x, y));
+    [shown replaceRegion:all mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
+    id<MTLBuffer> back = [device newBufferWithLength:FG_CAR_FOUND options:MTLResourceStorageModeShared];
+    make_resident(back);
+    assert(fg_car_ready(device, W, H));
+    for (int turning = 1; turning >= 0; turning--) {
+        const float angle = turning ? 0.08f : 0.0f, cx = W / 2, cy = (Y0 + Y1) / 2, co = cosf(angle), si = sinf(angle);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const int i = y * W + x, car = x >= X0 && x < X1 && y >= Y0 && y < Y1;
+            const float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+            z[i] = car ? 1.0f / 16 : 1.0f / (64 + 4 * (x % 16) + (H - y));
+            m[2 * i] = car ? co * dx - si * dy - dx : 0;
+            m[2 * i + 1] = car ? si * dx + co * dy - dy : 0;
+        }
+        [depth replaceRegion:drawn mipmapLevel:0 withBytes:z bytesPerRow:W * 4];
+        [motion replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
+        const FGCarParams p = { W, H, 1, 1, 1, 0, 0.5f, 1.15f };
+        [al reset];
+        [cb beginCommandBufferWithAllocator:al];
+        size_t used = 0;
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce fillBuffer:fg_car_found range:NSMakeRange(0, FG_CAR_FOUND) value:0];
+        [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce setArgumentTable:at];
+        fg_car_encode(ce, at, mtl4_pres_push(numbers, &used, &p, sizeof p, nil, NULL), depth, motion, depth, motion, shown, shown);
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce copyFromBuffer:fg_car_found sourceOffset:0 toBuffer:back destinationOffset:0 size:FG_CAR_FOUND];
+        [ce endEncoding];
+        [cb endCommandBuffer];
+        go(q, cb, done);
+        const float (*found)[4] = back.contents;
+        double worst = 0;
+        for (int y = Y0 + 8; turning && y < Y1; y += 24) for (int x = X0 + 8; x < X1; x += 24) {
+            const float far = 16, h[4] = { (x + 0.5f - 0.5f * W) / H * far, (y + 0.5f - 0.5f * H) / H * far, far, 1 };
+            float was[3] = { 0, 0, 0 };
+            for (int r = 0; r < 3; r++) for (int k = 0; k < 4; k++) was[r] += found[20 + r][k] * h[k];
+            const double ex = was[0] / was[2] * H + 0.5 * W - (x + 0.5) - m[2 * (y * W + x)], ey = was[1] / was[2] * H + 0.5 * H - (y + 0.5) - m[2 * (y * W + x) + 1];
+            worst = fmax(worst, sqrt(ex * ex + ey * ey));
+        }
+        printf("fg-settle: car %s: holds %.0f, on foot %.0f, a jump %.0f, off by %.2f drawn pixels at worst\n", turning ? "turning" : "at rest",
+               found[29][0], found[29][1], found[32][0], worst);
+        assert(found[32][0] == 0);
+        if (turning) assert(found[29][0] > 0 && found[29][1] != 2 && worst < 1.0);
+        else assert(found[29][0] == 0 || found[29][1] == 2);
+    }
+    free(z); free(m); free(px);
+}
 int main(void)
 {
     @autoreleasepool {
@@ -429,7 +488,7 @@ int main(void)
         id<MTL4CommandAllocator> al = [device newCommandAllocator];
         id<MTL4CommandBuffer> cb = [device newCommandBuffer];
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
-        ad.maxBufferBindCount = 7; ad.maxTextureBindCount = 9; // the bridge's own table
+        ad.maxBufferBindCount = 8; ad.maxTextureBindCount = 9; // the bridge's own table
         id<MTL4ArgumentTable> at = [device newArgumentTableWithDescriptor:ad error:nil];
         id<MTLBuffer> numbers = [device newBufferWithLength:65536 options:MTLResourceStorageModeShared];
         make_resident(numbers);
@@ -515,6 +574,7 @@ int main(void)
             box_cells += key != AT(0, 0) || thin != key;
         }
         assert(box_cells > 100); // the picture has places where it matters
+        if (scene == 0 && !fg_project_thirds()) car_turns(q, al, cb, at, numbers, done);
         if (fg_project_thirds()) { thirds(q, al, cb, at, numbers, done, pic, depth, motion, ui, was); return 0; }
         // A hard cut, to a brighter place: no mix of the two, the new picture as it is. Without one it was not taken for one.
         const float calm = cut_seen(q, al, cb, done);
