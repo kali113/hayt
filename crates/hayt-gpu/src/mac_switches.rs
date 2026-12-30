@@ -1114,6 +1114,15 @@ fn init_structure_views() -> bool {
     })
 }
 
+/// mac, `HAYT_MTL4_RT_LANE=1` (`HardwarePolicy`: Apple family 10 alone; `0` turns it off): structure builds that read
+/// no title memory run beside what the title's list holds after them, and what is given a structure waits
+/// (`bridge/metal/rt-lane.h`, which also keeps every other family in one order whatever this says). Only the Metal 4
+/// command path reads the marks it takes.
+pub(crate) fn metal_rt_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HAYT_MTL4_RT_LANE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// mac, `HAYT_METAL_RT=1` (off unless set; `docs/metal/ray-tracing-roadmap.md`, Stage 1):
 /// Metal acceleration structures are built from the title's own builder calls, beside the
 /// console's structures (`crate::bvh`, `crate::metal::rt`). It needs the builder running

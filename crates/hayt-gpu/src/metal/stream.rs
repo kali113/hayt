@@ -290,6 +290,12 @@ pub(crate) struct Stream {
     /// joined at submission with no order between them), after any other command, after a dispatch whose reach
     /// is not known, with more ranges than are kept.
     run_known: bool,
+    /// Structure commands pushed now may run beside what follows them ([`Stream::rt_beside`]).
+    beside: bool,
+    /// Header flags of the next command.
+    flags: u64,
+    /// The word index of the open render pass's header.
+    pass_at: Option<usize>,
     /// Its allocations have the size of what is in them ([`Stream::finished`]).
     trimmed: bool,
 }
@@ -426,9 +432,48 @@ impl Stream {
         }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
-        self.words.push(kind as u64 | len << 16);
+        let mut flags = std::mem::take(&mut self.flags);
+        match kind {
+            Kind::BuildBottom | Kind::BuildTop | Kind::RtCopy | Kind::RtSize if self.beside => flags |= Self::BESIDE,
+            Kind::Pass => self.pass_at = Some(self.words.len()),
+            Kind::EndPass => self.pass_at = None,
+            _ => {}
+        }
+        self.words.push(kind as u64 | len << 16 | flags);
         self.words.extend_from_slice(operands);
         self.commands += 1;
+    }
+
+    // The marks `bridge/metal/rt-lane.h` reads in a command's header, set only where structures are built beside
+    // the drawing (`mac_switches::metal_rt_lane`): without them the bridge encodes all in one order.
+    /// A structure command that may run beside what follows it.
+    const BESIDE: u64 = 1 << 32;
+    /// A dispatch of a program that is given no ray structure: it need not wait for what runs beside.
+    const NO_RAYS: u64 = 1 << 33;
+    /// A copy that reads what structure commands write, or a render pass with a draw that may trace.
+    const READS: u64 = 1 << 34;
+
+    /// From here on (`false`: no longer) structure commands may run beside what follows them: they read no title
+    /// memory, so nothing recorded after them can write what they read.
+    pub(crate) fn rt_beside(&mut self, on: bool) {
+        self.beside = on;
+    }
+
+    /// The next command, a dispatch, is given no ray structure.
+    pub(crate) fn no_rays(&mut self) {
+        self.flags |= Self::NO_RAYS;
+    }
+
+    /// The next command, a copy, reads what a structure command writes: it waits for those that run beside.
+    pub(crate) fn reads_structures(&mut self) {
+        self.flags |= Self::READS;
+    }
+
+    /// A draw of the open render pass may trace: the pass is marked, and the bridge builds nothing beside any more.
+    pub(crate) fn pass_traces(&mut self) {
+        if let Some(at) = self.pass_at {
+            self.words[at] |= Self::READS;
+        }
     }
 
     pub(crate) fn spatial_upscale(&mut self, src: Handle, dst: Handle, input: [u32; 2], output: [u32; 2]) {
@@ -1572,6 +1617,47 @@ mod tests {
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);
+    }
+
+    #[test]
+    fn only_marked_commands_carry_the_lanes_bits() {
+        let mut s = Stream::default();
+        s.build_top(1, 0, 256, (2, 0), (3, 0), 1);
+        s.rt_beside(true);
+        s.build_top(1, 0, 256, (2, 0), (3, 0), 1);
+        s.copy((4, 0), (5, 0), 4);
+        s.rt_copy(6, 1, false);
+        s.rt_size(1, (4, 0));
+        s.rt_beside(false);
+        s.rt_copy(6, 1, false);
+        s.reads_structures();
+        s.copy((4, 0), (5, 0), 4);
+        s.copy((4, 0), (5, 0), 4);
+        s.no_rays();
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        let w = s.words().to_vec();
+        let mut heads = Vec::new();
+        let mut at = 0;
+        while at < w.len() {
+            heads.push((w[at] & 0xffff, w[at] >> 32));
+            at += (w[at] >> 16 & 0xffff) as usize;
+        }
+        // (kind, the bits above kind and length: 1 beside, 2 no rays, 4 reads)
+        assert_eq!(heads, [(30, 0), (30, 1), (3, 0), (34, 1), (35, 1), (34, 0), (3, 4), (3, 0), (1, 2), (1, 0)]);
+        // A draw that may trace marks its own pass, not one that has ended.
+        let mut s = Stream::default();
+        s.pass_traces();
+        s.pass(&[], None, None, (16, 16), 1, 1);
+        let first = s.words()[0];
+        s.pass_traces();
+        assert_eq!(s.words()[0], first | 4 << 32);
+        s.end_pass();
+        s.pass(&[], None, None, (16, 16), 1, 1);
+        s.end_pass();
+        let ended = s.words().to_vec();
+        s.pass_traces();
+        assert_eq!(s.words(), ended);
     }
 
     #[test]

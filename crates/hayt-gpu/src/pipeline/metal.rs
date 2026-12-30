@@ -112,6 +112,10 @@ pub(crate) struct MetalPipeline {
     pub(crate) heap_ray_queries: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
     pub(crate) heap_only_rtas: bool,
+    /// A program of its may be given a ray structure: what it records waits for structures built beside the drawing
+    /// (`bridge/metal/rt-lane.h`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) traces: bool,
 }
 
 /// Releases a Metal handle once no recorded or running command buffer may use it.
@@ -978,6 +982,7 @@ impl MetalPipeline {
         let host: Vec<(&hayt_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = super::layout::layout(&host, compute.is_some(), true);
+        let traces = host.iter().any(|(h, _)| may_trace(h));
         let stage_samplers = |lay: &Layout, v: Visibility| {
             if prebuild {
                 return 0;
@@ -1042,6 +1047,7 @@ impl MetalPipeline {
                     overlay: Default::default(),
                     heap_ray_queries,
                     heap_only_rtas,
+                    traces,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -1443,8 +1449,15 @@ impl MetalPipeline {
             overlay: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
+            traces,
         }))
     }
+}
+
+/// Whether `host` may be given a ray structure: its DXIL asks for ray queries, or it binds one of the structure views'
+/// slots (a replacement's `t248` to `t251`, and the positions' views beside them).
+fn may_trace(host: &hayt_shader::emit::HostShader) -> bool {
+    host.uses_ray_queries() || host.root_srvs.iter().chain(&host.root_uavs).any(|&slot| crate::shader_replace::is_rtas_slot(slot))
 }
 
 /// Parses a comma-separated list of compute shader hashes for

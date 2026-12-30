@@ -1649,7 +1649,10 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         count(C_NO_MEMORY, 1);
         return Vec::new();
     };
+    // A structure's copy reads no title memory.
+    stream.rt_beside(crate::mac_switches::metal_rt_lane());
     stream.rt_copy(object.handle, from.object.handle, compacting);
+    stream.rt_beside(false);
     STAGE3[2].fetch_add(1, Ordering::Relaxed);
     if compacting {
         STAGE3[3].fetch_add(1, Ordering::Relaxed);
@@ -2172,6 +2175,10 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
         }
     }
     for (slot, place, ask) in copies {
+        // Its size may be written by a command that runs beside.
+        if crate::mac_switches::metal_rt_lane() {
+            stream.reads_structures();
+        }
         stream.copy((sizes.buffer.handle(), slot), (place.handle, place.offset), 4);
         stream.fix_place(2, 3, ask, 4);
         written.push(ask);
@@ -2480,6 +2487,10 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             _ => None,
         })
         .collect();
+    // Apple family 10: what follows builds from layer memory alone (the passes above copied what it reads of the
+    // title's), so it may run beside what the list holds after the call. Not where a geometry is read in the title's own
+    // memory: nothing would keep the title's later commands from writing there meanwhile.
+    stream.rt_beside(crate::mac_switches::metal_rt_lane() && placed.iter().all(|p| p.fixes.is_empty()));
     let mut sized = descs.into_iter();
     let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
     // Defer compacted-size queries and top-level side-buffer copies past the build loop so
@@ -2676,6 +2687,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     for (handle, slot) in pending_sizes {
         stream.rt_size(handle, slot);
     }
+    stream.rt_beside(false);
     for (src, dst, bytes) in pending_side_copies {
         stream.copy(src, dst, bytes);
     }

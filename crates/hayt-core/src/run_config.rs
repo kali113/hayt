@@ -761,6 +761,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     // Metal 3 queue for the Metal 4 queue's ray-structure commands (Apple 7-8 policy below; bridge-config.h reserved[2..4]).
     SettingSpec { key: "HAYT_MTL4_RT_M3", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_RT_M3_LEAN", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MTL4_RT_LANE", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_NATIVE_LOD_BIAS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -1706,6 +1707,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        // Ray structures are built beside the drawing that follows them (bridge/metal/rt-lane.h): family 10 alone, as
+        // M3 and M4 hang around ray work and M1 and M2 build on a Metal 3 queue. Measured by its author on one M5.
+        if h.gpu_family == 10 && h.macos_major >= 26 {
+            set(&mut entries, "HAYT_MTL4_RT_LANE", "1", ValueSource::HardwarePolicy("apple10-rt-lane"));
+        }
     }
 
     if h.ram_gb <= 16 {
@@ -2383,6 +2389,31 @@ pub fn resolve_from_process(repo_root: Option<&Path>) -> ResolvedConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ray_structures_are_built_beside_on_apple_family_10_alone() {
+        for gpu_family in [7u32, 8, 9, 10, 11] {
+            for ram_gb in [16u32, 36] {
+                for macos_major in [15u32, 26, 27] {
+                    for rays in ["0", "1"] {
+                        let host = HostCaps { gpu_family, ram_gb, macos_major, ..HostCaps::default() };
+                        let mut explicit_env = BTreeMap::new();
+                        explicit_env.insert("HAYT_RAYS".to_owned(), rays.to_owned());
+                        let r = resolve(&ResolveInput { host, explicit_env, ..Default::default() });
+                        let on = gpu_family == 10 && macos_major >= 26;
+                        assert_eq!(r.get("HAYT_MTL4_RT_LANE") == "1", on, "family {gpu_family}, {ram_gb} GB, macOS {macos_major}, rays {rays}");
+                        if on {
+                            assert_eq!(r.entries["HAYT_MTL4_RT_LANE"].source, ValueSource::HardwarePolicy("apple10-rt-lane"));
+                        }
+                    }
+                }
+            }
+        }
+        // Turned off by hand.
+        let host = HostCaps { gpu_family: 10, macos_major: 27, ..HostCaps::default() };
+        let explicit_env = BTreeMap::from([("HAYT_MTL4_RT_LANE".to_owned(), "0".to_owned())]);
+        assert_eq!(resolve(&ResolveInput { host, explicit_env, ..Default::default() }).get("HAYT_MTL4_RT_LANE"), "0");
+    }
 
     #[test]
     fn exhaustive_host_caps_safety_matrix() {
