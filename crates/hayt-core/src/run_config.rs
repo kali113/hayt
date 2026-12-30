@@ -856,6 +856,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FACTOR", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
+    // The player's choice alone: 2 on every chip.
+    SettingSpec { key: "HAYT_REDSTONE_FG_FACTOR", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     // Metal 3 queue for the Metal 4 queue's ray-structure commands (Apple 7-8 policy below; bridge-config.h reserved[2..4]).
@@ -1078,6 +1080,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_HDR_SLIDERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RAY_START", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_GRID_LAYERS", category: SettingCategory::EngineBaseline, default_value: "16", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID_LAYERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HAIR_BLUR", category: SettingCategory::EngineBaseline, default_value: "0.35", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LOOKUP_ARCHIVES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1171,6 +1175,11 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_FSR4_PREPARE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_READ_AHEAD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CULL_AREA_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MIXER_MATH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MIXER_DIRECT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_BONE_MATRICES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_HIDDEN_CHECK", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PATH_TABLE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CAMERA_TURN", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SMALL_ATOMICS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WAIT_EVENTS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -2343,6 +2352,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_OWN_LIGHTS", "1", ValueSource::HardwarePolicy("apple9-lighter-shaders"));
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
+        // Once the GPU has lost an order, nothing short runs right ahead of ray tracing (bridge/metal/ray-start.h). M3 and M4
+        // are the chips that lost work there. Not proven to help.
+        set(&mut entries, "HAYT_METAL_RAY_START", "1", ValueSource::HardwarePolicy("apple9-ray-start"));
         // The wires' shift is settled at submission, so they no longer flash. 32 soft draws a wire, the HDR knee and soft
         // edges were played on Apple family 9 (M3 Max) and 10 (M5 Pro) elsewhere; their GPU time is not measured.
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple9-wires"));
@@ -3308,7 +3320,9 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "1");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "4");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "1");
+                            assert_eq!(resolved.get("HAYT_METAL_RAY_START"), "1");
                         } else {
+                            assert_eq!(resolved.get("HAYT_METAL_RAY_START"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_SMOOTH"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_KNEE"), "1");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_EDGE"), "0");
@@ -3407,6 +3421,11 @@ mod tests {
                             "HAYT_FSR4_PREPARE",
                             "HAYT_NO_READ_AHEAD",
                             "HAYT_CULL_AREA_FIX",
+                            "HAYT_MIXER_MATH",
+                            "HAYT_MIXER_DIRECT",
+                            "HAYT_BONE_MATRICES",
+                            "HAYT_HIDDEN_CHECK",
+                            "HAYT_PATH_TABLE",
                             "HAYT_METAL_SMALL_ATOMICS",
                             "HAYT_WAIT_EVENTS",
                             "HAYT_TEXTURE_RECORDS",
@@ -4449,6 +4468,23 @@ mod tests {
     #[test]
     fn redstone_neural_from_apple9_on() {
         assert_eq!([7, 8, 9, 10, 11].map(redstone_neural_for_host), [false, false, true, true, true]);
+    }
+
+    #[test]
+    fn redstone_makes_one_picture_unless_the_player_asks_for_more() {
+        let resolved = |family: u32, env: BTreeMap<String, String>| {
+            resolve(&ResolveInput {
+                host: HostCaps { gpu_family: family, redstone_installed: true, ..HostCaps::default() },
+                explicit_env: env,
+                ..ResolveInput::default()
+            })
+        };
+        for family in 7..=10 {
+            assert_eq!(resolved(family, BTreeMap::new()).get("HAYT_REDSTONE_FG_FACTOR"), "2", "apple{family}");
+        }
+        let four = resolved(10, BTreeMap::from([("HAYT_REDSTONE_FG_FACTOR".to_owned(), "4".to_owned())]));
+        assert_eq!(four.get("HAYT_REDSTONE_FG_FACTOR"), "4");
+        assert_eq!(four.get("HAYT_METALFX_FG_FACTOR"), "3");
     }
 
     #[test]

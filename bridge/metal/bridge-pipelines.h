@@ -349,7 +349,8 @@ static NTSTATUS make_pipeline(void *p)
     int warm_ir = (a->kind & WARM_IR_ONLY) != 0;
     int warm_ir_compute = (a->kind & WARM_IR_COMPUTE) != 0;
     not_cached = 0;
-    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY | WARM_IR_COMPUTE);
+    const unsigned rays = a->kind & TRACES_RAYS ? RAYS_BIND_BIT : 0;
+    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY | WARM_IR_COMPUTE | TRACES_RAYS);
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -503,7 +504,7 @@ static NTSTATUS make_pipeline(void *p)
         }
         if (cfn.is_direct_air) {
             objc_setAssociatedObject(pipeline, &direct_air_bind_key,
-                                     @((unsigned)(0x80u | (cfn.heap_mask & 7u))),
+                                     @((unsigned)(0x80u | (cfn.heap_mask & 7u)) | rays),
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         a->handle = hand_out(pipeline);
@@ -580,6 +581,7 @@ static BOOL fg_composite_blend(const struct graphics_args *a)
 }
 
 #include "wire-overlay.h"
+#include "lamp-grid.h"
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -587,6 +589,8 @@ static NTSTATUS make_graphics(void *p)
     not_cached = 0;
     int wire = (a->kind & WIRE_OVERLAY) != 0;
     a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY);
+    const u64 apart = lamp_layers_may(a->kind) ? APART : 0;
+    a->kind &= ~APART;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -680,7 +684,7 @@ static NTSTATUS make_graphics(void *p)
                 if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_RENDER][0]) {
                     if (@available(macOS 26.0, *)) {
                         u64 in_n = a->inputs < 16 ? a->inputs : 16;
-                        NSData *dkey = MTL4_PSO_DEDUP_KEY(a, 1, dual, a->topology, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0]));
+                        NSData *dkey = MTL4_PSO_DEDUP_KEY(a, 1, dual, a->topology | apart, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0]));
                         MTL4_PSO_PREBUILD_SKIP(dkey, a, t);
                         if (!(pipeline = mtl4_pso_cache_get(dkey))) {
                             MTL4RenderPipelineDescriptor *d4 = [MTL4RenderPipelineDescriptor new];
@@ -694,7 +698,8 @@ static NTSTATUS make_graphics(void *p)
                             d4.rasterizationEnabled = (fragment != nil || has_col4 || a->depth != 0 || a->stencil != 0) ? YES : NO;
                             d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                             if (vdesc) d4.vertexDescriptor = vdesc;
-                            NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 1, a->topology, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0])) : nil;
+                            if (apart) d4.maxVertexAmplificationCount = 2;      // lamp-grid.h
+                            NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 1, a->topology | apart, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0])) : nil;
                             pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_RENDER, "render-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
                         if (pipeline && prebuild_mode()) {
@@ -723,6 +728,7 @@ static NTSTATUS make_graphics(void *p)
                     d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                     d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                     if (vdesc) d.vertexDescriptor = vdesc;
+                    if (apart) d.maxVertexAmplificationCount = 2;               // lamp-grid.h
                     if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_RENDER)) {
                         d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_RENDER];
                         pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];

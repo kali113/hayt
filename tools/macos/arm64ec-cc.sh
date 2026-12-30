@@ -21,6 +21,8 @@ CXX_BIN="${BIN:+$BIN/}arm64ec-w64-mingw32-clang++"
 # matches gnullvm and avoids pulling in MinGW C++ exception personality symbols.
 is_mimalloc=0
 is_cpp=0
+# What every M chip has, as .cargo/config.toml says for Rust; a flag of the caller's comes later and wins.
+set -- -mcpu=apple-m1 "$@"
 for a in "$@"; do
     case "$a" in
         *mimalloc-static.cc) is_mimalloc=1 ;;

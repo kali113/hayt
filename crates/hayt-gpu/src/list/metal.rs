@@ -3848,6 +3848,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.apply_pending_twin_uses();
         r.refresh_heap_structures(p);
         r.initialize_probe_rays(p);
+        if p.alias_before {
+            r.current.stream.barrier_alias();
+        }
         // A barrier held at the end of the stream that is about memory this dispatch cannot reach stays behind
         // it: the dispatch need not wait for the ones before it.
         // (`barrier_reach`.) One nothing depends on is dropped. What this dispatch may touch is kept for the
@@ -5246,6 +5249,9 @@ impl Recording {
                 self.current.stream.drain(wait);
             }
             self.initialize_probe_rays(p);
+            if p.alias_before {
+                self.current.stream.barrier_alias();
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             if crate::mac_switches::metal_rt_lane() && !p.traces {
                 self.current.stream.no_rays();

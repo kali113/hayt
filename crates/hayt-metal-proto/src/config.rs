@@ -43,6 +43,11 @@ pub const REDSTONE_MATH_SIMD32: u64 = 3;
 pub const REDSTONE_NEURAL_SHIFT: u32 = 16;
 pub const REDSTONE_NEURAL_MASK: u64 = 0xff;
 
+/// Pictures shown for each rendered one with Redstone (`HAYT_REDSTONE_FG_FACTOR`): `reserved[0]` byte 3 holds 3 or 4,
+/// or 0 for the ordinary 2.
+pub const REDSTONE_PICTURES_SHIFT: u32 = 24;
+pub const REDSTONE_PICTURES_MASK: u64 = 0xff;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -170,6 +175,11 @@ impl BridgeConfig {
             Some(_) => (1, FG_KIND_METALFX),
             None => (1, FG_KIND_METALFX),
         };
+        let redstone_pictures = match get("HAYT_REDSTONE_FG_FACTOR").map(str::trim) {
+            Some("3") => 3,
+            Some("4") => 4,
+            _ => 0,
+        };
         let fg_spacing = match get("HAYT_METALFX_FG_SPACING").map(str::trim) {
             Some(v)
                 if v.is_empty()
@@ -221,7 +231,7 @@ impl BridgeConfig {
             // ABI 42 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
             // `reserved[3]` carries HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
             reserved: [
-                fg_kind,
+                fg_kind | (redstone_pictures << REDSTONE_PICTURES_SHIFT),
                 0,
                 num("HAYT_MTL4_RT_M3", 0).min(2),
                 flag("HAYT_MTL4_RT_M3_LEAN", 0),
@@ -329,6 +339,13 @@ mod tests {
         assert_eq!(rs.reserved[0], FG_KIND_REDSTONE | REDSTONE_MATH_M5 << 8 | 1 << 16);
         rs.set_redstone_neural(false);
         assert_eq!(rs.reserved[0], FG_KIND_REDSTONE | REDSTONE_MATH_M5 << 8);
+        for (factor, byte) in [("2", 0), ("3", 3), (" 4 ", 4), ("5", 0), ("", 0)] {
+            env.insert("HAYT_REDSTONE_FG_FACTOR".to_owned(), factor.to_owned());
+            let mut row = BridgeConfig::from_env_map(&env);
+            row.set_redstone_math(REDSTONE_MATH_M5);
+            row.set_redstone_neural(true);
+            assert_eq!(row.reserved[0], FG_KIND_REDSTONE | REDSTONE_MATH_M5 << 8 | 1 << 16 | byte << 24, "{factor:?}");
+        }
         assert_eq!(rs.reserved[2], 0);
         assert_eq!(rs.reserved[3], 0);
     }

@@ -315,6 +315,17 @@ fork are GPL-3.0-or-later. See LICENSE.
   LGPL-2.1-or-later like Wine): at most 32 unread controller reports, taken
   unchanged from the same fork (commit 1e50922 by MarvinCdr, after WinMac's
   pull request #695).
+- tools/macos/patches-fex/0003-fexcore-shorter-immediates-avx-high-stores-fpcr.patch
+  (a patch to FEX-Emu, MIT), its place in tools/macos/build-fex-arm64.sh and
+  `FEX_HOSTFEATURES` in apps/hayt-cli/src/main.rs: shorter translated code,
+  taken from WinMac (https://github.com/sahib453/WinMac, commit d720ca1 by
+  Armen Atayan, GPL-3.0-or-later), the last changed for Hayt.
+- crates/hayt-gpu/src/pipeline/metal.rs (`ALIAS_BEFORE`),
+  crates/hayt-gpu/src/metal/stream.rs (`barrier_alias`) and their use in
+  crates/hayt-gpu/src/list/metal.rs: writes made visible at other GPU addresses
+  before two programs only, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 970b8a2 and e31bcc0 by kyrod,
+  GPL-3.0-or-later), changed for Hayt: recorded in the stream, always on.
 
 - crates/hayt-shader/src/emit/lower/first_active.rs and
   first_active_tests.rs (`HAYT_FIRST_ACTIVE_LANE`): the first active lane of a
@@ -339,6 +350,32 @@ fork are GPL-3.0-or-later. See LICENSE.
   in one call and kept texture levels by the memory left, adapted from WinMac
   (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5
   by james1238, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-loader/src/mixer_math.rs and four.rs: the title's tone filters
+  and resampler four samples at a time, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
+  mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that the same sums
+  run in NEON. The mixer mixing its blocks itself comes from the WinMac fork
+  https://github.com/MarvinCdr/WinMac_M1_M2 (mixer_direct.rs), which has it
+  from Silvex (https://github.com/zidhuship/silvex, Copyright (C) 2026
+  Sidharth S and the WinMac contributors), all GPL-3.0-or-later.
+- crates/hayt-loader/src/path_table.rs: a path search's table emptied by its
+  entries, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  ea2450d4 by mattvicemusic, GPL-3.0-or-later), changed for Hayt's loader.
+- crates/hayt-loader/src/hidden_check.rs: the title's search for hidden objects
+  with less work, adapted from WinMac (https://github.com/sahib453/WinMac,
+  commits b47e090d by Petre and df66fd63 by mattvicemusic, which name earlier
+  GPL-3.0-or-later projects as its source; GPL-3.0-or-later), rewritten for
+  Hayt so that the same sums run in NEON.
+- crates/hayt-loader/src/bone_matrices.rs: the title's bone matrices with less
+  work, adapted from WinMac (https://github.com/sahib453/WinMac, commit
+  e16ccbea by Petre, which names earlier GPL-3.0-or-later projects as its
+  source; GPL-3.0-or-later), rewritten for Hayt so that the same sums run in
+  NEON.
+- .cargo/config.toml, tools/macos/arm64ec-cc.sh and
+  crates/hayt-audio/src/dsp/convolve.rs: the ARM64EC build made for the M1 and
+  later, and its reverb in NEON, adapted from Silica
+  (https://github.com/Silica01/Silica, commit 8aac4bd, GPL-3.0-or-later),
+  changed for Hayt.
 
 - apps/hayt/src/rt_room.rs (`HAYT_RT_ROOM`): room for the moving things of a
   busy street in the scene for the rays, adapted from tequila
@@ -390,6 +427,16 @@ Adapted third-party GPL-3.0-or-later code
   credits the idea and the first working version of it to 6e656f73.
   The Core ML models are written on the user's Mac from AMD's model there and
   are never part of this repository.
+- AMD Redstone x3 and x4 (`HAYT_REDSTONE_FG_FACTOR`): bridge/metal/redstone-times.h,
+  redstone-marks.h, redstone-row.h and fg-rows.h, and what uses them in
+  redstone-glue.h, redstone-late.h, redstone-spare.h, redstone-turn.h,
+  fg-presenter.h and mtl4-fx.h, are adapted from HybridMac (GPL-3.0-or-later),
+  Copyright (C) 2026 bobaknabe, and changed for Hayt on 2026-12-30: Hayt's own
+  deferred presenter shows the pictures, and the marks are laid over by a
+  compute step. Under that project's additional terms (GPL version 3,
+  section 7 b and c):
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
 
 HybridMac credit, changes of 30 December 2026 (GPL-3.0-or-later, version 3, section 7 b)
 ----------------------------------------------------------------------------------------
@@ -409,6 +456,13 @@ Changed for Hayt on 30 December 2026:
   slow after an error (commit e8da152).
 - bridge/metal/memory-short.h, its use in bridge-present.h: a line in the log when
   the Mac's memory is too full (commits 9f66d19, 6cbcd94, 0251b5c).
+- bridge/metal/lamp-grid.h, its use in bridge-pipelines.h and mtl4-cmd-submit.h,
+  side_by_side in crates/hayt-gpu/src/pipeline/metal.rs and
+  tools/tests/lamp-grid.sh: all cores sort the lamps into their grid
+  (commits 36ede72, fed92d6, d456730).
+- bridge/metal/ray-start.h, its use in mtl4-cmd-state.h and mtl4-cmd-submit.h:
+  once an order was lost, nothing short runs right ahead of ray tracing on M3
+  and M4 (commits 4fc6aed, 50caa65).
 
 No game files
 -------------

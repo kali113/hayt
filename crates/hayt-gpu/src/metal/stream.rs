@@ -677,6 +677,16 @@ impl Stream {
         }
     }
 
+    /// Everything before it is seen by what follows, through other GPU addresses of the same memory too. Recorded behind
+    /// another barrier as well, as that one need not show this. On the Metal 4 path the next encoder begins with it; the
+    /// Metal 3 path has no such barrier and takes it for a plain one.
+    #[track_caller]
+    pub(crate) fn barrier_alias(&mut self) {
+        const FLAGS: u64 = 0x0f | (0x0f << 4) | (1 << 8) | (1 << 9);
+        barrier_census(std::panic::Location::caller(), Some(FLAGS));
+        self.push(Kind::Barrier, &[FLAGS]);
+    }
+
     /// A scoped barrier ([`Stream::barrier_scoped`]) that is held while it is the last command: one the
     /// recorder may take out again ([`Stream::take_held_barrier`]) for a command that does not need it to go
     /// first, and put back after that command. Any other command recorded after it leaves it where it is.
@@ -1471,6 +1481,16 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alias_barrier_is_recorded_behind_a_plain_one() {
+        let mut s = Stream::default();
+        s.barrier();
+        s.barrier();
+        assert_eq!(s.words, [Kind::Barrier as u64 | 1 << 16]);
+        s.barrier_alias();
+        assert_eq!(s.words[1..], [Kind::Barrier as u64 | 2 << 16, 0x3ff]);
+    }
 
     #[test]
     fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {

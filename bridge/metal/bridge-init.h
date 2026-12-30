@@ -693,6 +693,7 @@ static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
 // AMD Redstone snapshots (R32Float linear depth + RG16Float pixel motion), HUD state, and working textures.
 #include "redstone-hud.h"
+#include "redstone-marks.h"
 static RsHudState rs_hud;
 static id<MTLTexture> rs_depth[2];
 static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];

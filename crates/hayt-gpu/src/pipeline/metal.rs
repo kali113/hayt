@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 //! mac: a title pipeline as a Metal pipeline (`HAYT_GPU=metal`).
 //!
 //! Direct-AIR uses the original shader's HAIR payload. The root layout
@@ -100,6 +101,8 @@ pub(crate) struct MetalPipeline {
     /// names the exposure histogram's clear and `CS_DistanceWindowEmissivesCulling`,
     /// whose visibility list and draw arguments the title leaves unordered).
     pub(crate) barrier_after: bool,
+    /// Writes through other GPU addresses are made visible before it ([`ALIAS_BEFORE`]).
+    pub(crate) alias_before: bool,
     /// `HAYT_HAIR_BLUR`: how much of what it draws counts ([`crate::metal::hair_blur::share`]).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) hair_share: Option<f32>,
@@ -792,6 +795,14 @@ fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, input
         && t.stencil == 0
 }
 
+/// Whether the drawings of such a pipeline may go side by side, each to a layer of its own, so that all cores of the GPU take
+/// part (`HAYT_METAL_GRID_LAYERS`, bridge/metal/lamp-grid.h): it sorts volumes into a grid, and which of two drawings writes
+/// first is nobody's to say. Not one that goes in the GPU's raster order, which holds within a layer only, and not one that
+/// chooses a layer itself. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+fn side_by_side(volume: bool, in_order: bool, layered: bool) -> bool {
+    volume && !in_order && !layered
+}
+
 /// [`volume_draw`] with a pixel program that runs identically over the grid's rectangles.
 fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize, pixel: Option<&[u8]>) -> bool {
     volume_draw(r, t, vertex, inputs) && pixel.is_some_and(hayt_shader::emit::only_flat_inputs)
@@ -1010,9 +1021,10 @@ impl MetalPipeline {
                 tracing::warn!(?shaders, "metal: compute shader missing Direct-AIR HAIR payload");
                 return refuse(2, "missing direct AIR compute shader", shaders);
             };
-            let final_res = m.compute_pipeline(hair);
+            let rays = hayt_shader::emit::asks_ray_queries(&cs_dxil) == Some(true);
+            let final_res = m.compute_pipeline_tagged(hair, if rays { crate::metal::bridge::TRACES_RAYS } else { 0 });
             // (Asked of the container: `host`'s own is empty once a lean shader has set it aside.)
-            let heap_ray_queries = host[0].0.heap && hayt_shader::emit::asks_ray_queries(&cs_dxil) == Some(true);
+            let heap_ray_queries = host[0].0.heap && rays;
             let structure_slots = hayt_shader::emit::queries::SLOT_STRUCTURE
                 ..hayt_shader::emit::queries::SLOT_STRUCTURE + hayt_shader::emit::queries::STRUCTURES;
             let heap_only_rtas = heap_ray_queries && !host[0].0.root_srvs.iter().any(|s| structure_slots.contains(s));
@@ -1024,6 +1036,7 @@ impl MetalPipeline {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
+                    let alias_before = reads_counts_elsewhere(&shaders[0].hash);
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -1045,6 +1058,7 @@ impl MetalPipeline {
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
                     barrier_after,
+                    alias_before,
                     hair_share: None,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
@@ -1199,6 +1213,9 @@ impl MetalPipeline {
                 stages[1].0 = rep;
             }
         }
+        let in_order = stages.get(1).is_some_and(|(s, _)| s.dxil().as_deref().and_then(direct_hair).is_none_or(hair_uses_rog));
+        let volume = volume_draw(&g.rasterizer, &targets, stages[0].1 == Visibility::Vertex, inputs.len());
+        targets.apart = side_by_side(volume && targets.samples <= 1, in_order, rog_unsafe);
         let stage_dxils: Vec<Option<std::borrow::Cow<'_, [u8]>>> = stages
             .iter()
             .take(2)
@@ -1447,6 +1464,7 @@ impl MetalPipeline {
             rect_inputs,
             static_samplers,
             barrier_after: false,
+            alias_before: false,
             hair_share,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
@@ -1465,6 +1483,18 @@ impl MetalPipeline {
 fn may_trace(host: &hayt_shader::emit::HostShader, dxil: Option<&[u8]>) -> bool {
     dxil.and_then(hayt_shader::emit::asks_ray_queries).unwrap_or(true)
         || host.root_srvs.iter().chain(&host.root_uavs).any(|&slot| crate::shader_replace::is_rtas_slot(slot))
+}
+
+/// The meshlet cull and the program that packs the instances after it. Both reach the instance counts through a view of
+/// one physical section, and the culls before them count through a raw view of all geometry memory: another GPU address
+/// of the same memory, whose words a barrier without `MTL4VisibilityOptionResourceAlias` need not show. With the old
+/// counts far trees blink and small things lose their shadow. A list, not a rule: which memory a program reaches through
+/// its descriptor indices is known on the GPU only. In a build of the title with other programs nothing changes.
+/// Adapted from an earlier GPL-3.0-or-later project (see NOTICE).
+const ALIAS_BEFORE: [&str; 2] = ["4fb416369fc50b6e", "c1488f485ad606fb"];
+
+fn reads_counts_elsewhere(hash: &str) -> bool {
+    ALIAS_BEFORE.iter().any(|h| h.eq_ignore_ascii_case(hash))
 }
 
 /// Parses a comma-separated list of compute shader hashes for
@@ -1630,6 +1660,17 @@ mod tests {
             change(&mut other);
             assert!(!volume_draw(&r, &other, true, 0));
         }
+        assert!(side_by_side(true, false, false));
+        for (volume, in_order, layered) in [(false, false, false), (true, true, false), (true, false, true)] {
+            assert!(!side_by_side(volume, in_order, layered));
+        }
+    }
+
+    #[test]
+    fn two_programs_get_an_alias_barrier() {
+        assert!(super::ALIAS_BEFORE.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert!(super::reads_counts_elsewhere("C1488F485AD606FB") && super::reads_counts_elsewhere("4fb416369fc50b6e"));
+        assert!(!super::reads_counts_elsewhere("4fb41636") && !super::reads_counts_elsewhere(""));
     }
 
     #[test]
