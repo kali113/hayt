@@ -198,8 +198,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // The static recompiler's C runtime, headers, and test fixture sources.
     let recomp_source = path.starts_with("crates/hayt-recomp/")
         && matches!(ext.as_deref(), Some("c" | "h" | "cpp" | "def"));
-    // The native ARM64 host's Objective-C shim and its hand-written test programs.
-    let native_source = path == "apps/hayt-native/src/avf_media.m"
+    // The native ARM64 host's Objective-C shims and its hand-written test programs.
+    let native_source = matches!(path, "apps/hayt-native/src/avf_media.m" | "apps/hayt-native/src/window.m")
         || (path.starts_with("apps/hayt-native/tests/")
             && matches!(ext.as_deref(), Some("c" | "cpp" | "h" | "s" | "def")));
     let allowed = path == "tools/macos/prewarm-window.swift"

@@ -1328,7 +1328,44 @@ fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
 
-#[cfg(not(windows))]
+/// A program that brings its own input (the native macOS host) registers it with `hayt_platform::input`; any
+/// other host has none.
+#[cfg(target_os = "macos")]
+fn host() -> Box<dyn Source> {
+    struct Registered;
+    impl Source for Registered {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let pad = hayt_platform::input::pad(slot)?;
+            const BUTTONS: [u32; 14] = [
+                MENU, VIEW, A, B, X, Y, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_STICK,
+                RIGHT_STICK,
+            ];
+            Some(PadState {
+                buttons: BUTTONS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| pad.buttons & (1 << i) != 0)
+                    .fold(0, |all, (_, bit)| all | bit),
+                left_trigger: pad.left_trigger,
+                right_trigger: pad.right_trigger,
+                left_x: pad.left_x,
+                left_y: pad.left_y,
+                right_x: pad.right_x,
+                right_y: pad.right_y,
+            })
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            hayt_platform::input::keys()
+                .into_iter()
+                .map(|(virtual_key, scan_code)| KeyState { scan_code, virtual_key, ..Default::default() })
+                .collect()
+        }
+        fn rumble(&mut self, _: usize, _: [u16; 4]) {}
+    }
+    Box::new(Registered)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn host() -> Box<dyn Source> {
     struct Nothing;
     impl Source for Nothing {

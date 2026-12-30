@@ -394,6 +394,7 @@ dependencies = [
  "hayt-loader",
  "hayt-metal-bridge",
  "hayt-pe",
+ "hayt-platform",
  "tempfile",
  "tracing",
  "windows-sys",

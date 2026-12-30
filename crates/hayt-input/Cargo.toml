@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hayt-platform.workspace = true
 hayt-core.workspace = true
 hayt-game.workspace = true
 hayt-gpu.workspace = true
