@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // One DualSense, read through GameController on the main queue. No Apple objects
 // on Wine threads. A slow device write cannot hold up a game input read.
 #import <AppKit/AppKit.h>
