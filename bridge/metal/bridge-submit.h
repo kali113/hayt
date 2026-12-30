@@ -1113,7 +1113,12 @@ static NTSTATUS submit(void *p)
                             AL_PART_M3(mfx_cb);
                             commit_timed(mfx_cb);
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
-                            id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                            // `HAYT_METALFX_MOTION_SHARP` (mfx-motion.h): and sharpen what moves.
+                            struct mfx_motion_args mm;
+                            const int moves = !encoded_fsr4 && mfx_motion_on(&mm, mfx_temporal, motion_tex, env_sharp, use_sharp, uflags, reset || just_created,
+                                (uflags & 0x20ull) != 0 || exp_tex, pre_exp, in_w, in_h, out_w, out_h,
+                                (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y);
+                            id<MTLComputePipelineState> fp = moves ? mfx_motion_pipeline(dst_rgb9e5 ? 1 : 0) : mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
                                 COMPUTE
@@ -1121,7 +1126,12 @@ static NTSTATUS submit(void *p)
                                 RESET_COMPUTE_CACHE();
                                 [compute setTexture:out_tex atIndex:0];
                                 [compute setTexture:dst_tex atIndex:1];
-                                [compute setBytes:&fa length:sizeof(fa) atIndex:0];
+                                if (moves) {
+                                    [compute setTexture:motion_tex atIndex:2];
+                                    [compute setBytes:&mm length:sizeof(mm) atIndex:0];
+                                } else {
+                                    [compute setBytes:&fa length:sizeof(fa) atIndex:0];
+                                }
                                 [compute dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
                                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];

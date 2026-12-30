@@ -962,6 +962,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_SOFT_LIGHT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_UNCOVERED", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_DROPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METALFX_MOTION_SHARP", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_EXPOSURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_GLASS_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_ONCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1672,6 +1673,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple9-settle"));
         // Not measured on Apple family 9. The bridge makes one picture where the display has no room for two.
         set(&mut entries, "HAYT_METALFX_FG_FACTOR", "3", ValueSource::HardwarePolicy("apple9-fg-thirds"));
+        // What moves stays sharp behind MetalFX's temporal scaler. The author's cost, not measured here: 0.2 to 0.35 ms on
+        // M4 Pro and M5 Pro, 0.5 to 0.8 ms on an M1, which is why families 7 and 8 keep it off. `auto`: only behind the
+        // kind of scaler it was measured with.
+        set(&mut entries, "HAYT_METALFX_MOTION_SHARP", "auto", ValueSource::HardwarePolicy("apple9-motion-sharp"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple9-native-lod-bias"));
@@ -1702,6 +1707,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
         set(&mut entries, "HAYT_METALFX_FG_FACTOR", "3", ValueSource::HardwarePolicy("apple10-fg-thirds"));
+        set(&mut entries, "HAYT_METALFX_MOTION_SHARP", "auto", ValueSource::HardwarePolicy("apple10-motion-sharp"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
@@ -2440,7 +2446,12 @@ mod tests {
                             resolved.get("HAYT_METALFX_FG_FACTOR"),
                             if gpu_family >= 9 { "3" } else { "2" }
                         );
-                        // Invariant 3c: raindrops are handled on every family
+                        // Invariant 3c: what moves is sharpened behind MetalFX where it is affordable (Apple 9 and 10), raindrops
+                        // are handled everywhere
+                        assert_eq!(
+                            resolved.get("HAYT_METALFX_MOTION_SHARP"),
+                            if gpu_family >= 9 { "auto" } else { "0" }
+                        );
                         assert_eq!(resolved.get("HAYT_METALFX_DROPS"), "1");
                         // Invariant 4: Apple 9 keeps the Apple-10-only eviction off by default (#551) and draws smooth wires
                         if gpu_family == 9 {

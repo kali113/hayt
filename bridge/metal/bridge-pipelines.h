@@ -1341,6 +1341,7 @@ static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
 static id<MTLTexture> mfx_unit_exp;
+#include "mfx-motion.h"
 #include "mfx-drops.h"
 #include "mfx-calm.h"
 static id<MTLTexture> mfx_clamp_tex;

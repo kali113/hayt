@@ -13,6 +13,7 @@ cat > "$TMP/test.m" <<'OBJC'
 #import <Metal/Metal.h>
 #include <assert.h>
 #include <math.h>
+#import <objc/runtime.h>
 typedef uint64_t u64;
 static id<MTLDevice> device;
 static int mfx_ensure_private_tex(__strong id<MTLTexture> *t, u64 *w, u64 *h, u64 *f, u64 *u, NSUInteger tw, NSUInteger th,
@@ -24,6 +25,7 @@ static int mfx_ensure_private_tex(__strong id<MTLTexture> *t, u64 *w, u64 *h, u6
     d.usage = us; d.storageMode = MTLStorageModePrivate;
     return (*t = [device newTextureWithDescriptor:d]) != nil;
 }
+#include "mfx-motion.h"
 #include "mfx-calm.h"
 enum { IW = 96, IH = 60, W = 256, H = 160 }; // 2.67 times, as 864x540 to 2304x1440
 static id<MTLCommandQueue> q;
@@ -203,6 +205,6 @@ int main(void)
     return 0;
 }
 OBJC
-/usr/bin/clang -mmacosx-version-min=14.0 -O1 -fobjc-arc -Wall -Wno-unused-function -iquote "$ROOT/bridge/metal" "$TMP/test.m" \
+/usr/bin/clang -mmacosx-version-min=15.0 -O1 -fobjc-arc -Wall -Wno-unused-function -iquote "$ROOT/bridge/metal" "$TMP/test.m" \
     -framework Foundation -framework Metal -o "$TMP/test"
 HAYT_METALFX_RIM=1 HAYT_METALFX_UNCOVERED=1 "$TMP/test"

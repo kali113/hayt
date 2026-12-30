@@ -3575,7 +3575,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         direct_out_env = !(e && strcmp(e, "0") == 0);
                     }
                     int want_direct_rgb9e5 = direct_out_env && dst_rgb9e5
-                        && use_sharp <= 0.001f && mfx_calm_amount() <= 0.0f
+                        && use_sharp <= 0.001f && mfx_calm_amount() <= 0.0f && mfx_motion_setting() == 0.0f
                         && (dst_tex.usage & MTLTextureUsagePixelFormatView) != 0;
                     id<MTLTexture> direct_dst_view = nil;
                     if (want_direct_rgb9e5) {
@@ -3893,7 +3893,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 float calm = !used_direct_view && (uflags & 0x8ull) != 0 && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
                                     && (motion_tex.usage & MTLTextureUsageShaderRead) != 0 ? mfx_calm_amount() : 0.0f;
                                 float rim = calm > 0.0f ? mfx_rim_amount() : 0.0f;
-                                int packs = dst_rgb9e5 && use_sharp <= 0.001f && rim <= 0.0f;
+                                // `HAYT_METALFX_MOTION_SHARP` (mfx-motion.h): the finish below also sharpens what moves.
+                                struct mfx_motion_args mm;
+                                int moves = !used_direct_view && mfx_motion_on(&mm, ts4, motion_tex, env_sharp, use_sharp, uflags, reset || just_created,
+                                    (uflags & 0x20ull) != 0 || exp_tex, pre_exp, in_w, in_h, out_w, out_h,
+                                    (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y);
+                                int packs = dst_rgb9e5 && use_sharp <= 0.001f && rim <= 0.0f && !moves;
                                 id<MTLComputePipelineState> find = calm > 0.0f ? mfx_calm_pipeline(0) : nil, hold = find ? mfx_calm_pipeline(packs ? 2 : 1) : nil;
                                 struct mfx_calm_tex ct;
                                 __unsafe_unretained id<MTLTexture> rim_tex = nil;
@@ -3922,9 +3927,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         if (rim > 0.0f) rim_tex = ct.rim;
                                     }
                                 }
-                                id<MTLComputePipelineState> fp = did_mfx ? nil : rim_tex ? mfx_calm_pipeline(dst_rgb9e5 ? 4 : 3) : nil;
+                                id<MTLComputePipelineState> fp = did_mfx || !rim_tex ? nil : mfx_calm_pipeline(moves ? (dst_rgb9e5 ? 6 : 5) : (dst_rgb9e5 ? 4 : 3));
                                 if (!fp) rim_tex = nil;
-                                if (!fp && !did_mfx) fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                                if (!fp && !did_mfx) fp = moves ? mfx_motion_pipeline(dst_rgb9e5 ? 1 : 0) : mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
                                     struct { struct mfx_finish_args a; float soft, uncovered; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f,
                                                                                                         rim_tex ? mfx_uncovered_amount() : 0.0f };
@@ -3935,7 +3940,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         [at_c setTexture:out_tex.gpuResourceID atIndex:0];
                                         [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
                                         if (rim_tex) [at_c setTexture:rim_tex.gpuResourceID atIndex:2];
-                                        [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
+                                        if (moves) [at_c setTexture:motion_tex.gpuResourceID atIndex:rim_tex ? 3 : 2];
+                                        [at_c setAddress:moves && !rim_tex ? M4_TLAB(&mm, sizeof(mm)) : M4_TLAB(&fa, sizeof(fa)) atIndex:0];
+                                        if (moves && rim_tex) [at_c setAddress:M4_TLAB(&mm, sizeof(mm)) atIndex:1];
                                         [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
                                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                                         [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
@@ -4136,7 +4143,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             atomic_fetch_add(&cb_inflight, 1);
                             AL_PART_M3(mfx_cb);
                             commit_timed(mfx_cb);
-                            id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                            struct mfx_motion_args mm;
+                            const int moves = !encoded_fsr4 && mfx_motion_on(&mm, mfx_temporal, motion_tex, env_sharp, use_sharp, uflags, reset || just_created,
+                                (uflags & 0x20ull) != 0 || exp_tex, pre_exp, in_w, in_h, out_w, out_h,
+                                (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y);
+                            id<MTLComputePipelineState> fp = moves ? mfx_motion_pipeline(dst_rgb9e5 ? 1 : 0) : mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
                                 M4_PREP_DISPATCH();
@@ -4145,7 +4156,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     M4_RESET_C();
                                     [at_c setTexture:out_tex.gpuResourceID atIndex:0];
                                     [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
-                                    [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
+                                    if (moves) [at_c setTexture:motion_tex.gpuResourceID atIndex:2];
+                                    [at_c setAddress:moves ? M4_TLAB(&mm, sizeof(mm)) : M4_TLAB(&fa, sizeof(fa)) atIndex:0];
                                     [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
                                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                                     [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch

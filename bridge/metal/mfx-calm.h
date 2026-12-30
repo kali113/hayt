@@ -28,6 +28,7 @@
 // frames: a band behind the outline, as long as the thing is fast. The search knows such a place by the last frame's motion
 // there, which was another thing's. Its sums begin anew (the jump from hair to wall is not a change of the wall), and for 12
 // frames, fading, it is mixed with its own last pictures, softened a little and not sharpened: as far as it does tremble. A wall that is clean at once stays as sharp as the rest, else every edge would trail a soft band in a drive.
+// With `HAYT_METALFX_MOTION_SHARP` (mfx-motion.h) the finish is also the one that sharpens what moves, so no second pass undoes it.
 static const char *MFX_CALM_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -35,6 +36,8 @@ static const char *MFX_CALM_SOURCE =
     "constant bool rims [[function_constant(1)]];\n"
     "constant bool frees [[function_constant(2)]];\n"
     "constant bool plains = !packs;\n"
+    "constant bool moves [[function_constant(3)]];\n"
+    MFX_MOTION_LINES
     "struct Calm { float2 out; float2 in; float2 mv; float amount; float keep; uint fresh; uint edges; float uncovered; };\n"
     "static inline uint pack9(float3 v) { float3 c = clamp(select(float3(0.0f), v, isfinite(v)), 0.0f, 65408.0f);\n"
     "    float m = max(c.r, max(c.g, c.b)); int e = max(-16, m > 0.0f ? int(floor(log2(m))) : -16) + 16;\n"
@@ -128,7 +131,8 @@ static const char *MFX_CALM_SOURCE =
     "static inline float3 seen(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma9(c)); }\n"
     "static inline float3 unseen(float3 v) { return max(v / max(1.0f - luma9(v), 1e-4f), 0.0f); }\n"
     "kernel void rim_finish(constant Finish &a [[buffer(0)]], texture2d<float> src [[texture(0)]], texture2d<float, access::write> plain [[texture(1), function_constant(plains)]], texture2d<uint, access::write> title [[texture(1), function_constant(packs)]],\n"
-    "    texture2d<float> rim [[texture(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    texture2d<float> rim [[texture(2)]], texture2d<float, access::sample> motion [[texture(3), function_constant(moves)]], constant MotionArgs &mm [[buffer(1), function_constant(moves)]],\n"
+    "    uint2 g [[thread_position_in_grid]]) {\n"
     "    if (g.x >= a.w || g.y >= a.h) return;\n"
     "    constexpr sampler lp(coord::pixel, filter::linear, address::clamp_to_edge), ln(coord::normalized, filter::linear, address::clamp_to_edge);\n"
     "    const uint2 hi = uint2(a.w - 1u, a.h - 1u);\n"
@@ -147,7 +151,9 @@ static const char *MFX_CALM_SOURCE =
     "        bare = a.uncovered * smoothstep(0.1f, 0.5f, 0.2f * around);\n"
     "        soft = max(soft, 0.3f * bare);\n"
     "    }\n"
-    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - max(e, max(soft, bare)));\n"
+    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f);\n"
+    "    if (moves) sharp = mfx_wanted(motion, g, mm);\n"
+    "    sharp *= 1.0f - max(e, max(soft, bare));\n"
     "    if (e > 0.01f) {\n"
     "        const float2 p = float2(g) + 0.5f;\n"
     "        float4 l = float4(luma9(seen(src.sample(lp, p + float2(-1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(-1, 1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, 1)).rgb)));\n"
@@ -167,7 +173,12 @@ static const char *MFX_CALM_SOURCE =
     "        C = mix(C, (C * 2.0f + near + 0.5f * wide) / 8.0f, soft);\n"
     "    }\n"
     "    float3 o = e > 0.01f || soft > 0.01f ? unseen(C) : raw;\n"
-    "    if (sharp > 0.001f) {\n"
+    "    if (moves && sharp > 0.001f) {\n"
+    "        float n = mfx_light(src.read(uint2(g.x, g.y > 0u ? g.y - 1u : 0u)).rgb, mm), s = mfx_light(src.read(uint2(g.x, min(g.y + 1u, hi.y))).rgb, mm);\n"
+    "        float w = mfx_light(src.read(uint2(g.x > 0u ? g.x - 1u : 0u, g.y)).rgb, mm), r = mfx_light(src.read(uint2(min(g.x + 1u, hi.x), g.y)).rgb, mm);\n"
+    "        float gain = mfx_gain(mfx_light(o, mm), n, s, w, r, sharp);\n"
+    "        if (gain != 1.0f) o = min(o * gain, float3(65504.0f));\n"
+    "    } else if (sharp > 0.001f) {\n"
     "        float3 n = seen(src.read(uint2(g.x, g.y > 0u ? g.y - 1u : 0u)).rgb), s = seen(src.read(uint2(g.x, min(g.y + 1u, hi.y))).rgb);\n"
     "        float3 w = seen(src.read(uint2(g.x > 0u ? g.x - 1u : 0u, g.y)).rgb), r = seen(src.read(uint2(min(g.x + 1u, hi.x), g.y)).rgb);\n"
     "        float3 lo = min(C, min(min(n, s), min(w, r))), up = max(C, max(max(n, s), max(w, r)));\n"
@@ -243,21 +254,24 @@ static uint32_t mfx_calm_edges(void)
 }
 
 // 0: the search; 1: the hold; 2: the hold that also writes the title's texture (RGB9E5 packed in R32Uint); 3 and 4: the
-// finish that smooths outlines, into a float texture and into the title's.
+// finish that smooths outlines, into a float texture and into the title's; 5 and 6: that finish, also sharpening what moves,
+// built by the rules mfx-motion.h asks for.
 static id<MTLComputePipelineState> mfx_calm_pipeline(int i)
 {
-    static id<MTLComputePipelineState> pso[5];
+    static id<MTLComputePipelineState> pso[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(MFX_CALM_SOURCE) options:nil error:&e];
-        for (int k = 0; k < (mfx_rim_amount() > 0.0f ? 5 : 3); k++) {
-            bool packs = k == 2 || k == 4, rims = k == 0 && mfx_rim_amount() > 0.0f, frees = mfx_rim_amount() > 0.0f && mfx_uncovered_amount() > 0.0f;
+        id<MTLLibrary> relaxed = mfx_rim_amount() > 0.0f ? [device newLibraryWithSource:@(MFX_CALM_SOURCE) options:mfx_motion_options() error:&e] : nil;
+        for (int k = 0; k < (mfx_rim_amount() > 0.0f ? 7 : 3); k++) {
+            bool moves = k > 4, packs = k == 2 || k == 4 || k == 6, rims = k == 0 && mfx_rim_amount() > 0.0f, frees = mfx_rim_amount() > 0.0f && mfx_uncovered_amount() > 0.0f;
             MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
             [v setConstantValue:&packs type:MTLDataTypeBool atIndex:0];
             [v setConstantValue:&rims type:MTLDataTypeBool atIndex:1];
             [v setConstantValue:&frees type:MTLDataTypeBool atIndex:2];
-            id<MTLFunction> f = [lib newFunctionWithName:k > 2 ? @"rim_finish" : k ? @"calm_hold" : @"calm_find" constantValues:v error:&e];
+            [v setConstantValue:&moves type:MTLDataTypeBool atIndex:3];
+            id<MTLFunction> f = [(moves ? relaxed : lib) newFunctionWithName:k > 2 ? @"rim_finish" : k ? @"calm_hold" : @"calm_find" constantValues:v error:&e];
             if (f) pso[k] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pso[k]) fprintf(stderr, "hayt_metal: HAYT_METALFX_CALM: %s\n", e.localizedDescription.UTF8String ?: "?");
         }

@@ -251,7 +251,9 @@ Adapted third-party GPL-3.0-or-later code
 
 Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 - (GPL-3.0-or-later) The raindrop depth for MetalFX (bridge/metal/mfx-drops.h,
-  tools/tests/mfx-drops.sh).
+  tools/tests/mfx-drops.sh) and the sharpening of what moves behind MetalFX
+  (bridge/metal/mfx-motion.h, its part of mfx-calm.h,
+  tools/tests/mfx-motion.sh).
 
 No game files
 -------------
