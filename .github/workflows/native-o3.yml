@@ -41,3 +41,19 @@ jobs:
           clang -mcpu=native -### -c -x c /dev/null 2>&1 | grep -o '"-target-cpu" "[^"]*"'
           ./target/release/hayt-native lift-dll /tmp/small.exe --out /tmp/a || exit 1
           ./target/release/hayt-native lift-dll /tmp/small.exe --out /tmp/b
+          # The names the host looks up are there, and translated functions are not.
+          nm -gU /tmp/a/guest.dylib | awk '{print $3}' > names.txt
+          wc -l < names.txt
+          for n in _rt_call_guest _rt_resume_guest _rt_unresolved_caller _rt_dispatch _rt_image_add; do
+            grep -qx "$n" names.txt || { echo "missing $n"; exit 1; }
+          done
+          ! grep -v '^_rt_' names.txt || exit 1
+          ./target/release/hayt-native run /tmp/small.exe | tee run.txt; grep -q 'result=7 ' run.txt
+          # A program with a library of its own: the two are separate dylibs that look each other up.
+          mkdir /tmp/two
+          echo '__declspec(dllexport) int seven(void) { return 7; }
+          int DllMainCRTStartup(void *a, unsigned b, void *c) { return 1; }' \
+            | x86_64-w64-mingw32-gcc -O1 -shared -nostdlib -e DllMainCRTStartup -x c - -o /tmp/two/helper.dll -Wl,--out-implib,/tmp/two/helper.lib
+          echo '__declspec(dllimport) int seven(void); int start(void) { return seven(); }' \
+            | x86_64-w64-mingw32-gcc -O1 -nostdlib -e start -Wl,--subsystem,console -x c - -x none /tmp/two/helper.lib -o /tmp/two/two.exe
+          ./target/release/hayt-native run /tmp/two/two.exe --dll-dir /tmp/two | tee run2.txt; grep -q 'result=7 ' run2.txt
