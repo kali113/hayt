@@ -270,6 +270,9 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         out_fn->constants = nil;
         out_fn->is_direct_air = 1;
         out_fn->heap_mask = (uint8_t)(hmask & 7);
+        out_fn->air = raw + 16 + h[1] + h[2];
+        out_fn->air_len = h[3];
+        out_fn->cache_key = key;
     }
     return function;
 }
@@ -372,6 +375,7 @@ static NTSTATUS make_pipeline(void *p)
             a->ok = 1;
             return 0;
         }
+        COMPILE_PROGRAMS(&cfn, NULL);
         three(json, "tg_size", &a->threads_x);
         t = now_ns();
         NSError *error = nil;
@@ -421,7 +425,7 @@ static NTSTATUS make_pipeline(void *p)
                         }
                     });
                     if (compute_admission) dispatch_semaphore_wait(compute_admission, DISPATCH_TIME_FOREVER);
-                    pipeline = compile_with_retry("compute-mtl4", &error, ^id(NSError **e) {
+                    pipeline = compile_with_retry("compute-mtl4", &error, d4, ^id(NSError **e) {
                         int s = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
                         id<MTL4Compiler> comp4 = mtl4_compilers[ARCHIVE_KIND_COMPUTE][s];
                         id<MTLComputePipelineState> pso = [comp4 newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
@@ -451,7 +455,7 @@ static NTSTATUS make_pipeline(void *p)
 #endif
         if (!pipeline && !mtl4_transient_fail) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
-            cd.computeFunction = function;
+            cd.computeFunction = cfn.fn;
             if (cthreads > 0 && cthreads <= 1024) {
                 cd.maxTotalThreadsPerThreadgroup = (NSUInteger)cthreads;
                 if ((cthreads & 31) == 0) cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
@@ -467,7 +471,7 @@ static NTSTATUS make_pipeline(void *p)
                 if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_COMPUTE)) atomic_fetch_add(&archive_misses, 1);
                 cd.binaryArchives = nil;
                 if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled()) {
-                    if (!prebuild_archive_add(ARCHIVE_KIND_COMPUTE, "compute",
+                    if (!prebuild_archive_add(ARCHIVE_KIND_COMPUTE, "compute", cd,
                         ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
                             return [wa addComputePipelineFunctionsWithDescriptor:cd error:e];
                         }, &error)) {
@@ -479,7 +483,7 @@ static NTSTATUS make_pipeline(void *p)
                     a->ok = 1;
                     return 0;
                 }
-                pipeline = compile_with_retry("compute", &error, ^id(NSError **e) {
+                pipeline = compile_with_retry("compute", &error, cd, ^id(NSError **e) {
                     return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:e];
                 });
                 if (pipeline && !mtl4_compiler_active) {
@@ -633,6 +637,7 @@ static NTSTATUS make_graphics(void *p)
             a->ok = not_cached ? 2 : 0;
             return 0;
         }
+            COMPILE_PROGRAMS(&first_fn, &frag_fn);
             t = now_ns();
             NSError *error = nil;
             id<MTLRenderPipelineState> pipeline = nil;
@@ -719,8 +724,8 @@ static NTSTATUS make_graphics(void *p)
 #endif
                 if (!pipeline) {
                     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-                    d.vertexFunction = first;
-                    d.fragmentFunction = fragment;
+                    d.vertexFunction = first_fn.fn;
+                    d.fragmentFunction = frag_fn.fn;
                     targets(d.colorAttachments);
                     d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                     d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -741,7 +746,7 @@ static NTSTATUS make_graphics(void *p)
                         int has_color = 0;
                         for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                         if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
-                            if (!prebuild_archive_add(ARCHIVE_KIND_RENDER, "render",
+                            if (!prebuild_archive_add(ARCHIVE_KIND_RENDER, "render", d,
                                 ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
                                     return [wa addRenderPipelineFunctionsWithDescriptor:d error:e];
                                 }, &error)) {
@@ -753,7 +758,7 @@ static NTSTATUS make_graphics(void *p)
                             a->ok = 1;
                             return 0;
                         }
-                        pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
+                        pipeline = compile_with_retry("render", &error, d, ^id(NSError **e) {
                             return [device newRenderPipelineStateWithDescriptor:d error:e];
                         });
                         if (pipeline && fragment && has_color && !mtl4_compiler_active) {
@@ -810,8 +815,8 @@ static NTSTATUS make_graphics(void *p)
 #endif
                 if (!pipeline) {
                     MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
-                    d.meshFunction = first;
-                    d.fragmentFunction = fragment;
+                    d.meshFunction = first_fn.fn;
+                    d.fragmentFunction = frag_fn.fn;
                     targets(d.colorAttachments);
                     d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                     d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -834,7 +839,7 @@ static NTSTATUS make_graphics(void *p)
                         int has_color = 0;
                         for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                         if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
-                            if (!prebuild_archive_add(ARCHIVE_KIND_MESH, "mesh",
+                            if (!prebuild_archive_add(ARCHIVE_KIND_MESH, "mesh", d,
                                 ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
                                     return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:e];
                                 }, &error)) {
@@ -846,7 +851,7 @@ static NTSTATUS make_graphics(void *p)
                             a->ok = 1;
                             return 0;
                         }
-                        pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
+                        pipeline = compile_with_retry("mesh", &error, d, ^id(NSError **e) {
                             return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                         });
                         if (pipeline && fragment && has_color && !mtl4_compiler_active) {
@@ -901,8 +906,8 @@ static NTSTATUS make_graphics(void *p)
 #endif
                 if (!pipeline) {
                     MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
-                    d.meshFunction = first;
-                    d.fragmentFunction = fragment;
+                    d.meshFunction = first_fn.fn;
+                    d.fragmentFunction = frag_fn.fn;
                     targets(d.colorAttachments);
                     d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                     d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -910,7 +915,7 @@ static NTSTATUS make_graphics(void *p)
                     d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                     d.maxTotalThreadsPerMeshThreadgroup = 24;
                     apply_mesh_req_tpg(d, 24, 1, 1);
-                    pipeline = compile_with_retry("geom-fused", &error, ^id(NSError **e) {
+                    pipeline = compile_with_retry("geom-fused", &error, d, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
                 }

@@ -164,6 +164,8 @@ for test_script in \
     tools/tests/direct-textures.sh \
     tools/tests/barrier-chains.sh \
     tools/tests/slot-room.sh \
+    tools/tests/compile-gate.sh \
+    tools/tests/compile-retry.sh \
     tools/tests/draw-runs.sh \
     tools/tests/redstone-marks.sh \
     tools/tests/depth-bounds.sh \
