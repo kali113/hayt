@@ -280,6 +280,21 @@ impl GraphicsState {
         }
     }
 
+    /// Leaves the first of six colour targets, an sRGB one of 8 bits a channel, with the 16-bit depth the title has
+    /// beside it then. False, and nothing changed, for any other set of targets.
+    pub(crate) fn keep_first_target(&mut self) -> bool {
+        const RGBA8_SRGB: i32 = 29;
+        const D16: i32 = 55;
+        let targets = &mut self.targets;
+        if targets.NumRenderTargets != 6 || targets.RTFormats[0].0 != RGBA8_SRGB {
+            return false;
+        }
+        targets.RTFormats[1..].fill(DXGI_FORMAT(0));
+        targets.NumRenderTargets = 1;
+        self.depth_format.0 = D16;
+        true
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
@@ -1348,6 +1363,28 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn only_six_targets_that_start_with_srgb_colour_leave_the_first_alone() {
+        let state = |count, first| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = count;
+            g.targets.RTFormats[0] = first;
+            g.targets.RTFormats[1..6].fill(DXGI_FORMAT_R16G16B16A16_FLOAT);
+            g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            g
+        };
+        for mut other in [state(5, DXGI_FORMAT(29)), state(6, DXGI_FORMAT_R8G8B8A8_UNORM)] {
+            let before = other.describe();
+            assert!(!other.keep_first_target());
+            assert_eq!(other.describe(), before);
+        }
+        let mut g = state(6, DXGI_FORMAT(29));
+        assert!(g.keep_first_target());
+        assert_eq!((g.targets.NumRenderTargets, g.targets.RTFormats[0].0, g.depth_format.0), (1, 29, 55));
+        assert!(g.targets.RTFormats[1..].iter().all(|f| f.0 == 0));
+        assert!(!g.keep_first_target(), "once");
     }
 
     /// Ensures `GraphicsState::describe()` (and therefore `early-pipelines.txt`

@@ -15,10 +15,21 @@
 //! returns at once. `audio`: the title's audio threads only. `1`: timed
 //! sleeps of every thread; `Sleep(0)` still only on audio threads, since
 //! other threads spin on it and would hold a core.
+//!
+//! Those rest instead ([`spin`], with `audio` and `1`, all Apple families): on
+//! one Mac (Apple family 7, M1 Pro) earlier GPL-3.0-or-later projects (see
+//! NOTICE) saw a frame thread ask some 450,000 times a second whether what it
+//! waits for is there, with a `Sleep(0)` in between, for 20 ms of a frame of 65.
+//! Each of those yields: a fast core gives heat for nothing, and with every core
+//! busy a yield can put the thread behind all others for up to 10 ms. The first
+//! [`FREE`] such calls in a row return at once, each one after them is a wait of
+//! [`REST`] without a yield. The thread sees up to that much later that it can
+//! go on. Neither the heat saved nor the frame time is measured on Hayt.
 #![allow(non_snake_case)]
 
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 // Only the Windows export table names them (module() below).
 #[cfg(windows)]
@@ -66,17 +77,50 @@ pub(crate) fn mark_audio_thread() {
     AUDIO.with(|a| a.set(true));
 }
 
+/// `Sleep(0)` calls in a row, each within [`IN_A_ROW`] of the end of the one before, that return at once.
+const FREE: u32 = 16;
+const IN_A_ROW: Duration = Duration::from_micros(200);
+/// How long each one after those waits.
+const REST: Duration = Duration::from_micros(200);
+
+/// How many calls in a row stand before this one, `since` the end of the last (`None`: there was none), which had
+/// `row` before it.
+fn in_a_row(since: Option<Duration>, row: u32) -> u32 {
+    if since.is_some_and(|d| d < IN_A_ROW) { row.saturating_add(1) } else { 0 }
+}
+
+/// A `Sleep(0)` of a thread that spins on it. True: it rested.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn spin() -> bool {
+    thread_local! {
+        static LAST: Cell<(Option<Instant>, u32)> = const { Cell::new((None, 0)) };
+    }
+    let (last, row) = LAST.with(Cell::get);
+    let row = in_a_row(last.map(|t| t.elapsed()), row);
+    let rests = row >= FREE;
+    if rests {
+        hayt_gpu::pause::sleep(REST);
+    } else {
+        std::hint::spin_loop();
+    }
+    LAST.with(|l| l.set((Some(Instant::now()), row)));
+    rests
+}
+
 /// What a `Sleep(ms)` on this thread does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Action {
     Host,
     Return,
     Wait,
+    Spin,
 }
 
 pub(crate) fn action(mode: Mode, audio: bool, ms: u32) -> Action {
     match (mode, audio, ms) {
-        (Mode::Off, ..) | (Mode::Audio, false, _) | (Mode::All, false, 0) => Action::Host,
+        (Mode::Off, ..) => Action::Host,
+        (_, false, 0) => Action::Spin,
+        (Mode::Audio, false, _) => Action::Host,
         // INFINITE: a thread parking itself for good.
         (_, _, u32::MAX) => Action::Host,
         (_, true, 0) => Action::Return,
@@ -92,6 +136,9 @@ pub(crate) fn sleep(ms: u32) {
         // SAFETY: the title's call, passed on.
         Action::Host => unsafe { Sleep(ms) },
         Action::Return => std::hint::spin_loop(),
+        Action::Spin => {
+            spin();
+        }
         Action::Wait => {
             static NEVER: OnceLock<usize> = OnceLock::new();
             // SAFETY: an unnamed manual-reset event that nothing sets, kept for the life of the process.
