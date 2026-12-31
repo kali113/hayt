@@ -1256,6 +1256,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_STAGING_FIT", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_STREAM_BUDGET", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_ARENA_KEEP_MB", category: SettingCategory::HardwarePolicy, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LEAN_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SPILL_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2448,6 +2449,12 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // M1 and M2 have no mesh stage in their GPU, and every mesh draw costs them a fixed time:
         // neighbours whose order cannot show are drawn as one.
         set(&mut entries, "HAYT_METAL_MERGE_DRAWS", "1", ValueSource::HardwarePolicy("apple7-8-merge-draws"));
+        // The title's own pool for streamed textures and geometry (3977 MB as a Series S) leaves
+        // 16 GB short: fewer slow frames while turning with 2.8 GB, measured outside Hayt on one
+        // M1 Pro with 16 GB. Less than this blurred roads there.
+        if h.ram_gb <= 16 {
+            set(&mut entries, "HAYT_STREAM_BUDGET", "2800", ValueSource::HardwarePolicy("apple7-8-16gb-stream-budget"));
+        }
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -4457,6 +4464,25 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(resolved.get("HAYT_METAL_MESH_PULL"), ring, "family {gpu_family}, {ram_gb} GB");
+        }
+    }
+
+    #[test]
+    fn stream_budget_is_lowered_on_apple7_8_with_16_gb_alone() {
+        let host = |gpu_family, ram_gb| HostCaps { gpu_family, ram_gb, ..HostCaps::default() };
+        for (gpu_family, ram_gb, budget) in [(7, 16, "2800"), (8, 16, "2800"), (7, 32, ""), (8, 24, ""), (9, 16, ""), (9, 18, ""), (10, 16, "")] {
+            let resolved = resolve(&ResolveInput { host: host(gpu_family, ram_gb), ..Default::default() });
+            assert_eq!(resolved.get("HAYT_STREAM_BUDGET"), budget, "family {gpu_family}, {ram_gb} GB");
+            assert_eq!(resolved.env_map().contains_key("HAYT_STREAM_BUDGET"), !budget.is_empty());
+        }
+        // The user's own number wins; 0 leaves the title's budget.
+        for own in ["3300", "0"] {
+            let resolved = resolve(&ResolveInput {
+                host: host(7, 16),
+                explicit_env: BTreeMap::from([("HAYT_STREAM_BUDGET".to_owned(), own.to_owned())]),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_STREAM_BUDGET"), own);
         }
     }
 
