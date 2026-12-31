@@ -2347,8 +2347,6 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_FSR4_KERNELS", "hayt", ValueSource::HardwarePolicy("apple9-fsr4-simd"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple9-settle"));
         set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple9-settle"));
-        // Not measured on Apple family 9. The bridge makes one picture where the display has no room for two.
-        set(&mut entries, "HAYT_METALFX_FG_FACTOR", "3", ValueSource::HardwarePolicy("apple9-fg-thirds"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple9-native-lod-bias"));
@@ -2381,7 +2379,6 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
-        set(&mut entries, "HAYT_METALFX_FG_FACTOR", "3", ValueSource::HardwarePolicy("apple10-fg-thirds"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
@@ -3304,11 +3301,8 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
                             assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "0");
                         }
-                        // Invariant 3b: two made pictures only where the settle step runs (Apple 9 and 10)
-                        assert_eq!(
-                            resolved.get("HAYT_METALFX_FG_FACTOR"),
-                            if gpu_family >= 9 { "3" } else { "2" }
-                        );
+                        // Invariant 3b: one made picture on every chip; two are a choice (less delay between controller and screen)
+                        assert_eq!(resolved.get("HAYT_METALFX_FG_FACTOR"), "2");
                         // Invariant 4: Apple 9 keeps the Apple-10-only eviction off by default (#551) and draws smooth wires
                         if gpu_family == 9 {
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "1");
@@ -3524,13 +3518,13 @@ mod tests {
         assert_eq!(ov.get("HAYT_IDLE_TEXTURE_MEMORY"), "0");
         assert_eq!(ov.get("HAYT_METAL_LAZY_STEP_MB"), "8");
 
-        // HAYT_METALFX_FG_FACTOR=2 goes back to one made picture
-        let fg2 = resolve(&ResolveInput {
+        // HAYT_METALFX_FG_FACTOR=3 asks for two made pictures
+        let fg3 = resolve(&ResolveInput {
             host: host.clone(),
-            explicit_env: BTreeMap::from([("HAYT_METALFX_FG_FACTOR".to_owned(), "2".to_owned())]),
+            explicit_env: BTreeMap::from([("HAYT_METALFX_FG_FACTOR".to_owned(), "3".to_owned())]),
             ..Default::default()
         });
-        assert_eq!(fg2.get("HAYT_METALFX_FG_FACTOR"), "2");
+        assert_eq!(fg3.get("HAYT_METALFX_FG_FACTOR"), "3");
 
         // Direct textures default on for Apple 10 <=24 GB, and respect explicit override
         let a10_16 = resolve(&ResolveInput {
@@ -4512,7 +4506,7 @@ mod tests {
         }
         let four = resolved(10, BTreeMap::from([("HAYT_REDSTONE_FG_FACTOR".to_owned(), "4".to_owned())]));
         assert_eq!(four.get("HAYT_REDSTONE_FG_FACTOR"), "4");
-        assert_eq!(four.get("HAYT_METALFX_FG_FACTOR"), "3");
+        assert_eq!(four.get("HAYT_METALFX_FG_FACTOR"), "2");
     }
 
     #[test]
