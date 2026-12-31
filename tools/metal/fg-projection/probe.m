@@ -15,6 +15,10 @@
 // Fixed sizes keep the reference calculation cheap under validation.
 #if defined(ADAPTIVE)
 enum { W = 1920, H = 1080, IW = 960, IH = 544 };
+#elif defined(EARLY) // Apple families 7 and 8
+enum { W = 1920, H = 1080, IW = 960, IH = 544 };
+#elif defined(EARLY_WQHD)
+enum { W = 2560, H = 1440, IW = 960, IH = 544 };
 #elif defined(BALANCED)
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(SX_BALANCED)
@@ -162,6 +166,8 @@ static void init(void)
     check(!fg_project_size(960, 544, 1920, 1080), "adaptive grid off by default");
 #if defined(ADAPTIVE)
     fg_project_adaptive = YES;
+#elif defined(EARLY) || defined(EARLY_WQHD)
+    fg_project_any_size = YES;
 #endif
     check(fg_project_init(gpu, tex[0], tex[1]), "MSL compilation");
     printf("GPU=%s validation=%d image=%ux%u motion=%ux%u\n", gpu.name.UTF8String, validation, W, H, IW, IH);
@@ -422,7 +428,7 @@ static void checkGuards(void)
     check(!fg_project_ready, "invalid history reused after fallback");
     check(
         !fg_project_size(0, 0, W, H) && !fg_project_size(IW, IH, 1, 1) &&
-            !fg_project_size(1920, 1080, 3840, 2160) && !fg_project_size(2560, 1639, 3840, 2160),
+            (fg_project_any_size || !fg_project_size(1920, 1080, 3840, 2160)) && !fg_project_size(2560, 1639, 3840, 2160),
         "unsupported grid");
     check(fg_project_size(IW, IH, W, H), "supported grid");
     finish(cb);

@@ -1,3 +1,5 @@
+// Contains code from WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac
+// (the FG_CRACKS, FG_STAY, FG_SUDDEN, FG_CALM and FG_EDGE parts below, by way of two later projects: see NOTICE).
 // Opt-in frame interpolation. Only the made picture is written.
 // The bridge compiles once on first use and holds submit_lock over
 // encoding and history changes. Each call uses a retained command buffer.
@@ -7,15 +9,26 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "../../../bridge/metal/fg-settle-source.h" // there, as every header of that folder is tracked for a rebuild
 
 // Adaptive balanced path, measured on M5 Pro only.
 static BOOL fg_project_adaptive;
+// Apple families 7 and 8 (M1, M2): any size, not only the ones measured on families 9 and 10. They are drawn smaller (960x544
+// for 1920x1080 and for 2560x1440). The kernels take the sizes as numbers.
+static BOOL fg_project_any_size;
 
 static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInteger outH)
 {
     // 10-bit motionRank leaves 22 bits for the source pixel index (up to 4,194,304 px).
     if (!w || !h || w > (1u << 22) / h) return NO;
+    if (fg_project_any_size) {
+        if (outW < 1280 || outH < 720 || outW > 3840 || outH > 2160 || w > outW || h > outH) return NO;
+        if ((w + 1) * 100 < outW * 37 || (h + 1) * 100 < outH * 37) return NO;
+        double shape = (double)(w * outH) / (double)(h * outW); // nearly the output's: sides are rounded to 16 pixels
+        return shape > 0.97 && shape < 1.03;
+    }
     if (outW == 1280 && outH == 720)
         return (w == 640 && h == 360) || (w == 752 && h == 416) || (w == 768 && h == 432) || (w == 854 && h == 480);
     if (outW == 1920 && outH == 1080)
@@ -77,6 +90,31 @@ static void fg_settle_compile_thirds(id<MTLDevice> d, NSString *code, MTLCompile
     else fprintf(stderr, "hayt_metal: FG factor 3 unavailable, going on with 2: %s\n", err.localizedDescription.UTF8String ?: "shape");
 }
 
+// HAYT_METALFX_FG_TIDY: clean-ups of wmSynthesize, each a part of the program that is compiled in or not. `1` has all (set on
+// Apple families 7 and 8), `0` none: then the program is the one without them. Names, such as `cracks,stay`, take those alone,
+// to compare. The settle step (families 9 and 10) does not use wmSynthesize.
+// CRACKS: cells that a growing surface leaves open are closed, specks beside outlines go, and what is uncovered beside
+//   something that moves shows the surface behind it.
+// STAY: light that stands still on something that moves stays in its place, such as the shade of a car on the road.
+// SUDDEN: a quick turn or a sharp start: where the two pictures contradict the motion at an outline the other surfaces beside
+//   it are tried, and what has left the picture goes by the motion of now, not by the one before. Brings
+//   CRACKS along: alone it leaves holes.
+// CALM: leaves of a far tree before the sky alternate from pixel to pixel. Where everything around moves alike nothing is
+//   uncovered: both pictures are mixed, without a jump.
+// EDGE: what slides out of the picture goes by the motion of now where that differs from the one before (SUDDEN has this too).
+static NSDictionary *fg_tidy_macros(const char *want)
+{
+    static const char *const names[] = { "CRACKS", "STAY", "SUDDEN", "CALM", "EDGE" };
+    NSMutableDictionary *all = [NSMutableDictionary new];
+    BOOL any = NO;
+    for (int i = 0; i < 5; i++) {
+        const BOOL on = want && (!strcmp(want, "1") || strcasestr(want, names[i]) || (!i && strcasestr(want, "SUDDEN")));
+        any |= on;
+        all[[NSString stringWithFormat:@"FG_%s", names[i]]] = on ? @1 : @0;
+    }
+    return any ? all : nil;
+}
+
 static BOOL fg_project_compile(id<MTLDevice> d)
 {
     if (fg_project_failed) return NO;
@@ -135,6 +173,9 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"// both axes independently. Reject sparse or inconsistent estimates.\n"
             @"kernel void wmCamera(\n"
             @"    texture2d<float, access::read> m [[texture(1)]], device float4 *camera [[buffer(2)]],\n"
+            @"#if FG_SUDDEN\n"
+            @"    texture2d<float, access::read> oldM [[texture(7)]],\n"
+            @"#endif\n"
             @"    constant MotionParams &a [[buffer(1)]], uint i [[thread_index_in_threadgroup]])\n"
             @"{\n"
             @"    threadgroup float4 sums[128];\n"
@@ -187,6 +228,23 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"        bool ok = fit.w >= 48.0f && miss[axis] < 0.04f && abs(b) > 0.002f && abs(b) < 0.35f;\n"
             @"        *camera = ok ? float4(b, b / (1.0f + sqrt(1.0f + b * b)), float(axis), miss[axis]) : float4(0);\n"
             @"    }\n"
+            @"#if FG_SUDDEN\n"
+            @"    // How much the movement of the whole picture changed since the frame before: 0 not at all, 1 as much as there is of it.\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    float4 change = 0;\n"
+            @"    for (uint j = i; j < 256; j += 128) {\n"
+            @"        uint2 cell = uint2((float2(j & 15u, j >> 4) + 0.5f) * float2(a.w, a.h) / 16.0f);\n"
+            @"        float2 v = velocity(m, cell, a);\n"
+            @"        change += float4(length(v - velocity(oldM, cell, a)), length(v), 0, 0);\n"
+            @"    }\n"
+            @"    sums[i] = change;\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    for (uint d = 64u; d; d >>= 1) {\n"
+            @"        if (i < d) sums[i] += sums[i + d];\n"
+            @"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    }\n"
+            @"    if (i == 0u) camera[1] = float4(a.flags & 1u ? sums[0].x / (sums[0].y + 256.0f) : 0.0f);\n"
+            @"#endif\n"
             @"}\n"
             @"// In the XZ plane, rotating halfway puts the point at the chord's\n"
             @"// centre plus the perpendicular displacement tan(angle/4)*chord/2.\n"
@@ -287,6 +345,110 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    uint id = key & 0x3fffffu;\n"
             @"    return uint2(id % a.w, id / a.w);\n"
             @"}\n"
+            @"#if FG_CRACKS\n"
+            @"// A surface that gets larger from one picture to the next leaves cells between its own pixels empty, or open to what is\n"
+            @"// behind it. The pixels on both sides of such a cell were neighbours in the picture they come from; at a real gap they were not.\n"
+            @"inline bool besides(uint l, uint r, uint key, constant MotionParams &a)\n"
+            @"{\n"
+            @"    if (!l || !r || min(l, r) >> 22 <= key >> 22) return false;\n"
+            @"    int d = abs(int(r & 0x3fffffu) - int(l & 0x3fffffu));\n"
+            @"    return d <= 1 || abs(d - int(a.w)) <= 1;\n"
+            @"}\n"
+            @"inline uint sealed(device const uint *mid, uint2 cell, float2 sampleAt, constant MotionParams &a)\n"
+            @"{\n"
+            @"    uint at = cell.y * a.w + cell.x, key = mid[at];\n"
+            @"    if (any(cell == 0u) || cell.x + 1u >= a.w || cell.y + 1u >= a.h) return key;\n"
+            @"    uint l = mid[at - 1u], r = mid[at + 1u];\n"
+            @"    if (besides(l, r, key, a)) return fract(sampleAt.x) < 0.5f ? l : r;\n"
+            @"    uint u = mid[at - a.w], d = mid[at + a.w];\n"
+            @"    if (besides(u, d, key, a)) return fract(sampleAt.y) < 0.5f ? u : d;\n"
+            @"    if (!key || (min(l, r) >> 22 != key >> 22 && min(u, d) >> 22 != key >> 22)) { // where a row and a column of them cross\n"
+            @"        uint e = mid[at - a.w - 1u], f = mid[at + a.w + 1u];\n"
+            @"        if (besides(e, f, key, a)) return e;\n"
+            @"        e = mid[at - a.w + 1u]; f = mid[at + a.w - 1u];\n"
+            @"        if (besides(e, f, key, a)) return e;\n"
+            @"    }\n"
+            @"    // A cell of another surface than three of the four around it is a speck beside an outline.\n"
+            @"    if (key) {\n"
+            @"        uint4 n = uint4(l, r, u, d); int nearer = 0, farther = 0; uint k = key >> 22, up = 0, down = 0;\n"
+            @"        for (int i = 0; i < 4; i++) if (n[i]) { uint q = n[i] >> 22; if (q > k + 4u) { nearer++; up = n[i]; } else if (q + 4u < k) { farther++; down = n[i]; } }\n"
+            @"        if (nearer >= 3) return up;\n"
+            @"        if (farther >= 3) return down;\n"
+            @"    }\n"
+            @"    return key;\n"
+            @"}\n"
+            @"// An empty cell beside something that moved shows what is behind: the farthest of the surfaces around it.\n"
+            @"inline uint behind(device const uint *mid, uint2 cell, constant MotionParams &a)\n"
+            @"{\n"
+            @"    const int2 way[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };\n"
+            @"    const int far[8] = { 1, 2, 3, 5, 8, 12, 18, 26 };\n"
+            @"    uint best = ~0u;\n"
+            @"    for (int i = 0; i < 4; i++) for (int n = 0; n < 8; n++) {\n"
+            @"        int2 q = int2(cell) + way[i] * far[n];\n"
+            @"        if (any(q < 0) || any(q >= int2(a.w, a.h))) break;\n"
+            @"        uint k = mid[q.y * a.w + q.x];\n"
+            @"        if (k) { if (k >> 22 < best >> 22) best = k; break; }\n"
+            @"    }\n"
+            @"    return best == ~0u ? 0u : best;\n"
+            @"}\n"
+            @"#endif\n"
+            @"#if FG_STAY\n"
+            @"// The mean of a few pixels, for a comparison that the grain of a road does not decide. `at` in the picture's pixels.\n"
+            @"inline half3 about(texture2d<half, access::sample> t, float2 at, float2 last)\n"
+            @"{\n"
+            @"    constexpr sampler lin(coord::pixel, filter::linear, address::clamp_to_edge);\n"
+            @"    at = clamp(at, 0.5f, last); // (what lies outside is compared by the edge there)\n"
+            @"    return 0.25h * (t.sample(lin, at + float2(-6, -3)).rgb + t.sample(lin, at + float2(3, -4)).rgb\n"
+            @"                  + t.sample(lin, at + float2(-3, 4)).rgb + t.sample(lin, at + float2(6, 3)).rgb);\n"
+            @"}\n"
+            @"inline half apart(half3 a, half3 b) { half3 d = abs(a - b); return max3(d.r, d.g, d.b); }\n"
+            @"#endif\n"
+            @"#if FG_SUDDEN\n"
+            @"// How badly the two pictures contradict a motion that ends at these two places: 1 where one of them is outside.\n"
+            @"inline half against(texture2d<half, access::sample> cur, texture2d<half, access::sample> old, float2 at0, float2 at1, float2 extent)\n"
+            @"{\n"
+            @"    if (any(at0 < 0.0f) || any(at0 >= extent) || any(at1 < 0.0f) || any(at1 >= extent)) return 1.0h;\n"
+            @"    constexpr sampler lin(coord::pixel, filter::linear, address::clamp_to_edge);\n"
+            @"    constexpr float2 way[5] = { float2(0), float2(2.5f, 1), float2(-2.5f, -1), float2(1, -2.5f), float2(-1, 2.5f) };\n"
+            @"    half sum = 0.0h, mid = 0.0h;\n"
+            @"    for (int i = 0; i < 5; i++) {\n"
+            @"        half3 d = abs(cur.sample(lin, at0 + way[i]).rgb - old.sample(lin, at1 + way[i]).rgb);\n"
+            @"        half e = max3(d.r, d.g, d.b);\n"
+            @"        sum += e; if (!i) mid = e;\n"
+            @"    }\n"
+            @"    return max(mid, 0.2h * sum);\n"
+            @"}\n"
+            @"// Whether a surface that landed beside this place covers it: the picture it comes from must show it where its motion leads back to.\n"
+            @"inline bool shows(texture2d<float, access::read> m, uint key, float2 sampleAt, float4 view, constant MotionParams &a)\n"
+            @"{\n"
+            @"    uint2 from = location(key, a);\n"
+            @"    float2 u = velocity(m, from, a), q = sampleAt - backOf(a) * u - arch(backOf(a)) * bend(float2(from) + 0.5f, u, view, a);\n"
+            @"    float room = 0.75f + 0.02f * (abs(u.x) + abs(u.y));\n"
+            @"    return all(abs(velocity(m, bound(q, a), a) - u) <= room);\n"
+            @"}\n"
+            @"#endif\n"
+            @"#if FG_SUDDEN || FG_EDGE\n"
+            @"// The motion of what has left the picture by now: of the surfaces at the edge, the nearest that the older picture shows there.\n"
+            @"inline float2 leaving(texture2d<float, access::read> z, texture2d<float, access::read> m, texture2d<float, access::read> oldZ, float2 sampleAt, float2 first, constant MotionParams &a)\n"
+            @"{\n"
+            @"    const float inward[8] = { 0, 2, 5, 9, 14, 20, 27, 35 };\n"
+            @"    float2 size = float2(a.w, a.h), q = sampleAt - backOf(a) * first, e = clamp(q, float2(0.5f), size - 0.5f), d = q - e;\n"
+            @"    float2 way = -normalize(d), best = first;\n"
+            @"    // In a turn the picture runs faster the farther out: by the tangent.\n"
+            @"    float2 out = (q - 0.5f * size) * a.invF, at = (e - 0.5f * size) * a.invF;\n"
+            @"    bool across = abs(d.x) * a.h > abs(d.y) * a.w;\n"
+            @"    float more = across ? (1.0f + out.x * out.x) / (1.0f + at.x * at.x) : (1.0f + out.y * out.y) / (1.0f + at.y * at.y);\n"
+            @"    float near = -1.0f, miss = 1e9f;\n"
+            @"    for (int i = 0; i < 8; i++) {\n"
+            @"        uint2 c = bound(e + way * inward[i], a);\n"
+            @"        float2 v = velocity(m, c, a) * more, old = sampleAt + (1.0f - backOf(a)) * v;\n"
+            @"        if (any(old < 0.0f) || any(old >= size)) continue;\n"
+            @"        float here = nearD(z, c, a), off = abs(log((nearD(oldZ, uint2(old), a) + 1e-6f) / (here + 1e-6f)));\n"
+            @"        if (off < 0.15f ? here > near : near < 0.0f && off < miss) { best = v; miss = off; if (off < 0.15f) near = here; }\n"
+            @"    }\n"
+            @"    return best;\n"
+            @"}\n"
+            @"#endif\n"
             @"// This kernel only reads the atlas, after a buffer barrier. The depth\n"
             @"// and velocity of the previous image are stored in independent planes.\n"
             @"kernel void wmSynthesize(\n"
@@ -308,7 +470,37 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    float2 scale = float2(a.outW, a.outH) / float2(a.w, a.h);\n"
             @"    float2 sampleAt = (float2(p) + 0.5f) / scale;\n"
             @"    uint2 cell = bound(sampleAt, a);\n"
+            @"#if FG_SUDDEN\n"
+            @"    // At an outline: the nearest of the surfaces around that the newer picture shows for this place. None: what is uncovered, the farthest.\n"
             @"    uint key = mid[cell.y * a.w + cell.x];\n"
+            @"    bool torn = false;\n"
+            @"    {\n"
+            @"        const int2 way[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1) };\n"
+            @"        uint around[9]; around[0] = key;\n"
+            @"        uint low = key >> 22, high = low;\n"
+            @"        for (int i = 0; i < 4; i++) {\n"
+            @"            int2 q = clamp(int2(cell) + way[i], int2(0), int2(a.w, a.h) - 1);\n"
+            @"            uint k = mid[q.y * a.w + q.x]; around[i + 1] = k;\n"
+            @"            low = min(low, k >> 22); high = max(high, k >> 22);\n"
+            @"        }\n"
+            @"        if (high && (!key || high > low + 3u)) {\n"
+            @"            for (int i = 4; i < 8; i++) { int2 q = clamp(int2(cell) + way[i], int2(0), int2(a.w, a.h) - 1); around[i + 1] = mid[q.y * a.w + q.x]; }\n"
+            @"            uint best = 0u, far = ~0u;\n"
+            @"            for (int i = 0; i < 9; i++) {\n"
+            @"                uint k = around[i];\n"
+            @"                if (!k) continue;\n"
+            @"                if (k >> 22 < far >> 22) far = k;\n"
+            @"                if (best && k >> 22 <= (best >> 22) + 1u) continue;\n"
+            @"                if (shows(m, k, sampleAt, *camera, a)) best = k;\n"
+            @"            }\n"
+            @"            key = best ? best : far; torn = !best;\n"
+            @"        }\n"
+            @"    }\n"
+            @"#elif FG_CRACKS\n"
+            @"    uint key = sealed(mid, cell, sampleAt, a);\n"
+            @"#else\n"
+            @"    uint key = mid[cell.y * a.w + cell.x];\n"
+            @"#endif\n"
             @"    constexpr sampler lin(coord::pixel, filter::linear, address::clamp_to_edge);\n"
             @"    float2 uv = float2(p) + 0.5f;\n"
             @"    const bool history = (a.flags & 1u) != 0;\n"
@@ -318,8 +510,63 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    const float B = backOf(a), T = 1.0f - B;\n"
             @"    const half even = half(B); // the older picture's share where both show the same thing\n"
             @"    half prevWeight = even;\n"
+            @"#if FG_CALM\n"
+            @"    float deep = 1.0f;\n"
+            @"#endif\n"
+            @"#if FG_CRACKS && FG_SUDDEN\n"
+            @"    uint back = history && !key ? sealed(mid + a.w * a.h, cell, sampleAt, a) : 0u; // asked for only there (below)\n"
+            @"#elif FG_CRACKS\n"
+            @"    uint back = history ? sealed(mid + a.w * a.h, cell, sampleAt, a) : 0u;\n"
+            @"#else\n"
             @"    uint back = history ? mid[a.w * a.h + cell.y * a.w + cell.x] : 0u;\n"
+            @"#endif\n"
+            @"#if FG_SUDDEN\n"
+            @"    // Nothing of this frame lands here. In a steady movement what the frame before put here by its own motion is there to the\n"
+            @"    // pixel. After a sudden one it is not: then what has left the picture goes by the motion of now, and so does a gap.\n"
+            @"    // A turn that was found is followed exactly further down.\n"
+            @"    const bool turned = !key && atInfinity(float2(cell) + 0.5f, velocity(m, cell, a), view, a);\n"
+            @"    const bool steady = back && (camera[1].x < 0.25f || turned);\n"
+            @"    bool left = false; float2 gone = float2(0);\n"
+            @"    if (!key && !steady) {\n"
+            @"        gone = velocity(m, cell, a);\n"
+            @"        float2 q = sampleAt - B * gone;\n"
+            @"        left = history && length(gone) > 3.0f && (any(q < 0.0f) || any(q >= float2(a.w, a.h))) && !turned;\n"
+            @"        if (left) { gone = leaving(z, m, oldZ, sampleAt, gone, a); back = 0u; }\n"
+            @"    }\n"
+            @"#endif\n"
+            @"#if FG_EDGE && !FG_SUDDEN\n"
+            @"    bool left = false; float2 gone = float2(0);\n"
+            @"    if (!key && history) {\n"
+            @"        gone = velocity(m, cell, a);\n"
+            @"        float2 q = sampleAt - B * gone;\n"
+            @"        if (length(gone) > 2.0f && !atInfinity(float2(cell) + 0.5f, gone, view, a) && (any(q < 0.0f) || any(q >= float2(a.w, a.h)))) {\n"
+            @"            float2 then = back ? velocity(oldM, location(back, a), a) : float2(1e6f);\n"
+            @"            left = length(then - gone) > 0.75f;\n"
+            @"            if (left) { gone = leaving(z, m, oldZ, sampleAt, gone, a); back = 0u; }\n"
+            @"        }\n"
+            @"    }\n"
+            @"#endif\n"
+            @"#if FG_CRACKS\n"
+            @"#if FG_SUDDEN\n"
+            @"    bool hole = torn;\n"
+            @"#else\n"
+            @"    bool hole = false;\n"
+            @"#endif\n"
+            @"#if FG_SUDDEN\n"
+            @"    if (!key && !left && !steady) {\n"
+            @"        uint far = behind(mid, cell, a);\n"
+            @"        if (far || !back) { key = far; back = 0u; hole = key != 0u; }\n"
+            @"    }\n"
+            @"#elif FG_EDGE\n"
+            @"    if (!key && !back && !left) { key = behind(mid, cell, a); hole = key != 0u; }\n"
+            @"#else\n"
+            @"    if (!key && !back) { key = behind(mid, cell, a); hole = key != 0u; }\n"
+            @"#endif\n"
+            @"#endif\n"
             @"    bool useHistory = back && (!key || (back >> 22) > (key >> 22) + 4u);\n"
+            @"#if FG_CRACKS\n"
+            @"    useHistory = back && !key; // where this frame has a surface, one guessed from the motion before only adds specks\n"
+            @"#endif\n"
             @"    if (useHistory) {\n"
             @"        uint2 from = location(back, a);\n"
             @"        float2 ov = velocity(oldM, from, a);\n"
@@ -360,11 +607,19 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"        if (history) {\n"
             @"            uint2 then = bound(float2(from) + 0.5f + v, a);\n"
             @"            float now = nearD(z, from, a), before = nearD(oldZ, then, a);\n"
+            @"#if FG_CALM\n"
+            @"            deep = max(now, before);\n"
+            @"#endif\n"
             @"            // Do not mix in a foreground object that covered the\n"
             @"            // reprojected surface only in the previous frame.\n"
             @"            if (before > now * 1.12f + 0.00001f) prevWeight = 0.0h;\n"
             @"            if (now > before * 1.12f + 0.00001f) prevWeight = 0.0h;\n"
             @"        }\n"
+            @"#if FG_SUDDEN || FG_EDGE\n"
+            @"    } else if (left) {\n"
+            @"        v = gone;\n"
+            @"        prevWeight = 1.0h;\n"
+            @"#endif\n"
             @"    } else {\n"
             @"        // Uncovered at that time. Pick the far surface from the two\n"
             @"        // endpoints, including its own velocity. Never read uninitialised history.\n"
@@ -388,26 +643,106 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    float2 cur = uv - scale * (B * v + 0.5f * curve);\n"
             @"    float2 old = uv + scale * (T * v - 0.5f * curve);\n"
             @"    float2 extent = float2(a.outW, a.outH);\n"
+            @"#if FG_CRACKS\n"
+            @"    if (hole) {\n"
+            @"        // Whichever picture shows that surface here, by its depth; the nearer one in time when both or none do.\n"
+            @"        float own = nearD(z, location(key, a), a) * 1.12f + 0.00001f;\n"
+            @"        float isNow = nearD(z, bound(cur / scale, a), a), wasThen = nearD(oldZ, bound(old / scale, a), a);\n"
+            @"        bool seen = isNow <= own, was = history && wasThen <= own;\n"
+            @"#if FG_CALM\n"
+            @"        deep = max(deep, max(isNow, wasThen)); // something near in front of it in one of them is not a leaf\n"
+            @"#endif\n"
+            @"        prevWeight = seen == was ? (B > 0.5f ? 1.0h : 0.0h) : was ? 1.0h : 0.0h;\n"
+            @"#if FG_SUDDEN\n"
+            @"        // Both hide it, as the bars of a railing do when they pass by: its own pixel beside this place, not a piece of a bar.\n"
+            @"        seen = seen && all(cur >= 0.0f) && all(cur < extent); was = was && all(old >= 0.0f) && all(old < extent);\n"
+            @"        if (!seen) prevWeight = was ? 1.0h : 0.0h;\n"
+            @"        if (!seen && !was) { cur = (float2(location(key, a)) + 0.5f) * scale; old = clamp(old, 0.5f, extent - 0.5f); }\n"
+            @"#endif\n"
+            @"    }\n"
+            @"#endif\n"
             @"    if (any(old < 0.0f) || any(old >= extent)) prevWeight = 0.0h;\n"
             @"    if (any(cur < 0.0f) || any(cur >= extent)) prevWeight = 1.0h;\n"
             @"    half4 b = current.sample(lin, cur);\n"
             @"    half4 c = previous.sample(lin, old);\n"
             @"    half deviation = max(max(abs(c.r - b.r), abs(c.g - b.g)), abs(c.b - b.b));\n"
+            @"#if FG_SUDDEN\n"
+            @"    // At an outline the cells of half size name the wrong surface as often as not, and in a quick turn that is a piece of\n"
+            @"    // another place. Where the two pictures contradict the motion, the nearest and the farthest surface of the cells around are tried.\n"
+            @"    if (key && !useHistory && deviation > 0.07h && all(cell > 0u) && cell.x + 1u < a.w && cell.y + 1u < a.h) {\n"
+            @"        half best = against(current, previous, cur, old, extent);\n"
+            @"        if (best > 0.05h) {\n"
+            @"            uint near = key, far = key, at = cell.y * a.w + cell.x;\n"
+            @"            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { uint k = mid[int(at) + y * int(a.w) + x]; if (k) { near = max(near, k); far = min(far, k); } }\n"
+            @"            for (int i = 0; i < 2; i++) {\n"
+            @"                uint k = i ? far : near;\n"
+            @"                if (abs(int(k >> 22) - int(key >> 22)) <= 2) continue;\n"
+            @"                uint2 from = location(k, a);\n"
+            @"                float2 u = velocity(m, from, a), turn = 2.0f * arch(B) * bend(float2(from) + 0.5f, u, view, a);\n"
+            @"                float2 at0 = uv - scale * (B * u + 0.5f * turn), at1 = uv + scale * (T * u - 0.5f * turn);\n"
+            @"                half e = against(current, previous, at0, at1, extent);\n"
+            @"                if (e > 0.7h * best) continue;\n"
+            @"                best = e; v = u; cur = at0; old = at1;\n"
+            @"                b = current.sample(lin, at0); c = previous.sample(lin, at1);\n"
+            @"                deviation = max(max(abs(c.r - b.r), abs(c.g - b.g)), abs(c.b - b.b));\n"
+            @"                prevWeight = even;\n"
+            @"            }\n"
+            @"        }\n"
+            @"    }\n"
+            @"#endif\n"
             @"    // Suppress conspicuous double contours on large photometric changes.\n"
             @"    half confidence = 1.0h - smoothstep(0.10h, 0.38h, deviation);\n"
             @"    if (prevWeight == even) prevWeight = B > 0.5f ? 1.0h - (1.0h - even) * confidence : even * confidence; // (towards the nearer)\n"
+            @"#if FG_CALM\n"
+            @"    // Far away only, and only where the pictures differ: a near thing that turns or changes its light is judged as before.\n"
+            @"    if (deep < 0.006f && deviation > 0.03h && dot(v, v) > 0.04f && all(old >= 0.0f) && all(old < extent) && all(cur >= 0.0f) && all(cur < extent)) {\n"
+            @"        const int2 way[4] = { int2(2, 1), int2(-2, -1), int2(-1, 2), int2(1, -2) };\n"
+            @"        float differs = 0.0f;\n"
+            @"        for (int i = 0; i < 4; i++) {\n"
+            @"            uint2 beside = bound(float2(int2(cell) + way[i]), a);\n"
+            @"            uint k = mid[beside.y * a.w + beside.x];\n"
+            @"            if (k) differs = max(differs, length(velocity(m, location(k, a), a) - v));\n"
+            @"        }\n"
+            @"        half calm = half((1.0f - smoothstep(0.35f, 1.0f, differs)) * (1.0f - smoothstep(0.003f, 0.006f, deep)));\n"
+            @"        prevWeight = mix(prevWeight, even, calm);\n"
+            @"    }\n"
+            @"#endif\n"
             @"    half4 rgb = mix(b, c, prevWeight);\n"
+            @"#if FG_STAY\n"
+            @"    // The two pictures differ along the motion but not in place: the shade of a car on the road it drives on, a reflection.\n"
+            @"    // (Asked in steps, the cheap ones first: most pixels stop at the first two.)\n"
+            @"    // (Not for what has left the picture: the newer one says nothing about it.)\n"
+            @"    if (deviation > 0.08h && dot(v, v) > 4.0f && all(cur >= 0.0f) && all(cur < extent) && apart(previous.read(p).rgb, actual.rgb) < 0.14h) {\n"
+            @"        float2 whole = float2(a.outW, a.outH) - 0.5f;\n"
+            @"        half stays = apart(about(current, uv, whole), about(previous, uv, whole));\n"
+            @"        if (stays < 0.08h) {\n"
+            @"            half moves = apart(about(current, cur, whole), about(previous, old, whole));\n"
+            @"            rgb.rgb = mix(rgb.rgb, actual.rgb, (1.0h - smoothstep(0.03h, 0.08h, stays)) * smoothstep(1.6h, 3.0h, moves / (stays + 0.015h)));\n"
+            @"        }\n"
+            @"    }\n"
+            @"#endif\n"
             @"    output.write(half4(rgb.rgb, actual.a), p);\n"
             @"}\n";
         if (fg_settle_mode()) code = [code stringByAppendingString:FG_SETTLE_SOURCE];
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
+        opts.preprocessorMacros = fg_tidy_macros(getenv("HAYT_METALFX_FG_TIDY"));
         NSError *err = nil;
         id<MTLLibrary> lib = [d newLibraryWithSource:code options:opts error:&err];
         id<MTLFunction> first = [lib newFunctionWithName:@"wmProject"];
         id<MTLFunction> second = [lib newFunctionWithName:@"wmSynthesize"];
         fg_project_pso = first ? [d newComputePipelineStateWithFunction:first error:&err] : nil;
         fg_synthesize_pso = second ? [d newComputePipelineStateWithFunction:second error:&err] : nil;
+        if (opts.preprocessorMacros && fg_synthesize_pso.maxTotalThreadsPerThreadgroup < 128) {
+            // The larger program does not fit this GPU: the one without the clean-ups.
+            fprintf(stderr, "hayt_metal: FG tidy unavailable: %s\n", err.localizedDescription.UTF8String ?: "shape");
+            opts.preprocessorMacros = nil;
+            lib = [d newLibraryWithSource:code options:opts error:&err];
+            first = [lib newFunctionWithName:@"wmProject"];
+            second = [lib newFunctionWithName:@"wmSynthesize"];
+            fg_project_pso = first ? [d newComputePipelineStateWithFunction:first error:&err] : nil;
+            fg_synthesize_pso = second ? [d newComputePipelineStateWithFunction:second error:&err] : nil;
+        }
         id<MTLFunction> model = [lib newFunctionWithName:@"wmCamera"];
         fg_camera_pso = model ? [d newComputePipelineStateWithFunction:model error:&err] : nil;
         id<MTLFunction> risk = [lib newFunctionWithName:@"wmMotionRisk"];
@@ -482,7 +817,7 @@ static BOOL fg_project_init(id<MTLDevice> d, id<MTLTexture> depth, id<MTLTexture
         fg_project_motion.pixelFormat != mv.pixelFormat) {
         fg_project_release();
         fg_project_map = [d newBufferWithLength:area * 8 options:MTLResourceStorageModePrivate];
-        fg_project_camera = [d newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+        fg_project_camera = [d newBufferWithLength:32 options:MTLResourceStorageModePrivate];
         fg_project_depth = fg_project_plane(d, depth);
         fg_project_motion = fg_project_plane(d, mv);
         if (!fg_project_camera || !fg_project_map || !fg_project_depth || !fg_project_motion) {

@@ -66,7 +66,8 @@ static NTSTATUS init(void *p)
                 const char *opt = getenv("HAYT_METALFX_FG_PROJECT");
                 const char *budget = getenv("HAYT_FRAME_BUDGET");
                 fg_project_adaptive = budget && !strcmp(budget, "adaptive");
-                fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family >= 1009;
+                fg_project_enabled = opt && !strcmp(opt, "1");
+                fg_project_any_size = gpu_family < 1009; // M1 and M2: smaller pictures than the sizes measured on M3 to M5
                 const char *ui_split_raw = getenv("HAYT_METALFX_FG_UI_SPLIT");
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
                 if (g_bridge_cfg_set) ui_split_raw = g_bridge_cfg.fg_ui_split ? "1" : "0";
@@ -800,7 +801,7 @@ static void fg_motion_word(BOOL ok, uint32_t word)
 // Whether this frame goes without a made picture. The caller holds submit_lock.
 static BOOL fg_too_fast(void)
 {
-    // Without projection nobody measures (Apple families 7 and 8): never too fast, and nothing old stays in force.
+    // Without projection nobody measures: never too fast, and nothing old stays in force.
     BOOL fast = fg_fast_gate_on() && fg_project_enabled && !fg_project_failed && atomic_load(&fg_fast_left);
     static BOOL was;
     static unsigned said;

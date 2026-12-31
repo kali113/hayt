@@ -896,6 +896,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "auto", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
+    // Clean-ups of projected frames where the settle step does not make them (Apple 7-8 policy below).
+    SettingSpec { key: "HAYT_METALFX_FG_TIDY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FACTOR", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -2452,6 +2454,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // M1 and M2 have no mesh stage in their GPU, and every mesh draw costs them a fixed time:
         // neighbours whose order cannot show are drawn as one.
         set(&mut entries, "HAYT_METAL_MERGE_DRAWS", "1", ValueSource::HardwarePolicy("apple7-8-merge-draws"));
+        // Generated frames by projection (HAYT_METALFX_FG_PROJECT) with its clean-ups. The settle step, made for families 9
+        // and 10, is not tried here, and frames go on being made in fast turns, as before projection ran on these chips.
+        set(&mut entries, "HAYT_METALFX_FG_TIDY", "1", ValueSource::HardwarePolicy("apple7-8-projection"));
+        set(&mut entries, "HAYT_METALFX_FG_SETTLE", "0", ValueSource::HardwarePolicy("apple7-8-projection"));
+        set(&mut entries, "HAYT_METALFX_FG_FAST_GATE", "0", ValueSource::HardwarePolicy("apple7-8-projection"));
         // The title's own pool for streamed textures and geometry (3977 MB as a Series S) leaves
         // 16 GB short: fewer slow frames while turning with 2.8 GB, measured outside Hayt on one
         // M1 Pro with 16 GB. Less than this blurred roads there.
@@ -3768,6 +3775,14 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_MTL4_FX"), "0");
                         }
                         // Invariant 3: Apple 7/8 always keep converter bounds/yield & disable native atomics and TLAS refit
+                        for (key, early, later) in [
+                            ("HAYT_METALFX_FG_PROJECT", "1", "1"),
+                            ("HAYT_METALFX_FG_TIDY", "1", "0"),
+                            ("HAYT_METALFX_FG_SETTLE", "0", "1"),
+                            ("HAYT_METALFX_FG_FAST_GATE", "0", "1"),
+                        ] {
+                            assert_eq!(resolved.get(key), if gpu_family <= 8 { early } else { later }, "{key}");
+                        }
                         if gpu_family <= 8 {
                             assert_eq!(resolved.get("HAYT_METAL_BOUNDS"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_IR_YIELD"), "1");

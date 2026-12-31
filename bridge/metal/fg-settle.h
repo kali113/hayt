@@ -319,7 +319,7 @@ static void fg_settle_unsplit_missed(BOOL format, BOOL size, BOOL match)
     static unsigned missed;
     if (!fg_settle_unsplit_on() || fg_settle_mode() == 2 || missed >= 300 || ++missed < 300) return;
     fprintf(stderr, "hayt_metal: HAYT_METALFX_FG_SETTLE_UNSPLIT=1 is not in use, the HUD may flicker: %s\n",
-            !fg_project_enabled ? "projection is off (HAYT_METALFX_FG_PROJECT=1 needs Apple family 9 or 10)"
+            !fg_project_enabled ? "projection is off (HAYT_METALFX_FG_PROJECT=1 is needed)"
             : fg_project_failed ? "projection failed"
             : !fg_settle_mode() ? "HAYT_METALFX_FG_SETTLE is off"
             : fg_flow_failed ? "the motion search failed"
