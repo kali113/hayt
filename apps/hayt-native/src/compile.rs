@@ -496,7 +496,9 @@ impl Build<'_> {
         }
         // `native` means a different chip on another Mac, so its name is part of the key.
         if self.cflags.contains(&"-mcpu=native") {
-            add(&mut h, self.native_cpu()?.as_bytes());
+            let cpu = self.native_cpu()?;
+            eprintln!("hayt-native: tuning for {cpu}");
+            add(&mut h, cpu.as_bytes());
         }
         let mut headers = Vec::new();
         for entry in std::fs::read_dir(self.include_dir)? {
