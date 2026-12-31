@@ -23,6 +23,7 @@
 //!   ([`tasks`]).
 //! - Spawns: a place of the ambient pool seen only once it is filled in, and
 //!   the world cleared only after the spawner ran ([`spawns`]).
+//! - Jobs: a place for a job when the title's pool has none ([`jobs`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -30,6 +31,7 @@
 
 mod asm;
 mod entities;
+mod jobs;
 mod loading;
 mod menus;
 mod objects;
@@ -247,7 +249,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 14] = [
+    let guards: [(&str, Place); 15] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -262,6 +264,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("renderer's pass", renderer::place),
         ("ending tasks", tasks::place),
         ("ambient spawns", spawns::place),
+        ("full job pool", jobs::place),
     ];
     let count = guards.len();
     let mut placed = 0;
