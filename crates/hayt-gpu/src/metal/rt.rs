@@ -1498,10 +1498,11 @@ pub(crate) fn top_refit_counts() -> [u64; 4] {
 static TOP_REFITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`usage`] under `HAYT_METAL_RT_FAST_TRACE` = `fast`: `MTLAccelerationStructureUsagePreferFastIntersection`
-/// (16) in place of the fast build for every top level (1 and 2), and (2) for a bottom level the title asks to
+/// (16) in place of the fast build for every top level (1 and 2), and (2 and 3) for a bottom level the title asks to
 /// trace fast (D3D12's `PREFER_FAST_TRACE`, 4) and does not allow updates of (1): one built once and traced often.
+/// 3: those bottom levels alone.
 fn usage_with(flags: u32, top: bool, fast: u8) -> u64 {
-    let trace = if top { fast >= 1 } else { fast >= 2 && flags & 4 != 0 && flags & 1 == 0 };
+    let trace = if top { matches!(fast, 1 | 2) } else { fast >= 2 && flags & 4 != 0 && flags & 1 == 0 };
     (if trace { 16 } else if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
 }
 
@@ -3479,6 +3480,12 @@ mod tests {
         assert_eq!(usage_with(4 | 8, false, 2), 16);
         assert_eq!(usage_with(4 | 1, false, 2), 0, "one the title updates keeps its build");
         assert_eq!(usage_with(8, false, 2), 2);
+        // 3: static bottom levels alone. Top levels and every other bottom level as with 0, for each flag.
+        for flags in 0..32 {
+            assert_eq!(usage_with(flags, true, 3), usage_with(flags, true, 0), "top level, flags {flags}");
+            let still = flags & 4 != 0 && flags & 1 == 0;
+            assert_eq!(usage_with(flags, false, 3), if still { 16 } else { usage_with(flags, false, 0) }, "bottom level, flags {flags}");
+        }
     }
 
     #[test]
