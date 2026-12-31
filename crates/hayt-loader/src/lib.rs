@@ -35,6 +35,7 @@ pub mod hidden_check;
 pub mod mixer_math;
 pub mod path_table;
 mod title_function;
+pub mod small_hidden;
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]
@@ -43,6 +44,8 @@ pub mod callhook;
 pub mod kept_pipelines;
 #[cfg(windows)]
 pub mod title_loops;
+#[cfg(windows)]
+pub mod batch_fill;
 #[cfg(windows)]
 pub mod queue_turn;
 #[cfg(windows)]
