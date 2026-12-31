@@ -173,9 +173,9 @@ for pid in $pids; do
 done
 if [ -n "$exe" ]; then
     wait $game
-    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked)' "$logs/compile.log" 2>/dev/null)"
+    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked|tuning)' "$logs/compile.log" 2>/dev/null)"
     say "with -O3 and ThinLTO:"
-    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked)' "$logs/compile-o3.log" 2>/dev/null)"
+    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked|tuning)' "$logs/compile-o3.log" 2>/dev/null)"
 else
     say ""
     say "=== game part skipped: no .exe given"
