@@ -337,6 +337,19 @@ impl Lower<'_> {
                 Cull::Back => CULL_BACK,
                 Cull::Front => CULL_FRONT,
             };
+        // A walk taken whole reads nothing of a candidate: one call of the
+        // intersector answers it. Not with flags known only at run time,
+        // forced non-opaque, or where the instance's transform is read (the
+        // intersector's result has none without another tag). Nor a walk
+        // that ends at its first hit: the query was 1.4% faster for those
+        // (a synthetic scene on Apple family 10, M5 Pro, the only chip
+        // measured), the intersector 6% faster for the others.
+        let whole = crate::emit::queries::current().is_some_and(|p| p.intersect)
+            && !accept_first
+            && q.query.flags.is_none()
+            && !matches!(q.query.opaque, Opaque::ForceNon)
+            && !q.query.fields.iter().chain(&q.query.behind).any(|f| matches!(f.1, crate::ir::sites::Field::InstanceTransform(_)));
+        let flags = flags | if whole { crate::emit::queries::WHOLE_WALK } else { 0 };
         let flags = self.s.m.i32(flags);
         let (i32t, f32t, i1t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
         let top = self.s.entry;

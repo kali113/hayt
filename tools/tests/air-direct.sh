@@ -314,12 +314,6 @@ print("air-direct: tier2_bounds_minlod PASS (in-bounds=0x12345678, OOB=0, null=0
 
 // 9. Tier-3: live Metal hardware inline ray query (BLAS + TLAS + Hayt 2-ptr header).
 if device.supportsRaytracing {
-    let rtURL = URL(fileURLWithPath: dir).appendingPathComponent("tier3_ray_query.metallib")
-    let rtData = try Data(contentsOf: rtURL)
-    let rtLib = try device.makeLibrary(data: rtData.withUnsafeBytes { DispatchData(bytes: $0) })
-    let rtFn = rtLib.makeFunction(name: "main")!
-    let rtPso = try device.makeComputePipelineState(function: rtFn)
-
     // Triangle on z=0 spanning (-1,-1,0), (3,-1,0), (-1,3,0) -> ray from (0,0,-1) dir (0,0,1) hits at t=1.0, u=0.25, v=0.25.
     let verts: [Float] = [-1, -1, 0,  3, -1, 0,  -1, 3, 0]
     let vBuf = device.makeBuffer(bytes: verts, length: verts.count * 4, options: .storageModeShared)!
@@ -374,40 +368,49 @@ if device.supportsRaytracing {
     hdrBuf.contents().storeBytes(of: tlas.gpuResourceID._impl, toByteOffset: 0, as: UInt64.self)
     hdrBuf.contents().storeBytes(of: metaBuf.gpuAddress, toByteOffset: 8, as: UInt64.self)
 
-    let rtOut = device.makeBuffer(length: 64, options: .storageModeShared)!
-    memset(rtOut.contents(), 0xff, 64)
-    let rtTop = device.makeBuffer(length: 16, options: .storageModeShared)!
-    rtTop.contents().storeBytes(of: hdrBuf.gpuAddress, toByteOffset: 0, as: UInt64.self)
-    rtTop.contents().storeBytes(of: rtOut.gpuAddress, toByteOffset: 8, as: UInt64.self)
+    // The same ray as a stepped query and through the intersector.
+    for name in ["tier3_ray_query", "tier3_ray_intersect"] {
+        let rtURL = URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib")
+        let rtData = try Data(contentsOf: rtURL)
+        let rtLib = try device.makeLibrary(data: rtData.withUnsafeBytes { DispatchData(bytes: $0) })
+        let rtFn = rtLib.makeFunction(name: "main")!
+        let rtPso = try device.makeComputePipelineState(function: rtFn)
 
-    let rtCb = queue.makeCommandBuffer()!
-    let rtEnc = rtCb.makeComputeCommandEncoder()!
-    rtEnc.setComputePipelineState(rtPso)
-    rtEnc.setBuffer(splitHeap, offset: 0, index: 0)
-    rtEnc.setBuffer(smpHeap, offset: 0, index: 1)
-    rtEnc.setBuffer(rtTop, offset: 0, index: 2)
-    rtEnc.useResource(tlas, usage: .read)
-    rtEnc.useResource(blas, usage: .read)
-    rtEnc.useResource(hdrBuf, usage: .read)
-    rtEnc.useResource(metaBuf, usage: .read)
-    rtEnc.useResource(rtOut, usage: .write)
-    rtEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                               threadsPerThreadgroup: MTLSize(width: 2, height: 1, depth: 1))
-    rtEnc.endEncoding()
-    rtCb.commit()
-    rtCb.waitUntilCompleted()
-    precondition(rtCb.status == .completed, "tier3 ray_query cb failed: \(String(describing: rtCb.error))")
+        let rtOut = device.makeBuffer(length: 64, options: .storageModeShared)!
+        memset(rtOut.contents(), 0xff, 64)
+        let rtTop = device.makeBuffer(length: 16, options: .storageModeShared)!
+        rtTop.contents().storeBytes(of: hdrBuf.gpuAddress, toByteOffset: 0, as: UInt64.self)
+        rtTop.contents().storeBytes(of: rtOut.gpuAddress, toByteOffset: 8, as: UInt64.self)
 
-    let ri = rtOut.contents().bindMemory(to: UInt32.self, capacity: 16)
-    let rf = rtOut.contents().bindMemory(to: Float.self, capacity: 16)
-    precondition(ri[0] == 1, "hit status got \(ri[0]) exp 1")
-    precondition(abs(rf[1] - 1.0) < 1e-4, "hit t got \(rf[1]) exp 1.0")
-    precondition(abs(rf[2] - 0.25) < 1e-4 && abs(rf[3] - 0.25) < 1e-4, "hit bary got (\(rf[2]), \(rf[3])) exp (0.25, 0.25)")
-    precondition(ri[5] == 0, "hit inst_idx got \(ri[5]) exp 0")
-    precondition(ri[6] == 77, "hit inst_id got \(ri[6]) exp 77")
-    precondition(ri[7] == 0xAB00_1234, "hit contrib got \(String(ri[7], radix: 16)) exp ab001234")
-    precondition(ri[8] == 0, "miss status got \(ri[8]) exp 0")
-    print("air-direct: tier3_ray_query PASS (hit t=\(rf[1]) bary=(\(rf[2]),\(rf[3])) id=\(ri[6]) contrib=0x\(String(ri[7], radix: 16)), miss=0)")
+        let rtCb = queue.makeCommandBuffer()!
+        let rtEnc = rtCb.makeComputeCommandEncoder()!
+        rtEnc.setComputePipelineState(rtPso)
+        rtEnc.setBuffer(splitHeap, offset: 0, index: 0)
+        rtEnc.setBuffer(smpHeap, offset: 0, index: 1)
+        rtEnc.setBuffer(rtTop, offset: 0, index: 2)
+        rtEnc.useResource(tlas, usage: .read)
+        rtEnc.useResource(blas, usage: .read)
+        rtEnc.useResource(hdrBuf, usage: .read)
+        rtEnc.useResource(metaBuf, usage: .read)
+        rtEnc.useResource(rtOut, usage: .write)
+        rtEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 2, height: 1, depth: 1))
+        rtEnc.endEncoding()
+        rtCb.commit()
+        rtCb.waitUntilCompleted()
+        precondition(rtCb.status == .completed, "\(name) cb failed: \(String(describing: rtCb.error))")
+
+        let ri = rtOut.contents().bindMemory(to: UInt32.self, capacity: 16)
+        let rf = rtOut.contents().bindMemory(to: Float.self, capacity: 16)
+        precondition(ri[0] == 1, "hit status got \(ri[0]) exp 1")
+        precondition(abs(rf[1] - 1.0) < 1e-4, "hit t got \(rf[1]) exp 1.0")
+        precondition(abs(rf[2] - 0.25) < 1e-4 && abs(rf[3] - 0.25) < 1e-4, "hit bary got (\(rf[2]), \(rf[3])) exp (0.25, 0.25)")
+        precondition(ri[5] == 0, "hit inst_idx got \(ri[5]) exp 0")
+        precondition(ri[6] == 77, "hit inst_id got \(ri[6]) exp 77")
+        precondition(ri[7] == 0xAB00_1234, "hit contrib got \(String(ri[7], radix: 16)) exp ab001234")
+        precondition(ri[8] == 0, "miss status got \(ri[8]) exp 0")
+        print("air-direct: \(name) PASS (hit t=\(rf[1]) bary=(\(rf[2]),\(rf[3])) id=\(ri[6]) contrib=0x\(String(ri[7], radix: 16)), miss=0)")
+    }
 } else {
     print("air-direct: tier3_ray_query SKIP (device does not support raytracing)")
 }

@@ -406,6 +406,7 @@ fn is_stall_inst(air: &AirModule, id: u32) -> bool {
     let Op::Call { func, .. } = air.inst(id).op else { return false };
     let name = air.funcs()[func as usize].name.as_str();
     name.starts_with("air.next_intersection_query")
+        || name.starts_with("air.intersect.")
         || name.starts_with("air.sample_texture_")
         || name.starts_with("air.sample_compare_")
         || name.starts_with("air.gather_texture_")
@@ -425,7 +426,7 @@ fn is_tex_stall(air: &AirModule, id: u32) -> bool {
 fn is_heavy_stall(air: &AirModule, id: u32) -> bool {
     let Op::Call { func, .. } = air.inst(id).op else { return false };
     let name = air.funcs()[func as usize].name.as_str();
-    name.starts_with("air.next_intersection_query") || name == "air.wg.barrier"
+    name.starts_with("air.next_intersection_query") || name.starts_with("air.intersect.") || name == "air.wg.barrier"
 }
 
 fn is_arg_rooted_ptr(air: &AirModule, mut v: V) -> bool {
@@ -1226,6 +1227,7 @@ fn is_as1_aliasing_barrier(air: &AirModule, id: u32) -> bool {
             let f = &air.funcs()[*func as usize];
             if f.name == "air.wg.barrier"
                 || f.name.starts_with("air.next_intersection_query")
+                || f.name.starts_with("air.intersect.")
                 || f.name.contains("atomic")
                 || f.name.starts_with("air.write_texture_")
             {
