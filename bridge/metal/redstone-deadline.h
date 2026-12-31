@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A thread with work that has to be done by a certain time, for the two sides of AMD Redstone's way over the Neural Engine: the thread that leads a picture through (redstone-late.h) and the
-// helpers that move the numbers between the models (redstone-moves.h). C and C++. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+// A thread with work that has to be done by a certain time, for the two sides of AMD Redstone's way over the Neural Engine: the thread that leads a picture through (fg-neural.h) and the helpers that
+// move the numbers between the models (redstone-moves.h). C and C++.
 //
-// Under a title there are more threads than processors. Without a deadline the next step after a model waits until one of them makes room. It is what macOS has for sound as well. How much it helps was
-// measured on one Apple 10 chip (M5 Pro) by those projects, and not here.
+// Under a title there are more threads than processors, and Wine gives those of the title a fixed priority (10-msync.patch) above what QOS_CLASS_USER_INTERACTIVE gets. So whenever the Neural Engine
+// was through with a model, the next step waited until one of them made room: in the game at 1920x1080 both networks took 9.3 ms on an M5 Pro, and six to nine of a hundred pictures were late. With this
+// they take 5.1 to 5.5 there, and at 2560x1440 8.0. Imitated, with the graphics chip and fourteen such threads busy: 5.5 ms and the longest 5.6, where it was 14.8 and 84.6. It is what macOS has for
+// sound as well.
 #pragma once
 #include <mach/mach.h>
 #include <mach/mach_time.h>

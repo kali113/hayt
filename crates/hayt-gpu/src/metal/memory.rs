@@ -2901,6 +2901,7 @@ fn reap_batch(
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    super::rt::lane_frame();
     let evict_tex = frame > 0 && (frame.is_multiple_of(super::texture::SWEEP) || super::texture::sweep_spread_on() || super::texture::evict_again());
     let evict_typed = frame > 0 && frame.is_multiple_of(30);
     if async_reap_on() {

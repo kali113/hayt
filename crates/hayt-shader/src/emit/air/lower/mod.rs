@@ -6353,4 +6353,165 @@ mod tests {
         let (ms_bc, _) = lower_graphics_module_opts(&ms, &ms_spec, &[], true).expect("mesh split vout must emit HAIR");
         let _ = verify_and_dis_bc("mesh-split-vout", &ms_bc);
     }
+
+    #[test]
+    fn fragment_wave_ops_exclude_helper_threads_while_compute_stays_bare() {
+        use crate::emit::container::SigElement;
+        use super::super::metallib::StageKind;
+
+        // Build a fragment module exercising waveActiveBallot, waveReadLaneFirst.{i32,f32},
+        // waveActiveOp.{i32,f32} (sum/min/max), waveActiveBit.i32 (and/or/xor),
+        // and wavePrefixOp.{i32,f32}.
+        let mut ps = DxModule::default();
+        let i32t = ps.int(32);
+        let i8t = ps.int(8);
+        let i1t = ps.int(1);
+        let f32t = ps.float();
+        let void_t = ps.void();
+        let four_i32 = ps.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let bb = ps.new_block();
+
+        let li_ty = ps.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let li_f = ps.function("dx.op.loadInput.f32", li_ty, Some(Attr::ReadNone), false);
+        let so_ty = ps.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+        let so_f = ps.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+        let bal_ty = ps.func_ty(four_i32, vec![i32t, i1t]);
+        let bal_f = ps.function("dx.op.waveActiveBallot", bal_ty, Some(Attr::NoUnwind), false);
+        let rf_i_ty = ps.func_ty(i32t, vec![i32t, i32t]);
+        let rf_i = ps.function("dx.op.waveReadLaneFirst.i32", rf_i_ty, Some(Attr::NoUnwind), false);
+        let rf_f_ty = ps.func_ty(f32t, vec![i32t, f32t]);
+        let rf_f = ps.function("dx.op.waveReadLaneFirst.f32", rf_f_ty, Some(Attr::NoUnwind), false);
+        let wop_i_ty = ps.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wop_i = ps.function("dx.op.waveActiveOp.i32", wop_i_ty, Some(Attr::NoUnwind), false);
+        let wop_f_ty = ps.func_ty(f32t, vec![i32t, f32t, i8t, i8t]);
+        let wop_f = ps.function("dx.op.waveActiveOp.f32", wop_f_ty, Some(Attr::NoUnwind), false);
+        let wbit_ty = ps.func_ty(i32t, vec![i32t, i32t, i8t]);
+        let wbit_f = ps.function("dx.op.waveActiveBit.i32", wbit_ty, Some(Attr::NoUnwind), false);
+        let wpre_i_ty = ps.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wpre_i = ps.function("dx.op.wavePrefixOp.i32", wpre_i_ty, Some(Attr::NoUnwind), false);
+        let wpre_f_ty = ps.func_ty(f32t, vec![i32t, f32t, i8t, i8t]);
+        let wpre_f = ps.function("dx.op.wavePrefixOp.f32", wpre_f_ty, Some(Attr::NoUnwind), false);
+
+        let (c0, c4, c5) = (ps.i32(0), ps.i32(4), ps.i32(5));
+        let (c116, c118, c119, c120, c121) = (ps.i32(116), ps.i32(118), ps.i32(119), ps.i32(120), ps.i32(121));
+        let (b0, b1, b2, b3) = (ps.i8(0), ps.i8(1), ps.i8(2), ps.i8(3));
+        let iu = ps.undef(i32t);
+
+        let xf = ps.call(bb, li_f, vec![c4, c0, c0, b0, iu]);
+        let xi = ps.cast(bb, Cast::Bitcast, xf, i32t);
+        let pred = ps.cmp(bb, 33, xi, c0);
+        let bal = ps.call(bb, bal_f, vec![c116, pred]);
+        let bal0 = ps.extract(bb, bal, 0);
+        let f_i = ps.call(bb, rf_i, vec![c118, xi]);
+        let f_f = ps.call(bb, rf_f, vec![c118, xf]);
+        let sum_i = ps.call(bb, wop_i, vec![c119, xi, b0, b1]);
+        let umin_i = ps.call(bb, wop_i, vec![c119, xi, b2, b1]);
+        let smin_i = ps.call(bb, wop_i, vec![c119, xi, b2, b0]);
+        let umax_i = ps.call(bb, wop_i, vec![c119, xi, b3, b1]);
+        let smax_i = ps.call(bb, wop_i, vec![c119, xi, b3, b0]);
+        let sum_f = ps.call(bb, wop_f, vec![c119, xf, b0, b0]);
+        let min_f = ps.call(bb, wop_f, vec![c119, xf, b2, b0]);
+        let max_f = ps.call(bb, wop_f, vec![c119, xf, b3, b0]);
+        let and_i = ps.call(bb, wbit_f, vec![c120, xi, b0]);
+        let or_i = ps.call(bb, wbit_f, vec![c120, xi, b1]);
+        let xor_i = ps.call(bb, wbit_f, vec![c120, xi, b2]);
+        let pre_i = ps.call(bb, wpre_i, vec![c121, xi, b0, b1]);
+        let pre_f = ps.call(bb, wpre_f, vec![c121, xf, b0, b0]);
+
+        let mut acc_i = ps.bin(bb, Bin::Add, bal0, f_i);
+        for v in [sum_i, umin_i, smin_i, umax_i, smax_i, and_i, or_i, xor_i, pre_i] {
+            acc_i = ps.bin(bb, Bin::Add, acc_i, v);
+        }
+        let acc_if = ps.cast(bb, Cast::Bitcast, acc_i, f32t);
+        let mut acc_f = ps.bin(bb, Bin::Add, acc_if, f_f);
+        for v in [sum_f, min_f, max_f, pre_f] {
+            acc_f = ps.bin(bb, Bin::Add, acc_f, v);
+        }
+        for col in 0..4u8 {
+            let ci = ps.i8(col);
+            let _ = ps.call(bb, so_f, vec![c5, c0, c0, ci, acc_f]);
+        }
+        ps.terminate(bb, DxTerm::Ret);
+
+        let ps_in = [SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        let (ps_bc, _) = lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("lower fragment wave ops");
+        if let Some(ll) = verify_and_dis_bc("frag-wave-helper-excl", &ps_bc) {
+            assert!(ll.contains("@air.simd_is_helper_thread()"), "fragment wave ops must query helper status:\n{ll}");
+            assert!(!ll.contains("@air.simd_broadcast_first"), "fragment waveReadLaneFirst must not emit bare simd_broadcast_first:\n{ll}");
+            assert!(ll.contains("@air.simd_ballot.i32("), "fragment waveReadLaneFirst/ballot must emit simd_ballot:\n{ll}");
+            assert!(ll.contains("@air.ctz.i32("), "fragment waveReadLaneFirst must find first non-helper lane via ctz:\n{ll}");
+            assert!(ll.contains("@air.simd_shuffle.u.i32("), "fragment waveReadLaneFirst.i32 must emit simd_shuffle.u.i32:\n{ll}");
+            assert!(ll.contains("@air.simd_shuffle.f32("), "fragment waveReadLaneFirst.f32 must emit simd_shuffle.f32:\n{ll}");
+            assert!(ll.contains("select i1 %") && ll.contains("i32 -1"), "umin/and must substitute -1 for helper lanes:\n{ll}");
+            assert!(ll.contains("i32 2147483647"), "smin must substitute i32::MAX for helper lanes:\n{ll}");
+            assert!(ll.contains("i32 -2147483648"), "smax must substitute i32::MIN for helper lanes:\n{ll}");
+            assert!(ll.contains("float +inf") || ll.contains("float 0x7FF0000000000000"), "fmin must substitute +inf for helper lanes:\n{ll}");
+            assert!(ll.contains("float -inf") || ll.contains("float 0xFFF0000000000000"), "fmax must substitute -inf for helper lanes:\n{ll}");
+        }
+
+        // Compute shader with the same wave ops must emit bare air.simd_* with zero helper checks.
+        let mut cs = DxModule::default();
+        let i32t = cs.int(32);
+        let i8t = cs.int(8);
+        let i1t = cs.int(1);
+        let f32t = cs.float();
+        let i8p = cs.ptr(i8t);
+        let handle_t = cs.named_struct("dx.types.Handle", vec![i8p]);
+        let bind_t = cs.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let four_i32 = cs.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let void_t = cs.void();
+        let bb = cs.new_block();
+
+        let tid_ty = cs.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = cs.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let mk_h_ty = cs.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = cs.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+        let st_ty = cs.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let st_f = cs.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+        let bal_ty = cs.func_ty(four_i32, vec![i32t, i1t]);
+        let bal_f = cs.function("dx.op.waveActiveBallot", bal_ty, Some(Attr::NoUnwind), false);
+        let rf_i_ty = cs.func_ty(i32t, vec![i32t, i32t]);
+        let rf_i = cs.function("dx.op.waveReadLaneFirst.i32", rf_i_ty, Some(Attr::NoUnwind), false);
+        let rf_f_ty = cs.func_ty(f32t, vec![i32t, f32t]);
+        let rf_f = cs.function("dx.op.waveReadLaneFirst.f32", rf_f_ty, Some(Attr::NoUnwind), false);
+        let wop_i_ty = cs.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wop_i = cs.function("dx.op.waveActiveOp.i32", wop_i_ty, Some(Attr::NoUnwind), false);
+        let wbit_ty = cs.func_ty(i32t, vec![i32t, i32t, i8t]);
+        let wbit_f = cs.function("dx.op.waveActiveBit.i32", wbit_ty, Some(Attr::NoUnwind), false);
+        let wpre_i_ty = cs.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wpre_i = cs.function("dx.op.wavePrefixOp.i32", wpre_i_ty, Some(Attr::NoUnwind), false);
+
+        let (c0, c1, c4, c93) = (cs.i32(0), cs.i32(1), cs.i32(4), cs.i32(93));
+        let (c116, c118, c119, c120, c121, c140, c217) = (cs.i32(116), cs.i32(118), cs.i32(119), cs.i32(120), cs.i32(121), cs.i32(140), cs.i32(217));
+        let (b0, b1, b2, fl, iu) = (cs.i8(0), cs.i8(1), cs.i8(2), cs.bool(false), cs.undef(i32t));
+        let uav_bind = cs.aggregate(bind_t, &[c0, c0, c1, b1]);
+        let h_uav = cs.call(bb, mk_h, vec![c217, uav_bind, c0, fl]);
+        let tid = cs.call(bb, tid_f, vec![c93, c0]);
+        let tid_f32 = cs.cast(bb, Cast::Bitcast, tid, f32t);
+        let pred = cs.cmp(bb, 33, tid, c0);
+        let bal = cs.call(bb, bal_f, vec![c116, pred]);
+        let bal0 = cs.extract(bb, bal, 0);
+        let f_i = cs.call(bb, rf_i, vec![c118, tid]);
+        let f_f = cs.call(bb, rf_f, vec![c118, tid_f32]);
+        let f_fi = cs.cast(bb, Cast::Bitcast, f_f, i32t);
+        let umin_i = cs.call(bb, wop_i, vec![c119, tid, b2, b1]);
+        let or_i = cs.call(bb, wbit_f, vec![c120, tid, b1]);
+        let pre_i = cs.call(bb, wpre_i, vec![c121, tid, b0, b1]);
+        let mut acc = cs.bin(bb, Bin::Add, bal0, f_i);
+        for v in [f_fi, umin_i, or_i, pre_i] {
+            acc = cs.bin(bb, Bin::Add, acc, v);
+        }
+        let _ = cs.call(bb, st_f, vec![c140, h_uav, c0, iu, acc, iu, iu, iu, b1, c4]);
+        cs.terminate(bb, DxTerm::Ret);
+
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let cs_bc = lower_compute_module(&cs, [32, 1, 1], &slots).expect("lower compute wave ops");
+        if let Some(ll) = verify_and_dis_bc("comp-wave-bare", &cs_bc) {
+            assert!(!ll.contains("@air.simd_is_helper_thread"), "compute shader must not query helper status:\n{ll}");
+            assert!(ll.contains("@air.simd_broadcast_first.u.i32("), "compute waveReadLaneFirst.i32 must stay bare:\n{ll}");
+            assert!(ll.contains("@air.simd_broadcast_first.f32("), "compute waveReadLaneFirst.f32 must stay bare:\n{ll}");
+        }
+    }
 }

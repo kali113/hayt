@@ -357,6 +357,7 @@ impl LoadedImage {
             .info
             .imports
             .iter()
+            .chain(&self.info.delay_imports)
             .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
             .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
@@ -387,6 +388,7 @@ impl LoadedImage {
             .info
             .imports
             .iter()
+            .chain(&self.info.delay_imports)
             .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
             .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name == symbol))?;

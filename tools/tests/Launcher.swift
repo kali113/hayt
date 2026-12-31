@@ -26,6 +26,11 @@ struct LauncherTests {
     static func main() throws {
         // 1. Custom key validation
         precondition(Settings.validCustomKey("HAYT_OVERRIDE_2"))
+        precondition(Settings.validCustomKey("HAYT_FG"))
+        precondition(Settings.validCustomKey("HAYT_X"))
+        precondition(!Settings.validCustomKey("HAYT_"))
+        precondition(!Settings.validCustomKey("HAYT_a"))
+        precondition(!Settings.validCustomKey("HAYT_!!X"))
         precondition(!Settings.validCustomKey("HAYT_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
 
@@ -239,11 +244,28 @@ struct LauncherTests {
         precondition(rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: false))
         precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "Redstone default on Apple 9+ must hide MetalFX FG clean-up option")
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "Redstone default on Apple 9+ must show Frame multiplier")
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "Redstone default on Apple 9+ must show Redstone Neural Engine")
         precondition(rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "MetalFX FG default must keep FG clean-up option visible")
+        precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG default must hide Frame multiplier")
+        precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "MetalFX FG default must hide Redstone Neural Engine")
+        var rsMultSettings = rsSettings
+        rsMultSettings.values["HAYT_FG_MULTIPLIER"] = "3"
+        rsMultSettings.values["HAYT_REDSTONE_NEURAL"] = "worker"
+        precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == "3", "Redstone multiplier must pass through environment")
+        precondition(rsMultSettings.environment["HAYT_REDSTONE_NEURAL"] == "worker", "Redstone ANE mode must pass through environment")
+        precondition(rsMultSettings.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · ANE"), "Recipe summary must show ANE when active")
+        rsMultSettings.values["HAYT_METALFX_FG"] = "1"
+        precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG must hide Frame multiplier")
+        precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "MetalFX FG must hide Redstone Neural Engine")
+        precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == nil, "MetalFX FG must omit HAYT_FG_MULTIPLIER")
+        precondition(rsMultSettings.environment["HAYT_REDSTONE_NEURAL"] == nil, "MetalFX FG must omit HAYT_REDSTONE_NEURAL")
         Settings.redstoneDefaultOnChip = false
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" })
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" })
         Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
         Settings.frameGeneration = savedFgSupport
 
@@ -379,7 +401,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 6, "expected 6 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 9, "expected 9 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -636,14 +658,21 @@ struct LauncherTests {
         let sProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=shaders done=1240 total=2500 pct=49 elapsed_s=17")
         precondition(sProg?.stage == "shaders" && sProg?.done == 1240 && sProg?.total == 2500 && sProg?.pct == 49 && sProg?.elapsedSeconds == 17)
         precondition(sProg?.fraction != nil && abs((sProg?.fraction ?? 0) - 0.496) < 0.001)
-        precondition(sProg?.stageTitle == "Preparing shaders & Metal IR")
+        precondition(sProg?.stageTitle == "Preparing base shaders & Metal IR")
 
         let pProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=pipelines done=100 total=200 pct=50 elapsed_s=8")
         precondition(pProg?.stage == "pipelines" && pProg?.stageTitle == "Building Metal pipelines")
 
         let dProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=done warm=1")
         precondition(dProg?.stage == "done" && dProg?.pct == 100 && dProg?.fraction == 1.0)
+        precondition(dProg?.stageTitle == "Base shaders ready")
+        precondition(dProg?.detailLine.contains("first sight") == true)
         precondition(PrewarmProgress.parse(line: "unrelated stderr output") == nil)
+
+        for key in ["HAYT_CONSOLE", "RAYS"] {
+            let opt = coreGraphics.first { $0.id == key }
+            precondition(opt?.badges.contains(.retranslatesShaders) == true, "expected .retranslatesShaders badge on \(key)")
+        }
 
         precondition(!PrewarmGateState.idle.blocksDirectLaunch)
         precondition(!PrewarmGateState.warm.blocksDirectLaunch)
@@ -744,6 +773,125 @@ struct LauncherTests {
         let rsProg = SetupProgress.parse(kind: .redstone, output: "redstone: downloading AMD FidelityFX SDK 2.4.0\nredstone: running GPU smoke test (smoke.sh --json)\n")
         precondition(rsProg.stepIndex == 3 && rsProg.totalSteps == 4)
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone)")
+        // 20. Target frame-rate cap (HAYT_FPS_CAP), FG multiplier copy, and new built-in profiles
+        let fpsCapOpt = allOptions.first { $0.id == "HAYT_FPS_CAP" }
+        precondition(fpsCapOpt != nil, "HAYT_FPS_CAP option must be exposed in Graphics")
+        precondition(fpsCapOpt?.defaultLabel == "Uncapped (default)")
+        precondition(!Settings.presetControlledKeys.contains("HAYT_FPS_CAP"), "HAYT_FPS_CAP must survive preset switching")
+
+        let fgMultOpt = allOptions.first { $0.id == "HAYT_FG_MULTIPLIER" }
+        precondition(fgMultOpt != nil)
+        precondition(fgMultOpt!.choices.contains { $0.0 == "2" && $0.1.contains("Recommended") })
+        precondition(!fgMultOpt!.choices.contains { $0.1.localizedCaseInsensitiveContains("experimental") })
+        precondition(!fgMultOpt!.hint.localizedCaseInsensitiveContains("experimental"))
+
+        var capSet = Settings(exe: exe.path, folder: temp.path)
+        capSet.values["HAYT_METALFX_FG"] = "redstone"
+        capSet.values["HAYT_FG_MULTIPLIER"] = "3"
+        capSet.values["HAYT_REDSTONE_NEURAL"] = "worker"
+        capSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(capSet.fgPausedByFpsCap)
+        let capActiveIDs = Set(capSet.activeOptions(redstoneInstalled: true).map(\.id))
+        precondition(capActiveIDs.contains("HAYT_METALFX_FG"), "FG row must stay visible (paused) below 60 FPS")
+        precondition(!capActiveIDs.contains("HAYT_FG_MULTIPLIER"))
+        precondition(!capActiveIDs.contains("HAYT_REDSTONE_NEURAL"))
+        precondition(capSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("40 FPS cap"))
+        let benchProc = capSet.process(root: repo, benchmarkMode: true)
+        precondition(benchProc.environment?["HAYT_FPS_CAP"] == "0", "benchmark mode must clear HAYT_FPS_CAP")
+        capSet.selectPreset("performance-1080p-rt")
+        precondition(capSet.values["HAYT_FPS_CAP"] == "40", "selectPreset must preserve HAYT_FPS_CAP")
+
+        for profID in ["max-fps-720p", "max-fps-1080p", "performance-1080p-rt"] {
+            precondition(runProfile.choices.contains { $0.0 == profID }, "missing runProfile choice \(profID)")
+            precondition(Settings.recommendedMinRAMGB(forProfile: profID) == nil)
+        }
+
+        // 21. Non-destructive Custom preset snapshot capture and restore
+        var customSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(customSet.captureCustomSnapshot() == nil, "clean Auto preset must not capture a Custom snapshot")
+        customSet.selectPreset("seriesx-1440p-rt")
+        precondition(customSet.captureCustomSnapshot() == nil, "clean curated preset must not capture a Custom snapshot")
+        customSet.values["HAYT_PROFILE"] = "seriesx-1440p-high-rt"
+        customSet.values["HAYT_OUTPUT"] = "2304x1440"
+        customSet.values["HAYT_CROWD_DENSITY"] = "0.8"
+        customSet.values["HAYT_FPS_CAP"] = "60"
+        customSet.values["HAYT_KEYMAP"] = "xbox"
+        let snap = customSet.captureCustomSnapshot()
+        precondition(snap != nil, "Custom settings must produce a snapshot")
+        precondition(snap?.profile == "seriesx-1440p-high-rt")
+        precondition(snap?.overrides["HAYT_OUTPUT"] == "2304x1440")
+        precondition(snap?.overrides["HAYT_CROWD_DENSITY"] == "0.8")
+        precondition(snap?.overrides["HAYT_FPS_CAP"] == nil, "non-preset choices stay outside the Custom snapshot")
+
+        // Switch away to Auto, then to 1440p RT, then restore Custom.
+        customSet.selectPreset("default")
+        precondition(customSet.captureCustomSnapshot() == nil)
+        customSet.selectPreset("seriesx-1440p-rt")
+        customSet.values["HAYT_FPS_CAP"] = "40"
+        customSet.restoreCustomSnapshot(snap!)
+        precondition(customSet.activePresetID == "custom")
+        precondition(customSet.selectedProfile == "seriesx-1440p-high-rt")
+        precondition(customSet.values["HAYT_OUTPUT"] == "2304x1440")
+        precondition(customSet.values["HAYT_CROWD_DENSITY"] == "0.8")
+        precondition(customSet.values["HAYT_FPS_CAP"] == "40", "restoreCustomSnapshot must preserve non-preset choices")
+        precondition(customSet.values["HAYT_KEYMAP"] == "xbox")
+
+        // 22. Multi-step prewarm progress labeling
+        let shProg = PrewarmProgress(stage: "shaders", done: 1200, total: 25000, pct: 5, elapsedSeconds: 9)
+        let shScan = PrewarmProgress(stage: "shaders", done: 0, total: 0, pct: 0, elapsedSeconds: 2)
+        let plIndex = PrewarmProgress(stage: "pipelines", done: 0, total: 0, pct: 0, elapsedSeconds: 4)
+        let plBuild = PrewarmProgress(stage: "pipelines", done: 50, total: 100, pct: 50, elapsedSeconds: 12)
+        precondition(shProg.stepInfo(mode: "auto", hasEarlyPipelines: false) == nil)
+        precondition(shProg.stepInfo(mode: "auto", hasEarlyPipelines: true).map { $0 == (1, 2) } == true)
+        precondition(plIndex.stepInfo(mode: "auto", hasEarlyPipelines: true).map { $0 == (2, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "auto", hasEarlyPipelines: false).map { $0 == (2, 2) } == true)
+        precondition(shProg.stepInfo(mode: "pipelines", hasEarlyPipelines: false).map { $0 == (1, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "pipelines", hasEarlyPipelines: false).map { $0 == (2, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "recent", hasEarlyPipelines: true) == nil)
+        precondition(plIndex.detailLine == "Indexing pipelines… · 4s")
+        precondition(shScan.detailLine == "Scanning shaders… · 2s")
+
+        // 23. HAYT_METAL_RECT_VERTEX toggle isolation (zero baseline env leak)
+        var rvSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!rvSet.isRectVertexEnabled)
+        precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == nil, "unset rect-vertex must not leak into env")
+        rvSet.setRectVertexTestEnabled(true)
+        precondition(rvSet.isRectVertexEnabled)
+        precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
+        rvSet.setRectVertexTestEnabled(false)
+        precondition(!rvSet.isRectVertexEnabled)
+        precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == nil, "disabled rect-vertex must be omitted from env")
+
+        // 24. HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD isolation (zero baseline env leak)
+        var nbSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == nil, "unset bounds must not leak into env")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil, "unset null guard must not leak into env")
+        nbSet.setNoBoundsComputeTestEnabled(true)
+        precondition(nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "nobounds_compute")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == "1")
+        nbSet.setNoBoundsComputeTestEnabled(false)
+        precondition(!nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == nil)
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
+        // Manual HAYT_METAL_BOUNDS=0 in extra must not be clobbered when toggle is off.
+        nbSet.extra["HAYT_METAL_BOUNDS"] = "0"
+        precondition(!nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "0")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
+
+        // 25. HAYT_NOFENCE toggle isolation (zero baseline env leak)
+        var nfSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!nfSet.isNoFenceEnabled)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "unset nofence must not leak into env")
+        nfSet.setNoFenceTestEnabled(true)
+        precondition(nfSet.isNoFenceEnabled)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == "1")
+        nfSet.setNoFenceTestEnabled(false)
+        precondition(!nfSet.isNoFenceEnabled)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "disabled nofence must be omitted from env")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence)")
     }
 }

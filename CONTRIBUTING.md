@@ -25,7 +25,7 @@ Thank you for contributing to Hayt. Every pull request is held to strict clean-r
 
 ## PR Triage Labels & Trusted Reviewer Commands
 
-The `main` branch is protected by repository rulesets: all changes require a pull request with CODEOWNER approval, resolved review threads, an up-to-date branch, and passing Linux and macOS CI checks.
+The `main` branch is protected by repository rulesets: all changes require a pull request with CODEOWNER approval, resolved review threads, and passing Linux CI (`.github/workflows/ci.yml`). Tier 3 macOS host verification (`sh tools/tests/run-host.sh`) is run locally on Apple Silicon before merge, with `.github/workflows/macos-ci.yml` kept as a manual `workflow_dispatch` fallback when hosted macOS runner capacity is available.
 
 Trusted reviewers listed in `.github/trusted-reviewers.txt` can comment on a PR with:
 

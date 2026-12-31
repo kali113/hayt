@@ -868,14 +868,42 @@ fn evict_max_per_pass_override() -> Option<usize> {
 }
 
 pub(crate) fn evict_unused(frame: u64, part: Option<u64>) {
-    let began = std::time::Instant::now();
-    if part.is_none_or(|p| p == SWEEP / 2) {
-        tidy_prepared(frame);
-        evict_dead_targets(frame);
-        evict_stale_pool();
-        evict_remade();
-        super::poolheap::frame(frame);
-        sweep_took(0, began);
+    match part {
+        None => {
+            let began = std::time::Instant::now();
+            tidy_prepared(frame);
+            evict_dead_targets(frame);
+            evict_stale_pool();
+            evict_remade();
+            super::poolheap::frame(frame);
+            sweep_took(0, began);
+        }
+        Some(1) => {
+            let began = std::time::Instant::now();
+            tidy_prepared(frame);
+            sweep_took(0, began);
+        }
+        Some(3) => {
+            let began = std::time::Instant::now();
+            evict_dead_targets(frame);
+            sweep_took(0, began);
+        }
+        Some(5) => {
+            let began = std::time::Instant::now();
+            evict_stale_pool();
+            sweep_took(0, began);
+        }
+        Some(7) => {
+            let began = std::time::Instant::now();
+            evict_remade();
+            sweep_took(0, began);
+        }
+        Some(9) => {
+            let began = std::time::Instant::now();
+            super::poolheap::frame(frame);
+            sweep_took(0, began);
+        }
+        Some(_) => {}
     }
     const UNUSED_HIGH: u64 = 256 << 20;
     const UNUSED_LOW: u64 = 64 << 20;

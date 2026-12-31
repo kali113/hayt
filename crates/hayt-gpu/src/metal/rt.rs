@@ -437,6 +437,9 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
             for &(operand, va, bytes) in p.fixes.iter().filter(|f| (base..base + RT_GEOMETRY).contains(&f.0)) {
                 let operand = RT_POSITIONS_HEAD + operand - base;
                 stream.fix_place(operand, operand + 1, va, bytes);
+                if wide() {
+                    read_beside(va, bytes);
+                }
             }
         }
         first += words[7];
@@ -1649,6 +1652,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         count(C_NO_MEMORY, 1);
         return Vec::new();
     };
+    stream.lane_open();
     stream.rt_copy(object.handle, from.object.handle, compacting);
     STAGE3[2].fetch_add(1, Ordering::Relaxed);
     if compacting {
@@ -2172,6 +2176,8 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
         }
     }
     for (slot, place, ask) in copies {
+        stream.lane_open();
+        written_beside(ask, 4);
         stream.copy((sizes.buffer.handle(), slot), (place.handle, place.offset), 4);
         stream.fix_place(2, 3, ask, 4);
         written.push(ask);
@@ -2264,6 +2270,120 @@ fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
     }
     let phase = ((dest >> 8).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32 % interval;
     (u64::from(previous) + u64::from(phase) + 1) % u64::from(interval) == 0
+}
+
+/// Structure calls recorded: builds touching layer memory alone, builds reading title memory,
+/// title copies of a compacted size, and other copies that wait (`HAYT_MTL4_RT_LANE`).
+static LANE_CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Title memory written beside the list: compacted sizes ([`answer`]) and the title's own copies of them.
+/// Each entry packs the virtual address in bits 16..64 and dword count in bits 0..16.
+static BESIDE: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static BESIDE_N: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn written_beside(va: u64, len: u64) {
+    let n = BESIDE_N.fetch_add(1, Ordering::Relaxed) as usize % BESIDE.len();
+    BESIDE[n].store(va << 16 | len.div_ceil(4).min(0xffff), Ordering::Relaxed);
+}
+
+/// Whether one of the last ranges written beside the list overlaps `[va, va + len)`.
+pub(crate) fn beside_in(va: u64, len: u64) -> bool {
+    crate::mac_switches::metal_rt_lane()
+        && BESIDE.iter().map(|r| r.load(Ordering::Relaxed)).any(|r| {
+            r != 0 && r >> 16 < va.saturating_add(len) && va < (r >> 16).saturating_add(4 * (r & 0xffff))
+        })
+}
+
+/// 64 KiB pages read by passes running beside the list (`HAYT_MTL4_RT_LANE=2`), double-buffered per frame.
+static READ_PAGES: [[AtomicU64; 1024]; 2] = [const { [const { AtomicU64::new(0) }; 1024] }; 2];
+static READ_NOW: AtomicU64 = AtomicU64::new(0);
+
+fn pages_of(va: u64, len: u64) -> impl Iterator<Item = (usize, u64)> {
+    (va >> 16..=(va.saturating_add(len.max(1) - 1)) >> 16).map(|p| ((p >> 6) as usize % 1024, 1 << (p & 63)))
+}
+
+fn read_beside(va: u64, len: u64) {
+    let now = &READ_PAGES[READ_NOW.load(Ordering::Relaxed) as usize % 2];
+    for (word, bit) in pages_of(va, len) {
+        now[word].fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
+/// Whether `[va, va + len)` overlaps any 64 KiB page read beside the list in this frame or the previous one.
+pub(crate) fn read_beside_in(va: u64, len: u64) -> bool {
+    crate::mac_switches::metal_rt_lane_wide()
+        && (len > 1 << 26
+            || pages_of(va, len).any(|(word, bit)| READ_PAGES.iter().any(|f| f[word].load(Ordering::Relaxed) & bit != 0)))
+}
+
+/// Rotates the per-frame read-page tracking bitset once per frame.
+pub(crate) fn lane_frame() {
+    if crate::mac_switches::metal_rt_lane_wide() {
+        let next = READ_NOW.load(Ordering::Relaxed) + 1;
+        READ_PAGES[next as usize % 2].iter().for_each(|w| w.store(0, Ordering::Relaxed));
+        READ_NOW.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Whether decode/position passes and companion dispatches are also marked beside the list (`HAYT_MTL4_RT_LANE=2`).
+pub(crate) fn wide() -> bool {
+    crate::mac_switches::metal_rt_lane_wide() && lanes()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Beside {
+    /// Runs beside the list: only programs that trace a structure read what it writes.
+    With,
+    /// Independent of lane work: runs ahead of waiting lane parts so they remain coalesced.
+    Ahead,
+}
+
+/// Companion compute programs interleaved with structure builds (adapted from Silica `f2c12ec8`).
+pub(crate) fn beside_program(hash: &str) -> Option<Beside> {
+    match hash.get(..16)? {
+        "e30970f1727063fd" => Some(Beside::With),
+        "969c1cef8b783b39" => Some(Beside::Ahead),
+        _ => None,
+    }
+}
+
+/// Classifies a title buffer copy of `len` bytes from `src` to `dst` as `(beside, waits)`.
+pub(crate) fn title_copy(dst: u64, src: u64, len: u64) -> (bool, bool) {
+    if !crate::mac_switches::metal_rt_lane() {
+        return (false, false);
+    }
+    let (from, to) = (beside_in(src, len), beside_in(dst, len) || read_beside_in(dst, len));
+    let beside = from && len <= 256 && lanes();
+    if beside {
+        written_beside(dst, len);
+        LANE_CALLS[2].fetch_add(1, Ordering::Relaxed);
+    } else if from || to {
+        LANE_CALLS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    (beside, !beside && (from || to))
+}
+
+/// A draw program was given a structure; disables the async lane for subsequent calls.
+static DRAWS_TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the next structure call may mark its builds (`HAYT_MTL4_RT_LANE`).
+pub(crate) fn lanes() -> bool {
+    crate::mac_switches::metal_rt_lane() && !crate::mac_switches::metal_rt_view() && !DRAWS_TRACE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn draw_traces(hash: &str) {
+    if !DRAWS_TRACE.swap(true, Ordering::Relaxed) {
+        tracing::warn!(hash, "metal rt: a draw's program traces rays: structures are built in the list's order from now on (HAYT_MTL4_RT_LANE)");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pages_read_beside_are_told_by_their_bits() {
+    let of = |va, len| pages_of(va, len).collect::<Vec<_>>();
+    assert_eq!(of(0x1_0000, 1), [(0, 2)]);
+    assert_eq!(of(0x1_FFFF, 2), [(0, 2), (0, 4)], "over the edge of a page");
+    assert_eq!(of(0x3F_0000, 0x1_0001), [(0, 1 << 63), (1, 1)]);
+    assert_eq!(of(0xB8_B728_0000, 0), of(0xB8_B728_0000, 1));
 }
 
 /// A job placed: its geometries' words and their fix-ups, its triangles.
@@ -2460,6 +2580,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         for p in &d.passes {
             stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
+            if wide() {
+                read_beside(p.va, p.len);
+            }
             match p.pass {
                 RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
                 RtPass::Positions => {
@@ -2480,6 +2603,16 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             _ => None,
         })
         .collect();
+    // `HAYT_MTL4_RT_LANE`: what follows touches memory of this layer alone (the passes above copied what the builds
+    // read of the title's), so it may run beside what follows on the Metal 4 command path. Not where a geometry is read
+    // directly in title memory.
+    if placed.iter().all(|p| p.fixes.is_empty()) {
+        LANE_CALLS[0].fetch_add(1, Ordering::Relaxed);
+        stream.lane_open();
+    } else {
+        LANE_CALLS[1].fetch_add(1, Ordering::Relaxed);
+        stream.lane_refuse();
+    }
     let mut sized = descs.into_iter();
     let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
     // Defer compacted-size queries and top-level side-buffer copies past the build loop so
@@ -2679,6 +2812,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     for (src, dst, bytes) in pending_side_copies {
         stream.copy(src, dst, bytes);
     }
+    // Close only the narrow lane mark so flush_batch's second record_jobs call stays inside an outer wide mark.
+    stream.lane_close_narrow();
     publish_batch(&mut pending);
     kept
 }
@@ -3261,6 +3396,13 @@ pub(crate) fn tick() {
     }
     if crate::mac_switches::metal_rt_skip_static_tlas() {
         tracing::info!("metal rt: static top-level skips (HAYT_METAL_RT_SKIP_STATIC_TLAS): {}", TLAS_SKIPS.load(Ordering::Relaxed));
+    }
+    if crate::mac_switches::metal_rt_lane() {
+        let [beside, inline, copies, waits] = [0, 1, 2, 3].map(|k: usize| LANE_CALLS[k].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "metal rt: marked to run beside the list: {beside} structure calls, {copies} title copies of a compacted size; \
+             in its order: {inline} calls that read title memory, {waits} other copies that wait (HAYT_MTL4_RT_LANE)"
+        );
     }
     if crate::mac_switches::metal_rt_coalesce_calls() {
         tracing::info!(

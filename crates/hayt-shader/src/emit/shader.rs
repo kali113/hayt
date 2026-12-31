@@ -2,6 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use super::bitcode::rect_vertices::Output;
 use super::bitcode::{Attr, Md, Module, Ty, V, opt, pred};
 use super::container::{self, Binding, Psv, SigElement};
 use crate::native::HwStage;
@@ -27,6 +28,8 @@ thread_local! {
     static NUMBER_CHAINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `emit::Options::guard_chains` for the programs this thread makes (mac).
     static GUARD_CHAINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECT_VERTICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OWN_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     pub(crate) static LOST_DISCARD: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -75,6 +78,8 @@ impl Drop for JoinReadsScope {
         JOIN_READS.with(|c| c.set(self.0));
     }
 }
+bool_scope!(RectVerticesScope, RECT_VERTICES);
+bool_scope!(OwnReadsScope, OWN_READS);
 
 /// Gives the programs this thread makes the clean-up passes `passes`
 /// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
@@ -367,6 +372,8 @@ pub(crate) struct Shader {
     pub join_reads: u8,
     /// `emit::Options::light_descalar`, from [`LightDescalarScope`] (mac).
     pub light_descalar: bool,
+    /// `emit::Options::own_reads`, captured from [`OwnReadsScope`].
+    pub own_reads: bool,
     /// Set when lowering emitted a native 64-bit typed texture atomic
     /// (`air_direct` + `native_atomics`), so `emit_with` can re-lower with
     /// locked spinloops if Direct-AIR declines the shader.
@@ -446,6 +453,7 @@ impl Shader {
             typed_fuse: TYPED_FUSE.with(std::cell::Cell::get),
             join_reads: JOIN_READS.with(std::cell::Cell::get),
             light_descalar: LIGHT_DESCALAR.with(std::cell::Cell::get),
+            own_reads: OWN_READS.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
             used_hair_order: false,
         }
@@ -860,6 +868,37 @@ impl Shader {
         h
     }
 
+    /// Runs [`Module::complete_rectangles`] with this shader's signature when
+    /// eligible (`emit::Options::rect_vertices`).
+    fn complete_rectangles(&mut self) {
+        let Some(vertex) = self.inputs.iter().position(|e| e.kind == 1) else {
+            return;
+        };
+        if self.outputs.iter().any(|e| e.row.is_some() && e.half) {
+            return;
+        }
+        let outputs: Vec<Output> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.row.is_some())
+            .map(|(id, e)| Output {
+                id: id as u32,
+                cols: e.cols,
+                float: e.comp == 9,
+            })
+            .collect();
+        let position = self
+            .outputs
+            .iter()
+            .position(|e| e.kind == 3 && e.cols >= 2 && e.comp == 9 && e.row.is_some());
+        let Some(position) = position.and_then(|p| outputs.iter().position(|o| o.id as usize == p))
+        else {
+            return;
+        };
+        let _ = self.m.complete_rectangles(vertex as u32, &outputs, position);
+    }
+
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
         self.finish_with_air(0, false, false)
@@ -966,6 +1005,18 @@ impl Shader {
         }
         if self.typed_fuse {
             self.m.typed_fuse();
+        }
+        if RECT_VERTICES.with(std::cell::Cell::get)
+            && fused_geom.is_none()
+            && !self.pixel
+            && self.threads.is_none()
+            && self.mesh.is_none()
+            && self.gs.is_none()
+        {
+            self.complete_rectangles();
+        }
+        if self.own_reads && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
+            self.m.read_before_own_writes();
         }
         // Mac (`Options::join_reads`): after the clean-up, before single reads are made again.
         if self.join_reads != 0 {

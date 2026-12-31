@@ -398,19 +398,31 @@ static int keep_ms(void) { return 0; }
 static void keep_resident(void) {}
 static u64 last_serial = 100;
 static _Atomic u64 *completion_word = NULL;
-static u64 now_ns(void) { return 1000000000ull; }
+static u64 fake_now_ns = 1000000000ull;
+static u64 now_ns(void) { return fake_now_ns; }
 static int detach_on(void) { return 0; }
 static void make_resident(id<MTLAllocation> a) { (void)a; }
 static void unresident(id<MTLAllocation> a) { (void)a; }
-static void say_memory(const char *w) { (void)w; }
+static _Atomic u64 err_storage = 0;
+static _Atomic u64 *error_word = &err_storage;
+static unsigned memory_reports = 0;
+static void say_memory(const char *w) { (void)w; memory_reports++; }
 static id<MTLCommandQueue> queue;
 static id<MTLFence> fence;
 static unsigned present_stops;
 static BOOL fg_present_stop(BOOL failed) { assert(!failed); present_stops++; return YES; }
+#include <pthread.h>
+static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
 OBJC
-sed -n '1,/^static int mtl4_wait_sem(/ { /^static int mtl4_wait_sem(/!p; }' "$ROOT/bridge/metal/mtl4-cmd-state.h"
+sed -n '1,/^static uint64_t mtl4_tlab_push(/ { /^static uint64_t mtl4_tlab_push(/!p; }' "$ROOT/bridge/metal/mtl4-cmd-state.h"
 cat <<'OBJC'
 #endif
+static unsigned pres_refreshes = 0;
+static id<MTLBuffer> saved_probe_src = nil;
+static void mock_refresh_pres_ring(void) {
+    pres_refreshes++;
+    if (saved_probe_src) mtl4_probe_src = saved_probe_src;
+}
 int main(void) {
     @autoreleasepool {
         if (@available(macOS 26.0, *)) {
@@ -461,6 +473,127 @@ int main(void) {
             atomic_store(&mtl4_queue_replaces, MTL4_MAX_QUEUE_REPLACES);
             assert(mtl4_note_fault_gen("submit", 105, 3, iogpu14) == 1);
             assert(atomic_load(&mtl4_gpu_halted) == 1);
+
+            // Semaphore timeout must mark halted, report memory, increment error_word once,
+            // and never double-count subsequent callers observing the halted state.
+            atomic_store(&mtl4_gpu_halted, 0);
+            atomic_store(&mtl4_residency_released, 0);
+            atomic_store(&err_storage, 0);
+            memory_reports = 0;
+            dispatch_semaphore_t ready = dispatch_semaphore_create(1);
+            assert(mtl4_wait_sem_for(ready, "test_ok", 1) == 1);
+            assert(atomic_load(&mtl4_gpu_halted) == 0);
+            assert(atomic_load(&err_storage) == 0);
+            // Restore initial count so ARC disposal does not trap in libdispatch.
+            dispatch_semaphore_signal(ready);
+            dispatch_semaphore_t stuck = dispatch_semaphore_create(0);
+            assert(mtl4_wait_sem_for(stuck, "submit_mtl4", 0) == 0);
+            assert(atomic_load(&mtl4_gpu_halted) == 1);
+            assert(atomic_load(&err_storage) == 1);
+            assert(memory_reports == 1);
+            assert(mtl4_wait_sem_for(stuck, "submit_mtl4", 0) == 0);
+            assert(atomic_load(&err_storage) == 1);
+
+            // Gap advancement test: mtl4_comp_mark stalls on a gap < MTL4_COMP_RING (21 < 64),
+            // whereas mtl4_comp_advance_to unconditionally advances mtl4_comp_head and completion_word.
+            _Atomic u64 comp_storage = 100;
+            completion_word = &comp_storage;
+            atomic_store(&mtl4_comp_head, 100);
+            memset(mtl4_comp_done, 0, sizeof(mtl4_comp_done));
+            mtl4_comp_mark(121);
+            assert(atomic_load(&mtl4_comp_head) == 100);
+            mtl4_comp_advance_to(121);
+            assert(atomic_load(&mtl4_comp_head) == 121);
+            assert(atomic_load(&comp_storage) == 121);
+            mtl4_comp_mark(122);
+            assert(atomic_load(&mtl4_comp_head) == 122);
+
+            // Silent stall probe + fatal queue replacement + stuck ring-slot refresh.
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (dev) {
+                device = dev;
+                event = [dev newSharedEvent];
+                mtl4_xev = [dev newSharedEvent];
+                mtl4_fg_ev = [dev newSharedEvent];
+                mtl4_disp_ev = [dev newSharedEvent];
+                mtl4_recovery_init();
+                MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+                rsd.initialCapacity = 4;
+                residency = [dev newResidencySetWithDescriptor:rsd error:nil];
+                if (residency) {
+                    if (mtl4_mark_buf) [residency addAllocation:mtl4_mark_buf];
+                    if (mtl4_probe_src) [residency addAllocation:mtl4_probe_src];
+                    [residency commit];
+                }
+                mtl4_queue = [dev newMTL4CommandQueue];
+                residency_attach_m4_queue((id<MTL4CommandQueue>)mtl4_queue);
+                mtl4_fence = [dev newFence];
+                mtl4_rfence = [dev newFence];
+                mtl4_refresh_pres_ring_fn = mock_refresh_pres_ring;
+                for (int i = 0; i < MTL4_CMD_RING; i++) {
+                    mtl4_alloc[i] = [dev newCommandAllocator];
+                    mtl4_cb[i] = [dev newCommandBuffer];
+                    mtl4_sem[i] = dispatch_semaphore_create(1);
+                }
+                mtl4_tlab_buf[0] = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+
+                atomic_store(&mtl4_gpu_halted, 0);
+                atomic_store(&mtl4_queue_replaces, 0);
+                atomic_store(&mtl4_queue_gen, 1);
+                atomic_store(&mtl4_gen_inflight[1], 0);
+                atomic_store(&mtl4_busy_since_ns, 0);
+                atomic_store(&mtl4_stall_probe_quiet_until_ns, 0);
+                pres_refreshes = 0;
+                event.signaledValue = 100;
+                last_serial = 121;
+                atomic_store(&mtl4_last_serial_pub, 121);
+                atomic_store(&mtl4_comp_head, 100);
+                memset(mtl4_comp_done, 0, sizeof(mtl4_comp_done));
+                atomic_store(&comp_storage, 100);
+                atomic_store(&mtl4_xval, 200);
+                atomic_store(&mtl4_fg_val, 50);
+                mtl4_fg_done_val = 50;
+                atomic_store(&mtl4_disp_val, 80);
+                mtl4_disp_done_val = 80;
+
+                for (int i = 0; i < 21; i++) mtl4_note_q4_commit(1, fake_now_ns);
+                assert(atomic_load(&mtl4_gen_inflight[1]) == 21);
+
+                // Case A: live queue (slow, not hung) -> probe runs cleanly, queue kept alive.
+                fake_now_ns += MTL4_SILENT_STALL_NS + 1000000000ull;
+                mtl4_check_silent_stall(121);
+                assert(atomic_load(&mtl4_queue_gen) == 1);
+                assert(atomic_load(&mtl4_busy_since_ns) == fake_now_ns);
+
+                // Case B: hung queue -> probe returns MTL4_PROBE_LATE -> fatal replacement.
+                for (int i = 0; i < 21; i++) {
+                    assert(dispatch_semaphore_wait(mtl4_sem[i], DISPATCH_TIME_NOW) == 0);
+                }
+                saved_probe_src = mtl4_probe_src;
+                mtl4_probe_src = nil;
+                fake_now_ns += 11000000000ull;
+                mtl4_check_silent_stall(121);
+
+                assert(atomic_load(&mtl4_queue_gen) == 2);
+                assert(event.signaledValue == 121);
+                assert(atomic_load(&comp_storage) == 121);
+                assert(atomic_load(&mtl4_comp_head) == 121);
+                assert(mtl4_safe_done_serial() == 121);
+                assert(mtl4_xev.signaledValue >= 200);
+                assert(mtl4_fg_ev.signaledValue == 50);
+                assert(mtl4_fg_done_val == 0);
+                assert(mtl4_disp_ev.signaledValue == 80);
+                assert(mtl4_disp_done_val == 0);
+                assert(pres_refreshes == 1);
+                assert(mtl4_tlab_buf[0] == nil);
+                for (int i = 0; i < MTL4_CMD_RING; i++) {
+                    assert(dispatch_semaphore_wait(mtl4_sem[i], DISPATCH_TIME_NOW) == 0);
+                    dispatch_semaphore_signal(mtl4_sem[i]);
+                }
+                mtl4_note_q4_done(1, fake_now_ns);
+                assert(atomic_load(&mtl4_gen_inflight[2]) == 0);
+            }
+            completion_word = NULL;
         }
     }
     return 0;

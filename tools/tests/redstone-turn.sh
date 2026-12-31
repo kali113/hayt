@@ -9,6 +9,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/hayt-redstone-turn.XXXXXX")"
 trap 'rm -r "$work"' EXIT
 cat > "$work/test.c" <<'C'
 #include "redstone-turn.h"
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@ static int loses, says_no, hangs, up_said;          // the act that the chip los
 static char told[4000], line[1000];
 static double shown_at, real_at;
 static double title;                                // the chip is with the title's own picture for so long behind the call: act 0 waits for that. With this the turn is told how long everything took (rt_told)
+static int unseen;                                  // none of what is made is to show
 static int tells;
 static void tell(const char *what) { snprintf(told + strlen(told), sizeof told - strlen(told), "%s%s", told[0] ? " " : "", what); }
 static int away;                                    // the step in which the thread is held up behind its look at the clock, for longer than anybody waits for it: the title goes on meanwhile
@@ -92,7 +94,7 @@ static const char *picture(double room)
     up_said = 0;
     if (!rt_takes(&t, now_is, needs, took, line, sizeof line)) return "the chip";
     if (line[0]) { tell("|"); tell(line); tell("|"); }
-    j = (struct rt_job){ .asked = now_is, .given = now_is, .last = now_is + room };
+    j = (struct rt_job){ .asked = now_is, .given = now_is, .last = now_is + room, .unseen = unseen };
     rt_begins(&t, &j);
     IS(rt_until(&t) == j.last && atomic_load(&t.at) == RT_ACT0, "it has the turn");
     rt_run(&t, &j, &hands, NULL, line, sizeof line);
@@ -111,7 +113,7 @@ static void anew(void)
     const double usual[5] = { 0.002, 0.003, 0.001, 0.005, 0.001 };
     memcpy(takes, usual, sizeof takes);
     loses = -1;
-    says_no = hangs = tells = 0;
+    says_no = hangs = tells = unseen = 0;
     title = 0;
     needs = took = 0;
 }
@@ -230,9 +232,9 @@ static void one_by_one(void)
         tells = 1;
         takes[3] = slow ? 0.060 : 0.005;
         for (int i = 0; i < 30; i++) picture(0.1);
-        const double by = fmin(most, RT_MOST), so = rt_done(&t, now_is, now_is, room, most) - now_is;
-        IS(so <= 0.002 + by + 1e-9, "with %.0f ms at the most: %.1f", most * 1e3, so * 1e3);
-        IS(!slow || NEAR(so, 0.002 + by), "that long it does: %.1f of %.1f", so * 1e3, by * 1e3);
+        const double by = fmin(most, RT_MOST), so = rt_done(&t, now_is, now_is, room, most) - now_is, behind = rt_behind(&t, room, most);
+        IS(so <= 0.002 + by + 1e-9 && behind <= by + 1e-9, "with %.0f ms at the most: %.1f, and %.1f behind the first act", most * 1e3, so * 1e3, behind * 1e3);
+        IS(!slow || (NEAR(so, 0.002 + by) && NEAR(behind, by)), "that long it does: %.1f and %.1f of %.1f", so * 1e3, behind * 1e3, by * 1e3);
     }
     anew();
 
@@ -279,21 +281,51 @@ static void one_by_one(void)
         IS(went == (many == 7), "%d of 60", many);
     }
 
+    // One that had less time than all this takes is late for that, and says nothing about the Neural Engine where the window holds nobody up. A third of them does, and so do three that had the time. Where the
+    // window does, or did in the usual way, three are enough whatever they had.
+    for (int late = 0; late < 2; late++) for (int why = 0; why < 2; why++) {
+        anew();
+        t.late = late;
+        for (int i = 0; i < 20; i++) picture(0.020);
+        int n = 0, went = 0;
+        title = why ? 0.012 : 0;                    // the title's own takes too long, or it was planned too soon
+        while (n < 40 && !went) { went = strstr(picture(why ? 0.020 : 0.010), "graphics chip again") != NULL; n++; }
+        IS(went && n == (late ? RT_SHORT + 1 : RT_ROW), "%s, %s: the chip has it after %d", why ? "a long picture of the title's" : "planned too soon", late ? "late" : "as ever", n);
+        IS(t.sum.hurried == (late ? n : 0), "%d of them with too little time", t.sum.hurried);
+    }
+    anew();
+    t.late = 1;
+    for (int i = 0; i < 600; i++) IS(!strstr(picture(i > 20 && i % 3 == 0 ? 0.010 : 0.020), "graphics chip again"), "every third had too little time: picture %d", i);
+    for (int i = 0; i < RT_LOOKS; i++) picture(0.020);
+    takes[3] = 0.030;
+    for (int i = 0; i < 3; i++) picture(0.020);
+    IS(strstr(told, "graphics chip again, for 5 s: with the Neural Engine it was late 3 times in a row"), "three that had the time: %s", told);
+    // None of what it makes is to show: whatever becomes of that is nobody's loss, and nothing is counted.
+    anew();
+    for (int i = 0; i < 20; i++) picture(0.020);
+    unseen = 1;
+    const int counted = t.sum.n;
+    for (int i = 0; i < 100; i++) IS(!strstr(picture(i % 2 ? 0.010 : 0.020), "graphics chip again"), "nobody was to see it: %s", told);
+    IS(t.sum.n == counted && !t.sum.late, "%d counted, %d late", t.sum.n - counted, t.sum.late);
+    says_no = 1;
+    IS(strstr(picture(0.020), "for good: the Neural Engine says: no more"), "but one that says no does so for good: %s", told);
+
     // What is known of the times.
     anew();
     tells = 1;
-    IS(NEAR(done(0), 0.025), "nothing yet");
+    IS(NEAR(done(0), 0.025) && NEAR(rt_behind(&t, 0, 1), 0.012), "nothing yet");
     title = 0.035;                                  // the chip is through with the title's own after 35 ms: the first one is late, and then that is known
     for (int i = 0; i < 4; i++) { picture(done(0)); IS((atomic_load(&j.is) == RT_SHOWN) == (i > 0), "picture %d of a heavy scene", i); }
     anew();
     tells = 1;
     for (int i = 0; i < 119; i++) picture(0.030);
-    IS(NEAR(done(0), 0.013), "12 ms, 10 of them behind the first act: %.4f", done(0));
+    IS(NEAR(done(0), 0.013) && NEAR(rt_behind(&t, 0, 1), 0.011), "12 ms, 10 of them behind the first act: %.4f %.4f", done(0), rt_behind(&t, 0, 1));
+    IS(NEAR(rt_behind(&t, 0.0005, 1), 0.0105) && NEAR(rt_behind(&t, 0.005, 1), 0.010), "with time to spare nobody waits for the slow ones, but for half of them");
     takes[4] = 0.005;
     picture(0.030);
     IS(NEAR(done(0), 0.013), "one that took longer is nothing yet: %.4f", done(0));
     picture(0.030);
-    IS(NEAR(done(0), 0.017), "two of eight are: %.4f", done(0));
+    IS(NEAR(done(0), 0.017) && NEAR(rt_behind(&t, 0.02, 1), 0.010), "two of eight are: %.4f", done(0));
     takes[4] = 0.001;
     for (int i = 0; i < 8; i++) picture(0.030);
     IS(NEAR(done(0), 0.013), "and forgotten again: %.4f", done(0));
@@ -418,14 +450,14 @@ static void the_pace(void)
 }
 
 // How long the title takes for a picture of its own: without what the window held it up for longer than the chip had work. While the chip makes the pictures as well. Without what those say a title that
-// keeps the chip busy all the time was taken for one of 13 ms, and never had the Neural Engine again (the second of these).
+// keeps the chip busy all the time was taken for one of 13 ms, and never had the Neural Engine again (in the game, 29.12.2026: the second of these).
 static void its_own_pace(void)
 {
     static const struct { double every, held, busy, works, takes; const char *what; } of[] = {
         { 0.0100, 0.0005, 0.0080, 0.0080, 0.0100, "nobody holds it up" },
         { 0.0303, 0.0234, 0.0280, 0.0280, 0.0303, "the chip holds it up" },
         { 0.0333, 0.0200, 0.0120, 0.0120, 0.0213, "the window holds it up, and the chip is long through" },
-        // As at 2560x1440 without a limit: by the first rule alone it was taken for one of 30 ms
+        // As at 2560x1440 without a limit, in the game: by the first rule alone it was taken for one of 30 ms
         { 0.0339, 0.0262, 0.0263, 0.0330, 0.0339, "it keeps the chip busy all the time" },
         { 0.0339, 0.0262, 0.0263, 0.0310, 0.03193, "it keeps the chip busy for most of it" } };
     for (size_t k = 0; k < sizeof of / sizeof *of; k++) {
@@ -467,7 +499,7 @@ static void a_minute(void)
         if (!first) {
             first = i;
             const char *should = "AMD Redstone over the Neural Engine (10 s): 310 pictures, 308 shown, 2 late, 0 not begun because the one before was not over; done 11.21 ms after the chip began (95 of 100 within 13.20), "
-                                 "7.79 ms ahead of time; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture, the networks 3.21 + 5.00";
+                                 "7.79 ms ahead of time; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture (wait1 0.00 ms), the networks 3.21 + 5.00";
             IS(!strcmp(is, should), "\n  %s\n  and not\n  %s", is, should);
         } else second = i;
     }
@@ -484,11 +516,7 @@ static void m_wait(double ms) { usleep((useconds_t)fmax(1, ms * 100)); }
 struct one { struct rt_job j; double takes[5]; _Atomic int made, real, given[3], refs; double real_at, due; int hang; };
 static struct rt m;
 static _Atomic int in_use, wrong, let_loose, hung;  // who works in the buffers
-// A semaphore of our own, so that the test also runs where there is no libdispatch.
-static struct { pthread_mutex_t lock; pthread_cond_t there; int n; } comes = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0 };
-static void signal_it(void) { pthread_mutex_lock(&comes.lock); comes.n++; pthread_cond_signal(&comes.there); pthread_mutex_unlock(&comes.lock); }
-static void wait_for_it(void) { pthread_mutex_lock(&comes.lock); while (!comes.n) pthread_cond_wait(&comes.there, &comes.lock); comes.n--; pthread_mutex_unlock(&comes.lock); }
-static _Atomic int clocks;
+static dispatch_semaphore_t comes;
 static struct one *_Atomic next;
 // Looked at when the last of the two is through with it: the clock's thread may still be on its way to name what it took over.
 static void drop(struct one *o)
@@ -537,7 +565,7 @@ static _Atomic int runs;
 static void *thread(void *arg)
 {
     for (;;) {
-        wait_for_it();
+        dispatch_semaphore_wait(comes, DISPATCH_TIME_FOREVER);
         struct one *o = atomic_exchange(&next, NULL);
         if (!o) return NULL;
         char said[1000];
@@ -548,24 +576,17 @@ static void *thread(void *arg)
     }
 }
 static double chance(double from, double to) { static unsigned seed = 7; return from + (to - from) * (rand_r(&seed) % 10001) / 10000; }
-// The time of a picture is up: a thread of its own, as the one that shows the pictures is in the bridge (redstone-late.h)
-static void *a_clock(void *who)
-{
-    struct one *o = who;
-    while (m_now() < o->j.last) m_wait((o->j.last - m_now()) * 1e3);
-    rt_time_is_up(&o->j, &many_hands, o);
-    drop(o);
-    atomic_fetch_sub(&clocks, 1);
-    return NULL;
-}
 static int counts[4];                               // over the Neural Engine, by the chip, nobody, and those shown
 static void many(int pictures, int hang_at)
 {
     m = (struct rt)RT_INIT;
     atomic_store(&let_loose, 0);
     atomic_store(&hung, 0);
+    comes = dispatch_semaphore_create(0);
     pthread_t th;
     pthread_create(&th, NULL, thread, NULL);
+    dispatch_queue_t clock = dispatch_queue_create("clock", DISPATCH_QUEUE_CONCURRENT);
+    dispatch_group_t clocks = dispatch_group_create();
     char said[1000];
     for (int i = 0; i < pictures || (hang_at >= 0 && atomic_load(&m.at) != RT_GONE && i < 100000); i++) {
         const double until = rt_until(&m);
@@ -586,19 +607,19 @@ static void many(int pictures, int hang_at)
         o->j.asked = o->j.given = m_now();
         o->j.last = o->j.given + chance(0.004, 0.04);
         rt_begins(&m, &o->j);
+        const double last = o->j.last;
         atomic_store(&next, o);
-        signal_it();
-        atomic_fetch_add(&clocks, 1);
-        pthread_t c;
-        if (pthread_create(&c, NULL, a_clock, o)) { atomic_fetch_add(&wrong, 1000000000); a_clock(o); } else pthread_detach(c);
+        dispatch_semaphore_signal(comes);
+        dispatch_group_enter(clocks);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((last - m_now()) * 1e8)), clock, ^{ rt_time_is_up(&o->j, &many_hands, o); drop(o); dispatch_group_leave(clocks); });
         m_wait(chance(0, 4));
     }
     if (hang_at >= 0) IS(atomic_load(&m.at) == RT_GONE, "one that hangs is given up (%d)", atomic_load(&m.at));
     atomic_store(&let_loose, 1);
     while (atomic_load(&runs) < counts[0]) m_wait(1);
-    signal_it();
+    dispatch_semaphore_signal(comes);
     pthread_join(th, NULL);
-    while (atomic_load(&clocks)) m_wait(1);
+    dispatch_group_wait(clocks, DISPATCH_TIME_FOREVER);
     IS(atomic_load(&m.at) == (hang_at >= 0 ? RT_GONE : RT_FREE), "the turn at the end: %d", atomic_load(&m.at));
     IS(!atomic_load(&wrong) && !atomic_load(&in_use), "%d at once in the buffers, or out of order (100: handed over twice or when given up, 10000: the made one twice or behind, 1000000: the title's twice or too soon)", atomic_load(&wrong));
 }
@@ -612,24 +633,9 @@ int main(int argc, char **argv)
     return bad != 0;
 }
 C
-cc="$(command -v clang)"
-# Elsewhere than on a Mac a lock of pthread takes the place of macOS's.
-if [ "$(uname)" != Darwin ]; then
-    mkdir "$work/os"
-    cat > "$work/os/lock.h" <<'C'
-#pragma once
-#include <pthread.h>
-typedef pthread_mutex_t os_unfair_lock;
-#define OS_UNFAIR_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
-#define os_unfair_lock_lock pthread_mutex_lock
-#define os_unfair_lock_unlock pthread_mutex_unlock
-C
-fi
-flags="-std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -D_GNU_SOURCE -I$work -I$here"
-"$cc" $flags -O1 "$work/test.c" -o "$work/test" -lm -lpthread
+flags="-std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -fblocks -I$here"
+xcrun clang $flags -O1 "$work/test.c" -o "$work/test"
 "$work/test"
-watched() { "$1" $flags -O1 -g -fsanitize=thread "$work/test.c" -o "$work/threads" -lm -lpthread; }
-if [ "$(uname)" = Darwin ]; then watched "$cc"
-elif ! { watched "$cc" || watched gcc; } 2> /dev/null; then echo "redstone-turn: right, without ThreadSanitizer, which is not here"; exit 0; fi
+xcrun clang $flags -O1 -g -fsanitize=thread "$work/test.c" -o "$work/threads"
 TSAN_OPTIONS=halt_on_error=1 "$work/threads" threads
 echo "redstone-turn: right"

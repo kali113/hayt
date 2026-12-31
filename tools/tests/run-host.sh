@@ -58,7 +58,7 @@ step "Redstone converter self-tests (no AMD file)"
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
-step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests)"
+step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests, TroubleshootTests)"
 swiftc apps/launcher/Bindings.swift tools/tests/BindingTests.swift -o "$TMP/binding-tests"
 "$TMP/binding-tests"
 swiftc apps/launcher/Update.swift tools/tests/Updates.swift -o "$TMP/update-tests"
@@ -72,8 +72,11 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
 swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
     apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
 "$TMP/benchmark-report-tests"
+swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+    apps/launcher/TroubleshootModel.swift tools/tests/TroubleshootTests.swift -o "$TMP/troubleshoot-tests"
+"$TMP/troubleshoot-tests"
 
-step "Full 15-file SwiftUI launcher type-check"
+step "Full 17-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -95,7 +98,9 @@ $SWIFTC_CHECK \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
     apps/launcher/Community.swift \
-    apps/launcher/BenchmarkReport.swift
+    apps/launcher/BenchmarkReport.swift \
+    apps/launcher/TroubleshootModel.swift \
+    apps/launcher/Troubleshoot.swift
 
 for test_script in \
     tools/tests/bridge-config-apply.sh \
@@ -105,6 +110,8 @@ for test_script in \
     tools/tests/visual-shot-roundtrip.sh \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
+    tools/tests/fg-pacing.sh \
+    tools/tests/redstone-times.sh \
     tools/tests/mtl4-cmd.sh \
     tools/tests/fg-settle.sh \
     tools/tests/fg-settle-hud.sh \
@@ -119,6 +126,8 @@ for test_script in \
     tools/tests/picture-viewport.sh \
     tools/tests/indirect-scratch.sh \
     tools/tests/rt-overlap.sh \
+    tools/tests/rt-index-batch.sh \
+    tools/tests/rt-lane.sh \
     tools/tests/fg-drawable.sh \
     tools/tests/fg-ui-bindings.sh \
     tools/tests/fg-guard-ui-split.sh \
@@ -129,6 +138,7 @@ for test_script in \
     tools/tests/tex-census.sh \
     tools/tests/frame-pace.sh \
     tools/tests/clamp-barrier.sh \
+    tools/tests/indirect-compact.sh \
     tools/tests/drain-gpu-shared.sh \
     tools/tests/command-errors.sh \
     tools/tests/saves-folder.sh \
@@ -153,7 +163,7 @@ for test_script in \
     tools/tests/draw-runs.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \
-    tools/tests/redstone-late.sh \
+    tools/tests/redstone-worker.sh \
     tools/tests/neural-bench.sh \
     tools/tests/redstone-camera.sh \
     tools/tests/redstone-hud.sh

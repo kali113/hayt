@@ -85,6 +85,9 @@ pub(crate) struct MetalPipeline {
     /// ([`conservative_grid`]). The same pipeline without it, for draws that are no triangle lists
     /// or run in a pass without the grid's layers.
     pub(crate) grid_plain: Option<Arc<SharedRender>>,
+    /// `HAYT_METAL_RECT_VERTEX=1`: sibling pipeline whose vertex shader
+    /// completes rectangle lists directly with no geometry/mesh stage.
+    pub(crate) rect_vertex: Option<Handle>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -511,6 +514,9 @@ impl Drop for MetalPipeline {
             bury_handle(h);
         }
         if let Some(h) = self.overlay.get().copied().flatten() {
+            bury_handle(h);
+        }
+        if let Some(h) = self.rect_vertex {
             bury_handle(h);
         }
     }
@@ -1034,6 +1040,7 @@ impl MetalPipeline {
                     geometry: None,
                     fused_geom: false,
                     grid_plain: None,
+                    rect_vertex: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -1364,13 +1371,15 @@ impl MetalPipeline {
         };
         let is_fused = fused_geom_hair.is_some();
         let _ = (geometry_bytes, is_fused);
+        let frag_used = if use_glass_frag {
+            glass.as_deref()
+        } else {
+            (containers.len() > 1).then(|| containers[1].as_ref())
+        };
         let (render, shared) = match result {
             Ok((render, shared)) => {
                 if shared {
                     SHARED[kind - 1].fetch_add(1, Ordering::Relaxed);
-                }
-                for (s, _) in &stages {
-                    Shader::release_dxil(s);
                 }
                 (render, shared)
             }
@@ -1380,6 +1389,50 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        // `HAYT_METAL_RECT_VERTEX=1`: sibling plain vertex pipeline for
+        // eligible input-layout-free rectangle lists. Runs before `release_dxil`
+        // and includes `prebuild` so offline prewarm warms the rect-vertex PSO.
+        let mut rect_vertex = None;
+        if has_geometry
+            && matches!(fused_kind, Some(hayt_shader::emit::FusedGeom::Rectangle))
+            && !grid
+            && crate::mac_switches::rect_vertex()
+        {
+            let made: Result<Option<Handle>, String> = (|| {
+                let Some(vs) = stages[0].0.translate_rectangles()? else {
+                    return Ok(None);
+                };
+                let first_host = &stages[0].0.translated().ok_or("it has no first translation")?.host;
+                if !binds_alike(&vs, first_host) {
+                    return Err("it does not bind as the first".into());
+                }
+                let vs_bytes = if crate::mac_switches::air_direct() {
+                    direct_hair(&vs.dxil)
+                        .ok_or_else(|| "missing Direct-AIR HAIR payload".to_owned())?
+                        .to_vec()
+                } else {
+                    with_root_signature(&vs.dxil, &layout.root.for_stage(stages[0].1).serialize())
+                        .map_err(|e| e.to_string())?
+                };
+                Ok(Some(m.render_pipeline(Program::Vertex(&vs_bytes), frag_used, &targets, &inputs)?.handle))
+            })();
+            match made {
+                Ok(Some(h)) => {
+                    tracing::info!(?shaders, why = "made", "HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                    rect_vertex = Some(h);
+                }
+                Ok(None) => {
+                    tracing::info!(?shaders, why = "not a program for it", "HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                }
+                Err(_) if crate::metal::not_cached() => return None,
+                Err(e) => {
+                    tracing::info!(?shaders, why = %e, "HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                }
+            }
+        }
+        for (s, _) in &stages {
+            Shader::release_dxil(s);
+        }
         // With the bridge's GPU times or frame pipelines: which programs a render pipeline it names holds.
         if names_handles() && !shared {
             tracing::info!(handle = format_args!("{:#x}", render.handle), ?shaders, "metal: render pipeline made");
@@ -1409,15 +1462,10 @@ impl MetalPipeline {
                 _ if is_mesh => Program::Mesh(containers[0].as_ref()),
                 _ => Program::Vertex(containers[0].as_ref()),
             };
-            let frag_used = if use_glass_frag {
-                glass.as_deref()
-            } else {
-                (containers.len() > 1).then(|| containers[1].as_ref())
-            };
             Some(render_log(&crate::metal::render_key(first, frag_used, &targets, &inputs), shared))
         };
         #[cfg(not(feature = "diagnostics"))]
-        let _ = use_glass_frag;
+        let _ = (use_glass_frag, frag_used);
         Some(count_made(kind, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -1435,6 +1483,7 @@ impl MetalPipeline {
             geometry: has_geometry.then_some(threads),
             fused_geom: has_geometry && fused_geom_hair.is_some(),
             grid_plain,
+            rect_vertex,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -1446,6 +1495,19 @@ impl MetalPipeline {
             heap_only_rtas: false,
         }))
     }
+}
+
+/// Returns true when two translations of the same shader bind identical host inputs.
+fn binds_alike(a: &hayt_shader::emit::HostShader, b: &hayt_shader::emit::HostShader) -> bool {
+    a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_srv_bytes == b.root_srv_bytes
+        && (a.memory, a.memory_writes, a.view_addresses, a.heap, a.heap_writes, a.view_marks)
+            == (b.memory, b.memory_writes, b.view_addresses, b.heap, b.heap_writes, b.view_marks)
 }
 
 /// Parses a comma-separated list of compute shader hashes for

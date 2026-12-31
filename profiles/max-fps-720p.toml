@@ -1,0 +1,14 @@
+name = "max-fps-720p"
+description = "Maximum frame rate Series S 720p profile with stand-in lighting (No RT) for lightweight and fanless Macs"
+
+[intent]
+console = "series-s"
+output = "1280x720"
+upscaler = "metalfx"
+upscaler_mode = "50%"
+frame_generation = true
+fg_ane = "worker"
+lighting = "0"
+crowd_density = "0.3"
+traffic_density = "0.3"
+draw_scale = "0.5"

@@ -83,7 +83,8 @@ middle = "2026-12-14T12:00:05Z" + summary.format(101,40)
 end = "2026-12-14T12:00:10Z" + summary.format(102,50)
 old = pace["parse"]([before, middle, end])
 assert pace["analyze"](old,100,102)["detail"] is None
-lines.extend([before, middle, end, "metal hitch: frame=101 ms=50 submit_ms=12 pso_us=1100",
+lines.extend([before, middle, end,
+              "metal hitch: frame=101 ms=50 submit_ms=12 present_ms=28 drawable_wait_ms=4 sync_ms=3 reap_ms=9 present_wait_ms=2 sub_wait_ms=65 pso_us=1100",
               "2026-12-14T12:00:08Z shader translated hash=12ab cached=false ms=5000",
               "2026-12-14T12:00:11Z shader translated hash=cd34 cached=false ms=5000"])
 lines.insert(0, "pace32 interp frame=101 projected=1 gpu_ns=1250000")
@@ -103,6 +104,9 @@ assert gaps["real_to_generated_ms"]["median"] == 35
 assert gaps["pair_imbalance_ms"]["samples"] == 1 and gaps["pair_imbalance_ms"]["median"] == 20
 assert abs(metrics["display_ms"]["median"]-25)<0.001
 assert metrics["pso_us"]["maximum"]==1100 and metrics["interval_ms"]["samples"]==1
+assert metrics["present_ms"]["maximum"]==28 and metrics["drawable_wait_ms"]["maximum"]==4
+assert metrics["sync_ms"]["maximum"]==3 and metrics["reap_ms"]["maximum"]==9
+assert metrics["present_wait_ms"]["maximum"]==2 and metrics["sub_wait_ms"]["maximum"]==65
 assert metrics["free_us"]["maximum"]==500 and metrics["free_us"]["median"]==250
 assert metrics["real_us"]["maximum"]==5000 and metrics["peak"]["maximum"]>=1
 assert data[3][102]["cb_n"]==data[3][102]["rc_n"]==0

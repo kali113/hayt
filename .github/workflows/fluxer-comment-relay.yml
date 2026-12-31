@@ -1,0 +1,50 @@
+name: Fluxer comment relay
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  relay:
+    name: Relay non-bot comment to Fluxer
+    # Skip automated bot comments (e.g. review bots) to keep community feeds focused.
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      !endsWith(github.event.sender.login, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Forward GitHub issue_comment payload to Fluxer webhook
+        env:
+          ISSUES_WEBHOOK: ${{ secrets.FLUXER_ISSUES_WEBHOOK }}
+          PRS_WEBHOOK: ${{ secrets.FLUXER_PRS_WEBHOOK }}
+          DELIVERY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          is_pr="$(jq -r 'if .issue.pull_request != null then "true" else "false" end' "$GITHUB_EVENT_PATH")"
+          if [ "$is_pr" = "true" ]; then
+            webhook="$PRS_WEBHOOK"
+            target="pull-requests"
+          else
+            webhook="$ISSUES_WEBHOOK"
+            target="issues"
+          fi
+          if [ -z "$webhook" ]; then
+            echo "Webhook secret not configured for $target; skipping."
+            exit 0
+          fi
+          http_code="$(curl -sS -o /tmp/fluxer-resp.txt -w '%{http_code}' \
+            -X POST \
+            -H 'Content-Type: application/json' \
+            -H 'X-GitHub-Event: issue_comment' \
+            -H "X-GitHub-Delivery: $DELIVERY_ID" \
+            -H 'User-Agent: GitHub-Hookshot/hayt-comment-relay' \
+            --data-binary "@$GITHUB_EVENT_PATH" \
+            "$webhook")"
+          echo "Relayed $target comment -> HTTP $http_code"
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            cat /tmp/fluxer-resp.txt >&2
+            exit 1
+          fi

@@ -11,6 +11,7 @@
 pub mod config;
 pub mod console;
 pub mod cpu_profile;
+pub mod diagnose;
 pub mod frame_budget;
 pub mod heapprof;
 pub mod hle;

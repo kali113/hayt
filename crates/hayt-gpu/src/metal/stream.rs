@@ -103,6 +103,10 @@ pub(crate) enum Kind {
     QueryResolve = 49,
     /// `HAYT_CHARACTER_GRAPH`: fused main-character network in two compute dispatches ([`Stream::character_graph`]).
     CharacterGraph = 51,
+    /// `HAYT_MTL4_RT_LANE`: marks commands that may run beside what follows on the Metal 4 command path.
+    RtLane = 52,
+    /// `HAYT_MTL4_RT_LANE`: waits for any structure work running beside the stream.
+    RtJoin = 53,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -144,6 +148,9 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
+    /// Rectangle lists of three vertices each completed by the vertex shader
+    /// into six triangle vertices (`HAYT_METAL_RECT_VERTEX=1`).
+    Rectangles,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -292,6 +299,18 @@ pub(crate) struct Stream {
     run_known: bool,
     /// Its allocations have the size of what is in them ([`Stream::finished`]).
     trimmed: bool,
+    /// Whether this structure call may mark its builds to run beside the list (`HAYT_MTL4_RT_LANE`).
+    pub(crate) lanes: bool,
+    /// Operand word index of the open narrow `RtLane` mark, if any.
+    lane_at: Option<usize>,
+    /// Operand word index of the open wide `RtLane` mark, if any.
+    wide_at: Option<usize>,
+    /// Last closed wide mark `(operand_word, end_word)` for merging adjacent wide parts.
+    wide_end: Option<(usize, usize)>,
+    /// The next dispatch or indirect dispatch reads a structure (`Stream::next_traces`).
+    traces: bool,
+    /// The next dispatch may run ahead of waiting lane parts (`Stream::next_ahead`).
+    ahead: bool,
 }
 
 /// mac: the allocations of streams that went, for the next ones. A list's stream grows to hundreds of kilobytes, and
@@ -426,7 +445,15 @@ impl Stream {
         }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
-        self.words.push(kind as u64 | len << 16);
+        let traces = self.traces && (matches!(kind, Kind::Dispatch) || matches!(kind, Kind::Indirect) && operands.first() == Some(&2));
+        self.traces &= !traces;
+        let ahead = matches!(kind, Kind::Dispatch) && std::mem::take(&mut self.ahead);
+        self.words.push(
+            kind as u64
+                | len << 16
+                | if traces { Self::TRACES } else { 0 }
+                | if ahead { Self::AHEAD } else { 0 },
+        );
         self.words.extend_from_slice(operands);
         self.commands += 1;
     }
@@ -515,6 +542,77 @@ impl Stream {
     /// (`to` of the compacted size [`Stream::rt_size`] gave, or more).
     pub(crate) fn rt_copy(&mut self, to: Handle, from: Handle, compact: bool) {
         self.push(Kind::RtCopy, &[to, from, u64::from(compact)]);
+    }
+
+    /// `HAYT_MTL4_RT_LANE`: the commands from here to [`Stream::lane_close_narrow`] / [`Stream::lane_close`]
+    /// touch memory of this layer alone, so they may run beside what follows on the Metal 4 command path.
+    pub(crate) fn lane_open(&mut self) {
+        if self.lanes && self.lane_at.is_none() {
+            self.push(Kind::RtLane, &[0]);
+            self.lane_at = Some(self.last_op);
+        }
+    }
+
+    /// Closes only the open narrow `RtLane` mark, leaving any outer wide mark open.
+    pub(crate) fn lane_close_narrow(&mut self) {
+        if let Some(at) = self.lane_at.take() {
+            self.words[at] = (self.words.len() - at - 1) as u64;
+        }
+    }
+
+    /// Closes both the open narrow `RtLane` mark and any outer wide `RtLane` mark.
+    pub(crate) fn lane_close(&mut self) {
+        self.lane_close_narrow();
+        if let Some(at) = self.wide_at.take() {
+            self.words[at] = (self.words.len() - at - 1) as u64 | Self::WIDE;
+            self.wide_end = Some((at, self.words.len()));
+        }
+    }
+
+    /// `HAYT_MTL4_RT_LANE=2`: marks commands that read title memory or write memory read only by
+    /// ray-tracing shaders. Merges with an immediately preceding wide mark.
+    pub(crate) fn wide_open(&mut self) {
+        if self.wide_at.is_some() {
+            return;
+        }
+        if let Some((at, _)) = self.wide_end.filter(|&(_, end)| end == self.words.len()) {
+            self.wide_at = Some(at);
+            return;
+        }
+        self.push(Kind::RtLane, &[0]);
+        self.wide_at = Some(self.last_op);
+    }
+
+    /// Operand bit marking a wide `Kind::RtLane` part.
+    const WIDE: u64 = 1 << 32;
+
+    /// Keeps the rest of this structure call in list order after any prior lane work.
+    pub(crate) fn lane_refuse(&mut self) {
+        if std::mem::take(&mut self.lanes) {
+            self.lane_close();
+            self.rt_join();
+        }
+    }
+
+    /// Header flag of a dispatch or indirect dispatch that reads an acceleration structure.
+    const TRACES: u64 = 1 << 32;
+
+    /// Marks the next dispatch or indirect dispatch as reading an acceleration structure.
+    pub(crate) fn next_traces(&mut self) {
+        self.traces = true;
+    }
+
+    /// Header flag of a dispatch that may run ahead of waiting lane parts.
+    const AHEAD: u64 = 1 << 34;
+
+    /// Marks the next dispatch as independent of waiting lane parts.
+    pub(crate) fn next_ahead(&mut self) {
+        self.ahead = true;
+    }
+
+    /// Emits `Kind::RtJoin` so what follows waits for structure work running beside the stream.
+    pub(crate) fn rt_join(&mut self) {
+        self.push(Kind::RtJoin, &[]);
     }
 
     /// Writes the compacted size of `structure`, built earlier on this list or before, as a dword
@@ -774,6 +872,7 @@ impl Stream {
                 (2, [pipeline, heaps.0, heaps.1, 0, arguments.len() as u64, threads[0], threads[1], threads[2]])
             }
             Indirect::Mesh { threads } => (3, [threads[0], threads[1], threads[2], 0, 0, 0, 0, 0]),
+            Indirect::Rectangles => (0, [3, 1, 0, 0, 0, 0, 0, 0]),
             Indirect::Geometry { sizes, indices } => match indices {
                 None => (4, [sizes[0], sizes[1], sizes[2], 0, 0, 0, 0, 0]),
                 Some(i) => (5, [sizes[0], sizes[1], sizes[2], if i.wide { 2 } else { 1 }, i.address, 0, 0, 0]),
@@ -1700,6 +1799,67 @@ mod tests {
         let got_gpu = unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16).cast::<u64>().read_unaligned() };
         let got_off = unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + 8).cast::<u32>().read_unaligned() };
         assert_eq!((got_gpu, got_off), (0xDDDD, 28));
+    }
+
+    #[test]
+    fn rt_lane_marks_narrow_wide_and_flags() {
+        let mut s = Stream::default();
+        s.lane_open();
+        s.lane_close();
+        assert!(s.is_empty());
+
+        s.lanes = true;
+        s.lane_open();
+        s.lane_open();
+        s.rt_copy(5, 4, false);
+        s.copy((7, 0), (8, 16), 4);
+        s.fix_place(2, 3, 0x5000, 4);
+        s.lane_close();
+        s.rt_join();
+        let w = s.words();
+        assert_eq!(&w[..2], &[52 | 2 << 16, 4 + 6], "one narrow mark over both commands");
+        assert_eq!(&w[2..6], &[34 | 4 << 16, 5, 4, 0]);
+        assert_eq!(&w[12..], &[53 | 1 << 16]);
+        assert_eq!(s.fixups[0].fix, Fix::Place { handle: 9, offset: 10 });
+
+        let mut s = Stream::default();
+        s.lanes = true;
+        s.lane_refuse();
+        s.lane_open();
+        s.lane_close();
+        assert_eq!(s.words(), &[53 | 1 << 16]);
+
+        let mut s = Stream::default();
+        s.lanes = true;
+        s.wide_open();
+        s.barrier();
+        s.lane_open();
+        s.rt_copy(5, 4, false);
+        s.lane_close_narrow();
+        // Outer wide mark remains open across consecutive narrow parts.
+        s.lane_open();
+        s.rt_copy(6, 5, false);
+        s.lane_close();
+        assert_eq!(s.words()[..5], [52 | 2 << 16, (1 + 2 + 4 + 2 + 4) | 1 << 32, 2 | 1 << 16, 52 | 2 << 16, 4]);
+        assert_eq!(s.words()[9..11], [52 | 2 << 16, 4]);
+
+        let mut s = Stream::default();
+        s.next_traces();
+        s.copy((7, 0), (8, 16), 4);
+        for _ in 0..2 {
+            let what = Indirect::Dispatch { pipeline: 9, threads: [8, 8, 1], heaps: (3, 4), arguments: &[0; 16] };
+            s.indirect(what, (7, 0), 12, 1, None, 1);
+        }
+        s.next_traces();
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        let heads: Vec<u64> = [0, 6, 23, 40].map(|at| s.words()[at]).to_vec();
+        assert_eq!(heads, [3 | 6 << 16, 21 | 17 << 16 | 1 << 32, 21 | 17 << 16, 1 | 12 << 16 | 1 << 32]);
+
+        let mut s = Stream::default();
+        s.next_ahead();
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        assert_eq!([s.words()[0], s.words()[12]], [1 | 12 << 16 | 1 << 34, 1 | 12 << 16]);
     }
 }
 

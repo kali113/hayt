@@ -71,7 +71,7 @@ static void save_png_if_requested(const char *name, const uint8_t *bgra, uint32_
     CGColorSpaceRelease(cs);
 }
 
-static void test_state(const char *name, const struct hud_state *st)
+static uint32_t test_state(const char *name, const struct hud_state *st)
 {
     uint8_t *px = NULL;
     uint32_t w = 0, h = 0;
@@ -88,6 +88,7 @@ static void test_state(const char *name, const struct hud_state *st)
     check(bright_rgb > 100, "HUD contains crisp bright glyph pixels");
     save_png_if_requested(name, px, w, h);
     free(px);
+    return w;
 }
 
 int main(void)
@@ -105,7 +106,27 @@ int main(void)
         int level = hud_read_thermal_level();
         check(level >= 0 && level <= 4, "live hud_read_thermal_level() in [0, 4]");
 
-        // 3. Rasterize 5 HUD states at 2x Retina scale
+        // 2b. Verify plain-language shader caching row formatting and big-batch ETA gating
+        {
+            char l[40], r[32];
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 12, 5.0);
+            check(strcmp(l, "Caching shaders · 12 left") == 0, "small burst left label");
+            check(strcmp(r, "Temp FPS dip") == 0, "small burst omits ETA");
+
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 120, 0.0);
+            check(strcmp(l, "Caching shaders · 120 left") == 0, "big batch unmeasured left label");
+            check(strcmp(r, "Temp FPS dip") == 0, "big batch without rate omits ETA");
+
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 120, 4.0);
+            check(strcmp(l, "Caching shaders · 120 left") == 0, "big batch left label");
+            check(strcmp(r, "Temp FPS dip · ~0:30") == 0, "big batch with rate shows rough ETA");
+
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 0, 4.0);
+            check(strcmp(l, "Caching shaders · done") == 0, "done tail left label");
+            check(strcmp(r, "Saved") == 0, "done tail right label");
+        }
+
+        // 3. Rasterize HUD states at 2x Retina scale
         const char *out_dir = getenv("HAYT_HUD_TEST_OUT");
         if (out_dir && *out_dir) {
             [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
@@ -145,7 +166,7 @@ int main(void)
         s3.thermal_level = 1;
         strcpy(s3.upscale_str, "FSR4 LITE-RG");
         s3.upscale_style = HUD_UPSCALE_STYLE_FSR4;
-        test_state("hud-redstone-rg", &s3);
+        uint32_t w_sdr = test_state("hud-redstone-rg", &s3);
 
         struct hud_state s4 = s1;
         strcpy(s4.fps_str, "60.0");
@@ -168,14 +189,34 @@ int main(void)
         strcpy(s5.upscale_str, "BILINEAR");
         s5.upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
         strcpy(s5.runtime_str, "FEX");
-        strcpy(s5.pipe_left_str, "Pipelines 42 left · 180 done");
-        strcpy(s5.pipe_right_str, "0:14 · ETA 0:04");
+        hud_format_compiling_row(s5.pipe_left_str, sizeof(s5.pipe_left_str),
+                                 s5.pipe_right_str, sizeof(s5.pipe_right_str), 42, 5.0);
         test_state("hud-compiling", &s5);
+
+        struct hud_state s5b = s5;
+        hud_format_compiling_row(s5b.pipe_left_str, sizeof(s5b.pipe_left_str),
+                                 s5b.pipe_right_str, sizeof(s5b.pipe_right_str), 142, 7.8);
+        test_state("hud-compiling-big-batch", &s5b);
+
+        struct hud_state s6 = s3;
+        s6.fg_rs_mult = 4;
+        s6.hdr_state = 2;
+        uint32_t w_hdr = test_state("hud-redstone-hdr-active", &s6);
+        check(w_hdr > w_sdr, "HDR badge widens pill beyond SDR width");
+
+        struct hud_state s7 = s6;
+        s7.hdr_state = 1;
+        uint32_t w_hdr_idle = test_state("hud-redstone-hdr-armed", &s7);
+        check(w_hdr_idle == w_hdr, "armed HDR badge matches active HDR width");
+
+        struct hud_state s8 = s2;
+        strcpy(s8.snap_badge_str, "SNAP SAVED (6f)");
+        test_state("hud-snap-toast", &s8);
 
         // 4. Compile live Metal shader library from PRESENT_SOURCE
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
-            printf("hud-thermal.sh: ok (live thermal=%d [%s], 5 Retina HUD states rasterized, no Metal device)\n",
+            printf("hud-thermal.sh: ok (live thermal=%d [%s], 8 Retina HUD states rasterized, no Metal device)\n",
                    level, hud_thermal_name(level));
             return 0;
         }
@@ -189,7 +230,7 @@ int main(void)
         check([lib newFunctionWithName:@"fps_hud_vertex"] != nil, "fps_hud_vertex present");
         check([lib newFunctionWithName:@"fps_hud_fragment"] != nil, "fps_hud_fragment present");
 
-        printf("hud-thermal.sh: ok (live thermal=%d [%s], 5 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
+        printf("hud-thermal.sh: ok (live thermal=%d [%s], 8 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
                level, hud_thermal_name(level));
     }
     return 0;

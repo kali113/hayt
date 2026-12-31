@@ -8,8 +8,9 @@ Every run resolves settings in deterministic order (later layers override earlie
 
 1. **`CompiledDefault`:** Compiled baseline and verified `EngineBaseline` defaults (Direct-AIR 2.7, Metal 4 command/FX/pass merge/compute lookahead, TBDR `MTLStoreActionDontCare`, MetalFX direct output, occlusion queries, AGX shader optimizations, etc.).
 2. **`HardwarePolicy`:** Deterministic rules derived from detected or simulated `HostCaps` (`gpu_family` 7–10, `chip_tier`: `base` / `pro` / `max` / `ultra`, `ram_gb`, `fanless`, `macos_major`, `runtime`: `arm64-crossarch` / `arm64-fex` / `arm64-mast`, `fsr4_installed`, `redstone_installed`). When using the `default` profile, `HardwarePolicy` also chooses the initial console profile, resolution, and lighting tier for the Mac.
-3. **`Profile`:** Declarative `profiles/*.toml` (`default`, `16gb-safe`, `series-s-1080p-rt`, `seriesx-1440p-rt`, `seriesx-1440p-high-rt`, `seriesx-1440p-pro-rt`, `seriesx-4k-rt`, `seriesx-4k-pro-rt`, `bench-seriesx-1440p-nofg`) covering `[intent]` plus optional `[title_set]` and `[experimental_overrides]`.
+3. **`Profile`:** Declarative `profiles/*.toml` (`default`, `16gb-safe`, `max-fps-720p`, `max-fps-1080p`, `performance-1080p-rt`, `series-s-1080p-rt`, `seriesx-1440p-rt`, `seriesx-1440p-high-rt`, `seriesx-1440p-pro-rt`, `seriesx-4k-rt`, `seriesx-4k-pro-rt`, `bench-seriesx-1440p-nofg`) covering `[intent]` plus optional `[title_set]` and `[experimental_overrides]`.
 4. **`SettingsIni`:** Title-local F10 in-game `settings.ini` preferences when present.
+4.5. **`Workaround` & `SafeMode`:** Shared persistent local workarounds (`workarounds.toml`, applied to both CLI and Launcher unless `--no-workarounds` is passed) and optional Safe Mode escalation (`--safe` reverts soaking runtime defaults without rebuilding shaders; `--safe-full` also reverts Metal 4 / shader-compiler opts after confirmation).
 5. **`ExplicitEnv`:** Explicit CLI flags (`--output`, `--rays`, `--fg`, `--hdr`, `--runtime`, `--set KEY=VAL`) and `HAYT_*` environment variables.
 6. **`Fallback`:** Coded safety and capability fallbacks (always logged, never silent).
 
@@ -21,21 +22,15 @@ Every run resolves settings in deterministic order (later layers override earlie
 | **Apple 9 (M3 / M4)** | `HAYT_NATIVE_ATOMICS=1`, `HAYT_NATIVE_F16=1`, `HAYT_AGX_FAST_VALU=1`, `HAYT_FSR4_KERNELS=hayt`, `HAYT_METALFX_FG_SETTLE=1`, `HAYT_METALFX_FG_FLOW_DIV=4`, `HAYT_MTL4_CLAMP_BARRIER=1`, `HAYT_METAL_TARGET_EVICT_ANY=0`, `HAYT_WIRE_OVERLAY=1`, `HAYT_TYPED_ONE=1`, `HAYT_SLOT_NULLS=1`, `HAYT_METAL_BOUNDS=0`, `HAYT_CUBE_DIRECT=1`, `HAYT_SHADER_BITS=1`, `HAYT_OWN_LIGHTS=1`. |
 | **Apple 10 (M5+)** | `HAYT_NATIVE_ATOMICS=1`, `HAYT_NATIVE_F16=1`, `HAYT_AGX_FAST_VALU=1`, `HAYT_METALFX_FG_SPACING=1`, `HAYT_METAL_PRESENT_FILTER=metalfx`, `HAYT_METALFX_FG_SETTLE=1`, `HAYT_METAL_TARGET_EVICT_ANY=1`, `HAYT_WIRE_OVERLAY=1`. |
 | **Apple 9+ upscaling & FG defaults** | When **FSR 4 v5.3** and **AMD Redstone** are installed (done automatically by base setup), Apple 9+ (M3–M5) defaults to FSR 4 v5.3 and `HAYT_METALFX_FG=redstone` (`apple9+-redstone-default`, falling back cleanly to MetalFX if missing or on unsupported sizes). Apple 7–8 (M1–M2) stay on MetalFX by default; explicit user choices are always respected. |
-| **<= 18 GB RAM** | `HAYT_METAL_GOVERNOR=1`, `HAYT_METAL_BUF_HEAP_MB=64`, `HAYT_METAL_TEX_HEAP_MB=32`, `HAYT_METAL_KEPT_MIPS_MB=320`, `HAYT_DSTORAGE_MEMCACHE_MB=256`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=128`, `HAYT_METAL_RT_POSITIONS_MB=256`, `HAYT_IDLE_TEXTURE_MEMORY=30`, `HAYT_METAL_STAGING_FIT=1`, `HAYT_LEAN_SHADERS=1`, `HAYT_SPILL_SHADERS=1` (`HAYT_DIRECT_TEXTURES=1` on Apple 10 `<= 16 GB`). 18 GB also gets `HAYT_METAL_KEPT_MIPS_MOST_MB=2048`: spare memory past 1.5 GB raises the kept-mip ceiling (measured on one Apple 9 Mac with 18 GB only). |
-| **24 GB RAM** | `HAYT_METAL_KEPT_MIPS_MB=512`, `HAYT_METAL_KEPT_MIPS_MOST_MB=2048`, `HAYT_DSTORAGE_MEMCACHE_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=256`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=30`, `HAYT_METAL_STAGING_FIT=1`. |
-| **36 GB RAM** | `HAYT_METAL_TEX_HEAP_MB=64`, `HAYT_METAL_KEPT_MIPS_MB=2048`, `HAYT_DSTORAGE_MEMCACHE_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=512`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=60`. |
+| **<= 18 GB RAM** | `HAYT_METAL_GOVERNOR=1`, `HAYT_METAL_BUF_HEAP_MB=64`, `HAYT_METAL_TEX_HEAP_MB=32`, `HAYT_METAL_KEPT_MIPS_MB=320`, `HAYT_DSTORAGE_MEMCACHE=0`, `HAYT_DSTORAGE_MEMCACHE_ZLIB=0`, `HAYT_DSTORAGE_MEMCACHE_MB=0`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=0`, `HAYT_METAL_RT_POSITIONS_MB=256`, `HAYT_IDLE_TEXTURE_MEMORY=30`, `HAYT_METAL_STAGING_FIT=1`, `HAYT_LEAN_SHADERS=1`, `HAYT_SPILL_SHADERS=1` (`HAYT_DIRECT_TEXTURES=1` on Apple 10 `<= 16 GB`). 18 GB also gets `HAYT_METAL_KEPT_MIPS_MOST_MB=2048`: spare memory past 1.5 GB raises the kept-mip ceiling (measured on one Apple 9 Mac with 18 GB only). |
+| **24 GB RAM** | `HAYT_METAL_KEPT_MIPS_MB=512`, `HAYT_METAL_KEPT_MIPS_MOST_MB=2048`, `HAYT_DSTORAGE_MEMCACHE_MB=512`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=256`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=30`, `HAYT_METAL_STAGING_FIT=1`. |
+| **32–36 GB RAM** | `HAYT_METAL_TEX_HEAP_MB=64`, `HAYT_METAL_KEPT_MIPS_MB=2048`, `HAYT_DSTORAGE_MEMCACHE_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=512`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=60` (32 GB: `HAYT_METAL_STAGING_FIT=1`). |
 | **>= 48 GB RAM** | `HAYT_METAL_TEX_HEAP_MB=64`, `HAYT_METAL_KEPT_MIPS_MB=4096`, `HAYT_DSTORAGE_MEMCACHE_MB=4096`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=1024`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=60`. |
 | **Series S console profile** | Automatically sets `HAYT_SERIES_S_POOLS=fit` unless explicitly or profile-overridden. |
-| **Hardware-adaptive `default` profile** | Apple 7–8 or `<= 18 GB` → Series S without rays (`720p` fanless, `1080p` active; crowd/traffic/draw `0.3/0.3/0.5`, or `0.4/0.4/0.6` on active 16–18 GB Apple 9+); fanless Air `>= 24 GB` → Series S `720p` (rays & `0.5/0.5/0.7` on Apple 10+, no rays & `0.4/0.4/0.6` on Apple 9); active Base / Apple 9 Pro `>= 24 GB` → Series S `1080p` HW RT (`0.5/0.5/0.7`); active Apple 10+ Pro `24 GB` → Series X `1080p` HW RT (`0.5/0.5/0.7`); active Apple 9+ Max/Ultra `>= 32 GB` or Apple 10+ Pro `>= 36 GB` → Series X `1440p` + Virtual 4K UI + HW RT (`1.0/1.0/1.0`). |
+| **Hardware-adaptive `default` profile** | Apple 7–8 or `<= 18 GB` → Series S without rays (`720p` fanless, `1080p` active; crowd/traffic/draw `0.3/0.3/0.5`, or `0.4/0.4/0.6` on active 16–18 GB Apple 9+); fanless Air `>= 24 GB` → Series S `720p` (rays & `0.5/0.5/0.7` on Apple 10+, no rays & `0.4/0.4/0.6` on Apple 9); all fanless Airs (16 / 24 / 32 GB) also default to `50%` (`performance`) render scale, `20 FPS` native cap (`40 FPS` displayed with 2× FG), and Redstone `ane-worker` on Apple 9+; active Base / Apple 9 Pro `>= 24 GB` → Series S `1080p` HW RT (`0.5/0.5/0.7`); active Apple 10+ Pro `24 GB` → Series X `1080p` HW RT (`0.5/0.5/0.7`); active Apple 9+ Max/Ultra `>= 32 GB` or Apple 10+ Pro `>= 36 GB` → Series X `1440p` + Virtual 4K UI + HW RT (`1.0/1.0/1.0`). |
 | **macOS 15 (< 26)** | Coded fallback disables `HAYT_METAL4_CMD=0`, `HAYT_MTL4_FX=0`, and `HAYT_METALFX_FG=0` (`macos-pre26-no-mtl4`). |
 | **macOS 26** | Coded fallback forces `HAYT_METAL_MTL4_COMPILER=0` (`macos26-mtl4-compiler-crash`) while keeping Metal 4 command queues active. |
 | **macOS 27+** | Full Metal 4 command queues and compiler, Native ARM64 Wine 12 (`arm64-crossarch` / `arm64-fex`), and external Mast Framework (`arm64-mast`). |
-
-### AMD Redstone on the Neural Engine (Apple 9 and newer)
-
-With `HAYT_METALFX_FG=redstone`, `HardwarePolicy` lets AMD Redstone's two networks run on the Neural Engine on Apple 9 (M3 / M4) and newer. There is no switch for it. `sh bridge/redstone/install.sh` writes the Core ML models on the Mac, checks their numbers against the processor, and times them at the pace of a title at every output size. The bridge uses a size only if it passed on that chip and macOS build; run the script again after a macOS update.
-
-The title goes on with its next picture while the networks run (Metal 4 presenter only; the Metal 3 one leaves both networks to the graphics chip). The generated picture is handed to the display when it is done, and the real one half a picture later. One that is not done in time is left out, and the real one is shown at once. The Neural Engine only gets a picture while there is time for both networks: about 9 ms at 30 real frames a second, 4 ms at 60. After repeated lateness the graphics chip takes over for 5 s and up to 300 s; after an error or a hang, for the rest of the session. The log has a line about it every minute (`AMD Redstone over the Neural Engine`). It holds a few more pictures of the output size in memory. Hayt has not measured this on any chip yet.
 
 ## Startup Manifest & Reproducibility Hashes
 
@@ -60,6 +55,25 @@ hayt config --effective --strict --allow-var HAYT_EXPERIMENTAL_KNOB
 ```
 
 Unknown `HAYT_*` variables produce a Levenshtein typo suggestion and fail under `--strict` unless explicitly opted in via `--allow-var` or `HAYT_ALLOW_UNKNOWN`.
+
+## Diagnostics, Safe Mode, Workarounds & Local Burst Snaps
+
+`crates/hayt-core/src/diagnose.rs` provides a single diagnostic and troubleshooting engine shared by `hayt` CLI and the SwiftUI launcher (`--json`):
+
+```bash
+hayt diagnose                              # Triage ~/.cache/hayt/last-session.log + host health + non-default overrides
+hayt diagnose --symptom water --json       # Filtered soaking-default checks for this Mac
+hayt diagnose --issue                      # Clean-room, text-only GitHub issue draft & pre-filled URL
+hayt run --safe <game.exe>                 # Fast Safe Mode (zero shader cache rebuild)
+hayt run --snap <game.exe>                 # Arm zero-overhead local burst capture; run `hayt snap` while playing
+hayt workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water squares"
+hayt workaround list                       # Show active saved workarounds & last-known-good state
+hayt cache reset                           # Confirmed shader/pipeline cache reset (prompts [y/N], or --yes)
+```
+
+- **Surgical single-flag fixes first:** When log triage pinpoints a specific failure (outdated Mast, 16 GB OOM, Redstone init failure, Metal 4 halt, or binary archive corruption), `hayt diagnose` recommends disabling only that single feature rather than jumping straight to Safe Mode.
+- **Confirmed cache resets:** Both `hayt run --reset-cache` (isolated temp cache test) and `hayt cache reset` require explicit confirmation (`[y/N]` or `--yes`) before discarding or bypassing cached shaders/pipelines.
+- **Clean-room boundary:** Local burst PNGs (`hayt run --snap` + `hayt snap`) stay strictly on the user's Mac outside the repository and are never included in `--issue` output.
 
 ## Shader Cache Decoupling & BridgeConfig ABI 42
 

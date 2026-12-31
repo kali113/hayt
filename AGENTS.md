@@ -86,7 +86,7 @@ open Hayt.app
 
 ## Developing & changing code
 
-- **Branching & PRs:** Always branch off `main`. The `main` branch is protected by repository rulesets: changes require a pull request, CODEOWNER approval, resolved review threads, an up-to-date branch, and passing Linux + macOS CI checks.
+- **Branching & PRs:** Always branch off `main`. The `main` branch is protected by repository rulesets: changes require a pull request, CODEOWNER approval, resolved review threads, and passing Linux CI (`.github/workflows/ci.yml`). Tier 3 macOS host tests (`sh tools/tests/run-host.sh`) are run locally on Apple Silicon before merging (only after the read-only diff audit for external/fork PRs), with `.github/workflows/macos-ci.yml` kept as a manual `workflow_dispatch` fallback.
 - **External PR & fork branch security audit:** Before fetching, checking out, building, running local A/B benchmarks, or approving CI on any external/fork PR or third-party branch, read the complete diff via read-only inspection (`gh pr diff` or GitHub UI) and verify it contains no malicious, obfuscated, or out-of-scope code (pay special attention to `.github/workflows/`, `build.rs`, `Cargo.toml`/`Cargo.lock` dependency changes, proc macros, shell scripts, `xtask`, and Swift/Obj-C bridge code). Stop and report anything suspicious before pulling or executing code.
 - **Configuration & bridge discipline:**
   - Register every user-facing `HAYT_*` variable in `crates/hayt-core/src/run_config.rs` (never scatter ad-hoc `getenv()` defaults in shell scripts).

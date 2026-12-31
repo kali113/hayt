@@ -388,16 +388,130 @@ pub(crate) fn air_direct() -> bool {
     true
 }
 
-/// Whether Direct-AIR emits explicit per-access heap buffer bounds checks.
-/// Mirrors `HAYT_METAL_BOUNDS` (`1`, `graphics`, or `nobounds_compute` -> on;
-/// `0` / default on Apple 9/10 -> off).
+/// The 32 volumetric-light gather compute shaders selected by `HAYT_NOFENCE=1`
+/// (one 16-hex BLAKE3 prefix per line; adapted from earlier GPL-3.0-or-later
+/// compatibility-layer projects, see NOTICE).
+const LIGHT_VOLUME: &str = include_str!("metal/light_volume.txt");
+
+/// Parses `HAYT_NOFENCE`:
+/// - Unset, `""`, or `"0"` -> `None` (off).
+/// - `"1"` -> built-in 32 volumetric-light compute shaders (`LIGHT_VOLUME`).
+/// - `"all"` (case-insensitive) -> all compute shaders.
+/// - Comma-separated 16-hex shader container prefixes -> those shaders only.
+fn parse_nofence(raw: Option<&str>) -> Option<(bool, Vec<String>)> {
+    match raw.map(str::trim) {
+        None | Some("" | "0") => None,
+        Some("1") => Some((
+            false,
+            LIGHT_VOLUME
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )),
+        Some(all) if all.eq_ignore_ascii_case("all") => Some((true, Vec::new())),
+        Some(list) => {
+            let hashes: Vec<String> = list
+                .split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if hashes.is_empty()
+                || !hashes
+                    .iter()
+                    .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                tracing::warn!(
+                    list,
+                    "HAYT_NOFENCE is neither 0, 1, all nor a comma-separated list of 16-hex hashes: off"
+                );
+                return None;
+            }
+            Some((false, hashes))
+        }
+    }
+}
+
+fn nofence_programs() -> Option<&'static (bool, Vec<String>)> {
+    static ASKED: OnceLock<Option<(bool, Vec<String>)>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let raw = std::env::var("HAYT_NOFENCE").ok();
+            let programs = parse_nofence(raw.as_deref())?;
+            tracing::info!(
+                all = programs.0,
+                programs = programs.1.len(),
+                "HAYT_NOFENCE: compute pre-write heap UAV texture loads use read-only views (access::read)"
+            );
+            Some(programs)
+        })
+        .as_ref()
+}
+
+/// Whether `HAYT_NOFENCE` is active for any program (`hayt_shader::emit::Options::own_reads`).
+pub(crate) fn nofence() -> bool {
+    nofence_programs().is_some()
+}
+
+/// Whether `HAYT_NOFENCE` selects the shader with 16-hex BLAKE3 prefix `hash16`.
+pub(crate) fn nofence_for_hash(hash16: &str) -> bool {
+    nofence_programs().is_some_and(|(all, list)| *all || list.iter().any(|h| h.eq_ignore_ascii_case(hash16)))
+}
+
+/// Parses `HAYT_METAL_BOUNDS` for full-stage (`"1"`) Direct-AIR bounds checks.
+fn parse_air_bounds_all(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1"))
+}
+
+/// Parses `HAYT_METAL_BOUNDS` for graphics-only (`"graphics"` or
+/// `"nobounds_compute"`) Direct-AIR bounds checks.
+pub(crate) fn parse_air_bounds_graphics_only(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("graphics") || v.eq_ignore_ascii_case("nobounds_compute")
+    })
+}
+
+/// Whether Direct-AIR emits explicit per-access heap buffer bounds checks on
+/// all stages (`HAYT_METAL_BOUNDS=1`).
 pub(crate) fn air_bounds_check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_air_bounds_all(std::env::var("HAYT_METAL_BOUNDS").ok().as_deref()))
+}
+
+/// Whether Direct-AIR keeps explicit per-access heap buffer bounds checks on
+/// graphics stages (and selective shaders via `HAYT_AIR_BOUNDS_FOR`) while
+/// omitting them on regular compute shaders (`HAYT_METAL_BOUNDS=graphics` or
+/// `HAYT_METAL_BOUNDS=nobounds_compute`).
+pub(crate) fn air_bounds_graphics_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
-            std::env::var("HAYT_METAL_BOUNDS").ok().as_deref(),
-            Some("1" | "graphics" | "nobounds_compute")
-        )
+        let raw = std::env::var("HAYT_METAL_BOUNDS").ok();
+        let on = parse_air_bounds_graphics_only(raw.as_deref());
+        if on {
+            tracing::info!(
+                mode = raw.as_deref().unwrap_or("").trim(),
+                "HAYT_METAL_BOUNDS: Direct-AIR bounds checks kept on graphics stages and selective shaders, disabled on regular compute shaders"
+            );
+        }
+        on
+    })
+}
+
+/// `HAYT_METAL_RECT_VERTEX=1` (off by default): eligible input-layout-free
+/// rectangle-list vertex shaders complete each rectangle directly into six
+/// triangle vertices instead of running geometry/mesh emulation.
+/// Adapted from earlier GPL-3.0-or-later compatibility-layer projects (see `NOTICE`).
+pub(crate) fn rect_vertex() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HAYT_METAL_RECT_VERTEX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HAYT_METAL_RECT_VERTEX=1: rectangle lists are completed by their vertex programs and drawn as triangles"
+            );
+        }
+        on
     })
 }
 
@@ -1379,6 +1493,31 @@ pub(crate) fn metal_rt_check() -> bool {
 /// [`metal_rt_decode`]'s rule: on unless the variable is `0`.
 fn metal_rt_decode_setting(asked: Option<&str>) -> bool {
     asked.is_none_or(|v| v.trim() != "0")
+}
+
+/// mac, `HAYT_MTL4_RT_LANE` (`0` or unset: off; `1`: builds beside the list; `2`: wide mode with
+/// decode/position passes and companion dispatches beside the list): Metal 4 command path async RT
+/// structure lane.
+pub(crate) fn metal_rt_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = metal_rt()
+            && std::env::var("HAYT_MTL4_RT_LANE")
+                .is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        if on {
+            tracing::info!("HAYT_MTL4_RT_LANE: ray tracing structures are marked to build beside the drawing");
+        }
+        on
+    })
+}
+
+/// Whether `HAYT_MTL4_RT_LANE` is in wide mode (`2`).
+pub(crate) fn metal_rt_lane_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        metal_rt_lane()
+            && std::env::var("HAYT_MTL4_RT_LANE").is_ok_and(|v| v.trim() == "2")
+    })
 }
 
 /// Whether a vector buffer load through a descriptor a program builds
@@ -3307,5 +3446,52 @@ mod metal_rt_tests {
         for off in [Some("0"), Some("off"), Some("24da8a76ee9d2bda")] {
             assert!(!super::air_bounds_built_in(off));
         }
+    }
+
+    #[test]
+    fn air_bounds_mode_splits_all_stages_from_graphics_only() {
+        for (raw, all, gfx_only) in [
+            (None, false, false),
+            (Some(""), false, false),
+            (Some("0"), false, false),
+            (Some("1"), true, false),
+            (Some(" 1 "), true, false),
+            (Some("graphics"), false, true),
+            (Some("nobounds_compute"), false, true),
+            (Some(" NOBOUNDS_COMPUTE "), false, true),
+            (Some("Graphics"), false, true),
+        ] {
+            assert_eq!(super::parse_air_bounds_all(raw), all, "all for {raw:?}");
+            assert_eq!(
+                super::parse_air_bounds_graphics_only(raw),
+                gfx_only,
+                "graphics_only for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nofence_parses_off_default_list_all_and_custom_hashes() {
+        assert!(super::parse_nofence(None).is_none());
+        assert!(super::parse_nofence(Some("")).is_none());
+        assert!(super::parse_nofence(Some("0")).is_none());
+
+        let (all, list) = super::parse_nofence(Some("1")).expect("1 enables built-in list");
+        assert!(!all);
+        assert_eq!(list.len(), 32);
+        assert!(list.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert!(list.contains(&"8bbcbda6008eaa37".to_owned()));
+
+        let (all, list) = super::parse_nofence(Some(" ALL ")).expect("all enables every compute shader");
+        assert!(all);
+        assert!(list.is_empty());
+
+        let (all, list) = super::parse_nofence(Some("8BBCBDA6008EAA37, 0184869d6e47e5fa"))
+            .expect("custom hash list");
+        assert!(!all);
+        assert_eq!(list, vec!["8bbcbda6008eaa37", "0184869d6e47e5fa"]);
+
+        assert!(super::parse_nofence(Some("not-a-hash")).is_none());
+        assert!(super::parse_nofence(Some("1234")).is_none());
     }
 }

@@ -603,15 +603,45 @@ mod bink {
 
         if should_jump && is_readable(bink as *const c_void, 0x18) {
             let ptr = bink as *const u32;
-            // SAFETY: verified readable for 0x18 bytes (+0x08 frames, +0x10 last_frame).
-            let (frames, last_frame) =
-                unsafe { (ptr.add(2).read_unaligned(), ptr.add(4).read_unaligned()) };
+            // SAFETY: verified readable for 0x18 bytes (+0x08 frames, +0x0C frame_num, +0x10 last_frame).
+            let (frames, frame_before, last_before) = unsafe {
+                (
+                    ptr.add(2).read_unaligned(),
+                    ptr.add(3).read_unaligned(),
+                    ptr.add(4).read_unaligned(),
+                )
+            };
             let goto = ORIG_GOTO.load(Ordering::Acquire);
-            if frames > 1 && last_frame < frames && goto != 0 {
+            if frames > 1 && last_before < frames && goto != 0 {
                 // SAFETY: original `BinkGoto(HBINK, U32 frame, S32 flags)`.
                 let func: extern "system" fn(usize, u32, i32) =
                     unsafe { std::mem::transmute(goto) };
                 func(bink, frames, BINKGOTOQUICK);
+            }
+            // SAFETY: verified readable for 0x18 bytes (+0x0C frame_num, +0x10 last_frame).
+            let (frame_after, last_after) =
+                unsafe { (ptr.add(3).read_unaligned(), ptr.add(4).read_unaligned()) };
+            static JUMP_LOGS: AtomicU64 = AtomicU64::new(0);
+            if JUMP_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    frames,
+                    frame_before,
+                    last_before,
+                    frame_after,
+                    last_after,
+                    goto_present = goto != 0,
+                    "Bink fast-finish jump (HAYT_SKIP_MOVIES)"
+                );
+            } else {
+                tracing::debug!(
+                    frames,
+                    frame_before,
+                    last_before,
+                    frame_after,
+                    last_after,
+                    goto_present = goto != 0,
+                    "Bink fast-finish jump (HAYT_SKIP_MOVIES)"
+                );
             }
         }
 

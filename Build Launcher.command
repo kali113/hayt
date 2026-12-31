@@ -15,7 +15,7 @@ else
     SWIFTC=(swiftc)
 fi
 err_log="$work/swiftc.err"
-if ! "${SWIFTC[@]}" -target arm64-apple-macosx15.0 -O "$src"/{RunConfig,Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,Displays,LauncherChrome,App,CommunityModel,Community,BenchmarkReport}.swift -o "$work/Hayt" 2>"$err_log"; then
+if ! "${SWIFTC[@]}" -target arm64-apple-macosx15.0 -O "$src"/{RunConfig,Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,Displays,LauncherChrome,App,CommunityModel,Community,BenchmarkReport,TroubleshootModel,Troubleshoot}.swift -o "$work/Hayt" 2>"$err_log"; then
     if grep -q 'SwiftUIMacros' "$err_log" && [[ ! -d /Applications/Xcode.app/Contents/Developer ]]; then
         echo "Building Hayt.app from source on macOS 27 requires full Xcode.app (Apple's Command Line Tools omit the SwiftUIMacros plugin)." >&2
         echo "Install Xcode from the App Store, download a prebuilt Hayt.app release, or launch directly with: ./target/release/hayt run" >&2

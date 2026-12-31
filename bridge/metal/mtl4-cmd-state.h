@@ -334,6 +334,23 @@ static void mtl4_comp_mark(u64 serial)
     }
 }
 
+static void mtl4_comp_advance_to(u64 serial)
+{
+    os_unfair_lock_lock(&mtl4_comp_lock);
+    u64 head = atomic_load_explicit(&mtl4_comp_head, memory_order_relaxed);
+    if (serial > head) {
+        memset(mtl4_comp_done, 0, sizeof(mtl4_comp_done));
+        head = serial;
+        atomic_store_explicit(&mtl4_comp_head, head, memory_order_release);
+    }
+    os_unfair_lock_unlock(&mtl4_comp_lock);
+
+    if (completion_word && head > 0) {
+        u64 seen = atomic_load_explicit(completion_word, memory_order_relaxed);
+        while (seen < head && !atomic_compare_exchange_weak(completion_word, &seen, head)) {}
+    }
+}
+
 static u64 mtl4_safe_done_serial(void)
 {
     u64 ev_val = event ? event.signaledValue : 0ull;
@@ -371,6 +388,7 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
 }
 
 static void (*mtl4_detach_disp_residency_fn)(void) = NULL;
+static void (*mtl4_refresh_pres_ring_fn)(void) = NULL;
 static _Atomic int mtl4_residency_released = 0;
 
 static void mtl4_release_residency_on_halt(void)
@@ -424,25 +442,6 @@ static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVA
         (void)fb; (void)alloc; (void)cb;
     }];
     hg_hand(q, cb, opts);
-}
-
-static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
-{
-    if (!cb || !mtl4_fence) return;
-    if (!mtl4_rfence_armed && !mtl4_need_queue_bar && !atomic_load(&mtl4_post_fault_bar)) return;
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    if (!ce) return;
-    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
-    [ce waitForFence:mtl4_fence beforeEncoderStages:ce_all];
-    if (mtl4_rfence_armed && mtl4_rfence) [ce waitForFence:mtl4_rfence beforeEncoderStages:ce_all];
-    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
-        [ce barrierAfterQueueStages:MTLStageAll beforeStages:ce_all
-                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-        mtl4_need_queue_bar = 0;
-    }
-    [ce updateFence:mtl4_fence afterEncoderStages:ce_all];
-    [ce endEncoding];
-    mtl4_rfence_armed = 0;
 }
 
 static __strong id<MTLCaptureScope> mtl4_capture_scope;
@@ -560,9 +559,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     return 0;
 }
 
-static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+static int mtl4_wait_sem_for(dispatch_semaphore_t sem, const char *where, int limit_s)
 {
-    int limit_s = mtl4_wait_secs();
+    if (atomic_load(&mtl4_gpu_halted)) return 0;
     int waited = 0;
     while (waited < limit_s) {
         if (atomic_load(&mtl4_gpu_halted)) return 0;
@@ -572,11 +571,23 @@ static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
         waited += slice;
     }
     if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
-        fprintf(stderr, "hayt_metal: mtl4 semaphore timeout (%ds) in %s; halting submissions\n",
-                limit_s, where ?: "?");
+        if (error_word) atomic_fetch_add(error_word, 1);
+        say_memory("a Metal 4 semaphore timeout");
+        u64 last_s = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+        u64 ev_val = event ? event.signaledValue : 0ull;
+        u64 xev_val = mtl4_xev ? mtl4_xev.signaledValue : 0ull;
+        fprintf(stderr,
+                "hayt_metal: mtl4 semaphore timeout (%ds) in %s (last_serial=%llu ev=%llu xev=%llu); halting submissions\n",
+                limit_s, where ?: "?", last_s, ev_val, xev_val);
+        if (mtl4_gpu_trail_on()) mtl4_log_trail(where ?: "wait_sem", last_s);
     }
     mtl4_wake_all_waiters();
     return 0;
+}
+
+static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+{
+    return mtl4_wait_sem_for(sem, where, mtl4_wait_secs());
 }
 
 // --- TLAB bump allocator (replaces Metal 3 setBytes) ---
@@ -674,7 +685,26 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
             return 0;
         }
         u64 t0 = now_ns();
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        u64 deadline_ns = t0 + a->timeout_ms * 1000000ull;
+        for (;;) {
+            if (atomic_load(&mtl4_gpu_halted)) {
+                a->done = last_serial;
+                return 0;
+            }
+            u64 cur_ev = event ? event.signaledValue : a->serial;
+            if (cur_ev >= a->serial) break;
+            u64 now = now_ns();
+            if (now >= deadline_ns && a->timeout_ms > 0) break;
+            u64 rem_ms = (now < deadline_ns) ? ((deadline_ns - now + 999999ull) / 1000000ull) : 0;
+            u64 slice_ms = rem_ms > 2000ull ? 2000ull : rem_ms;
+            [event waitUntilSignaledValue:a->serial timeoutMS:slice_ms];
+            if (event && event.signaledValue < a->serial) {
+                if (@available(macOS 26.0, *)) {
+                    mtl4_check_silent_stall(a->serial);
+                }
+            }
+            if (a->timeout_ms == 0 || (event && event.signaledValue >= a->serial)) break;
+        }
         static int early = -1;
         if (early < 0) {
             const char *e = getenv("HAYT_METAL_COMPLETION_EARLY");
@@ -687,7 +717,7 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
-        a->done = event.signaledValue;
+        a->done = event ? event.signaledValue : 0ull;
     }
     return 0;
 }

@@ -39,6 +39,9 @@ static void draw_runs_note(const u64 *w, u64 words)
     since = now;
 }
 #include "mtl4-cmd-state.h"
+#if HAYT_HAVE_MTL4
+#include "rt-lane.h"
+#endif
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"
@@ -803,6 +806,12 @@ static NTSTATUS submit(void *p)
             case K_DISCARD:
                 if (len != 4) { ok = 0; break; }
                 break;
+            case K_RT_LANE:
+                if (len != 2 || (o[0] & 0xffffffffull) > a->words - at - len) { ok = 0; break; }
+                break;
+            case K_RT_JOIN:
+                if (len != 1) { ok = 0; break; }
+                break;
             case K_SPATIAL_UPSCALE: {
                 if (len != 11) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
@@ -1144,14 +1153,15 @@ static NTSTATUS submit(void *p)
                             id<MTLTexture> snap_d = nil;
                             id<MTLTexture> snap_m = nil;
                             if (use_rs_snap) {
-                                int turn = rs_turn = !rs_turn;
+                                int turn = rs_turn = (rs_turn + 1) % 4;
+                                int mturn = rs_motion_turn = (rs_motion_turn + 1) % 3;
                                 rs_depth_no[turn] = ++rs_depth_count;
                                 snap_d = mfx_ensure_private_tex(
                                     &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],
                                     sw, sh, MTLPixelFormatR32Float,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                                 snap_m = mfx_ensure_private_tex(
-                                    &rs_motion, &rs_motion_w, &rs_motion_h, &rs_motion_fmt, &rs_motion_usage,
+                                    &rs_motion[mturn], &rs_motion_w[mturn], &rs_motion_h[mturn], &rs_motion_fmt[mturn], &rs_motion_usage[mturn],
                                     sw, sh, MTLPixelFormatRG16Float,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                             } else {
@@ -1549,7 +1559,7 @@ static NTSTATUS submit(void *p)
                                         .records = (uint32_t)c[4],
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
-                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
+                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
                                         ._pad = 0,
                                     };
                                     clamped_at[k] = out_off;

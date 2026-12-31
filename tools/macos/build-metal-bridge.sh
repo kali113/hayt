@@ -53,6 +53,10 @@ set -- -mmacosx-version-min=15.0
 redstone_obj="$tmp_dir/redstone-arm64.o"
 /usr/bin/clang++ -arch arm64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=15.0 \
     -I"$bridge" -x objective-c++ -c "$bridge/redstone-glue.h" -o "$redstone_obj"
+engine_dylib="$tmp_dir/redstone-engine.dylib"
+sh "$root/bridge/redstone/engine.sh" "$engine_dylib"
+worker_bin="$tmp_dir/redstone-ane-worker"
+sh "$root/bridge/redstone/engine.sh" --worker "$worker_bin"
 set -- "$@" -x none "$redstone_obj" -lc++
 if [ "${HAYT_BUILD_FSR4:-0}" = 1 ]; then
     fsr_src="$root/bridge/fsr4"
@@ -85,7 +89,7 @@ PROBE
     -iquote "$bridge" \
     -Wall -Wno-unused-function -dynamiclib -Wl,-no_deduplicate -install_name @rpath/hayt_metal.so -o "$so_tmp" \
     -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -I"$root" -x objective-c "$bridge/bridge.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreText
+    -I"$root" -x objective-c "$bridge/bridge.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreText -framework IOSurface
 has_local_sign_id() {
     [ -n "$1" ] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$1\""
 }
@@ -112,18 +116,28 @@ if [ -z "$sign_id" ] && [ -f "$out/mast-bridges/hayt-metal/libhayt_metal_mast.dy
 fi
 if [ -n "$sign_id" ] && [ "$sign_id" != "-" ]; then
     codesign --force --options runtime --timestamp=none --sign "$sign_id" "$so_tmp"
+    codesign --force --options runtime --timestamp=none --sign "$sign_id" "$engine_dylib"
+    codesign --force --options runtime --timestamp=none --sign "$sign_id" "$worker_bin"
 else
     codesign -s - -f "$so_tmp" 2>/dev/null
+    codesign -s - -f "$engine_dylib" 2>/dev/null
+    codesign -s - -f "$worker_bin" 2>/dev/null
 fi
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
 nm -gU "$so_tmp" | grep -q _mbi_bridge_entry || { echo "$so: no mbi_bridge_entry" >&2; exit 1; }
 mv -f "$so_tmp" "$so"
 cp -f "$so" "$dylib"
+cp -f "$engine_dylib" "$out/aarch64-unix/redstone-engine.dylib"
+cp -f "$engine_dylib" "$out/arm64-unix/redstone-engine.dylib"
+cp -f "$worker_bin" "$out/aarch64-unix/redstone-ane-worker"
+cp -f "$worker_bin" "$out/arm64-unix/redstone-ane-worker"
 
 mast_plug="$out/mast-bridges/hayt-metal"
 mkdir -p "$mast_plug"
 cp -f "$so" "$mast_plug/libhayt_metal_mast.dylib"
-chmod 755 "$mast_plug/libhayt_metal_mast.dylib"
+cp -f "$engine_dylib" "$mast_plug/redstone-engine.dylib"
+cp -f "$worker_bin" "$mast_plug/redstone-ane-worker"
+chmod 755 "$mast_plug/libhayt_metal_mast.dylib" "$mast_plug/redstone-engine.dylib" "$mast_plug/redstone-ane-worker"
 cat > "$mast_plug/bridge.conf" <<'EOF'
 library libhayt_metal_mast.dylib
 dll hayt_metal_mast.dll

@@ -235,6 +235,40 @@ fn a_hand_over_nothing_reads_goes() {
     }
 }
 
+#[test]
+fn coalescing_keeps_guest_lds_and_barrier_ordering() {
+    use super::super::Rmw;
+
+    for size in SIZES {
+        for intervening_lds in [false, true] {
+            let mut k = Kit::new(size);
+            k.m.meet_together = true;
+            let limit = k.field(0);
+            let below = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+            let above = k.m.cmp(k.b, pred::IUGE, k.flat, limit);
+            let one = k.votes(below, true);
+            let mut atomic = None;
+            if intervening_lds {
+                let i32t = k.m.int(32);
+                let array = k.m.array(size.iter().product(), i32t);
+                let shared = k.m.global("guest_lds", array, 3);
+                let ptr = k.m.element(k.b, shared, k.flat);
+                k.m.store(k.b, ptr, k.flat);
+                k.barrier();
+                atomic = Some(k.m.atomic(k.b, Rmw::Add, ptr, limit));
+            }
+            let two = k.votes(above, true);
+            k.write(0, one);
+            k.write(1, two);
+            if let Some(value) = atomic {
+                k.write(2, value);
+            }
+            let (barriers, ..) = k.clean(DEAD | MEET);
+            assert_eq!(barriers, if intervening_lds { [5, 3] } else { [4, 1] });
+        }
+    }
+}
+
 /// A skip round code in which some lanes store: each lane goes round it by itself, unless the group meets there.
 #[test]
 fn a_lane_goes_round_code_by_itself_where_nothing_in_it_meets() {

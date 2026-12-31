@@ -169,6 +169,7 @@ static _Atomic u64 bar_auto;
 // Indirect compute dispatches run from the title's own arguments (HAYT_METAL_DIRECT_INDIRECT_COMPUTE), those run from
 // clamped copies, the clamp dispatches made for them, and the encoders ended for a direct one (`=2`).
 static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits, ind_switch_splits;
+static _Atomic u64 ind_zero_seen, ind_nonzero_seen, ind_zero_skipped;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // Of the pairs with only barriers between: same targets / same targets and no clear.
@@ -256,6 +257,10 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 static _Atomic long long placed_heaps, placed_heap_bytes;
 static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
+static _Atomic u64 rt_index_batches_n, rt_index_jobs_batched;
+static _Atomic u64 rt_index_packed_batches_n, rt_index_packed_jobs_batched, rt_index_pass0_scalar_n;
+static _Atomic int rl_due;
+static _Atomic u64 rl_n[4]; // encoders beside, marked parts, waits, empty spacers
 static void say_memory(const char *when)
 {
     int nt = 0, nr = 0, nb = 0;
@@ -290,6 +295,30 @@ static void say_memory(const char *when)
             fprintf(stderr, "hayt_metal: rt sanitize (total): plain16_oob=%u plain32_oob=%u bad_quant=%u packed_oob=%u bad_float3=%u bad_tri_inf_huge=%u\n",
                     rd[0], rd[1], rd[2], rd[3], rd[4], rd[5]);
         }
+    }
+    u64 rib = atomic_load(&rt_index_batches_n);
+    u64 rip_scalar = atomic_load(&rt_index_pass0_scalar_n);
+    if (rib || rip_scalar) {
+        u64 rij = atomic_load(&rt_index_jobs_batched);
+        u64 ripb = atomic_load(&rt_index_packed_batches_n);
+        u64 ripj = atomic_load(&rt_index_packed_jobs_batched);
+        fprintf(stderr,
+                "hayt_metal: rt index batch (total): batches=%llu jobs=%llu saved_dispatches=%llu "
+                "(packed: batches=%llu jobs=%llu, pass0_scalar=%llu)\n",
+                (unsigned long long)rib, (unsigned long long)rij,
+                (unsigned long long)(rij - rib),
+                (unsigned long long)ripb, (unsigned long long)ripj,
+                (unsigned long long)rip_scalar);
+    }
+    u64 rl_enc = atomic_load(&rl_n[0]);
+    u64 rl_parts = atomic_load(&rl_n[1]);
+    u64 rl_waits = atomic_load(&rl_n[2]);
+    u64 rl_empty_n = atomic_load(&rl_n[3]);
+    if (rl_enc || rl_parts || rl_waits || rl_empty_n) {
+        fprintf(stderr,
+                "hayt_metal: rt lane (total): encoders=%llu parts=%llu waits=%llu empty=%llu\n",
+                (unsigned long long)rl_enc, (unsigned long long)rl_parts,
+                (unsigned long long)rl_waits, (unsigned long long)rl_empty_n);
     }
 }
 

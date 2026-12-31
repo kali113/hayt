@@ -32,12 +32,19 @@ int main(int argc, char **argv) {
         if (!expect_on) {
             assert(visual_shot_enabled() == 0);
             assert(visual_shot_next_path() == nil);
+            assert(visual_shot_trigger_hotkey() == 0);
             puts("visual-shot-roundtrip (off): PASS");
             return 0;
         }
         assert(visual_shot_enabled() == 1);
         NSString *path = visual_shot_next_path();
         assert(path != nil);
+
+        // Verify in-game hotkey writes a 6-frame burst trigger cleanly when armed.
+        assert(visual_shot_trigger_hotkey() == 1);
+        dispatch_sync(visual_shot_io_queue(), ^{});
+        NSString *hkPath = visual_shot_next_path();
+        assert(hkPath != nil && [hkPath hasSuffix:@"/snap-hk-01-b0.png"]);
 
         device = MTLCreateSystemDefaultDevice();
         if (!device) {

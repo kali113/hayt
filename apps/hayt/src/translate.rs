@@ -560,6 +560,19 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     if hayt_gpu::full_reflections::on() {
         key.update(b"full reflections");
     }
+    if std::env::var("HAYT_METAL_RECT_VERTEX").is_ok_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    }) {
+        key.update(b"rect-vertex-1");
+    }
+    if let Ok(v) = std::env::var("HAYT_NOFENCE") {
+        let t = v.trim();
+        if !t.is_empty() && t != "0" {
+            key.update(b"nofence=");
+            key.update(t.as_bytes());
+        }
+    }
     key.update(b"air-direct");
     Some(dir.join(format!("warm-v3-{}.done", key.finalize().to_hex())))
 }

@@ -37,7 +37,7 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
 @interface PresenterOrder : NSObject
 @property unsigned step;
 @property double hold;
-@property double when;
+@property double at;
 @end
 @implementation PresenterOrder
 - (void)waitForDrawable:(id)drawable { assert(drawable == self && self.step == 0); self.step = 1; }
@@ -47,11 +47,15 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
     self.step = 2;
 }
 - (void)signalDrawable:(id)drawable { assert(drawable == self && self.step == 2); self.step = 3; }
-- (void)present { assert(self.step == 3 && self.hold == 0 && self.when == 0); self.step = 4; }
-- (void)presentAtTime:(CFTimeInterval)when { assert(self.step == 3 && self.when > 0 && when == self.when); self.step = 4; }
+- (void)present { assert(self.step == 3 && self.hold == 0 && self.at == 0); self.step = 4; }
 - (void)presentAfterMinimumDuration:(double)duration
 {
-    assert(self.step == 3 && self.hold > 0 && duration == self.hold);
+    assert(self.step == 3 && self.hold > 0 && self.at == 0 && duration == self.hold);
+    self.step = 4;
+}
+- (void)presentAtTime:(double)t
+{
+    assert(self.step == 3 && self.at > 0 && fabs(t - self.at) < 1e-9);
     self.step = 4;
 }
 @end
@@ -61,8 +65,8 @@ static void test_order(void)
     for (unsigned paced = 0; paced < 3; paced++) {
         PresenterOrder *order = [PresenterOrder new];
         order.hold = paced == 1 ? 0.01 : 0;
-        order.when = paced == 2 ? 5 : 0;
-        fg_present_commit((id)order, [device newCommandBuffer], [MTL4CommitOptions new], (id)order, order.hold, order.when);
+        order.at = paced == 2 ? 5 : 0;
+        fg_present_commit_at((id)order, [device newCommandBuffer], [MTL4CommitOptions new], (id)order, order.hold, order.at);
         assert(order.step == 4);
     }
 }
@@ -71,15 +75,20 @@ static void test_order(void)
 @end
 static _Atomic unsigned drawable_calls;
 static _Atomic bool deny_drawable;
+static double drawable_sleep_until[4];
 static dispatch_semaphore_t drawable_blocked, drawable_unblock;
 @implementation PresenterTestLayer
 - (id<CAMetalDrawable>)nextDrawable
 {
-    atomic_fetch_add(&drawable_calls, 1);
+    unsigned call = atomic_fetch_add(&drawable_calls, 1);
     if (atomic_load(&deny_drawable)) {
         dispatch_semaphore_signal(drawable_blocked);
         assert(dispatch_semaphore_wait(drawable_unblock, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
         return nil;
+    }
+    if (call < 4) {
+        double until = drawable_sleep_until[call];
+        while (until > 0.0 && CACurrentMediaTime() < until) usleep(1000);
     }
     return [super nextDrawable];
 }
@@ -241,12 +250,12 @@ static void test_state(PresenterTestLayer *layer)
     screen.maximumRefreshInterval = 1.0 / 48;
     fg_present_update_surface(layer, host, NO);
     assert(!fg_present_surface.supported);
-    // A display of variable rate takes two made pictures all the same, with a third texture; an ordinary pair it does not take.
-    assert(fg_present_surface.thirds);
+    // A display of variable rate takes two made pictures all the same, in a row; an ordinary pair it does not take.
+    assert(fg_present_surface.vrr_supported);
     drop = NO;
     assert(!fg_present_acquire(layer, layer.pixelFormat, 0, YES, NO, &drop) && !drop);
-    HaytFGPresent *three = fg_present_acquire_for(layer, layer.pixelFormat, 0, YES, NO, YES, &drop);
-    assert(three && !drop && three->picture[FG_PRESENT_LATER] && three->residency.allocationCount == 3);
+    HaytFGPresent *three = fg_present_acquire_n(layer, layer.pixelFormat, 0, YES, 2, YES, NO, &drop, NULL);
+    assert(three && !drop && three->picture[fg_present_made_slot(1)] && three->residency.allocationCount == three->capacity);
     fg_present_producer_done(three);
     drain_slots();
     fg_present_stop(NO);
@@ -502,6 +511,138 @@ static void test_vrr_high_hz(void)
     puts("fg-presenter: VRR/high-Hz detection passed");
 }
 
+static void test_multi_frame_row(PresenterTestLayer *layer)
+{
+    // Reset state left behind by test_state's simulated permanent failure.
+    fg_present_stop(NO);
+    os_unfair_lock_lock(&fg_present_lock);
+    fg_present_failed = NO;
+    os_unfair_lock_unlock(&fg_present_lock);
+    atomic_store(&deny_drawable, false);
+    atomic_store(&drawable_calls, 0);
+    atomic_store(&fg_present_row_shown, 0);
+    atomic_store(&fg_present_row_dropped_late, 0);
+    layer.displaySyncEnabled = YES;
+    layer.allowsNextDrawableTimeout = YES;
+    layer.presentsWithTransaction = NO;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.drawableSize = CGSizeMake(320, 180);
+
+    // 1. VRR 48-120 Hz ProMotion surface: vrr_supported YES, supported NO, exact rates.
+    PresenterTestScreen *screen = [PresenterTestScreen new];
+    screen.minimumRefreshInterval = 1.0 / 120.0;
+    screen.maximumRefreshInterval = 1.0 / 48.0;
+    screen.deviceDescription = @{ @"NSScreenNumber": @1 };
+    PresenterTestWindow *window = [PresenterTestWindow new];
+    window.windowNumber = 1;
+    window.screen = screen;
+    window.visible = YES;
+    window.occlusionState = NSWindowOcclusionStateVisible;
+    NSWindow *host = (NSWindow *)window;
+    fg_present_invalidate_surface();
+    fg_present_update_surface(layer, host, NO);
+    assert(fg_present_surface.vrr_supported && !fg_present_surface.supported);
+    double least_s = 0.0, fine_s = 0.0;
+    fg_present_surface_rates(&least_s, &fine_s);
+    assert(fabs(least_s - 1.0 / 120.0) < 1e-9);
+    assert(fabs(fine_s - 1.0 / 240.0) < 1e-9);
+
+    // 2. Acquire 2x first -> allocationCount == 2; then 4x -> allocationCount == 4.
+    BOOL drop = NO;
+    double held_s = -1.0;
+    HaytFGPresent *job2 = fg_present_acquire_n(layer, layer.pixelFormat, 1, YES, 1, YES, NO, &drop, &held_s);
+    assert(job2 && !drop && held_s >= 0.0);
+    assert(job2->capacity == 2 && job2->residency.allocationCount == 2);
+    assert(job2->picture[0] && job2->picture[1] && !job2->picture[2] && !job2->picture[3]);
+    fg_present_stop(NO);
+    fg_present_producer_done(job2);
+    drain_slots();
+
+    fg_present_update_surface(layer, host, NO);
+    drop = NO;
+    held_s = -1.0;
+    HaytFGPresent *job4 = fg_present_acquire_n(layer, layer.pixelFormat, 1, YES, 3, YES, NO, &drop, &held_s);
+    assert(job4 && !drop && held_s >= 0.0);
+    assert(job4->capacity == 4 && job4->residency.allocationCount == 4);
+    for (unsigned i = 0; i < 4; i++) assert(job4->picture[i]);
+    fg_present_stop(NO);
+    fg_present_producer_done(job4);
+    drain_slots();
+    for (NSUInteger i = 0; i < FG_PRESENT_SLOTS; i++) assert(!fg_present_slots[i].residency);
+
+    // 3. fg_present_commit_at invokes presentAtTime: in exact order.
+    PresenterOrder *order = [PresenterOrder new];
+    order.at = CACurrentMediaTime() + 0.025;
+    fg_present_commit_at((id)order, [device newCommandBuffer], [MTL4CommitOptions new], (id)order, 0.0, order.at);
+    assert(order.step == 4);
+
+    // 4. Expired deadline on generated image 0 skips nextDrawable for image 0
+    //    while still presenting generated images 1, 2 and FG_PRESENT_REAL.
+    fg_present_update_surface(layer, host, NO);
+    drop = NO;
+    HaytFGPresent *row_job = fg_present_acquire_n(layer, layer.pixelFormat, 2, YES, 3, YES, NO, &drop, NULL);
+    assert(row_job && !drop && row_job->capacity == 4);
+    for (unsigned i = 0; i < 4; i++) {
+        dispatch_group_enter(row_job->users);
+        fg_present_composed(row_job, i, YES);
+    }
+    double now = CACurrentMediaTime();
+    double made_at[3] = { now + 0.008, now + 0.016, now + 0.024 };
+    double made_last[3] = { now - 1.0, now + 5.0, now + 5.0 }; // image 0 expired
+    FGPair pair = {};
+    pair.n = 3;
+    __block int made_shown_callbacks = 0;
+    dispatch_group_enter(row_job->users);
+    fg_present_row(row_job, 3, made_at, made_last, now + 0.032, 0.0, pair,
+                   ^{ made_shown_callbacks++; }, nil);
+    fg_present_producer_done(row_job);
+    drain_slots();
+    assert(!fg_present_failed);
+    assert(atomic_load(&fg_present_row_dropped_late) == 1);
+    assert(atomic_load(&fg_present_row_shown) == 2);
+    assert(made_shown_callbacks == 2);
+    assert(atomic_load(&drawable_calls) == 3); // images 1, 2 and real; image 0 skipped
+
+    // 5. Three consecutive post-nextDrawable deadline expirations on a 3-drawable
+    //    CAMetalLayer must release each skipped drawable immediately so FG_PRESENT_REAL
+    //    does not self-deadlock on the layer's 1.0 s nextDrawable timeout.
+    atomic_store(&fg_present_row_shown, 0);
+    atomic_store(&fg_present_row_dropped_late, 0);
+    atomic_store(&drawable_calls, 0);
+    drop = NO;
+    HaytFGPresent *late_job = fg_present_acquire_n(layer, layer.pixelFormat, 3, YES, 3, YES, NO, &drop, NULL);
+    assert(late_job && !drop && late_job->capacity == 4);
+    for (unsigned i = 0; i < 4; i++) {
+        dispatch_group_enter(late_job->users);
+        fg_present_composed(late_job, i, YES);
+    }
+    double now2 = CACurrentMediaTime();
+    double made_at2[3] = { now2 + 0.051, now2 + 0.101, now2 + 0.151 };
+    double made_last2[3] = { now2 + 0.050, now2 + 0.100, now2 + 0.150 };
+    drawable_sleep_until[0] = now2 + 0.055;
+    drawable_sleep_until[1] = now2 + 0.105;
+    drawable_sleep_until[2] = now2 + 0.155;
+    drawable_sleep_until[3] = 0.0;
+    FGPair pair2 = {};
+    pair2.n = 3;
+    u64 t0 = now_ns();
+    dispatch_group_enter(late_job->users);
+    fg_present_row(late_job, 3, made_at2, made_last2, now2 + 0.250, 0.0, pair2, nil, nil);
+    fg_present_producer_done(late_job);
+    drain_slots();
+    u64 elapsed_ns = now_ns() - t0;
+    for (unsigned i = 0; i < 4; i++) drawable_sleep_until[i] = 0.0;
+    assert(!fg_present_failed);
+    assert(atomic_load(&fg_present_row_dropped_late) == 3);
+    assert(atomic_load(&fg_present_row_shown) == 0);
+    assert(atomic_load(&drawable_calls) == 4);
+    assert(elapsed_ns < 700 * NSEC_PER_MSEC);
+
+    fg_present_stop(NO);
+    for (NSUInteger i = 0; i < FG_PRESENT_SLOTS; i++) assert(!fg_present_slots[i].residency);
+    puts("fg-presenter: multi-frame row (VRR rates, 2x/4x slots, presentAtTime order, late deadline skip, late-drawable release) PASS");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -525,6 +666,7 @@ int main(int argc, char **argv)
         else {
             test_vrr_high_hz();
             test_state(layer);
+            test_multi_frame_row(layer);
         }
     }
     return 0;

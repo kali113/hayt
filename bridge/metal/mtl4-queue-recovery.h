@@ -50,6 +50,36 @@ static _Atomic uint64_t mtl4_disp_recover_pending = 0;
 static _Atomic uint32_t mtl4_queue_gen = 1;
 static _Atomic uint32_t mtl4_disp_gen = 1;
 
+enum { MTL4_GEN_RING = 8 };
+#ifndef MTL4_SILENT_STALL_NS
+#define MTL4_SILENT_STALL_NS 8000000000ull
+#endif
+static _Atomic int mtl4_gen_inflight[MTL4_GEN_RING];
+static _Atomic u64 mtl4_busy_since_ns = 0;
+static _Atomic u64 mtl4_stall_probe_quiet_until_ns = 0;
+
+static inline void mtl4_advance_busy_ts(u64 ts)
+{
+    u64 cur = atomic_load_explicit(&mtl4_busy_since_ns, memory_order_relaxed);
+    while (cur < ts && !atomic_compare_exchange_weak_explicit(
+               &mtl4_busy_since_ns, &cur, ts, memory_order_release, memory_order_relaxed)) {}
+}
+
+static inline void mtl4_note_q4_commit(uint32_t qgen, u64 now)
+{
+    if (atomic_fetch_add_explicit(&mtl4_gen_inflight[qgen & (MTL4_GEN_RING - 1)], 1, memory_order_acq_rel) == 0) {
+        mtl4_advance_busy_ts(now);
+    }
+}
+
+static inline void mtl4_note_q4_done(uint32_t qgen, u64 now)
+{
+    atomic_fetch_sub_explicit(&mtl4_gen_inflight[qgen & (MTL4_GEN_RING - 1)], 1, memory_order_acq_rel);
+    if (qgen == atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire)) {
+        mtl4_advance_busy_ts(now);
+    }
+}
+
 static void mtl4_arm_recover(_Atomic uint64_t *slot, uint32_t gen, uint32_t sev)
 {
     uint64_t want = ((uint64_t)gen << 2) | (uint64_t)(sev & 3u);
@@ -324,11 +354,53 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     fg_present_stop(NO);
     residency_attach_m4_queue(new_q);
 
+    if (fatal) {
+        u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
+        u64 fgv = atomic_load_explicit(&mtl4_fg_val, memory_order_acquire);
+        u64 dv = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
+        if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+        if (mtl4_fg_ev && fgv > mtl4_fg_ev.signaledValue) mtl4_fg_ev.signaledValue = fgv;
+        mtl4_fg_done_val = 0;
+        if (mtl4_disp_ev && dv > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = dv;
+        mtl4_disp_done_val = 0;
+        drain_shared_wake_all();
+    }
     hg_empty(mtl4_queue);
     if (fatal) {
         if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
-        if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
+        u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
+        if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+        if (completion_word && last_serial > 0) {
+            u64 seen = atomic_load_explicit(completion_word, memory_order_relaxed);
+            while (seen < last_serial && !atomic_compare_exchange_weak(completion_word, &seen, last_serial)) {}
+        }
+        if (last_serial > 0) mtl4_comp_advance_to(last_serial);
         drain_shared_wake_all();
+        for (int i = 0; i < MTL4_CMD_RING; i++) {
+            if (mtl4_sem[i] && dispatch_semaphore_wait(mtl4_sem[i], DISPATCH_TIME_NOW) == 0) {
+                dispatch_semaphore_signal(mtl4_sem[i]);
+                continue;
+            }
+            id<MTL4CommandAllocator> na = [device newCommandAllocator];
+            id<MTL4CommandBuffer> nc = [device newCommandBuffer];
+            dispatch_semaphore_t ns = dispatch_semaphore_create(1);
+            if (na && nc && ns) {
+                if (mtl4_sem[i] && mtl4_retired_queues) {
+                    [mtl4_retired_queues addObject:mtl4_sem[i]];
+                }
+                mtl4_alloc[i] = na;
+                mtl4_cb[i] = nc;
+                mtl4_sem[i] = ns;
+            }
+            if (mtl4_tlab_buf[i]) {
+                if (mtl4_retired_queues) [mtl4_retired_queues addObject:mtl4_tlab_buf[i]];
+                mtl4_tlab_buf[i] = nil;
+                mtl4_tlab_ptr[i] = NULL;
+                mtl4_tlab_gpu[i] = 0;
+                mtl4_tlab_cap[i] = 0;
+            }
+        }
+        if (mtl4_refresh_pres_ring_fn) mtl4_refresh_pres_ring_fn();
     } else {
         // new_q is not mtl4_queue yet, and its work goes through the main queue's row.
         if (event && last_serial > 0) hg_give(HG_MAIN, (struct hg_step){ .kind = HG_WAIT, .queue = new_q, .event = event, .value = last_serial });
@@ -341,6 +413,9 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     }
     mtl4_queue = new_q;
     mtl4_capture_scope_bind(new_q);
+    uint32_t cur_gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+    atomic_store_explicit(&mtl4_gen_inflight[(cur_gen + 1u) & (MTL4_GEN_RING - 1)], 0, memory_order_release);
+    mtl4_advance_busy_ts(now_ns());
     uint32_t new_gen = atomic_fetch_add_explicit(&mtl4_queue_gen, 1, memory_order_acq_rel) + 1;
     mtl4_fence = nf;
     mtl4_rfence = nrf;
@@ -428,6 +503,52 @@ static void mtl4_check_queue_health_locked(void) API_AVAILABLE(macos(26.0))
             mtl4_replace_queue_locked("silent-ignore", done, 0, 0);
         }
     }
+}
+
+static void mtl4_check_silent_stall(u64 wait_serial) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_queue_recovery_on() || atomic_load(&mtl4_gpu_halted)) return;
+    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+    int inf = atomic_load_explicit(&mtl4_gen_inflight[gen & (MTL4_GEN_RING - 1)], memory_order_acquire);
+    if (inf <= 0) return;
+    u64 pub = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+    if (wait_serial > pub) return;
+    u64 busy = atomic_load_explicit(&mtl4_busy_since_ns, memory_order_acquire);
+    u64 now = now_ns();
+    if (!busy || now < busy || now - busy < MTL4_SILENT_STALL_NS) return;
+    if (now < atomic_load_explicit(&mtl4_stall_probe_quiet_until_ns, memory_order_acquire)) return;
+
+    if (pthread_mutex_trylock(&submit_lock) != 0) return;
+    if (!atomic_load(&mtl4_gpu_halted) && mtl4_queue && event && event.signaledValue < wait_serial) {
+        uint32_t gen2 = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+        int inf2 = atomic_load_explicit(&mtl4_gen_inflight[gen2 & (MTL4_GEN_RING - 1)], memory_order_acquire);
+        u64 busy2 = atomic_load_explicit(&mtl4_busy_since_ns, memory_order_acquire);
+        u64 now2 = now_ns();
+        u64 quiet = atomic_load_explicit(&mtl4_stall_probe_quiet_until_ns, memory_order_acquire);
+        if (inf2 > 0 && busy2 && now2 >= busy2 && now2 - busy2 >= MTL4_SILENT_STALL_NS && now2 >= quiet) {
+            u64 stalled_ms = (now2 - busy2) / 1000000ull;
+            atomic_store_explicit(&mtl4_stall_probe_quiet_until_ns, now2 + 10000000000ull, memory_order_release);
+            mtl4_log_trail("silent-stall", wait_serial);
+            struct mtl4_probe_diag pd = {0};
+            enum mtl4_probe_result pr = mtl4_probe_queue_locked((id<MTL4CommandQueue>)mtl4_queue, 8, &pd);
+            if (pr == MTL4_PROBE_RAN) {
+                fprintf(stderr,
+                        "hayt_metal: mtl4 silent stall probe ran cleanly (stalled_ms=%llu inflight=%d); keeping active queue\n",
+                        stalled_ms, inf2);
+                mtl4_advance_busy_ts(now_ns());
+            } else {
+                fprintf(stderr,
+                        "hayt_metal: mtl4 silent stall detected (stalled_ms=%llu inflight=%d wait_serial=%llu ev=%llu xev=%llu/%llu probe=%s); replacing command queue\n",
+                        stalled_ms, inf2, wait_serial,
+                        event ? (unsigned long long)event.signaledValue : 0ull,
+                        mtl4_xev ? (unsigned long long)mtl4_xev.signaledValue : 0ull,
+                        (unsigned long long)atomic_load_explicit(&mtl4_xval, memory_order_acquire),
+                        mtl4_probe_name(pr));
+                mtl4_replace_queue_locked("silent-stall", last_serial, 1, 0);
+            }
+        }
+    }
+    pthread_mutex_unlock(&submit_lock);
 }
 
 static void mtl4_check_disp_queue_health_locked(
