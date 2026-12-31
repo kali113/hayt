@@ -74,6 +74,9 @@ pub fn compile(
         "-arch",
         "arm64",
         "-O2",
+        // x86 code multiplies and adds in two steps, and the translator's tests compile
+        // without fusing them; the game has to match both.
+        "-ffp-contract=off",
         "-fPIC",
         "-Wno-unused-label",
         "-Wno-unused-variable",
