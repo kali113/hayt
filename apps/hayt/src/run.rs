@@ -941,6 +941,14 @@ pub fn run(
     // Opt-in double-precision far corners for the full-detail culling volume (`HAYT_CULL_AREA_FIX=1`).
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::cull_area::install(image.base(), image.info().size_of_image as usize) };
+    // `HAYT_FAST_LOAD` and `HAYT_LOAD_AHEAD`: shorter loads.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    if unsafe { crate::fast_load::install(image.base(), image.info().size_of_image as usize) }
+        && let Ok(dir) = cfg.cache_subdir("load-ahead")
+    {
+        hayt_hle::modules::load_ahead::set_up(dir.join("last-load.bin"), crate::fast_load::in_world);
+    }
     // Always-on fence sleep for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

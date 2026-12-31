@@ -413,6 +413,15 @@ Changed for Hayt on 31 December 2026:
 - crates/hayt-gpu/src/metal/texture/fit.rs and its use in texture.rs
   (HAYT_METAL_STAGING_FIT): texture staging memory of about the size used.
 
+Florida Driving Sim and PengVIn credit, changes of 31 December 2026 (GPL-3.0-or-later)
+-------------------------------------------------------------------------------------
+Adapted from Florida Driving Sim by RobinWithoutBatman and contributors, which
+names PengVIn (Panzanella/PengVIn) as the source of its version:
+- apps/hayt/src/fast_load.rs (HAYT_FAST_LOAD): more files under way at once and
+  loading screens drawn at 60 Hz.
+- crates/hayt-hle/src/modules/load_ahead.rs (HAYT_LOAD_AHEAD): the places the last
+  load read are read ahead at the next start.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

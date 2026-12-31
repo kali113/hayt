@@ -1167,6 +1167,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_WATER_FLOW", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FSR4_PREPARE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_READ_AHEAD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FAST_LOAD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CULL_AREA_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CAMERA_TURN", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SMALL_ATOMICS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1196,6 +1197,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PRO_LOOK_FOG", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_LOAD_AHEAD", category: SettingCategory::HardwarePolicy, default_value: "4", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_STAGING_FIT", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LEAN_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2362,6 +2364,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
     }
 
+    let load_ahead = match h.ram_gb {
+        0..=23 => "0",
+        24..=31 => "2",
+        _ => "4",
+    };
+    set(&mut entries, "HAYT_LOAD_AHEAD", load_ahead, ValueSource::HardwarePolicy("ram-load-ahead"));
+
     if h.ram_gb <= 18 {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-16gb"));
@@ -3359,6 +3368,7 @@ mod tests {
                             "HAYT_WATER_FLOW",
                             "HAYT_FSR4_PREPARE",
                             "HAYT_NO_READ_AHEAD",
+                            "HAYT_FAST_LOAD",
                             "HAYT_CULL_AREA_FIX",
                             "HAYT_METAL_SMALL_ATOMICS",
                             "HAYT_WAIT_EVENTS",
@@ -3386,6 +3396,14 @@ mod tests {
                             if ram_gb <= 24 { "30" } else { "60" }
                         );
                         assert_eq!(resolved.get("HAYT_METAL_STAGING_FIT"), if ram_gb <= 24 { "1" } else { "0" });
+                        assert_eq!(
+                            resolved.get("HAYT_LOAD_AHEAD"),
+                            match ram_gb {
+                                16 => "0",
+                                24 => "2",
+                                _ => "4",
+                            }
+                        );
                         assert_eq!(resolved.get("HAYT_SERIES_S_POOLS"), "fit");
                         // Invariant 14b: Direct textures default on for Apple 10+ <=24 GB
                         assert_eq!(

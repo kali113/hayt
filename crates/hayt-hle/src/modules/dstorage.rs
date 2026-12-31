@@ -153,6 +153,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         }
     };
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    super::load_ahead::opened(|path| {
+        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        open_to_read(path.as_ptr()).ok()
+    });
     let cache_id = if super::dscache::any_on() || super::dsstore::on() {
         super::dscache::FileId::from_file(&name, &file)
     } else {
@@ -327,6 +331,7 @@ struct File {
     anew: Mutex<Option<Arc<std::fs::File>>>,
     /// Whether there is one: until then nobody takes the lock.
     renewed: AtomicBool,
+    ahead: super::load_ahead::Seat,
 }
 
 impl File {
@@ -339,6 +344,7 @@ impl File {
             no_readers: AtomicBool::new(false),
             anew: Mutex::new(None),
             renewed: AtomicBool::new(false),
+            ahead: super::load_ahead::Seat::default(),
         }
     }
 
@@ -2145,6 +2151,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    super::load_ahead::reading(&file.ahead, &file.path, request.offset, out.len());
     let started = std::time::Instant::now();
     let result = match file.read_all(out, request.offset) {
         Err(hr) if hr != END_OF_FILE => read_again(file, out, request.offset, hr),
