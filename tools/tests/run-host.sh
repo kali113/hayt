@@ -160,6 +160,7 @@ for test_script in \
     tools/tests/dualsense-sticks.sh \
     tools/tests/wire-overlay-programs.sh \
     tools/tests/rgb9e5-pack.sh \
+    tools/tests/cpu-tier.sh \
     tools/tests/metal-occlusion.sh \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \
