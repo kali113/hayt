@@ -117,6 +117,10 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 - `libcrossarchitecture.so` → `target/wine-arm64/lib/wine/aarch64-unix/libcrossarchitecture.so`
 - `libcrossarchitecture.dll` → `target/wine-arm64/lib/wine/aarch64-windows/libcrossarchitecture.dll`
 
+### A start that hangs the GPU
+
+If the Metal bridge gives up on the GPU (`halting submissions` in the log) in the first five minutes of a run under ARM64 Wine, the picture stands still for good. `hayt run` then waits ten seconds, ends the title with `wineserver -k` and starts it again, at most twice (`apps/hayt-cli/src/boot_restart.rs`, all Apple families). The log of the hung start is kept as `last-session.hung-1.log` beside the new one. A title that still draws, or that only stands still, is never ended. Not done with Mast, for benchmark runs (`--benchmark`), or without a log (`--no-report`).
+
 ### Environment variables
 
 | Variable | Default / Effect |
