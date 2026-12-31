@@ -1840,7 +1840,9 @@ mod tests {
             let over = 4 * (super::OVER_THE_DEPTHS & 0xFFFF) as usize;
             assert!(at + 4 + over < len, "{hash}");
         }
-        let name = |word: u32| hayt_shader::gfx10::decode(&word.to_le_bytes()).expect("decodes")[0].name().unwrap_or("").to_owned();
+        // With the words it goes over behind it: a branch out of the program does not decode.
+        let over = vec![super::S_NOP; (super::OVER_THE_DEPTHS & 0xFFFF) as usize];
+        let name = |word: u32| names(&[&[word][..], &over].concat())[0].clone();
         assert_eq!([super::OVER_THE_DEPTHS, super::S_NOP].map(name), ["s_cbranch_scc1", "s_nop"]);
         assert!(super::code_edits(b"any other program").is_none());
     }
