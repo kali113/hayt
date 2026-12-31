@@ -22,6 +22,9 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLResidencySet> residency;
 static id<MTLFence> mtl4_fence, mtl4_rfence;
+// The encoder takes its fences from the ray lane; with no lane the fence is the one given.
+static int rl_adjacent;
+static id<MTLFence> rl_next(id<MTLFence> __strong *f, int w) { (void)w; return *f; }
 static int mtl4_rfence_armed, mtl4_need_queue_bar, mtl4_last_was_render;
 static _Atomic int mtl4_post_fault_bar;
 static BOOL fg_project_enabled = YES;
