@@ -301,3 +301,15 @@ fn direct_air_lowers_all_three_own_lane_walk_shaders() {
         );
     }
 }
+
+/// A walk taken whole is one `air.intersect` in direct AIR; one whose own
+/// code of a candidate stays is still a stepped query.
+#[test]
+fn whole_walks_take_the_intersector() {
+    for (words, whole) in [(RULED.to_vec(), false), (WALK.to_vec(), true), (ending(MISSED), true), (first_lanes(), false)] {
+        let sh = translated(&words, Options { ray_queries: true, ray_own_lanes: true, air_direct: true, ..Options::default() });
+        let air = emit::air::extract_hair_part(&sh.dxil).unwrap();
+        let has = |s: &[u8]| air.windows(s.len()).any(|w| w == s);
+        assert_eq!((has(b"air.intersect."), has(b"intersection_query")), (whole, !whole));
+    }
+}
