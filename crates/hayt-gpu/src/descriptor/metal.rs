@@ -2157,6 +2157,7 @@ impl MetalHeap {
         let mut stand_cache = [0u64; 3];
         let mut wrap_ring = SyncWrapRing::default();
         let mut cache_hit = ResolvedCachedView::default();
+        let mut shares = super::gpu_share::Tally::default();
         BATCH.with(|cell| {
             let mut batch = if reuse {
                 match cell.try_borrow_mut() {
@@ -2217,6 +2218,9 @@ impl MetalHeap {
                                 let expected = if tag == VIEW_TAG { key } else { 0 };
                                 if cur == expected {
                                     continue;
+                                }
+                                if timed {
+                                    shares.note(idx, self.gpu_share(idx, expected));
                                 }
                                 if expected == 0 {
                                     self.clear_in_stripe(&mut stripe, idx, drops);
@@ -2381,6 +2385,33 @@ impl MetalHeap {
             drop(t);
         });
         record_cache_stats(local_buf_hits, local_view_hits, local_view_misses);
+        if timed {
+            shares.end();
+        }
+    }
+
+    /// Diagnostics ([`make_kinds_on`]): whether a compute pass could write
+    /// slot `index`, about to be made from record `key` (0: cleared). Under
+    /// the slot's stripe lock.
+    #[cold]
+    #[inline(never)]
+    fn gpu_share(&self, index: u32, key: u64) -> super::gpu_share::Share {
+        let (i, generation) = (key as u32, (key >> 32) as u32);
+        let plain = !self.sampler
+            && match super::inline::kind(generation) {
+                super::inline::CONSTANT => true,
+                super::inline::PLACED => {
+                    super::inline::placed_buffer_meta(i, generation).is_some_and(|(_, meta)| !meta.is_typed)
+                }
+                _ => false,
+            };
+        let set = |bits: &[AtomicU64]| bits[index as usize >> 6].load(Ordering::Acquire) >> (index & 63) & 1 != 0;
+        super::gpu_share::share(
+            key == 0,
+            plain,
+            set(&self.special_bits),
+            set(&self.late_bits) || set(&self.deferred_forget_bits),
+        )
     }
 
     #[inline]
@@ -5085,6 +5116,7 @@ pub(crate) fn make_kinds_log(frames: f64) {
         p[10]
     );
     let c: Vec<f64> = SYNC_CALLS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    super::gpu_share::log(frames);
     tracing::info!("metal sync_changed a frame: {:.0} calls of one slot, {:.0} of more, {:.0} slots", c[0], c[1], c[2]);
     let r: Vec<u64> = RECUR_N.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
     let records = RECUR.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
