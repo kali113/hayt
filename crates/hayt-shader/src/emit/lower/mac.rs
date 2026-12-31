@@ -321,11 +321,11 @@ pub(crate) struct Mac {
     /// `HAYT_METAL_BOUNDS` is enabled; `false` matches `HAYT_METAL_BOUNDS=0` on Apple 9/10.
     pub air_bounds_check: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
-    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
+    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 8+).
     pub native_atomics: bool,
     /// Use TBDR raster order group 0 with per-texture fences for pixel-local
     /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
-    /// and `native_atomics` is off (Apple 7/8).
+    /// and `native_atomics` is off (Apple 7).
     pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.

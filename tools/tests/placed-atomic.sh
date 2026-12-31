@@ -62,7 +62,7 @@ int main(void)
             assert(a.ok);
             int allow = 0;
             if (@available(macOS 14.0, *))
-                allow = requested && samples == 1 && (i < 2 || (i < 4 && family >= 1009));
+                allow = requested && samples == 1 && (i < 2 || (i == 2 && family >= 1008) || (i == 3 && family >= 1009));
             assert(seen == (base | (allow ? atomic : 0)));
         }
     }

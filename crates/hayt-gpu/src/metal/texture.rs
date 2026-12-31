@@ -2578,7 +2578,7 @@ fn backing_format(desc: &ResourceDesc, raw: u64) -> u64 {
 /// Returns `MTLTextureUsageShaderAtomic` (`0x20`) when `usage` includes shader
 /// writes (`0x2`), `samples == 1`, and the texture's native (pre-aliasing)
 /// Metal pixel format supports texture atomics (`R32Uint`/`R32Sint`, plus
-/// `RG32Uint`/`RG32Sint` which the bridge guards by Apple 9+).
+/// `RG32Uint`, which the bridge guards by Apple 8+, and `RG32Sint`, by Apple 9+).
 ///
 /// Inspects `raw_format` rather than the `RGB9E5_FLOAT -> R32_UINT` backing
 /// format so `RGB9E5_FLOAT` textures (which require `RGB9E5Float` pixel-format
