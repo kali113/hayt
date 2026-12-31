@@ -1,7 +1,7 @@
 #!/bin/sh
 # Everything that needs a real Mac, in one run. It never starts the game.
-# All at once: the tests of the branches that have not run on a real chip, and the game translated and compiled from
-# nothing. The tests mostly use one core each, so the compile fills the rest. A branch that fails is run again alone.
+# All at once, with more work queued than there are cores: the game translated and compiled from nothing, and the tests
+# of the branches that have not run on a real chip. Tests that measure time, and any that failed, run one at a time after.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
 set -u
@@ -75,26 +75,14 @@ say "$(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741
 caffeinate -i -w $$ &
 
 branches="ab/everything ab/everything-risky ab/heap-compact ab/path-tracing"
-# The toolchain is installed first, so that two builds never install it at once.
+# Toolchain and downloads first, one at a time, so that no build waits for another's.
 cargo --version > /dev/null
+cargo fetch -q
 # shellcheck disable=SC2086
 part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepare $branches
 
-# Everything at once. Each cargo build may use half the cores; the game's compile takes all the memory allows.
-CARGO_BUILD_JOBS=$(($(sysctl -n hw.ncpu) / 2))
-[ "$CARGO_BUILD_JOBS" -ge 2 ] || CARGO_BUILD_JOBS=2
-export CARGO_BUILD_JOBS
-pids=
-for branch in $branches; do
-    part "${branch#ab/}" "Mac tests of $branch" bash tools/macos/mac-batch-host-tests.sh "$branch" &
-    pids="$pids $!:$branch"
-done
-part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
-    sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
-contact=$!
 if [ -n "$exe" ]; then
     (
-        unset CARGO_BUILD_JOBS
         # Without the release profile's whole-program step, which runs on one core: this build only compiles the game.
         part build-native "build native" env CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             cargo build --release -p hayt-native || exit 1
@@ -107,11 +95,18 @@ if [ -n "$exe" ]; then
     game=$!
 fi
 
-failed=
-for job in $pids; do
-    wait "${job%%:*}" || failed="$failed ${job#*:}"
+pids=
+for branch in $branches; do
+    part "${branch#ab/}" "tests of $branch, several at once" bash tools/macos/mac-batch-host-tests.sh side "$branch" &
+    pids="$pids $!"
 done
-wait $contact
+part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
+    sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
+pids="$pids $!"
+
+for pid in $pids; do
+    wait "$pid"
+done
 if [ -n "$exe" ]; then
     wait $game
     say "$(grep -E '^hayt-native: [0-9]+ s,' "$logs/compile.log" 2>/dev/null)"
@@ -119,11 +114,12 @@ else
     say ""
     say "=== game part skipped: no .exe given"
 fi
-unset CARGO_BUILD_JOBS
 
-# From here on, one thing at a time.
-for branch in $failed; do
-    part "${branch#ab/}-alone" "Mac tests of $branch, again alone" bash tools/macos/mac-batch-host-tests.sh "$branch"
+# From here on, one thing at a time: the Mac is meant to be quiet.
+echo ">>> now the tests that measure time, one at a time (low CPU is expected)"
+for branch in $branches; do
+    part "${branch#ab/}-alone" "tests of $branch that measure time or failed, one at a time" \
+        bash tools/macos/mac-batch-host-tests.sh alone "$branch"
 done
 
 say ""

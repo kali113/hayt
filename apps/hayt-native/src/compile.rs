@@ -1,5 +1,5 @@
-//! Compiles translated C files with clang: one job per core as far as memory
-//! allows, and each object is kept under a hash of everything that goes into it, so
+//! Compiles translated C files with clang: more jobs than cores while memory
+//! pressure is normal, and each object is kept under a hash of everything that goes into it, so
 //! a stopped or repeated run only compiles what changed.
 
 use std::path::{Path, PathBuf};
@@ -59,10 +59,14 @@ pub fn default_cache_dir() -> PathBuf {
     }
 }
 
-/// One job per core.
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// A third more jobs than cores, so that no core waits while a job reads or writes its files.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    cores() + cores() / 3
 }
 
 fn read_memory() -> Option<Memory> {
@@ -420,7 +424,7 @@ impl Build<'_> {
                 }
             });
         });
-        eprintln!("{}", lock(&queue).report(began.elapsed(), default_jobs()));
+        eprintln!("{}", lock(&queue).report(began.elapsed(), cores()));
         let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
         if !failures.is_empty() {
             // Every failed file is named, so that one run shows all there is to fix.
