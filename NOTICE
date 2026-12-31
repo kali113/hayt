@@ -201,9 +201,9 @@ Adapted code
   name mythical-larp and VIne-xmem as sources. The save's wait in
   milliseconds came to Tequila from larp-more-better, and runs the title's own
   functions here. All GPL-3.0-or-later.
-- crates/hayt-game/src/title_guards/ (tasks.rs, spawns.rs, jobs.rs): further
-  guards of the title's own crashes and hangs, adapted from Florida Driving Sim
-  by RobinWithoutBatman
+- crates/hayt-game/src/title_guards/ (tasks.rs, spawns.rs, jobs.rs,
+  collisions.rs): further guards of the title's own crashes and hangs, adapted
+  from Florida Driving Sim by RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which has them
   from PengVIn by Panzanella; all GPL-3.0-or-later, changed for Hayt.
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
