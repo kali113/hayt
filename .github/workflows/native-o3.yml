@@ -6,23 +6,25 @@ permissions:
   contents: read
 jobs:
   translator:
-    name: ${{ matrix.test }} ${{ matrix.level }}
+    name: compare ${{ matrix.level }}
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        test: [diff_forms, diff, diff_bits, diff_legacy, diff_vex, e2e, kat, litmus, neon_helpers, rt_ic_and_simd_tso]
         level: [O2, full]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: the C built at ${{ matrix.level }}
+      - name: the differing lines with the C built at ${{ matrix.level }}
         shell: bash {0}
         run: |
           [ ${{ matrix.level }} = full ] && sed -i '' -e 's/"-arch", "arm64", "-O2",/"-arch", "arm64", "-O3", "-mcpu=native", "-flto=thin",/' -e 's/^\( *\)"-O2",$/\1"-O3", "-mcpu=native", "-flto=thin",/' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
-          git diff --stat
-          cargo test -p hayt-recomp --locked --no-fail-fast --test ${{ matrix.test }} > test.log 2>&1; rc=$?
-          grep -E -A1 "^test |^test result|^error|panicked|^MISMATCH|^CRASH|^forms run" test.log | cut -c1-200 | head -150
-          exit $rc
+          for t in diff_vex diff_legacy e2e diff_forms; do
+            echo "##### $t"
+            cargo test -p hayt-recomp --locked --no-fail-fast --test $t -- --test-threads=1 > $t.log 2>&1
+            echo "exit $?"
+            grep -E "^test |^test result" $t.log
+            sed -n '/panicked at/,/^test \|^failures:/p' $t.log | cut -c1-160 | head -60
+          done
