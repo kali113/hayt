@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        level: [O2, full]
+        level: [full]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
@@ -21,7 +21,7 @@ jobs:
         shell: bash {0}
         run: |
           [ ${{ matrix.level }} = full ] && sed -i '' -e 's/"-arch", "arm64", "-O2",/"-arch", "arm64", "-O3", "-mcpu=native", "-flto=thin",/' -e 's/^\( *\)"-O2",$/\1"-O3", "-mcpu=native", "-flto=thin",/' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
-          for t in diff_vex diff_legacy e2e diff_forms; do
+          for t in diff diff_bits kat neon_helpers rt_ic_and_simd_tso litmus; do
             echo "##### $t"
             cargo test -p hayt-recomp --locked --no-fail-fast --test $t -- --test-threads=1 > $t.log 2>&1
             echo "exit $?"
