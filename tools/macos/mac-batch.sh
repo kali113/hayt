@@ -102,8 +102,9 @@ part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepar
 
 if [ -n "$exe" ]; then
     (
-        # The release profile as it is: without its whole-program step this tool does not link on macOS.
-        part build-native "build native" \
+        # The lighter whole-program step, on many cores: the full one runs mostly on one. Turning it off does not
+        # link on macOS.
+        part build-native "build native" env CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             cargo build --release -p hayt-native || exit 1
         # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
         # It is kept when this part fails, so that the next run only does what is left.
