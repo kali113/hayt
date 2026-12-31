@@ -26,6 +26,7 @@
 //! - Jobs: a place for a job when the title's pool has none ([`jobs`]).
 //! - Collisions: a pair whose object was removed meanwhile ([`collisions`]).
 //! - Legs: a ped whose physics bound is gone ([`legs`]).
+//! - Scripts: what they left behind at a session's end ([`scripts`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -42,6 +43,7 @@ mod objects;
 mod records;
 mod renderer;
 mod saves;
+mod scripts;
 mod sound;
 mod spawns;
 mod tasks;
@@ -253,7 +255,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 17] = [
+    let guards: [(&str, Place); 18] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -271,6 +273,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("full job pool", jobs::place),
         ("collision pairs", collisions::place),
         ("leg bounds", legs::place),
+        ("script shutdown", scripts::place),
     ];
     let count = guards.len();
     let mut placed = 0;
