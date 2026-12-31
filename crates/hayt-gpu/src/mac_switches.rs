@@ -614,7 +614,7 @@ pub(crate) fn air_bounds_for(hash: &str) -> bool {
 }
 
 /// Whether Direct-AIR uses native hardware 64-bit typed texture `umax`/`umin`
-/// atomics instead of `locked_atomic64` spinloops (Apple 9+ only).
+/// atomics instead of `locked_atomic64` spinloops (Apple 8+; Apple 8 has only these two on macOS).
 /// Controlled by `HAYT_NATIVE_ATOMICS=1`; default on (`true`).
 pub(crate) fn native_atomics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -631,7 +631,7 @@ pub(crate) fn native_atomics() -> bool {
 
 /// Whether Direct-AIR uses TBDR raster order group 0 with per-texture fences
 /// for pixel-local 64-bit typed texture `umax`/`umin` atomics when
-/// `HAYT_NATIVE_ATOMICS=0` (Apple GPU families 7 and 8).
+/// `HAYT_NATIVE_ATOMICS=0` (Apple GPU family 7).
 pub(crate) fn hair_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

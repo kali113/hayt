@@ -2446,8 +2446,16 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_BOUNDS", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_IR_YIELD", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
-        set(&mut entries, "HAYT_NATIVE_ATOMICS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
-        set(&mut entries, "HAYT_HAIR_ORDER", "1", ValueSource::HardwarePolicy("apple7-8-rog"));
+        // Apple's Metal Feature Set Tables (64-bit atomics, note 7): on macOS, Apple 8 has 64-bit min and max with no
+        // result, on buffers and RG32Uint textures. HAYT_NATIVE_ATOMICS turns only those native; every other 64-bit
+        // atomic keeps its lock. Apple 7 has none: locks, or raster order. Not measured on an M2 yet.
+        if h.gpu_family == 8 {
+            set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple8-min-max-atomics"));
+            set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple8-min-max-atomics"));
+        } else {
+            set(&mut entries, "HAYT_NATIVE_ATOMICS", "0", ValueSource::HardwarePolicy("apple7-safety"));
+            set(&mut entries, "HAYT_HAIR_ORDER", "1", ValueSource::HardwarePolicy("apple7-rog"));
+        }
         set(&mut entries, "HAYT_NATIVE_F16", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
@@ -3814,12 +3822,14 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL4_CMD"), "0");
                             assert_eq!(resolved.get("HAYT_MTL4_FX"), "0");
                         }
-                        // Invariant 3: Apple 7/8 always keep converter bounds/yield & disable native atomics and TLAS refit
+                        // Invariant 3: Apple 7/8 always keep converter bounds/yield & disable TLAS refit; native 64-bit
+                        // min/max from Apple 8, raster order in its place on Apple 7
                         if gpu_family <= 8 {
                             assert_eq!(resolved.get("HAYT_METAL_BOUNDS"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_IR_YIELD"), "1");
-                            assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "0");
-                            assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "1");
+                            let m2 = gpu_family == 8;
+                            assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), if m2 { "1" } else { "0" });
+                            assert_eq!(resolved.get("HAYT_HAIR_ORDER"), if m2 { "0" } else { "1" });
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "0");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "0");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");

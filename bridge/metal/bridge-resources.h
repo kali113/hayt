@@ -18,6 +18,7 @@ static int format_supports_shader_atomic(MTLPixelFormat fmt)
     case MTLPixelFormatR32Sint:
         return 1;
     case MTLPixelFormatRG32Uint:
+        return hayt_family(device) >= 1008;    // Apple 8 on macOS: 64-bit min and max only
     case MTLPixelFormatRG32Sint:
         return hayt_family(device) >= 1009;
     default:

@@ -4446,6 +4446,19 @@ mod tests {
         let _ = m.call(bb, cas32_f, vec![c79, h_r32, c3, c0, iu, c0, tid_p1]);
         let _ = m.call(bb, ab32_f, vec![c78, h_tbuf, c0, c0, iu, iu, c1]);
         let _ = m.call(bb, ab64_f, vec![c78, h_raw, c7, c0, iu, iu, v64]);
+        // The buffer's min (byte 8), and both on the other two shapes the game's atomics are native on:
+        // max in slice/plane 1, min in 0.
+        let c8 = m.i32(8);
+        let c4 = m.i32(4);
+        let _ = m.call(bb, ab64_f, vec![c78, h_raw, c6, c8, iu, iu, v64]);
+        for (slot, kind) in [(c3, 7u32), (c4, 4)] {
+            let raw = m.call(bb, ch_f, vec![c218, slot, fl, fl]);
+            let k = m.i32(kind | 0x1000);
+            let props = m.aggregate(props_t, &[k, c0]);
+            let h = m.call(bb, ann_f, vec![c216, raw, props]);
+            let _ = m.call(bb, ab64_f, vec![c78, h, c7, c0, c0, c1, v64]);
+            let _ = m.call(bb, ab64_f, vec![c78, h, c6, c0, c0, c0, v64]);
+        }
         m.terminate(bb, Term::Ret);
 
         let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
@@ -4675,7 +4688,16 @@ mod tests {
         // 3. Contention + fragment fixtures verify under LLVM verifier.
         let cs_bc = build_m7_tex_atomic64_contention_module();
         let ps_bc = build_m7_frag_tex_atomic64_module();
-        let _ = verify_bc("cs", &cs_bc);
+        if let Some(ll) = verify_bc("cs", &cs_bc) {
+            for op in ["min", "max"] {
+                for shape in ["2d", "2d_array", "3d"] {
+                    let needle = format!("air.atomic_{op}_explicit_texture_{shape}.u.v4i64");
+                    assert!(ll.contains(&needle), "missing {needle} in the contention fixture:\n{ll}");
+                }
+                let needle = format!("air.atomic.global.{op}.u.i64");
+                assert!(ll.contains(&needle), "missing {needle} in the contention fixture:\n{ll}");
+            }
+        }
         let _ = verify_bc("ps", &ps_bc);
     }
 

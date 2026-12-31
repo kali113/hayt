@@ -938,8 +938,9 @@ All switches below are shader-cache-neutral (no retranslation required).
     `HAYT_METAL_BOUNDS=1` to avoid an AGX LLVM backend crash when `JOIN` and
     `NEED` combine with per-load bounds diamonds (default `HAYT_METAL_BOUNDS=0`
     keeps `JOIN` enabled).
-  - `HAYT_HAIR_ORDER` (`1` by default on Apple GPU families 7/8, `0` on Apple
-    9+ where hardware 64-bit texture atomics are active): replaces software
+  - `HAYT_HAIR_ORDER` (`1` by default on Apple GPU family 7, `0` on Apple
+    8+ where hardware 64-bit texture min/max is active, `HAYT_NATIVE_ATOMICS=1`;
+    not measured on Apple 8 yet): replaces software
     lock loops for pixel-local 64-bit `umax`/`umin` atomics on 2D `RG32Uint`
     UAVs with TBDR `raster_order_group(0)` anchored at fragment `buffer(5)`
     and `air.fence_texture_2d` before read and after write. Non-pixel-local

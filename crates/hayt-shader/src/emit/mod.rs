@@ -1231,12 +1231,12 @@ pub struct Options {
     /// Mirrors `HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`.
     pub air_bounds_graphics_only: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
-    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
+    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 8+).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
     pub native_atomics: bool,
     /// Use TBDR raster order group 0 with per-texture fences for pixel-local
     /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
-    /// and `native_atomics` is off (Apple 7/8).
+    /// and `native_atomics` is off (Apple 7).
     pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
