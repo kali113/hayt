@@ -29,6 +29,8 @@
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
+mod exit_save;
+pub use exit_save::save_before_exit;
 // Written for more of the title's functions than are replaced here.
 #[allow(dead_code)]
 mod four;
