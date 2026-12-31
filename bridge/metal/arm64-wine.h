@@ -57,7 +57,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         END_RENDER \
     } else { \
         const u64 *so = cur_pass_o; \
-        u64 s_rpipe = cur_rpipe, s_rdstate = cur_rdstate; \
+        u64 s_rpipe = cur_rpipe, s_rdstate = cur_rdstate, s_bounds = cur_bounds; \
         u64 s_rh[4][2]; memcpy(s_rh, cur_rh, sizeof(s_rh)); \
         u64 s_raster[7]; memcpy(s_raster, cur_raster, sizeof(s_raster)); \
         u64 s_blend[2]; memcpy(s_blend, cur_blend, sizeof(s_blend)); \
@@ -121,6 +121,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         rect_expanded_next = s_rect_expanded; \
         if (s_rpipe) { [render setRenderPipelineState:OBJ(s_rpipe)]; cur_rpipe = s_rpipe; } \
         if (s_rdstate != ~0ull) { [render setDepthStencilState:s_rdstate ? OBJ(s_rdstate) : default_depth]; cur_rdstate = s_rdstate; } \
+        if (s_bounds != cur_bounds) depth_bounds_set(render, &cur_bounds, s_bounds, s_rdstate && s_rdstate != ~0ull ? OBJ(s_rdstate) : default_depth); \
         if (s_has_raster) { \
             memcpy(cur_raster, s_raster, sizeof(cur_raster)); cur_has_raster = 1; \
             [render setCullMode:(MTLCullMode)s_raster[0]]; \

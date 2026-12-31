@@ -46,6 +46,8 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// The depth bounds test, whose range the list sets (Apple family 10 and newer; the bridge leaves it out elsewhere).
+    pub(crate) depth_bounds: bool,
     /// Opaque scene geometry the title draws with conservative rasterization (three or more colour targets
     /// and depth, no blending, stencil off or only keep, zero or replace): overhead wires and rails, which
     /// `HAYT_WIRE_OVERLAY` draws again at output resolution ([`scene_wire`]).
@@ -972,6 +974,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        depth_bounds: g.depth_bounds,
         scene_wire: scene_wire(g, &blend, stencil_on),
     };
     Ok((t, depth, depth_on || stencil_on, raster))

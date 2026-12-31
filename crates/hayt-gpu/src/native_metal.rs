@@ -853,8 +853,8 @@ pub(crate) struct DepthStencil {
 
 type DepthStates = HashMap<hayt_metal_proto::DepthStencilDesc, &'static DepthStencil>;
 static DEPTHS: Mutex<Option<DepthStates>> = Mutex::new(None);
-/// Graphics pipelines with the depth bounds test on, which Metal has no
-/// counterpart for (counted in the census line).
+/// Graphics pipelines with the depth bounds test on, which Metal has only
+/// from Apple family 10 on (counted in the census line).
 static DEPTH_BOUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `desc` in [`hayt_metal_proto::DepthStencilDesc`]'s words for a target

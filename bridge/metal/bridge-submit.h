@@ -20,13 +20,19 @@ static inline id<MTLBuffer> hayt_rog_anchor_get(void)
     return hayt_rog_anchor_buf;
 }
 #include "draw-runs.h"
+#include "pass-ends.h"
+
+// HAYT_METAL_CPU_TIMES: the indirect draw records the GPU has run (Metal 4 command path), and those that drew nothing.
+static _Atomic u64 ind_draws_all, ind_draws_empty;
 
 // HAYT_METAL_CPU_TIMES: the draws of the last 5 s, and how many of them could share a draw call. Under submit_lock.
 static void draw_runs_note(const u64 *w, u64 words)
 {
     static struct draw_runs sum;
+    static struct pass_ends ends;
     static u64 since;
     draw_runs_count(w, words, &sum);
+    pass_ends_count(w, words, &ends);
     const u64 now = now_ns();
     if (!since) since = now;
     if (now - since < 5000000000ull) return;
@@ -35,7 +41,15 @@ static void draw_runs_note(const u64 *w, u64 words)
             " | mesh dispatches that differ from the one before in arguments only %llu: depth-only %llu, with colour %llu, pixel arguments too %llu"
             " | %llu draws left if all were merged\n", gpu_family - 1000, sum.draws, sum.mesh, sum.indirect, sum.records, sum.joinable,
             mesh, sum.mesh_depth, sum.mesh_color, sum.mesh_pixel, sum.draws - sum.joinable - mesh);
+    const u64 all = atomic_exchange(&ind_draws_all, 0), empty = atomic_exchange(&ind_draws_empty, 0);
+    const u64 *why = ends.why;
+    fprintf(stderr, "hayt_metal: pass ends (5 s, Apple family %d): %llu passes, ended by: other targets %llu, the same targets again %llu, compute %llu,"
+            " a copy %llu, ray structures %llu, the submission's end %llu, other work %llu | back to the same targets after that work %llu"
+            " | split inside by a barrier %llu | indirect draw records %llu, drew nothing %llu (%.1f%%)\n", gpu_family - 1000, ends.passes,
+            why[PASS_END_TARGETS], why[PASS_END_SAME], why[PASS_END_COMPUTE], why[PASS_END_COPY], why[PASS_END_RAYS], why[PASS_END_SUBMIT],
+            why[PASS_END_OTHER], ends.back, ends.splits, all, empty, all ? 100.0 * (double)empty / (double)all : 0.0);
     memset(&sum, 0, sizeof(sum));
+    memset(&ends, 0, sizeof(ends));
     since = now;
 }
 #include "mtl4-cmd-state.h"
@@ -120,7 +134,7 @@ static NTSTATUS submit(void *p)
         struct draw_info last_info = {0};
         bool has_info = false;
         int cur_fused_geom = 0;
-        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_bounds = DEPTH_BOUNDS_OFF, cur_rh[4][2] = {{0}};
         unsigned cur_r_bind_mask[4] = {7u, 7u, 7u, 7u};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
@@ -203,7 +217,7 @@ static NTSTATUS submit(void *p)
 #endif
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_c_bind_mask = 7u; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
-    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
+    cur_rpipe = 0; cur_rdstate = ~0ull; cur_bounds = DEPTH_BOUNDS_OFF; memset(cur_rh, 0, sizeof(cur_rh)); cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
 #define END_COMPUTE if (compute) { if (compute_need_barrier && profile_cpu) atomic_fetch_add(&bar_skipped, 1); [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
@@ -1857,7 +1871,10 @@ static NTSTATUS submit(void *p)
                         cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u;
                     }
                 }
-                if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
+                if (cur_rdstate != o[1]) {
+                    if (!depth_bounds_none(cur_bounds)) [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth];
+                    cur_rdstate = o[1];
+                }
                 if (fg_pass_desc) {
                     NSNumber *cw = objc_getAssociatedObject(OBJ(o[0]), &fg_color_writes_key);
                     fg_pipe_writes = cw ? cw.unsignedIntValue : 0u;
@@ -1918,6 +1935,10 @@ static NTSTATUS submit(void *p)
                     cur_blend[0] = o[0]; cur_blend[1] = o[1]; cur_has_blend = 1;
                     [render setBlendColorRed:as_float(o[0]) green:as_float(o[0] >> 32) blue:as_float(o[1]) alpha:as_float(o[1] >> 32)];
                 }
+                break;
+            case K_DEPTH_BOUNDS:
+                if (len != 2 || !render) { ok = 0; break; }
+                depth_bounds_set(render, &cur_bounds, o[0], cur_rdstate && cur_rdstate != ~0ull ? OBJ(cur_rdstate) : default_depth);
                 break;
             case K_STENCIL_REF:
                 if (len != 3 || !render) { ok = 0; break; }

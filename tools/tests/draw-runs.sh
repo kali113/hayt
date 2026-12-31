@@ -1,5 +1,6 @@
 #!/bin/sh
-# Unit tests for the draw run counts in bridge/metal/draw-runs.h (no Metal needed).
+# Unit tests for the draw run and empty record counts in bridge/metal/draw-runs.h and the pass end counts in
+# bridge/metal/pass-ends.h (no Metal needed).
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
@@ -11,6 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <assert.h>
 #include <stdio.h>
 #include "draw-runs.h"
+#include "pass-ends.h"
 
 static u64 w[4096], n;
 static void put(u64 kind, u64 count, const u64 *o)
@@ -31,8 +33,71 @@ static void indirect(u64 kind, u64 records) { put(K_INDIRECT, 16, (u64[16]){ kin
 static void indexed(u64 count, u64 at) { put(K_DRAW_INDEXED, 8, (u64[]){ 3, count, 0, 9, at, 1, 0, 0 }); }
 static struct draw_runs count(void) { struct draw_runs r = { 0 }; draw_runs_count(w, n, &r); return r; }
 
+static void pass_over(u64 color, u64 depth)
+{
+    u64 o[52] = { 0 };
+    o[0] = color; o[40] = depth;
+    put(K_PASS, 52, o);
+}
+static void end_pass(void) { put(K_END_PASS, 0, 0); }
+static void barrier(u64 scope) { put(K_BARRIER, 1, &scope); }
+
+static void pass_end_checks(void)
+{
+    const u64 fragments = 8 | 128;
+    struct pass_ends e = { 0 };
+    n = 0;
+    pass_over(1, 2); mesh(); end_pass(); barrier(fragments); // the same targets again
+    pass_over(1, 2); mesh(); end_pass(); put(K_DISCARD, 3, 0); put(K_DISPATCH, 11, 0); put(K_COPY, 5, 0); // compute, and back
+    pass_over(1, 2); mesh(); end_pass(); put(K_COPY, 5, 0); // a copy, then other targets
+    pass_over(1, 3); mesh(); end_pass(); // other targets
+    pass_over(4, 3); mesh(); end_pass(); put(K_BUILD_TOP, 8, 0); // ray structures, and back
+    pass_over(4, 3); mesh(); end_pass(); put(K_DRAIN, 1, 0);
+    pass_over(4, 3); mesh(); end_pass(); put(K_SPATIAL_UPSCALE, 6, 0);
+    pass_over(4, 3); mesh(); // cut off by the submission's end
+    pass_ends_count(w, n, &e);
+    assert(e.passes == 8 && e.why[PASS_END_SAME] == 1 && e.why[PASS_END_COMPUTE] == 1 && e.why[PASS_END_COPY] == 1);
+    assert(e.why[PASS_END_TARGETS] == 1 && e.why[PASS_END_RAYS] == 1 && e.why[PASS_END_SUBMIT] == 2 && e.why[PASS_END_OTHER] == 1);
+    assert(e.back == 2 && !e.splits);
+
+    // Barriers inside a pass: before any draw, between draws (two are one), of other stages, tracking only, before the end.
+    memset(&e, 0, sizeof(e));
+    n = 0;
+    pass_over(1, 2);
+    barrier(fragments); mesh(); barrier(fragments); barrier(fragments); mesh(); barrier(1 | 16); mesh();
+    barrier(fragments | 1 << 10); mesh(); put(K_BARRIER, 0, 0); mesh(); barrier(fragments); end_pass();
+    pass_ends_count(w, n, &e);
+    assert(e.passes == 1 && e.splits == 2 && e.why[PASS_END_SUBMIT] == 1);
+}
+
+static void empty_checks(void)
+{
+    static uint32_t records[64];
+    struct indirect_drawn d[8];
+    // Draws of kind 1 (2 records), 3 (1), 5 (2) and one that was not clamped, with a dispatch among them.
+    n = 0;
+    pass_over(1, 2);
+    indirect(1, 2); indirect(3, 1); end_pass(); indirect(2, 1); pass_over(1, 2); indirect(5, 2); indirect(0, 1);
+    const u64 at[5] = { 16, 64, 80, 96, 0 };
+    assert(indirect_drawn_list(w, n, at, 5, d, 8) == 3 && d[2].at == 96 && d[2].kind == 5 && d[2].records == 2);
+    assert(indirect_drawn_list(w, n, at, 5, d, 2) == 2 && indirect_drawn_list(w, n, at, 5, d, 8) == 3);
+    records[4] = 3; records[5] = 1; // drawn; the second has no instances
+    records[9] = 3;
+    records[16] = 1; records[17] = 1; records[18] = 1; // drawn
+    records[24 + 5] = records[24 + 6] = records[24 + 7] = 1; // drawn; the second is all zero
+    u64 all = 0, empty = 0;
+    indirect_drawn_count((const uint8_t *)records, sizeof(records), d, 3, &all, &empty);
+    assert(all == 5 && empty == 2);
+    // Never past the buffer.
+    all = empty = 0;
+    indirect_drawn_count((const uint8_t *)records, 100, d, 3, &all, &empty);
+    assert(all == 3 && empty == 1);
+}
+
 int main(void)
 {
+    pass_end_checks();
+    empty_checks();
     const u64 a = 1, b = 2, a2 = 1;
     struct draw_runs r;
     // Depth only: three dispatches, their mesh arguments apart, one of them indirect.

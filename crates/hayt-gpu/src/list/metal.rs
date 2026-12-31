@@ -787,6 +787,8 @@ pub(crate) struct Recording {
     topology: u32,
     blend: [f32; 4],
     stencil: u32,
+    /// `OMSetDepthBounds`, for the draws whose pipeline has the test.
+    depth_bounds: [f32; 2],
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
     /// Whether the open pass is for the targets set now: none were set since a draw found it so.
@@ -818,6 +820,9 @@ pub(crate) struct Recording {
     film_target: Option<[u32; 2]>,
     pass_blend_dirty: bool,
     pass_sref_dirty: bool,
+    /// Whether the open pass has a depth attachment, and the depth bounds its last draw had.
+    pass_depth: bool,
+    pass_bounds: [f32; 2],
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
@@ -886,6 +891,7 @@ impl Default for Recording {
             topology: 0,
             blend: [1.0; 4],
             stencil: 0,
+            depth_bounds: crate::depth_bounds::OFF,
             index: None,
             pass: None,
             pass_kept: false,
@@ -905,6 +911,8 @@ impl Default for Recording {
             film_target: None,
             pass_blend_dirty: false,
             pass_sref_dirty: false,
+            pass_depth: false,
+            pass_bounds: crate::depth_bounds::OFF,
             pass_vb_valid: 0,
             cache_epoch: 0,
             wrap_cache: [None; 16],
@@ -1080,6 +1088,7 @@ impl Recording {
         self.pass_sc_dirty = true;
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
+        self.pass_bounds = crate::depth_bounds::OFF;
         self.pass_vb_valid = 0;
     }
 
@@ -2606,6 +2615,7 @@ impl Recording {
         }
         self.pull.open(&self.current.stream);
         self.runs.begin(self.current.stream.word_len());
+        let has_depth = depth.is_some();
         self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
@@ -2657,6 +2667,7 @@ impl Recording {
             }
         }
         self.pass = Some(key);
+        self.pass_depth = has_depth;
         self.pass_kept = !targetless;
         self.pass_wires.clear();
         self.reset_pass_state();
@@ -2875,6 +2886,11 @@ impl Recording {
         if self.pass_sref_dirty {
             s.stencil_ref(self.stencil, self.stencil);
             self.pass_sref_dirty = false;
+        }
+        let bounds = crate::depth_bounds::of_draw(p.raster.depth_bounds, self.pass_depth, self.depth_bounds);
+        if self.pass_bounds != bounds {
+            s.depth_bounds(bounds);
+            self.pass_bounds = bounds;
         }
         // An input layout's slots: the title's buffers in title memory; a
         // slot left unbound reads zeros, as on D3D12. Skip re-emitting when
@@ -3481,6 +3497,10 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
         r.stencil = reference;
         r.pass_sref_dirty = true;
     });
+}
+
+extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    with_state(this, |r| r.depth_bounds = crate::depth_bounds::range(min, max));
 }
 
 extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
@@ -6800,7 +6820,7 @@ extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32
 
 /// The Metal method table: [`super::list_table`]'s, with these in their slots.
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
-    const METHODS: [(usize, *const ()); 47] = [
+    const METHODS: [(usize, *const ()); 48] = [
         (9, close as *const ()),
         (10, reset as *const ()),
         (12, draw as *const ()),
@@ -6843,6 +6863,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (55, discard_resource as *const ()),
         (59, execute_indirect as *const ()),
         (60, copy_memory as *const ()),
+        (68, depth_bounds as *const ()),
         (69, write32 as *const ()),
         (70, write64 as *const ()),
         (71, wait32 as *const ()),
