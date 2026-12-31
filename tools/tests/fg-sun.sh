@@ -53,6 +53,7 @@ static uint64_t mtl4_pres_push(id<MTLBuffer> b, size_t *used, const void *p, siz
 }
 #include "tools/metal/fg-projection/projected.h"
 #include "bridge/metal/fg-settle.h"
+#include "bridge/metal/fg-car.h"
 #include "bridge/metal/fg-sun.h"
 #include "bridge/metal/fg-wires.h"
 static BOOL fg_shadow_checks(void) { return NO; }
@@ -238,7 +239,7 @@ int main(void)
         al = [device newCommandAllocator];
         cb = [device newCommandBuffer];
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
-        ad.maxBufferBindCount = 7; ad.maxTextureBindCount = 9;
+        ad.maxBufferBindCount = 8; ad.maxTextureBindCount = 9; // the bridge's own table
         at = [device newArgumentTableWithDescriptor:ad error:nil];
         ad.maxBufferBindCount = 4; ad.maxTextureBindCount = 8; // the presenter's fragment table
         table = [device newArgumentTableWithDescriptor:ad error:nil];
