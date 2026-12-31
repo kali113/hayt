@@ -861,6 +861,9 @@ pub fn run(
     // Opt-in: less contention on the title's lock, job queue and frame allocator (`HAYT_SPIN_FIXES=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::spin_fixes::install(image.base()) };
+    // Finished lists go to the GPU in smaller groups (`HAYT_EARLY_SUBMIT`, on).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { hayt_game::early_submit::install(image.base(), &hayt_gpu::frame::EARLY) };
     // Opt-in supported-build instance handle-table guard & lookup fix (`HAYT_HANDLE_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::handle_table::install(image.base()) };

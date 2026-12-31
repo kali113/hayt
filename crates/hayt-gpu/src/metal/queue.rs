@@ -1646,6 +1646,7 @@ fn upload_viewed() {
             false
         } else {
             s.refreshed = frame;
+            crate::frame::first_submission();
             true
         }
     };

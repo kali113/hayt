@@ -220,6 +220,16 @@ int main(void)
     al_settle();
     is(had && !al_state.needs && al_state.nr == nr && !al_sums[0].n && !al_sums[1].n, "a picture after a gap is not counted");
 
+    // A picture handed over in many small groups (HAYT_EARLY_SUBMIT) is known whole up to AL_PARTS, each part by its own number; one part more and it is not
+    memset(al_ring, 0, sizeof al_ring);
+    al_presents(1, 700);
+    al_takes(0);
+    for (int i = 0; i < AL_PARTS; i++) al_part_over(al_part(), T + i * 1e-5, T + (i + 1) * 1e-5, 1);
+    const ALFrame *many = &al_ring[701 % AL_RING].f;
+    is(AL_PARTS > 150 && many->parts == AL_PARTS && !many->lost, "a picture of many parts is known whole");
+    near(al_work(many, T), AL_PARTS * 1e-5, 1e-9, "and all of its parts count");
+    is(al_part() == 0 && many->lost, "a part too many is told");
+
     // Nothing is held before enough is known, after a gap, or with a picture that is not whole
     ALState s;
     memset(&s, 0, sizeof s);

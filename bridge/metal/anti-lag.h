@@ -23,7 +23,10 @@
 #include <math.h>
 #include <string.h>
 
-enum { AL_PARTS = 96, AL_NEEDS = 32, AL_LATELY = 8, AL_WORKS = 8, AL_PACES = 16 };
+// AL_PARTS: a picture of more parts is not learned from. The title hands over in smaller groups with HAYT_EARLY_SUBMIT, so there is room for twice the
+// 96 that were enough before. A part's number has to fit the low byte of what al_part returns.
+enum { AL_PARTS = 192, AL_NEEDS = 32, AL_LATELY = 8, AL_WORKS = 8, AL_PACES = 16 };
+_Static_assert(AL_PARTS <= 255, "al_part has a byte for the number of a part");
 #ifndef AL_SHARE
 #define AL_SHARE 0.01           // so much of its time the chip may wait because the title was held
 #endif
