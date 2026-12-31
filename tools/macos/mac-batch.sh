@@ -4,6 +4,7 @@
 # of the branches that have not run on a real chip. Tests that measure speed, and any that failed, run one at a time after.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
+#   sh tools/macos/mac-batch.sh quick      only what the last run left to check again, without the game
 set -u
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 results="$HOME/hayt-mac-batch-results.txt"
@@ -16,8 +17,12 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'trap "" TERM; kill 0; exit 130' INT TERM
 unset CARGO_TARGET_DIR
 
+quick=
 exe=${1-}
-if [ -z "$exe" ]; then
+if [ "$exe" = quick ]; then
+    quick=1
+    exe=
+elif [ -z "$exe" ]; then
     printf 'Drag the game .exe here and press Return (or just Return to skip the game part): '
     # Without -r, the backslashes Terminal adds when a file is dragged in are undone.
     read exe || exe=
@@ -144,6 +149,14 @@ pr/first-lane:all
 pr/first-lane:crates
 pr/read-retry:all
 pr/read-retry:crates"
+if [ -n "$quick" ]; then
+    # The Rust tests that shared a temporary folder, and the texture check its old setup kept from running.
+    branches=
+    lane1=$(printf 'ab/%s:crates\n' idle-thread-rest more-mem-picture big-made-frames)
+    lane2=$(printf 'ab/%s:crates\n' more-zver-picture new-hm-shade big-probe-loop)
+    lane3="$(printf 'ab/%s:crates\n' no-pixel-format-view far-shadow-cull)
+ab/tex-plain:bare:$t/placed-atomic.sh"
+fi
 own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//' | sort -u)
 # Toolchain and downloads first, one at a time, so that no build waits for another's.
 cargo --version > /dev/null
@@ -211,6 +224,9 @@ lane() {
         borrow "$branch" "$n"
         id=$(echo "${branch#ab/}" | tr / -)
         case $list in
+        bare:*)
+            # The check alone: it needs nothing from the branch's setup.
+            part "$id" "own check of $branch" sh "$tree/${list#bare:}" < /dev/null ;;
         crates)
             part "crates-$id" "Rust tests of $branch" \
                 bash tools/macos/mac-batch-host-tests.sh crates "$branch" < /dev/null ;;
@@ -231,9 +247,11 @@ for list in "$lane1" "$lane2" "$lane3"; do
     lane "$n" "$list" &
     pids="$pids $!"
 done
-part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
-    sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
-pids="$pids $!"
+if [ -z "$quick" ]; then
+    part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
+        sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
+    pids="$pids $!"
+fi
 
 for pid in $pids; do
     wait "$pid"
@@ -245,9 +263,12 @@ if [ -n "$exe" ]; then
     say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked|tuning)' "$logs/compile-o3.log" 2>/dev/null)"
 else
     say ""
-    say "=== game part skipped: no .exe given"
+    skipped="no .exe given"
+    [ -z "$quick" ] || skipped="quick run"
+    say "=== game part skipped: $skipped"
 fi
 
+if [ -z "$quick" ]; then
 # From here on, one thing at a time: the Mac is meant to be quiet.
 echo ">>> now the speed tests and any that failed, one at a time (low CPU is expected)"
 for branch in $branches; do
@@ -272,6 +293,7 @@ printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch li
 done
 part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
     sh "$HOME/hayt-mac-batch/scout/wt/everything/tools/macos/intersect-check.sh"
+fi
 
 say ""
 say "=== load every 5 s"
