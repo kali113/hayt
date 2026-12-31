@@ -1895,7 +1895,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 5 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
         if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
@@ -1912,10 +1912,16 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         BOOL useUnroll = unroll && !strcmp(unroll, "1");
         const char *ao = getenv("HAYT_METAL_AMBIENT_UNROLL_AO");
         ambient_unroll_ao = ao && !strcmp(ao, "1");
-        co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
+        // On unless 0: blocks of cells far from a point count whole in the gather (far_block in ambient-source.h).
+        const char *blocks = getenv("HAYT_METAL_AMBIENT_FAR");
+        BOOL useFar = !blocks || strcmp(blocks, "0");
+        co.preprocessorMacros = @{@"AMBIENT_FAR": @(useFar ? 1 : 0),
+                                  @"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
                                   @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
-        if (useUnroll)
+        fprintf(stderr, "hayt_metal: ambient gather sums %s (HAYT_METAL_AMBIENT_FAR=%d)\n",
+                useFar ? "far cells by blocks of 16" : "every cell", useFar ? 1 : 0);
+        if (useUnroll && !useFar)
             fprintf(stderr, "hayt_metal: ambient gather unroll count 6 (HAYT_METAL_AMBIENT_UNROLL=1)\n");
         if (useShade)
             fprintf(stderr, "hayt_metal: ambient shading uses reciprocals (HAYT_METAL_AMBIENT_SHADE=1)\n");

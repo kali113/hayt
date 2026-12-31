@@ -151,6 +151,7 @@ for test_script in \
     tools/tests/mast-native-abi.sh \
     tools/tests/hdr-present.sh \
     tools/tests/ambient-hold-cache.sh \
+    tools/tests/ambient-far.sh \
     tools/tests/tile-kinds.sh \
     tools/tests/slow-note.sh \
     tools/tests/dualsense-sticks.sh \

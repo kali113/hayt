@@ -1,18 +1,20 @@
 #!/bin/sh
 # Exercise the actual bridge shaders on synthetic data, comparing arithmetic, shading groups or gather loop unrolling.
+# `far` compares the gather by near cells and far blocks with the sum of every cell, on the scenes of scenes.h: the blocks
+# are made by ambient_place itself, and the light may differ by what far_good allows.
 # Time gather and shading separately. Check the points and the packed light image separately.
 set -eu
 cd "$(dirname "$0")/../../.."
 case "${1:-gather}" in
-    gather|shade|both|groups|unroll|ao|ao-cached|occlusion) export AMBIENT_TEST="${1:-gather}" ;;
-    *) echo "usage: $0 [gather|shade|both|groups|unroll|ao|ao-cached|occlusion]" >&2; exit 1 ;;
+    gather|shade|both|groups|unroll|ao|ao-cached|occlusion|far) export AMBIENT_TEST="${1:-gather}" ;;
+    *) echo "usage: $0 [gather|shade|both|groups|unroll|ao|ao-cached|occlusion|far]" >&2; exit 1 ;;
 esac
 mkdir -p target/metal
 {
     echo '#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>'
-    cat bridge/metal/ambient-source.h
+    cat bridge/metal/ambient-source.h tools/metal/ambient/scenes.h
     cat <<'OBJC'
 enum { W = 1280, H = 720, POINT_FLOATS = 160*90*12, CELLS = 64*36, SAMPLES = 21, COPIES = 4 };
 
@@ -43,14 +45,16 @@ int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
-        id<MTLComputePipelineState> gather[2], raise[2];
+        id<MTLComputePipelineState> gather[2], raise[2], place = nil;
         const char *test = getenv("AMBIENT_TEST");
         BOOL groups = strcmp(test, "groups") == 0;
         BOOL unroll = strcmp(test, "unroll") == 0;
         BOOL occlusion = strcmp(test, "occlusion") == 0;
         BOOL cached = occlusion || strcmp(test, "ao-cached") == 0;
         BOOL ao = strcmp(test, "ao") == 0 || strcmp(test, "ao-cached") == 0;
-        if (ao) printf("Testing runtime spiral unrolling (%s)\n", test);
+        BOOL far = strcmp(test, "far") == 0;
+        if (far) printf("Testing every cell vs near cells and far blocks on %s\n", dev.name.UTF8String);
+        else if (ao) printf("Testing runtime spiral unrolling (%s)\n", test);
         else if (occlusion) printf("Testing cached 32x32 shading with and without occlusion unrolling on %s\n", dev.name.UTF8String);
         else if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
         else if (groups) puts("Testing 8x8 vs 32x32 shading with both reciprocal paths enabled");
@@ -59,8 +63,9 @@ int main(void) {
             NSError *err = nil;
             MTLCompileOptions *co = [MTLCompileOptions new];
             co.mathMode = MTLMathModeSafe;
-            if (mode || groups || unroll || ao || occlusion) co.preprocessorMacros = @{
-                @"AMBIENT_UNROLL": @(ao || occlusion || (unroll && mode)),
+            if (mode || groups || unroll || ao || occlusion || far) co.preprocessorMacros = @{
+                @"AMBIENT_FAR": @(far && mode),
+                @"AMBIENT_UNROLL": @(ao || occlusion || far || (unroll && mode)),
                 @"AMBIENT_DEPTH_CACHE": @(cached),
                 @"AMBIENT_UNROLL_AO": @(ao && mode),
                 @"AMBIENT_OCCLUSION_UNROLL": @(occlusion && mode),
@@ -72,6 +77,10 @@ int main(void) {
             gather[mode] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_gather"] error:&err];
             raise[mode] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_raise"] error:&err];
             if (!gather[mode] || !raise[mode]) { NSLog(@"Pipeline failed %@", err); return 1; }
+            if (far && mode) {
+                place = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_place"] error:&err];
+                if (!place) { NSLog(@"Pipeline failed %@", err); return 1; }
+            }
         }
         if (((groups || cached) && raise[1].maxTotalThreadsPerThreadgroup < 1024) ||
             (cached && raise[0].maxTotalThreadsPerThreadgroup < 1024)) {
@@ -83,7 +92,7 @@ int main(void) {
             cache = [dev newBufferWithLength:160*90*sizeof(float) options:MTLResourceStorageModePrivate];
             if (!cache) return 1;
         }
-        id<MTLBuffer> cells = [dev newBufferWithLength:(2*CELLS+2)*16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> cells = [dev newBufferWithLength:FAR_CELLS_LENGTH options:MTLResourceStorageModeShared];
         id<MTLBuffer> points = [dev newBufferWithLength:POINT_FLOATS*4 options:MTLResourceStorageModeShared];
         id<MTLTexture> depth = texture(dev, MTLPixelFormatR32Float);
         id<MTLTexture> light = texture(dev, MTLPixelFormatR32Uint);
@@ -91,16 +100,22 @@ int main(void) {
         // AmbientSet, with integer image dimensions in words 7 and 8.
         float s[30] = {1, 1, 0.6f, 0.1f, 0.58f, [16]=0.2f, 1.2f, 0.2f, 2.5f};
         if (occlusion) s[4] = 0.45f; // Default tan_y in ambient_set::shade.
+        if (far) s[4] = FAR_TAN_Y;
         memcpy(s+7, (uint32_t[]){W, H}, 8);
         static float z[W*H], reference[POINT_FLOATS];
         static uint32_t image[2][W*H];
         float *data = cells.contents;
-        for (int scene = 0; scene < (occlusion ? 5 : 4); scene++) {
+        memset(data, 0, cells.length);
+        int bad = 0;
+        for (int scene = 0; scene < (far ? FAR_SCENES : occlusion ? 5 : 4); scene++) {
             // A near plane, discontinuous depths with sky, sparse lights and closely spaced ridges.
             // The final occlusion case is all sky and skips the loop.
             for (int i = 0; i < W*H; i++)
                 z[i] = scene == 4 ? 0 : scene == 3 ? 0.1f / (2 + (i%W)/800.0f + ((i%W)/18%2)*0.17f + ((i/W)/30%2)*0.23f)
                      : scene == 0 ? 0.1f : (i%9 ? 0.1f / (1+i%71) : 0);
+            float unused[3];
+            if (far) for (int i = 0; i < W*H; i++)
+                z[i] = 0.1f / far_scene(scene, (i%W+0.5f)/W*2-1, 1-(i/W+0.5f)/H*2, unused);
             [depth replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:z bytesPerRow:W*4];
             for (int i = 0; i < CELLS; i++) {
                 for (int j = 0; j < 3; j++) {
@@ -113,6 +128,24 @@ int main(void) {
                 p[0] = p[2]*(i%64-32)/32;
                 p[1] = p[2]*(18-i/64)/32;
             }
+            if (far) {
+                // The light by hand; the cells' places and the blocks as the bridge has them, by ambient_place from the depth.
+                memset(data, 0, cells.length);
+                for (int i = 0; i < CELLS; i++) far_scene(scene, (i%64+0.5f)/64*2-1, 1-(i/64+0.5f)/36*2, data+i*4);
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+                [e setComputePipelineState:place];
+                [e setBuffer:cells offset:0 atIndex:0];
+                [e setBytes:s length:sizeof s atIndex:2];
+                [e setTexture:depth atIndex:1];
+                [e setTexture:depth atIndex:2]; // Not read: the sky's size is 0.
+                [e dispatchThreadgroups:MTLSizeMake(8,9,1) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+                [e endEncoding];
+                finish(cmd);
+                for (int i = 0; i < FAR_BLOCKS; i++)
+                    if (!(data[(2*CELLS+2+2*FAR_BLOCKS+i)*4+3] > 0)) { fprintf(stderr, "block %d has no weight\n", i); return 3; }
+            }
+            struct far_error off = { 0, 0, 0, 0 };
             double times[2][SAMPLES], shade[2][SAMPLES], maxError = 0;
             for (int j = -1; j < SAMPLES; j++) for (int k = 0; k < 2; k++) @autoreleasepool {
                 int m = (k+j+1)%2;
@@ -137,6 +170,7 @@ int main(void) {
                     [light replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:image[m] bytesPerRow:W*4];
                     float *actual = points.contents;
                     if (!m) memcpy(reference, actual, sizeof reference);
+                    if (far && m) off = far_compare(reference, actual);
                     for (int i = 0; i < POINT_FLOATS; i++) {
                         if (!isfinite(actual[i])) return 2;
                         maxError = fmax(maxError, fabs(actual[i] - reference[i]));
@@ -184,9 +218,25 @@ int main(void) {
             printf("shade median %.1f -> %.1f us  ", shade[0][SAMPLES/2], shade[1][SAMPLES/2]);
             printf("scene %d  gather median %.1f -> %.1f us  max point error %.8g  changed RGB9E5 %d/%d  max steps %g\n",
                    scene, times[0][SAMPLES/2], times[1][SAMPLES/2], maxError, changed, W*H, maxSteps);
+            if (far) {
+                // Both images hold light everywhere and differ by no more than the points and one step allow.
+                double most = 0;
+                for (int i = 0; i < W*H; i++) for (int shift = 0; shift < 27; shift += 9) {
+                    double x = ldexp((image[0][i] >> shift) & 511, (int)(image[0][i] >> 27) - 24);
+                    double y = ldexp((image[1][i] >> shift) & 511, (int)(image[1][i] >> 27) - 24);
+                    double top = ldexp(511, (int)(image[0][i] >> 27) - 24);
+                    most = fmax(most, fabs(x-y) / top);
+                }
+                printf("  %s: light %.3f%% (most %.2f%%)  direction %.3f%% (most %.2f%%)  image at most %.2f%%\n", far_scene_names[scene],
+                       100*off.light, 100*off.light_most, 100*off.turn, 100*off.turn_most, 100*most);
+                // Every scene is reported, also after one that fails.
+                if (!lit || !far_good(off) || most > 0.05) { puts("  too far from the sum of every cell"); bad = 1; }
+                continue;
+            }
             if ((groups || unroll || ao || occlusion) && (changed || maxError != 0)) return 3;
             if (!lit || maxSteps > 1 || maxError > 1e-4 || changed > W*H/1000) return 3;
         }
+        if (bad) return 3;
     }
     return 0;
 }
