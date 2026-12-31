@@ -208,13 +208,14 @@ pub fn run(
         image.info().image_base
     );
     // clwb faults under Rosetta and CrossArchitecture.framework, an exception
-    // per write-back loop. `HAYT_NOP_CLWB=0` turns it off and `1` turns it on
-    // elsewhere.
+    // per write-back loop. FEX translates it to a cache write-back a line,
+    // work for nothing: the GPU sees the CPU's caches on Apple Silicon.
+    // `HAYT_NOP_CLWB=0` turns it off and `1` turns it on elsewhere.
     #[cfg(windows)]
     if match std::env::var("HAYT_NOP_CLWB").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => hayt_core::crossarch() || hayt_core::under_mast(),
+        _ => hayt_core::native_arm64_wine() || hayt_core::under_mast(),
     } {
         println!(
             "clwb loops     {} made NOPs",
@@ -261,6 +262,10 @@ pub fn run(
             }
         }
     }
+    // The fill of the batch lists without a masked store; before the masked stores are redone, which leaves it alone.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::batch_fill::install(image.base(), image.info().size_of_image as usize) };
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`HAYT_FAULT_TRACKING=1`) can run under Rosetta.
     if let (Some(which), Some(original)) = (patching, original) {
@@ -948,6 +953,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::title_loops::install(image.base(), image.info().size_of_image as usize) };
+    // The small triangles of the search for hidden objects in NEON (ARM64EC).
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::small_hidden::install(image.base(), image.info().size_of_image as usize) };
     // Always-on queue-turn backoff for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]

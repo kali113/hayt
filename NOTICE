@@ -324,6 +324,20 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5
   by james1238, GPL-3.0-or-later), changed for Hayt.
 
+- crates/hayt-loader/src/batch_fill.rs and its tests: the title's fill of its
+  batch lists with plain stores, adapted from EngineHook
+  (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,
+  GPL-3.0-or-later), changed for Hayt: stores of 16 bytes, which can be
+  resumed after a write fault.
+- crates/hayt-loader/src/small_hidden.rs and its tests: the small triangles of
+  the title's search for hidden objects, adapted from EngineHook
+  (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,
+  GPL-3.0-or-later), rewritten for Hayt so that the same sums run in NEON.
+- crates/hayt-loader/src/four.rs: sums on four numbers at a time, adapted from
+  WinMac (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
+  mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that they run in NEON
+  too.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
