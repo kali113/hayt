@@ -94,11 +94,26 @@ cores=$(sysctl -n hw.ncpu)
 sampler=$!
 
 branches="ab/everything ab/everything-risky ab/heap-compact ab/path-tracing"
+# Branches not inside the four above, each with the checks of its own that no graphics run has covered. Three lines of
+# work, so that they share build output without building over each other.
+t=tools/tests
+lane1="ab/big-own-compute:$t/own-compute.sh
+ab/big-metalfx:$t/mfx-calm.sh,$t/mfx-drops.sh,$t/mfx-motion.sh
+ab/aniso-floor:$t/aniso-floor.sh
+ab/mfx-exposure:$t/mfx-exposure.sh"
+lane2="ab/big-sun-clouds:tools/macos/tests/cloud-motion.sh
+ab/big-hdr:$t/hdr-tone.sh,$t/bridge-config-apply.sh,$t/window-display-abi.sh
+ab/new-wm-picture:$t/fg-size.sh
+ab/tex-plain:$t/placed-atomic.sh"
+lane3="ab/big-outdoor-shade:$t/ambient-open.sh,$t/ambient-hold-cache.sh,$t/ambient-smooth.sh
+ab/more-pic:$t/cones-smooth.sh
+ab/new-hm-picture:$t/picture-viewport.sh"
+own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//')
 # Toolchain and downloads first, one at a time, so that no build waits for another's.
 cargo --version > /dev/null
 cargo fetch -q
 # shellcheck disable=SC2086
-part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepare $branches
+part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepare $branches $own ab/native-o3
 
 if [ -n "$exe" ]; then
     (
@@ -114,6 +129,15 @@ if [ -n "$exe" ]; then
         part compile "translate and compile the game from nothing, beside the tests (not started)" \
             env HOME="$home" ./target/release/hayt-native lift-dll "$exe" --out "$tmp/translate" || exit 1
         rm -rf "$HOME/hayt-mac-batch/compile-home"
+        # The same game again with the branch that optimises harder, after the first so that memory is not shared.
+        o3="$HOME/hayt-mac-batch/scout/wt/native-o3"
+        part build-o3 "build native with -O3 and ThinLTO game code (ab/native-o3)" env \
+            CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            cargo build --release -p hayt-native --manifest-path "$o3/Cargo.toml" --target-dir "$o3/target" || exit 1
+        mkdir -p "$home-o3"
+        part compile-o3 "compile and link the game with -O3, this chip's tuning and ThinLTO (not started)" \
+            env HOME="$home-o3" "$o3/target/release/hayt-native" lift-dll "$exe" --out "$tmp/translate-o3" || exit 1
+        rm -rf "$home-o3"
     ) &
     game=$!
 fi
@@ -121,6 +145,23 @@ fi
 pids=
 for branch in $branches; do
     part "${branch#ab/}" "tests of $branch, several at once" bash tools/macos/mac-batch-host-tests.sh side "$branch" &
+    pids="$pids $!"
+done
+lane() {
+    n=$1
+    printf '%s\n' "$2" | while IFS=: read -r branch list; do
+        tree="$HOME/hayt-mac-batch/scout/wt/${branch#ab/}"
+        mkdir -p "$HOME/hayt-mac-batch/scout/target-lane$n"
+        [ -e "$tree/target" ] || ln -s "$HOME/hayt-mac-batch/scout/target-lane$n" "$tree/target"
+        # shellcheck disable=SC2046
+        part "${branch#ab/}" "own checks of $branch" \
+            bash tools/macos/mac-batch-host-tests.sh side "$branch" $(echo "$list" | tr ',' ' ') < /dev/null
+    done
+}
+n=0
+for list in "$lane1" "$lane2" "$lane3"; do
+    n=$((n + 1))
+    lane "$n" "$list" &
     pids="$pids $!"
 done
 part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
@@ -132,7 +173,9 @@ for pid in $pids; do
 done
 if [ -n "$exe" ]; then
     wait $game
-    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:)' "$logs/compile.log" 2>/dev/null)"
+    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked)' "$logs/compile.log" 2>/dev/null)"
+    say "with -O3 and ThinLTO:"
+    say "$(grep -E '^hayt-native: ([0-9]+ s,|slowest:|linked)' "$logs/compile-o3.log" 2>/dev/null)"
 else
     say ""
     say "=== game part skipped: no .exe given"
@@ -146,6 +189,17 @@ for branch in $branches; do
 done
 
 kill "$sampler" 2>/dev/null
+printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch list; do
+    if [ -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/failed.txt" ] ||
+        [ ! -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/env.sh" ]; then
+        # shellcheck disable=SC2046
+        part "${branch#ab/}-alone" "own checks of $branch that failed, one at a time" \
+            bash tools/macos/mac-batch-host-tests.sh alone "$branch" $(echo "$list" | tr ',' ' ') < /dev/null
+    fi
+done
+part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
+    sh "$HOME/hayt-mac-batch/scout/wt/everything/tools/macos/intersect-check.sh"
+
 say ""
 say "=== load every 5 s"
 cat "$load" >> "$results"
