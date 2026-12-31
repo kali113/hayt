@@ -510,6 +510,11 @@ int main(void) {
 
             // Silent stall probe + fatal queue replacement + stuck ring-slot refresh.
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            // The probe needs a Metal 4 queue; a virtual Mac has a device and no such queue.
+            if (dev && ![dev supportsFamily:MTLGPUFamilyMetal4]) {
+                printf("mtl4-cmd.sh: no Metal 4 GPU device; silent-stall probe SKIPPED, NOT CHECKED\n");
+                dev = nil;
+            }
             if (dev) {
                 device = dev;
                 event = [dev newSharedEvent];
