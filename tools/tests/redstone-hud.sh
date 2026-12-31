@@ -212,6 +212,37 @@ int main(int argc, char **argv) {
             }
             if (!checked || diff) { fprintf(stderr, "FAIL case A HDR10: checked=%zu diff=%zu\n", checked, diff); return 1; }
             printf("PASS case A HDR10 (layer): %zu opaque HUD px checked, 0 byte diff\n", checked);
+
+            // ---- Case D (HDR10 layer over=0 preserves final-pass delta real_hud - scene_cur) ----
+            std::vector<uint32_t> hgraded(W * H);
+            for (size_t i = 0; i < size_t(W) * H; i++) {
+                uint32_t v = hsc1[i];
+                uint32_t r = (v & 0x3ffu) > 60u ? ((v & 0x3ffu) - 60u) : 0u;
+                uint32_t g = ((v >> 10) & 0x3ffu) > 60u ? (((v >> 10) & 0x3ffu) - 60u) : 0u;
+                uint32_t b = ((v >> 20) & 0x3ffu) > 60u ? (((v >> 20) & 0x3ffu) - 60u) : 0u;
+                hgraded[i] = r | (g << 10) | (b << 20) | (3u << 30);
+            }
+            std::vector<uint8_t> cov0(W * H, 0u);
+            id<MTLTexture> th_graded = make_tex(dev, MTLPixelFormatRGB10A2Unorm, W, H, rw, MTLStorageModeShared);
+            id<MTLTexture> t_cov0 = make_tex(dev, MTLPixelFormatR8Unorm, W, H, rw, MTLStorageModeShared);
+            [th_graded replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:hgraded.data() bytesPerRow:W * 4];
+            [t_cov0 replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:cov0.data() bytesPerRow:W];
+            id<MTLCommandBuffer> cbd = [q commandBuffer];
+            // Copy th_sc1 -> twm so made == scene_cur everywhere; with over=0, output must preserve th_graded.
+            rs_hud_encode_copy(&hud, cbd, hud.fence, th_sc1, twm);
+            rs_hud_encode_put_layer(&hud, cbd, hud.fence, twm, th_graded, th_sc1, t_cov0, th_fin, 1);
+            [cbd commit]; [cbd waitUntilCompleted];
+            [th_fin getBytes:hout.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            size_t bad_d = 0;
+            for (size_t i = 0; i < size_t(W) * H; i++) {
+                uint32_t a = hout[i], b = hgraded[i];
+                int dr = abs(int(a & 0x3ffu) - int(b & 0x3ffu));
+                int dg = abs(int((a >> 10) & 0x3ffu) - int((b >> 10) & 0x3ffu));
+                int db = abs(int((a >> 20) & 0x3ffu) - int((b >> 20) & 0x3ffu));
+                if (dr > 1 || dg > 1 || db > 1) bad_d++;
+            }
+            if (bad_d) { fprintf(stderr, "FAIL case D HDR10 (over=0 final-pass delta): %zu px diverged\n", bad_d); return 1; }
+            printf("PASS case D HDR10 (layer over=0 preserves final-pass delta, 0 px > 1 LSB)\n");
         }
         rs_close(net_f16);
 

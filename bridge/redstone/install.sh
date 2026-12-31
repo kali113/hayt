@@ -7,9 +7,6 @@
 # checks the converted folder on this Mac's GPU via smoke.sh, and deletes AMD's DLL.
 # Nothing from AMD or generated from it ever enters the git repository.
 # Safe to run again: an up-to-date folder is kept; a stale one is rebuilt from amd/.
-# On M3 and newer (Apple 9+) it then prepares both networks for the Neural Engine at each output size and
-# tests them there. They are only used where they are right and done in time; after
-# a macOS update run this again, until then the graphics chip does all of it as before.
 # Needs macOS 15+ (Metal 3.1+; M5 uses Metal 4.1), Xcode Command Line Tools, Python 3.9+.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -50,21 +47,10 @@ sys.path.insert(0, str(here))
 import setup as rs
 import stuecke
 
-
-
-def neural_engine():
-    """An extra: whatever goes wrong here, Redstone itself is installed and runs on the graphics chip."""
-    try:
-        rs.neural(root)
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        print(f"redstone: the Neural Engine is not used: {e}")
-
-
 rs.aufraeumen(root)
 state = rs.pruefen(root)
 if state == "gut" and rs.bereit(root):
     print(f"redstone: already installed and verified at {root}")
-    neural_engine()
     sys.exit(0)
 
 cache = root.parent / ".redstone-cache"
@@ -104,7 +90,6 @@ try:
     root.parent.mkdir(parents=True, exist_ok=True)
     rs.tauschen(staging, root)
     print(f"redstone: ready at {root} (way={res.get('way')}, {res.get('ms')} ms/frame)")
-    neural_engine()
 finally:
     shutil.rmtree(staging, ignore_errors=True)
     # Never keep AMD's DLL once converted (keep only LICENSE text in root/amd/).

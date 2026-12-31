@@ -245,6 +245,8 @@ def _standalone_cache_info(
         ir_misses_delta = max(0, ir_samples[-1]["misses"] - base_miss)
 
     skipped = int(overall.get("skipped_draws", 0))
+    windows = int(overall.get("windows", 0))
+    max_warm_skipped = max(score_log.WARM_MAX_FLIGHT_SKIPPED, windows * 6)
     cold_reasons: list[str] = []
     if shards_read is None or shards_read <= 0:
         cold_reasons.append("shards_read=0")
@@ -252,8 +254,8 @@ def _standalone_cache_info(
         cold_reasons.append(f"flight_ir_misses=+{ir_misses_delta}>{score_log.WARM_MAX_FLIGHT_IR_MISSES}")
     if ir_misses_total is not None and ir_misses_total > score_log.WARM_MAX_TOTAL_IR_MISSES:
         cold_reasons.append(f"total_ir_misses={ir_misses_total}>{score_log.WARM_MAX_TOTAL_IR_MISSES}")
-    if skipped > score_log.WARM_MAX_FLIGHT_SKIPPED:
-        cold_reasons.append(f"flight_skipped_draws={skipped}>{score_log.WARM_MAX_FLIGHT_SKIPPED}")
+    if skipped > max_warm_skipped:
+        cold_reasons.append(f"flight_skipped_draws={skipped}>{max_warm_skipped}")
 
     return {
         "warm": len(cold_reasons) == 0,

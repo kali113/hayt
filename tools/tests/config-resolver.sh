@@ -10,11 +10,36 @@ if [ ! -x "$CLI_BIN" ]; then
     CARGO_INCREMENTAL=0 cargo build -p hayt-cli
 fi
 
-# 1. List all 9 declarative profiles.
+# 1. List all 12 declarative profiles.
 profiles=$("$CLI_BIN" config profiles)
-for p in default 16gb-safe series-s-1080p-rt seriesx-1440p-rt seriesx-1440p-high-rt seriesx-1440p-pro-rt seriesx-4k-rt seriesx-4k-pro-rt bench-seriesx-1440p-nofg; do
+for p in default 16gb-safe max-fps-720p max-fps-1080p performance-1080p-rt series-s-1080p-rt seriesx-1440p-rt seriesx-1440p-high-rt seriesx-1440p-pro-rt seriesx-4k-rt seriesx-4k-pro-rt bench-seriesx-1440p-nofg; do
     printf '%s\n' "$profiles" | grep -qx "$p" || { echo "missing profile: $p" >&2; exit 1; }
 done
+
+# 1b. Fanless MacBook Air default profile (16 GB & 32 GB) thermal-steady verification.
+json_air16=$("$CLI_BIN" config --effective --profile default --host gpu=apple10,ram=16,macos=27,runtime=mast,fsr4=1,redstone=1,fanless=1 --format json)
+python3 - "$json_air16" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+v = data["env"]
+assert v.get("HAYT_OUTPUT") == "1280x720", v.get("HAYT_OUTPUT")
+assert v.get("HAYT_UPSCALER_MODE") == "performance", v.get("HAYT_UPSCALER_MODE")
+assert v.get("HAYT_FRAME_RATE") == "20", v.get("HAYT_FRAME_RATE")
+assert v.get("HAYT_REDSTONE_NEURAL") == "3", v.get("HAYT_REDSTONE_NEURAL")
+assert v.get("HAYT_FRAME_BUDGET", "") == "", v.get("HAYT_FRAME_BUDGET")
+assert not data.get("fallbacks"), data.get("fallbacks")
+PY
+json_air32=$("$CLI_BIN" config --effective --profile default --host gpu=apple10,ram=32,macos=27,runtime=mast,fsr4=1,redstone=1,fanless=1 --format json)
+python3 - "$json_air32" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+v = data["env"]
+assert v.get("HAYT_RAYS") == "1", v.get("HAYT_RAYS")
+assert v.get("HAYT_UPSCALER_MODE") == "performance", v.get("HAYT_UPSCALER_MODE")
+assert v.get("HAYT_FRAME_RATE") == "20", v.get("HAYT_FRAME_RATE")
+assert v.get("HAYT_REDSTONE_NEURAL") == "3", v.get("HAYT_REDSTONE_NEURAL")
+assert not data.get("fallbacks"), data.get("fallbacks")
+PY
 
 # 2. Apple 7 / 16 GB safety clamp & macOS 26 fallback JSON verification.
 json_a7=$("$CLI_BIN" config --effective --profile 16gb-safe --host gpu=apple7,ram=16,macos=15,runtime=crossarch,fsr4=0 --format json)
@@ -28,7 +53,10 @@ v = data["env"]
 assert v.get("HAYT_RAYS") == "0", f"expected HAYT_RAYS=0 on 16gb-safe, got {v.get('HAYT_RAYS')}"
 assert v.get("HAYT_METALFX_FG") == "0", f"expected FG=0 on macOS 15, got {v.get('HAYT_METALFX_FG')}"
 assert v.get("HAYT_AGX_FAST_VALU") == "0", f"expected AGX_FAST_VALU=0 on apple7, got {v.get('HAYT_AGX_FAST_VALU')}"
-assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "256", f"expected 256MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE") == "0", f"expected MEMCACHE=0 on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_ZLIB") == "0", f"expected MEMCACHE_ZLIB=0 on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_ZLIB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "0", f"expected 0MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB") == "0", f"expected 0MB zlib memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_ZLIB_MB')}"
 mem = data.get("memory_estimate")
 assert isinstance(mem, dict), f"missing memory_estimate: {data}"
 for key in ("low_mb", "high_mb", "overflow_mb", "working_set_mb", "effective_budget_mb", "host_ram_mb", "status", "headline", "advice", "breakdown"):
@@ -115,4 +143,89 @@ assert isinstance(d["redstone_installed"], bool), f"expected bool redstone_insta
 assert isinstance(d["mast_needs_upgrade"], bool), f"expected bool mast_needs_upgrade: {d}"
 PY
 
-echo "config-resolver: PASS (9 profiles, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json)"
+# 8. Fast Safe Mode (`--safe`) preserves shader_hash and reverts soaking defaults.
+norm_a9=$("$CLI_BIN" config --effective --profile seriesx-1440p-rt --host gpu=apple9,ram=64,macos=27,runtime=mast,fsr4=1,redstone=1 --format json)
+safe_a9=$("$CLI_BIN" config --effective --profile seriesx-1440p-rt --host gpu=apple9,ram=64,macos=27,runtime=mast,fsr4=1,redstone=1 --safe --format json)
+python3 - "$norm_a9" "$safe_a9" <<'PY'
+import json, sys
+n = json.loads(sys.argv[1])
+s = json.loads(sys.argv[2])
+assert n["shader_hash"] == s["shader_hash"], f"Fast --safe changed shader_hash: {n['shader_hash']} vs {s['shader_hash']}"
+assert s["safe_mode"] == "fast", s.get("safe_mode")
+assert s["env"].get("HAYT_METAL_CANONICAL_SPANS") == "0"
+assert s["env"].get("HAYT_METAL_LAZY_RESIDENCY") == "0"
+assert s["env"].get("HAYT_METALFX_FG") == "0"
+PY
+
+# 9. `hayt diagnose --json`, `--symptom water`, `--issue`, `workaround`, and confirmed `cache reset`.
+DIAG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hayt-diag-test.XXXXXX")"
+trap 'rm -rf "$DIAG_TMP"' EXIT
+
+cat >"$DIAG_TMP/redstone.log" <<'EOF'
+hayt-run: profile=default intent=11111111 effective=22222222 | host=apple9/64g/macos27/arm64-mast
+hayt_metal: Redstone FG failed to initialize (unsupported size)
+EOF
+diag_rs=$("$CLI_BIN" diagnose "$DIAG_TMP/redstone.log" --host gpu=apple9,ram=64,macos=27,runtime=mast,redstone=1 --json)
+python3 - "$diag_rs" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["confidence"] == "pinpointed", d
+assert d["candidates"][0]["id"] == "redstone-to-metalfx", d["candidates"][0]
+assert d["candidates"][0]["env_overrides"].get("HAYT_METALFX_FG") == "1"
+PY
+
+cat >"$DIAG_TMP/cache.log" <<'EOF'
+hayt-run: profile=default intent=11111111 effective=22222222 | host=apple10/16g/macos27/arm64-mast
+hayt_metal: MTLBinaryArchive load failed: corrupt binary archive
+EOF
+diag_cache=$("$CLI_BIN" diagnose "$DIAG_TMP/cache.log" --host gpu=apple10,ram=16,macos=27,runtime=mast --json)
+python3 - "$diag_cache" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["confidence"] == "pinpointed", d
+c0 = d["candidates"][0]
+assert c0["id"] == "bypass-cache" and c0["cache_bypass"] is True and c0["requires_confirmation"] is True, c0
+assert "Are you sure" in (c0.get("confirmation_prompt") or ""), c0
+PY
+
+diag_water=$("$CLI_BIN" diagnose "$DIAG_TMP/redstone.log" --host gpu=apple7,ram=16,macos=27,runtime=mast --symptom water --json)
+python3 - "$diag_water" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert any(c["env_overrides"].get("HAYT_METAL_CANONICAL_SPANS") == "0" for c in d["candidates"]), d["candidates"]
+PY
+
+# Hermetic workaround add -> list --json -> config apply -> remove
+WA_FILE="$DIAG_TMP/workarounds.toml"
+HAYT_WORKAROUNDS_FILE="$WA_FILE" "$CLI_BIN" workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water test" >/dev/null
+wa_json=$(HAYT_WORKAROUNDS_FILE="$WA_FILE" "$CLI_BIN" workaround list --json)
+python3 - "$wa_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert len(d["workarounds"]) == 1 and d["workarounds"][0]["key"] == "HAYT_METAL_CANONICAL_SPANS", d
+PY
+wa_cfg=$(HAYT_WORKAROUNDS_FILE="$WA_FILE" "$CLI_BIN" config --effective --host gpu=apple9,ram=64,macos=27,runtime=mast --format json)
+python3 - "$wa_cfg" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["env"].get("HAYT_METAL_CANONICAL_SPANS") == "0", d["env"].get("HAYT_METAL_CANONICAL_SPANS")
+assert d["sources"].get("HAYT_METAL_CANONICAL_SPANS", "").startswith("workaround:"), d["sources"]
+PY
+HAYT_WORKAROUNDS_FILE="$WA_FILE" "$CLI_BIN" workaround remove HAYT_METAL_CANONICAL_SPANS >/dev/null
+
+# Confirmed cache reset: refuses non-interactively without --yes, succeeds with --yes and preserves saves
+mkdir -p "$DIAG_TMP/cache/shaders/b1" "$DIAG_TMP/cache/pipelines" "$DIAG_TMP/cache/saves"
+printf 'x' >"$DIAG_TMP/cache/shaders/b1/a.air"
+printf 'y' >"$DIAG_TMP/cache/pipelines/p.bin"
+printf 'save' >"$DIAG_TMP/cache/saves/slot0.sav"
+if "$CLI_BIN" cache reset --dir "$DIAG_TMP/cache" </dev/null >/dev/null 2>&1; then
+    echo "expected cache reset without --yes to refuse non-interactively" >&2
+    exit 1
+fi
+test -f "$DIAG_TMP/cache/shaders/b1/a.air"
+"$CLI_BIN" cache reset --dir "$DIAG_TMP/cache" --yes >/dev/null
+test ! -d "$DIAG_TMP/cache/shaders"
+test ! -d "$DIAG_TMP/cache/pipelines"
+test -f "$DIAG_TMP/cache/saves/slot0.sav"
+
+echo "config-resolver: PASS (12 profiles, fanless Air defaults, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, safe mode, diagnose, workarounds, confirmed cache reset)"

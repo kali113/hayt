@@ -125,7 +125,7 @@ pub(crate) const USER_GROUP_BASE: u32 = REPLACE_TAG | 0x104;
 pub(crate) const USER_RTAS: u32 = REPLACE_TAG | 0x105;
 
 /// Whether `t<slot> space1` is a host structure's slot.
-pub(crate) fn is_rtas_slot(slot: u8) -> bool {
+fn is_rtas_slot(slot: u8) -> bool {
     (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(&slot)
 }
 

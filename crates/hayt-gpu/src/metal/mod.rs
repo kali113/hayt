@@ -443,7 +443,6 @@ fn make() -> Result<Metal, String> {
     let resolved_cfg = hayt_core::run_config::resolve_from_process(None);
     let mut bridge_cfg = hayt_metal_proto::config::BridgeConfig::from_env_map(&resolved_cfg.env_map());
     bridge_cfg.set_redstone_math(hayt_core::run_config::redstone_math_for_host(resolved_cfg.host.gpu_family));
-    bridge_cfg.set_redstone_neural(hayt_core::run_config::redstone_neural_for_host(resolved_cfg.host.gpu_family));
     // SAFETY: BridgeConfig is #[repr(C)] of u64 fields matching bridge/metal/bridge-config.h.
     // Applied before Call::Init so Init-time bridge helpers read the typed config on first call.
     unsafe { bridge.call(Call::Configure, &mut bridge_cfg) };
@@ -726,7 +725,7 @@ impl Metal {
             &[one] => self.release(one),
             many => {
                 let mut a = Args { handles: many.as_ptr() as u64, count: many.len() as u64 };
-                // SAFETY: entry 35's struct (`struct release_many_args`); the handles are no longer used.
+                // SAFETY: entry 36's struct (`struct release_many_args`); the handles are no longer used.
                 unsafe { self.bridge.call(Call::ReleaseMany, &mut a) };
             }
         }
@@ -1192,9 +1191,10 @@ struct Presenting {
     worst_ns: u64,
     hitches: u32,
     before: ([u64; 4], usize),
-    /// At the frame before: the guard lock's waits (us), and the bridge's
-    /// submit, the GPU's busy and the uploads' time (ns), all since the start.
-    clocks: [u64; 4],
+    /// At the frame before: the guard lock's waits, bridge submit, GPU busy,
+    /// uploads, heap sync, reap, present-slot wait, and submit-worker idle wait
+    /// (all in ns since the start).
+    clocks: [u64; 8],
     /// The GPU's busy time since the start, summed from [`GPU_NS`] (which
     /// the frame line resets), and what that showed at the frame before.
     gpu_all: u64,
@@ -1294,6 +1294,16 @@ fn hitch_look(stacks_left: bool) -> Duration {
 fn hitch_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| std::env::var("HAYT_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+#[cfg(windows)]
+pub(crate) fn hitch_enabled() -> bool {
+    hitch_ms() != 0
+}
+
+#[cfg(any(windows, test))]
+fn hitch_delta_ms(curr: [u64; 8], prev: [u64; 8]) -> [f64; 8] {
+    std::array::from_fn(|i| curr[i].saturating_sub(prev[i]) as f64 / 1e6)
 }
 
 #[cfg(windows)]
@@ -1486,6 +1496,8 @@ impl Metal {
             pq: u64::from(pq),
             ..Default::default()
         };
+        let limit = hitch_ms();
+        let present_start = (limit != 0).then(Instant::now);
         // SAFETY: the entry's struct.
         let status = unsafe { self.bridge.call(Call::Present, &mut args) };
         // The bridge has stopped presenting after Metal revoked access.
@@ -1510,7 +1522,6 @@ impl Metal {
             if queue::stats_timing_on() {
                 p.frame_times.push(took);
             }
-            let limit = hitch_ms();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
                 let wraps = memory::counts().1;
@@ -1522,20 +1533,33 @@ impl Metal {
                     SUBMIT_ALL_NS.load(Ordering::Relaxed),
                     p.gpu_all,
                     queue::upload_all_ns(),
+                    queue::sync_all_ns(),
+                    queue::reap_all_ns(),
+                    queue::present_wait_all_ns(),
+                    queue::submit_wait_all_ns(),
                 ];
                 if took >= limit * 1_000_000 {
                     p.hitches += 1;
                     let new: [u64; 4] = std::array::from_fn(|i| made[i].saturating_sub(p.before.0[i]));
-                    let ms = |i: usize| clocks[i].saturating_sub(p.clocks[i]) as f64 / 1e6;
+                    let delta = hitch_delta_ms(clocks, p.clocks);
+                    let present_ms = present_start
+                        .map_or(0.0, |s| now.saturating_duration_since(s).as_nanos() as f64 / 1e6);
+                    let drawable_wait_ms = args.waited_ns as f64 / 1e6;
                     // What stood in the frame: the guard lock's waits are all
                     // threads' together, so they can pass the frame's length.
                     tracing::info!(
                         frame,
                         ms = format_args!("{:.0}", took as f64 / 1e6),
-                        guard_wait_ms = format_args!("{:.0}", ms(0)),
-                        submit_ms = format_args!("{:.0}", ms(1)),
-                        gpu_ms = format_args!("{:.0}", ms(2)),
-                        upload_ms = format_args!("{:.0}", ms(3)),
+                        guard_wait_ms = format_args!("{:.0}", delta[0]),
+                        submit_ms = format_args!("{:.0}", delta[1]),
+                        present_ms = format_args!("{:.0}", present_ms),
+                        drawable_wait_ms = format_args!("{:.0}", drawable_wait_ms),
+                        gpu_ms = format_args!("{:.0}", delta[2]),
+                        upload_ms = format_args!("{:.0}", delta[3]),
+                        sync_ms = format_args!("{:.0}", delta[4]),
+                        reap_ms = format_args!("{:.0}", delta[5]),
+                        present_wait_ms = format_args!("{:.0}", delta[6]),
+                        sub_wait_ms = format_args!("{:.0}", delta[7]),
                         new_pipelines = ?new,
                         new_wraps = wraps as i64 - p.before.1 as i64,
                         "metal hitch: a frame longer than HAYT_METAL_HITCH_MS"
@@ -1920,5 +1944,16 @@ mod stats_tests {
         let m4_full = super::inspect_archive_dir(dir.path(), Some(true));
         assert_eq!(m4_full.compute_shards, 1);
         assert_eq!(m4_full.graphics_shards, 4);
+    }
+}
+
+#[cfg(test)]
+mod hitch_tests {
+    #[test]
+    fn hitch_delta_ms_computes_deltas_and_saturates() {
+        let prev = [1_000_000, 10_000_000, 20_000_000, 5_000_000, 2_000_000, 8_000_000, 3_000_000, 50_000_000];
+        let curr = [3_500_000, 25_000_000, 15_000_000, 9_000_000, 5_500_000, 17_000_000, 3_000_000, 115_000_000];
+        let delta = super::hitch_delta_ms(curr, prev);
+        assert_eq!(delta, [2.5, 15.0, 0.0, 4.0, 3.5, 9.0, 0.0, 65.0]);
     }
 }

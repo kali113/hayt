@@ -14,9 +14,10 @@ import struct
 import uuid
 
 VERSION, OPSET = 7, 'CoreML6'
-BOOL, STRING, HALF, INT = 1, 2, 10, 23                                  # MIL.proto, DataType
-ARRAY_HALF = 65552                                                      # FeatureTypes.proto, ArrayDataType.FLOAT16
-BLOB_HALF = 1                                                           # BlobDataType.Float16
+VERSION7, OPSET7 = 8, 'CoreML7'
+BOOL, STRING, HALF, FLOAT32, INT8, INT, UINT8 = 1, 2, 10, 11, 21, 23, 31  # MIL.proto, DataType
+ARRAY_HALF, ARRAY_FLOAT32, ARRAY_INT8 = 65552, 65568, 131080            # FeatureTypes.proto, ArrayDataType
+BLOB_HALF, BLOB_UINT8, BLOB_INT8 = 1, 3, 4                              # BlobDataType
 
 
 # ---- Protobuf: Nummer des Feldes und Art, dann der Wert ----------------------------------------------------------------------------------------------------
@@ -69,10 +70,23 @@ def constant(v):
     return value(BOOL if isinstance(v[0], bool) else INT, (len(v),), 3 if isinstance(v[0], bool) else 2, b''.join(map(varint, v)))
 
 
+def _array_dtype(mil_dtype):
+    if mil_dtype == HALF:
+        return ARRAY_HALF
+    if mil_dtype == FLOAT32:
+        return ARRAY_FLOAT32
+    if mil_dtype == INT8:
+        return ARRAY_INT8
+    raise ValueError('unsupported feature dtype %d' % mil_dtype)
+
+
 class Net:
     """Ein Netz. Jede Schicht gibt den Namen ihres Ergebnisses; shape sagt dessen Groesse."""
 
-    def __init__(self, **inputs):
+    def __init__(self, version=VERSION, opset=OPSET, input_dtypes=None, output_dtypes=None, **inputs):
+        self.version, self.opset = version, opset
+        self.input_dtypes = dict(input_dtypes or {})
+        self.output_dtypes = dict(output_dtypes or {})
         self.shape = {n: tuple(s) for n, s in inputs.items()}
         self.inputs, self.outputs, self.steps, self.count = list(inputs), [], [], 0
         self.weights, self.blobs = bytearray(64), 0                     # vorn steht, wie viele Stuecke folgen
@@ -82,11 +96,13 @@ class Net:
         self.count += 1
         return '%s_%d' % (what, self.count)
 
-    def step(self, op, shapes, arguments, attributes=b'', names=None):
+    def step(self, op, shapes, arguments, attributes=b'', names=None, dtypes=None):
         names = names or [self.name(op) for _ in shapes]
+        dtypes = dtypes or [HALF]*len(shapes)
         self.shape.update(zip(names, shapes))
         binds = b''.join(entry(2, key, b''.join(part(1, part(1, n)) for n in ([v] if isinstance(v, str) else v))) for key, v in arguments.items())
-        self.steps.append(part(3, part(1, op), binds, *[part(3, part(1, n), part(2, kind(HALF, s))) for n, s in zip(names, shapes)], entry(5, 'name', constant(names[0])), attributes))
+        outs = [part(3, part(1, n), part(2, kind(dt, s))) for n, s, dt in zip(names, shapes, dtypes)]
+        self.steps.append(part(3, part(1, op), binds, *outs, entry(5, 'name', constant(names[0])), attributes))
         return names
 
     def const(self, v):
@@ -95,6 +111,15 @@ class Net:
         data = STRING if isinstance(v, str) else BOOL if isinstance(v[0] if listed else v, bool) else HALF if isinstance(v, float) else INT
         self.steps.append(part(3, part(1, 'const'), part(3, part(1, name), part(2, kind(data, (len(v),) if listed else ()))), entry(5, 'name', constant(name)), entry(5, 'val', constant(v))))
         return name
+
+    def const_typed(self, data, shape, packed, field):
+        name = self.name('ct')
+        self.steps.append(part(3, part(1, 'const'), part(3, part(1, name), part(2, kind(data, shape))),
+                               entry(5, 'name', constant(name)), entry(5, 'val', value(data, shape, field, packed))))
+        return name
+
+    def const_i8(self, v):
+        return self.const_typed(INT8, (), struct.pack('<b', int(v)), 7)
 
     def blob(self, halves, shape):
         """Gewichte in weight.bin: 64 Bytes Beschreibung, dahinter die Zahlen, beides auf 64 Bytes"""
@@ -113,22 +138,63 @@ class Net:
         self.steps.append(part(3, part(1, 'const'), part(3, part(1, name), part(2, kind(HALF, shape))), entry(5, 'name', constant(name)), entry(5, 'val', where)))
         return name
 
+    def _blob_value(self, data, shape, blob_dtype, mil_dtype):
+        self.weights += bytes(-len(self.weights) % 64)
+        at = len(self.weights)
+        self.weights += struct.pack('<IIQQQ32x', 0xDEADBEEF, blob_dtype, len(data), at+64, 0)+data
+        self.blobs += 1
+        return part(2, kind(mil_dtype, shape))+part(5, part(1, '@model_path/weights/weight.bin'), number(2, at))
+
+    def blob_i8(self, data_bytes, shape):
+        want = 1
+        for n in shape:
+            want *= n
+        if len(data_bytes) != want:
+            raise ValueError('%d bytes of int8 weights instead of %d' % (len(data_bytes), want))
+        return self._blob_value(data_bytes, shape, BLOB_INT8, INT8)
+
+    def w8_affine(self, q_bytes, shape, scales_f16, axis=0):
+        """CoreML7 constexpr_affine_dequantize: symmetric per-channel INT8 weights -> FP16 tensor.
+        MIL requires quantized_data, zero_point, scale, and axis as op attributes (field 5)."""
+        scale_shape = (shape[axis],)
+        scale_data = scales_f16.tobytes()
+        if len(scale_data) != 2 * scale_shape[0]:
+            raise ValueError('%d bytes of scales instead of %d' % (len(scale_data), 2 * scale_shape[0]))
+        attrs = (entry(5, 'quantized_data', self.blob_i8(q_bytes, shape))
+                 + entry(5, 'zero_point', value(INT8, (), 7, struct.pack('<b', 0)))
+                 + entry(5, 'scale', self._blob_value(scale_data, scale_shape, BLOB_HALF, HALF))
+                 + entry(5, 'axis', constant(axis)))
+        return self.step('constexpr_affine_dequantize', [shape], {}, attributes=attrs)[0]
+
+    def q_dq(self, x, scale_f16):
+        """CoreML7 symmetric INT8 quantize -> dequantize activation bracket (W8A8 hint for ANE)."""
+        zp = self.const_i8(0)
+        sc = self.const(float(scale_f16))
+        q = self.step('quantize', [self.shape[x]], {
+            'input': x, 'zero_point': zp, 'scale': sc, 'output_dtype': self.const('int8'),
+        }, dtypes=[INT8])[0]
+        return self.step('dequantize', [self.shape[x]], {
+            'input': q, 'zero_point': zp, 'scale': sc,
+        }, dtypes=[HALF])[0]
+
     # ---- Schichten
-    def conv(self, x, weights, shape, bias=None, stride=1, before=0, after=0, groups=1):
+    def conv(self, x, weights, shape, bias=None, stride=1, before=0, after=0, groups=1, weight_expr=None):
         """weights: (Ausgaenge, Eingaenge je Gruppe, Zeilen, Spalten). before, after: Nullen vor und hinter Zeilen und Spalten"""
         _, _, h, w = self.shape[x]
         size = [(n+before+after-k)//stride+1 for n, k in zip((h, w), shape[2:])]
-        a = {'x': x, 'weight': self.blob(weights, shape), 'strides': self.const([stride]*2), 'pad_type': self.const('custom'), 'pad': self.const([before, after]*2),
+        w_name = weight_expr if weight_expr is not None else self.blob(weights, shape)
+        a = {'x': x, 'weight': w_name, 'strides': self.const([stride]*2), 'pad_type': self.const('custom'), 'pad': self.const([before, after]*2),
              'dilations': self.const([1, 1]), 'groups': self.const(groups)}
         if bias is not None:
             a['bias'] = self.blob(bias, (shape[0],))
         return self.step('conv', [(1, shape[0], *size)], a)[0]
 
-    def double(self, x, weights, shape, bias):
+    def double(self, x, weights, shape, bias, weight_expr=None):
         """2x2 zurueck auf die doppelte Groesse. weights: (Eingaenge, Ausgaenge, 2, 2)"""
         _, _, h, w = self.shape[x]
+        w_name = weight_expr if weight_expr is not None else self.blob(weights, shape)
         return self.step('conv_transpose', [(1, shape[1], 2*h, 2*w)], {
-            'x': x, 'weight': self.blob(weights, shape), 'bias': self.blob(bias, (shape[1],)), 'strides': self.const([2, 2]), 'pad_type': self.const('valid'),
+            'x': x, 'weight': w_name, 'bias': self.blob(bias, (shape[1],)), 'strides': self.const([2, 2]), 'pad_type': self.const('valid'),
             'pad': self.const([0]*4), 'dilations': self.const([1, 1]), 'groups': self.const(1)})[0]
 
     def leaky(self, x, slope):
@@ -157,16 +223,17 @@ class Net:
 
     def output(self, x, name):
         """Was herauskommt, unter diesem Namen"""
-        self.outputs += self.step('identity', [self.shape[x]], {'x': x}, names=[name])
+        dt = self.output_dtypes.get(name, HALF)
+        self.outputs += self.step('identity', [self.shape[x]], {'x': x}, names=[name], dtypes=[dt])
 
     # ---- Schreiben
     def model(self):
-        def told(name):                                                 # FeatureDescription
-            return part(1, name)+part(3, part(5, part(1, b''.join(map(varint, self.shape[name]))), number(2, ARRAY_HALF)))
+        def told(name, dt):                                             # FeatureDescription
+            return part(1, name)+part(3, part(5, part(1, b''.join(map(varint, self.shape[name]))), number(2, _array_dtype(dt))))
         block = b''.join(part(2, n) for n in self.outputs)+b''.join(self.steps)
-        function = b''.join(part(1, part(1, n), part(2, kind(HALF, self.shape[n]))) for n in self.inputs)+part(2, OPSET)+entry(3, OPSET, block)
-        about = b''.join(part(1, told(n)) for n in self.inputs)+b''.join(part(10, told(n)) for n in self.outputs)
-        return number(1, VERSION)+part(2, about)+part(502, number(1, 1), entry(2, 'main', function))
+        function = b''.join(part(1, part(1, n), part(2, kind(self.input_dtypes.get(n, HALF), self.shape[n]))) for n in self.inputs)+part(2, self.opset)+entry(3, self.opset, block)
+        about = b''.join(part(1, told(n, self.input_dtypes.get(n, HALF))) for n in self.inputs)+b''.join(part(10, told(n, self.output_dtypes.get(n, HALF))) for n in self.outputs)
+        return number(1, self.version)+part(2, about)+part(502, number(1, 1), entry(2, 'main', function))
 
     def write(self, folder):
         """Das Paket. Derselbe Inhalt gibt dieselben Bytes."""

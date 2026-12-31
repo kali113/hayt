@@ -97,6 +97,7 @@ inline std::string text(const char *form, ...)
 }
 inline void say(char *why, size_t n, const std::string &what) { if (why && n) snprintf(why, n, "%s", what.c_str()); }
 inline std::string string_of(NSError *error) { return error.localizedDescription.UTF8String ?: "no reason given"; }
+inline bool turned_off(const char *name) { const char *e = getenv(name); return e && !strcmp(e, "0"); }
 
 // Reads JSON without trusting it. The first thing wrong is kept, and what is read after it is empty.
 struct Reader {
@@ -482,6 +483,12 @@ struct RSNet {
     RSFrame last = {}, older = {};
     rsnet::Acts acts;                            // empty until rs_neural_open
     unsigned turns = 0;                          // pictures so far
+    std::string folder_path;                     // for lazy weights reload on GPU fallback
+    bool gpu_dormant = false;                    // weights released + scratch marked volatile
+    bool acts_zero_scratch = false;              // true when acts reference neither scratch nor weights
+    bool acts_has_clean = false;                 // true when acts include rs_clean_other_neural
+    int acts_shares_tex = -1;                    // texture index of neural_shares IOSurface (planar R16F)
+    std::vector<bool> acts_buffer_used;          // true for buffers referenced by acts (never mark volatile)
 };
 
 namespace rsnet {
@@ -576,7 +583,15 @@ inline bool prepare(RSNet &net, const Folder &folder, id<MTLComputePipelineState
     if (!net.buffers[Weights]) return false;
     net.buffers[Weights].label = @"Redstone weights";
     NSUInteger most = 16;
-    for (const Room &room : net.plan.buffers) {
+    std::vector<bool> buf_used(OwnBuffers + net.plan.buffers.size(), false);
+    for (const Step &s : net.way.steps) {
+        if (s.how == Indirect && s.lists < buf_used.size()) buf_used[s.lists] = true;
+        for (const Bind &b : s.binds)
+            if (b.kind == Buffer && b.which < buf_used.size()) buf_used[b.which] = true;
+    }
+    for (size_t i = 0; i < net.plan.buffers.size(); i++) {
+        if (!buf_used[OwnBuffers + i]) { net.buffers.push_back(nil); continue; }
+        const Room &room = net.plan.buffers[i];
         id<MTLBuffer> b = [device newBufferWithLength:room.bytes options:MTLResourceStorageModePrivate];
         if (!b) return false;
         b.label = [@"Redstone " stringByAppendingString:@(room.name.c_str())];
@@ -603,7 +618,7 @@ inline bool prepare(RSNet &net, const Folder &folder, id<MTLComputePipelineState
     s.minFilter = s.magFilter = MTLSamplerMinMagFilterNearest;
     net.samplers[0] = [device newSamplerStateWithDescriptor:s];
     // Colors are read between the pixels: closer to the real picture than the nearest one, and it costs nothing.
-    s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
+    if (!turned_off("HAYT_REDSTONE_LINEAR")) s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
     net.samplers[1] = [device newSamplerStateWithDescriptor:s];
     id<MTLBuffer> zero = [device newBufferWithLength:most options:MTLResourceStorageModePrivate];
     id<MTLBuffer> flags = [device newBufferWithLength:32 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
@@ -613,7 +628,8 @@ inline bool prepare(RSNet &net, const Folder &folder, id<MTLComputePipelineState
     memset(flags.contents, 0xff, flags.length);
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     [blit fillBuffer:zero range:NSMakeRange(0, most) value:0];
-    for (size_t i = OwnBuffers; i < net.buffers.size(); i++) [blit fillBuffer:net.buffers[i] range:NSMakeRange(0, net.buffers[i].length) value:0];
+    for (size_t i = OwnBuffers; i < net.buffers.size(); i++)
+        if (net.buffers[i]) [blit fillBuffer:net.buffers[i] range:NSMakeRange(0, net.buffers[i].length) value:0];
     for (size_t i = 0; i < net.plan.textures.size(); i++) {
         const Picture &p = net.plan.textures[i];
         [blit copyFromBuffer:zero sourceOffset:0 sourceBytesPerRow:NSUInteger(p.w) * p.bytes sourceBytesPerImage:NSUInteger(p.w) * p.h * p.bytes sourceSize:MTLSizeMake(p.w, p.h, 1)
@@ -678,6 +694,7 @@ inline RSNet *rs_open(id<MTLDevice> device, NSString *folder, MTLPixelFormat for
             net->way = *one;
             net->device = device;
             net->format = format;
+            net->folder_path = folder.UTF8String ?: "";
             id<MTLComputePipelineState> check = nil;
             if (compile(*net, files, &check, wrong) && prepare(*net, files, check, wrong)) {
                 if (!first.empty()) fprintf(stderr, "hayt_metal: AMD Redstone takes the way %s, for %s\n", one->name.c_str(), first.c_str());
@@ -835,11 +852,73 @@ inline void passed(RSNet *net, id<MTLCommandBuffer> commands, const RSFrame *fra
     net->queue = commands.commandQueue;
     net->older = net->last;
     net->last = *frame;
-    net->history = reset ? 1 : std::min(net->history + 1, 2u);       // behind a cut there is one, and no way from it to the ones before
+    net->history = reset ? 1 : std::min(net->history + 1, 2u);
     net->turns++;
 }
 
 } // namespace rsnet
+
+// Restores lazy GPU weights and non-volatile scratch when falling back from dormant ANE mode.
+inline bool rs_ensure_gpu_ready(RSNet *net, id<MTLCommandBuffer> commands, std::string &why)
+{
+    using namespace rsnet;
+    if (!net || !net->gpu_dormant) return true;
+    if (!net->buffers[Weights]) {
+        Folder files;
+        if (!files.open(@(net->folder_path.c_str()), why)) return false;
+        NSData *weights = files.get(net->way.weights, why);
+        if (!weights) return false;
+        id<MTLBuffer> wb = [net->device newBufferWithBytes:weights.bytes length:weights.length options:MTLResourceStorageModeShared];
+        if (!wb) { why = "no memory to reload Redstone GPU weights"; return false; }
+        wb.label = @"Redstone weights";
+        net->buffers[Weights] = wb;
+    }
+    std::vector<id<MTLBuffer>> to_zero;
+    for (size_t i = OwnBuffers; i < net->buffers.size(); i++) {
+        id<MTLBuffer> b = net->buffers[i];
+        if (!b || (i < net->acts_buffer_used.size() && net->acts_buffer_used[i])) continue;
+        MTLPurgeableState prev = [b setPurgeableState:MTLPurgeableStateNonVolatile];
+        if (prev == MTLPurgeableStateEmpty) to_zero.push_back(b);
+    }
+    if (!to_zero.empty()) {
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        if (!blit) { why = "cannot zero purged Redstone scratch"; return false; }
+        for (id<MTLBuffer> b : to_zero) [blit fillBuffer:b range:NSMakeRange(0, b.length) value:0];
+        [blit endEncoding];
+    }
+    net->gpu_dormant = false;
+    return true;
+}
+
+// Marks GPU fallback memory dormant (releases weights-simd.bin + sets scratch volatile) when ANE acts use 0 bytes of scratch/weights.
+// Buffers referenced by acts (e.g. splat32, clean_*) remain NonVolatile.
+inline bool rs_neural_dormant_gpu(RSNet *net, bool dormant)
+{
+    if (!net || !dormant || !net->acts_zero_scratch || net->gpu_dormant) return false;
+    net->buffers[rsnet::Weights] = nil;
+    for (size_t i = rsnet::OwnBuffers; i < net->buffers.size(); i++)
+        if (net->buffers[i] && !(i < net->acts_buffer_used.size() && net->acts_buffer_used[i]))
+            [net->buffers[i] setPurgeableState:MTLPurgeableStateVolatile];
+    net->gpu_dormant = true;
+    return true;
+}
+
+// Total allocated Metal bytes across buffers and textures currently held by RSNet (excludes volatile/nil).
+inline size_t rs_allocated_bytes(const RSNet *net)
+{
+    if (!net) return 0;
+    size_t total = 0;
+    for (size_t i = 0; i < net->buffers.size(); i++) {
+        id<MTLBuffer> b = net->buffers[i];
+        if (!b) continue;
+        if (net->gpu_dormant && i >= rsnet::OwnBuffers && !(i < net->acts_buffer_used.size() && net->acts_buffer_used[i])) continue;
+        total += b.allocatedSize;
+    }
+    for (id<MTLBuffer> b : net->consts) if (b) total += b.allocatedSize;
+    for (id<MTLTexture> t : net->textures) if (t) total += t.allocatedSize;
+    if (net->copy) total += net->copy.allocatedSize;
+    return total;
+}
 
 // Puts one picture into `commands`. -1: nothing was put in and the history is as it was (`why`). 0: this picture begins a history. 1: `output` gets the picture
 // between the last one and this one. One thread at a time, all command buffers of one queue, committed in this order.
@@ -849,6 +928,8 @@ inline int rs_encode(RSNet *net, id<MTLCommandBuffer> commands, const RSInput *i
     Turn t;
     const char *wrong = "";
     if (!begin(net, commands, in, frame, true, t, wrong)) { say(why, n, wrong); return -1; }
+    std::string wake_err;
+    if (!rs_ensure_gpu_ready(net, commands, wake_err)) { say(why, n, wake_err); return -1; }
     id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
     if (!e) { say(why, n, "the command buffer takes no more work"); return -1; }
     const std::vector<Step> &steps = net->way.steps;
@@ -872,7 +953,7 @@ inline int rs_encode(RSNet *net, id<MTLCommandBuffer> commands, const RSInput *i
 // ---- The way over the Neural Engine ----------------------------------------------------------------------------------------------------------------------------
 // Both networks can be calculated by the Neural Engine instead of the graphics chip (redstone-neural.h), which then does what is left in three acts: the motion, both pictures
 // made small | moving them along the way that was found | putting the picture together. Between two acts lie the two calls of the Neural Engine. Their numbers go through four
-// surfaces, which the graphics chip sees as textures. Who does not call rs_neural_open pays nothing for it. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+// surfaces, which the graphics chip sees as textures. Who does not call rs_neural_open pays nothing for it. Idea and first working version: 6e656f73, issue 73.
 
 // The memory of one of these fields, a channel's rows below the other's.
 struct RSSurface { IOSurfaceRef surface; unsigned w, h; };
@@ -913,6 +994,7 @@ inline bool read_acts(NSData *data, const Plan &plan, const std::string &of, con
         NSDictionary *s = r.dict(own[name], "a source");
         Source one;
         one.file = r.file(s[@"file"], "a source's file");
+        one.fast = [s[@"functions"] isEqual:@"fast"];
         two(s[@"std"], "a source's std", one.major, one.minor);
         if (one.major < 2 || one.major > 4 || one.minor > 9) r.bad("a source's std is unknown");
         const std::string called = r.word(name, "a source's name");
@@ -978,12 +1060,32 @@ inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder, con
         }
         net->programs.insert(net->programs.end(), made.begin(), made.end());
         net->textures.insert(net->textures.end(), seen.begin(), seen.end());
+        net->acts_shares_tex = int(net->textures.size() - 1);
+        bool uses_gpu_mem = false, has_clean = false;
+        std::vector<bool> buf_used(net->buffers.size(), false);
+        const int scratch_idx = find(buffer_names(net->plan), "scratch");
+        for (const Step &s : acts.steps) {
+            if (s.run >= 0 && size_t(s.run) < way.programs.size() && way.programs[size_t(s.run)].kernel == "rs_clean_other_neural") has_clean = true;
+            if (s.how == Indirect) {
+                if (s.lists < buf_used.size()) buf_used[s.lists] = true;
+                if (s.lists == Weights || (scratch_idx >= 0 && s.lists == scratch_idx)) uses_gpu_mem = true;
+            }
+            for (const Bind &b : s.binds) {
+                if (b.kind != Buffer) continue;
+                if (b.which < buf_used.size()) buf_used[b.which] = true;
+                if (b.which == Weights || (scratch_idx >= 0 && b.which == scratch_idx)) uses_gpu_mem = true;
+            }
+        }
+        net->acts_zero_scratch = !uses_gpu_mem;
+        net->acts_has_clean = has_clean;
+        net->acts_buffer_used = std::move(buf_used);
         net->acts = std::move(acts);
         say(why, n, "");
         return true;
     }
 }
 inline bool rs_neural(const RSNet *net) { return net && !net->acts.steps.empty(); }
+inline bool rs_neural_has_clean(const RSNet *net) { return net && net->acts_has_clean; }
 
 // One act of a picture. Act 0 takes the place of rs_encode, with the same rules and the same answer, but the caller always hands over the last color: without it the picture begins a
 // history. The history moves on with it, so acts 1 and 2 may be left out: after a 0 there is nothing for them to show, and after a 1 when the Neural Engine is late. They may go to

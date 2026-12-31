@@ -298,17 +298,34 @@ struct PrewarmProgress: Equatable {
 
     var stageTitle: String {
         switch stage {
-        case "shaders": return "Preparing shaders & Metal IR"
+        case "shaders": return "Preparing base shaders & Metal IR"
         case "pipelines": return "Building Metal pipelines"
-        case "done": return "Shaders ready"
-        default: return "Preparing shaders"
+        case "done": return "Base shaders ready"
+        default: return "Preparing base shaders"
         }
     }
 
+    func stepInfo(mode: String, hasEarlyPipelines: Bool) -> (step: Int, total: Int)? {
+        if mode == "recent" { return nil }
+        if mode == "pipelines" {
+            return (stage == "shaders" ? 1 : 2, 2)
+        }
+        if stage == "pipelines" || hasEarlyPipelines {
+            return (stage == "shaders" ? 1 : 2, 2)
+        }
+        return nil
+    }
+
     var detailLine: String {
-        if stage == "done" { return "Cache ready." }
+        if stage == "done" { return "Base cache ready. New scenes in game cache once on first sight." }
         if total <= 0 {
-            return elapsedSeconds > 0 ? "Indexing… · \(elapsedSeconds)s" : "Indexing…"
+            let label: String
+            switch stage {
+            case "pipelines": label = "Indexing pipelines…"
+            case "shaders": label = "Scanning shaders…"
+            default: label = "Indexing…"
+            }
+            return elapsedSeconds > 0 ? "\(label) · \(elapsedSeconds)s" : label
         }
         let fmt = NumberFormatter()
         fmt.numberStyle = .decimal
@@ -368,5 +385,225 @@ enum PrewarmGateState: Equatable {
     var isWarm: Bool {
         if case .warm = self { return true }
         return false
+    }
+}
+
+/// Hardware-fit advisory for M1/M2 and 16-18 GB Macs running over-specced graphics overrides,
+/// surfaced inside the Play & Graphics Hardware-Fit Card (`MemoryFitCard`) alongside RAM warnings.
+struct HardwareFitAdvisory: Equatable {
+    let title: String
+    let message: String
+    let targetProfileID: String
+    let buttonTitle: String
+
+    private static func outputWidthPx(_ raw: String?) -> Int? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.isEmpty { return nil }
+        if s == "4k" || s == "2160p" { return 3840 }
+        if s == "1440p" { return 2560 }
+        if s == "1080p" { return 1920 }
+        if let x = s.firstIndex(of: "x") {
+            return Int(s[..<x].trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+
+    static func evaluate(config: EffectiveConfig) -> HardwareFitAdvisory? {
+        let env = config.env
+        var heavy: [String] = []
+        if env["HAYT_CONSOLE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series-x" {
+            heavy.append("Series X")
+        }
+        let rays = (env["HAYT_RAYS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !rays.isEmpty && rays != "0" && rays != "off" {
+            heavy.append("Ray tracing")
+        }
+        if env["HAYT_PRO"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+            heavy.append("Pro graphics")
+        }
+        if env["HAYT_FULL_REFLECTIONS"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+            heavy.append("Full reflections")
+        }
+        if let w = outputWidthPx(env["HAYT_OUTPUT"]), w >= 2560 {
+            heavy.append("1440p+ output")
+        }
+        guard !heavy.isEmpty else { return nil }
+
+        if config.host.ram_gb <= 18 {
+            return HardwareFitAdvisory(
+                title: "Heavy settings for a \(config.host.ram_gb) GB Mac",
+                message: "\(heavy.joined(separator: ", ")) can lower FPS or run out of memory on \(config.host.ram_gb) GB Macs. Switch to 16 GB Safe for smooth performance.",
+                targetProfileID: "16gb-safe",
+                buttonTitle: "Use 16 GB Safe"
+            )
+        }
+        if config.host.gpu_family <= 8 {
+            var gpuHeavy = heavy.filter { ["Ray tracing", "Pro graphics", "Full reflections"].contains($0) }
+            if heavy.contains("1440p+ output"),
+               (config.host.chip_tier == "base" || config.host.ram_gb <= 24) {
+                gpuHeavy.append("1440p+ output")
+            }
+            if !gpuHeavy.isEmpty {
+                return HardwareFitAdvisory(
+                    title: "Heavy settings for M1/M2 (Apple \(config.host.gpu_family))",
+                    message: "\(gpuHeavy.joined(separator: ", ")) are demanding on Apple \(config.host.gpu_family) GPUs and lower FPS. Switch to Auto for hardware-tuned performance.",
+                    targetProfileID: "default",
+                    buttonTitle: "Use Auto"
+                )
+            }
+        }
+        return nil
+    }
+}
+
+/// Plain-language lifecycle stage for an active gameplay launch, parsed from live `hayt run` output.
+enum LaunchPhase: Equatable {
+    case starting
+    case preparingShaders(percent: Int?)
+    case buildingRuntime(step: Int, totalSteps: Int, stepLabel: String?)
+    case buildingBridge
+    case launchingGame
+    case inGame
+
+    var isPreparing: Bool {
+        self != .inGame
+    }
+
+    /// Determinate fraction only when real exact counts exist (shader prewarm); nil renders a smooth continuous bar.
+    var progressFraction: Double? {
+        switch self {
+        case .preparingShaders(let pct):
+            return pct.map { min(1.0, max(0.05, Double($0) / 100.0)) }
+        case .starting, .buildingRuntime, .buildingBridge, .launchingGame, .inGame:
+            return nil
+        }
+    }
+
+    var badgeText: String? {
+        switch self {
+        case .preparingShaders(let pct):
+            return pct.map { "\($0)%" }
+        case .buildingRuntime(let step, let total, _):
+            return "Step \(step) of \(total)"
+        case .starting, .buildingBridge, .launchingGame, .inGame:
+            return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .starting: return "Starting Hayt…"
+        case .preparingShaders(let pct):
+            if let pct { return "Preparing shaders (\(pct)%)…" }
+            return "Preparing shaders…"
+        case .buildingRuntime: return "Finishing Hayt update…"
+        case .buildingBridge: return "Updating graphics support…"
+        case .launchingGame: return "Launching game…"
+        case .inGame: return "Game running"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .starting:
+            return "Checking your settings and shader cache before opening the game."
+        case .preparingShaders:
+            return "Pre-translating shaders so gameplay stays smooth. The game will open automatically."
+        case .buildingRuntime(let step, _, let stepLabel):
+            if step >= 4 {
+                return "Finishing up (final step usually takes ~1 min) · One-time step after an update. Future launches start right away."
+            }
+            let label = (stepLabel?.isEmpty == false) ? stepLabel! : "Preparing core files"
+            return "\(label) · One-time step after an update (1-2 min). Future launches start right away."
+        case .buildingBridge:
+            return "Updating Metal graphics support (about 15 seconds). The game will open automatically."
+        case .launchingGame:
+            return "Starting the game window. This usually takes a few seconds."
+        case .inGame:
+            return "Game session is active."
+        }
+    }
+
+    private static let runtimeMilestones: [(crate: String, step: Int, label: String)] = [
+        ("hayt-metal-proto", 1, "Preparing core files"),
+        ("hayt-shader", 1, "Preparing core files"),
+        ("hayt-core", 1, "Preparing core files"),
+        ("hayt-metal-bridge", 1, "Preparing core files"),
+        ("hayt-pipeline", 1, "Preparing core files"),
+        ("hayt-loader", 1, "Preparing core files"),
+        ("hayt-replay", 1, "Preparing core files"),
+        ("hayt-audio", 1, "Preparing core files"),
+        ("hayt-game", 1, "Preparing core files"),
+        ("hayt-gpu", 2, "Optimizing Metal graphics"),
+        ("hayt-input", 3, "Setting up controllers & game support"),
+        ("hayt-hle", 3, "Setting up controllers & game support"),
+        ("hayt-runtime", 4, "Finishing up"),
+        ("hayt_rt", 4, "Finishing up"),
+    ]
+
+    /// Parse the latest plain-language stage from live `hayt run` log output.
+    static func parse(output: String, hasFrameTelemetry: Bool = false) -> LaunchPhase {
+        if hasFrameTelemetry { return .inGame }
+        var phase: LaunchPhase = .starting
+        var runtimeStepIndex = 1
+        var runtimeStepLabel: String? = nil
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            let lower = line.lowercased()
+            if lower.contains("metal frame summary")
+                || (lower.contains("fps=") && (lower.contains("gpu=") || lower.contains("gpu_ms=") || lower.contains("frame=")))
+                || lower.contains("first present")
+                || lower.contains("swapchain created") {
+                return .inGame
+            }
+            if lower.contains("hayt: building x86_64 runtime")
+                || lower.contains("hayt: building arm64ec runtime")
+                || lower.contains("hayt: building native host runtime")
+                || lower.contains("blocking waiting for file lock") {
+                if runtimeStepLabel == nil {
+                    runtimeStepLabel = "Preparing core files"
+                }
+                phase = .buildingRuntime(step: runtimeStepIndex, totalSteps: 4, stepLabel: runtimeStepLabel)
+            } else if line.hasPrefix("Compiling ") {
+                let crateName = line.dropFirst("Compiling ".count)
+                    .split(whereSeparator: \.isWhitespace)
+                    .first
+                    .map(String.init) ?? ""
+                if let hit = runtimeMilestones.first(where: { $0.crate == crateName }) {
+                    if hit.step >= runtimeStepIndex {
+                        runtimeStepIndex = hit.step
+                        runtimeStepLabel = hit.label
+                    }
+                } else if runtimeStepLabel == nil {
+                    runtimeStepLabel = "Preparing core files"
+                }
+                phase = .buildingRuntime(step: runtimeStepIndex, totalSteps: 4, stepLabel: runtimeStepLabel)
+            } else if lower.contains("hayt: building arm64 metal bridge")
+                || lower.contains("hayt: building native arm64 mast bridge")
+                || lower.contains("hayt: re-signing") {
+                phase = .buildingBridge
+            } else if lower.contains("hayt-prewarm:") {
+                if lower.contains("stage=done") {
+                    phase = .launchingGame
+                } else {
+                    let pct = PrewarmProgress.parse(line: line)?.pct
+                    phase = .preparingShaders(percent: pct)
+                }
+            } else if lower.contains("hayt: checking shader cache")
+                || lower.contains("hayt: prewarming mast shader cache") {
+                phase = .preparingShaders(percent: nil)
+            } else if lower.contains("shader pack scan skipped")
+                || lower.contains("hayt: synced mast shader cache")
+                || line.hasPrefix("Finished `")
+                || line.hasPrefix("Finished release") {
+                phase = .launchingGame
+            } else if phase == .starting
+                && (lower.contains("hayt_gpu") || lower.contains("hayt_metal") || lower.contains("mast:")) {
+                phase = .launchingGame
+            }
+        }
+        return phase
     }
 }

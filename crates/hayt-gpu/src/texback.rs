@@ -2,7 +2,7 @@
 //! https://github.com/TheHandsomeShr3k/HybridMac
 //!
 //! Textures shaders write that the title's own code then reads on the CPU
-//! (`HAYT_TEXTURE_BACK`, off by default), with a check that a landing's
+//! (`HAYT_TEXTURE_BACK`), with a check that a landing's
 //! memory is still the texture's.
 //!
 //! On the console the CPU and the GPU share memory, so what a compute pass
@@ -12,6 +12,9 @@
 //! a 256x256 height map (R32_FLOAT, `f41`) and displacement map
 //! (R32G32_FLOAT, `f16`), its min/max passes a 64x64 R32G32_FLOAT and a
 //! 128x128 R16G16_UINT (`f36`) texture, and its CPU code samples all four.
+//! It also reads the 256x256 R8_UNORM (`f61`) calm map (128 means calm),
+//! 64x64 R8G8_UINT (`f50`), 2048x128 and 4096x64 R8_UINT (`f62`), and
+//! 4096x64 R16_UINT (`f57`). Missing flow data can act as a strong current.
 //! Without them, in the mission after the boat cutscene the boat sinks into
 //! a pit in the water and the mission fails.
 //!
@@ -42,22 +45,17 @@
 //! (`crate::texture::title_written`), so our write there is not taken for
 //! The title's and uploads nothing.
 //!
-//! `HAYT_TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
-//! water's four kinds, as `<width>x<height>f<DXGI format>` separated by
-//! commas. `1` (or `on`) stands for the same four. Unset,
-//! empty, `0` or `off`: nothing is copied back, and nothing here runs but
-//! one check of a stored value per texture bound for unordered access. A
+//! `HAYT_TEXTURE_BACK=1` (or `on`) selects the nine water kinds. The built-in
+//! title defaults also select the phone camera target. An explicit list of
+//! comma-separated `<width>x<height>f<DXGI format>` entries replaces it.
+//! Empty, `0` or `off` disables copy-back. A
 //! value with an entry not of that form turns it off, with a warning.
 //!
-//! `HAYT_WATER_FLOW` (Metal only, on unless `0`): the maps of pools and
-//! rivers are copied back too ([`FLOW`]). The title's code takes the current
-//! that drags a swimmer or a car along from them; zeros read as a strong
-//! current to one side. Those drawn by passes lie in the GPU's own layout
-//! for its targets (`SW_64KB_R_X`) and are tiled so (`Layout::tile_render`).
-//! A map without any current is only cleared, so a clear notes its target as
-//! a draw does. What lies in the title's alias pool is left out: a later
-//! pass may use those pages by the time a landing writes there.
-//! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+//! The flow maps passes draw lie in the GPU's own layout for its targets
+//! (`SW_64KB_R_X`); those `water_xor` has no table for are tiled by the
+//! general rule (`Layout::tile_render`). A flow map in the title's alias pool
+//! is left out: a later pass may use those pages by the time a landing writes
+//! there. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! A landing is skipped, and counted, when since the dispatch the title
 //! released the texture, made another texture at its address, or mapped or
@@ -87,7 +85,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hayt_core::console::Console;
-use hayt_formats::texture::{Desc, Dimension, Error, RenderPipes, Swizzle};
+use hayt_formats::texture::{Error, RenderPipes};
+#[cfg(test)]
+use hayt_formats::texture::{Desc, Dimension, Swizzle};
+
+mod water_xor;
+use water_xor::{WaterXor, tile_water};
+#[cfg(test)]
+use water_xor::{WATER_FLOW, WATER_HEIGHT};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
@@ -98,30 +103,8 @@ use crate::object::This;
 /// A title texture's width, height and DXGI format number.
 pub(crate) type Kind = (u64, u32, u32);
 
-/// The water's four kinds, and what `1` stands for.
-const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
-
-/// The maps of pools and rivers (`HAYT_WATER_FLOW`): the map around the
-/// player, whose middle grey means still water, and the rivers' tables.
-const FLOW: &str = "256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
-
-/// The kinds of [`FLOW`], none with the switch off or without Metal, which
-/// alone knows the title's alias pool.
-fn flow_kinds() -> &'static [Kind] {
-    #[cfg(test)]
-    if FORCED.load(Ordering::Relaxed) {
-        static ALL: OnceLock<Vec<Kind>> = OnceLock::new();
-        return ALL.get_or_init(|| parse(Some(FLOW)).unwrap_or_default());
-    }
-    static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
-    KINDS.get_or_init(|| {
-        #[cfg(windows)]
-        let metal = crate::metal::on();
-        #[cfg(not(windows))]
-        let metal = true;
-        if metal && hayt_core::switch::on("HAYT_WATER_FLOW") { parse(Some(FLOW)).unwrap_or_default() } else { Vec::new() }
-    })
-}
+/// The water's nine kinds, and what `1` stands for.
+const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
 
 /// The kinds value `value` of `HAYT_TEXTURE_BACK` names (none: off), or
 /// the first entry not understood.
@@ -153,6 +136,7 @@ pub(crate) fn parse(value: Option<&str>) -> Result<Vec<Kind>, String> {
 fn describe(&(w, h, f): &Kind) -> String {
     let name = match f {
         16 => " (R32G32_FLOAT)",
+        28 => " (R8G8B8A8_UNORM)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
         50 => " (R8G8_UINT)",
@@ -168,7 +152,7 @@ fn describe(&(w, h, f): &Kind) -> String {
 fn start_line(kinds: &[Kind]) -> String {
     let kinds: Vec<String> = kinds.iter().map(describe).collect();
     format!(
-        "HAYT_TEXTURE_BACK: textures of these kinds that shaders write are copied back into \
+        "HAYT_TEXTURE_BACK: GPU-written textures of these kinds are copied back into \
          title memory once their list has run: {}",
         kinds.join(", ")
     )
@@ -208,33 +192,30 @@ fn kinds() -> &'static [Kind] {
 
 /// Whether some kind is copied back.
 pub(crate) fn on() -> bool {
-    !kinds().is_empty() || !flow_kinds().is_empty()
+    !kinds().is_empty()
 }
 
 /// Says what is copied back, once, when the host device is ready.
 pub(crate) fn announce() {
-    if !kinds().is_empty() {
+    if on() {
         tracing::info!("{}", start_line(kinds()));
-    }
-    if !flow_kinds().is_empty() {
-        let maps: Vec<String> = flow_kinds().iter().map(describe).collect();
-        tracing::info!("HAYT_WATER_FLOW: the maps of pools and rivers are copied back too: {}", maps.join(", "));
     }
 }
 
 /// Whether textures of `kind` are copied back.
 fn copied_back(kind: Kind) -> bool {
-    kinds().contains(&kind) || flow_kinds().contains(&kind)
+    kinds().contains(&kind)
 }
 
-/// Whether `kind` is copied back as a map of a pool or river alone.
-fn flow_only(kind: Kind) -> bool {
-    flow_kinds().contains(&kind) && !kinds().contains(&kind)
+/// Whether `kind` is a map of a pool or river: the map around the player,
+/// whose middle grey means still water, and the rivers' tables.
+fn flow_kind(kind: Kind) -> bool {
+    matches!(kind, (256, 256, 61) | (64, 64, 50) | (2048, 128, 62) | (4096, 64, 57 | 62))
 }
 
 /// Whether a map of kind `kind` at `at` is tiled as the GPU's own targets are.
 fn render_map(layout: &hayt_formats::texture::Layout, kind: Kind, at: usize) -> bool {
-    flow_kinds().contains(&kind) && layout.render_tiled() && (at as u64).is_multiple_of(layout.alignment)
+    flow_kind(kind) && layout.render_tiled() && (at as u64).is_multiple_of(layout.alignment)
 }
 
 /// How the console the title runs on shares out a target's picture.
@@ -404,59 +385,12 @@ pub(crate) struct Sub {
     depth: u32,
 }
 
-// Opt-in water height map (`HAYT_WATER_XOR=1`): four 128x128 blocks in GFX10.3
-// SW_64KB_R_X layout, valid only when 64 KiB aligned.
-const WATER_HEIGHT: Desc = Desc {
-    dimension: Dimension::Tex2d,
-    width: 256,
-    height: 256,
-    depth: 1,
-    mips: 1,
-    element_bytes: 4,
-    block: 1,
-    samples: 1,
-    swizzle: Swizzle::SW_64KB_R_X,
-};
-
-fn water_height(kind: Kind, desc: Desc, at: usize) -> bool {
-    kind == (256, 256, 41) && desc == WATER_HEIGHT && at.is_multiple_of(65536)
-}
-
 #[cfg(windows)]
 fn can_tile(layout: &hayt_formats::texture::Layout, kind: Kind, at: usize) -> bool {
     use std::sync::LazyLock;
     static ENABLED: LazyLock<bool> = LazyLock::new(|| crate::switch::on("HAYT_WATER_XOR"));
-    layout.addressable() || (water_height(kind, layout.desc, at) && *ENABLED) || render_map(layout, kind, at)
-}
-
-fn tile_water(console: Console, tiled: &mut [u8], linear: &[u8], pitch: usize) -> Result<(), Error> {
-    if pitch < 1024 || linear.len() < 255 * pitch + 1024 || tiled.len() < 256 * 1024 {
-        return Err(Error::TooSmall);
-    }
-    const fn axis<const N: usize>(bits: &[usize]) -> [usize; N] {
-        let mut offsets = [0; N];
-        let mut i = 1;
-        while i < N {
-            offsets[i] = offsets[i & (i - 1)] ^ bits[i.trailing_zeros() as usize];
-            i += 1;
-        }
-        offsets
-    }
-    static S_X: [usize; 64] = axis(&[0x40, 0x800, 0x200, 0x2400, 0x4100, 0x18000]);
-    static S_Y: [usize; 256] = axis(&[0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x24000]);
-    static X_X: [usize; 64] = axis(&[0x40, 0x2000, 0x200, 0x800, 0x1400, 0x18100]);
-    static X_Y: [usize; 256] = axis(&[0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x20100]);
-    let (cols, rows) = match console {
-        Console::SeriesS => (&S_X, &S_Y),
-        Console::SeriesX => (&X_X, &X_Y),
-    };
-    for (row, &y) in linear.chunks(pitch).zip(rows) {
-        for (run, &x) in row.as_chunks::<16>().0.iter().zip(cols) {
-            let at = x ^ y;
-            tiled[at..at + 16].copy_from_slice(run);
-        }
-    }
-    Ok(())
+    layout.addressable()
+        || (*ENABLED && (WaterXor::of(layout.desc).is_some_and(|map| map.accepts(kind, at)) || render_map(layout, kind, at)))
 }
 
 /// Tiles the subresources `subs` (in subresource order, `mips` per array
@@ -483,11 +417,11 @@ fn tile_all(
             .saturating_mul(s.depth as usize)
             .min(mapped.len() - from);
         let linear = &mapped[from..from + len];
-        if layout.desc == WATER_HEIGHT {
+        if let Some(map) = WaterXor::of(layout.desc) {
             if mips != 1 || subs.len() != 1 || s.rows != 256 || s.depth != 1 {
                 return Err((Error::Invalid, mip, slice));
             }
-            return tile_water(hayt_core::console::current(), tiled, linear, pitch).map_err(|e| (e, mip, slice));
+            return tile_water(map, hayt_core::console::current(), tiled, linear, pitch).map_err(|e| (e, mip, slice));
         }
         if layout.render_tiled() {
             layout.tile_render(pipes(), tiled, linear, pitch).map_err(|e| (e, mip, slice))?;
@@ -553,13 +487,6 @@ fn first_time(kind: Kind, what: u8) -> bool {
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
     on() && crate::resource::texture_kind(resource).is_some_and(copied_back)
-}
-
-/// Whether a clear alone makes title texture `resource` one to copy back: a
-/// map of still water is cleared and nothing is drawn into it.
-#[cfg(windows)]
-pub(crate) fn wanted_cleared(resource: This) -> bool {
-    !flow_kinds().is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| flow_kinds().contains(&k))
 }
 
 /// A texture a list's shaders write, noted when the draw or dispatch is
@@ -904,7 +831,7 @@ impl MetalTarget {
             refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
             return None;
         }
-        if flow_only(kind) && crate::metal::poolheap::range_of(at).is_some() {
+        if flow_kind(kind) && crate::metal::poolheap::range_of(at).is_some() {
             refused(format_args!("it lies in the title's alias pool"));
             return None;
         }
@@ -1055,6 +982,18 @@ pub(crate) fn record_metal(
         }
     }
     let bytes = usize::try_from(total).ok().filter(|&b| b > 0)?;
+    // Prepare every conversion before recording downloads. If a view cannot
+    // be made, the twin may contain older data and must not be published.
+    let mut small_sync = crate::metal::Stream::default();
+    if from != t.handle {
+        for slice in 0..slices {
+            for mip in 0..mips {
+                if !t.record_small_sync(true, mip, slice, &mut small_sync) {
+                    return None;
+                }
+            }
+        }
+    }
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with zero residency churn.
     let alloc_bytes = bytes.next_multiple_of(65536);
     let (buf_handle, buf_cpu) = {
@@ -1069,11 +1008,7 @@ pub(crate) fn record_metal(
         }
     };
     if from != t.handle {
-        for slice in 0..slices {
-            for mip in 0..mips {
-                t.record_small_sync(true, mip, slice, stream);
-            }
-        }
+        stream.append(&small_sync);
         stream.barrier();
     }
     for slice in 0..slices {
@@ -1167,20 +1102,22 @@ mod tests {
     use hayt_formats::texture::{Texture, TextureDesc};
 
     #[test]
-    fn phone_camera_gallery_kind_parses() {
-        let parsed = parse(Some("256x256f41,256x256f16,64x64f16,128x128f36,960x536f28")).unwrap();
-        assert!(parsed.contains(&(960, 536, 28)));
-        assert_eq!(parsed.len(), 5);
+    fn title_defaults_add_phone_camera_to_water_kinds() {
+        let mut water = parse(Some("on")).unwrap();
+        water.push((960, 536, 28));
+        assert_eq!(parse(crate::title_defaults::built_in().texture_back.as_deref()), Ok(water));
     }
 
     #[test]
     fn the_switch_names_its_kinds() {
-        let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+        let water = vec![
+            (256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36), (256, 256, 61),
+            (64, 64, 50), (2048, 128, 62), (4096, 64, 62), (4096, 64, 57),
+        ];
         for off in [None, Some(""), Some(" 0 "), Some("OFF")] {
             assert_eq!(parse(off), Ok(Vec::new()), "{off:?}");
         }
         assert_eq!(parse(Some(WATER)), Ok(water.clone()));
-        // `1` is the same four, not none.
         assert_eq!(parse(Some("1")), Ok(water.clone()));
         assert_eq!(parse(Some("on")), Ok(water));
         assert_eq!(parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")), Ok(vec![(64, 64, 16), (128, 128, 36)]));
@@ -1196,7 +1133,8 @@ mod tests {
         let line = start_line(&parse(Some("1")).unwrap());
         assert!(line.contains("copied back"), "{line}");
         assert!(line.ends_with(
-            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT)"
+            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT), \
+             256x256 f61 (R8_UNORM), 64x64 f50 (R8G8_UINT), 2048x128 f62 (R8_UINT), 4096x64 f62 (R8_UINT), 4096x64 f57 (R16_UINT)"
         ));
     }
 
@@ -1324,19 +1262,24 @@ mod tests {
     }
 
     #[test]
-    fn water_xor_requires_exact_height_map_and_alignment() {
-        let kind = (256, 256, 41);
-        assert!(water_height(kind, WATER_HEIGHT, 0x10000));
-        assert!(!water_height(kind, WATER_HEIGHT, 0x11000));
-        assert!(!water_height((256, 256, 42), WATER_HEIGHT, 0x10000));
+    fn water_xor_requires_exact_map_and_alignment() {
+        for (desc, format) in [(WATER_HEIGHT, 41), (WATER_FLOW, 61)] {
+            let map = WaterXor::of(desc).unwrap();
+            assert!(map.accepts((256, 256, format), 0x10000));
+            assert!(!map.accepts((256, 256, format), 0x11000));
+            assert!(!map.accepts((256, 256, format + 1), 0x10000));
+        }
         for desc in [
             Desc { width: 128, ..WATER_HEIGHT },
-            Desc { depth: 2, ..WATER_HEIGHT },
-            Desc { mips: 2, ..WATER_HEIGHT },
-            Desc { samples: 2, ..WATER_HEIGHT },
+            Desc { depth: 2, ..WATER_FLOW },
+            Desc { mips: 2, ..WATER_FLOW },
+            Desc { samples: 2, ..WATER_FLOW },
+            Desc { block: 4, ..WATER_FLOW },
+            Desc { dimension: Dimension::Tex3d, ..WATER_FLOW },
+            Desc { element_bytes: 2, ..WATER_FLOW },
             Desc { swizzle: Swizzle::SW_64KB_Z_X, ..WATER_HEIGHT },
         ] {
-            assert!(!water_height(kind, desc, 0x10000));
+            assert!(WaterXor::of(desc).is_none());
         }
     }
 
@@ -1351,14 +1294,14 @@ mod tests {
         }
         let mut tiled = vec![0xcd; 256 * 1024];
         let short = &linear[..linear.len() - 1];
-        assert_eq!(tile_water(Console::SeriesS, &mut tiled, short, pitch), Err(Error::TooSmall));
-        assert_eq!(tile_water(Console::SeriesX, &mut tiled[1..], &linear, pitch), Err(Error::TooSmall));
+        assert_eq!(tile_water(WaterXor::Height, Console::SeriesS, &mut tiled, short, pitch), Err(Error::TooSmall));
+        assert_eq!(tile_water(WaterXor::Height, Console::SeriesX, &mut tiled[1..], &linear, pitch), Err(Error::TooSmall));
         assert!(tiled.iter().all(|&b| b == 0xcd));
         for (console, expected) in [
             (Console::SeriesS, 0xc0e9_4c4e_1b16_af25),
             (Console::SeriesX, 0x4952_7ce7_01b6_e325),
         ] {
-            tile_water(console, &mut tiled, &linear, pitch).unwrap();
+            tile_water(WaterXor::Height, console, &mut tiled, &linear, pitch).unwrap();
             let digest = tiled.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             });
@@ -1366,41 +1309,103 @@ mod tests {
         }
     }
 
-    /// The maps of pools and rivers are five kinds of their own. One a pass
-    /// drew is tiled as the console has it, at an address such a target can
-    /// have; mips and other layouts of the kind stay refused.
+    #[test]
+    fn water_flow_xor_matches_every_reference_offset_and_digest() {
+        // Reference equations expressed per address bit, independently of the production axis tables.
+        let shared = [(1, 0), (2, 0), (4, 0), (8, 0), (0, 1), (0, 2), (0, 4), (0, 8)];
+        let series_s = [(0x40, 0x50), (0x10, 0x10), (0x20, 0x20), (0x20, 0), (0x40, 0), (0x200, 0x40), (0x80, 0x100), (0x100, 0x80)];
+        let series_x = [(0x80, 0x90), (0x10, 0x10), (0x40, 0x20), (0x20, 0x40), (0x140, 0x100), (0, 0x40), (0x80, 0), (0x100, 0x80)];
+        const PITCH: usize = 513;
+        const BYTES: usize = 65536;
+        let mut linear = vec![0xef; 255 * PITCH + 256];
+        let mut tiled = vec![0xcd; BYTES + 16];
+        // Two independent texel values encode each coordinate pair uniquely.
+        // The third pattern is checked against independently generated FNV-1a digests.
+        for (console, high, digest) in [
+            (Console::SeriesS, series_s, 0xc53b_da21_5e5d_d325),
+            (Console::SeriesX, series_x, 0x3dc8_fa6c_acb5_a325),
+        ] {
+            let mut offsets = Vec::with_capacity(BYTES);
+            let mut seen = vec![false; BYTES];
+            for y in 0..256usize {
+                for x in 0..256usize {
+                    let offset = shared.into_iter().chain(high).enumerate().fold(0, |at, (bit, (mx, my))| {
+                        at | ((((x & mx).count_ones() ^ (y & my).count_ones()) & 1) as usize) << bit
+                    });
+                    assert!(!std::mem::replace(&mut seen[offset], true), "{console:?} ({x}, {y})");
+                    offsets.push(offset);
+                }
+            }
+            assert!(seen.into_iter().all(|seen| seen));
+            for (pattern, texel) in [
+                (|x, _| x as u8) as fn(usize, usize) -> u8,
+                |_, y| y as u8,
+                |x, y| (x * 7 + y * 13 + (x ^ y) * 3) as u8,
+                |_, _| 128,
+            ].into_iter().enumerate() {
+                for (y, row) in linear.chunks_mut(PITCH).enumerate() {
+                    for (x, value) in row[..256].iter_mut().enumerate() {
+                        *value = texel(x, y);
+                    }
+                }
+                tile_water(WaterXor::Flow, console, &mut tiled, &linear, PITCH).unwrap();
+                for (i, &offset) in offsets.iter().enumerate() {
+                    assert_eq!(tiled[offset], texel(i % 256, i / 256), "{console:?} texel {i}");
+                }
+                assert!(tiled[BYTES..].iter().all(|&b| b == 0xcd));
+                if pattern == 2 {
+                    let actual = tiled[..BYTES].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+                    });
+                    assert_eq!(actual, digest, "{console:?}");
+                }
+            }
+        }
+        tiled.fill(0xcd);
+        for pitch in [0, 255, usize::MAX] {
+            assert_eq!(tile_water(WaterXor::Flow, Console::SeriesS, &mut tiled, &linear, pitch), Err(Error::TooSmall));
+        }
+        let short = &linear[..linear.len() - 1];
+        assert_eq!(tile_water(WaterXor::Flow, Console::SeriesX, &mut tiled, short, PITCH), Err(Error::TooSmall));
+        assert_eq!(tile_water(WaterXor::Flow, Console::SeriesX, &mut tiled[..BYTES - 1], &linear, PITCH), Err(Error::TooSmall));
+        assert!(tiled.iter().all(|&b| b == 0xcd));
+    }
+
+    /// The maps of pools and rivers are copied back. One a pass drew is tiled as
+    /// the console has it, at an address such a target can have; mips and other
+    /// layouts of the kind stay refused. Where `water_xor` has a table too, both
+    /// give the same bytes.
     #[test]
     fn the_maps_of_pools_and_rivers_are_copied_back() {
-        let (water, flow) = (parse(Some(WATER)).unwrap(), parse(Some(FLOW)).unwrap());
-        assert_eq!((water.len(), flow.len()), (4, 5));
-        assert!(flow.iter().all(|kind| !water.contains(kind)));
+        let flow: Vec<Kind> = parse(Some(WATER)).unwrap().into_iter().filter(|&kind| flow_kind(kind)).collect();
+        assert_eq!(flow.len(), 5);
         assert!(flow.iter().all(|kind| describe(kind).ends_with("INT)") || describe(kind).ends_with("NORM)")));
-        force(true);
-        assert!(water.iter().chain(&flow).all(|&kind| copied_back(kind)) && !copied_back((256, 256, 62)));
-        let t = TextureDesc {
-            dimension: Dimension::Tex2d,
-            width: 256,
-            height: 256,
-            depth_or_array: 1,
-            mips: 1,
-            format: 61,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_R_X,
-        };
-        let layout = Texture::new(&t).unwrap().planes[0].layout.clone();
-        let kind = (256, 256, 61);
-        assert!(render_map(&layout, kind, 0x7000_0000) && !render_map(&layout, kind, 0x7000_1000));
-        assert!(!render_map(&layout, (256, 256, 62), 0x7000_0000));
-        let (subs, total) = footprints(256, 256, 1, 1);
-        let mapped: Vec<u8> = (0..total).map(|i| (i % 253) as u8 + 1).collect();
-        let (mut tiled, mut straight) = (vec![0u8; layout.size as usize], vec![0u8; layout.size as usize]);
-        tile_all(&layout, 1, &subs, &mapped, &mut tiled).unwrap();
-        layout.tile_render(pipes(), &mut straight, &mapped, subs[0].pitch as usize).unwrap();
-        assert!(tiled == straight && tiled.iter().all(|&b| b != 0));
-        for other in [TextureDesc { mips: 3, ..t }, TextureDesc { swizzle: Swizzle::SW_64KB_Z_X, ..t }] {
-            assert!(!render_map(&Texture::new(&other).unwrap().planes[0].layout, kind, 0x7000_0000));
+        assert!(!flow_kind((256, 256, 62)) && !flow_kind((256, 256, 41)));
+        for (width, height, format) in [(256u32, 256u32, 61u32), (64, 64, 50), (4096, 64, 57)] {
+            let t = TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth_or_array: 1,
+                mips: 1,
+                format,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_R_X,
+            };
+            let layout = Texture::new(&t).unwrap().planes[0].layout.clone();
+            let kind = (u64::from(width), height, format);
+            assert!(render_map(&layout, kind, 0x7000_0000) && !render_map(&layout, kind, 0x7000_1000));
+            assert!(!render_map(&layout, (256, 256, 62), 0x7000_0000));
+            let (subs, total) = footprints(width, height, layout.desc.element_bytes, 1);
+            let mapped: Vec<u8> = (0..total).map(|i| (i % 253) as u8 + 1).collect();
+            let (mut tiled, mut straight) = (vec![0u8; layout.size as usize], vec![0u8; layout.size as usize]);
+            tile_all(&layout, 1, &subs, &mapped, &mut tiled).unwrap();
+            layout.tile_render(pipes(), &mut straight, &mapped, subs[0].pitch as usize).unwrap();
+            assert!(tiled == straight, "{kind:?}");
+            for other in [TextureDesc { mips: 3, ..t }, TextureDesc { swizzle: Swizzle::SW_64KB_Z_X, ..t }] {
+                assert!(!render_map(&Texture::new(&other).unwrap().planes[0].layout, kind, 0x7000_0000));
+            }
         }
-        force(false);
     }
 
     /// Other pipe and bank XOR layouts remain refused.
@@ -1482,10 +1487,5 @@ mod tests {
         assert_eq!(pool.len(), 2);
         assert!(drain_idle_metal_free(&mut pool, 400, 2, 60, 2).is_empty());
         assert_eq!(pool.iter().map(|e| e.1).collect::<Vec<_>>(), vec![40, 50]);
-    }
-
-    #[test]
-    fn title_defaults_texture_back_parses() {
-        assert!(parse(crate::title_defaults::built_in().texture_back.as_deref()).is_ok());
     }
 }

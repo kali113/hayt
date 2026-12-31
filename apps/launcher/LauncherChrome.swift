@@ -207,10 +207,119 @@ struct MemoryFitCard: View {
     let memoryWarning: MemoryHeadroomWarning?
     var isMemoryHardBlocked: Bool = false
     var compact: Bool = false
+    var alertsOnly: Bool = false
+    var initiallyExpanded: Bool = false
     var onSwitchProfile: ((String) -> Void)? = nil
     var onOpenAdvanced: (() -> Void)? = nil
     @ViewState private var expanded = false
     @ViewState private var copiedManifest = false
+
+    static func hasAlert(config: EffectiveConfig, memoryWarning: MemoryHeadroomWarning?) -> Bool {
+        guard let est = config.memory_estimate else { return false }
+        return memoryWarning != nil
+            || (!est.advice.isEmpty && (est.isExceeds || est.isRisky))
+            || HardwareFitAdvisory.evaluate(config: config) != nil
+    }
+
+    @ViewBuilder
+    private func advisoryBanners(
+        est: EffectiveConfig.MemoryEstimate,
+        tint: Color,
+        isSeriesX: Bool,
+        staticSeriesSFallback: String
+    ) -> some View {
+        if let warning = memoryWarning {
+            let warnTint: Color = warning.severity == .critical ? coralAlert : spiceGlow
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(warnTint)
+                Text(warning.message)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    if isMemoryHardBlocked, let onOpenAdvanced {
+                        Button("Unlock in Advanced…") {
+                            onOpenAdvanced()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .foregroundStyle(.white.opacity(0.84))
+                        .fixedSize()
+                    }
+                    if let fallbackID = warning.fallbackProfileID,
+                       let buttonTitle = warning.fallbackButtonTitle,
+                       let onSwitchProfile {
+                        Button(buttonTitle) {
+                            onSwitchProfile(fallbackID)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(warnTint)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(warnTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(warnTint.opacity(0.32), lineWidth: 1))
+        } else if !est.advice.isEmpty && (!alertsOnly || est.isExceeds || est.isRisky) {
+            HStack(spacing: 8) {
+                Image(systemName: est.isRisky ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(tint)
+                Text(est.advice)
+                    .font(.caption)
+                    .foregroundStyle(tint.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if isSeriesX, let onSwitchProfile {
+                    Button("Switch to Series S") {
+                        onSwitchProfile(staticSeriesSFallback)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, alertsOnly ? 12 : 0)
+            .padding(.vertical, alertsOnly ? 9 : 0)
+            .background(alertsOnly ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(alertsOnly ? tint.opacity(0.32) : .clear, lineWidth: 1))
+        }
+
+        if memoryWarning == nil, let hwAdvisory = HardwareFitAdvisory.evaluate(config: config) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "cpu")
+                    .font(.callout)
+                    .foregroundStyle(spiceGlow)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(hwAdvisory.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(hwAdvisory.message)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.86))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if let onSwitchProfile {
+                    Button(hwAdvisory.buttonTitle) {
+                        onSwitchProfile(hwAdvisory.targetProfileID)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(spice)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.32), lineWidth: 1))
+        }
+    }
 
     var body: some View {
         let est = config.memory_estimate
@@ -219,6 +328,18 @@ struct MemoryFitCard: View {
         let isSeriesX = config.env["HAYT_CONSOLE"]?.lowercased() == "series-x"
         let staticSeriesSFallback = config.host.ram_gb <= 18 ? "16gb-safe" : "series-s-1080p-rt"
 
+        if alertsOnly {
+            if let est, Self.hasAlert(config: config, memoryWarning: memoryWarning) {
+                VStack(alignment: .leading, spacing: 8) {
+                    advisoryBanners(
+                        est: est,
+                        tint: tint,
+                        isSeriesX: isSeriesX,
+                        staticSeriesSFallback: staticSeriesSFallback
+                    )
+                }
+            }
+        } else {
         let inner = VStack(alignment: .leading, spacing: compact ? 8 : 11) {
                 HStack(spacing: 10) {
                     Circle().fill(tint).frame(width: 8, height: 8)
@@ -232,18 +353,20 @@ struct MemoryFitCard: View {
                             .font(.system(.caption, design: .monospaced).weight(.semibold))
                             .foregroundStyle(tint)
                     }
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Breakdown")
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.caption2.weight(.semibold))
+                    if !initiallyExpanded {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("Breakdown")
+                                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
                         }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
 
                 if let est {
@@ -290,66 +413,15 @@ struct MemoryFitCard: View {
                         }
                     }
 
-                    if let warning = memoryWarning {
-                        let warnTint: Color = warning.severity == .critical ? coralAlert : spiceGlow
-                        HStack(alignment: .center, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.callout)
-                                .foregroundStyle(warnTint)
-                            Text(warning.message)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.92))
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 8)
-                            HStack(spacing: 8) {
-                                if isMemoryHardBlocked, let onOpenAdvanced {
-                                    Button("Unlock in Advanced…") {
-                                        onOpenAdvanced()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .foregroundStyle(.white.opacity(0.84))
-                                    .fixedSize()
-                                }
-                                if let fallbackID = warning.fallbackProfileID,
-                                   let buttonTitle = warning.fallbackButtonTitle,
-                                   let onSwitchProfile {
-                                    Button(buttonTitle) {
-                                        onSwitchProfile(fallbackID)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(warnTint)
-                                    .controlSize(.small)
-                                    .fixedSize()
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(warnTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(warnTint.opacity(0.32), lineWidth: 1))
-                    } else if !est.advice.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: est.isRisky ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(tint)
-                            Text(est.advice)
-                                .font(.caption)
-                                .foregroundStyle(tint.opacity(0.92))
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 8)
-                            if isSeriesX, let onSwitchProfile {
-                                Button("Switch to Series S") {
-                                    onSwitchProfile(staticSeriesSFallback)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .fixedSize()
-                            }
-                        }
-                    }
+                    advisoryBanners(
+                        est: est,
+                        tint: tint,
+                        isSeriesX: isSeriesX,
+                        staticSeriesSFallback: staticSeriesSFallback
+                    )
                 }
 
-                if expanded {
+                if expanded || initiallyExpanded {
                     Divider().overlay(Color.white.opacity(0.06))
                     if let est {
                         VStack(spacing: 6) {
@@ -447,6 +519,116 @@ struct MemoryFitCard: View {
         } else {
             Panel { inner }
         }
+        }
+    }
+}
+
+struct HeaderMemoryBar: View {
+    let config: EffectiveConfig
+    let lastPeakRAMGB: Double?
+    let memorySnapshot: HostMemorySnapshot
+    let memoryWarning: MemoryHeadroomWarning?
+    var isMemoryHardBlocked: Bool = false
+    var onSwitchProfile: (String) -> Void
+    var onOpenAdvanced: () -> Void
+    @ViewState private var showPopover = false
+
+    var body: some View {
+        let est = config.memory_estimate
+        let tint = est.map(memoryFitTint) ?? ibad
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Circle().fill(tint).frame(width: 8, height: 8)
+                Text(est?.fitHeadline(chipName: MacHardware.chipName, ramGB: config.host.ram_gb) ?? "Tuned for this Mac")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let est {
+                    Text(est.rangeLabel)
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(tint)
+                }
+                Button {
+                    showPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Breakdown")
+                        Image(systemName: showPopover ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+                    MemoryFitCard(
+                        config: config,
+                        lastPeakRAMGB: lastPeakRAMGB,
+                        memorySnapshot: memorySnapshot,
+                        memoryWarning: memoryWarning,
+                        isMemoryHardBlocked: isMemoryHardBlocked,
+                        compact: false,
+                        initiallyExpanded: true,
+                        onSwitchProfile: { id in
+                            showPopover = false
+                            onSwitchProfile(id)
+                        },
+                        onOpenAdvanced: {
+                            showPopover = false
+                            onOpenAdvanced()
+                        }
+                    )
+                    .frame(width: 480)
+                    .padding(12)
+                }
+            }
+
+            if let est {
+                let liveAvailGB: Double? = (memorySnapshot.physicalBytes > 0 && memorySnapshot.usedBytes > 0)
+                    ? memorySnapshot.availableGB
+                    : nil
+                MemoryRangeBar(estimate: est, tint: tint, availableGB: liveAvailGB)
+                    .frame(height: 8)
+
+                HStack(spacing: 8) {
+                    Text(String(format: "GPU limit: %.1f GB · Unified RAM: %d GB", est.effectiveBudgetGB, config.host.ram_gb))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if est.overflowMB > 0 {
+                        TelemetryChip(
+                            text: est.isExceeds
+                                ? String(format: "+%.1f GB over limit — likely to crash", est.overflowGB)
+                                : String(format: "+%.1f GB over limit at peak", est.overflowGB),
+                            icon: est.isExceeds ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill",
+                            tint: coralAlert
+                        )
+                    }
+                    if memorySnapshot.pressure != .normal {
+                        TelemetryChip(
+                            text: memorySnapshot.pressure.label,
+                            icon: "exclamationmark.triangle.fill",
+                            tint: memorySnapshot.pressure == .critical ? coralAlert : spiceGlow
+                        )
+                    }
+                    if memorySnapshot.lowPowerMode {
+                        TelemetryChip(
+                            text: "Low Power Mode",
+                            icon: "battery.25",
+                            tint: spiceGlow
+                        )
+                        .help("macOS Low Power Mode is on and will throttle CPU and GPU clocks. Turn it off in System Settings → Battery for full performance.")
+                    }
+                    Spacer(minLength: 4)
+                    if let lastPeakRAMGB, lastPeakRAMGB > 0 {
+                        TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -566,15 +748,27 @@ struct PresetStrip: View {
     @ObservedObject var s: Session
     var compact: Bool = false
     var onSelectCustom: (() -> Void)? = nil
+    var onMoreGraphics: (() -> Void)? = nil
     @ViewState private var hoveredID: String?
 
     var body: some View {
+        if compact, let onMoreGraphics {
+            Panel {
+                content(unifiedCard: true, onMoreGraphics: onMoreGraphics)
+            }
+        } else {
+            content(unifiedCard: false, onMoreGraphics: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func content(unifiedCard: Bool, onMoreGraphics: (() -> Void)?) -> some View {
         let activeID = (s.settings.activePresetID == "custom" || s.customPresetSelected) ? "custom" : s.settings.activePresetID
         let focusID = hoveredID ?? activeID
         let focusedPreset = curatedPresets.first { $0.id == focusID }
         let hostRamGB = s.effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory >> 30)
 
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("QUALITY PRESET")
                     .font(.caption.bold())
@@ -633,7 +827,9 @@ struct PresetStrip: View {
                     isSelected: activeID == "custom",
                     isInteractive: true
                 ) {
-                    onSelectCustom?()
+                    if !s.restoreCustomPreset() {
+                        onSelectCustom?()
+                    }
                 }
             }
             .onHover { hovering in
@@ -645,7 +841,7 @@ struct PresetStrip: View {
             let basePresetTitle = curatedPresets.first { $0.id == s.settings.selectedProfile }?.title ?? profileLabel
 
             if compact {
-                HStack(spacing: 8) {
+                let summaryRow = HStack(spacing: 8) {
                     if let preset = focusedPreset {
                         let summaryItems = resolvedSummaryItems(for: preset)
                         Text(preset.title)
@@ -666,7 +862,7 @@ struct PresetStrip: View {
                                 .background(coralAlert.opacity(0.12), in: Capsule())
                         }
                         Spacer(minLength: 6)
-                        if let onSelectCustom {
+                        if !unifiedCard, let onSelectCustom {
                             Button("Customize →") { onSelectCustom() }
                                 .buttonStyle(.link)
                                 .font(.caption)
@@ -682,12 +878,12 @@ struct PresetStrip: View {
                             .lineLimit(1)
                         Spacer(minLength: 6)
                         Button("Clear") {
-                            s.selectPreset(s.settings.selectedProfile)
+                            s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
                         .buttonStyle(.link)
                         .font(.caption)
                         .fixedSize()
-                        if let onSelectCustom {
+                        if !unifiedCard, let onSelectCustom {
                             Button("Edit in Graphics →") { onSelectCustom() }
                                 .buttonStyle(.link)
                                 .font(.caption)
@@ -702,7 +898,7 @@ struct PresetStrip: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 6)
-                        if let onSelectCustom {
+                        if !unifiedCard, let onSelectCustom {
                             Button("Open Graphics →") { onSelectCustom() }
                                 .buttonStyle(.link)
                                 .font(.caption)
@@ -710,10 +906,20 @@ struct PresetStrip: View {
                         }
                     }
                 }
-                .frame(minHeight: 34)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(basalt, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.06), lineWidth: 1))
+                if unifiedCard {
+                    summaryRow
+                        .frame(minHeight: 18)
+                    if let onMoreGraphics {
+                        Divider()
+                        QuickPerformanceBar(s: s, embedded: true, onMoreGraphics: onMoreGraphics)
+                    }
+                } else {
+                    summaryRow
+                        .frame(minHeight: 34)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(basalt, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.06), lineWidth: 1))
+                }
             } else {
                 HStack(spacing: 12) {
                     if let preset = focusedPreset {
@@ -758,7 +964,7 @@ struct PresetStrip: View {
                         }
                         Spacer()
                         Button("Clear preset overrides") {
-                            s.selectPreset(s.settings.selectedProfile)
+                            s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
                         .buttonStyle(.link)
                         .font(.caption)
@@ -812,7 +1018,16 @@ struct PresetStrip: View {
             }
             let rays = ["1", "hw"].contains((cfg.env["HAYT_RAYS"] ?? "0").lowercased()) ? "HW RT" : "Stand-in"
             let rawFg = cfg.env["HAYT_METALFX_FG"] ?? "0"
-            let fg = rawFg == "redstone" ? "Redstone" : (rawFg == "1" ? "On" : "Off")
+            let rawMult = cfg.env["HAYT_FG_MULTIPLIER"] ?? "2"
+            let rawAne = (cfg.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
+            let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
+            let fg: String
+            if rawFg == "redstone" {
+                let base = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+                fg = aneOn ? "\(base) · ANE" : base
+            } else {
+                fg = rawFg == "1" ? "On" : "Off"
+            }
             return [("Console", console), ("Output", outShort), ("Lighting", rays), ("Frame Gen", fg)]
         }
         return preset.summary
@@ -869,10 +1084,178 @@ struct PresetStrip: View {
     }
 }
 
+struct QuickPerformanceBar: View {
+    @ObservedObject var s: Session
+    var embedded: Bool = false
+    var onMoreGraphics: () -> Void
+
+    @ViewBuilder
+    private func controls(
+        showFG: Bool,
+        fgPaused: Bool,
+        fgChoices: [DropdownChoice],
+        capChoices: [DropdownChoice],
+        skipChoices: [DropdownChoice]
+    ) -> some View {
+        if showFG {
+            HStack(spacing: 6) {
+                Text("Frame gen")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                if fgPaused {
+                    FixedWidthPopUpButton(
+                        items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
+                        selection: nil,
+                        width: 138,
+                        separatorAfterFirst: false,
+                        accessibilityLabel: "Frame generation"
+                    ) { _ in }
+                    .frame(width: 138)
+                    .disabled(true)
+                    .help("Frame generation pauses automatically below 60 FPS.")
+                } else {
+                    FixedWidthPopUpButton(
+                        items: fgChoices,
+                        selection: s.settings.values["HAYT_METALFX_FG"],
+                        width: 138,
+                        separatorAfterFirst: true,
+                        accessibilityLabel: "Frame generation"
+                    ) { selection in
+                        s.settings.values["HAYT_METALFX_FG"] = selection
+                    }
+                    .frame(width: 138)
+                    .disabled(s.running)
+                    .help("Choose AMD Redstone, MetalFX, or Off. Pauses automatically when FPS cap is below 60.")
+                }
+            }
+        }
+
+        HStack(spacing: 6) {
+            Text("FPS cap")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            FixedWidthPopUpButton(
+                items: capChoices,
+                selection: s.settings.values["HAYT_FPS_CAP"],
+                width: 98,
+                separatorAfterFirst: true,
+                accessibilityLabel: "Frame-rate limit"
+            ) { selection in
+                s.settings.values["HAYT_FPS_CAP"] = selection
+            }
+            .frame(width: 98)
+            .disabled(s.running)
+            .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
+        }
+
+        HStack(spacing: 6) {
+            Text("Skip movies")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            FixedWidthPopUpButton(
+                items: skipChoices,
+                selection: s.settings.values["HAYT_SKIP_MOVIES"],
+                width: 108,
+                separatorAfterFirst: true,
+                accessibilityLabel: "Skip movies"
+            ) { selection in
+                s.settings.values["HAYT_SKIP_MOVIES"] = selection
+            }
+            .frame(width: 108)
+            .disabled(s.running)
+            .help("Skips startup intro videos (or all Bink2 movies) to reach the menu faster.")
+        }
+    }
+
+    var body: some View {
+        let showFG = Settings.frameGeneration && s.settings.active.contains(where: { $0.id == "HAYT_METALFX_FG" })
+        let fgPaused = s.settings.fgPausedByFpsCap
+        let fgChoices: [DropdownChoice] = [
+            DropdownChoice(nil, s.settings.frameGenerationDefault(redstoneInstalled: s.redstoneInstalled)),
+            DropdownChoice("1", "MetalFX"),
+            DropdownChoice("redstone", s.redstoneInstalled ? "AMD Redstone" : "AMD Redstone (not installed)", disabled: !s.redstoneInstalled),
+            DropdownChoice("0", "Off"),
+        ]
+        let capDefaultLabel: String = {
+            if let env = s.effectiveConfig?.env,
+               (env["HAYT_FPS_CAP"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || env["HAYT_FPS_CAP"] == "0",
+               let native = Int((env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
+               native > 0 {
+                let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
+                return "Auto (\(native * mult) FPS)"
+            }
+            return "Uncapped"
+        }()
+        let capChoices: [DropdownChoice] = [DropdownChoice(nil, capDefaultLabel)]
+            + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map { DropdownChoice($0.0, $0.1) }
+        let skipChoices: [DropdownChoice] = [
+            DropdownChoice(nil, "Off"),
+            DropdownChoice("intro", "Intro movies"),
+            DropdownChoice("all", "All movies"),
+        ]
+        let moreLink = Button("More in Graphics →") { onMoreGraphics() }
+            .buttonStyle(.link)
+            .font(.caption)
+            .fixedSize()
+
+        let row = ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                controls(
+                    showFG: showFG,
+                    fgPaused: fgPaused,
+                    fgChoices: fgChoices,
+                    capChoices: capChoices,
+                    skipChoices: skipChoices
+                )
+                Spacer(minLength: 6)
+                moreLink
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    controls(
+                        showFG: showFG,
+                        fgPaused: fgPaused,
+                        fgChoices: fgChoices,
+                        capChoices: capChoices,
+                        skipChoices: skipChoices
+                    )
+                    Spacer(minLength: 0)
+                }
+                HStack {
+                    Spacer()
+                    moreLink
+                }
+            }
+        }
+
+        if embedded {
+            row
+        } else {
+            row
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(basalt, in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).stroke(.white.opacity(0.06), lineWidth: 1))
+        }
+    }
+}
+
 // MARK: - Option Badges, Native Controls, Section Reset
 
 struct OptionBadgePill: View {
     let badge: OptionBadge
+    private var tooltip: String {
+        switch badge {
+        case .experimental: return "Experimental setting."
+        case .diagnostic: return "Diagnostic setting for troubleshooting."
+        case .retranslatesShaders: return "Changing this refreshes your shader cache: base shaders re-prepare before launch, and new scenes re-cache once on first sight in game."
+        }
+    }
     var body: some View {
         let tint: Color = switch badge {
         case .experimental: spiceGlow
@@ -886,6 +1269,7 @@ struct OptionBadgePill: View {
             .padding(.vertical, 2)
             .background(tint.opacity(0.12), in: Capsule())
             .overlay(Capsule().stroke(tint.opacity(0.32), lineWidth: 0.75))
+            .help(tooltip)
     }
 }
 
@@ -998,12 +1382,16 @@ struct OptionRow: View {
         opt.id == "HAYT_FULL_REFLECTIONS" && !rtEffective
     }
 
+    private var fgPausedByCap: Bool {
+        opt.id == "HAYT_METALFX_FG" && s.settings.fgPausedByFpsCap
+    }
+
     private var fromProBadge: Bool {
         opt.id == "HAYT_FULL_REFLECTIONS" && proLookEffective && rtEffective && s.settings.values["HAYT_FULL_REFLECTIONS"] == nil
     }
 
     private var rowEnabled: Bool {
-        isEnabled && !hdrBlocked && !hudScaleBlocked && !fullReflectionsBlocked
+        isEnabled && !hdrBlocked && !hudScaleBlocked && !fullReflectionsBlocked && !fgPausedByCap
     }
 
     private var dynamicSliderSuffix: String? {
@@ -1029,6 +1417,34 @@ struct OptionRow: View {
             if hdrBlocked { return "No HDR display detected on this Mac." }
             if hudScaleBlocked { return "Turn on Frame rate and pipeline progress above to adjust overlay size." }
             if fullReflectionsBlocked { return "Requires Hardware or Compute rays." }
+            if fgPausedByCap { return "Paused while Frame-rate limit is below 60 FPS (choose 60 FPS or Uncapped to re-enable)." }
+            if opt.id == "HAYT_FPS_CAP", let cap = s.settings.fpsCapValue {
+                if cap < 60 {
+                    return "Locked at \(cap) FPS — frame generation pauses automatically below 60 FPS for lower latency and steady pacing."
+                }
+                let effFg = (s.effectiveConfig?.env["HAYT_METALFX_FG"] ?? s.settings.values["HAYT_METALFX_FG"] ?? "0").lowercased()
+                let fgOn = !effFg.isEmpty && effFg != "0" && effFg != "off" && effFg != "false"
+                if fgOn {
+                    return "Locked at \(cap) FPS — Hayt coordinates frame generation automatically."
+                }
+                return "Locked at \(cap) FPS natively."
+            }
+            if opt.id == "HAYT_FG_MULTIPLIER" {
+                let sel = s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2"
+                if sel == "3" || sel == "4" {
+                    if s.maxDisplayHz < 100 {
+                        return "Your display is \(s.maxDisplayHz) Hz — 3× and 4× are designed for 120 Hz displays and automatically stay at 2× above 30 base FPS."
+                    }
+                    if let cap = s.settings.fpsCapValue,
+                       let effMult = s.effectiveConfig?.env["HAYT_FG_MULTIPLIER"],
+                       effMult != sel {
+                        return "Using \(effMult)× automatically to match your \(cap) FPS frame-rate limit."
+                    }
+                    if s.settings.fpsCapValue == nil {
+                        return "Works best on 120 Hz displays with steady pacing — try setting Frame-rate limit below (such as 90 or 120 FPS) if frame rate fluctuates."
+                    }
+                }
+            }
             if opt.id == "RAYS" { return s.settings.lightingHint }
             if opt.id == upscaler.id { return s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) }
             if opt.id == wineRuntime.id { return s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: s.mastInstalled) }
@@ -1420,6 +1836,35 @@ struct OptionRow: View {
                 return "Auto (\(raw.replacingOccurrences(of: "x", with: " × ")))"
             }
             return opt.defaultLabel
+        case "HAYT_UPSCALER_MODE":
+            let raw = (cfg.env["HAYT_UPSCALER_MODE"] ?? "balanced").trimmingCharacters(in: .whitespacesAndNewlines)
+            switch raw.lowercased() {
+            case "performance", "50%": return "Auto (Performance · 50%)"
+            case "balanced", "58%": return "Auto (Balanced · 58%)"
+            case "quality": return "Auto (Quality)"
+            default: return raw.isEmpty ? opt.defaultLabel : "Auto (\(raw))"
+            }
+        case "HAYT_FPS_CAP":
+            let rawCap = (cfg.env["HAYT_FPS_CAP"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)
+            if (rawCap.isEmpty || rawCap == "0"),
+               let native = Int((cfg.env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
+               native > 0 {
+                let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                if fgOn {
+                    let mult = rawFg == "redstone" ? (Int(cfg.env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2
+                    return "Auto (\(native * mult) FPS · \(mult)× FG)"
+                }
+                return "Auto (\(native) FPS)"
+            }
+            return opt.defaultLabel
+        case "HAYT_REDSTONE_NEURAL":
+            switch (cfg.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased() {
+            case "3", "worker": return "Auto (ANE Worker)"
+            case "1", "on": return "Auto (ANE In-process)"
+            case "2", "force": return "Auto (ANE Force)"
+            default: return "Auto (Off · GPU)"
+            }
         case "RAYS":
             let raw = (cfg.env["HAYT_RAYS"] ?? "0").lowercased()
             return ["1", "hw"].contains(raw) ? "Auto (Hardware rays)" : "Auto (No rays)"
@@ -1465,10 +1910,18 @@ struct StickyLaunchBar: View {
             switch s.prewarmState {
             case .coldPending(let secs): return "Shader prep starts in \(secs)s"
             case .warming(let p):
-                let pct = p?.pct ?? 0
+                let stepInfo = p?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
+                    ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
+                let stepTag = stepInfo.map { "Step \($0.step)/\($0.total) · " } ?? ""
+                let stageText: String
+                if p?.stage == "pipelines" {
+                    stageText = (p?.total ?? 0) > 0 ? "Building pipelines (\(p?.pct ?? 0)%)" : "Indexing pipelines…"
+                } else {
+                    stageText = (p?.total ?? 0) > 0 ? "Preparing shaders (\(p?.pct ?? 0)%)" : "Preparing shaders…"
+                }
                 return s.launchAfterPrewarm
-                    ? "Launching after shader prep (\(pct)%)"
-                    : "Preparing shaders (\(pct)%)"
+                    ? "Launching after prep · \(stepTag)\(stageText)"
+                    : "\(stepTag)\(stageText)"
             case .failed: return "Shader prep failed"
             case .checking, .warm, .idle: return "Ready to play"
             }
@@ -1476,6 +1929,9 @@ struct StickyLaunchBar: View {
         let subtitleLabel: String = {
             if s.settingUp {
                 return "Keep Hayt open until setup finishes"
+            }
+            if s.running && s.launchPhase.isPreparing {
+                return s.launchPhase.detail
             }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
@@ -1509,12 +1965,30 @@ struct StickyLaunchBar: View {
         let borderColor: Color = cancelQueued ? spice.opacity(0.45) : .white.opacity(muted ? 0.14 : 0.22)
 
         HStack(spacing: 14) {
-            Circle().fill(statusColor).frame(width: 8, height: 8)
+            if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(spiceGlow)
+            } else {
+                Circle().fill(statusColor).frame(width: 8, height: 8)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(statusLabel)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.95))
+                    if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                        if let badge = s.launchPhase.badgeText {
+                            Text(badge)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(spiceGlow)
+                        }
+                        if !s.launchElapsedText.isEmpty {
+                            Text("· \(s.launchElapsedText)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
                         Text("v\(version)")
                             .font(.caption2.monospaced())
@@ -1526,6 +2000,21 @@ struct StickyLaunchBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                    if let frac = s.launchPhase.progressFraction {
+                        ProgressView(value: frac)
+                            .progressViewStyle(.linear)
+                            .tint(spice)
+                            .frame(maxWidth: 260)
+                            .padding(.top, 2)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(spice)
+                            .frame(maxWidth: 260)
+                            .padding(.top, 2)
+                    }
+                }
             }
             Spacer()
             HStack(spacing: 0) {
@@ -1624,6 +2113,7 @@ struct LaunchActionsFlyout: View {
     @ObservedObject var updater: Updater
     let onDismiss: () -> Void
     let onBenchmark: () -> Void
+    let onTroubleshoot: () -> Void
     let onPrewarmAll: () -> Void
     let onPrewarmRecent: () -> Void
     let onCopyCommand: () -> Void
@@ -1638,6 +2128,10 @@ struct LaunchActionsFlyout: View {
             FlyoutActionRow(title: "Benchmark (FG Off)", icon: "stopwatch", disabled: !canLaunch) {
                 onDismiss()
                 onBenchmark()
+            }
+            FlyoutActionRow(title: "Troubleshoot & Glitch Capture…", icon: "wrench.and.screwdriver", disabled: false) {
+                onDismiss()
+                onTroubleshoot()
             }
             FlyoutActionRow(title: "Prepare all pipelines", icon: "cpu", disabled: !canPrewarm) {
                 onDismiss()

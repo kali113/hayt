@@ -1050,6 +1050,11 @@ pub struct Options {
     /// In a loop, a logarithm or the like of where a round starts is the last round's of where it ended
     /// (`bitcode::opt::last_step`): the same results. The shader cache keys on it. Mac.
     pub last_step: bool,
+    /// `HAYT_METAL_RECT_VERTEX=1`: vertex programs for rectangle lists emit
+    /// six triangle vertices directly instead of going through geometry/mesh
+    /// expansion (`bitcode::rect_vertices`). Ineligible programs are unchanged.
+    /// Keys the shader cache only when `true`.
+    pub rect_vertices: bool,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1204,6 +1209,10 @@ pub struct Options {
     /// on floating-point DXIL binary ops (`HAYT_DXIL_FAST_MATH=1`). Off by default;
     /// the shader cache keys on it. Mac.
     pub dxil_fast_math: bool,
+    /// `HAYT_NOFENCE`: in compute shaders, re-annotate pre-write heap UAV
+    /// texture loads as read-only SRV views so Direct-AIR emits `access::read`
+    /// without texture fences. Off by default; the shader cache keys on it.
+    pub own_reads: bool,
     /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
     /// exponent-interval tracking, and `f32` guarded writes
     /// (`HAYT_AGX_FAST_VALU=1`). Off by default; the shader cache keys on it.
@@ -1215,6 +1224,12 @@ pub struct Options {
     /// Emit explicit per-access heap buffer bounds checks in Direct-AIR when
     /// `HAYT_METAL_BOUNDS` is enabled; `false` matches `HAYT_METAL_BOUNDS=0` on Apple 9/10.
     pub air_bounds_check: bool,
+    /// Emit explicit per-access heap buffer bounds checks in Direct-AIR for
+    /// graphics stages only (`Vs`, `Ps`, `Ms`, fused geometry), omitting them
+    /// from regular compute stages (`Cs`) unless `air_bounds_check` is also set
+    /// (for example selective compute shaders in `HAYT_AIR_BOUNDS_FOR`).
+    /// Mirrors `HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`.
+    pub air_bounds_graphics_only: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
@@ -1840,17 +1855,23 @@ fn set_halves_report(form: &str, reads: &[&'static str]) {
     HALVES_REPORT.with(|r| *r.borrow_mut() = Some(text));
 }
 
-/// Effective clean-up pass mask for `options`.
+/// Whether Direct-AIR emits per-access heap buffer bounds checks for `stage`.
+fn stage_air_bounds_check(options: Options, stage: HwStage) -> bool {
+    options.air_bounds_check || (options.air_bounds_graphics_only && stage != HwStage::Cs)
+}
+
+/// Effective clean-up pass mask for `options` on `stage`.
 ///
 /// Apple's AGX LLVM backend (`MTLCompilerService`) crashes inside
 /// `DominatorTreeBase<MachineBasicBlock>::eraseNode` / `FPPassManager` when
 /// `clean::JOIN` (`split_joins`, bit 512) combines with `clean::NEED` (64)
 /// and Direct-AIR per-load bounds diamonds (`air_bounds_check`). Dropping
-/// `clean::JOIN` under `air_direct && air_bounds_check` avoids the backend
-/// crash while keeping `NEED`, `FLAT`, `SUPEROPT`, and default
-/// `HAYT_METAL_BOUNDS=0` paths unchanged.
-fn effective_shader_clean(options: Options) -> u32 {
-    if options.air_direct && options.air_bounds_check {
+/// `clean::JOIN` under `air_direct && stage_air_bounds_check` avoids the
+/// backend crash while keeping `NEED`, `FLAT`, `SUPEROPT`, compute stages
+/// under `air_bounds_graphics_only`, and default `HAYT_METAL_BOUNDS=0` paths
+/// unchanged.
+fn effective_shader_clean_for(options: Options, stage: HwStage) -> u32 {
+    if options.air_direct && stage_air_bounds_check(options, stage) {
         // (A slot without a buffer has no size to check against: `SLOT_NULLS` is for unchecked reads.)
         options.shader_clean & !(clean::JOIN | clean::SLOT_NULLS)
     } else {
@@ -1860,14 +1881,19 @@ fn effective_shader_clean(options: Options) -> u32 {
 
 /// A read of four past the end of a view may give 0 for dwords the view still
 /// holds where the converter checks bounds, for every program
-/// (`HAYT_METAL_BOUNDS=1`) or for this one (`HAYT_AIR_BOUNDS_FOR`), so reads
-/// are not joined there.
-fn effective_join_reads(options: Options) -> u8 {
-    if options.air_direct && options.air_bounds_check {
+/// (`HAYT_METAL_BOUNDS=1`), for this one (`HAYT_AIR_BOUNDS_FOR`) or for its stage,
+/// so reads are not joined there.
+fn effective_join_reads(options: Options, stage: HwStage) -> u8 {
+    if options.air_direct && stage_air_bounds_check(options, stage) {
         0
     } else {
         options.join_reads
     }
+}
+
+#[cfg(test)]
+fn effective_shader_clean(options: Options) -> u32 {
+    effective_shader_clean_for(options, HwStage::Cs)
 }
 
 fn emit_pruned(
@@ -1877,18 +1903,20 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(effective_shader_clean(options));
+    let _clean = shader::CleanScope::new(effective_shader_clean_for(options, input.native.stage));
     let _counted_loops = shader::CountedLoopsScope::new(options.counted_loops);
     let _no_loop_discard = shader::NoLoopDiscardScope::new(options.no_loop_discard);
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
-    let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
+    let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options, input.native.stage));
     let _light_descalar = shader::LightDescalarScope::new(options.light_descalar);
     let _guard_chains = shader::GuardChainsScope::new(options.guard_chains);
     let _number_chains = shader::NumberChainsScope::new(options.number_chains);
     let _root_powers = shader::RootPowersScope::new(options.root_powers);
     let _last_step = shader::LastStepScope::new(options.last_step);
+    let _rect_vertices = shader::RectVerticesScope::new(options.rect_vertices);
+    let _own_reads = shader::OwnReadsScope::new(options.own_reads);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a
@@ -2004,7 +2032,7 @@ pub fn translate_fused_geom(
         io: &prep.io,
         res: &prep.res,
     };
-    let _clean = shader::CleanScope::new(effective_shader_clean(options));
+    let _clean = shader::CleanScope::new(effective_shader_clean_for(options, HwStage::Vs));
     let host = emit_form_with_fused(&input, options, None, None, Some(geom))?;
     air::extract_hair_part(&host.dxil)
         .map(|h| h.to_vec())
@@ -2170,7 +2198,7 @@ fn emit_form_with_fused(
             dxil_fast_math: options.dxil_fast_math,
             agx_fast_valu: options.agx_fast_valu,
             air_direct: options.air_direct,
-            air_bounds_check: options.air_bounds_check,
+            air_bounds_check: stage_air_bounds_check(options, native.stage),
             mesh_pull: options.mesh_pull,
             native_atomics,
             hair_order,

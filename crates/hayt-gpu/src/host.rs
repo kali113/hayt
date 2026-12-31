@@ -3585,7 +3585,7 @@ impl HostList {
     /// (`crate::texback`), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
         if !crate::texback::wanted(resource)
-            || self.deferred().back_wanted.iter().any(|t| t.owner() == resource as usize)
+            || self.deferred().back_wanted.iter().any(|t| t.owner() == resource as usize && t.valid())
         {
             return;
         }
@@ -3607,6 +3607,8 @@ impl HostList {
                 unsafe { self.list.ResourceBarrier(&[barrier]) };
             }
             if let Some(back) = crate::texback::record(self, target) {
+                // The native draw replay has no texture readback operation.
+                self.block_native(crate::native_metal::recorder::COPY);
                 self.deferred().texture_backs.push(std::sync::Arc::new(back));
             }
         }

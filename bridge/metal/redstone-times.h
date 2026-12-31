@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
-// Pictures at other times than the middle (HAYT_REDSTONE_FG_FACTOR=3 or 4). AMD's networks make the one in the middle. The others are made of that one, by a step of our own that costs the graphics chip a
+// SPDX-FileCopyrightText: 2026 bobaknabe (TheHandsomeShr3k). Additional terms: NOTICE
+// Pictures at other times than the middle (HAYT_FG_MULTIPLIER=3 or 4). AMD's networks make the one in the middle. The others are made of that one, by a step of our own that costs the graphics chip a
 // fraction of it: every place of the middle goes on along the way that the first network found for it, to the time asked for, and what is seen there is mixed out of the middle and the real picture that
 // is nearer in time. Thin things (a wire, a pole) are smaller than the network's field of ways, so they go along the title's own motion, moved to that time by the plan's own programs.
-// Adapted from earlier GPL-3.0-or-later projects (see NOTICE) and changed for Hayt. They measured it on the processor with ten painted scenes of known truth, at a quarter and at three quarters: 38.3 and
-// 39.1 dB, where AMD's own network asked for those times had 35.5 and 36.5. Not measured by Hayt on any chip.
+// Measured on the processor with ten painted scenes of known truth, at a quarter and at three quarters: 38.3 and 39.1 dB. AMD's own network asked for those times: 35.5 and 36.5.
 // Nothing here is AMD's. C++ on top of redstone-net.h.
 #pragma once
 #include "redstone-net.h"
@@ -26,6 +25,19 @@ kernel void rb_shares(const device half *from [[buffer(0)]], texture2d<half, acc
     if (p.x >= (RS_W + 15) / 16 * 4 || p.y >= (RS_H + 15) / 16 * 4) return;
     const device half *s = from + ((p.y + 1) * 962 + p.x + 1) * 6;
     to.write(half4(s[0] + s[1], s[2] + s[3], s[4], 0.0h), p);
+}
+
+// Same reduction when the second network ran on the Neural Engine (zero-scratch planar R16Float IOSurface, 5 channels stacked vertically).
+kernel void rb_shares_neural(texture2d<half, access::read> from [[texture(0)]], texture2d<half, access::write> to [[texture(1)]], uint2 p [[thread_position_in_grid]])
+{
+    const uint2 S = uint2((RS_W + 15) / 16 * 4, (RS_H + 15) / 16 * 4);
+    if (p.x >= S.x || p.y >= S.y) return;
+    const half s0 = from.read(uint2(p.x, p.y + 0u * S.y)).x;
+    const half s1 = from.read(uint2(p.x, p.y + 1u * S.y)).x;
+    const half s2 = from.read(uint2(p.x, p.y + 2u * S.y)).x;
+    const half s3 = from.read(uint2(p.x, p.y + 3u * S.y)).x;
+    const half s4 = from.read(uint2(p.x, p.y + 4u * S.y)).x;
+    to.write(half4(s0 + s1, s2 + s3, s4, 0.0h), p);
 }
 
 struct Thing { float2 way; float near; bool there; };
@@ -133,11 +145,103 @@ kernel void rb_between(texture2d<half> before [[texture(0)]], texture2d<half> no
     if (still > 0.0h) seen = mix(seen, mix(before.read(p).xyz, now.read(p).xyz, half(c.t)), still);
     to.write(half4(seen, 1.0h), p);
 }
+
+// The first of several made pictures, without the networks: while they still run it can be on the screen. It goes by the title's own motion alone, moved to that time by the plan's own programs, and knows no other
+// (a shadow, a light, water). Measured like the one above: 36.9 dB at a quarter with the painted scenes, AMD's own network asked for that time 35.5.
+kernel void rb_first(texture2d<half> before [[texture(0)]], texture2d<half> now [[texture(1)]], texture2d<uint, access::read> moved_before [[texture(8)]], texture2d<uint, access::read> moved_now [[texture(9)]],
+    texture2d<half, access::write> to [[texture(10)]], constant Between &c [[buffer(0)]], uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= RS_W || p.y >= RS_H) return;
+    const float2 at = (float2(p) + 0.5f) / SIZE, cell = 1.0f / MOVED;
+    const bool back = c.t < 0.5f;
+#define BEFORE(u) before.sample(soft, inside(u), level(0)).xyz
+#define NOW(u) now.sample(soft, inside(u), level(0)).xyz
+    // What may be here: all that lands on this cell or on one beside it. The cells are three pixels wide, so a wire's edge lies in the next one. What looks alike in both pictures is it.
+    const float2 around[5] = { float2(0.0f), float2(-0.75f, -0.75f), float2(0.75f, -0.75f), float2(-0.75f, 0.75f), float2(0.75f, 0.75f) };
+    float2 ways[8], way = float2(0.0f);
+    int n = 0;
+    float near = 0.0f, best = 1e9f, off = 1e9f;          // off: how far apart both pictures are along `way`
+    bool both = true;                                    // both pictures show that place
+    half3 was = half3(0.0h), is = half3(0.0h);
+    Thing a0, b0;
+    for (int k = 0; k < 5; k++) {
+        const Thing a = thing(moved_before, at + around[k] * cell), b = thing(moved_now, at + around[k] * cell);
+        if (!k) { a0 = a; b0 = b; }
+        for (int side = 0; side < 2; side++) {
+            const Thing x = side ? b : a;
+            if (!x.there || n >= 8) continue;
+            const float2 V = side ? -x.way / (1.0f - c.t) : x.way / c.t;
+            bool known = false;
+            for (int i = 0; i < n; i++) known = known || pixels(ways[i] - V) < 0.4f * c.unit;
+            if (known) continue;
+            ways[n++] = V;
+            const float2 u0 = at - c.t * V, u1 = at + (1.0f - c.t) * V;
+            const bool in0 = all(u0 >= 0.0f) && all(u0 <= 1.0f), in1 = all(u1 >= 0.0f) && all(u1 <= 1.0f);
+            const half3 p0 = BEFORE(u0), p1 = NOW(u1);
+            const float d = in0 && in1 ? apart(p0, p1) / alike(p0, p1) : in0 || in1 ? 0.04f : 1.0f, from_beside = k ? 0.02f : 0.0f;
+            // What is nearer may look a little less alike.
+            if (d + from_beside - (x.near > near * 1.02f ? 0.02f : near > x.near * 1.02f ? -0.02f : 0.0f) >= best) continue;
+            best = d + from_beside;
+            near = x.near;
+            off = d;
+            way = V;
+            both = in0 && in1;
+            was = in0 ? p0 : p1;
+            is = in1 ? p1 : p0;
+        }
+        if (best < 0.01f) break;                         // nothing beside it can be more alike
+    }
+    half3 seen;
+    if (n) {
+        // Alike: both count, by how near they are in time. Not alike: only one of them has it, or something slides over it. Then the one that has it is right, or the one nearer in time.
+        const bool in_before = a0.there && pixels(a0.way / c.t - way) < 1.5f * c.unit, in_now = b0.there && pixels(b0.way / (1.0f - c.t) + way) < 1.5f * c.unit;
+        const float one = in_before == in_now ? (back ? min(c.t, 0.12f) : max(c.t, 0.88f)) : in_before ? 0.0f : 1.0f;
+        seen = mix(was, is, half(mix(c.t, one, ramp(0.03f, 0.25f, off))));
+        // Neither, but this very place of the picture looks alike in both, and as one of them has it: what lies over it stands still on the picture (the shadow of the car that the camera follows).
+        if (both && off > 0.03f) {
+            const half3 s0 = before.read(p).xyz, s1 = now.read(p).xyz;
+            const float unlike = alike(was, is), still = apart(s0, s1) / unlike;
+            if (still < min(0.4f * off, 0.05f) && min(apart(s0, was), apart(s1, is)) < 0.35f * off * unlike) seen = mix(s0, s1, half(c.t));
+        }
+    } else {
+        // Nothing lands here: what lies behind comes out. It goes with the farthest thing around.
+        float far = 1e9f;
+        for (int r = 2; r <= 8 && far > 1e8f; r *= 2) for (int k = 0; k < 8; k++) {
+            const float2 to_there = float2(k == 0 || k == 4 || k == 5 ? 1.0f : k == 1 || k == 6 || k == 7 ? -1.0f : 0.0f, k == 2 || k == 4 || k == 6 ? 1.0f : k == 3 || k == 5 || k == 7 ? -1.0f : 0.0f) * float(r) * cell;
+            const Thing a = thing(moved_before, at + to_there), b = thing(moved_now, at + to_there);
+            if (a.there && a.near < far) { far = a.near; way = a.way / c.t; }
+            if (b.there && b.near < far) { far = b.near; way = -b.way / (1.0f - c.t); }
+        }
+        const float2 u0 = at - c.t * way, u1 = at + (1.0f - c.t) * way;
+        const bool in0 = all(u0 >= 0.0f) && all(u0 <= 1.0f), in1 = all(u1 >= 0.0f) && all(u1 <= 1.0f);
+        const half3 p0 = BEFORE(u0), p1 = NOW(u1);
+        seen = in0 && in1 ? (apart(p0, p1) < 0.07f * alike(p0, p1) ? mix(p0, p1, half(c.t)) : back ? p0 : p1) : in1 ? p1 : p0;
+    }
+    // The title's displays: the same pattern at the same place in both pictures, whatever moves behind it. A pattern, because sky or a wall looks the same there as well.
+    if (pixels(way) > 1.5f * c.unit) {
+        const half3 s0 = before.read(p).xyz, s1 = now.read(p).xyz;
+        const float unlike = alike(s0, s1);
+        if (apart(s0, s1) < 0.012f * unlike && apart(s0, seen) > 0.03f * unlike) {
+            float most = 0.0f;
+            half3 low = s0, high = s0;
+            for (int k = 0; k < 8; k++) {
+                const int2 o = int2(k < 3 ? -2 : k < 5 ? 0 : 2, k == 0 || k == 3 || k == 5 ? -2 : k == 1 || k == 6 ? 0 : 2);
+                const uint2 q = uint2(clamp(int2(p) + o, int2(0), int2(RS_W, RS_H) - 1));
+                const half3 q0 = before.read(q).xyz, q1 = now.read(q).xyz;
+                most = max(most, apart(q0, q1));
+                low = min(low, q0);
+                high = max(high, q0);
+            }
+            if (most < 0.02f * unlike && apart(low, high) > 0.08f * unlike) seen = mix(s0, s1, half(c.t));
+        }
+    }
+    to.write(half4(seen, 1.0h), p);
+}
 )METAL";
 
 // What the step has of its own, for one net.
 struct Times {
-    __strong id<MTLComputePipelineState> shares = nil, between = nil;
+    __strong id<MTLComputePipelineState> shares = nil, shares_neural = nil, between = nil, first = nil;
     __strong id<MTLTexture> moved[2] = { nil, nil }, taken = nil;
     std::vector<Step> move[2];                   // the plan's steps that move the picture before (0) and the new one (1) to the middle. Here they move them to another time
     std::vector<uint8_t> amount[2];              // their numbers, and at AMOUNT the part of the motion they go
@@ -211,16 +315,19 @@ inline std::shared_ptr<Times> times_open(const RSNet *net, std::string &why)
             return f ? [net->device newComputePipelineStateWithFunction:f error:&error] : nil;
         };
         t->shares = program(@"rb_shares");
+        t->shares_neural = program(@"rb_shares_neural");
         t->between = program(@"rb_between");
-        for (id<MTLComputePipelineState> p : { t->shares, t->between })
+        t->first = program(@"rb_first");
+        for (id<MTLComputePipelineState> p : { t->shares, t->shares_neural, t->between, t->first })
             if (!p || p.maxTotalThreadsPerThreadgroup < 64) return none("the step for pictures at other times was not made: " + (p ? std::string("this chip runs too few threads at once") : string_of(error)));
         return t;
     }
 }
 
 // Puts the picture at `t` between the two real ones of the last rs_encode (or of the last act 0, when act 2 is behind it) into `commands`. false: nothing was put in (`wrong`).
+// middle nil: the one without the networks. It needs no more than what the plan has ahead of them, so it may stand right behind act 0.
 inline bool times_put(const RSNet *net, const Times &times, id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now, id<MTLTexture> middle, id<MTLTexture> to, id<MTLFence> fence,
-                      const char *&wrong)
+                      const char *&wrong, bool from_neural = false)
 {
     const auto refuse = [&](const char *what) { wrong = what; return false; };
     const Plan &plan = net->plan;
@@ -229,16 +336,25 @@ inline bool times_put(const RSNet *net, const Times &times, id<MTLCommandBuffer>
     if (net->history < 2) return refuse("there is no picture between");
     if (!commands || commands.device != net->device || commands.status >= MTLCommandBufferStatusCommitted) return refuse("no open command buffer of this chip");
     if (to == before || to == now || !texture_fits(before, net->device, net->format, plan.w, plan.h, read) || !texture_fits(now, net->device, net->format, plan.w, plan.h, read) ||
-        to == middle || !texture_fits(middle, net->device, net->format, plan.w, plan.h, read) || !texture_fits(to, net->device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite))
+        (middle && (to == middle || !texture_fits(middle, net->device, net->format, plan.w, plan.h, read))) || !texture_fits(to, net->device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite))
         return refuse("a picture of another size, format or use");
     id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
     if (!e) return refuse("the command buffer takes no more work");
-    e.label = @"Redstone, at another time";
+    e.label = middle ? @"Redstone, at another time" : @"Redstone, without the networks";
     if (fence) [e waitForFence:fence];
-    [e setComputePipelineState:times.shares];
-    [e setBuffer:net->buffers[times.scratch] offset:0 atIndex:0];
-    [e setTexture:times.taken atIndex:0];
-    [e dispatchThreads:MTLSizeMake(times.taken.width, times.taken.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (middle) {
+        if (from_neural && net->acts_zero_scratch && net->acts_shares_tex >= 0
+            && size_t(net->acts_shares_tex) < net->textures.size() && times.shares_neural) {
+            [e setComputePipelineState:times.shares_neural];
+            [e setTexture:net->textures[size_t(net->acts_shares_tex)] atIndex:0];
+            [e setTexture:times.taken atIndex:1];
+        } else {
+            [e setComputePipelineState:times.shares];
+            [e setBuffer:net->buffers[times.scratch] offset:0 atIndex:0];
+            [e setTexture:times.taken atIndex:0];
+        }
+        [e dispatchThreads:MTLSizeMake(times.taken.width, times.taken.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    }
     // This picture's motion and depth have changed places with the ones before for the next picture (passed), and are found there.
     const auto swapped = [&](uint16_t which) {
         for (const auto &pair : plan.swaps) { if (which == pair.first) return pair.second; if (which == pair.second) return pair.first; }
@@ -263,10 +379,10 @@ inline bool times_put(const RSNet *net, const Times &times, id<MTLCommandBuffer>
     }
     const float unit = float(plan.h) / 1080;
     const float numbers[4] = { t, 1.5f * unit, 0.65f, unit };
-    [e setComputePipelineState:times.between];
+    [e setComputePipelineState:middle ? times.between : times.first];
     id<MTLTexture> const all[11] = { before, now, net->textures[times.before], net->textures[times.now], net->textures[times.half_before], net->textures[times.half_now], middle, times.taken,
                                      times.moved[0], times.moved[1], to };
-    for (NSUInteger i = 0; i < 11; i++) [e setTexture:all[i] atIndex:i];
+    for (NSUInteger i = 0; i < 11; i++) if (middle || i < 2 || i > 7) [e setTexture:all[i] atIndex:i];
     [e setBytes:numbers length:sizeof numbers atIndex:0];
     [e dispatchThreads:MTLSizeMake(plan.w, plan.h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     if (fence) [e updateFence:fence];

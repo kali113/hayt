@@ -21,9 +21,17 @@ use std::sync::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use hayt_core::diagnose::{
+    ActiveSnapSession, HostHealthSnapshot, SnapSessionSummary, SymptomCategory, WorkaroundsFile,
+    analyze_session, default_active_snap_session_path, default_snaps_root,
+    default_workarounds_path, github_issue_url, load_workarounds, parse_session_log,
+    render_clean_room_issue, save_active_snap_session, save_workarounds, scan_latest_snap_session,
+    trigger_snap_burst,
+};
+use hayt_core::ensure_outside_repo;
 use hayt_core::run_config::{
-    HostCaps, ResolveInput, ResolvedConfig, WineRuntime, collect_process_env, list_profiles,
-    load_profile, parse_settings_ini, resolve,
+    HostCaps, ResolveInput, ResolvedConfig, SafeMode, WineRuntime, collect_process_env,
+    list_profiles, load_profile, parse_settings_ini, registry_spec, resolve,
 };
 
 #[derive(Parser)]
@@ -37,6 +45,7 @@ struct Cli {
     command: TopCommand,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum TopCommand {
     /// Launch a title under Native ARM64 Wine using a declarative profile & hardware policy.
@@ -52,9 +61,18 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation mode: on (metalfx), redstone, or off.
+        /// Frame generation mode: on (metalfx), redstone, redstone/3x, redstone/4x, or off.
         #[arg(long)]
         fg: Option<String>,
+        /// Redstone frame generation multiplier: 2, 3, or 4 (also accepts 2x, 3x, 4x).
+        #[arg(long)]
+        fg_multiplier: Option<String>,
+        /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
+        #[arg(long)]
+        fg_ane: Option<String>,
+        /// Target displayed frame-rate cap (10-240, or off). Hayt coordinates frame generation automatically.
+        #[arg(long, alias = "fps-cap")]
+        fps: Option<String>,
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
@@ -88,6 +106,24 @@ enum TopCommand {
         /// Skip rolling session log capture and post-session MetalWatch summary.
         #[arg(long)]
         no_report: bool,
+        /// Fast Safe Mode: revert active soaking runtime defaults without rebuilding shaders.
+        #[arg(long)]
+        safe: bool,
+        /// Full Safe Mode: also revert Metal 4 and shader-compiler optimizations (rebuilds shaders).
+        #[arg(long)]
+        safe_full: bool,
+        /// Test without the Metal shader/pipeline cache in an isolated temp folder (asks confirmation).
+        #[arg(long)]
+        reset_cache: bool,
+        /// Confirm destructive or slow-recompile prompts non-interactively (e.g. --reset-cache, --safe-full).
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Ignore persistent saved workarounds from workarounds.toml for this launch.
+        #[arg(long)]
+        no_workarounds: bool,
+        /// Arm zero-overhead local visual burst capture (trigger via `hayt snap`).
+        #[arg(long)]
+        snap: bool,
         /// Optional log file path for session output.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -130,6 +166,15 @@ enum TopCommand {
         /// Explicit KEY=VAL overrides (repeatable).
         #[arg(long = "set", value_name = "KEY=VAL")]
         overrides: Vec<String>,
+        /// Preview Fast Safe Mode effective configuration.
+        #[arg(long)]
+        safe: bool,
+        /// Preview Full Safe Mode effective configuration.
+        #[arg(long)]
+        safe_full: bool,
+        /// Ignore saved workarounds from workarounds.toml when resolving.
+        #[arg(long)]
+        no_workarounds: bool,
     },
 
     /// Prebuild translated shaders and Metal binary archives ahead of gameplay.
@@ -188,6 +233,74 @@ enum TopCommand {
         json: bool,
     },
 
+    /// Analyze a session log, fold host health checks, suggest surgical fixes, or draft a clean-room issue.
+    Diagnose {
+        /// Optional path to a session log (defaults to ~/.cache/hayt/last-session.log).
+        log: Option<PathBuf>,
+        /// Profile context used when filtering candidates.
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Simulate a host (e.g. gpu=apple7,ram=16,macos=27,runtime=mast).
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit KEY=VAL overrides to evaluate (repeatable).
+        #[arg(long = "set", value_name = "KEY=VAL")]
+        overrides: Vec<String>,
+        /// Filter and rank visual/gameplay troubleshooting candidates by symptom:
+        /// water, flicker, fg, stutter, crash, or memory.
+        #[arg(long)]
+        symptom: Option<String>,
+        /// Emit machine-readable JSON output (used by the SwiftUI Launcher).
+        #[arg(long)]
+        json: bool,
+        /// Print a clean-room, text-only GitHub issue draft and pre-filled URL.
+        #[arg(long)]
+        issue: bool,
+        /// Open the pre-filled clean-room GitHub issue URL in the default browser.
+        #[arg(long)]
+        open_issue: bool,
+        /// Record a confirmed workaround (e.g. HAYT_METAL_CANONICAL_SPANS=0) in the issue draft.
+        #[arg(long, value_name = "KEY=VAL")]
+        confirmed_workaround: Option<String>,
+        /// Inspect local visual snap bursts and include numeric temporal flicker checks.
+        #[arg(long)]
+        snaps: bool,
+        /// Ignore saved workarounds from workarounds.toml during diagnosis.
+        #[arg(long)]
+        no_workarounds: bool,
+        /// Optional exit code from the session process (used by Launcher post-exit triage).
+        #[arg(long)]
+        exit_code: Option<i32>,
+    },
+
+    /// Trigger a local visual burst capture in a running `hayt run --snap` session.
+    Snap {
+        /// Number of consecutive frames to capture (1..=16).
+        #[arg(long, default_value_t = 6)]
+        frames: u32,
+        /// Frame stride between captured frames (1..=60).
+        #[arg(long, default_value_t = 1)]
+        stride: u32,
+        /// Optional burst label (defaults to snap-01, snap-02, ...).
+        #[arg(long)]
+        label: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage shared persistent local troubleshooting workarounds (`workarounds.toml`).
+    Workaround {
+        #[command(subcommand)]
+        sub: WorkaroundSub,
+    },
+
+    /// Manage local shader and Metal pipeline caches (with confirmation before reset).
+    Cache {
+        #[command(subcommand)]
+        sub: CacheSub,
+    },
+
     /// Clean-room standardized benchmarking, visual A/B, and temporal flicker checks.
     Bench {
         /// Subcommand: run, ab, score, report, compare, flicker.
@@ -214,6 +327,51 @@ enum TopCommand {
 enum ConfigSub {
     /// List available declarative profiles in profiles/*.toml.
     Profiles,
+}
+
+#[derive(Subcommand)]
+enum WorkaroundSub {
+    /// List active saved workarounds and last-known-good state.
+    List {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a confirmed workaround (`KEY=VAL`) for both CLI and Launcher launches.
+    Add {
+        /// Override pair (`KEY=VAL`, must be a registered HAYT_* switch).
+        pair: String,
+        /// Optional human note describing what this workaround fixed.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Remove a saved workaround by key.
+    Remove {
+        /// Switch key to remove (e.g. HAYT_METAL_CANONICAL_SPANS).
+        key: String,
+    },
+    /// Clear all saved workarounds (asks confirmation unless --yes).
+    Clear {
+        /// Confirm clearing all workarounds non-interactively.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheSub {
+    /// Reset local translated shader and Metal pipeline caches (asks confirmation unless --yes).
+    Reset {
+        /// Confirm cache deletion non-interactively.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Optional cache directory override (defaults to HAYT_CACHE_DIR or ~/.cache/hayt/cache).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Show what would be removed without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -274,6 +432,52 @@ fn parse_on_off(flag: &str, raw: &str) -> Result<&'static str> {
     }
 }
 
+fn parse_fg_flag(raw: &str) -> Result<(&'static str, Option<&'static str>)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Ok(("0", None)),
+        "1" | "on" | "true" | "yes" | "metalfx" => Ok(("1", None)),
+        "redstone" => Ok(("redstone", None)),
+        "redstone/2" | "redstone/2x" => Ok(("redstone", Some("2"))),
+        "redstone/3" | "redstone/3x" => Ok(("redstone", Some("3"))),
+        "redstone/4" | "redstone/4x" => Ok(("redstone", Some("4"))),
+        other => bail!(
+            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/2x, redstone/3x, redstone/4x, or off)"
+        ),
+    }
+}
+
+fn parse_fg_multiplier_flag(raw: &str) -> Result<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.strip_suffix('x').unwrap_or(&lower) {
+        "2" => Ok("2"),
+        "3" => Ok("3"),
+        "4" => Ok("4"),
+        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, or 4)"),
+    }
+}
+
+fn parse_fg_ane_flag(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Ok("0"),
+        "1" | "on" | "true" => Ok("1"),
+        "2" | "force" => Ok("2"),
+        "3" | "worker" => Ok("3"),
+        other => bail!("invalid --fg-ane '{other}' (expected off, on, force, or worker)"),
+    }
+}
+
+fn parse_fps_cap_flag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "uncapped" | "none" | "false") {
+        return Ok("0".to_owned());
+    }
+    match trimmed.parse::<u32>() {
+        Ok(v) if (10..=240).contains(&v) => Ok(v.to_string()),
+        _ => bail!("invalid --fps '{trimmed}' (expected 10..=240 or off)"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_cli_config(
     repo_root: &Path,
@@ -283,6 +487,49 @@ fn resolve_cli_config(
     cli_overrides: BTreeMap<String, String>,
     allow_vars: &[String],
     include_process_env: bool,
+) -> Result<ResolvedConfig> {
+    resolve_cli_config_with(
+        repo_root,
+        profile_name,
+        host_override,
+        settings_ini_path,
+        cli_overrides,
+        allow_vars,
+        include_process_env,
+        SafeMode::Off,
+        false,
+    )
+}
+
+fn load_active_workarounds(
+    use_workarounds: bool,
+    host_override: Option<&str>,
+) -> WorkaroundsFile {
+    if !use_workarounds || std::env::var("HAYT_NO_WORKAROUNDS").as_deref() == Ok("1") {
+        return WorkaroundsFile::default();
+    }
+    // Keep `--host` simulations hermetic unless `HAYT_WORKAROUNDS_FILE` is explicitly set.
+    let explicit_file = std::env::var_os("HAYT_WORKAROUNDS_FILE").is_some_and(|v| !v.is_empty());
+    if host_override.is_some() && !explicit_file {
+        return WorkaroundsFile::default();
+    }
+    let Some(path) = default_workarounds_path() else {
+        return WorkaroundsFile::default();
+    };
+    load_workarounds(&path).unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_cli_config_with(
+    repo_root: &Path,
+    profile_name: &str,
+    host_override: Option<&str>,
+    settings_ini_path: Option<&Path>,
+    cli_overrides: BTreeMap<String, String>,
+    allow_vars: &[String],
+    include_process_env: bool,
+    safe_mode: SafeMode,
+    use_workarounds: bool,
 ) -> Result<ResolvedConfig> {
     let mut host = HostCaps::detect(repo_root, None);
     let host_sets_runtime = host_override.is_some_and(|spec| {
@@ -326,12 +573,15 @@ fn resolve_cli_config(
             .entry("HAYT_PROFILE".to_owned())
             .or_insert_with(|| profile_name.to_owned());
     }
+    let workarounds = load_active_workarounds(use_workarounds, host_override).to_override_map();
     let allow_unknown: BTreeSet<String> = allow_vars.iter().cloned().collect();
     Ok(resolve(&ResolveInput {
         host,
         profile_name: Some(profile_name.to_owned()),
         profile_file,
         settings_ini,
+        workarounds,
+        safe_mode,
         explicit_env,
         allow_unknown,
     }))
@@ -758,9 +1008,49 @@ fn find_mast_container_dir(
     rt_exe: Option<&Path>,
     allow_bootstrap: bool,
 ) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
+    let containers_root = mast_containers_root()?;
     find_mast_container_dir_in(mast_fw, rt_exe, allow_bootstrap, &containers_root)
+}
+
+fn mast_containers_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join("Library/Application Support/Mast/Containers"))
+}
+
+fn inspect_mast_container_dir(
+    mast_bin: &Path,
+    rt_exe: &Path,
+    allow_bootstrap: bool,
+    containers_root: &Path,
+) -> Result<Option<PathBuf>> {
+    let inspect = || -> Result<Option<String>> {
+        let out = Command::new(mast_bin).arg("inspect").arg(rt_exe).output()?;
+        if !out.status.success() {
+            bail!("mast inspect exited with {}", out.status);
+        }
+        Ok(parse_mast_inspect_container_id(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    };
+    let mut cid = inspect()?;
+    if cid.is_none() && allow_bootstrap {
+        bootstrap_mast_container(mast_bin, rt_exe);
+        cid = inspect().ok().flatten();
+    }
+    let Some(cid) = cid else {
+        return Ok(None);
+    };
+    if let Ok(out) = Command::new(mast_bin)
+        .args(["containers", "path", &cid])
+        .output()
+        && out.status.success()
+    {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if path.starts_with('/') {
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Ok(Some(containers_root.join(cid)))
 }
 
 fn find_mast_container_dir_in(
@@ -773,38 +1063,12 @@ fn find_mast_container_dir_in(
     if !mast_bin.is_file() {
         return None;
     }
-    if let Some(exe) = rt_exe.filter(|p| p.is_file()) {
-        let inspect = |bin: &Path, target: &Path| {
-            Command::new(bin)
-                .arg("inspect")
-                .arg(target)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
-        };
-        if let Some(mut cid) = inspect(&mast_bin, exe) {
-            if cid.is_none() && allow_bootstrap {
-                bootstrap_mast_container(&mast_bin, exe);
-                cid = inspect(&mast_bin, exe).flatten();
-            }
-            if let Some(cid) = cid {
-                if let Ok(out) = Command::new(&mast_bin)
-                    .args(["containers", "path", &cid])
-                    .output()
-                    && out.status.success()
-                {
-                    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    if path.starts_with('/') {
-                        return Some(PathBuf::from(path));
-                    }
-                }
-                return Some(containers_root.join(cid));
-            }
-            // `mast inspect` succeeded and confirmed this executable has no container yet;
-            // do not fall back to `mast containers` and grab an unrelated hayt-rt.exe container.
-            return None;
-        }
+    if let Some(exe) = rt_exe.filter(|p| p.is_file())
+        && let Ok(container) =
+            inspect_mast_container_dir(&mast_bin, exe, allow_bootstrap, containers_root)
+    {
+        // A successful inspect can also confirm this executable has no container yet.
+        return container;
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
     if !out.status.success() {
@@ -1092,6 +1356,110 @@ fn parse_run_prewarm_action(raw: &str) -> Option<(&'static str, bool)> {
     }
 }
 
+fn mast_c_drive_cache_path(path: &str) -> Option<PathBuf> {
+    let [b'C' | b'c', b':', b'\\' | b'/', ..] = path.as_bytes() else {
+        return None;
+    };
+    let mut relative = PathBuf::new();
+    for part in path[3..].split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            // Keep a rooted guest path on its drive when resolving `..`.
+            ".." => {
+                relative.pop();
+            }
+            _ => relative.push(part),
+        }
+    }
+    Some(relative)
+}
+
+fn configure_mast_native_prewarm_cache(
+    cmd: &mut Command,
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    check: bool,
+    no_build: bool,
+) -> Result<Option<&'static str>> {
+    if resolved.host.runtime != WineRuntime::Arm64Mast {
+        return Ok(None);
+    }
+    let cache = resolved.get("HAYT_CACHE_DIR");
+    let is_default = cache.is_empty();
+    let relative = if is_default {
+        PathBuf::from("hayt/cache")
+    } else if let Some(path) = mast_c_drive_cache_path(cache) {
+        path
+    } else {
+        return Ok(None);
+    };
+
+    if (is_default || resolved.get("HAYT_METAL_CACHE").is_empty())
+        && let Some(metal_cache) = default_host_cache_dir()
+    {
+        if !is_default {
+            // Match the Mast host's archive root without letting the bridge
+            // create a cache inside the checkout.
+            hayt_core::policy::ensure_outside_repo(&repo_root.join(&metal_cache))?;
+        } else if !check {
+            let _ = std::fs::create_dir_all(&metal_cache);
+        }
+        cmd.env("HAYT_METAL_CACHE", metal_cache);
+    }
+
+    let Some(fw) = find_mast_framework(repo_root) else {
+        if check {
+            return Ok(Some("mast-not-found"));
+        }
+        if is_default {
+            return Ok(None);
+        }
+        bail!("Mast framework not found while resolving prewarm cache {cache}");
+    };
+    let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+    if !check && !no_build && !rt_exe.is_file() {
+        ensure_x86_64_runtime(repo_root, &rt_exe)?;
+    }
+    let container = if is_default {
+        find_mast_container_dir(&fw, Some(&rt_exe), !check)
+    } else if rt_exe.is_file()
+        && let Some(containers_root) = mast_containers_root()
+    {
+        // A named cache belongs to this guest, so require its inspected container ID.
+        inspect_mast_container_dir(&mast_cli_bin(&fw), &rt_exe, !check, &containers_root)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let Some(container) = container else {
+        if check {
+            return Ok(Some("mast-cache-not-initialized"));
+        }
+        if !is_default {
+            bail!(
+                "could not resolve Mast container for {} to prewarm cache {cache}",
+                rt_exe.display()
+            );
+        }
+        eprintln!(
+            "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
+            rt_exe.display()
+        );
+        return Ok(None);
+    };
+    let host_cache = container.join(relative);
+    if !check {
+        eprintln!(
+            "hayt: prewarming Mast shader cache -> {}",
+            host_cache.display()
+        );
+    }
+    // `translate --cache` checks the asset policy before creating cache directories.
+    cmd.env("HAYT_CACHE_DIR", host_cache);
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_prewarm(
     repo_root: &Path,
@@ -1147,22 +1515,13 @@ fn run_native_prewarm(
             .env("HAYT_HOST_CAPS", resolved.host.to_spec())
             .envs(resolved.env_map())
             .env("HAYT_PREWARM", "auto");
-        if resolved.get("HAYT_CACHE_DIR").is_empty()
-            && resolved.host.runtime == WineRuntime::Arm64Mast
+        if let Some(reason) =
+            configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, true, no_build)?
         {
-            if let Some(mc) = default_host_cache_dir() {
-                cmd.env("HAYT_METAL_CACHE", &mc);
-            }
-            let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
-            let Some(fw) = find_mast_framework(repo_root) else {
-                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-not-found\",\"has_early_pipelines\":false}}");
-                return Ok(ExitCode::from(3));
-            };
-            let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), false) else {
-                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-cache-not-initialized\",\"has_early_pipelines\":false}}");
-                return Ok(ExitCode::from(3));
-            };
-            cmd.env("HAYT_CACHE_DIR", container.join("hayt/cache"));
+            println!(
+                "{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"{reason}\",\"has_early_pipelines\":false}}"
+            );
+            return Ok(ExitCode::from(3));
         }
         let status = cmd.status().context("checking native shader cache warmness")?;
         return Ok(ExitCode::from(status.code().unwrap_or(3) as u8));
@@ -1206,35 +1565,19 @@ fn run_native_prewarm(
     if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
         cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
     }
-    if resolved.get("HAYT_CACHE_DIR").is_empty()
-        && resolved.host.runtime == WineRuntime::Arm64Mast
-    {
-        if let Some(mc) = default_host_cache_dir() {
-            let _ = std::fs::create_dir_all(&mc);
-            cmd.env("HAYT_METAL_CACHE", &mc);
-        }
-        let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
-        if let Some(fw) = find_mast_framework(repo_root) {
-            if !no_build && !rt_exe.is_file() {
-                ensure_x86_64_runtime(repo_root, &rt_exe)?;
-            }
-            if let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), true) {
-                let mast_cache = container.join("hayt/cache");
-                let _ = std::fs::create_dir_all(&mast_cache);
-                eprintln!(
-                    "hayt: prewarming Mast shader cache -> {}",
-                    mast_cache.display()
-                );
-                cmd.env("HAYT_CACHE_DIR", &mast_cache);
-            } else {
-                eprintln!(
-                    "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
-                    rt_exe.display()
-                );
-            }
+    configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, false, no_build)?;
+    let status = cmd.status().context("running native offline prewarm")?;
+    if status.success() {
+        if matches!(mode, "pipelines" | "full" | "all" | "recent") {
+            eprintln!(
+                "hayt: offline shader & pipeline prep finished. Some scene-specific effects may still cache once on first sight in game, then stay saved."
+            );
+        } else {
+            eprintln!(
+                "hayt: base shader prep finished. New areas and effects in game will cache their remaining pipelines once on first sight, then stay saved."
+            );
         }
     }
-    let status = cmd.status().context("running native offline prewarm")?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
@@ -1781,6 +2124,174 @@ fn report_mast_crash_logs(
     }
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn copy_dir_incremental(
+    src: &Path,
+    dst: &Path,
+    overwrite: impl Fn(&std::fs::Metadata, &std::fs::Metadata) -> bool + Copy,
+) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copied += copy_dir_incremental(&src_path, &dst_path, overwrite)?;
+        } else if ty.is_file() {
+            let src_meta = entry.metadata()?;
+            let should_copy = match std::fs::metadata(&dst_path) {
+                Ok(dst_meta) => overwrite(&src_meta, &dst_meta),
+                Err(_) => true,
+            };
+            if should_copy {
+                std::fs::copy(&src_path, &dst_path)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn clone_dir_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("/bin/cp")
+            .args(["-cR"])
+            .arg(src)
+            .arg(dst)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(1);
+        }
+        let _ = std::fs::remove_dir_all(dst);
+    }
+    copy_dir_incremental(src, dst, |_, _| true)
+}
+
+fn sync_mast_cache_in(host_cache: &Path, container: &Path) -> usize {
+    let guest_cache = container.join("hayt/cache");
+    if !host_cache.is_dir() || same_dir(host_cache, &guest_cache) {
+        return 0;
+    }
+    if std::fs::create_dir_all(&guest_cache).is_err() {
+        return 0;
+    }
+    let mut synced = 0usize;
+    let src_shaders = host_cache.join("shaders");
+    if src_shaders.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_shaders)
+    {
+        let dst_shaders = guest_cache.join("shaders");
+        let _ = std::fs::create_dir_all(&dst_shaders);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let src_bucket = entry.path();
+            let dst_bucket = dst_shaders.join(entry.file_name());
+            let res = if dst_bucket.is_dir() {
+                copy_dir_incremental(&src_bucket, &dst_bucket, |s, d| s.len() != d.len())
+            } else {
+                clone_dir_cow_or_copy(&src_bucket, &dst_bucket)
+            };
+            match res {
+                Ok(n) => synced += n,
+                Err(err) => eprintln!(
+                    "hayt: warning: failed to sync shader bucket {} into Mast cache: {err}",
+                    src_bucket.display()
+                ),
+            }
+        }
+    }
+    let src_pipes = host_cache.join("pipelines");
+    if src_pipes.is_dir() {
+        let dst_pipes = guest_cache.join("pipelines");
+        match copy_dir_incremental(&src_pipes, &dst_pipes, |s, d| {
+            s.len() != d.len()
+                || matches!((s.modified(), d.modified()), (Ok(sm), Ok(dm)) if sm > dm)
+        }) {
+            Ok(n) => synced += n,
+            Err(err) => eprintln!("hayt: warning: failed to sync pipelines into Mast cache: {err}"),
+        }
+    }
+    if synced > 0 {
+        eprintln!(
+            "hayt: synced Mast shader cache <- {} ({synced} items)",
+            host_cache.display()
+        );
+    }
+    synced
+}
+
+fn sync_mast_cache_out(container: &Path, host_cache: &Path) -> usize {
+    let guest_cache = container.join("hayt/cache");
+    if !guest_cache.is_dir() || same_dir(host_cache, &guest_cache) {
+        return 0;
+    }
+    if std::fs::create_dir_all(host_cache).is_err() {
+        return 0;
+    }
+    let mut synced = 0usize;
+    let src_shaders = guest_cache.join("shaders");
+    if src_shaders.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_shaders)
+    {
+        let dst_shaders = host_cache.join("shaders");
+        let _ = std::fs::create_dir_all(&dst_shaders);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let src_bucket = entry.path();
+            let dst_bucket = dst_shaders.join(entry.file_name());
+            let res = if dst_bucket.is_dir() {
+                copy_dir_incremental(&src_bucket, &dst_bucket, |_, _| false)
+            } else {
+                clone_dir_cow_or_copy(&src_bucket, &dst_bucket)
+            };
+            match res {
+                Ok(n) => synced += n,
+                Err(err) => eprintln!(
+                    "hayt: warning: failed to sync shader bucket {} out of Mast cache: {err}",
+                    src_bucket.display()
+                ),
+            }
+        }
+    }
+    let src_pipes = guest_cache.join("pipelines");
+    if src_pipes.is_dir() {
+        let dst_pipes = host_cache.join("pipelines");
+        match copy_dir_incremental(&src_pipes, &dst_pipes, |s, d| {
+            s.len() > d.len()
+                || matches!((s.modified(), d.modified()), (Ok(sm), Ok(dm)) if sm > dm)
+        }) {
+            Ok(n) => synced += n,
+            Err(err) => {
+                eprintln!("hayt: warning: failed to sync pipelines out of Mast cache: {err}")
+            }
+        }
+    }
+    if synced > 0 {
+        eprintln!(
+            "hayt: synced Mast shader cache -> {} ({synced} items)",
+            host_cache.display()
+        );
+    }
+    synced
+}
+
 fn sync_mast_saves(
     repo_root: &Path,
     resolved: &ResolvedConfig,
@@ -2080,6 +2591,768 @@ fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<Exit
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
+fn git_short_sha(repo_root: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn collect_host_health(repo_root: &Path) -> HostHealthSnapshot {
+    let mast = find_mast_framework(repo_root);
+    let mast_version = mast.as_deref().and_then(mast_version_for_framework);
+    let mast_needs_upgrade = mast
+        .as_deref()
+        .and_then(|fw| stock_mast_upgrade_needed(repo_root, fw))
+        .is_some();
+    HostHealthSnapshot {
+        hayt_version: env!("CARGO_PKG_VERSION").to_owned(),
+        git_short_sha: git_short_sha(repo_root),
+        low_power_mode: low_power_mode_on(),
+        chromium_gpu_helpers: detect_chromium_gpu_helpers(),
+        mast_version,
+        mast_needs_upgrade,
+        recommended_mast_version: Some(recommended_mast_version(repo_root)),
+    }
+}
+
+fn confirm_action(prompt: &str, yes: bool) -> Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("hayt: confirmation required: {prompt}");
+        eprintln!("hayt: re-run interactively and type 'y', or pass --yes to confirm.");
+        return Ok(false);
+    }
+    eprint!("{prompt} [y/N]: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading confirmation response")?;
+    let ans = line.trim().to_ascii_lowercase();
+    Ok(matches!(ans.as_str(), "y" | "yes"))
+}
+
+fn resolve_safe_mode(safe: bool, safe_full: bool) -> SafeMode {
+    if safe_full {
+        SafeMode::Full
+    } else if safe {
+        SafeMode::Fast
+    } else {
+        SafeMode::Off
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const REDSTONE_SUPPORTED_SIZES: &[&str] = &[
+    "1280x720",
+    "1664x936",
+    "1728x1080",
+    "1920x1080",
+    "2304x1440",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x2160",
+];
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedstoneNeuralStatus {
+    Ready,
+    FailedThisHost,
+    NeedsRebuild { stale_build: bool },
+    UnsupportedSize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn inspect_redstone_neural_status(
+    redstone_root: &Path,
+    size: &str,
+    chip: &str,
+    build: &str,
+) -> RedstoneNeuralStatus {
+    if !REDSTONE_SUPPORTED_SIZES.contains(&size) {
+        return RedstoneNeuralStatus::UnsupportedSize;
+    }
+    let dir = redstone_root.join("neural").join(size);
+    let mark_path = dir.join("redstone.json");
+    if !mark_path.is_file() || !dir.join("neural.metal").is_file() || !dir.join("plan.json").is_file()
+    {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    }
+    for part in ["look", "flow2", "flow3", "flow4", "blend"] {
+        if !dir
+            .join(format!("{part}.mlpackage"))
+            .join("Manifest.json")
+            .is_file()
+        {
+            return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&mark_path) else {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    };
+    let Some(tested_body) = extract_json_object_body(&raw, "tested") else {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    };
+    if tested_body.trim().is_empty() {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    }
+    let t_chip = extract_json_string_field(tested_body, "chip").unwrap_or_default();
+    let t_build = extract_json_string_field(tested_body, "build").unwrap_or_default();
+    if t_chip != chip || t_build != build {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: true };
+    }
+    match extract_json_bool_field(tested_body, "ok") {
+        Some(true) => {
+            let paced_ok = extract_json_f64_field(tested_body, "paced").is_some_and(|ms| ms > 0.0);
+            if paced_ok {
+                RedstoneNeuralStatus::Ready
+            } else {
+                RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+            }
+        }
+        Some(false) => RedstoneNeuralStatus::FailedThisHost,
+        None => RedstoneNeuralStatus::NeedsRebuild { stale_build: false },
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_json_object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in after.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&after[1..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_json_field_rest<'a>(obj_body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = obj_body.find(&needle)?;
+    let rest = &obj_body[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    Some(rest[colon + 1..].trim_start())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_json_string_field(obj_body: &str, key: &str) -> Option<String> {
+    let after = extract_json_field_rest(obj_body, key)?;
+    let inner = after.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_json_bool_field(obj_body: &str, key: &str) -> Option<bool> {
+    let after = extract_json_field_rest(obj_body, key)?;
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_json_f64_field(obj_body: &str, key: &str) -> Option<f64> {
+    let after = extract_json_field_rest(obj_body, key)?;
+    let end = after
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(after.len());
+    after[..end].parse::<f64>().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_trim(key: &str) -> Option<String> {
+    let out = Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_redstone_neural_ready(repo_root: &Path, resolved: &ResolvedConfig) {
+    if resolved.get("HAYT_METALFX_FG").trim() != "redstone" {
+        return;
+    }
+    if matches!(resolved.get("HAYT_REDSTONE_NEURAL").trim(), "" | "0" | "off") {
+        return;
+    }
+    let root_override = {
+        let from_cfg = resolved.get("HAYT_REDSTONE_ROOT").trim();
+        if from_cfg.starts_with('/') {
+            Some(PathBuf::from(from_cfg))
+        } else {
+            std::env::var("HAYT_REDSTONE_ROOT")
+                .ok()
+                .filter(|v| v.starts_with('/'))
+                .map(PathBuf::from)
+        }
+    };
+    let redstone_root = match root_override {
+        Some(p) => p,
+        None => {
+            let Ok(home) = std::env::var("HOME") else {
+                return;
+            };
+            PathBuf::from(home).join("Library/Application Support/Hayt/redstone")
+        }
+    };
+    if !redstone_root.join("plan.json").is_file() || !redstone_root.join("amd/model.bin").is_file() {
+        return;
+    }
+    let size = resolved.get("HAYT_OUTPUT").trim();
+    let (Some(chip), Some(build)) = (
+        sysctl_trim("machdep.cpu.brand_string"),
+        sysctl_trim("kern.osversion"),
+    ) else {
+        return;
+    };
+    match inspect_redstone_neural_status(&redstone_root, size, &chip, &build) {
+        RedstoneNeuralStatus::Ready | RedstoneNeuralStatus::UnsupportedSize => {}
+        RedstoneNeuralStatus::FailedThisHost => {
+            eprintln!(
+                "hayt: AMD Redstone ANE for {size} previously failed verification on this Mac/macOS build; using GPU Redstone"
+            );
+        }
+        RedstoneNeuralStatus::NeedsRebuild { stale_build } => {
+            let neural_sh = repo_root.join("bridge/redstone/neural.sh");
+            if !neural_sh.is_file() {
+                return;
+            }
+            eprintln!(
+                "hayt: preparing AMD Redstone ANE models for {size} (one-time per resolution and macOS build)..."
+            );
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&neural_sh)
+                .arg(&redstone_root)
+                .args(["--size", size, "--seconds", "3", "--fps", "30", "--record"]);
+            if stale_build {
+                cmd.arg("--again");
+            }
+            match cmd.status() {
+                Ok(st) if st.success() => {}
+                Ok(st) => {
+                    eprintln!(
+                        "hayt: AMD Redstone ANE verification for {size} exited with {st}; falling back to GPU Redstone"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "hayt: could not run AMD Redstone ANE setup for {size} ({err}); falling back to GPU Redstone"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_redstone_neural_ready(repo_root: &Path, resolved: &ResolvedConfig) {
+    let _ = (repo_root, resolved);
+}
+
+fn prepare_snap_session(
+    manifest_line: &str,
+    log_path: Option<&Path>,
+) -> Result<(PathBuf, ActiveSnapSession, BTreeMap<String, String>)> {
+    let snaps_root = default_snaps_root()
+        .context("cannot determine local snaps directory (HOME / XDG_CACHE_HOME unset)")?;
+    let session_file = default_active_snap_session_path()
+        .context("cannot determine active snap session path")?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let snap_dir = snaps_root.join(format!("session-{ts}-{}", std::process::id()));
+    let trigger_path = snap_dir.join("trigger");
+    let session = ActiveSnapSession {
+        snap_dir: snap_dir.clone(),
+        trigger_path: trigger_path.clone(),
+        log_path: log_path.map(Path::to_path_buf),
+        manifest: manifest_line.to_owned(),
+        started_at_unix: ts,
+        next_seq: 0,
+    };
+    save_active_snap_session(&session_file, &session)?;
+    let mut env = BTreeMap::new();
+    env.insert(
+        "HAYT_VISUAL_SHOT_DIR".to_owned(),
+        snap_dir.display().to_string(),
+    );
+    env.insert(
+        "HAYT_VISUAL_SHOT_TRIGGER".to_owned(),
+        trigger_path.display().to_string(),
+    );
+    Ok((session_file, session, env))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_run_diagnose_and_record(
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    status: std::process::ExitStatus,
+    captured_log: Option<&Path>,
+    crash_tail: Option<&str>,
+    safe_mode: SafeMode,
+    reset_cache: bool,
+    no_workarounds: bool,
+) {
+    let log_text = captured_log
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let exit_code = status.code();
+    let summary = parse_session_log(&log_text, crash_tail, exit_code);
+
+    // Update last_known_good after a clean normal gameplay session (>= ~60s, 0 GPU errors, low hitches).
+    if status.success()
+        && safe_mode == SafeMode::Off
+        && !reset_cache
+        && !no_workarounds
+        && summary.gpu_errors_max == 0
+        && !summary.mtl4_halted
+        && !summary.mtl4_silent_stall
+        && summary.mtl4_queue_replaces == 0
+        && summary.handoff_gate_timeouts == 0
+        && !summary.fg_presenter_timed_out
+        && !summary.late_cb_max_ms.is_some_and(|ms| ms >= 2000)
+        && summary.guest_crash_exception.is_none()
+        && !summary.jetsam_sigkill
+        && !summary.headless_window_error
+        && !summary.oom_detected
+        && summary.hitches_total < 3
+        && summary.stutter_windows < 3
+        && summary.gameplay_windows >= 12
+        && let Some(path) = default_workarounds_path()
+    {
+        let mut wf = load_workarounds(&path).unwrap_or_default();
+        let sha = git_short_sha(repo_root).unwrap_or_default();
+        wf.record_last_known_good(env!("CARGO_PKG_VERSION"), &sha, resolved);
+        let _ = save_workarounds(&path, &wf);
+    }
+
+    let failed = !status.success()
+        || summary.gpu_errors_max > 0
+        || summary.mtl4_halted
+        || summary.mtl4_silent_stall
+        || summary.handoff_gate_timeouts > 0
+        || summary.fg_presenter_timed_out
+        || summary.guest_crash_exception.is_some()
+        || summary.jetsam_sigkill
+        || summary.headless_window_error
+        || summary.oom_detected
+        || summary.access_revoked;
+    if failed {
+        let health = collect_host_health(repo_root);
+        let wf = load_active_workarounds(!no_workarounds, None);
+        let report = analyze_session(
+            &log_text,
+            crash_tail,
+            exit_code,
+            resolved,
+            &health,
+            &wf,
+            None,
+            None,
+        );
+        if let Some(banner) = report.format_exit_banner() {
+            eprint!("{banner}");
+        }
+    }
+}
+
+fn scan_json_f64_values(text: &str, key_needle: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find(key_needle) {
+        let after = rest[idx + key_needle.len()..].trim_start();
+        let num: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+            .collect();
+        if let Ok(v) = num.parse::<f64>() {
+            out.push(v);
+        }
+        rest = &rest[idx + key_needle.len()..];
+    }
+    out
+}
+
+fn enrich_snap_flicker_metrics(repo_root: &Path, summary: &mut SnapSessionSummary) {
+    if summary.burst_count == 0 {
+        return;
+    }
+    let script = repo_root.join("tools/bench/check_burst_flicker.py");
+    if !script.is_file() {
+        return;
+    }
+    let out_dir = Path::new(&summary.snap_dir_local).join("analysis");
+    if ensure_outside_repo(&out_dir).is_err() {
+        return;
+    }
+    let python = find_bench_python();
+    let Ok(out) = Command::new(python)
+        .arg(&script)
+        .arg(&summary.snap_dir_local)
+        .arg("--out")
+        .arg(&out_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(out_dir.join("blink-report.json")) else {
+        return;
+    };
+    for v in scan_json_f64_values(&text, "\"worst_blink_tile_mean\":") {
+        summary.worst_blink_tile = Some(summary.worst_blink_tile.map_or(v, |cur| cur.max(v)));
+    }
+    for v in scan_json_f64_values(&text, "\"min_adj_ssim\":") {
+        summary.min_ssim = Some(summary.min_ssim.map_or(v, |cur| cur.min(v)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_diagnose(
+    repo_root: &Path,
+    log: Option<PathBuf>,
+    profile: &str,
+    host: Option<&str>,
+    overrides: &[String],
+    symptom_raw: Option<&str>,
+    as_json: bool,
+    issue: bool,
+    open_issue: bool,
+    confirmed_workaround: Option<&str>,
+    snaps: bool,
+    no_workarounds: bool,
+    exit_code: Option<i32>,
+) -> Result<ExitCode> {
+    let symptom = symptom_raw.map(SymptomCategory::parse).transpose()?;
+    let kv = parse_kv_overrides(overrides)?;
+    let resolved = resolve_cli_config_with(
+        repo_root,
+        profile,
+        host,
+        None,
+        kv,
+        &[],
+        host.is_none(),
+        SafeMode::Off,
+        !no_workarounds,
+    )?;
+    let log_path = log.or_else(default_last_session_log_path);
+    let log_text = match &log_path {
+        Some(p) if p.is_file() => std::fs::read_to_string(p).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let health = collect_host_health(repo_root);
+    let wf = load_active_workarounds(!no_workarounds, host);
+
+    let mut snap_summary = if snaps {
+        default_snaps_root().and_then(|root| scan_latest_snap_session(&root))
+    } else {
+        None
+    };
+    if let Some(ref mut s) = snap_summary {
+        enrich_snap_flicker_metrics(repo_root, s);
+    }
+
+    let report = analyze_session(
+        &log_text,
+        None,
+        exit_code,
+        &resolved,
+        &health,
+        &wf,
+        symptom,
+        snap_summary,
+    );
+
+    if as_json {
+        print!("{}", report.format_json());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if issue || open_issue {
+        let (title, body) = render_clean_room_issue(&report, symptom, confirmed_workaround);
+        let url = github_issue_url(&title, &body);
+        println!("Title: {title}\n");
+        println!("{body}\n");
+        println!("Pre-filled GitHub Issue URL (clean-room text only):\n{url}");
+        if open_issue {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("open").arg(&url).status();
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    print!("{}", report.format_text());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_snap(frames: u32, stride: u32, label: Option<&str>, as_json: bool) -> Result<ExitCode> {
+    let session_file = default_active_snap_session_path()
+        .context("cannot determine active snap session path (HOME / XDG_CACHE_HOME unset)")?;
+    let res = trigger_snap_burst(&session_file, label, frames, stride)?;
+    if as_json {
+        print!("{}", res.format_json());
+    } else {
+        println!(
+            "hayt snap: triggered {} ({} frame(s), stride {})",
+            res.label, res.frames, res.stride
+        );
+        println!("  local folder: {}", res.snap_dir.display());
+        println!("  log moment:   {}", res.moment_path.display());
+        println!("  note: snap PNGs stay strictly local on this Mac (never uploaded to GitHub)");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_workaround(sub: WorkaroundSub) -> Result<ExitCode> {
+    let path = default_workarounds_path()
+        .context("cannot determine workarounds.toml path (HOME / XDG_CONFIG_HOME unset)")?;
+    let current_ver = env!("CARGO_PKG_VERSION");
+    match sub {
+        WorkaroundSub::List { json } => {
+            let wf = load_workarounds(&path)?;
+            if json {
+                print!("{}", wf.format_json(current_ver, Some(&path)));
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("Hayt Workarounds ({})", path.display());
+            if wf.workarounds.is_empty() {
+                println!("  (none active)");
+            } else {
+                for w in &wf.workarounds {
+                    let stale = if !w.added_version.is_empty() && w.added_version != current_ver {
+                        format!(" [saved on v{}; re-test default on v{current_ver}]", w.added_version)
+                    } else {
+                        String::new()
+                    };
+                    let reason = if w.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" - {}", w.reason)
+                    };
+                    println!("  {}={}{}{}", w.key, w.value, reason, stale);
+                }
+            }
+            if let Some(lkg) = &wf.last_known_good {
+                println!(
+                    "  last clean session: v{} ({}) profile={} effective={}",
+                    lkg.version, lkg.git_sha, lkg.profile, lkg.effective_hash
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        WorkaroundSub::Add { pair, reason } => {
+            let Some((k, v)) = pair.split_once('=') else {
+                bail!("invalid workaround '{pair}' (expected KEY=VAL)");
+            };
+            let key = k.trim().to_owned();
+            if registry_spec(&key).is_none() {
+                bail!("unknown Hayt switch '{key}' (must be a registered HAYT_* setting)");
+            }
+            let mut wf = load_workarounds(&path)?;
+            wf.upsert_workaround(
+                key.clone(),
+                v.trim().to_owned(),
+                current_ver.to_owned(),
+                reason,
+            );
+            save_workarounds(&path, &wf)?;
+            println!(
+                "hayt workaround: saved {}={} (v{}) -> {}",
+                key,
+                v.trim(),
+                current_ver,
+                path.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        WorkaroundSub::Remove { key } => {
+            let mut wf = load_workarounds(&path)?;
+            if wf.remove_workaround(key.trim()) {
+                save_workarounds(&path, &wf)?;
+                println!("hayt workaround: removed {}", key.trim());
+            } else {
+                println!("hayt workaround: '{}' was not saved", key.trim());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        WorkaroundSub::Clear { yes } => {
+            let mut wf = load_workarounds(&path)?;
+            if wf.workarounds.is_empty() {
+                println!("hayt workaround: no saved workarounds to clear");
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !confirm_action(
+                &format!(
+                    "Remove all {} saved workaround(s) from {}? Are you sure you want to do this?",
+                    wf.workarounds.len(),
+                    path.display()
+                ),
+                yes,
+            )? {
+                eprintln!("hayt workaround: cancelled");
+                return Ok(ExitCode::from(2));
+            }
+            let removed = wf.clear_workarounds();
+            save_workarounds(&path, &wf)?;
+            println!("hayt workaround: cleared {removed} saved workaround(s)");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn collect_cache_reset_targets(cache_dir: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for sub in ["shaders", "pipelines", "metal-archives"] {
+        let p = cache_dir.join(sub);
+        if p.exists() {
+            targets.push(p);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(ext) = p.extension().and_then(|s| s.to_str())
+                && matches!(ext, "metallib" | "bin" | "air" | "metalarchive")
+            {
+                targets.push(p);
+            }
+        }
+    }
+    targets.sort();
+    targets
+}
+
+fn reset_cache_dir(cache_dir: &Path) -> Result<usize> {
+    ensure_outside_repo(cache_dir)?;
+    let targets = collect_cache_reset_targets(cache_dir);
+    let mut removed = 0usize;
+    for p in targets {
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p)
+                .with_context(|| format!("removing cache directory {}", p.display()))?;
+        } else if p.is_file() {
+            std::fs::remove_file(&p)
+                .with_context(|| format!("removing cache file {}", p.display()))?;
+        }
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn run_cache_reset(yes: bool, dir: Option<PathBuf>, dry_run: bool) -> Result<ExitCode> {
+    let target = dir
+        .or_else(|| {
+            std::env::var_os("HAYT_CACHE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(default_host_cache_dir)
+        .context("cannot determine Hayt cache directory; pass --dir <path>")?;
+    ensure_outside_repo(&target)?;
+    let items = collect_cache_reset_targets(&target);
+    if items.is_empty() {
+        println!("hayt cache reset: no shader/pipeline cache files found in {}", target.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if dry_run {
+        println!("hayt cache reset (dry-run): would remove {} item(s) in {}:", items.len(), target.display());
+        for p in &items {
+            println!("  {}", p.display());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let prompt = format!(
+        "This will delete {} cached shader/pipeline item(s) in {}. Your next launch will recompile shaders and take longer. Are you sure you want to do this?",
+        items.len(),
+        target.display()
+    );
+    if !confirm_action(&prompt, yes)? {
+        eprintln!("hayt cache reset: cancelled");
+        return Ok(ExitCode::from(2));
+    }
+    let removed = reset_cache_dir(&target)?;
+    println!(
+        "hayt cache reset: removed {removed} cache item(s) from {}",
+        target.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_tests(repo_root: &Path, tier1: bool, tier2: bool, tier3: bool, all: bool) -> Result<ExitCode> {
     let run_all = all || (!tier1 && !tier2 && !tier3);
     if run_all || tier1 {
@@ -2148,6 +3421,9 @@ fn main() -> Result<ExitCode> {
             strict,
             allow_vars,
             overrides,
+            safe,
+            safe_full,
+            no_workarounds,
         } => {
             if matches!(sub, Some(ConfigSub::Profiles)) {
                 for name in list_profiles(&repo_root) {
@@ -2156,7 +3432,8 @@ fn main() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let kv = parse_kv_overrides(&overrides)?;
-            let resolved = resolve_cli_config(
+            let safe_mode = resolve_safe_mode(safe, safe_full);
+            let resolved = resolve_cli_config_with(
                 &repo_root,
                 &profile,
                 host.as_deref(),
@@ -2164,6 +3441,8 @@ fn main() -> Result<ExitCode> {
                 kv,
                 &allow_vars,
                 true,
+                safe_mode,
+                !no_workarounds,
             )?;
             let rendered = match format {
                 ConfigFormat::Text => resolved.format_text(explain),
@@ -2186,6 +3465,9 @@ fn main() -> Result<ExitCode> {
             output,
             rays,
             fg,
+            fg_multiplier,
+            fg_ane,
+            fps,
             hdr,
             runtime,
             app,
@@ -2197,17 +3479,63 @@ fn main() -> Result<ExitCode> {
             no_prewarm,
             benchmark,
             no_report,
+            safe,
+            safe_full,
+            reset_cache,
+            yes,
+            no_workarounds,
+            snap,
             log,
             settings_ini,
             title_args,
         } => {
+            let safe_mode = resolve_safe_mode(safe, safe_full);
+            if !dry_run && safe_mode == SafeMode::Full {
+                let ok = confirm_action(
+                    "Full Safe Mode changes shader-compiler settings and will recompile shaders on launch. Are you sure you want to do this?",
+                    yes,
+                )?;
+                if !ok {
+                    eprintln!("hayt: cancelled Full Safe Mode launch");
+                    return Ok(ExitCode::from(2));
+                }
+            }
+            let mut isolated_cache_dir: Option<PathBuf> = None;
+            if reset_cache {
+                if !dry_run {
+                    let ok = confirm_action(
+                        "Are you sure you want to run without the shader/pipeline cache? Shaders will recompile and startup will be slower.",
+                        yes,
+                    )?;
+                    if !ok {
+                        eprintln!("hayt: cancelled cache-bypass launch");
+                        return Ok(ExitCode::from(2));
+                    }
+                }
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let tmp_cache = std::env::temp_dir()
+                    .join(format!("hayt-nocache-{ts}-{}", std::process::id()));
+                isolated_cache_dir = Some(tmp_cache);
+            }
             let mut kv = parse_kv_overrides(&overrides)?;
+            if reset_cache {
+                kv.insert("HAYT_METAL_NO_CACHE".to_owned(), "1".to_owned());
+                if let Some(ref dir) = isolated_cache_dir {
+                    kv.insert("HAYT_CACHE_DIR".to_owned(), dir.display().to_string());
+                }
+            }
             if no_prewarm {
                 kv.insert("HAYT_PREWARM".to_owned(), "0".to_owned());
             }
             if benchmark {
                 if fg.is_none() && !kv.contains_key("HAYT_METALFX_FG") {
                     kv.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
+                }
+                if fps.is_none() && !kv.contains_key("HAYT_FPS_CAP") {
+                    kv.insert("HAYT_FPS_CAP".to_owned(), "0".to_owned());
                 }
                 kv.entry("HAYT_METAL_STATS".to_owned())
                     .or_insert_with(|| "1".to_owned());
@@ -2228,13 +3556,23 @@ fn main() -> Result<ExitCode> {
                 kv.insert("HAYT_RAYS".to_owned(), norm.to_owned());
             }
             if let Some(v) = fg {
-                let norm = match v.trim().to_ascii_lowercase().as_str() {
-                    "0" | "off" | "false" | "no" => "0",
-                    "1" | "on" | "true" | "yes" | "metalfx" => "1",
-                    "redstone" => "redstone",
-                    other => bail!("invalid --fg '{other}' (expected on, metalfx, redstone, or off)"),
-                };
-                kv.insert("HAYT_METALFX_FG".to_owned(), norm.to_owned());
+                let (mode, mult) = parse_fg_flag(&v)?;
+                kv.insert("HAYT_METALFX_FG".to_owned(), mode.to_owned());
+                if let Some(m) = mult {
+                    kv.insert("HAYT_FG_MULTIPLIER".to_owned(), m.to_owned());
+                }
+            }
+            if let Some(v) = fg_multiplier {
+                let mult = parse_fg_multiplier_flag(&v)?;
+                kv.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
+            }
+            if let Some(v) = fg_ane {
+                let ane = parse_fg_ane_flag(&v)?;
+                kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
+            }
+            if let Some(v) = fps {
+                let cap = parse_fps_cap_flag(&v)?;
+                kv.insert("HAYT_FPS_CAP".to_owned(), cap);
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -2243,21 +3581,76 @@ fn main() -> Result<ExitCode> {
             if app {
                 kv.insert("HAYT_APP".to_owned(), "1".to_owned());
             }
-            let resolved = resolve_cli_config(
+            let active_wf = load_active_workarounds(!no_workarounds, host_override.as_deref());
+            let mut resolved = resolve_cli_config_with(
                 &repo_root,
                 &profile,
                 host_override.as_deref(),
                 settings_ini.as_deref(),
-                kv,
+                kv.clone(),
                 &allow_vars,
                 true,
+                safe_mode,
+                !no_workarounds,
             )?;
+            let mut active_snap_file: Option<PathBuf> = None;
+            let mut snap_dir_display: Option<PathBuf> = None;
+            if snap && !dry_run {
+                let log_for_snap = log.clone().or_else(default_last_session_log_path);
+                let (sf, sess, snap_env) = prepare_snap_session(
+                    &resolved.manifest_line(),
+                    log_for_snap.as_deref(),
+                )?;
+                for (sk, sv) in snap_env {
+                    kv.insert(sk, sv);
+                }
+                active_snap_file = Some(sf);
+                snap_dir_display = Some(sess.snap_dir);
+                resolved = resolve_cli_config_with(
+                    &repo_root,
+                    &profile,
+                    host_override.as_deref(),
+                    settings_ini.as_deref(),
+                    kv,
+                    &allow_vars,
+                    true,
+                    safe_mode,
+                    !no_workarounds,
+                )?;
+            }
             let manifest_line = resolved.manifest_line();
             println!("{manifest_line}");
+            if safe_mode != SafeMode::Off {
+                eprintln!("hayt: safe mode active ({})", safe_mode.as_str());
+            }
+            if !active_wf.workarounds.is_empty() && safe_mode == SafeMode::Off {
+                let list: Vec<String> = active_wf
+                    .workarounds
+                    .iter()
+                    .map(|w| format!("{}={}", w.key, w.value))
+                    .collect();
+                eprintln!(
+                    "hayt: active workaround(s): {} (pass --no-workarounds to test defaults)",
+                    list.join(", ")
+                );
+                let stale = active_wf.stale_workarounds(env!("CARGO_PKG_VERSION"));
+                if !stale.is_empty() {
+                    eprintln!(
+                        "hayt: tip: {} saved workaround(s) are from an older Hayt version; run `hayt run --no-workarounds ...` to re-test defaults",
+                        stale.len()
+                    );
+                }
+            }
+            if let Some(ref sdir) = snap_dir_display {
+                eprintln!(
+                    "hayt: visual snap armed -> press Shift+F9 or Option+Shift+S in game (or run `hayt snap` in another terminal) to capture a 6-frame local burst into {}",
+                    sdir.display()
+                );
+            }
             let report_enabled =
                 !no_report && std::env::var("HAYT_NO_REPORT").as_deref() != Ok("1");
             let interactive_or_bench = benchmark || std::io::stdout().is_terminal();
-            let capture_rolling = report_enabled && interactive_or_bench;
+            let capture_rolling = report_enabled;
             if strict && resolved.has_conflicts() {
                 for d in &resolved.diagnostics {
                     eprintln!("config {}: {}: {}", d.severity.as_str(), d.key, d.message);
@@ -2298,6 +3691,9 @@ fn main() -> Result<ExitCode> {
                     return Ok(code);
                 }
             }
+            if !dry_run {
+                ensure_redstone_neural_ready(&repo_root, &resolved);
+            }
             if resolved.host.runtime == WineRuntime::Arm64Mast {
                 let mast_fw = find_mast_framework(&repo_root);
                 let rt_exe =
@@ -2315,6 +3711,7 @@ fn main() -> Result<ExitCode> {
                 let mut guest_env = mast_guest_env(&resolved, std::env::vars());
                 for key in [
                     "HAYT_TITLE_PROFILE",
+                    "HAYT_MODS_DIR",
                     "HAYT_SHADERS_DIR",
                     "HAYT_SHADER_REPLACE_DIR",
                 ] {
@@ -2435,6 +3832,9 @@ fn main() -> Result<ExitCode> {
                 let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
                 if let Some(container) = &mast_container {
                     sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    if let Some(cache) = explicit_cache.as_deref() {
+                        sync_mast_cache_in(Path::new(cache), container);
+                    }
                 }
                 let merged_bridges = stage_mast_bridge_folder(&bridge_dir, &mast_fw)?;
                 let args = mast_run_args(
@@ -2472,9 +3872,22 @@ fn main() -> Result<ExitCode> {
                     capture_rolling,
                     "launching Mast",
                 )?;
+                if let Some(ref sf) = active_snap_file {
+                    let _ = std::fs::remove_file(sf);
+                }
+                let mut mast_crash_tail = String::new();
                 if let Some(container) = &mast_container {
+                    if let Some(cache) = explicit_cache.as_deref() {
+                        sync_mast_cache_out(container, Path::new(cache));
+                    }
                     let saves_root =
                         sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                    for (_, clog) in collect_recent_mast_crash_logs(container, mast_started_at) {
+                        if let Ok(t) = std::fs::read_to_string(&clog) {
+                            mast_crash_tail.push_str(&t);
+                            mast_crash_tail.push('\n');
+                        }
+                    }
                     report_mast_crash_logs(
                         container,
                         saves_root.as_deref(),
@@ -2484,9 +3897,22 @@ fn main() -> Result<ExitCode> {
                 }
                 if report_enabled
                     && interactive_or_bench
-                    && let Some((captured_path, is_explicit)) = captured
+                    && let Some((ref captured_path, is_explicit)) = captured
                 {
-                    print_metalwatch_summary(&repo_root, &captured_path, is_explicit);
+                    print_metalwatch_summary(&repo_root, captured_path, is_explicit);
+                }
+                post_run_diagnose_and_record(
+                    &repo_root,
+                    &resolved,
+                    status,
+                    captured.as_ref().map(|(p, _)| p.as_path()),
+                    (!mast_crash_tail.is_empty()).then_some(mast_crash_tail.as_str()),
+                    safe_mode,
+                    reset_cache,
+                    no_workarounds,
+                );
+                if let Some(ref tmp_cache) = isolated_cache_dir {
+                    let _ = std::fs::remove_dir_all(tmp_cache);
                 }
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
@@ -2605,11 +4031,27 @@ fn main() -> Result<ExitCode> {
                 capture_rolling,
                 "launching ARM64 Wine",
             )?;
+            if let Some(ref sf) = active_snap_file {
+                let _ = std::fs::remove_file(sf);
+            }
             if report_enabled
                 && interactive_or_bench
-                && let Some((captured_path, is_explicit)) = captured
+                && let Some((ref captured_path, is_explicit)) = captured
             {
-                print_metalwatch_summary(&repo_root, &captured_path, is_explicit);
+                print_metalwatch_summary(&repo_root, captured_path, is_explicit);
+            }
+            post_run_diagnose_and_record(
+                &repo_root,
+                &resolved,
+                status,
+                captured.as_ref().map(|(p, _)| p.as_path()),
+                None,
+                safe_mode,
+                reset_cache,
+                no_workarounds,
+            );
+            if let Some(ref tmp_cache) = isolated_cache_dir {
+                let _ = std::fs::remove_dir_all(tmp_cache);
             }
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
@@ -2718,6 +4160,44 @@ fn main() -> Result<ExitCode> {
             run_doctor(&repo_root, json)?;
             Ok(ExitCode::SUCCESS)
         }
+        TopCommand::Diagnose {
+            log,
+            profile,
+            host,
+            overrides,
+            symptom,
+            json,
+            issue,
+            open_issue,
+            confirmed_workaround,
+            snaps,
+            no_workarounds,
+            exit_code,
+        } => run_diagnose(
+            &repo_root,
+            log,
+            &profile,
+            host.as_deref(),
+            &overrides,
+            symptom.as_deref(),
+            json,
+            issue,
+            open_issue,
+            confirmed_workaround.as_deref(),
+            snaps,
+            no_workarounds,
+            exit_code,
+        ),
+        TopCommand::Snap {
+            frames,
+            stride,
+            label,
+            json,
+        } => run_snap(frames, stride, label.as_deref(), json),
+        TopCommand::Workaround { sub } => run_workaround(sub),
+        TopCommand::Cache { sub } => match sub {
+            CacheSub::Reset { yes, dir, dry_run } => run_cache_reset(yes, dir, dry_run),
+        },
         TopCommand::Bench { subcommand, args } => run_bench(&repo_root, &subcommand, &args),
         TopCommand::Test {
             tier1,
@@ -2747,6 +4227,9 @@ mod tests {
         for expected in [
             "default",
             "16gb-safe",
+            "max-fps-720p",
+            "max-fps-1080p",
+            "performance-1080p-rt",
             "series-s-1080p-rt",
             "seriesx-1440p-rt",
             "seriesx-1440p-high-rt",
@@ -2771,8 +4254,97 @@ mod tests {
             .expect("parse run --fg redstone");
         assert!(matches!(
             parsed_fg.command,
-            TopCommand::Run { fg: Some(ref mode), .. } if mode == "redstone"
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone"
         ));
+        let parsed_shorthand =
+            Cli::try_parse_from(["hayt", "run", "--fg", "redstone/3x", "/tmp/game.exe"])
+                .expect("parse run --fg redstone/3x");
+        assert!(matches!(
+            parsed_shorthand.command,
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone/3x"
+        ));
+        let parsed_mult = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone/4x",
+            "--fg-multiplier",
+            "4x",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone/4x --fg-multiplier 4x");
+        assert!(matches!(
+            parsed_mult.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_multiplier: Some(ref mult),
+                ..
+            } if mode == "redstone/4x" && mult == "4x"
+        ));
+
+        assert_eq!(parse_fg_flag("off").unwrap(), ("0", None));
+        assert_eq!(parse_fg_flag("metalfx").unwrap(), ("1", None));
+        assert_eq!(parse_fg_flag("redstone").unwrap(), ("redstone", None));
+        assert_eq!(parse_fg_flag("redstone/2").unwrap(), ("redstone", Some("2")));
+        assert_eq!(parse_fg_flag("redstone/2x").unwrap(), ("redstone", Some("2")));
+        assert_eq!(parse_fg_flag("redstone/3x").unwrap(), ("redstone", Some("3")));
+        assert_eq!(parse_fg_flag("redstone/4X").unwrap(), ("redstone", Some("4")));
+        assert!(parse_fg_flag("metalfx/3x").is_err());
+
+        for (raw, want) in [("2", "2"), ("2x", "2"), ("3", "3"), ("3X", "3"), ("4", "4"), ("4x", "4")] {
+            assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fg_multiplier_flag("5x").is_err());
+
+        for (raw, want) in [("40", "40"), ("60", "60"), ("off", "0"), ("uncapped", "0"), ("0", "0")] {
+            assert_eq!(parse_fps_cap_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fps_cap_flag("5").is_err());
+        assert!(parse_fps_cap_flag("241").is_err());
+        let parsed_fps = Cli::try_parse_from(["hayt", "run", "--fps", "40", "/tmp/game.exe"])
+            .expect("parse run --fps 40");
+        assert!(matches!(
+            parsed_fps.command,
+            TopCommand::Run { fps: Some(ref f), .. } if f == "40"
+        ));
+        let parsed_fps_alias = Cli::try_parse_from(["hayt", "run", "--fps-cap", "60", "/tmp/game.exe"])
+            .expect("parse run --fps-cap 60");
+        assert!(matches!(
+            parsed_fps_alias.command,
+            TopCommand::Run { fps: Some(ref f), .. } if f == "60"
+        ));
+
+        let parsed_ane = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone/3x",
+            "--fg-ane",
+            "worker",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone/3x --fg-ane worker");
+        assert!(matches!(
+            parsed_ane.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_ane: Some(ref ane),
+                ..
+            } if mode == "redstone/3x" && ane == "worker"
+        ));
+        for (raw, want) in [
+            ("0", "0"),
+            ("off", "0"),
+            ("1", "1"),
+            ("on", "1"),
+            ("2", "2"),
+            ("force", "2"),
+            ("3", "3"),
+            ("worker", "3"),
+        ] {
+            assert_eq!(parse_fg_ane_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fg_ane_flag("invalid").is_err());
     }
 
     #[test]
@@ -3532,6 +5104,37 @@ exit 1\n";
     }
 
     #[test]
+    fn mast_guest_env_preserves_hayt_mods_and_maps_game_mods_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workspace_root();
+        let game = tmp.path().join("game");
+        let mods = game.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HAYT_MODS".to_owned(), "1".to_owned());
+        overrides.insert("HAYT_MODS_DIR".to_owned(), mods.to_str().unwrap().to_owned());
+        let resolved = resolve_cli_config(
+            &root,
+            "default",
+            Some("gpu=apple9,ram=64,macos=27,runtime=mast"),
+            None,
+            overrides,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.warning_count(), 0);
+        assert!(!resolved.has_conflicts());
+        let guest_env = mast_guest_env(&resolved, []);
+        assert_eq!(guest_env.get("HAYT_MODS").map(String::as_str), Some("1"));
+        assert_eq!(
+            rewrite_mast_posix_path(guest_env.get("HAYT_MODS_DIR").unwrap(), &game).as_deref(),
+            Some(r"E:\mods")
+        );
+    }
+
+    #[test]
     fn parse_codesign_field_extracts_team_and_authority() {
         let signed = "\
 Executable=/tmp/mast
@@ -3703,5 +5306,308 @@ TeamIdentifier=ABCDE12345
         assert!(!found.iter().any(|(id, _)| id == "00000001"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_mast_cache_in_populates_empty_container_and_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("hayt-cache-sync-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let container = base.join("container");
+        std::fs::create_dir_all(host.join("shaders/hashA/00")).unwrap();
+        std::fs::create_dir_all(host.join("pipelines")).unwrap();
+        std::fs::write(host.join("shaders/hashA/00/a.bin"), b"shader-a").unwrap();
+        std::fs::write(host.join("pipelines/early-pipelines.txt"), b"p1\n").unwrap();
+
+        // Keep an unrelated bucket in the container; sync_mast_cache_in must not delete it.
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/otherHash")).unwrap();
+        std::fs::write(
+            container.join("hayt/cache/shaders/otherHash/keep.bin"),
+            b"keep",
+        )
+        .unwrap();
+
+        assert!(sync_mast_cache_in(&host, &container) > 0);
+        assert_eq!(
+            std::fs::read(container.join("hayt/cache/shaders/hashA/00/a.bin")).unwrap(),
+            b"shader-a"
+        );
+        assert_eq!(
+            std::fs::read(container.join("hayt/cache/pipelines/early-pipelines.txt")).unwrap(),
+            b"p1\n"
+        );
+        assert!(
+            container
+                .join("hayt/cache/shaders/otherHash/keep.bin")
+                .is_file()
+        );
+        // Second call sees matching files and does no work.
+        assert_eq!(sync_mast_cache_in(&host, &container), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_mast_cache_skips_when_host_and_container_match() {
+        let base =
+            std::env::temp_dir().join(format!("hayt-cache-sync-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let container = base.join("container");
+        let same = container.join("hayt/cache");
+        std::fs::create_dir_all(same.join("shaders/hashA")).unwrap();
+        std::fs::write(same.join("shaders/hashA/a.bin"), b"x").unwrap();
+
+        assert_eq!(sync_mast_cache_in(&same, &container), 0);
+        assert_eq!(sync_mast_cache_out(&container, &same), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_mast_cache_out_returns_new_shaders_and_grown_pipelines() {
+        let base =
+            std::env::temp_dir().join(format!("hayt-cache-sync-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let container = base.join("container");
+        std::fs::create_dir_all(host.join("shaders/hashA")).unwrap();
+        std::fs::create_dir_all(host.join("pipelines")).unwrap();
+        std::fs::write(host.join("shaders/hashA/a.bin"), b"orig").unwrap();
+        std::fs::write(host.join("pipelines/early-pipelines.txt"), b"p1\n").unwrap();
+
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/hashA")).unwrap();
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/hashB")).unwrap();
+        std::fs::create_dir_all(container.join("hayt/cache/pipelines")).unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashA/a.bin"), b"changed").unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashA/b.bin"), b"new-b").unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashB/c.bin"), b"new-c").unwrap();
+        std::fs::write(
+            container.join("hayt/cache/pipelines/early-pipelines.txt"),
+            b"p1\np2\n",
+        )
+        .unwrap();
+
+        assert!(sync_mast_cache_out(&container, &host) >= 3);
+        // Existing matching-path shader file is preserved.
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashA/a.bin")).unwrap(),
+            b"orig"
+        );
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashA/b.bin")).unwrap(),
+            b"new-b"
+        );
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashB/c.bin")).unwrap(),
+            b"new-c"
+        );
+        assert_eq!(
+            std::fs::read(host.join("pipelines/early-pipelines.txt")).unwrap(),
+            b"p1\np2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_parses_diagnose_snap_workaround_cache_and_safe_flags() {
+        let c1 = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--safe",
+            "--snap",
+            "--no-workarounds",
+            "game.exe",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c1.command,
+            TopCommand::Run {
+                safe: true,
+                snap: true,
+                no_workarounds: true,
+                ..
+            }
+        ));
+
+        let c2 = Cli::try_parse_from([
+            "hayt",
+            "diagnose",
+            "--symptom",
+            "water",
+            "--json",
+            "--snaps",
+            "--exit-code",
+            "137",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c2.command,
+            TopCommand::Diagnose {
+                json: true,
+                snaps: true,
+                exit_code: Some(137),
+                ..
+            }
+        ));
+
+        let c3 = Cli::try_parse_from(["hayt", "snap", "--frames", "8", "--stride", "2", "--json"])
+            .unwrap();
+        assert!(matches!(
+            c3.command,
+            TopCommand::Snap {
+                frames: 8,
+                stride: 2,
+                json: true,
+                ..
+            }
+        ));
+
+        let c4 = Cli::try_parse_from([
+            "hayt",
+            "workaround",
+            "add",
+            "HAYT_METAL_CANONICAL_SPANS=0",
+            "--reason",
+            "water squares",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c4.command,
+            TopCommand::Workaround {
+                sub: WorkaroundSub::Add { .. }
+            }
+        ));
+
+        let c5 = Cli::try_parse_from(["hayt", "cache", "reset", "--yes"]).unwrap();
+        assert!(matches!(
+            c5.command,
+            TopCommand::Cache {
+                sub: CacheSub::Reset { yes: true, .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn reset_cache_dir_only_removes_cache_entries_and_preserves_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("shaders/bucket1")).unwrap();
+        std::fs::create_dir_all(root.join("pipelines")).unwrap();
+        std::fs::create_dir_all(root.join("saves")).unwrap();
+        std::fs::write(root.join("shaders/bucket1/s.air"), b"ir").unwrap();
+        std::fs::write(root.join("pipelines/p.bin"), b"pipe").unwrap();
+        std::fs::write(root.join("archive.metallib"), b"lib").unwrap();
+        std::fs::write(root.join("saves/slot0.sav"), b"keep").unwrap();
+
+        let removed = reset_cache_dir(root).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!root.join("shaders").exists());
+        assert!(!root.join("pipelines").exists());
+        assert!(!root.join("archive.metallib").exists());
+        assert_eq!(std::fs::read(root.join("saves/slot0.sav")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn trigger_snap_burst_writes_trigger_and_sanitized_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("snaps/s1");
+        let trigger_path = snap_dir.join("trigger");
+        let log_path = dir.path().join("session.log");
+        let session_file = dir.path().join("active-snap-session.toml");
+
+        std::fs::write(
+            &log_path,
+            "hayt-run: profile=default intent=11111111 effective=22222222\n\
+             loaded=/Users/example/secret/game.exe\n\
+             frame=100 fps=60.0 gpu=10.1 gpu_errors=0\n",
+        )
+        .unwrap();
+        save_active_snap_session(
+            &session_file,
+            &ActiveSnapSession {
+                snap_dir: snap_dir.clone(),
+                trigger_path: trigger_path.clone(),
+                log_path: Some(log_path),
+                manifest: "hayt-run: profile=default".to_owned(),
+                started_at_unix: 1000,
+                next_seq: 0,
+            },
+        )
+        .unwrap();
+
+        let res = trigger_snap_burst(&session_file, None, 6, 1).unwrap();
+        assert_eq!(res.label, "snap-01");
+        assert_eq!(std::fs::read_to_string(&trigger_path).unwrap(), "snap-01 6 1\n");
+        let moment = std::fs::read_to_string(&res.moment_path).unwrap();
+        assert!(moment.contains("hayt-snap: id=snap-01 frames=6 stride=1"));
+        assert!(!moment.contains("example"));
+        assert!(moment.contains("<redacted-path>"));
+    }
+
+    #[test]
+    fn inspect_redstone_neural_status_covers_ready_stale_failed_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "800x600", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::UnsupportedSize
+        );
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+        );
+
+        let size_dir = root.join("neural/1280x720");
+        std::fs::create_dir_all(&size_dir).unwrap();
+        std::fs::write(size_dir.join("neural.metal"), "").unwrap();
+        std::fs::write(size_dir.join("plan.json"), "{}").unwrap();
+        for part in ["look", "flow2", "flow3", "flow4", "blend"] {
+            let pkg = size_dir.join(format!("{part}.mlpackage"));
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("Manifest.json"), "{}").unwrap();
+        }
+
+        // Empty tested -> NeedsRebuild { stale_build: false }
+        std::fs::write(size_dir.join("redstone.json"), r#"{"v":1,"tested":{}}"#).unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+        );
+
+        // Matching chip/build + ok:true + paced>0 -> Ready
+        std::fs::write(
+            size_dir.join("redstone.json"),
+            r#"{"v":1,"tested":{"ok":true,"chip":"Apple M5","build":"26B131","paced":2.38}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::Ready
+        );
+
+        // Different macOS build -> NeedsRebuild { stale_build: true }
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26C100"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: true }
+        );
+
+        // Failed on this exact host -> FailedThisHost
+        std::fs::write(
+            size_dir.join("redstone.json"),
+            r#"{"v":1,"tested":{"ok":false,"chip":"Apple M5","build":"26B131"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::FailedThisHost
+        );
+
+        // Missing package file -> NeedsRebuild { stale_build: false }
+        std::fs::remove_file(size_dir.join("blend.mlpackage/Manifest.json")).unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+        );
     }
 }

@@ -22,8 +22,23 @@ impl Module {
         }
         let reached = self.reached();
         let effects = self.effects();
+        let candidate = |m: &Meeting| {
+            matches!(m.barriers.len(), 1 | 2) && !m.stores.is_empty() && !m.loads.is_empty()
+        };
+        // A coalesced hand-over keeps the first barrier of its predecessor.
+        // No rewrite can make a block gain a candidate first barrier.
+        let first_barriers: HashSet<u32> = self
+            .meetings
+            .iter()
+            .filter(|m| candidate(m))
+            .map(|m| m.barriers[0])
+            .collect();
         let mut gone = 0;
         for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
+            let firsts = self.blocks[b].body.iter().filter(|i| first_barriers.contains(i));
+            if firsts.take(2).count() < 2 {
+                continue;
+            }
             let mut from = 0;
             loop {
                 let at: HashMap<u32, usize> = self.blocks[b]
@@ -36,11 +51,7 @@ impl Module {
                     .meetings
                     .iter()
                     .enumerate()
-                    .filter(|(_, x)| {
-                        matches!(x.barriers.len(), 1 | 2)
-                            && !x.stores.is_empty()
-                            && !x.loads.is_empty()
-                    })
+                    .filter(|(_, x)| candidate(x))
                     .filter(|(_, x)| {
                         x.stores
                             .iter()
@@ -51,14 +62,15 @@ impl Module {
                     .map(|(n, x)| (at[&x.barriers[0]], n))
                     .collect();
                 here.sort_unstable();
-                let Some(pair) = here.get(from..from + 2) else {
+                // A rejected pair leaves the body and meeting list intact.
+                // Refresh positions and indices only after a successful rewrite.
+                let Some(merged) = here.windows(2).enumerate().skip(from).find_map(|(at_pair, pair)| {
+                    self.one_wait(b, &at, pair[0].1, pair[1].1, &effects).then_some(at_pair)
+                }) else {
                     break;
                 };
-                if self.one_wait(b, &at, pair[0].1, pair[1].1, &effects) {
-                    gone += 1;
-                } else {
-                    from += 1;
-                }
+                from = merged;
+                gone += 1;
             }
         }
         gone

@@ -928,6 +928,101 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("measured /", q["stability"])
             self.assertIn("Frame Generation OFF", q["fg_mode"])
 
+    def test_standalone_warm_cache_scales_skipped_draws_by_windows(self) -> None:
+        def _run_with_skipped(per_window: int) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-warm-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=default intent=aaaa1111 effective=bbbb2222 | console=series-s out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | host=apple7/32g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    "hayt_metal: shader cache /tmp/cache (compiler=metal4, 119 shards read, req_tpg=1)",
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3600 misses=1",
+                ]
+                for i in range(52):
+                    lines.append(
+                        _synthetic_summary(
+                            5 + i * 5,
+                            12.0,
+                            83.3,
+                            80.0,
+                            skipped=per_window,
+                        )
+                    )
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1 Max",
+                    ram_gb_override=32,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        warm_res = _run_with_skipped(5)
+        self.assertEqual(warm_res["overall"]["windows"], 40)
+        self.assertEqual(warm_res["overall"]["skipped_draws"], 200)
+        self.assertTrue(warm_res["warm_cache"])
+
+        cold_res = _run_with_skipped(10)
+        self.assertEqual(cold_res["overall"]["windows"], 40)
+        self.assertEqual(cold_res["overall"]["skipped_draws"], 400)
+        self.assertFalse(cold_res["warm_cache"])
+        self.assertIn("flight_skipped_draws=400>240", cold_res["cache"]["cold_reasons"])
+
+    def test_metal3_pipeline_archives_read_marks_warm_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-bench-m3-") as td:
+            run_dir = Path(td)
+            markers = [
+                {"event": "pass", "name": "1", "qpc_ticks": 1000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:00Z"},
+                {"event": "phase", "name": "flight", "qpc_ticks": 2000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:00Z"},
+                {"event": "finish", "name": "flyover", "qpc_ticks": 22000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:20Z"},
+            ]
+            (run_dir / "phase-markers.json").write_text(json.dumps(markers), encoding="utf-8")
+            log_lines = [
+                f"2026-12-23T00:59:55Z INFO {SAMPLE_MANIFEST_A}",
+                "2026-12-23T00:59:56Z hayt_metal: shader cache /tmp/cache (compiler=metal3, 42 pipeline archives read)",
+                "2026-12-23T00:59:58Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+                "2026-12-23T01:00:08Z INFO metal frame summary frame=300 fps=22.0 frame_ms=45.4 gpu_ms=40.0 upload_ms=0.4 present_ms=0.2 worst_ms=50 hitches=0 gpu_errors=0 skipped=0",
+                "2026-12-23T01:00:14Z INFO metal frame summary frame=500 fps=22.5 frame_ms=44.4 gpu_ms=39.5 upload_ms=0.3 present_ms=0.2 worst_ms=49 hitches=0 gpu_errors=0 skipped=0",
+            ]
+            (run_dir / "hayt.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            res = score_log.score_run(run_dir)
+            self.assertEqual(res["cache"]["compiler"], "metal3")
+            self.assertEqual(res["cache"]["shards_read"], 42)
+            self.assertTrue(res["cache"]["warm"], res["cache"])
+
+        def _standalone(cache_line: str) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-m3-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=16gb-safe intent=aaaa1111 effective=bbbb2222 | console=series-s out=1280x720 up=metalfx/50% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    cache_line,
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+                ]
+                for i in range(5):
+                    lines.append(_synthetic_summary(5 + i * 5, 22.0, 45.4, 40.0, skipped=0))
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1",
+                    ram_gb_override=16,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        pruned = _standalone(
+            "hayt_metal: shader cache /tmp/cache (compiler=metal3, 18 pipeline archives read, some made by another macOS removed)"
+        )
+        self.assertEqual(pruned["cache"]["compiler"], "metal3")
+        self.assertEqual(pruned["cache"]["shards_read"], 18)
+        self.assertTrue(pruned["warm_cache"])
+        self.assertIn("WARM (18 Metal shards read, metal3)", pruned["markdown"])
+
+        cold = _standalone(
+            "hayt_metal: shader cache /tmp/cache (compiler=metal3, 0 pipeline archives read)"
+        )
+        self.assertEqual(cold["cache"]["compiler"], "metal3")
+        self.assertEqual(cold["cache"]["shards_read"], 0)
+        self.assertFalse(cold["warm_cache"])
+
     def test_long_standalone_log_trims_12_warmup_windows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "hayt.log"

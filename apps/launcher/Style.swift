@@ -132,6 +132,102 @@ struct HaytMark: View {
     }
 }
 
+/// Branded Fluxer vector mark (#4641D9 circle with white wave emblem).
+struct FluxerMark: View {
+    var size: CGFloat = 16
+    var body: some View {
+        Canvas { ctx, s in
+            let w = s.width, h = s.height
+            let circle = Path(ellipseIn: CGRect(x: 0.5, y: 0.5, width: w - 1, height: h - 1))
+            ctx.fill(circle, with: .color(Color(red: 0.275, green: 0.255, blue: 0.851)))
+            var wave = Path()
+            wave.move(to: CGPoint(x: w * 0.23, y: h * 0.56))
+            wave.addCurve(
+                to: CGPoint(x: w * 0.50, y: h * 0.50),
+                control1: CGPoint(x: w * 0.28, y: h * 0.34),
+                control2: CGPoint(x: w * 0.42, y: h * 0.36)
+            )
+            wave.addCurve(
+                to: CGPoint(x: w * 0.77, y: h * 0.44),
+                control1: CGPoint(x: w * 0.58, y: h * 0.64),
+                control2: CGPoint(x: w * 0.72, y: h * 0.66)
+            )
+            ctx.stroke(
+                wave,
+                with: .color(.white),
+                style: StrokeStyle(lineWidth: max(1.6, w * 0.145), lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Branded GitHub Invertocat vector mark (crisp monochrome white silhouette).
+struct GitHubMark: View {
+    var size: CGFloat = 16
+    var body: some View {
+        Canvas { ctx, s in
+            let sx = s.width / 24.0
+            let sy = s.height / 24.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * sx, y: y * sy) }
+            var p = Path()
+            p.move(to: pt(12, 1.5))
+            p.addCurve(to: pt(1.5, 12.1), control1: pt(6.2, 1.5), control2: pt(1.5, 6.2))
+            p.addCurve(to: pt(8.7, 22.1), control1: pt(1.5, 16.8), control2: pt(4.5, 20.8))
+            p.addCurve(to: pt(9.4, 21.5), control1: pt(9.2, 22.2), control2: pt(9.4, 21.9))
+            p.addLine(to: pt(9.4, 19.3))
+            p.addCurve(to: pt(5.8, 17.8), control1: pt(6.5, 19.9), control2: pt(5.9, 18.0))
+            p.addCurve(to: pt(4.6, 16.4), control1: pt(5.3, 16.6), control2: pt(4.6, 16.4))
+            p.addCurve(to: pt(4.7, 16.1), control1: pt(3.7, 15.8), control2: pt(4.7, 16.1))
+            p.addCurve(to: pt(6.4, 17.3), control1: pt(5.7, 16.2), control2: pt(6.2, 17.0))
+            p.addCurve(to: pt(9.5, 18.1), control1: pt(7.3, 18.8), control2: pt(8.8, 18.4))
+            p.addCurve(to: pt(10.1, 16.7), control1: pt(9.6, 17.4), control2: pt(9.8, 17.0))
+            p.addCurve(to: pt(5.6, 11.7), control1: pt(7.8, 16.4), control2: pt(5.6, 15.5))
+            p.addCurve(to: pt(6.6, 8.9), control1: pt(5.6, 10.6), control2: pt(6.0, 9.7))
+            p.addCurve(to: pt(6.7, 6.2), control1: pt(6.5, 8.6), control2: pt(6.2, 7.6))
+            p.addCurve(to: pt(9.6, 7.4), control1: pt(6.7, 6.2), control2: pt(7.5, 5.9))
+            p.addCurve(to: pt(14.4, 7.4), control1: pt(11.1, 7.0), control2: pt(12.9, 7.0))
+            p.addCurve(to: pt(17.3, 6.2), control1: pt(16.5, 5.9), control2: pt(17.3, 6.2))
+            p.addCurve(to: pt(17.4, 8.9), control1: pt(17.8, 7.6), control2: pt(17.5, 8.6))
+            p.addCurve(to: pt(18.4, 11.7), control1: pt(18.0, 9.7), control2: pt(18.4, 10.6))
+            p.addCurve(to: pt(13.9, 16.7), control1: pt(18.4, 15.5), control2: pt(16.2, 16.4))
+            p.addCurve(to: pt(14.7, 18.6), control1: pt(14.3, 17.1), control2: pt(14.7, 17.8))
+            p.addLine(to: pt(14.7, 21.5))
+            p.addCurve(to: pt(15.4, 22.1), control1: pt(14.7, 21.9), control2: pt(14.9, 22.2))
+            p.addCurve(to: pt(22.5, 12.1), control1: pt(19.5, 20.8), control2: pt(22.5, 16.8))
+            p.addCurve(to: pt(12, 1.5), control1: pt(22.5, 6.2), control2: pt(17.8, 1.5))
+            p.closeSubpath()
+            ctx.fill(p, with: .color(.white.opacity(0.92)))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Branded Radicle pixel-art seedling vector mark (#5555FF).
+struct RadicleMark: View {
+    var size: CGFloat = 16
+    private static let pixels: [(Int, Int)] = [
+        (1, 1), (2, 1), (6, 1), (7, 1),
+        (1, 2), (2, 2), (3, 2), (5, 2), (6, 2), (7, 2),
+        (2, 3), (3, 3), (4, 3), (5, 3), (6, 3),
+        (4, 4),
+        (4, 5),
+        (3, 6), (4, 6), (5, 6),
+        (2, 7), (4, 7), (6, 7),
+    ]
+    var body: some View {
+        Canvas { ctx, s in
+            let cell = s.width / 9.0
+            let radBlue = Color(red: 0.333, green: 0.333, blue: 1.0)
+            for (x, y) in Self.pixels {
+                let r = CGRect(x: CGFloat(x) * cell, y: CGFloat(y) * cell, width: cell + 0.15, height: cell + 0.15)
+                ctx.fill(Path(r), with: .color(radBlue))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 // Minimal obsidian-and-amber backdrop for the Play hero card (brand mark stays in the sidebar).
 struct DunesHorizon: View {
     var body: some View {

@@ -5,8 +5,7 @@
 # Six made-up pictures go through the same steps as in a title (bridge/metal/redstone-net.h). Where the picture between two of them has to be is
 # known, so every made one is held against it: a wrong number anywhere in the network shows. Takes a few seconds, the graphics chip works for about
 # 20 ms of them on an M5. Shown are 1920x1080 and rendered 1280x720 unless told otherwise. 0: the folder works here. 1: it does not, and the line says why.
-# --neural: every picture is made a second time, with both networks on the Neural Engine (redstone-neural.h), and held against the first one and against the real one. The graphics
-# chip gets that picture in three orders of its own. Said is what each of them took, what the two calls of the Neural Engine took, and after how long the picture was there.
+# --neural: every picture is made a second time, with both networks on the Neural Engine (redstone-neural.h), and held against the first one and against the real one.
 set -e
 folder="$1"
 [ -n "$folder" ] || { echo "usage: $0 FOLDER [--json] [--way NAME] [--size 2560x1440] [--render 1472x828] [--neural]" >&2; exit 2; }
@@ -35,7 +34,7 @@ static double now() { return double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1
 static std::string way_name;
 static double open_s = 0;
 static bool as_json = false;
-static std::string neural_said;                  // what --neural adds to the last line
+static std::string neural_said;
 [[noreturn]] static void end(bool ok, double ms, double ours, double net, bool same, const std::string &why)
 {
     std::string clean;
@@ -82,15 +81,14 @@ static double off(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
     return double(sum) / double(n);
 }
 static double middle(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0 : v[v.size() / 2]; }
-// The second way of the same pictures: three orders for the graphics chip, and between them the two calls of the Neural Engine. Each order is given away when the one before it is done
-// and its numbers are there, so nothing waits on the graphics chip.
 struct Neural {
     rsengine::Engine engine;
-    RSNet *net = nullptr;                        // closed first: it looks at the engine's memory
+    RSNet *net = nullptr;
     __strong id<MTLCommandQueue> before = nil, behind = nil;
     __strong id<MTLTexture> out = nil;
     std::vector<double> acts[rsnet::ACTS], calls[2], ready;
-    double ours = 0, plain = 0, mean = 0, over = 0;
+    double ours = 0, plain = 0, mean = 0, over = 0, full_mb = 0, dormant_mb = 0;
+    bool zero_scratch = false, fallback_ok = false;
     int most = 0;
     ~Neural() { rs_close(net); }
     double run(id<MTLCommandBuffer> commands)
@@ -126,7 +124,6 @@ struct Neural {
         for (int i = 0; i < 2; i++) calls[i].push_back(call[i]);
         ready.push_back((now() - began) * 1e3);
     }
-    // Against the same picture made by the graphics chip alone, all of it: a fault in moving the numbers over would show at an edge
     void compare(const std::vector<uint8_t> &chip, const std::vector<uint8_t> &real, bool own)
     {
         std::vector<uint8_t> made(size_t(W * H * 4));
@@ -146,9 +143,9 @@ struct Neural {
     void say()
     {
         const double a = middle(acts[0]), b = middle(acts[1]), c = middle(acts[2]), first = middle(calls[0]), second = middle(calls[1]);
-        neural_said = as_json ? rsnet::text(",\"neural\":{\"acts\":[%.2f,%.2f,%.2f],\"calls\":[%.2f,%.2f],\"ready\":%.2f,\"off\":%.3f,\"off_net\":%.3f,\"mean\":%.3f,\"over4\":%.3f,\"most\":%d}", a, b, c, first, second, middle(ready), ours, plain, mean, over, most)
+        neural_said = as_json ? rsnet::text(",\"neural\":{\"acts\":[%.2f,%.2f,%.2f],\"calls\":[%.2f,%.2f],\"ready\":%.2f,\"off\":%.3f,\"off_net\":%.3f,\"mean\":%.3f,\"over4\":%.3f,\"most\":%d,\"zero_scratch\":%s,\"full_mb\":%.1f,\"dormant_mb\":%.1f,\"fallback_ok\":%s}", a, b, c, first, second, middle(ready), ours, plain, mean, over, most, zero_scratch ? "true" : "false", full_mb, dormant_mb, fallback_ok ? "true" : "false")
             : rsnet::text("\n  with both networks on the Neural Engine: the graphics chip %.2f + %.2f + %.2f = %.2f ms, the Neural Engine %.2f + %.2f ms, there after %.2f ms\n", a, b, c, a + b + c, first, second, middle(ready)) +
-              rsnet::text("  %.2f and %.2f of 255 off the real picture, %.2f off the other way (%.2f %% of the points by more than 4, the worst by %d)", ours, plain, mean, over, most);
+              rsnet::text("  %.2f and %.2f of 255 off the real picture, %.2f off the other way (%.2f %% of the points by more than 4, the worst by %d), zero_scratch=%s, alloc %.1f -> %.1f MB, fallback=%s", ours, plain, mean, over, most, zero_scratch ? "yes" : "no", full_mb, dormant_mb, fallback_ok ? "ok" : "no");
     }
 };
 // A motion in pixels shown, 12 to the left for example, as motion vectors have it: 16-bit floats in rendered pixels, from now to before
@@ -165,6 +162,7 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--size") && i + 1 < argc) { if (sscanf(argv[++i], "%dx%d", &W, &H) != 2) W = H = 0; }
             else if (!strcmp(argv[i], "--render") && i + 1 < argc) { if (sscanf(argv[++i], "%dx%d", &SW, &SH) != 2) SW = SH = 0; }
         }
+        unsetenv("HAYT_REDSTONE_LINEAR");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!queue) end(false, 0, 0, 0, false, "no graphics chip");
@@ -195,6 +193,10 @@ int main(int argc, char **argv)
             RSSurface fields[rsnet::SURFACES];
             for (int i = 0; i < rsnet::SURFACES; i++) fields[i].surface = neural->engine.surface(i, fields[i].w, fields[i].h);
             if (!neural->net || !rs_neural_open(neural->net, @(argv[1]), models, fields, why, sizeof why)) end(false, 0, 0, 0, false, why);
+            neural->zero_scratch = neural->net->acts_zero_scratch;
+            neural->full_mb = double(rs_allocated_bytes(neural->net)) / 1e6;
+            rs_neural_dormant_gpu(neural->net, true);
+            neural->dormant_mb = double(rs_allocated_bytes(neural->net)) / 1e6;
             neural->out = texture(MTLPixelFormatBGRA8Unorm, W, H);
             neural->before = queue;
             neural->behind = [device newCommandQueue];
@@ -261,6 +263,26 @@ int main(int argc, char **argv)
             worst = std::max(worst, off(made, real));
             if (neural) neural->compare(made, real, own);
         }
+        if (neural && neural->net->gpu_dormant) {
+            // Verify lazy reload of weights + scratch restore on GPU fallback after all ANE compares finish.
+            RSInput fb = {};
+            fb.color = colors[(PICTURES - 1) & 1];
+            fb.color_before = colors[!((PICTURES - 1) & 1)];
+            fb.depth = depths[(PICTURES - 1) & 1];
+            fb.depth_before = nil;
+            fb.motion = motion;
+            fb.output = neural->out;
+            fb.camera = camera;
+            fb.fence = fence;
+            RSFrame fbf = rs_frame();
+            fbf.reset = false;
+            id<MTLCommandBuffer> fcb = [queue commandBuffer];
+            if (rs_encode(neural->net, fcb, &fb, &fbf, why, sizeof why) == 1) {
+                [fcb commit];
+                [fcb waitUntilCompleted];
+                neural->fallback_ok = fcb.status == MTLCommandBufferStatusCompleted;
+            }
+        }
         if (getenv("SMOKE_SUM")) {              // for whoever changes the pictures: how far off is it without a network, the mean of the two?
             const std::vector<uint8_t> a = color(2 * PICTURES - 4), b = color(2 * PICTURES - 2);
             std::vector<uint8_t> mean(a.size());
@@ -285,7 +307,6 @@ int main(int argc, char **argv)
         if (getenv("SMOKE_SUM")) fprintf(stderr, "%s %s\n", way_name.c_str(), hex);
         const double most_ours = 1.4, most_net = 1.3;       // all three ways are 1.19 to 1.20 and 1.07 off on an M5 Pro, the mean of two pictures 12.8
         const bool good = ours <= most_ours && plain <= most_net;
-        // Different rounding alone gives 0.2 to 0.5 (calculated on the processor); numbers in the wrong place give many times that.
         if (good && neural && (neural->ours > most_ours || neural->plain > most_net || neural->mean > 1.0))
             end(false, ms, ours, plain, same, rsnet::text("with the Neural Engine the pictures are %.2f and %.2f of 255 off, and %.2f off the ones without it", neural->ours, neural->plain, neural->mean));
         end(good, ms, ours, plain, same, good ? "" : rsnet::text("the pictures are %.2f and %.2f of 255 off, at most %.2f and %.2f are expected", ours, plain, most_ours, most_net));

@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 HERE = Path(__file__).resolve().parents[1]
 BRIDGE = HERE.parent/'metal'
@@ -24,12 +23,11 @@ import coreml                                                        # noqa: E40
 import layout                                                        # noqa: E402
 import neural                                                        # noqa: E402
 import neural_text                                                   # noqa: E402
-import setup                                                         # noqa: E402
 import plan                                                          # noqa: E402
 from weights import wide                                             # noqa: E402
 
 BYTES = amd.MODEL[1]
-CLANG = sys.platform == 'darwin' and shutil.which('clang++')          # die Bruecke uebersetzt sich nur mit Apples Rahmen
+CLANG = shutil.which('clang++')
 METAL = shutil.which('xcrun') and not subprocess.run(['xcrun', 'metal', '--version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode
 
 
@@ -122,6 +120,34 @@ class Package(unittest.TestCase):
     def test_wrong_size(self):
         with self.assertRaises(ValueError):
             coreml.Net(x=(1, 3, 8, 6)).conv('x', coreml.halves([0.0]*8), (5, 3, 3, 3))
+
+    def test_coreml7_w8a8(self):
+        """CoreML7 quantize -> dequantize -> conv(constexpr_affine_dequantize) builds valid protobuf and compiles."""
+        net = coreml.Net(version=coreml.VERSION7, opset=coreml.OPSET7, x=(1, 16, 16, 16))
+        xq = net.q_dq('x', 1.0/16.0)
+        sh = (16, 16, 3, 3)
+        qb, qs = neural.quantize_per_channel(coreml.halves([((i % 15) - 7) * 0.05 for i in range(16*16*9)]), sh, axis=0)
+        wq = net.w8_affine(qb, sh, qs, axis=0)
+        net.output(net.conv(xq, None, sh, coreml.halves([0.0]*16), 1, 1, 1, weight_expr=wq), 'y')
+        with tempfile.TemporaryDirectory() as d:
+            pkg = Path(d)/'w8a8.mlpackage'
+            net.write(pkg)
+            model = (pkg/'Data/com.apple.CoreML/model.mlmodel').read_bytes()
+            self.assertEqual(read(model)[0], (1, coreml.VERSION7))
+            if CLANG and platform.machine() == 'arm64':
+                src = Path(d)/'compile.mm'
+                src.write_text(
+                    '#import <CoreML/CoreML.h>\n#import <Foundation/Foundation.h>\n#include <cstdio>\n'
+                    'int main(int argc, char **argv) { @autoreleasepool { NSError *e = nil;\n'
+                    'NSURL *c = [MLModel compileModelAtURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];\n'
+                    'if (!c) { fprintf(stderr, "%s\\n", e.localizedDescription.UTF8String); return 1; } return 0; } }\n'
+                )
+                r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-fobjc-arc', '-mmacosx-version-min=15.0',
+                                    str(src), '-framework', 'CoreML', '-framework', 'Foundation', '-o', d+'/compile'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(r.returncode, 0, r.stdout.decode()[:1000])
+                r = subprocess.run([d+'/compile', str(pkg)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(r.returncode, 0, r.stdout.decode()[:1000])
 
 
 class Models(unittest.TestCase):
@@ -341,6 +367,103 @@ class Acts(unittest.TestCase):
                 self.assertIn('neural_'+name, [b[2] for b in s['bind']])
                 self.assertLessEqual(neural_text.surfaces(display)[name][0]*neural_text.surfaces(display)[name][2], 16384)      # so hoch darf ein Bild sein
 
+    def test_zero_scratch_metal(self):
+        """Zero-scratch rewrite removes all ScratchBuffer references and drops scratch/weights bindings from acts."""
+        store152 = ''.join(
+            f'        uint4 _{900+k} = uint4(int4(_100, _101.y, {c}, 0)) + uint4(1u, 1u, 0u, 0u);\n'
+            f'        uint _{920+k} = _{900+k}.x;\n'
+            f'        ScratchBuffer[_{920+k}] = as_type<uint>(half2(float2(float(_{200+c}), 0.0))) | (as_type<uint>(half2(float2(float(_{201+c}), 0.0))) << 16u);\n'
+            f'        ScratchBuffer[_{920+k} + 1u] = as_type<uint>(half2(float2(float(_{202+c}), 0.0))) | (as_type<uint>(half2(float2(float(_{203+c}), 0.0))) << 16u);\n'
+            for k, c in enumerate(range(0, 24, 4))
+        )
+        store0_tail = ''.join(
+            f'        uint4 _{800+k} = uint4(_253, _254, {6+2*k}u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            f'        uint _{820+k} = _{800+k}.x;\n'
+            f'        ScratchBuffer[_{820+k}] = _{820+k};\n'
+            for k in range(6)
+        )
+        load190 = ''.join(
+            f'        const uint _{700+k} = 3u * (962u * (uint(_{300+k}.y) + 1u) + uint(_{300+k}.x) + 1u) + (uint(_{400+k}.z) >> 1u);\n'
+            f'        uint _5{k} = ScratchBuffer[_{700+k}]; uint _6{k} = ScratchBuffer[_{700+k}];\n'
+            for k in range(4)
+        )
+        fake = (
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'namespace rs_step_0 {\n'
+            '[[host_name("rs_look")]] kernel void rs_look(device uint* ScratchBuffer [[buffer(0)]], sampler g_sampler_linear [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]]) {\n'
+            '        uint _253 = uint(_10.x);\n        uint _254 = uint(_10.y);\n'
+            '        uint4 _1 = uint4(_253, _254, 0u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            '        ScratchBuffer[0] = as_type<uint>(half2(float2(float(_20.x), 0.0))) | (as_type<uint>(half2(float2(float(_20.y), 0.0))) << 16u);\n'
+            '        uint4 _2 = uint4(_253, _254, 2u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            '        ScratchBuffer[1] = as_type<uint>(half2(float2(float(_20.z), 0.0))) | (as_type<uint>(half2(float2(float(_21.x), 0.0))) << 16u);\n'
+            '        uint4 _3 = uint4(_253, _254, 4u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            '        ScratchBuffer[2] = as_type<uint>(half2(float2(float(_21.y), 0.0))) | (as_type<uint>(half2(float2(float(_21.z), 0.0))) << 16u);\n'
+            + store0_tail + '}\n}\n'
+            'namespace rs_step_152 {\n'
+            '[[host_name("rs_second")]] kernel void rs_second(device uint* ScratchBuffer [[buffer(0)]], sampler g_sampler_linear [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]]) {\n'
+            + store152 + '}\n}\n'
+            'namespace rs_step_190 {\n'
+            '[[host_name("rs_blend")]] kernel void rs_blend(const device uint* ScratchBuffer [[buffer(0)]], texture2d<float, access::write> rw_prediction [[texture(7)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]]) {\n'
+            + load190 + '}\n}\n'
+        )
+        out = neural_text.zero_scratch_metal(fake)
+        self.assertNotIn('ScratchBuffer', out)
+        for name in ('rs_look_neural', 'rs_second_neural', 'rs_blend_neural', 'rs_neural_way', 'rs_neural_share_pair'):
+            self.assertIn(name, out)
+        for display in layout.DISPLAYS:
+            a = neural_text.acts(display, zero_scratch=True)
+            names = [b[2] for act in a for s in act for b in s['bind']]
+            self.assertNotIn('scratch', names)
+            self.assertNotIn('weights', names)
+            self.assertIn('neural_pictures', names)
+            self.assertIn('neural_warped', names)
+            self.assertIn('neural_shares', names)
+            self.assertIn('neural_way', names)
+            self.assertEqual([s['when'] for act in a for s in act if s['at'] == '190'], ['always'])
+
+    def test_zero_scratch_clean_metal(self):
+        """Zero-scratch clean.metal rewrite removes scratch, preserves non-neural kernels in clean.metal, and sets when='first'/'history'."""
+        load190 = ''.join(
+            f'        const uint _{700+k} = 3u * (962u * (uint(_{300+k}.y) + 1u) + uint(_{300+k}.x) + 1u) + (uint(_{400+k}.z) >> 1u);\n'
+            f'        uint _5{k} = ScratchBuffer[_{700+k}]; uint _6{k} = ScratchBuffer[_{700+k}];\n'
+            for k in range(4)
+        )
+        fake_clean = (
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'namespace rs_step_190 {\n'
+            'inline void blend(const device uint* ScratchBuffer, texture2d<float> a) {\n'
+            + load190 + '}\n}\n'
+            'inline float3 rs_network(device uint *scratch, texture2d<float> a, uint2 p) {\n'
+            '    float3 out = 0; rs_step_190::blend(scratch, a); return out;\n}\n'
+            'struct Tile { uint at; };\n'
+            'kernel void rs_clean_begin(device uint *lists [[buffer(0)]]) {}\n'
+            'inline bool only_light() { return true; }\n'
+            'kernel void rs_clean_other(RS_PICTURES, device uint *scratch [[buffer(0)]], texture2d<float, access::write> output [[texture(7)]]) {\n'
+            '    float3 x = rs_network(scratch, RS_GIVEN, uint2(0));\n'
+            '    float3 y = rs_network(scratch, RS_GIVEN, uint2(1));\n'
+            '    output.write(float4(x + y, 1), uint2(0));\n}\n'
+        )
+        out = neural_text.zero_scratch_clean_metal(fake_clean)
+        self.assertNotIn('ScratchBuffer', out)
+        self.assertNotIn('scratch', out)
+        self.assertNotIn('rs_clean_begin', out)
+        self.assertIn('namespace rs_clean_neural', out)
+        self.assertIn('rs_clean_other_neural', out)
+        self.assertIn('rs_neural_share_pair', out)
+        a1080 = neural_text.acts((1920, 1080), zero_scratch=True, has_clean=True)
+        last = a1080[2]
+        self.assertEqual([s['when'] for s in last if s['at'] == '190'], ['first'])
+        clean_steps = [s for s in last if s['at'] == 'clean']
+        self.assertEqual(len(clean_steps), 4)
+        self.assertTrue(all(s['when'] == 'history' for s in clean_steps))
+        other = [s for s in clean_steps if s['kernel'] == 'rs_clean_other_neural']
+        self.assertEqual(len(other), 1)
+        self.assertNotIn('scratch', [b[2] for b in other[0]['bind']])
+        self.assertIn('neural_shares', [b[2] for b in other[0]['bind']])
+        a1440 = neural_text.acts((2560, 1440), zero_scratch=True, has_clean=True)
+        self.assertEqual([s['when'] for s in a1440[2] if s['at'] == '190'], ['always'])
+        self.assertEqual([s for s in a1440[2] if s['at'] == 'clean'], [])
+
     @unittest.skipUnless(METAL, 'no Metal compiler')
     def test_kernels(self):
         with tempfile.TemporaryDirectory() as d:
@@ -424,17 +547,22 @@ class Folder(unittest.TestCase):
 
     @unittest.skipUnless(CLANG and platform.machine() == 'arm64', 'needs clang++ and an Apple chip')
     def test_what_the_test_refuses(self):
-        """neural.sh sagt nein, wenn die Zahlen falsch sind wenn es zu lange dauert und wenn in Wahrheit der Prozessor rechnet: Core ML gibt ihm ohne ein Wort, was die Neural Engine nicht kann, und die Zahlen stimmen dann."""
-        spaet = 'both take 20.0 ms for a picture, and even at 15 frames a second there is only time for 19.0'
-        faelle = ((3.3, 4.32, 1.8, 5, ''), (3.0, 15.33, 4.4, 18.9, ''), (24.1, 8, 3, 9, 'the numbers are too far off'), (0.4, 40, 160, 40, 'macOS calculates them on the processor'),
-                  (3, 12, 11, 12, 'macOS calculates them on the processor'), (float('nan'), 5, 2, 5, 'the numbers are too far off'), (3, float('nan'), 1, 5, 'macOS calculates them on the processor'),
-                  (3, 15, 4, 20, spaet))
-        program = '#include "redstone-neural.h"\n#include <cmath>\nint main() {\n'+''.join('puts(rsneural::refused(%s, %s, %s, %s).c_str());\n' % tuple('NAN' if x != x else repr(float(x)) for x in f[:4]) for f in faelle)+'}'
+        """Setups Probe sagt nein, wenn die Zahlen falsch sind, wenn das gemachte Bild im Takt eines Spiels nicht rechtzeitig kaeme und wenn in Wahrheit der Prozessor rechnet: Core ML gibt ihm ohne ein
+        Wort, was die Neural Engine nicht kann, und die Zahlen stimmen dann. Gemessen sind die ersten drei (M5 Pro, 1080p, 1440p und 4K) und die beiden danach (iPhone 15 Pro, 1080p, kuehl und im Takt)"""
+        zeit = 'both take %.1f ms for a picture, and even at 15 frames a second there is only time for 19.0'
+        faelle = ((3.3, 4.32, 1.8, 4.44, ''), (2.7, 6.87, 2.4, 7.21, ''), (3.0, 15.33, 4.4, 15.74, ''), (3.0, 7.36, 2.05, 7.5, ''), (3.0, 7.36, 2.05, 19.23, zeit % 19.23), (3, 5, 1, 19.1, zeit % 19.1),
+                  (24.1, 8, 3, 8, 'the numbers are too far off'), (0.4, 40, 160, 40, 'macOS calculates them on the processor'), (3, 12, 11, 12, 'macOS calculates them on the processor'),
+                  (3, 5, 1, float('nan'), zeit % float('nan')), (float('nan'), 5, 2, 5, 'the numbers are too far off'))
+        program = '#include "redstone-neural.h"\n#include <cmath>\nint main() {\n'+''.join('puts(rsneural::refused(%s, %s, %s, %s).c_str());\n' % tuple('NAN' if x != x else repr(float(x)) for x in f[:4]) for f in faelle)+(
+                  'printf("%.0f %.0f %.0f\\n", rs_paces(0.009), rs_paces(0.014), rs_paces(rs_spare(1 / 42.0)));\n}')
         with tempfile.TemporaryDirectory() as d:
             r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'objective-c++', '-', '-framework', 'CoreML',
                                 '-framework', 'CoreVideo', '-framework', 'IOSurface', '-framework', 'Foundation', '-o', d+'/test'], input=program.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(r.returncode, 0, r.stdout.decode()[:2000])
-            self.assertEqual(subprocess.run([d+'/test'], stdout=subprocess.PIPE).stdout.decode().split('\n')[:-1], [f[4] for f in faelle])
+            self.assertEqual(subprocess.run([d+'/test'], stdout=subprocess.PIPE).stdout.decode().split('\n')[:-1], [f[4] for f in faelle]+['30 20 42'])
+        self.assertIn('refused(square, Times::at(fast.all, .5), cost, half)', (HERE/'neural.sh').read_text())
+        self.assertIn('{ return 0.3 / (needs + 0.001); }', (BRIDGE/'redstone-spare.h').read_text())
+        self.assertIn('\\"paced\\":%.2f', (HERE/'neural.sh').read_text())
 
     @unittest.skipUnless(CLANG and platform.machine() == 'arm64', 'needs clang++ and an Apple chip')
     def test_engine(self):
@@ -463,91 +591,37 @@ int main(int, char **argv)
             library, test = d+'/engine.dylib', d+'/test'
             r = subprocess.run(['/bin/sh', str(HERE/'engine.sh'), library], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual((r.returncode, r.stdout), (0, b''))
-            r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'c++', '-', '-o', test], input=program.encode(),
+            r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'c++', '-', '-framework', 'IOSurface', '-framework', 'CoreFoundation', '-o', test], input=program.encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(r.returncode, 0, r.stdout.decode()[:2000])
-            for tested, says in (({}, 'Setup has not tested'), ({'ok': True, **here}, 'by an earlier version'), ({'v': 2, 'ok': False, **here}, 'did not pass'), ({'v': 2, 'ok': True, 'chip': here['chip']}, 'another chip or another macOS'),
-                                 ({'v': 2, 'ok': True, **here, 'build': '1A1'}, 'another chip or another macOS'), ({'v': 2, 'ok': True, **here, 'chip': 'Apple M0'}, 'another chip or another macOS')):
+            for tested, says in (({}, 'Setup has not tested'), ({'ok': False, **here}, 'did not pass'), ({'ok': True, 'chip': here['chip']}, 'another chip or another macOS'),
+                                 ({'ok': True, **here, 'build': '1A1'}, 'another chip or another macOS'), ({'ok': True, **here, 'chip': 'Apple M0'}, 'another chip or another macOS')):
                 (folder/'redstone.json').write_text(json.dumps(dict(mark, tested=tested)))
                 said = subprocess.run([test, library, str(folder)], stdout=subprocess.PIPE).stdout.decode().split('|')
                 self.assertEqual((said[0], said[-1]), ('0', '1'))
                 self.assertTrue(said[1].startswith('0 0 its library is not there') and said[2].startswith('0 0 its library is not there'), said)
                 self.assertTrue(said[3].startswith('0 0 ') and says in said[3], said)
 
+    def test_record(self):
+        """--record schreibt das Pruefergebnis in redstone.json ohne Pruefsummen zu brechen und lehnt defekte Ordner ab."""
+        neural.make(self.redstone, self.SIZE)
+        code, out = self.call('--record', str(self.redstone), self.SIZE, '--ok', '--paced', '4.256', '--chip', 'Apple M5', '--build', '26B131')
+        self.assertEqual((code, json.loads(out)['ok']), (0, True))
+        self.assertEqual(neural.check(self.redstone, self.SIZE), (0, ''))
+        mark = json.loads((self.redstone/'neural'/self.SIZE/'redstone.json').read_text())
+        self.assertEqual(mark['tested'], {'ok': True, 'chip': 'Apple M5', 'build': '26B131', 'paced': 4.26})
 
-class Setup(unittest.TestCase):
-    """Was Setup aus den beiden Proben macht, ohne sie zu starten"""
-    MAC = {'chip': 'Apple M4', 'build': '26A1'}
-    ALONE, BESIDE = {'ok': True, 'paced': 6.0}, {'ok': True, 'ms': 14.0, 'neural': {'acts': [1, 0.3, 0.7], 'calls': [3, 2]}}
+        code, out = self.call('--record', str(self.redstone), self.SIZE, '--fail', '--chip', 'Apple M5', '--build', '26B131')
+        self.assertEqual((code, json.loads(out)['ok']), (0, True))
+        self.assertEqual(neural.check(self.redstone, self.SIZE), (0, ''))
+        mark = json.loads((self.redstone/'neural'/self.SIZE/'redstone.json').read_text())
+        self.assertEqual(mark['tested'], {'ok': False, 'chip': 'Apple M5', 'build': '26B131'})
 
-    def test_only_where_the_chip_has_less_to_do(self):
-        self.assertEqual(setup.neural_urteil(self.ALONE, self.BESIDE), {'ok': True, 'why': '', 'chip_ms': 12.0, 'neural_ms': 6.0})
-        # Langsamer als die Karte darf sie sein: Das Spiel wartet nicht auf sie.
-        self.assertTrue(setup.neural_urteil(self.ALONE, dict(self.BESIDE, ms=5.0))['ok'])
-        for beside in (dict(self.BESIDE, ms=2.0), dict(self.BESIDE, ms=1.0)):
-            said = setup.neural_urteil(self.ALONE, beside)
-            self.assertFalse(said['ok'])
-            self.assertIn('less to do', said['why'])
-        for alone, beside in (({'ok': False, 'why': 'x'}, self.BESIDE), (self.ALONE, {'ok': False, 'why': 'x'}), ({}, {}), (self.ALONE, {'ok': True}),
-                              ({'ok': True}, self.BESIDE), (self.ALONE, dict(self.BESIDE, ms='14')), (self.ALONE, dict(self.BESIDE, neural={'acts': [1, 2], 'calls': [3, 2]}))):
-            said = setup.neural_urteil(alone, beside)
-            self.assertTrue(said['ok'] is False and said['why'], (alone, beside))
-
-    def test_which_macs(self):
-        self.assertEqual([setup.neural_erlaubt(c) for c in ('Apple M1 Max', 'Apple M2', 'Apple M3', 'Apple M4 Pro', 'Apple M5', 'Apple M10', '', 'Intel(R) Core(TM) i7')], [False, False, True, True, True, True, False, False])
-
-    def test_the_way(self):
-        """Von nichts bis fertig: Jede Ausgabe wird einmal geprobt, ein Nein bleibt eines, ein anderes macOS probt neu, und M2 bekommt gar nichts."""
-        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(setup, dieser_mac=lambda: dict(self.MAC), lauf=self.run_it):
-            root, self.asked, self.slow, said = Path(d), [], '2560x1440', []
-            (root/'amd').mkdir()
-            (root/'amd/model.bin').write_bytes(invented())
-            (root/'redstone.json').write_text(json.dumps({'v': 1, 'files': {'plan.json': 'ab'*32}}))
-            setup.neural(root, said.append)
-            sizes = ['%dx%d' % s for s in layout.DISPLAYS]
-            self.assertEqual(self.asked, [(p, s) for s in sizes for p in ('neural.sh', 'smoke.sh')])
-            self.assertEqual({s: json.loads((root/'neural'/s/'redstone.json').read_text())['tested']['ok'] for s in sizes}, {s: s != self.slow for s in sizes})
-            self.assertTrue(any('2560x1440: both networks stay on the graphics chip: the graphics chip would not have less to do' in s for s in said), said)
-            self.assertTrue((root/'neural/redstone-engine.dylib').is_file())
-            for s in sizes:
-                self.assertEqual(neural.check(root, s)[0], 0)
-            self.asked = []
-            setup.neural(root, said.append)
-            self.assertEqual(self.asked, [])
-            with mock.patch.dict(self.MAC, build='26B2'):
-                setup.neural(root, said.append)
-            self.assertEqual(len(self.asked), 2*len(sizes))
-            self.asked = []
-            with mock.patch.dict(self.MAC, chip='Apple M2'):
-                setup.neural(root/'nowhere', said.append)
-            self.assertEqual((self.asked, (root/'nowhere').exists()), ([], False))
-
-    def run_it(self, cmd, limit, **more):
-        """An Stelle der Programme, die einen Mac brauchen. neural.py laeuft wirklich."""
-        name, done = Path([c for c in cmd if str(c).endswith(('.py', '.sh'))][0]).name, lambda code, text='': subprocess.CompletedProcess(cmd, code, text, '')
-        if name == 'neural.py':
-            return subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-        if name == 'engine.sh':
-            Path(cmd[-1]).write_bytes(b'library')
-            return done(0)
-        root, size = cmd[2], cmd[cmd.index('--size')+1]
-        self.asked.append((name, size))
-        if name == 'neural.sh':
-            if neural.check(root, size)[0]:
-                neural.make(root, size)
-            return done(0, json.dumps(self.ALONE))
-        return done(0, json.dumps(dict(self.BESIDE, ms=1.5 if size == self.slow else 14.0)))
-
-    def test_the_words_agree(self):
-        """Was die Proben schreiben, was Setup daraus liest und eintraegt, und was die Bruecke davon liest"""
-        self.assertIn('\\"paced\\":%.2f', (HERE/'neural.sh').read_text())
-        for word in ('\\"neural\\":{\\"acts\\":[', '\\"calls\\":['):
-            self.assertIn(word, (HERE/'smoke.sh').read_text())
-        self.assertIn('tested[@"neural_ms"]', (BRIDGE/'redstone-glue.h').read_text())
-        self.assertIn('"/neural/redstone-engine.dylib"', (BRIDGE/'redstone-glue.h').read_text())
-        self.assertIn('enum { TESTED = %d };' % setup.NEURAL_PROBE_V, (BRIDGE/'redstone-neural.h').read_text())
-        for word in ('tested[@"v"]', 'tested[@"ok"]', 'tested[@"chip"]', 'tested[@"build"]'):
-            self.assertIn(word, (BRIDGE/'redstone-neural.h').read_text())
+        # Corrupt model folder must be refused without overwriting tested.
+        (self.redstone/'neural'/self.SIZE/'plan.json').unlink()
+        code, out = self.call('--record', str(self.redstone), self.SIZE, '--ok', '--paced', '3.0', '--chip', 'Apple M5', '--build', '26B131')
+        self.assertEqual((code, json.loads(out)['ok']), (4, False))
+        self.assertEqual(self.call('--record', str(self.redstone), self.SIZE)[0], 2)
 
 
 if __name__ == '__main__':

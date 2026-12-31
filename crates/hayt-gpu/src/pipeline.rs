@@ -280,7 +280,7 @@ pub(crate) struct Translated {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-const LEAN_DXIL_CAP: usize = 64;
+const LEAN_DXIL_CAP: usize = 256;
 #[cfg(any(windows, target_os = "macos"))]
 static LEAN_DXIL_LRU: Mutex<std::collections::VecDeque<std::sync::Weak<Shader>>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -312,6 +312,27 @@ pub(crate) fn lean_programs() -> bool {
 
 #[cfg(any(windows, target_os = "macos"))]
 impl Shader {
+    /// `HAYT_METAL_RECT_VERTEX=1`: re-translates vertex shader `self` so it
+    /// completes rectangle lists directly (`Options::rect_vertices`). Returns
+    /// `Ok(None)` when the shader is ineligible (output DXIL unchanged).
+    pub(crate) fn translate_rectangles(&self) -> Result<Option<hayt_shader::emit::HostShader>, String> {
+        let first_dxil = self.dxil().ok_or("it has no first dxil")?;
+        let container = self.raw_container().ok_or("its container is gone")?;
+        let options = self
+            .options
+            .or_else(|| lighting_options(self.stage, &self.hash))
+            .unwrap_or_else(crate::shader_cache::runtime_options);
+        let made = crate::shader_cache::host_shader_with(
+            &container,
+            hayt_shader::emit::Options {
+                rect_vertices: true,
+                ..options
+            },
+        )
+        .0?;
+        Ok((made.dxil.as_slice() != first_dxil.as_ref()).then_some(made))
+    }
+
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -352,9 +373,16 @@ impl Shader {
                     let pulls = false;
                     let keep_air = crate::mac_switches::air_direct()
                         && (self.stage == "pixel" || self.stage == "vertex" || pulls || (self.stage == "mesh" && crate::mesh_run::on()));
+                    let keep_rect = self.stage == "vertex"
+                        && crate::mac_switches::rect_vertex()
+                        && done.is_ok();
                     // Spilled containers are already safely on disk and reload in raw_container().
                     if self.spilled.get().is_some()
-                        || (!keep_link && !keep_atomic64 && !keep_air && !metal::keep_glass_source(self))
+                        || (!keep_link
+                            && !keep_atomic64
+                            && !keep_air
+                            && !keep_rect
+                            && !metal::keep_glass_source(self))
                     {
                         *container = Vec::new();
                     }

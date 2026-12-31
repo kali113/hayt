@@ -72,6 +72,10 @@ pub(crate) struct Planned {
     pub id: u32,
 }
 
+/// Private bit of `allocateRayQuery`'s flags, above every `RAY_FLAG`: the
+/// query is a walk taken whole, lowered to Metal's intersector.
+pub(crate) const WHOLE_WALK: u32 = 0x8000_0000;
+
 /// The node pointer a query of number `id` leaves: a triangle's (kind 1),
 /// not 0, with the query's number in the node's index. (The kind is what
 /// places a hit's vertices in the node's slots: `lower::bvh`,
@@ -82,6 +86,9 @@ pub(crate) fn pointer(id: u32) -> u32 {
 
 pub(crate) struct Plan {
     pub queries: Vec<Planned>,
+    /// The lowering is the direct AIR one, which has Metal's intersector for
+    /// a query taken whole.
+    pub intersect: bool,
     /// Code offsets of the loads of a structure's root pointer.
     pub roots: Vec<usize>,
     /// For a load of a committed hit's field that more than one query
@@ -366,7 +373,7 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
             }
         }
     }
-    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, roots, pointers })));
+    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, intersect: options.air_direct, roots, pointers })));
     let made = emit_form(&input, options, None);
     PLAN.with(|p| *p.borrow_mut() = None);
     match made {

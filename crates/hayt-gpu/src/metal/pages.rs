@@ -173,16 +173,16 @@ impl Table {
 
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
     fn pair(&self, id: u32, gpu: u64, len: u64) {
-        let (lo, hi) = if gpu == 0 {
-            (0, 0)
+        let (lo_srv, lo_uav, hi) = if gpu == 0 {
+            (null_gpu(false), null_gpu(true), 0)
         } else {
-            (gpu, len.min(u64::from(u32::MAX)))
+            (gpu, gpu, len.min(u64::from(u32::MAX)))
         };
         // SAFETY: the twin keeps PAIR_ENTRIES buffer slots from `first`;
         // its texture half already holds `stand_in_default()` from `MetalHeap::new`.
         unsafe {
-            crate::descriptor::metal::write_slot16(self.entries.add((self.first + 2 * id) as usize), lo, hi);
-            crate::descriptor::metal::write_slot16(self.entries.add((self.first + 2 * id + 1) as usize), lo, hi);
+            crate::descriptor::metal::write_slot16(self.entries.add((self.first + 2 * id) as usize), lo_srv, hi);
+            crate::descriptor::metal::write_slot16(self.entries.add((self.first + 2 * id + 1) as usize), lo_uav, hi);
         }
     }
 }
@@ -1114,6 +1114,55 @@ pub(crate) fn no_memory(unordered: bool) -> Option<u64> {
     at.get_or_init(|| Ours::new(1 << 20)).as_ref().map(|z| z.gpu)
 }
 
+/// Parses `HAYT_METAL_NULL_GUARD` with `HAYT_METAL_BOUNDS`:
+/// - Explicit `"1"`/`"on"`/`"true"` -> on.
+/// - Explicit `"0"`/`"off"`/`"false"` -> off.
+/// - Unset/empty -> automatically enabled when `HAYT_METAL_BOUNDS` is
+///   `"nobounds_compute"` or `"graphics"` so unchecked compute accesses to
+///   null buffer descriptors hit our 1 MiB zero/scratch guard instead of
+///   faulting GPU address `0x0`; off otherwise.
+fn null_guard_for_env(raw: Option<&str>, bounds: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => crate::mac_switches::parse_air_bounds_graphics_only(bounds),
+    }
+}
+
+/// Whether view-heap entries with no backing memory point to [`no_memory`]
+/// (1 MiB zeroed buffer for reads, 1 MiB scratch buffer for UAV writes)
+/// instead of GPU address `0` (`HAYT_METAL_NULL_GUARD=1`, or automatically on
+/// under `HAYT_METAL_BOUNDS=nobounds_compute` / `graphics` unless explicitly
+/// `HAYT_METAL_NULL_GUARD=0`). Adapted from earlier GPL-3.0-or-later
+/// compatibility-layer projects (see NOTICE).
+pub(crate) fn null_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("HAYT_METAL_NULL_GUARD").ok();
+        let bounds = std::env::var("HAYT_METAL_BOUNDS").ok();
+        let on = null_guard_for_env(raw.as_deref(), bounds.as_deref());
+        if on {
+            let auto = raw.as_deref().map(str::trim).is_none_or(str::is_empty);
+            tracing::info!(
+                auto,
+                "HAYT_METAL_NULL_GUARD=1: view entries with no memory name 1 MiB of ours (zeros to read, scratch to write), not address 0"
+            );
+        }
+        on
+    })
+}
+
+/// The GPU address an entry naming no backing memory carries: `0`, or with
+/// [`null_guard`] the GPU address of [`no_memory`] (zeros for reads, scratch
+/// for unordered views whose writes are dropped).
+pub(crate) fn null_gpu(unordered: bool) -> u64 {
+    if null_guard() {
+        no_memory(unordered).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// What a recorded command naming title memory no longer mapped is given
 /// at submission (`memory::resolve`): 1 MiB of ours, its handle and GPU
 /// address; reads find what earlier such writes left.
@@ -1154,6 +1203,20 @@ mod tests {
         assert_eq!(pages(0x3_0000, 0x1_0000).collect::<Vec<_>>(), [(3, 0x1_0000)]);
         assert_eq!(pages(TOP, 0x1_0000).count(), 0, "at or above 2^40: block 0");
         assert_eq!(pages(0x5_0000, 0).count(), 0);
+    }
+
+    #[test]
+    fn null_guard_follows_explicit_setting_and_auto_enables_for_graphics_only_bounds() {
+        assert!(!null_guard_for_env(None, None));
+        assert!(!null_guard_for_env(None, Some("0")));
+        assert!(!null_guard_for_env(None, Some("1")));
+        assert!(null_guard_for_env(None, Some("nobounds_compute")));
+        assert!(null_guard_for_env(Some(""), Some("graphics")));
+        assert!(null_guard_for_env(None, Some("NOBOUNDS_COMPUTE")));
+        assert!(!null_guard_for_env(Some("0"), Some("nobounds_compute")));
+        assert!(!null_guard_for_env(Some("off"), Some("graphics")));
+        assert!(null_guard_for_env(Some("1"), None));
+        assert!(null_guard_for_env(Some("1"), Some("0")));
     }
 
     #[test]

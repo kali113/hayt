@@ -1,56 +1,85 @@
-// Ray structures built beside the drawing that follows them, on the Metal 4 path and Apple family 10 (M5) alone.
-// Adapted from earlier GPL-3.0-or-later projects (see NOTICE); their author measured a gain on one M5, we have not.
+// Async Metal 4 ray-tracing structure lane (HAYT_MTL4_RT_LANE).
 //
-// Structure builds, refits, copies and size writes stood in the one order every encoder keeps (mtl4_fence), so all that
-// followed them waited, though the first ray comes much later. A run of commands the stream marks RL_BESIDE goes into a
-// compute encoder of its own: it waits like any other (for all before it, the rays of earlier frames that still read a
-// structure it refits among it) but updates rl_fence in place of mtl4_fence, so what follows does not wait for it.
+// On the Metal 4 command path, acceleration-structure builds, updates, and copies
+// marked with K_RT_LANE run in a compute encoder that updates `rl_fence` instead
+// of `mtl4_fence`, allowing subsequent non-tracing encoders to overlap them.
+// Any dispatch/indirect dispatch flagged with header bit 32, K_RT_JOIN, K_RT_VIEW,
+// K_DRAIN, unmarked structure work, or the next lane encoder waits on `rl_fence`.
 //
-// What does wait (M4_LANE_JOIN in mtl4-cmd-submit.h, which ends the open encoder and starts one that waits for rl_fence
-// and updates mtl4_fence, so that everything after it is covered):
-//   - a dispatch whose program may be given a structure: every one not marked RL_NO_RAYS;
-//   - a structure command not marked RL_BESIDE (its geometry is title memory, which the title may write meanwhile);
-//   - a copy marked RL_READS (a compacted size on its way to title memory);
-//   - the view of a top level (K_RT_VIEW).
-// A draw cannot wait inside its pass: a submission with a pass marked RL_READS (a draw whose program may trace) waits
-// at its start, and nothing is built beside from then on. The same after a queue was replaced or a command buffer
-// failed: all is encoded in the one order, as before. Every other family ignores the marks and is encoded as before.
-#ifndef HAYT_RT_LANE_H
-#define HAYT_RT_LANE_H
-// (hayt_family is hayt-family.h's, which the bridge has before this.)
+// Modes:
+//   0 / unset: disabled; structures build in stream order.
+//   1: narrow lane; only builds/copies touching layer memory run beside the list.
+//   2: wide lane; decode/position passes and companion dispatches join the lane,
+//      main-order encoders rotate fences (`rl_ring`), and empty compute encoders
+//      step past occupied queue slots so later work overlaps long lane encoders.
+//
+// Adapted from Silica commit f2c12ec8 (GPL-3.0-or-later; see NOTICE).
+#pragma once
 
-// Header bits of the stream's commands, above their kind and length (crates/hayt-gpu/src/metal/stream.rs).
-#define RL_BESIDE  (1ull << 32) // a structure command that may run beside
-#define RL_NO_RAYS (1ull << 33) // a dispatch of a program that is given no structure
-#define RL_READS   (1ull << 34) // a copy that reads what structure commands write; a pass with a draw that may trace
+#if HAYT_HAVE_MTL4
 
-// Under submit_lock.
-static id<MTLFence> rl_fence;      // updated by the encoders that run beside, each after it waited for it
-static int rl_armed;               // one of them has updated it, and nothing in the one order has waited since
-static int rl_draws_trace;         // a draw may trace: nothing is built beside any more
-static _Atomic int rl_failed;      // a command buffer failed: the same
-static u64 rl_runs, rl_waits;      // encoders that ran beside, and waits for them
+enum {
+    RL_PARTS = 32,
+    RL_FENCES = 256,
+};
 
-// A submission has a pass with a draw that may trace: nothing is built beside from here on.
-static void rl_draw_traces(void)
+// Guarded by submit_lock.
+static id<MTLFence> rl_fence;
+static uint32_t rl_gen;
+static int rl_armed;
+static id<MTLFence> rl_empty;
+static uint32_t rl_places;
+static int rl_adjacent;
+static id<MTLFence> rl_ring[2][RL_FENCES];
+static uint32_t rl_at[2];
+
+#define RL_N(i) atomic_fetch_add_explicit(&rl_n[i], 1, memory_order_relaxed)
+
+static int rl_mode_parse(const char *e)
 {
-    if (!rl_draws_trace) fprintf(stderr, "hayt_metal: a draw may trace rays: ray structures are built in the list's order from now on\n");
-    rl_draws_trace = 1;
+    if (!e || !*e || !strcmp(e, "0")) return 0;
+    if (!strcmp(e, "2")) return 2;
+    return 1;
 }
 
-// Whether this submission may put structure work beside. `generation`: the queue's (1 until one is replaced).
-static int rl_usable(uint32_t generation)
+static int rl_mode(void)
 {
-    static int family = -1;
-    if (family < 0) family = hayt_family(device) == 1010;
-    if (generation != 1) rl_armed = 0; // the queue before is gone, and its encoders with it
-    if (!family || generation != 1 || rl_draws_trace || atomic_load(&rl_failed)) return 0;
-    if (!rl_fence) rl_fence = [device newFence];
-    return rl_fence != nil;
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("HAYT_MTL4_RT_LANE");
+        mode = rl_mode_parse(e);
+        if (mode) {
+            fprintf(stderr, "hayt_metal: ray tracing structures build beside drawing (HAYT_MTL4_RT_LANE=%s)\n", e);
+        }
+    }
+    return mode;
 }
 
-static void rl_note(u64 *count, const char *what)
+static void rl_reset_for_gen(uint32_t gen)
 {
-    if ((*count)++ % 20000 == 0) fprintf(stderr, "hayt_metal: ray structures beside the drawing: %llu %s\n", (unsigned long long)*count, what);
+    if (!rl_mode()) return;
+    if (rl_fence && rl_gen == gen) return;
+    rl_gen = gen;
+    rl_fence = [device newFence];
+    rl_empty = [device newFence];
+    rl_armed = 0;
+    rl_places = 0;
+    rl_adjacent = 0;
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < RL_FENCES; i++) rl_ring[k][i] = nil;
+    }
 }
-#endif
+
+// Returns the fence an encoder in the main order should update (and subsequent
+// encoders should wait on). In wide mode (2), rotates through `rl_ring[which]`
+// so a later fence update never blocks behind a long-running lane encoder.
+static id<MTLFence> rl_next(id<MTLFence> __strong *fence, int which)
+{
+    if (rl_mode() != 2) return *fence;
+    uint32_t i = rl_at[which]++ % RL_FENCES;
+    if (!rl_ring[which][i]) rl_ring[which][i] = [device newFence];
+    if (rl_ring[which][i]) *fence = rl_ring[which][i];
+    return *fence;
+}
+
+#endif // HAYT_HAVE_MTL4

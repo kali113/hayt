@@ -17,9 +17,9 @@ static int hg_mode(void) { return 2; }
 #endif
 enum { HG_LOOK = 2 };
 enum { HG_ROOM = 512 };
-enum { HG_MAIN, HG_FG, HG_DQ, HG_ROWS };
-static const char *const hg_name[HG_ROWS] = { "main queue", "fg queue", "display queue" };
-enum { HG_WAIT, HG_TELL, HG_HAND, HG_PICTURE, HG_SHOW };
+enum { HG_MAIN, HG_FG, HG_DQ, HG_RS, HG_ROWS };
+static const char *const hg_name[HG_ROWS] = { "main queue", "fg queue", "display queue", "redstone queue" };
+enum { HG_WAIT, HG_TELL, HG_HAND, HG_PICTURE, HG_SHOW, HG_COMMIT_M3 };
 // One step. event, value: what HG_WAIT waits for, what HG_TELL signals; what: the order, the residency set or the drawable;
 // number: ms of presentAfterMinimumDuration (0: present), time: presentAtTime (0: not). may_hold: whether the step waits on the GPU.
 struct hg_step { int kind, may_hold; id queue, what, options; id<MTLSharedEvent> event, tell_event; u64 value, tell_value; double number, time; };
@@ -48,7 +48,7 @@ static int hg_reached(id<MTLSharedEvent> event, u64 value, u64 limit)
 static void hg_do(const struct hg_step *s) API_AVAILABLE(macos(26.0))
 {
     switch (s->kind) {
-        case HG_WAIT: [(id<MTL4CommandQueue>)s->queue waitForEvent:s->event value:s->value]; break;
+        case HG_WAIT: if (s->queue) [(id<MTL4CommandQueue>)s->queue waitForEvent:s->event value:s->value]; break;
         case HG_TELL: [(id<MTL4CommandQueue>)s->queue signalEvent:s->event value:s->value]; break;
         case HG_HAND: {
             const id<MTL4CommandBuffer> one[1] = { s->what };
@@ -65,6 +65,7 @@ static void hg_do(const struct hg_step *s) API_AVAILABLE(macos(26.0))
             else [picture present];
             break;
         }
+        case HG_COMMIT_M3: [(id<MTLCommandBuffer>)s->what commit]; break;
     }
 }
 static int hg_waits(const struct hg_step *s) { return s->kind == HG_WAIT && s->may_hold && s->value && s->event.signaledValue < s->value; }
@@ -185,6 +186,16 @@ static void hg_picture(id queue, id<MTLDrawable> picture) API_AVAILABLE(macos(26
 static void hg_show(id queue, id<MTLDrawable> picture, double least_s, double at_time, id<MTLSharedEvent> tell, u64 tell_value) API_AVAILABLE(macos(26.0))
 {
     if (@available(macOS 26.0, *)) hg_give(hg_row_of(queue), (struct hg_step){ .kind = HG_SHOW, .queue = queue, .what = picture, .number = least_s > 0 ? least_s : 0, .time = at_time, .tell_event = tell, .tell_value = tell_value });
+}
+static void hg_rs_wait(id<MTLSharedEvent> event, u64 value) API_AVAILABLE(macos(26.0))
+{
+    if (@available(macOS 26.0, *))
+        hg_give(HG_RS, (struct hg_step){ .kind = HG_WAIT, .may_hold = 1, .event = event, .value = value });
+}
+static void hg_rs_commit(id<MTLCommandBuffer> cb) API_AVAILABLE(macos(26.0))
+{
+    if (@available(macOS 26.0, *))
+        hg_give(HG_RS, (struct hg_step){ .kind = HG_COMMIT_M3, .what = cb });
 }
 // Waits until the row of queue `q` (when it is the main queue) has nothing left in it, for a queue about to be replaced.
 static void hg_empty(id queue)

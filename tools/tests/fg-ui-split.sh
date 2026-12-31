@@ -38,6 +38,8 @@ enum {
     K_RT_SIZE = 20,
     K_BUILD_BOTTOM = 21,
     K_BUILD_TOP = 22,
+    K_RT_LANE = 52,
+    K_RT_JOIN = 53,
     K_PASS = 24,
     K_DRAW_INDEXED = 25,
     K_DRAIN = 42,

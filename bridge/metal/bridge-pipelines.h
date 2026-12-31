@@ -158,7 +158,7 @@ static NSString *ir_cache_key(u64 payload, u64 len, int mode, int dual)
 // function, deduplicated in the in-memory `ir_cache`.
 static _Atomic u64 direct_air_ok, direct_air_fail, direct_air_us;
 
-enum { IR_CACHE_LEAN_CAP = 64 };
+enum { IR_CACHE_LEAN_CAP = 256 };
 
 static int lean_shader_libraries(void)
 {
@@ -1067,6 +1067,8 @@ enum {
     K_QUERY_END = 48,   // heap_buf, index
     K_QUERY_RESOLVE = 49, // heap_buf, kind, first, count, dst_buf, dst_off
     K_CHARACTER_GRAPH = 51, // character-graph.h
+    K_RT_LANE = 52, // HAYT_MTL4_RT_LANE: word count | (wide << 32) of commands that may run beside what follows
+    K_RT_JOIN = 53, // HAYT_MTL4_RT_LANE: wait for any structure work running beside the stream
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 #include "occlusion-query.h"

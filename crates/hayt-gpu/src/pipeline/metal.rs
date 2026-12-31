@@ -86,6 +86,9 @@ pub(crate) struct MetalPipeline {
     /// ([`conservative_grid`]). The same pipeline without it, for draws that are no triangle lists
     /// or run in a pass without the grid's layers.
     pub(crate) grid_plain: Option<Arc<SharedRender>>,
+    /// `HAYT_METAL_RECT_VERTEX=1`: sibling pipeline whose vertex shader
+    /// completes rectangle lists directly with no geometry/mesh stage.
+    pub(crate) rect_vertex: Option<Handle>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -115,10 +118,6 @@ pub(crate) struct MetalPipeline {
     pub(crate) heap_ray_queries: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
     pub(crate) heap_only_rtas: bool,
-    /// A program of its may be given a ray structure: what it records waits for structures built beside the drawing
-    /// (`bridge/metal/rt-lane.h`).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) traces: bool,
     /// A render pipeline whose programs write memory or views.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) writes: bool,
@@ -217,7 +216,6 @@ impl PullPipeline {
         let samplers = if samplers.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&samplers).unwrap_or(0) };
         let compute = MetalPipeline {
             alias_before: false,
-            traces: true,
             compute: true,
             mesh: false,
             handle: made.handle,
@@ -242,6 +240,7 @@ impl PullPipeline {
             overlay: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
+            rect_vertex: None,
             writes: false,
             pull: None,
             merge: None,
@@ -402,7 +401,6 @@ impl MergeSource {
         FIRST.call_once(|| tracing::info!(hash = %ms.hash, "HAYT_METAL_MERGE_DRAWS: first merged mesh program made"));
         let mesh = MetalPipeline {
             alias_before: false,
-            traces: true,
             compute: false,
             mesh: true,
             handle: made.handle,
@@ -427,6 +425,7 @@ impl MergeSource {
             overlay: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
+            rect_vertex: None,
             writes: false,
             pull: None,
             merge: None,
@@ -832,6 +831,9 @@ impl Drop for MetalPipeline {
             bury_handle(h);
         }
         if let Some(h) = self.overlay.get().copied().flatten() {
+            bury_handle(h);
+        }
+        if let Some(h) = self.rect_vertex {
             bury_handle(h);
         }
     }
@@ -1307,9 +1309,6 @@ impl MetalPipeline {
         let host: Vec<(&hayt_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let layout = super::layout::layout(&host, compute.is_some(), true);
-        // (Asked only where the answer is used: a lean shader's container is read from the disk for it.)
-        let traces = !crate::mac_switches::metal_rt_lane()
-            || stages.iter().zip(&host).any(|((s, _), (h, _))| may_trace(h, s.dxil().as_deref()));
         let stage_samplers = |lay: &Layout, v: Visibility| {
             if prebuild {
                 return 0;
@@ -1368,6 +1367,7 @@ impl MetalPipeline {
                     geometry: None,
                     fused_geom: false,
                     grid_plain: None,
+                    rect_vertex: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -1378,7 +1378,6 @@ impl MetalPipeline {
                     overlay: Default::default(),
                     heap_ray_queries,
                     heap_only_rtas,
-                    traces,
                     writes: false,
                     #[cfg(windows)]
                     pull: None,
@@ -1708,13 +1707,15 @@ impl MetalPipeline {
         };
         let is_fused = fused_geom_hair.is_some();
         let _ = (geometry_bytes, is_fused);
+        let frag_used = if use_glass_frag {
+            glass.as_deref()
+        } else {
+            (containers.len() > 1).then(|| containers[1].as_ref())
+        };
         let (render, shared) = match result {
             Ok((render, shared)) => {
                 if shared {
                     SHARED[kind - 1].fetch_add(1, Ordering::Relaxed);
-                }
-                for (s, _) in &stages {
-                    Shader::release_dxil(s);
                 }
                 (render, shared)
             }
@@ -1724,6 +1725,50 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        // `HAYT_METAL_RECT_VERTEX=1`: sibling plain vertex pipeline for
+        // eligible input-layout-free rectangle lists. Runs before `release_dxil`
+        // and includes `prebuild` so offline prewarm warms the rect-vertex PSO.
+        let mut rect_vertex = None;
+        if has_geometry
+            && matches!(fused_kind, Some(hayt_shader::emit::FusedGeom::Rectangle))
+            && !grid
+            && crate::mac_switches::rect_vertex()
+        {
+            let made: Result<Option<Handle>, String> = (|| {
+                let Some(vs) = stages[0].0.translate_rectangles()? else {
+                    return Ok(None);
+                };
+                let first_host = &stages[0].0.translated().ok_or("it has no first translation")?.host;
+                if !binds_alike(&vs, first_host) {
+                    return Err("it does not bind as the first".into());
+                }
+                let vs_bytes = if crate::mac_switches::air_direct() {
+                    direct_hair(&vs.dxil)
+                        .ok_or_else(|| "missing Direct-AIR HAIR payload".to_owned())?
+                        .to_vec()
+                } else {
+                    with_root_signature(&vs.dxil, &layout.root.for_stage(stages[0].1).serialize())
+                        .map_err(|e| e.to_string())?
+                };
+                Ok(Some(m.render_pipeline(Program::Vertex(&vs_bytes), frag_used, &targets, &inputs)?.handle))
+            })();
+            match made {
+                Ok(Some(h)) => {
+                    tracing::info!(?shaders, why = "made", "HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                    rect_vertex = Some(h);
+                }
+                Ok(None) => {
+                    tracing::info!(?shaders, why = "not a program for it", "HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                }
+                Err(_) if crate::metal::not_cached() => return None,
+                Err(e) => {
+                    tracing::info!(?shaders, why = %e, "HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles");
+                }
+            }
+        }
+        for (s, _) in &stages {
+            Shader::release_dxil(s);
+        }
         // With the bridge's GPU times or frame pipelines: which programs a render pipeline it names holds.
         if names_handles() && !shared {
             tracing::info!(handle = format_args!("{:#x}", render.handle), ?shaders, "metal: render pipeline made");
@@ -1796,15 +1841,10 @@ impl MetalPipeline {
                 _ if is_mesh => Program::Mesh(containers[0].as_ref()),
                 _ => Program::Vertex(containers[0].as_ref()),
             };
-            let frag_used = if use_glass_frag {
-                glass.as_deref()
-            } else {
-                (containers.len() > 1).then(|| containers[1].as_ref())
-            };
             Some(render_log(&crate::metal::render_key(first, frag_used, &targets, &inputs), shared))
         };
         #[cfg(not(feature = "diagnostics"))]
-        let _ = use_glass_frag;
+        let _ = (use_glass_frag, frag_used);
         Some(count_made(kind, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -1822,6 +1862,7 @@ impl MetalPipeline {
             geometry: has_geometry.then_some(threads),
             fused_geom: has_geometry && fused_geom_hair.is_some(),
             grid_plain,
+            rect_vertex,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -1832,7 +1873,6 @@ impl MetalPipeline {
             overlay: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
-            traces,
             writes,
             #[cfg(windows)]
             pull,
@@ -1840,16 +1880,6 @@ impl MetalPipeline {
             merge,
         }))
     }
-}
-
-/// Whether a stage may be given a ray structure: its container `dxil` asks for ray queries, or `host` binds one of the
-/// structure views' slots (a replacement's `t248` to `t251`, and the positions' views beside them). The container is
-/// [`Shader::dxil`]'s, not `host`'s, which is empty once a lean shader has set it aside (`HAYT_LEAN_SHADERS`, on at
-/// 16 GB). A container that cannot be read counts as one that asks: a ray that does not wait would read a structure
-/// that is still being built.
-fn may_trace(host: &hayt_shader::emit::HostShader, dxil: Option<&[u8]>) -> bool {
-    dxil.and_then(hayt_shader::emit::asks_ray_queries).unwrap_or(true)
-        || host.root_srvs.iter().chain(&host.root_uavs).any(|&slot| crate::shader_replace::is_rtas_slot(slot))
 }
 
 /// The meshlet cull and the program that packs the instances after it. Both reach the instance counts through a view of
@@ -1862,6 +1892,19 @@ const ALIAS_BEFORE: [&str; 2] = ["4fb416369fc50b6e", "c1488f485ad606fb"];
 
 fn reads_counts_elsewhere(hash: &str) -> bool {
     ALIAS_BEFORE.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
+/// Returns true when two translations of the same shader bind identical host inputs.
+fn binds_alike(a: &hayt_shader::emit::HostShader, b: &hayt_shader::emit::HostShader) -> bool {
+    a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_srv_bytes == b.root_srv_bytes
+        && (a.memory, a.memory_writes, a.view_addresses, a.heap, a.heap_writes, a.view_marks)
+            == (b.memory, b.memory_writes, b.view_addresses, b.heap, b.heap_writes, b.view_marks)
 }
 
 /// Parses a comma-separated list of compute shader hashes for

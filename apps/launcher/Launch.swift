@@ -39,9 +39,11 @@ struct Option: Identifiable {
         case "HAYT_KEYS": "On (default)"
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
+        case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES": "Off (default)"
-        case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE": "Off (default)"
+        case "HAYT_METAL_RECT_VERTEX": "Off (default)"
+        case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
         }
     }
@@ -164,12 +166,12 @@ let curatedPresets: [IntentPreset] = [
 ]
 
 let runProfile = Option("PROFILE", "Profile",
-    "default:Default (Auto for this Mac)|16gb-safe:16 GB Safe|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-1440p-pro-rt:Series X 1440p Pro RT|seriesx-4k-rt:Series X 4K RT|seriesx-4k-pro-rt:Series X 4K Pro RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
+    "default:Default (Auto for this Mac)|16gb-safe:16 GB Safe|max-fps-720p:Max FPS 720p (No RT)|max-fps-1080p:Max FPS 1080p (No RT)|performance-1080p-rt:Performance 1080p RT|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-1440p-pro-rt:Series X 1440p Pro RT|seriesx-4k-rt:Series X 4K RT|seriesx-4k-pro-rt:Series X 4K Pro RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
     "Declarative profile from profiles/*.toml. Default chooses console, resolution, and lighting for your Mac automatically; hardware policy applies to every profile.")
 let coreGraphics = [
-    Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", controlStyle: .segmented),
+    Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", badges: [.retranslatesShaders], controlStyle: .segmented),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
-    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
+    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)", badges: [.retranslatesShaders])
 ]
 let quick = [
     Option("SKIP_MOVIES", "Skip movies", "intro:Intro movies|all:All movies",
@@ -251,13 +253,20 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
+    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|3:3× (120 Hz)|4:4× (120 Hz)",
+           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; 3× and 4× are built for 120 Hz displays."),
+    Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
+           "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
+    Option("FPS_CAP", "Frame-rate limit", "30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
+           "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Hayt coordinates frame generation automatically.",
+           detail: "Below 60 FPS, Hayt pauses frame generation and renders natively at your chosen cap for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display.", controlStyle: .segmented),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Renders HDR10 highlights on displays with HDR (EDR) headroom.",
            detail: "Off by default. On an HDR-capable display such as a MacBook Pro XDR screen or HDR external monitor, highlights extend brighter than SDR white. Stays SDR on non-HDR screens. Frame generation + HDR is still experimental; turn HDR off if the picture freezes at startup."),
     Option("PREWARM", "Shader cache", "1:Rescan before launch|full:All pipelines before launch|recent:Recent pipelines before launch|0:Off (compile in-game)",
-           "Automatic prepares shaders offline before launch and skips in milliseconds once warm.",
-           detail: "• Automatic (default): translates shaders and Metal IR offline before play, then skips immediately on future launches.\n• Rescan before launch: forces a fresh shader-pack scan before launching.\n• All pipelines before launch: prebuilds the full Metal pipeline archive upfront to eliminate first-visit pipeline hitches (takes longer once).\n• Recent pipelines before launch: rebuilds only pipelines seen in recent sessions after a shader or driver update.\n• Off (compile in-game): skips offline prep and compiles shaders during gameplay (causes heavy hitching; not recommended).")
+           "Automatic prepares base shaders offline before launch and skips in milliseconds once warm.",
+           detail: "• Automatic (default): prepares base shaders and Metal IR offline before play, then skips immediately on future launches; scene-specific effects still cache once on first sight in game.\n• Rescan before launch: forces a fresh base shader-pack scan before launching.\n• All pipelines before launch: prebuilds more of the Metal pipeline archive upfront to reduce first-visit hitches (takes longer once; some scene-specific effects still cache once in game).\n• Recent pipelines before launch: rebuilds only pipelines seen in recent sessions after a shader or driver update.\n• Off (compile in-game): skips offline prep and compiles shaders during gameplay (causes heavy hitching; not recommended).")
 ]
 let overlayOptions = [
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress", "1:On|0:Off", "Shows live FPS, frame time, and pipeline compile progress in the corner."),
@@ -387,7 +396,19 @@ let advancedExperimental = [
            controlStyle: .segmented),
     Option("METAL_TILE_SURVEY", "Render-pass tile survey (diagnostic)", "1:On|0:Off",
            "Off by default (diagnostic only). Logs per-pass tile-kind telemetry to the session log for profiling; leave Off during normal play.",
-           badges: [.diagnostic])
+           badges: [.diagnostic]),
+    Option("METAL_RECT_VERTEX", "Rectangles without mesh emulation (M1/M2 test)", "1:On|0:Off",
+           "Off by default (experimental, M1/M2 Apple 7–8). Completes rectangle lists in a plain vertex shader instead of mesh emulation.",
+           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On triggers a one-time shader pre-warm and records pipeline counts in your session report. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
+           badges: [.experimental, .retranslatesShaders]),
+    Option("METAL_BOUNDS", "Compute buffer bounds checks (M1/M2 test)", "nobounds_compute:Graphics only (M1/M2 test)|1:All stages|0:Off",
+           "Automatic by default: All stages on M1/M2 (Apple 7–8), Off on M3/M4/M5 (Apple 9–10). Graphics only keeps bounds checks on graphics stages and selective shaders while omitting them on regular compute shaders with the null-buffer guard.",
+           detail: "Designed for M1/M2 Macs to test lowering compute GPU cost while keeping graphics bounds checks and the 1 MiB null-buffer guard active. Changing this triggers a one-time shader pre-warm.",
+           badges: [.experimental, .retranslatesShaders]),
+    Option("NOFENCE", "Volumetric-light read-only UAV loads (experimental)", "1:On|0:Off",
+           "Off by default (experimental). Re-annotates pre-write heap UAV texture loads in volumetric-light compute passes as read-only views to avoid AGX texture fences and register spilling.",
+           detail: "Targets 32 volumetric-light gather compute shaders. Turning it On triggers a one-time shader pre-warm.",
+           badges: [.experimental, .retranslatesShaders])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
@@ -641,6 +662,18 @@ extension Settings {
     }
 }
 
+/// Temporary non-mutating launch flags for troubleshooting test runs (Safe Mode,
+/// surgical single-flag tests, local visual snaps, or confirmed cache-bypass runs).
+struct TroubleshootLaunchOptions: Equatable {
+    var safeMode: String? = nil          // "fast" (--safe) or "full" (--safe-full --yes)
+    var resetCacheConfirmed: Bool = false // --reset-cache --yes (caller must confirm first)
+    var noWorkarounds: Bool = false       // --no-workarounds
+    var armSnap: Bool = false             // --snap
+    var profileOverride: String? = nil    // optional temporary --profile override
+    var runtimeOverride: String? = nil    // optional temporary --runtime override
+    var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
+}
+
 struct Settings: Codable {
     var exe = ""
     var folder = ""
@@ -704,7 +737,7 @@ struct Settings: Codable {
     }
 
     static func validCustomKey(_ name: String) -> Bool {
-        name.hasPrefix("HAYT_") && name.utf8.count > 7 && name.utf8.dropFirst(7).allSatisfy {
+        name.hasPrefix("HAYT_") && name.utf8.count > 5 && name.utf8.dropFirst(5).allSatisfy {
             (65...90).contains($0) || (48...57).contains($0) || $0 == 95
         }
     }
@@ -838,6 +871,51 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
     } ?? false
 
+    var isRectVertexEnabled: Bool {
+        let raw = (values["HAYT_METAL_RECT_VERTEX"] ?? extra["HAYT_METAL_RECT_VERTEX"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setRectVertexTestEnabled(_ enabled: Bool) {
+        values["HAYT_METAL_RECT_VERTEX"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
+    }
+
+    var isNoBoundsComputeEnabled: Bool {
+        let raw = (values["HAYT_METAL_BOUNDS"] ?? extra["HAYT_METAL_BOUNDS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "nobounds_compute" || raw == "graphics"
+    }
+
+    mutating func setNoBoundsComputeTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_METAL_BOUNDS"] = "nobounds_compute"
+            extra.removeValue(forKey: "HAYT_METAL_BOUNDS")
+        } else {
+            if let v = values["HAYT_METAL_BOUNDS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               v == "nobounds_compute" || v == "graphics" {
+                values.removeValue(forKey: "HAYT_METAL_BOUNDS")
+            }
+            if let v = extra["HAYT_METAL_BOUNDS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               v == "nobounds_compute" || v == "graphics" {
+                extra.removeValue(forKey: "HAYT_METAL_BOUNDS")
+            }
+        }
+    }
+
+    var isNoFenceEnabled: Bool {
+        let raw = (values["HAYT_NOFENCE"] ?? extra["HAYT_NOFENCE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !raw.isEmpty && raw != "0"
+    }
+
+    mutating func setNoFenceTestEnabled(_ enabled: Bool) {
+        values["HAYT_NOFENCE"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_NOFENCE")
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -895,10 +973,25 @@ struct Settings: Codable {
             || (values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip)
     }
 
+    var fpsCapValue: Int? {
+        guard let raw = values["HAYT_FPS_CAP"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let v = Int(raw), (10...240).contains(v) else { return nil }
+        return v
+    }
+
+    var fgPausedByFpsCap: Bool {
+        guard let cap = fpsCapValue else { return false }
+        return cap < 60
+    }
+
     func activeOptions(redstoneInstalled: Bool) -> [Option] {
         var opts = active
-        if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
+        if fgPausedByFpsCap {
+            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+        } else if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
+        } else {
+            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         }
         return opts
     }
@@ -918,10 +1011,24 @@ struct Settings: Codable {
         if !Self.arm64Supported { options.removeAll { $0.id == wineRuntime.id } }
         if !Self.frameGeneration
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
-            options.removeAll { $0.id.hasPrefix("HAYT_METALFX_FG") }
+            options.removeAll {
+                $0.id.hasPrefix("HAYT_METALFX_FG")
+                    || $0.id == "HAYT_FG_MULTIPLIER"
+                    || $0.id == "HAYT_REDSTONE_NEURAL"
+            }
+        }
+        if fgPausedByFpsCap {
+            options.removeAll {
+                $0.id == "HAYT_METALFX_FG_CLEAN"
+                    || $0.id == "HAYT_FG_MULTIPLIER"
+                    || $0.id == "HAYT_REDSTONE_NEURAL"
+            }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "redstone" {
             options.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
+        }
+        if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "1" {
+            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         }
         return options
     }
@@ -1004,6 +1111,17 @@ struct Settings: Codable {
            (result["HAYT_SHADER_REPLACE_DIR"] ?? "").isEmpty {
             result["HAYT_RAYS"] = "1"
             result.removeValue(forKey: "HAYT_RAYS_PLUS")
+        }
+        if isRectVertexEnabled {
+            result["HAYT_METAL_RECT_VERTEX"] = "1"
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
+        }
+        if isNoBoundsComputeEnabled && result["HAYT_METAL_NULL_GUARD"] == nil {
+            result["HAYT_METAL_NULL_GUARD"] = "1"
+        }
+        if !isNoFenceEnabled {
+            result.removeValue(forKey: "HAYT_NOFENCE")
         }
         return result
     }
@@ -1140,7 +1258,42 @@ struct Settings: Codable {
         return p
     }
 
-    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) -> Process {
+    /// Build `hayt` CLI arguments for a temporary troubleshooting test launch without
+    /// modifying the user's saved launcher settings.
+    func troubleshootCLIArguments(for options: TroubleshootLaunchOptions) -> [String] {
+        let profile = (options.profileOverride?.isEmpty == false) ? options.profileOverride! : selectedProfile
+        var args = ["run", "--profile", profile]
+        if let runtime = options.runtimeOverride, !runtime.isEmpty {
+            args += ["--runtime", runtime]
+        }
+        if options.safeMode == "fast" {
+            args.append("--safe")
+        } else if options.safeMode == "full" {
+            args += ["--safe-full", "--yes"]
+        }
+        if options.resetCacheConfirmed {
+            args += ["--reset-cache", "--yes"]
+        }
+        if options.noWorkarounds {
+            args.append("--no-workarounds")
+        }
+        if options.armSnap {
+            args.append("--snap")
+        }
+        for (k, v) in options.extraOverrides.sorted(by: { $0.key < $1.key }) where !k.isEmpty {
+            args += ["--set", "\(k)=\(v)"]
+        }
+        args.append(exe)
+        return args
+    }
+
+    func process(
+        root: URL,
+        prepareRecent: Bool = false,
+        prewarmMode: String? = nil,
+        benchmarkMode: Bool = false,
+        troubleshoot: TroubleshootLaunchOptions? = nil
+    ) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -1148,6 +1301,8 @@ struct Settings: Codable {
             p.arguments = ["prewarm", "--profile", selectedProfile, "--mode", mode, exe]
         } else if prepareRecent {
             p.arguments = ["prewarm", "--profile", selectedProfile, "--mode", "recent", exe]
+        } else if let ts = troubleshoot {
+            p.arguments = troubleshootCLIArguments(for: ts)
         } else {
             p.arguments = Array(arguments.dropFirst())
         }
@@ -1157,10 +1312,34 @@ struct Settings: Codable {
         var launch = base.merging(launchEnv) { _, new in new }
         if benchmarkMode && prewarmMode == nil && !prepareRecent {
             launch["HAYT_METALFX_FG"] = "0"
+            launch["HAYT_FPS_CAP"] = "0"
             launch["HAYT_METAL_STATS"] = "1"
             launch["HAYT_METAL_HITCH_MS"] = "100"
+            let curRate = (launch["HAYT_FRAME_RATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if curRate.isEmpty || curRate == "0" {
+                launch["HAYT_FRAME_RATE"] = "120"
+            }
         }
-        launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
+        if let ts = troubleshoot, prewarmMode == nil && !prepareRecent {
+            if let prof = ts.profileOverride, !prof.isEmpty {
+                for key in Self.presetControlledKeys {
+                    launch.removeValue(forKey: key)
+                }
+                for key in ["HAYT_RAYS", "RAYS", "HAYT_CONSOLE", "HAYT_OUTPUT", "HAYT_PRO", "HAYT_FULL_REFLECTIONS"] {
+                    launch.removeValue(forKey: key)
+                }
+            }
+            for (k, v) in ts.extraOverrides where !k.isEmpty {
+                launch[k] = v
+            }
+            if let runtime = ts.runtimeOverride, !runtime.isEmpty {
+                launch["HAYT_ARM64_TRANSLATOR"] = runtime
+            } else {
+                launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
+            }
+        } else {
+            launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
+        }
         launch["HAYT_REPO_ROOT"] = root.path
         p.environment = launch
         return p
@@ -2102,6 +2281,11 @@ struct MemoryHeadroomWarning: Equatable, Sendable {
     }
 }
 
+struct CustomPresetSnapshot: Equatable {
+    let profile: String?
+    let overrides: [String: String]
+}
+
 extension Settings {
     static let presetControlledKeys: Set<String> = [
         "HAYT_CONSOLE", "HAYT_OUTPUT", "RAYS", "HAYT_UPSCALER_MODE",
@@ -2123,6 +2307,24 @@ extension Settings {
             return selectedProfile
         }
         return "custom"
+    }
+
+    /// Captures the active custom base profile and preset-controlled overrides so leaving Custom is non-destructive.
+    func captureCustomSnapshot() -> CustomPresetSnapshot? {
+        guard activePresetID == "custom" else { return nil }
+        let overrides = values.filter { Self.presetControlledKeys.contains($0.key) }
+        return CustomPresetSnapshot(profile: values[runProfile.id], overrides: overrides)
+    }
+
+    /// Restores a previously captured Custom preset while keeping non-preset choices (paths, controls, FPS cap, runtime).
+    mutating func restoreCustomSnapshot(_ snapshot: CustomPresetSnapshot) {
+        values[runProfile.id] = snapshot.profile
+        for key in Self.presetControlledKeys {
+            values.removeValue(forKey: key)
+        }
+        for (key, value) in snapshot.overrides {
+            values[key] = value
+        }
     }
 
     /// Selects a declarative profile and clears graphics/preset overrides while preserving paths, controls, and runtime.
@@ -2162,7 +2364,7 @@ extension Settings {
             }
         }
         add([runProfile], .play, "Quality preset")
-        add(quick, .play, "Launch preferences")
+        add(quick, .play, "Quality preset")
         add(coreGraphics, .graphics, "Core graphics")
         add(display, .graphics, "Display & upscaling")
         add(overlayOptions, .graphics, "Overlay & HUD")
@@ -2224,10 +2426,18 @@ extension Settings {
         } else {
             upText = "MetalFX"
         }
-        let rawFg = values["HAYT_METALFX_FG"] ?? effective?.env["HAYT_METALFX_FG"] ?? "0"
+        let rawFg = fgPausedByFpsCap
+            ? (effective?.env["HAYT_METALFX_FG"] ?? "0")
+            : (values["HAYT_METALFX_FG"] ?? effective?.env["HAYT_METALFX_FG"] ?? "0")
         let fgText: String
-        if rawFg == "redstone" || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
-            fgText = "Redstone FG"
+        if fgPausedByFpsCap && (rawFg == "0" || rawFg.isEmpty) {
+            fgText = "FG Off"
+        } else if rawFg == "redstone"
+            || (values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
+            || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
+            let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
+            let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
+            fgText = aneOn ? "Redstone FG · ANE" : "Redstone FG"
         } else if rawFg == "1" {
             fgText = "FG On"
         } else {
@@ -2238,7 +2448,12 @@ extension Settings {
         if rtRaw.contains("crossarch") { rtShort = "CrossArch" }
         else if rtRaw.contains("fex") { rtShort = "FEX" }
         else { rtShort = "Mast" }
-        return [presetLabel, outText, rayText, upText, fgText, rtShort].joined(separator: " · ")
+        var parts = [presetLabel, outText, rayText, upText, fgText]
+        if let cap = fpsCapValue {
+            parts.append("\(cap) FPS cap")
+        }
+        parts.append(rtShort)
+        return parts.joined(separator: " · ")
     }
 }
 

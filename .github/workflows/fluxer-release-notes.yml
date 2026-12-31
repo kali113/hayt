@@ -1,0 +1,169 @@
+name: Fluxer release notes
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Post release notes to Fluxer
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post full release notes and milestone announcement
+        env:
+          RELEASES_WEBHOOK: ${{ secrets.FLUXER_RELEASES_WEBHOOK }}
+          ANNOUNCEMENTS_WEBHOOK: ${{ secrets.FLUXER_ANNOUNCEMENTS_WEBHOOK }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          RADICLE_URL = "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P"
+          SPICE_GOLD = 15246922  # 0xE8A64A
+
+          dry_run = os.environ.get("DRY_RUN") == "1"
+          event_path = os.environ["GITHUB_EVENT_PATH"]
+          releases_hook = os.environ.get("RELEASES_WEBHOOK", "").strip().removesuffix("/github")
+          announcements_hook = os.environ.get("ANNOUNCEMENTS_WEBHOOK", "").strip().removesuffix("/github")
+          repo = os.environ.get("REPO", "").strip()
+
+          with open(event_path, "r", encoding="utf-8") as f:
+              event = json.load(f)
+
+          release = event.get("release") or {}
+          if release.get("draft"):
+              print("Draft release; skipping.")
+              sys.exit(0)
+
+          tag = (release.get("tag_name") or "").strip()
+          name = (release.get("name") or f"Hayt {tag}").strip()
+          html_url = (release.get("html_url") or "").strip()
+          body = (release.get("body") or "").strip()
+          published_at = release.get("published_at")
+          prerelease = bool(release.get("prerelease"))
+          assets = release.get("assets") or []
+
+          # `gh release create` can emit `published` before assets finish attaching; poll briefly if empty.
+          if not assets and repo and tag and not dry_run:
+              api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+              for attempt in range(3):
+                  time.sleep(10)
+                  try:
+                      req = urllib.request.Request(api_url, headers={"User-Agent": "hayt-fluxer-release-notes/1.0"})
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          refreshed = json.loads(resp.read().decode("utf-8"))
+                      if refreshed.get("assets"):
+                          assets = refreshed["assets"]
+                          break
+                  except Exception as exc:
+                      print(f"Asset refresh attempt {attempt + 1} failed: {exc}", file=sys.stderr)
+
+          def truncate_clean(text: str, limit: int, suffix: str) -> str:
+              if len(text) <= limit:
+                  return text
+              budget = max(0, limit - len(suffix))
+              cut = text[:budget]
+              nl = cut.rfind("\n")
+              if nl > budget // 2:
+                  cut = cut[:nl]
+              return cut.rstrip() + suffix
+
+          def build_releases_payload() -> dict:
+              desc = body or "See the GitHub release page for full details."
+              desc = truncate_clean(
+                  desc,
+                  3600,
+                  f"\n\n… [Read full release notes on GitHub]({html_url})" if html_url else "\n\n…",
+              )
+              fields = []
+              zip_asset = next((a for a in assets if (a.get("name") or "").endswith(".zip")), None)
+              if zip_asset and zip_asset.get("browser_download_url"):
+                  size_bytes = zip_asset.get("size") or 0
+                  size_mib = size_bytes / (1024 * 1024)
+                  dl_lines = [f"[{zip_asset['name']}]({zip_asset['browser_download_url']}) ({size_mib:.1f} MiB)"]
+                  digest = (zip_asset.get("digest") or "").strip()
+                  if digest.startswith("sha256:"):
+                      dl_lines.append(f"`{digest[:19]}…`")
+                  fields.append({"name": "Download", "value": "\n".join(dl_lines), "inline": False})
+              link_parts = []
+              if html_url:
+                  link_parts.append(f"[GitHub Release]({html_url})")
+              link_parts.append(f"[Radicle Mirror]({RADICLE_URL})")
+              fields.append({"name": "Links", "value": " · ".join(link_parts), "inline": False})
+
+              embed = {
+                  "title": name[:256],
+                  "description": desc,
+                  "color": SPICE_GOLD,
+                  "fields": fields,
+              }
+              if html_url:
+                  embed["url"] = html_url
+              if published_at:
+                  embed["timestamp"] = published_at
+              return {"username": "Hayt Releases", "embeds": [embed]}
+
+          def build_announcement_payload() -> dict:
+              footer = (
+                  f"\n\nSee **#releases** or [GitHub Releases]({html_url}) for full notes, checksums, "
+                  "and the Apple Silicon ZIP. Existing `Hayt.app` installs can update via **Check for Updates…**."
+              )
+              if body:
+                  excerpt = truncate_clean(body, 1200, "\n…")
+                  desc = excerpt + footer
+              else:
+                  desc = f"Hayt **{tag}** is now available for Apple Silicon." + footer
+              embed = {
+                  "title": (f"Hayt {tag} Released" if not name else name)[:256],
+                  "description": desc,
+                  "color": SPICE_GOLD,
+              }
+              if html_url:
+                  embed["url"] = html_url
+              if published_at:
+                  embed["timestamp"] = published_at
+              return {"username": "Hayt Announcements", "embeds": [embed]}
+
+          def post(label: str, hook: str, payload: dict) -> None:
+              if dry_run:
+                  print(f"DRY_RUN:{label}:{json.dumps(payload)}")
+                  return
+              if not hook:
+                  print(f"Webhook secret not configured for {label}; skipping.")
+                  return
+              req = urllib.request.Request(
+                  hook,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": "hayt-fluxer-release-notes/1.0",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      print(f"Posted {label} -> HTTP {resp.status}")
+                      if resp.status < 200 or resp.status >= 300:
+                          sys.exit(1)
+              except urllib.error.HTTPError as err:
+                  err_text = err.read().decode("utf-8", errors="replace")
+                  print(f"Failed posting {label}: HTTP {err.code} {err_text}", file=sys.stderr)
+                  sys.exit(1)
+
+          post("releases", releases_hook, build_releases_payload())
+
+          is_milestone = (not prerelease) and bool(re.fullmatch(r"v\d+\.\d+\.0", tag))
+          if is_milestone:
+              post("announcements", announcements_hook, build_announcement_payload())
+          else:
+              print(f"Tag {tag!r} (prerelease={prerelease}) is not a vX.Y.0 milestone; skipping #announcements.")
+          PY

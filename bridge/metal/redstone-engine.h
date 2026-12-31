@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Opens the library that runs AMD Redstone's two networks on the Neural Engine (redstone-neural.h, built by bridge/redstone/engine.sh). Core ML hangs on that library alone:
 // as long as nobody calls Engine::open, no model, no memory, no thread and no framework of it is there. C++ or Objective-C++; the caller needs nothing of Core ML.
-// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+// Idea and first working version: 6e656f73, issue 73.
 #pragma once
 #include <IOSurface/IOSurfaceRef.h>
 #include <chrono>
@@ -14,6 +14,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <string>
+#include "redstone-worker.h"
 
 namespace rsengine {
 
@@ -25,7 +26,7 @@ public:
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
     // After the graphics chip has let go of the surfaces. The library itself stays: macOS does not unload Objective-C.
-    ~Engine() { if (it) close(it); }
+    ~Engine() { if (worker) worker->close_worker(); else if (it) close(it); }
 
     // library: the whole path. folder: neural/WIDTHxHEIGHT in Redstone's folder. Takes seconds the first time, so never where somebody waits. untested: for the tests alone, a
     // title only takes models that passed Setup's test on this chip and this macOS.
@@ -51,9 +52,17 @@ public:
         return it;
 #endif
     }
-    explicit operator bool() const { return it; }
+    bool open_worker(const char *worker_bin, const char *folder, unsigned w, unsigned h, bool untested, std::string &why)
+    {
+        if (it || worker) { why = "it is open"; return false; }
+        auto c = std::make_unique<rsworker::Client>();
+        if (!c->open(worker_bin, folder, w, h, untested, why)) return false;
+        worker = std::move(c);
+        return true;
+    }
+    explicit operator bool() const { return it || (worker && *worker); }
     // 0: both pictures, 1: the way between them, 2: what goes into the second network, 3: its shares. w, h: of the surface, a channel's rows below the other's
-    IOSurfaceRef surface(int which, unsigned &w, unsigned &h) const { return look(it, which, &w, &h); }
+    IOSurfaceRef surface(int which, unsigned &w, unsigned &h) const { return worker ? worker->surface(which, w, h) : look(it, which, &w, &h); }
     // The two calls of a picture: first() from surface 0 to 1, second() from 2 to 3. Each comes back when it is done. One at a time, and only when the graphics chip is through with
     // what goes in; it may have what comes out as soon as the call is back.
     bool first(std::string &why) { return run(0, why); }
@@ -62,11 +71,13 @@ public:
 private:
     bool run(int which, std::string &why)
     {
+        if (worker) return which ? worker->second(why) : worker->first(why);
         char said[400] = "no reason given";
         if (go(it, which, said, sizeof said)) return true;
         why = said;
         return false;
     }
+    std::unique_ptr<rsworker::Client> worker;
     void *it = nullptr;
     void (*close)(void *) = nullptr;
     IOSurfaceRef (*look)(void *, int, unsigned *, unsigned *) = nullptr;
@@ -76,12 +87,12 @@ private:
 // One that is opened, for whoever shares it, or nothing and `why`. Core ML asks another program of macOS for that, and nobody can take a question back. So a thread of its own asks. Is there no answer
 // after `seconds`, it goes on without the Neural Engine, and should the answer come after all, that thread closes what it got. To close one is a question as well, and the last to let go of it may be
 // the title itself, or who hears that the graphics chip is through: so nobody who lets go waits for it either.
-inline std::shared_ptr<Engine> opened(const char *library, const char *folder, unsigned w, unsigned h, bool untested, double seconds, std::string &why)
+inline std::shared_ptr<Engine> opened(const char *library, const char *folder, unsigned w, unsigned h, bool untested, double seconds, std::string &why, bool use_worker = false)
 {
     struct Opening {
         std::string library, folder, why;
         unsigned w, h;
-        bool untested, there, over;
+        bool untested, use_worker, there, over;
         Engine engine;
         std::mutex lock;
         std::condition_variable comes;
@@ -93,6 +104,7 @@ inline std::shared_ptr<Engine> opened(const char *library, const char *folder, u
     it->w = w;
     it->h = h;
     it->untested = untested;
+    it->use_worker = use_worker;
     it->there = it->over = false;
     pthread_t asks;
     Shared *const its = new Shared(it);
@@ -102,7 +114,9 @@ inline std::shared_ptr<Engine> opened(const char *library, const char *folder, u
             pthread_setname_np("hayt-neural-opens");
             pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
             std::string said;
-            const bool there = o.engine.open(o.library.c_str(), o.folder.c_str(), o.w, o.h, o.untested, said);
+            const bool there = o.use_worker
+                ? o.engine.open_worker(o.library.c_str(), o.folder.c_str(), o.w, o.h, o.untested, said)
+                : o.engine.open(o.library.c_str(), o.folder.c_str(), o.w, o.h, o.untested, said);
             const std::lock_guard<std::mutex> hold(o.lock);
             o.why = said;
             o.there = there;

@@ -895,7 +895,7 @@ pub fn run(
         }
     }
     if hayt_hle::movies::wanted() {
-        bink_movies(&image)?;
+        bink_movies(&image, &dlls)?;
     }
     if !custom_render_scale {
         crate::hooks::render_mode(image.base(), image.info().size_of_image as usize);
@@ -917,6 +917,7 @@ pub fn run(
     crate::hooks::first_person(image.base());
     crate::hooks::aim_vignette(image.base());
     crate::hooks::title_settings(image.base());
+    crate::probe_spacing::install(image.base(), image.info().size_of_image as usize);
     let grow_pro_heap = hayt_game::gi_ultra::needs_pro_rt_heap(
         hayt_gpu::pro_look::on(),
         matches!(console, Console::SeriesX),
@@ -989,7 +990,6 @@ pub fn run(
     // Always-on repairs of three faults of the title's in the picture.
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::picture_fixes::install(image.base(), image.info().size_of_image as usize) };
-    crate::probe_spacing::install(image.base(), image.info().size_of_image as usize);
     // Always-on far-shadow cull for this A/B branch (factor 48.0).
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::far_shadows::install(image.base(), image.info().size_of_image as usize) };
@@ -1427,7 +1427,10 @@ fn bvh_builder(image: &hayt_loader::LoadedImage) -> Result<()> {
 /// `HAYT_SKIP_MOVIES` is active, covering archive-streamed movies that bypass
 /// loose `.bk2`/`.bik` file opens.
 #[cfg(windows)]
-fn bink_movies(image: &hayt_loader::LoadedImage) -> Result<()> {
+fn bink_movies(
+    image: &hayt_loader::LoadedImage,
+    dlls: &[(String, hayt_loader::LoadedImage)],
+) -> Result<()> {
     use hayt_hle::movies;
     const DLL: &str = "bink2scarlett";
     let open_with_options = image
@@ -1446,7 +1449,13 @@ fn bink_movies(image: &hayt_loader::LoadedImage) -> Result<()> {
         );
         return Ok(());
     }
+    let bink_dll = dlls
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().contains(DLL))
+        .map(|(_, dll)| dll);
     let (mut close, mut wait, mut next_frame, mut goto, mut set_volume) = (0, 0, 0, 0, 0);
+    let mut goto_source = "none";
+    let mut set_volume_source = "none";
     if movies::fast_finish() {
         close = image
             .hook_import_exact(DLL, "BinkClose", movies::bink_close as *const () as usize)?
@@ -1461,12 +1470,20 @@ fn bink_movies(image: &hayt_loader::LoadedImage) -> Result<()> {
                 movies::bink_next_frame as *const () as usize,
             )?
             .unwrap_or(0);
-        goto = image
-            .bound_import_exact(DLL, "BinkGoto")
-            .map_or(0, |(_, addr)| addr);
-        set_volume = image
-            .bound_import_exact(DLL, "BinkSetVolume")
-            .map_or(0, |(_, addr)| addr);
+        if let Some((_, addr)) = image.bound_import_exact(DLL, "BinkGoto") {
+            goto = addr;
+            goto_source = "iat";
+        } else if let Some(addr) = bink_dll.and_then(|d| d.export("BinkGoto")) {
+            goto = addr;
+            goto_source = "export";
+        }
+        if let Some((_, addr)) = image.bound_import_exact(DLL, "BinkSetVolume") {
+            set_volume = addr;
+            set_volume_source = "iat";
+        } else if let Some(addr) = bink_dll.and_then(|d| d.export("BinkSetVolume")) {
+            set_volume = addr;
+            set_volume_source = "export";
+        }
     }
     movies::set_bink_originals(movies::BinkOriginals {
         open_with_options,
@@ -1477,9 +1494,20 @@ fn bink_movies(image: &hayt_loader::LoadedImage) -> Result<()> {
         goto,
         set_volume,
     });
+    tracing::info!(
+        open_with_options = open_with_options != 0,
+        open = open != 0,
+        close = close != 0,
+        wait = wait != 0,
+        next_frame = next_frame != 0,
+        goto_source,
+        set_volume_source,
+        "movies: Bink2Scarlett.dll hooks resolved"
+    );
     println!(
-        "movies         Bink2Scarlett.dll hooked (HAYT_SKIP_MOVIES={})",
-        movies::raw_value()
+        "movies         Bink2Scarlett.dll hooked (HAYT_SKIP_MOVIES={}, fast_finish={}, goto={goto_source})",
+        movies::raw_value(),
+        movies::fast_finish()
     );
     Ok(())
 }

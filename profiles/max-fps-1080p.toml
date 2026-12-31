@@ -1,0 +1,13 @@
+name = "max-fps-1080p"
+description = "Maximum frame rate Series S 1080p profile with stand-in lighting (No RT) and reduced world density"
+
+[intent]
+console = "series-s"
+output = "1920x1080"
+upscaler = "metalfx"
+upscaler_mode = "50%"
+frame_generation = true
+lighting = "0"
+crowd_density = "0.3"
+traffic_density = "0.3"
+draw_scale = "0.5"

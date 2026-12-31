@@ -9,6 +9,21 @@
 use super::{Handle, LowerCtx, MappedVal};
 use crate::emit::air::bitcode::{BinOp, CastOp, Op as AirOp, Term as AirTerm, V as AirV};
 use crate::emit::bitcode::V as DxV;
+use crate::emit::queries::WHOLE_WALK;
+
+/// The fields of a kept intersector result, in the slots' order.
+pub(super) const HIT_SLOTS: usize = 8;
+const HIT_TYPE: usize = 0;
+const HIT_DISTANCE: usize = 1;
+const HIT_PRIMITIVE: usize = 2;
+const HIT_GEOMETRY: usize = 3;
+const HIT_INSTANCE: usize = 4;
+const HIT_USER_INSTANCE: usize = 5;
+const HIT_BARYCENTRIC: usize = 6;
+const HIT_FRONT: usize = 7;
+/// Where each slot's field is in `air.intersect`'s returned struct (field 4
+/// is the primitive's data pointer).
+const HIT_FIELD: [u32; HIT_SLOTS] = [0, 1, 2, 3, 5, 6, 7, 8];
 
 impl<'a> LowerCtx<'a> {
     /// Resolves an RTAS header pointer (`ptr addrspace(1)`) from either a root
@@ -139,10 +154,19 @@ impl<'a> LowerCtx<'a> {
         opcode: u32,
         args: &[DxV],
     ) -> Option<MappedVal> {
+        if opcode != 178
+            && let Some(DxV::Inst(hi)) = args.get(1)
+            && let Some(MappedVal::RayHit { meta_slot, static_flags, slots }) = self.inst_map[*hi as usize]
+        {
+            return self.lower_whole_op(ab, opcode, args, meta_slot, static_flags, slots);
+        }
         match (fname, opcode) {
             // allocateRayQuery(flags) -> RayQuery handle + entry allocas for meta ptr & valid flag.
             ("dx.op.allocateRayQuery", 178) => {
                 let static_flags = self.const_u32(*args.get(1)?)?;
+                if static_flags & WHOLE_WALK != 0 {
+                    return Some(self.allocate_hit(*ab, static_flags));
+                }
                 let c1 = self.air.c_i32(1);
                 let f = self.air.c_i1(false);
                 let alloc_fn = self.air.declare_fn(
@@ -479,5 +503,190 @@ impl<'a> LowerCtx<'a> {
             }
             _ => None,
         }
+    }
+}
+
+impl<'a> LowerCtx<'a> {
+    fn hit_types(&mut self) -> [crate::emit::air::bitcode::Ty; HIT_SLOTS] {
+        let (i, f, b, v) = (self.i32_ty, self.f32_ty, self.i1_ty, self.v2f32_ty);
+        [i, f, i, i, i, i, v, b]
+    }
+
+    fn entry_slot(&mut self, ty: crate::emit::air::bitcode::Ty, align_log2: u8) -> AirV {
+        let c1 = self.air.c_i32(1);
+        let p = self.air.ptr(ty, 0);
+        self.air.emit_front(self.entry_ab, p, AirOp::Alloca { value_ty: ty, size_ty: self.i32_ty, size: c1, align_log2 })
+    }
+
+    fn allocate_hit(&mut self, ab: usize, static_flags: u32) -> MappedVal {
+        let meta_slot = self.entry_slot(self.i8_p2, 3);
+        let slots = self.hit_types().map(|t| self.entry_slot(t, 0));
+        // No hit until a ray is traced.
+        let none = self.air.c_i32(0);
+        self.air.emit(ab, self.void_ty, AirOp::Store { ptr: slots[HIT_TYPE], val: none, align_log2: 0, volatile: false });
+        MappedVal::RayHit { meta_slot, static_flags, slots }
+    }
+
+    fn load_hit(&mut self, ab: usize, slots: [AirV; HIT_SLOTS], k: usize) -> AirV {
+        let ty = self.hit_types()[k];
+        self.air.emit(ab, ty, AirOp::Load { ptr: slots[k], align_log2: 0, volatile: false })
+    }
+
+    /// The operations on a walk taken whole.
+    fn lower_whole_op(
+        &mut self,
+        ab: &mut usize,
+        opcode: u32,
+        args: &[DxV],
+        meta_slot: AirV,
+        static_flags: u32,
+        slots: [AirV; HIT_SLOTS],
+    ) -> Option<MappedVal> {
+        match opcode {
+            179 => {
+                let flags = static_flags | self.const_u32(*args.get(3)?)?;
+                self.lower_intersect(ab, args, flags, meta_slot, slots)
+            }
+            // The intersector has walked to the end: nothing to step.
+            180 => Some(MappedVal::Val(self.air.c_i1(false))),
+            184 => Some(MappedVal::Val(self.load_hit(*ab, slots, HIT_TYPE))),
+            192 => Some(MappedVal::Val(self.load_hit(*ab, slots, HIT_FRONT))),
+            194 => {
+                let comp = self.const_u32(*args.get(2)?)?;
+                let comp = self.air.c_i32(comp as i32);
+                let b = self.load_hit(*ab, slots, HIT_BARYCENTRIC);
+                Some(MappedVal::Val(self.air.emit(*ab, self.f32_ty, AirOp::ExtractElement { vec: b, idx: comp })))
+            }
+            200 => Some(MappedVal::Val(self.load_hit(*ab, slots, HIT_DISTANCE))),
+            207..=210 => {
+                let k = [HIT_INSTANCE, HIT_USER_INSTANCE, HIT_GEOMETRY, HIT_PRIMITIVE][(opcode - 207) as usize];
+                Some(MappedVal::Val(self.load_hit(*ab, slots, k)))
+            }
+            // The committed instance's contribution, only on a hit (and only
+            // then is the slot's meta pointer known to be set).
+            215 => {
+                let status = self.load_hit(*ab, slots, HIT_TYPE);
+                let c0 = self.air.c_i32(0);
+                let hit = self.air.emit(*ab, self.i1_ty, AirOp::Cmp { pred: 33, a: status, b: c0 });
+                let meta_ab = self.air.add_block_after(*ab);
+                let run_ab = self.air.add_block_after(meta_ab);
+                let cont_ab = self.air.add_block_after(run_ab);
+                self.air.terminate(*ab, AirTerm::CondBr(hit, meta_ab, cont_ab));
+                let meta = self.air.emit(meta_ab, self.i8_p2, AirOp::Load { ptr: meta_slot, align_log2: 3, volatile: false });
+                let meta_ok = self.emit_ptr_nonzero(meta_ab, meta);
+                self.air.terminate(meta_ab, AirTerm::CondBr(meta_ok, run_ab, cont_ab));
+                let inst_id = self.load_hit(run_ab, slots, HIT_INSTANCE);
+                let idx64 = self.air.emit(run_ab, self.i64_ty, AirOp::Cast { op: CastOp::SExt, v: inst_id });
+                let meta_i32 = self.air.emit(run_ab, self.i32_p2, AirOp::Cast { op: CastOp::Bitcast, v: meta });
+                let ep = self.air.emit(
+                    run_ab,
+                    self.i32_p2,
+                    AirOp::Gep { inbounds: false, pointee: self.i32_ty, ptr: meta_i32, indices: vec![idx64] },
+                );
+                let word = self.air.emit(run_ab, self.i32_ty, AirOp::Load { ptr: ep, align_log2: 2, volatile: false });
+                self.air.terminate(run_ab, AirTerm::Br(cont_ab));
+                let phi = self.air.emit(
+                    cont_ab,
+                    self.i32_ty,
+                    AirOp::Phi(vec![(word, run_ab), (c0, meta_ab), (c0, *ab)]),
+                );
+                *ab = cont_ab;
+                Some(MappedVal::Val(phi))
+            }
+            _ => {
+                super::super::set_why(format!("rt_whole_op:{opcode}"));
+                None
+            }
+        }
+    }
+
+    /// `rayQuery_TraceRayInline` of a walk taken whole: one `air.intersect`
+    /// with no intersection function table, its result kept in `slots`.
+    fn lower_intersect(
+        &mut self,
+        ab: &mut usize,
+        args: &[DxV],
+        flags: u32,
+        meta_slot: AirV,
+        slots: [AirV; HIT_SLOTS],
+    ) -> Option<MappedVal> {
+        let struct_h = self.handle_of(*args.get(2)?)?;
+        let mask = self.val_of(*args.get(4)?)?;
+        let mut ray = [self.air.c_i32(0); 8];
+        for (k, v) in ray.iter_mut().enumerate() {
+            *v = self.val_of(*args.get(5 + k)?)?;
+        }
+        let [ox, oy, oz, tmin, dx, dy, dz, tmax] = ray;
+
+        let header = self.resolve_rtas_header(struct_h)?;
+        let c0 = self.air.c_i32(0);
+        self.air.emit(*ab, self.void_ty, AirOp::Store { ptr: slots[HIT_TYPE], val: c0, align_log2: 0, volatile: false });
+        let hdr_ok = self.emit_ptr_nonzero(*ab, header);
+        let ok_ab = self.air.add_block_after(*ab);
+        let cont_ab = self.air.add_block_after(*ab);
+        self.air.terminate(*ab, AirTerm::CondBr(hdr_ok, ok_ab, cont_ab));
+
+        // Header layout: { ptr addrspace(1) accel_struct, ptr addrspace(2) contributions_meta }
+        let accel_p1_p1 = self.air.ptr(self.accel_p1, 1);
+        let accel_slot = self.air.emit(ok_ab, accel_p1_p1, AirOp::Cast { op: CastOp::Bitcast, v: header });
+        let accel = self.air.emit(ok_ab, self.accel_p1, AirOp::Load { ptr: accel_slot, align_log2: 3, volatile: false });
+        let c8 = self.air.c_i64(8);
+        let meta_i8 = self.air.emit(ok_ab, self.i8_p1, AirOp::Gep { inbounds: false, pointee: self.i8_ty, ptr: header, indices: vec![c8] });
+        let i8_p2_p1 = self.air.ptr(self.i8_p2, 1);
+        let meta_p = self.air.emit(ok_ab, i8_p2_p1, AirOp::Cast { op: CastOp::Bitcast, v: meta_i8 });
+        let meta = self.air.emit(ok_ab, self.i8_p2, AirOp::Load { ptr: meta_p, align_log2: 3, volatile: false });
+        self.air.emit(ok_ab, self.void_ty, AirOp::Store { ptr: meta_slot, val: meta, align_log2: 3, volatile: false });
+        let accel_ok = self.emit_ptr_nonzero(ok_ab, accel);
+        let run_ab = self.air.add_block_after(ok_ab);
+        self.air.terminate(ok_ab, AirTerm::CondBr(accel_ok, run_ab, cont_ab));
+
+        let origin = self.mk_v3f32_rt(run_ab, ox, oy, oz);
+        let dir = self.mk_v3f32_rt(run_ab, dx, dy, dz);
+        // As `intersector<instancing, triangle_data>` compiles (arguments
+        // read off Apple's compiler). Non-opaque triangles are culled unless
+        // every one is forced opaque: a query that commits no candidate
+        // never hits one.
+        let cull_triangle = if flags & 0x20 != 0 { 1 } else if flags & 0x10 != 0 { 2 } else { 0 };
+        let cull_geometry = if flags & 0x100 != 0 { 1 } else if flags & 0x200 != 0 { 2 } else { 0 };
+        let forced = i32::from(flags & 0x01 != 0);
+        let cull_opacity = if flags & 0x40 != 0 { 1 } else if forced == 0 { 2 } else { 0 };
+
+        let table_s = self.air.opaque("struct._intersection_function_table_t");
+        let table_p = self.air.ptr(table_s, 1);
+        let table_fn = self.air.declare_fn("air.get_null_intersection_function_table", table_p, vec![], 4);
+        let table = self.air.emit(run_ab, table_p, AirOp::Call { func: table_fn, args: vec![] });
+        let data_p = self.air.ptr(self.i8_ty, 1);
+        let null_p = self.air.ptr(self.i8_ty, 0);
+        let types = self.hit_types();
+        let result_ty = self.air.anon_struct(vec![
+            types[0], types[1], types[2], types[3], data_p, types[4], types[5], types[6], types[7],
+        ]);
+        let params = vec![
+            self.v3f32_ty, self.v3f32_ty, self.f32_ty, self.f32_ty, self.accel_p1, self.i32_ty, table_p, null_p,
+            self.i64_ty, self.i32_ty, self.i32_ty, self.i32_ty, self.i32_ty, self.i32_ty, self.i32_ty,
+            self.i32_ty, self.i32_ty, self.i32_ty, self.i1_ty, self.i1_ty,
+        ];
+        let intersect = self.air.declare_fn("air.intersect.instancing.triangle_data", result_ty, params, 1);
+        let null = self.air.c_zero(null_p);
+        let zero64 = self.air.c_i64(0);
+        let mut call = vec![origin, dir, tmin, tmax, accel, mask, table, null, zero64, c0];
+        for x in [cull_triangle, cull_geometry, cull_opacity, forced] {
+            call.push(self.air.c_i32(x));
+        }
+        // Geometry types 3 (triangles and boxes, as the query's), two
+        // limits left open, and the unused flag.
+        for x in [3, -1, -1, 0] {
+            call.push(self.air.c_i32(x));
+        }
+        call.push(self.air.c_i1(false));
+        call.push(self.air.c_i1(flags & 0x04 != 0));
+        let hit = self.air.emit(run_ab, result_ty, AirOp::Call { func: intersect, args: call });
+        for (k, ty) in types.into_iter().enumerate() {
+            let x = self.air.emit(run_ab, ty, AirOp::ExtractValue { agg: hit, idx: HIT_FIELD[k] });
+            self.air.emit(run_ab, self.void_ty, AirOp::Store { ptr: slots[k], val: x, align_log2: 0, volatile: false });
+        }
+        self.air.terminate(run_ab, AirTerm::Br(cont_ab));
+        *ab = cont_ab;
+        Some(MappedVal::Val(c0))
     }
 }

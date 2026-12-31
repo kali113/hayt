@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
-// The title's marks on AMD Redstone's made pictures, with two or three of them between two real ones (HAYT_REDSTONE_FG_FACTOR=3 or 4). The HUD comes from the next real picture, so an arrow over a head or
+// The title's marks on AMD Redstone's made pictures, with two or three of them between two real ones (HAYT_FG_MULTIPLIER=3 or 4). The HUD comes from the next real picture, so an arrow over a head or
 // a button beside a door was already where it will be with that one: on every made picture it stood still while its thing went on, and then jumped. So the marks that go with the world are drawn at the place
 // that belongs to the picture's time. What stands still, what only changes, and what is part of something large (the map, a menu), is drawn as it is.
 // Only where the scene is known without its HUD (fg-scene.h), and not with HDR10: the search was made for the codes of an SDR picture. Under submit_lock, but for the compiling.

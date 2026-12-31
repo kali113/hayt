@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
+use crate::metal_completion::{CompletionState, publish_or_abort};
 use crate::object::This;
 use crate::queue::Written;
 
@@ -678,18 +679,12 @@ pub(crate) fn serial_for_token(token: u64) -> Option<u64> {
     map.iter().find(|&&(seq, _)| seq >= token).map(|&(_, serial)| serial)
 }
 
-struct CompletionState {
-    /// By serial, in order.
-    owed: VecDeque<(u64, Owed)>,
-    last: u64,
-}
-
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
-static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
+static COMPLETION: Mutex<CompletionState<Owed>> = Mutex::new(CompletionState::new());
 /// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -736,10 +731,15 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
-    let t = stats_timing_on().then(std::time::Instant::now);
+    let timed = stats_timing_on();
+    let t = (timed || super::hitch_enabled()).then(std::time::Instant::now);
     super::memory::reap(frame, last);
     if let Some(t) = t {
-        REAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        REAP_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+        if timed {
+            REAP_NS.fetch_add(ns, Ordering::Relaxed);
+        }
     }
 }
 
@@ -783,12 +783,17 @@ pub(crate) fn present(
     {
         let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        let wait_start = (*pending >= depth && stats_timing_on()).then(std::time::Instant::now);
+        let timed = stats_timing_on();
+        let wait_start = (*pending >= depth && (timed || super::hitch_enabled())).then(std::time::Instant::now);
         while *pending >= depth {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         if let Some(t) = wait_start {
-            PRESENT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = t.elapsed().as_nanos() as u64;
+            PRESENT_WAIT_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+            if timed {
+                PRESENT_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+            }
         }
         *pending += 1;
     }
@@ -948,16 +953,14 @@ fn complete() -> bool {
     let started = stats_timing_on().then(std::time::Instant::now);
     advance_finished_tokens();
     let done = m.completed();
-    let finished: Vec<Owed> = {
+    let finished = {
         let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
-            let mut owed = c.owed.pop_front().unwrap().1;
-            // Here, where they come in their order, whichever thread pays.
-            once_ended(&mut owed, m.errors());
-            out.push(owed);
+        let mut finished = c.take_finished(done);
+        // Here, where they come in their order, whichever thread pays.
+        for owed in &mut finished {
+            once_ended(owed, m.errors());
         }
-        out
+        finished
     };
     if finished.is_empty() {
         if let Some(t) = started {
@@ -965,9 +968,13 @@ fn complete() -> bool {
         }
         return false;
     }
-    for owed in finished {
-        pay(owed);
-    }
+    publish_or_abort(|| {
+        for owed in finished {
+            pay(owed);
+        }
+        COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).paying = false;
+        OWING.notify_one();
+    });
     if let Some(t) = started {
         COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -1401,6 +1408,54 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
     }
 }
 
+const EXEC_PROMOTE_THRESHOLD: u8 = 4;
+const MAX_PROMOTED_EXEC_THREADS: u32 = 4;
+
+fn maybe_promote_execute_thread() {
+    thread_local! {
+        static EXEC_QOS_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let seen = EXEC_QOS_SEEN.with(std::cell::Cell::get);
+    if seen >= EXEC_PROMOTE_THRESHOLD {
+        return;
+    }
+    let next = seen + 1;
+    EXEC_QOS_SEEN.with(|c| c.set(next));
+    if next < EXEC_PROMOTE_THRESHOLD {
+        return;
+    }
+    let Some(target) = crate::list::metal::record_qos_execute_precedence() else {
+        return;
+    };
+    static PROMOTED_EXEC_THREADS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    let slot = PROMOTED_EXEC_THREADS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        (cur < MAX_PROMOTED_EXEC_THREADS).then_some(cur + 1)
+    });
+    if let Ok(slot) = slot {
+        let (ok, qos_err, prev_importance, rt_kr) =
+            super::bridge::promote_current_thread_precedence(target);
+        if ok {
+            tracing::info!(
+                slot,
+                target,
+                prev_importance,
+                rt_kr,
+                "metal: promoted ExecuteCommandLists thread to Mach precedence {target}"
+            );
+        } else {
+            tracing::warn!(
+                slot,
+                target,
+                prev_importance,
+                qos_err,
+                rt_kr,
+                "metal: failed to promote ExecuteCommandLists thread precedence"
+            );
+        }
+    }
+}
+
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
@@ -1408,7 +1463,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         crate::anti_lag::hands_over(lists.iter().map(|&l| crate::list::metal::newly_recorded(l)));
     }
     workers();
+    maybe_promote_execute_thread();
     let timed = stats_timing_on();
+    let sync_timed = hitch_or_stats_timing_on();
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1426,10 +1483,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(t) = t_sub {
         SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    let t_sync = timed.then(std::time::Instant::now);
+    let t_sync = sync_timed.then(std::time::Instant::now);
     crate::descriptor::sync_heaps();
     if let Some(t) = t_sync {
-        SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        SYNC_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+        if timed {
+            SYNC_HEAPS_NS.fetch_add(ns, Ordering::Relaxed);
+        }
     }
     let t_sub2 = timed.then(std::time::Instant::now);
     let need_resync = super::memory::drain_subsumed_wraps();
@@ -1437,10 +1498,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     if need_resync {
-        let t_sync2 = timed.then(std::time::Instant::now);
+        let t_sync2 = sync_timed.then(std::time::Instant::now);
         crate::descriptor::sync_heaps();
         if let Some(t) = t_sync2 {
-            SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = t.elapsed().as_nanos() as u64;
+            SYNC_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+            if timed {
+                SYNC_HEAPS_NS.fetch_add(ns, Ordering::Relaxed);
+            }
         }
     }
     let t_shadow = timed.then(std::time::Instant::now);
@@ -1465,6 +1530,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 pub(crate) fn stats_timing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HAYT_METAL_STATS").is_some_and(|v| v != "0"))
+}
+
+fn hitch_or_stats_timing_on() -> bool {
+    stats_timing_on() || super::hitch_enabled()
 }
 
 /// Per-phase CPU time and count accumulators gated behind [`stats_timing_on`].
@@ -1527,12 +1596,36 @@ pub(crate) fn take_phase_stats(frames: f64) -> PhaseStats {
 
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
-/// The same, never reset: for a long frame's line (`HAYT_METAL_HITCH_MS`).
+/// Monotonic per-phase accumulators (ns), never reset: for a long frame's line (`HAYT_METAL_HITCH_MS`).
 static UPLOAD_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static REAP_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// [`UPLOAD_ALL_NS`].
 pub(crate) fn upload_all_ns() -> u64 {
     UPLOAD_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`SYNC_ALL_NS`].
+pub(crate) fn sync_all_ns() -> u64 {
+    SYNC_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`REAP_ALL_NS`].
+pub(crate) fn reap_all_ns() -> u64 {
+    REAP_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`PRESENT_WAIT_ALL_NS`].
+pub(crate) fn present_wait_all_ns() -> u64 {
+    PRESENT_WAIT_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`SUBMIT_WAIT_ALL_NS`].
+pub(crate) fn submit_wait_all_ns() -> u64 {
+    SUBMIT_WAIT_ALL_NS.load(Ordering::Relaxed)
 }
 
 /// The CPU time spent bringing viewed textures up to date since the last call.
@@ -1711,12 +1804,17 @@ fn workers() {
             loop {
                 let (job, joined) = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
-                    let wait_start = (q.is_empty() && stats_timing_on()).then(std::time::Instant::now);
+                    let timed = stats_timing_on();
+                    let wait_start = (q.is_empty() && (timed || super::hitch_enabled())).then(std::time::Instant::now);
                     while q.is_empty() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                     if let Some(t) = wait_start {
-                        SUBMIT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let ns = t.elapsed().as_nanos() as u64;
+                        SUBMIT_WAIT_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+                        if timed {
+                            SUBMIT_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+                        }
                     }
                     let first = q.pop_front().unwrap();
                     // When uploads carry GPU-ordered patches (or `HAYT_METAL_LATE_ENTRIES`),
@@ -1779,7 +1877,7 @@ fn workers() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if can_pay_immediately(&c.owed, m.completed(), last) {
+                                let p = if c.can_pay_immediately(m.completed()) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -1790,7 +1888,7 @@ fn workers() {
                             };
                             record_committed_token(seq, last);
                             if let Some(owed) = pay_now {
-                                pay(owed);
+                                publish_or_abort(|| pay(owed));
                                 let mut s = state();
                                 pump(&mut s);
                             }
@@ -1853,7 +1951,7 @@ fn workers() {
                     SubmitJob::Signal { fence, value, pending_id } => {
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if can_pay_immediately(&c.owed, m.completed(), c.last) {
+                            if c.can_pay_immediately(m.completed()) {
                                 true
                             } else {
                                 let last = c.last;
@@ -1871,8 +1969,10 @@ fn workers() {
                             }
                         };
                         if immediate {
-                            crate::fence::set(fence as This, value);
-                            finish_pending(&[pending_id]);
+                            publish_or_abort(|| {
+                                crate::fence::set(fence as This, value);
+                                finish_pending(&[pending_id]);
+                            });
                         }
                     }
                     SubmitJob::Present { frame, size, texture, pq, overlay } => {
@@ -1904,7 +2004,11 @@ fn workers() {
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                    while c.owed.is_empty() {
+                    while c.owed.is_empty() || c.paying {
+                        if c.paying {
+                            c = OWING.wait(c).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         if !held_poll() {
                             c = OWING.wait_timeout(c, IDLE_POLL).unwrap_or_else(|e| e.into_inner()).0;
                             if c.owed.is_empty() {
@@ -1956,13 +2060,6 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
     emit
 }
 
-/// Empty batches and fence signals may pay immediately only once both the GPU
-/// has reached `last` and no earlier serial's writes/signals are still queued
-/// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) -> bool {
-    owed.is_empty() && completed >= last
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2009,21 +2106,6 @@ mod tests {
 
         // Following non-empty segment without a barrier emits none.
         assert!(!step_barrier(any_commands, &mut pending, false, true));
-    }
-
-    #[test]
-    fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
-        let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 4, 5));
-
-        // Even once GPU completed >= last, queued unpaid writes/signals must go first.
-        owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 99, 5));
-
-        owed.pop_front();
-        assert!(can_pay_immediately(&owed, 5, 5));
     }
 
     #[test]

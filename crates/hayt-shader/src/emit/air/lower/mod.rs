@@ -106,6 +106,9 @@ pub(super) enum MappedVal {
     Fields(Vec<AirV>),
     /// Inline ray query state allocated in `entry_ab`.
     RayQuery { rq: AirV, meta_slot: AirV, valid_slot: AirV, static_flags: u32 },
+    /// A walk taken whole ([`crate::emit::queries::WHOLE_WALK`]): no query
+    /// object, only the slots the intersector's result is kept in.
+    RayHit { meta_slot: AirV, static_flags: u32, slots: [AirV; rt::HIT_SLOTS] },
 }
 
 pub(super) struct LowerCtx<'a> {
@@ -1508,7 +1511,7 @@ pub(super) fn lower_one_inst(
                                 let aty = ctx.ty_map[inst.ty.0 as usize]?;
                                 MappedVal::Val(ctx.air.emit(ab, aty, AirOp::ExtractValue { agg: av, idx: *idx }))
                             }
-                            MappedVal::Handle(_) | MappedVal::RayQuery { .. } => {
+                            MappedVal::Handle(_) | MappedVal::RayQuery { .. } | MappedVal::RayHit { .. } => {
                                 super::set_why("extract_non_value");
                                 return None;
                             }
@@ -3050,108 +3053,113 @@ mod tests {
         // Kernel 6 (Tier-3 inline ray query): traces ray from origin (0,0,-1) + (tid*10,0,0) toward +Z
         // against a single triangle at z=0 with contrib=0x1234, user_id=77, prim=0, geom=0.
         // Writes 8 dwords per thread: [status, t_bits, u_bits, v_bits, front, inst_idx, inst_id, contrib].
-        let mut m6 = DxModule::default();
-        let i32t = m6.int(32);
-        let i8t = m6.int(8);
-        let i1t = m6.int(1);
-        let f32t = m6.float();
-        let void_t = m6.void();
-        let bind_t = m6.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
-        let i8p = m6.ptr(i8t);
-        let handle_t = m6.named_struct("dx.types.Handle", vec![i8p]);
-        let bb0 = m6.new_block();
-        let bb_step = m6.new_block();
-        let bb_done = m6.new_block();
+        // Stepped as a query, taken whole by the intersector, and the same
+        // ending at the first hit (one triangle: the same answer).
+        for (name, flags) in [("tier3_ray_query.metallib", 0), ("tier3_ray_intersect.metallib", crate::emit::queries::WHOLE_WALK), ("tier3_ray_first.metallib", crate::emit::queries::WHOLE_WALK | 0x04)] {
+            let mut m6 = DxModule::default();
+            let i32t = m6.int(32);
+            let i8t = m6.int(8);
+            let i1t = m6.int(1);
+            let f32t = m6.float();
+            let void_t = m6.void();
+            let bind_t = m6.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let i8p = m6.ptr(i8t);
+            let handle_t = m6.named_struct("dx.types.Handle", vec![i8p]);
+            let bb0 = m6.new_block();
+            let bb_step = m6.new_block();
+            let bb_done = m6.new_block();
 
-        let mk_h_ty = m6.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
-        let mk_h = m6.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
-        let tid_ty = m6.func_ty(i32t, vec![i32t, i32t]);
-        let tid_f = m6.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
-        let alloc_ty = m6.func_ty(i32t, vec![i32t, i32t]);
-        let alloc_rq = m6.function("dx.op.allocateRayQuery", alloc_ty, Some(Attr::NoUnwind), false);
-        let trace_ty = m6.func_ty(void_t, vec![i32t, i32t, handle_t, i32t, i32t, f32t, f32t, f32t, f32t, f32t, f32t, f32t, f32t]);
-        let trace_rq = m6.function("dx.op.rayQuery_TraceRayInline", trace_ty, Some(Attr::NoUnwind), false);
-        let proc_ty = m6.func_ty(i1t, vec![i32t, i32t]);
-        let proceed_rq = m6.function("dx.op.rayQuery_Proceed.i1", proc_ty, Some(Attr::NoUnwind), false);
-        let sti32_ty = m6.func_ty(i32t, vec![i32t, i32t]);
-        let st_i32 = m6.function("dx.op.rayQuery_StateScalar.i32", sti32_ty, Some(Attr::ReadOnly), false);
-        let sti1_ty = m6.func_ty(i1t, vec![i32t, i32t]);
-        let st_i1 = m6.function("dx.op.rayQuery_StateScalar.i1", sti1_ty, Some(Attr::ReadOnly), false);
-        let stf32_ty = m6.func_ty(f32t, vec![i32t, i32t]);
-        let st_f32 = m6.function("dx.op.rayQuery_StateScalar.f32", stf32_ty, Some(Attr::ReadOnly), false);
-        let stvec_ty = m6.func_ty(f32t, vec![i32t, i32t, i8t]);
-        let st_vec = m6.function("dx.op.rayQuery_StateVector.f32", stvec_ty, Some(Attr::ReadOnly), false);
-        let st_ty = m6.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
-        let st_f = m6.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+            let mk_h_ty = m6.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+            let mk_h = m6.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+            let tid_ty = m6.func_ty(i32t, vec![i32t, i32t]);
+            let tid_f = m6.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+            let alloc_ty = m6.func_ty(i32t, vec![i32t, i32t]);
+            let alloc_rq = m6.function("dx.op.allocateRayQuery", alloc_ty, Some(Attr::NoUnwind), false);
+            let trace_ty = m6.func_ty(void_t, vec![i32t, i32t, handle_t, i32t, i32t, f32t, f32t, f32t, f32t, f32t, f32t, f32t, f32t]);
+            let trace_rq = m6.function("dx.op.rayQuery_TraceRayInline", trace_ty, Some(Attr::NoUnwind), false);
+            let proc_ty = m6.func_ty(i1t, vec![i32t, i32t]);
+            let proceed_rq = m6.function("dx.op.rayQuery_Proceed.i1", proc_ty, Some(Attr::NoUnwind), false);
+            let sti32_ty = m6.func_ty(i32t, vec![i32t, i32t]);
+            let st_i32 = m6.function("dx.op.rayQuery_StateScalar.i32", sti32_ty, Some(Attr::ReadOnly), false);
+            let sti1_ty = m6.func_ty(i1t, vec![i32t, i32t]);
+            let st_i1 = m6.function("dx.op.rayQuery_StateScalar.i1", sti1_ty, Some(Attr::ReadOnly), false);
+            let stf32_ty = m6.func_ty(f32t, vec![i32t, i32t]);
+            let st_f32 = m6.function("dx.op.rayQuery_StateScalar.f32", stf32_ty, Some(Attr::ReadOnly), false);
+            let stvec_ty = m6.func_ty(f32t, vec![i32t, i32t, i8t]);
+            let st_vec = m6.function("dx.op.rayQuery_StateVector.f32", stvec_ty, Some(Attr::ReadOnly), false);
+            let st_ty = m6.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+            let st_f = m6.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
 
-        let c0 = m6.i32(0);
-        let c1 = m6.i32(1);
-        let c4 = m6.i32(4);
-        let c16 = m6.i32(16);
-        let c32 = m6.i32(32);
-        let c93 = m6.i32(93);
-        let c140 = m6.i32(140);
-        let c178 = m6.i32(178);
-        let c179 = m6.i32(179);
-        let c180 = m6.i32(180);
-        let c184 = m6.i32(184);
-        let c192 = m6.i32(192);
-        let c194 = m6.i32(194);
-        let c200 = m6.i32(200);
-        let c207 = m6.i32(207);
-        let c208 = m6.i32(208);
-        let c215 = m6.i32(215);
-        let c217 = m6.i32(217);
-        let c255 = m6.i32(0xff);
-        let c0_i8 = m6.i8(0);
-        let c1_i8 = m6.i8(1);
-        let c15_i8 = m6.i8(15);
-        let f = m6.bool(false);
-        let iu = m6.undef(i32t);
-        let f0 = m6.f32(0);
-        let f1 = m6.f32(1.0f32.to_bits());
-        let fm1 = m6.f32((-1.0f32).to_bits());
-        let f10 = m6.f32(10.0f32.to_bits());
-        let f001 = m6.f32(0.01f32.to_bits());
-        let f100 = m6.f32(100.0f32.to_bits());
+            let c0 = m6.i32(0);
+            let walk = m6.i32(flags);
+            let c1 = m6.i32(1);
+            let c4 = m6.i32(4);
+            let c16 = m6.i32(16);
+            let c32 = m6.i32(32);
+            let c93 = m6.i32(93);
+            let c140 = m6.i32(140);
+            let c178 = m6.i32(178);
+            let c179 = m6.i32(179);
+            let c180 = m6.i32(180);
+            let c184 = m6.i32(184);
+            let c192 = m6.i32(192);
+            let c194 = m6.i32(194);
+            let c200 = m6.i32(200);
+            let c207 = m6.i32(207);
+            let c208 = m6.i32(208);
+            let c215 = m6.i32(215);
+            let c217 = m6.i32(217);
+            let c255 = m6.i32(0xff);
+            let c0_i8 = m6.i8(0);
+            let c1_i8 = m6.i8(1);
+            let c15_i8 = m6.i8(15);
+            let f = m6.bool(false);
+            let iu = m6.undef(i32t);
+            let f0 = m6.f32(0);
+            let f1 = m6.f32(1.0f32.to_bits());
+            let fm1 = m6.f32((-1.0f32).to_bits());
+            let f10 = m6.f32(10.0f32.to_bits());
+            let f001 = m6.f32(0.01f32.to_bits());
+            let f100 = m6.f32(100.0f32.to_bits());
 
-        let rtas_bind = m6.aggregate(bind_t, &[c0, c0, c1, c0_i8]);
-        let uav_bind = m6.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
-        let h_rtas = m6.call(bb0, mk_h, vec![c217, rtas_bind, c0, f]);
-        let h_uav = m6.call(bb0, mk_h, vec![c217, uav_bind, c0, f]);
-        let tid = m6.call(bb0, tid_f, vec![c93, c0]);
-        let tid_f32 = m6.cast(bb0, Cast::UiToFp, tid, f32t);
-        let ox = m6.bin(bb0, Bin::Mul, tid_f32, f10);
-        let rq = m6.call(bb0, alloc_rq, vec![c178, c0]);
-        let _ = m6.call(bb0, trace_rq, vec![c179, rq, h_rtas, c0, c255, ox, f0, fm1, f001, f0, f0, f1, f100]);
-        m6.terminate(bb0, Term::Br(bb_step));
+            let rtas_bind = m6.aggregate(bind_t, &[c0, c0, c1, c0_i8]);
+            let uav_bind = m6.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+            let h_rtas = m6.call(bb0, mk_h, vec![c217, rtas_bind, c0, f]);
+            let h_uav = m6.call(bb0, mk_h, vec![c217, uav_bind, c0, f]);
+            let tid = m6.call(bb0, tid_f, vec![c93, c0]);
+            let tid_f32 = m6.cast(bb0, Cast::UiToFp, tid, f32t);
+            let ox = m6.bin(bb0, Bin::Mul, tid_f32, f10);
+            let rq = m6.call(bb0, alloc_rq, vec![c178, walk]);
+            let _ = m6.call(bb0, trace_rq, vec![c179, rq, h_rtas, c0, c255, ox, f0, fm1, f001, f0, f0, f1, f100]);
+            m6.terminate(bb0, Term::Br(bb_step));
 
-        let more = m6.call(bb_step, proceed_rq, vec![c180, rq]);
-        m6.terminate(bb_step, Term::CondBr(more, bb_step, bb_done));
+            let more = m6.call(bb_step, proceed_rq, vec![c180, rq]);
+            m6.terminate(bb_step, Term::CondBr(more, bb_step, bb_done));
 
-        let status = m6.call(bb_done, st_i32, vec![c184, rq]);
-        let t_f = m6.call(bb_done, st_f32, vec![c200, rq]);
-        let u_f = m6.call(bb_done, st_vec, vec![c194, rq, c0_i8]);
-        let v_f = m6.call(bb_done, st_vec, vec![c194, rq, c1_i8]);
-        let ff_b = m6.call(bb_done, st_i1, vec![c192, rq]);
-        let inst_idx = m6.call(bb_done, st_i32, vec![c207, rq]);
-        let inst_id = m6.call(bb_done, st_i32, vec![c208, rq]);
-        let contrib = m6.call(bb_done, st_i32, vec![c215, rq]);
-        let t_i = m6.cast(bb_done, Cast::Bitcast, t_f, i32t);
-        let u_i = m6.cast(bb_done, Cast::Bitcast, u_f, i32t);
-        let v_i = m6.cast(bb_done, Cast::Bitcast, v_f, i32t);
-        let ff_i = m6.cast(bb_done, Cast::ZExt, ff_b, i32t);
-        let base_off = m6.bin(bb_done, Bin::Mul, tid, c32);
-        let off1 = m6.bin(bb_done, Bin::Add, base_off, c16);
-        let _ = m6.call(bb_done, st_f, vec![c140, h_uav, base_off, iu, status, t_i, u_i, v_i, c15_i8, c4]);
-        let _ = m6.call(bb_done, st_f, vec![c140, h_uav, off1, iu, ff_i, inst_idx, inst_id, contrib, c15_i8, c4]);
-        m6.terminate(bb_done, Term::Ret);
-        let slots6 = vec![
-            TopAbSlot::RootPtr { kind: RootKind::Srv, space: 1, register: 0, byte_offset: 0 },
-            TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 8 },
-        ];
-        let bc6 = lower_compute_module(&m6, [2, 1, 1], &slots6).expect("lower fixture 6 (ray_query)");
-        std::fs::write(dir.join("tier3_ray_query.metallib"), super::super::metallib::build_mtlb(&bc6, "main")).unwrap();
+            let status = m6.call(bb_done, st_i32, vec![c184, rq]);
+            let t_f = m6.call(bb_done, st_f32, vec![c200, rq]);
+            let u_f = m6.call(bb_done, st_vec, vec![c194, rq, c0_i8]);
+            let v_f = m6.call(bb_done, st_vec, vec![c194, rq, c1_i8]);
+            let ff_b = m6.call(bb_done, st_i1, vec![c192, rq]);
+            let inst_idx = m6.call(bb_done, st_i32, vec![c207, rq]);
+            let inst_id = m6.call(bb_done, st_i32, vec![c208, rq]);
+            let contrib = m6.call(bb_done, st_i32, vec![c215, rq]);
+            let t_i = m6.cast(bb_done, Cast::Bitcast, t_f, i32t);
+            let u_i = m6.cast(bb_done, Cast::Bitcast, u_f, i32t);
+            let v_i = m6.cast(bb_done, Cast::Bitcast, v_f, i32t);
+            let ff_i = m6.cast(bb_done, Cast::ZExt, ff_b, i32t);
+            let base_off = m6.bin(bb_done, Bin::Mul, tid, c32);
+            let off1 = m6.bin(bb_done, Bin::Add, base_off, c16);
+            let _ = m6.call(bb_done, st_f, vec![c140, h_uav, base_off, iu, status, t_i, u_i, v_i, c15_i8, c4]);
+            let _ = m6.call(bb_done, st_f, vec![c140, h_uav, off1, iu, ff_i, inst_idx, inst_id, contrib, c15_i8, c4]);
+            m6.terminate(bb_done, Term::Ret);
+            let slots6 = vec![
+                TopAbSlot::RootPtr { kind: RootKind::Srv, space: 1, register: 0, byte_offset: 0 },
+                TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 8 },
+            ];
+            let bc6 = lower_compute_module(&m6, [2, 1, 1], &slots6).expect("lower fixture 6");
+            std::fs::write(dir.join(name), super::super::metallib::build_mtlb(&bc6, "main")).unwrap();
+        }
 
         // Graphics fixtures: VS (fullscreen tri w=2 from SV_VertexID) + PS (reads 2 attrs + SV_Position.w, leaves alpha unwritten) + MS (2 attrs).
         let (vs_bc, ps_bc, ms_bc, ms_json) = build_gfx_test_modules();
@@ -6385,5 +6393,166 @@ mod tests {
         };
         let (ms_bc, _) = lower_graphics_module_opts(&ms, &ms_spec, &[], true).expect("mesh split vout must emit HAIR");
         let _ = verify_and_dis_bc("mesh-split-vout", &ms_bc);
+    }
+
+    #[test]
+    fn fragment_wave_ops_exclude_helper_threads_while_compute_stays_bare() {
+        use crate::emit::container::SigElement;
+        use super::super::metallib::StageKind;
+
+        // Build a fragment module exercising waveActiveBallot, waveReadLaneFirst.{i32,f32},
+        // waveActiveOp.{i32,f32} (sum/min/max), waveActiveBit.i32 (and/or/xor),
+        // and wavePrefixOp.{i32,f32}.
+        let mut ps = DxModule::default();
+        let i32t = ps.int(32);
+        let i8t = ps.int(8);
+        let i1t = ps.int(1);
+        let f32t = ps.float();
+        let void_t = ps.void();
+        let four_i32 = ps.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let bb = ps.new_block();
+
+        let li_ty = ps.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let li_f = ps.function("dx.op.loadInput.f32", li_ty, Some(Attr::ReadNone), false);
+        let so_ty = ps.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+        let so_f = ps.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+        let bal_ty = ps.func_ty(four_i32, vec![i32t, i1t]);
+        let bal_f = ps.function("dx.op.waveActiveBallot", bal_ty, Some(Attr::NoUnwind), false);
+        let rf_i_ty = ps.func_ty(i32t, vec![i32t, i32t]);
+        let rf_i = ps.function("dx.op.waveReadLaneFirst.i32", rf_i_ty, Some(Attr::NoUnwind), false);
+        let rf_f_ty = ps.func_ty(f32t, vec![i32t, f32t]);
+        let rf_f = ps.function("dx.op.waveReadLaneFirst.f32", rf_f_ty, Some(Attr::NoUnwind), false);
+        let wop_i_ty = ps.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wop_i = ps.function("dx.op.waveActiveOp.i32", wop_i_ty, Some(Attr::NoUnwind), false);
+        let wop_f_ty = ps.func_ty(f32t, vec![i32t, f32t, i8t, i8t]);
+        let wop_f = ps.function("dx.op.waveActiveOp.f32", wop_f_ty, Some(Attr::NoUnwind), false);
+        let wbit_ty = ps.func_ty(i32t, vec![i32t, i32t, i8t]);
+        let wbit_f = ps.function("dx.op.waveActiveBit.i32", wbit_ty, Some(Attr::NoUnwind), false);
+        let wpre_i_ty = ps.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wpre_i = ps.function("dx.op.wavePrefixOp.i32", wpre_i_ty, Some(Attr::NoUnwind), false);
+        let wpre_f_ty = ps.func_ty(f32t, vec![i32t, f32t, i8t, i8t]);
+        let wpre_f = ps.function("dx.op.wavePrefixOp.f32", wpre_f_ty, Some(Attr::NoUnwind), false);
+
+        let (c0, c4, c5) = (ps.i32(0), ps.i32(4), ps.i32(5));
+        let (c116, c118, c119, c120, c121) = (ps.i32(116), ps.i32(118), ps.i32(119), ps.i32(120), ps.i32(121));
+        let (b0, b1, b2, b3) = (ps.i8(0), ps.i8(1), ps.i8(2), ps.i8(3));
+        let iu = ps.undef(i32t);
+
+        let xf = ps.call(bb, li_f, vec![c4, c0, c0, b0, iu]);
+        let xi = ps.cast(bb, Cast::Bitcast, xf, i32t);
+        let pred = ps.cmp(bb, 33, xi, c0);
+        let bal = ps.call(bb, bal_f, vec![c116, pred]);
+        let bal0 = ps.extract(bb, bal, 0);
+        let f_i = ps.call(bb, rf_i, vec![c118, xi]);
+        let f_f = ps.call(bb, rf_f, vec![c118, xf]);
+        let sum_i = ps.call(bb, wop_i, vec![c119, xi, b0, b1]);
+        let umin_i = ps.call(bb, wop_i, vec![c119, xi, b2, b1]);
+        let smin_i = ps.call(bb, wop_i, vec![c119, xi, b2, b0]);
+        let umax_i = ps.call(bb, wop_i, vec![c119, xi, b3, b1]);
+        let smax_i = ps.call(bb, wop_i, vec![c119, xi, b3, b0]);
+        let sum_f = ps.call(bb, wop_f, vec![c119, xf, b0, b0]);
+        let min_f = ps.call(bb, wop_f, vec![c119, xf, b2, b0]);
+        let max_f = ps.call(bb, wop_f, vec![c119, xf, b3, b0]);
+        let and_i = ps.call(bb, wbit_f, vec![c120, xi, b0]);
+        let or_i = ps.call(bb, wbit_f, vec![c120, xi, b1]);
+        let xor_i = ps.call(bb, wbit_f, vec![c120, xi, b2]);
+        let pre_i = ps.call(bb, wpre_i, vec![c121, xi, b0, b1]);
+        let pre_f = ps.call(bb, wpre_f, vec![c121, xf, b0, b0]);
+
+        let mut acc_i = ps.bin(bb, Bin::Add, bal0, f_i);
+        for v in [sum_i, umin_i, smin_i, umax_i, smax_i, and_i, or_i, xor_i, pre_i] {
+            acc_i = ps.bin(bb, Bin::Add, acc_i, v);
+        }
+        let acc_if = ps.cast(bb, Cast::Bitcast, acc_i, f32t);
+        let mut acc_f = ps.bin(bb, Bin::Add, acc_if, f_f);
+        for v in [sum_f, min_f, max_f, pre_f] {
+            acc_f = ps.bin(bb, Bin::Add, acc_f, v);
+        }
+        for col in 0..4u8 {
+            let ci = ps.i8(col);
+            let _ = ps.call(bb, so_f, vec![c5, c0, c0, ci, acc_f]);
+        }
+        ps.terminate(bb, DxTerm::Ret);
+
+        let ps_in = [SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        let (ps_bc, _) = lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("lower fragment wave ops");
+        if let Some(ll) = verify_and_dis_bc("frag-wave-helper-excl", &ps_bc) {
+            assert!(ll.contains("@air.simd_is_helper_thread()"), "fragment wave ops must query helper status:\n{ll}");
+            assert!(!ll.contains("@air.simd_broadcast_first"), "fragment waveReadLaneFirst must not emit bare simd_broadcast_first:\n{ll}");
+            assert!(ll.contains("@air.simd_ballot.i32("), "fragment waveReadLaneFirst/ballot must emit simd_ballot:\n{ll}");
+            assert!(ll.contains("@air.ctz.i32("), "fragment waveReadLaneFirst must find first non-helper lane via ctz:\n{ll}");
+            assert!(ll.contains("@air.simd_shuffle.u.i32("), "fragment waveReadLaneFirst.i32 must emit simd_shuffle.u.i32:\n{ll}");
+            assert!(ll.contains("@air.simd_shuffle.f32("), "fragment waveReadLaneFirst.f32 must emit simd_shuffle.f32:\n{ll}");
+            assert!(ll.contains("select i1 %") && ll.contains("i32 -1"), "umin/and must substitute -1 for helper lanes:\n{ll}");
+            assert!(ll.contains("i32 2147483647"), "smin must substitute i32::MAX for helper lanes:\n{ll}");
+            assert!(ll.contains("i32 -2147483648"), "smax must substitute i32::MIN for helper lanes:\n{ll}");
+            assert!(ll.contains("float +inf") || ll.contains("float 0x7FF0000000000000"), "fmin must substitute +inf for helper lanes:\n{ll}");
+            assert!(ll.contains("float -inf") || ll.contains("float 0xFFF0000000000000"), "fmax must substitute -inf for helper lanes:\n{ll}");
+        }
+
+        // Compute shader with the same wave ops must emit bare air.simd_* with zero helper checks.
+        let mut cs = DxModule::default();
+        let i32t = cs.int(32);
+        let i8t = cs.int(8);
+        let i1t = cs.int(1);
+        let f32t = cs.float();
+        let i8p = cs.ptr(i8t);
+        let handle_t = cs.named_struct("dx.types.Handle", vec![i8p]);
+        let bind_t = cs.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let four_i32 = cs.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let void_t = cs.void();
+        let bb = cs.new_block();
+
+        let tid_ty = cs.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = cs.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let mk_h_ty = cs.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = cs.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+        let st_ty = cs.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let st_f = cs.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+        let bal_ty = cs.func_ty(four_i32, vec![i32t, i1t]);
+        let bal_f = cs.function("dx.op.waveActiveBallot", bal_ty, Some(Attr::NoUnwind), false);
+        let rf_i_ty = cs.func_ty(i32t, vec![i32t, i32t]);
+        let rf_i = cs.function("dx.op.waveReadLaneFirst.i32", rf_i_ty, Some(Attr::NoUnwind), false);
+        let rf_f_ty = cs.func_ty(f32t, vec![i32t, f32t]);
+        let rf_f = cs.function("dx.op.waveReadLaneFirst.f32", rf_f_ty, Some(Attr::NoUnwind), false);
+        let wop_i_ty = cs.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wop_i = cs.function("dx.op.waveActiveOp.i32", wop_i_ty, Some(Attr::NoUnwind), false);
+        let wbit_ty = cs.func_ty(i32t, vec![i32t, i32t, i8t]);
+        let wbit_f = cs.function("dx.op.waveActiveBit.i32", wbit_ty, Some(Attr::NoUnwind), false);
+        let wpre_i_ty = cs.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+        let wpre_i = cs.function("dx.op.wavePrefixOp.i32", wpre_i_ty, Some(Attr::NoUnwind), false);
+
+        let (c0, c1, c4, c93) = (cs.i32(0), cs.i32(1), cs.i32(4), cs.i32(93));
+        let (c116, c118, c119, c120, c121, c140, c217) = (cs.i32(116), cs.i32(118), cs.i32(119), cs.i32(120), cs.i32(121), cs.i32(140), cs.i32(217));
+        let (b0, b1, b2, fl, iu) = (cs.i8(0), cs.i8(1), cs.i8(2), cs.bool(false), cs.undef(i32t));
+        let uav_bind = cs.aggregate(bind_t, &[c0, c0, c1, b1]);
+        let h_uav = cs.call(bb, mk_h, vec![c217, uav_bind, c0, fl]);
+        let tid = cs.call(bb, tid_f, vec![c93, c0]);
+        let tid_f32 = cs.cast(bb, Cast::Bitcast, tid, f32t);
+        let pred = cs.cmp(bb, 33, tid, c0);
+        let bal = cs.call(bb, bal_f, vec![c116, pred]);
+        let bal0 = cs.extract(bb, bal, 0);
+        let f_i = cs.call(bb, rf_i, vec![c118, tid]);
+        let f_f = cs.call(bb, rf_f, vec![c118, tid_f32]);
+        let f_fi = cs.cast(bb, Cast::Bitcast, f_f, i32t);
+        let umin_i = cs.call(bb, wop_i, vec![c119, tid, b2, b1]);
+        let or_i = cs.call(bb, wbit_f, vec![c120, tid, b1]);
+        let pre_i = cs.call(bb, wpre_i, vec![c121, tid, b0, b1]);
+        let mut acc = cs.bin(bb, Bin::Add, bal0, f_i);
+        for v in [f_fi, umin_i, or_i, pre_i] {
+            acc = cs.bin(bb, Bin::Add, acc, v);
+        }
+        let _ = cs.call(bb, st_f, vec![c140, h_uav, c0, iu, acc, iu, iu, iu, b1, c4]);
+        cs.terminate(bb, DxTerm::Ret);
+
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let cs_bc = lower_compute_module(&cs, [32, 1, 1], &slots).expect("lower compute wave ops");
+        if let Some(ll) = verify_and_dis_bc("comp-wave-bare", &cs_bc) {
+            assert!(!ll.contains("@air.simd_is_helper_thread"), "compute shader must not query helper status:\n{ll}");
+            assert!(ll.contains("@air.simd_broadcast_first.u.i32("), "compute waveReadLaneFirst.i32 must stay bare:\n{ll}");
+            assert!(ll.contains("@air.simd_broadcast_first.f32("), "compute waveReadLaneFirst.f32 must stay bare:\n{ll}");
+        }
     }
 }
