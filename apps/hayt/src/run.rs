@@ -261,6 +261,10 @@ pub fn run(
             }
         }
     }
+    // The fill of the batch lists without a masked store; before the masked stores are redone, which leaves it alone.
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::batch_fill::install(image.base(), image.info().size_of_image as usize) };
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`HAYT_FAULT_TRACKING=1`) can run under Rosetta.
     if let (Some(which), Some(original)) = (patching, original) {

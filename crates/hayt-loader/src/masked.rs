@@ -571,6 +571,14 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
         if used + code.len() > SIZE {
             break;
         }
+        // A store that another patch has already replaced (`crate::batch_fill`)
+        // is no longer there to redo.
+        // SAFETY: the site is the title's mapped code.
+        let there = unsafe { std::slice::from_raw_parts(site as *const u8, store.len) };
+        if code_at(info, file, *rva).is_none_or(|(code, at)| code[at..at + store.len] != *there) {
+            tracing::debug!(rva = format_args!("{rva:#x}"), "masked store already replaced");
+            continue;
+        }
         let mut old = 0;
         // SAFETY: our pool has room for the code; the site is the title's
         // code, writable for the moment of the write, before any title
