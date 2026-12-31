@@ -107,6 +107,8 @@ pub(crate) enum Kind {
     RtLane = 52,
     /// `HAYT_MTL4_RT_LANE`: waits for any structure work running beside the stream.
     RtJoin = 53,
+    /// The depth bounds test's range, 0..1 for none ([`Stream::depth_bounds`]).
+    DepthBounds = 54,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -1083,6 +1085,12 @@ impl Stream {
 
     pub(crate) fn stencil_ref(&mut self, front: u32, back: u32) {
         self.push(Kind::StencilRef, &[u64::from(front), u64::from(back)]);
+    }
+
+    /// `OMSetDepthBounds` for the draws that follow in the pass: `bounds` as [`crate::depth_bounds::range`] gives them.
+    /// A pass begins with [`crate::depth_bounds::OFF`].
+    pub(crate) fn depth_bounds(&mut self, bounds: [f32; 2]) {
+        self.push(Kind::DepthBounds, &[pair(bounds[0], bounds[1])]);
     }
 
     /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.

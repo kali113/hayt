@@ -118,7 +118,7 @@ static NTSTATUS submit(void *p)
         struct draw_info last_info = {0};
         bool has_info = false;
         int cur_fused_geom = 0;
-        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_bounds = DEPTH_BOUNDS_OFF, cur_rh[4][2] = {{0}};
         unsigned cur_r_bind_mask[4] = {7u, 7u, 7u, 7u};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
@@ -201,7 +201,7 @@ static NTSTATUS submit(void *p)
 #endif
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_c_bind_mask = 7u; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
-    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
+    cur_rpipe = 0; cur_rdstate = ~0ull; cur_bounds = DEPTH_BOUNDS_OFF; memset(cur_rh, 0, sizeof(cur_rh)); cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
 #define END_COMPUTE if (compute) { if (compute_need_barrier && profile_cpu) atomic_fetch_add(&bar_skipped, 1); [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
@@ -1855,7 +1855,10 @@ static NTSTATUS submit(void *p)
                         cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u;
                     }
                 }
-                if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
+                if (cur_rdstate != o[1]) {
+                    if (!depth_bounds_none(cur_bounds)) [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth];
+                    cur_rdstate = o[1];
+                }
                 if (fg_pass_desc) {
                     NSNumber *cw = objc_getAssociatedObject(OBJ(o[0]), &fg_color_writes_key);
                     fg_pipe_writes = cw ? cw.unsignedIntValue : 0u;
@@ -1916,6 +1919,10 @@ static NTSTATUS submit(void *p)
                     cur_blend[0] = o[0]; cur_blend[1] = o[1]; cur_has_blend = 1;
                     [render setBlendColorRed:as_float(o[0]) green:as_float(o[0] >> 32) blue:as_float(o[1]) alpha:as_float(o[1] >> 32)];
                 }
+                break;
+            case K_DEPTH_BOUNDS:
+                if (len != 2 || !render) { ok = 0; break; }
+                depth_bounds_set(render, &cur_bounds, o[0], cur_rdstate && cur_rdstate != ~0ull ? OBJ(cur_rdstate) : default_depth);
                 break;
             case K_STENCIL_REF:
                 if (len != 3 || !render) { ok = 0; break; }

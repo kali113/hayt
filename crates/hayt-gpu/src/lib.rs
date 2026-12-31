@@ -148,6 +148,8 @@ mod aside;
 // mac: buffer view entries kept until their own wrap goes; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod kept_by_wrap;
+#[cfg(any(windows, target_os = "macos", test))]
+mod depth_bounds;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(windows, test))]

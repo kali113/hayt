@@ -675,7 +675,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         struct bound_args compute_args = {0}, render_args[4] = {{0}};
         int cur_ctlab = 0;
         int cur_fused_geom = 0;
-        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_bounds = DEPTH_BOUNDS_OFF, cur_rh[4][2] = {{0}};
         unsigned cur_r_bind_mask[4] = {7u, 7u, 7u, 7u};
         int cur_rtlab[4] = {0}, at_r_bound[4] = {0};
         const u64 *vertex_slots[25] = {0};
@@ -718,7 +718,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     compute_args = (struct bound_args){0}; \
 } while (0)
 #define M4_RESET_R() do { \
-    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); \
+    cur_rpipe = 0; cur_rdstate = ~0ull; cur_bounds = DEPTH_BOUNDS_OFF; memset(cur_rh, 0, sizeof(cur_rh)); \
     cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; \
     memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(render_args, 0, sizeof(render_args)); \
     memset(at_r_bound, 0, sizeof(at_r_bound)); memset(vertex_slots, 0, sizeof(vertex_slots)); \
@@ -1451,7 +1451,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         } else if (cur_begin) {
                             const u64 *saved_begin = cur_begin;
                             u64 saved_pw = pass_w, saved_ph = pass_h;
-                            u64 saved_rp = cur_rpipe, saved_rds = cur_rdstate;
+                            u64 saved_rp = cur_rpipe, saved_rds = cur_rdstate, saved_bounds = cur_bounds;
                             int saved_hr = cur_has_raster, saved_hb = cur_has_blend, saved_hs = cur_has_sref;
                             u64 saved_ras[7], saved_bl[2], saved_sr[2];
                             memcpy(saved_ras, cur_raster, sizeof(saved_ras));
@@ -1541,6 +1541,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 [r4 setDepthStencilState:saved_rds ? OBJ(saved_rds) : default_depth];
                                 cur_rdstate = saved_rds;
                             }
+                            cur_bounds = DEPTH_BOUNDS_OFF; // the new encoder's
+                            if (saved_bounds != cur_bounds)
+                                depth_bounds_set(r4, &cur_bounds, saved_bounds, saved_rds && saved_rds != ~0ull ? OBJ(saved_rds) : default_depth);
                             if (saved_hr) {
                                 [r4 setCullMode:(MTLCullMode)saved_ras[0]];
                                 [r4 setFrontFacingWinding:(MTLWinding)saved_ras[1]];
@@ -2024,6 +2027,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     in_merged_gap = 0;
                     merged_passes_remaining--;
                     cur_begin = o;
+                    // The recorder begins a pass with the bounds off; this one goes on in the last one's encoder.
+                    if (cur_bounds != DEPTH_BOUNDS_OFF)
+                        depth_bounds_set(r4, &cur_bounds, DEPTH_BOUNDS_OFF, cur_rdstate && cur_rdstate != ~0ull ? OBJ(cur_rdstate) : default_depth);
                     if (profile_cpu) {
                         atomic_fetch_add(&bp_passes, 1);
                         atomic_fetch_add(&tbdr_pass_merged, 1);
@@ -2642,7 +2648,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 if (cur_rdstate != o[1]) {
-                    [r4 setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth];
+                    if (!depth_bounds_none(cur_bounds)) [r4 setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth];
                     cur_rdstate = o[1];
                 }
                 if (fg_pass_desc) {
@@ -2703,6 +2709,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [r4 setBlendColorRed:as_float(o[0]) green:as_float(o[0] >> 32)
                                     blue:as_float(o[1]) alpha:as_float(o[1] >> 32)];
                 }
+                break;
+            case K_DEPTH_BOUNDS:
+                if (len != 2 || !r4) { ok = 0; break; }
+                depth_bounds_set(r4, &cur_bounds, o[0], cur_rdstate && cur_rdstate != ~0ull ? OBJ(cur_rdstate) : default_depth);
                 break;
             case K_STENCIL_REF:
                 if (len != 3 || !r4) { ok = 0; break; }
