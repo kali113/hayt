@@ -270,6 +270,10 @@ Adapted code
   mipcard.rs (what a GPU error lost is brought to the card again), adapted from
   HybridMac (GPL-3.0-or-later), Copyright (C) 2026 bobaknabe, and changed for
   Hayt. Under that project's additional term (GPL version 3, section 7 b):
+- bridge/metal/mtl4-cmd-submit.h: no more than eight new bottom-level ray
+  tracing structures built side by side, the rule taken from HybridMac (commit
+  54dbd60, GPL-3.0-or-later), written for Hayt. Under that project's additional
+  term (GPL version 3, section 7 b):
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
 - crates/hayt-formats/src/texture/render.rs and the maps of pools and rivers in

@@ -626,6 +626,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int rt_ind_count = 0, blas_cb_count = 0;
         u64 acc_dst[256], acc_src[256];
         u64 acc_sb[256], acc_se[256];
+        uint8_t acc_new[256];               // 1: a bottom level built from nothing, not refitted
         int acc_n = 0, acc_has_blas = 0, acc_has_tlas = 0;
 
         // Compute & render CPU shadow caches.
@@ -3196,13 +3197,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_PREP_ACCEL();
                 if (!ok) break;
                 M4_GT_OWNED(GT_ACCEL);
-                int acc_haz = acc_has_tlas;
+                int acc_haz = acc_has_tlas, fresh = 0;
                 if (!acc_haz) {
                     for (int i = 0; i < acc_n; i++) {
+                        fresh += acc_new[i];
                         if (acc_dst[i] == o[0] || acc_src[i] == o[0] || (rt_at < acc_se[i] && acc_sb[i] < rt_at + rt_need)) { acc_haz = 1; break; }
                     }
                 }
-                if (acc_haz || acc_n >= 256) {
+                // No more than eight bottom levels are built from nothing side by side: an M3 Max never got done with
+                // an order that built 256 at once, where the world is loaded. Refits are not counted.
+                const int is_new = !(o[1] & 0x100);
+                if (acc_haz || acc_n >= 256 || (is_new && fresh >= 8)) {
                     [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
@@ -3218,7 +3223,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 } else {
                     [ce4 buildAccelerationStructure:OBJ(o[0]) descriptor:desc scratchBuffer:srange];
                 }
-                acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_n++;
+                acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_new[acc_n] = is_new; acc_n++;
                 acc_has_blas = 1;
                 ce4_stages_dirty |= MTLStageAccelerationStructure;
                 if (++blas_cb_count >= 128) {
@@ -3270,7 +3275,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [ce4 buildAccelerationStructure:OBJ(o[0]) descriptor:tdesc scratchBuffer:tscratch];
                 }
                 if (acc_n < 256) {
-                    acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_n++;
+                    acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_new[acc_n] = 0; acc_n++;
                 }
                 acc_has_tlas = 1;
                 ce4_stages_dirty |= MTLStageAccelerationStructure;
@@ -3301,7 +3306,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 if (o[2]) [ce4 copyAndCompactAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
                 else [ce4 copyAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
-                acc_dst[acc_n] = o[0]; acc_src[acc_n] = o[1]; acc_sb[acc_n] = 0; acc_se[acc_n] = 0; acc_n++;
+                acc_dst[acc_n] = o[0]; acc_src[acc_n] = o[1]; acc_sb[acc_n] = 0; acc_se[acc_n] = 0; acc_new[acc_n] = 0; acc_n++;
                 acc_has_blas = 1;
                 ce4_stages_dirty |= MTLStageAccelerationStructure;
                 break;
