@@ -167,6 +167,8 @@ for test_script in \
     tools/tests/draw-runs.sh \
     tools/tests/redstone-marks.sh \
     tools/tests/depth-bounds.sh \
+    tools/tests/icb-plan.sh \
+    tools/tests/icb-draws.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \
     tools/tests/redstone-worker.sh \

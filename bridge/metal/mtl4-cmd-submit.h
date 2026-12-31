@@ -470,10 +470,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         pass_scan_begin(&pass_scan);
         u64 pass_no = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0;
+        struct icb_need icb_need = { { 0 }, 0, 0 };
+        const u64 icb_least = icb_mode() == ICB_OFF ? ~0ull : icb_mode() == ICB_ALL ? 1 : ICB_LEAST;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (!l || l > a->words - i) break;
             pass_scan_step(&pass_scan, k, l, w + i + 1);
+            icb_need_step(&icb_need, k, l, w + i + 1, icb_least);
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -503,8 +506,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             i += l;
         }
 
+        scratch_bytes += icb_need.draws * sizeof(struct icb_job);
+
         // Acquire pooled indirect clamping scratch buffer.
         u64 done_serial = mtl4_safe_done_serial();
+        struct icb_sub icb;
+        icb_begin(&icb, &icb_need, indirect, done_serial);
         static id<MTLBuffer> m4_scratch_buf[32];
         static u64 m4_scratch_serial[32];
         static int m4_scratch_slot = 0;
@@ -614,6 +621,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
             free(clamped_at);
             free(rect_offs);
+            icb_end(&icb, 0);
             a->serial = last_serial;
             a->ok = 1;
             pthread_mutex_unlock(&submit_lock);
@@ -2024,6 +2032,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     break;
                 }
+                const struct icb_draw *cmds = rect_expanded_next || occ.active || lamp_layers || cur_bounds != DEPTH_BOUNDS_OFF
+                    ? NULL : icb_ready(&icb, k, cur_rpipe);
+                if (cmds) {
+                    // The same pipeline in the form Metal wants here; it may stay bound, draws are the same with either.
+                    [r4 setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)cmds->with];
+                    if (cmds->mesh) M4_MESH_DIRTY_WAR(0);
+                    [r4 executeCommandsInBuffer:icb_pool[cmds->mesh][icb.slot[cmds->mesh]].commands indirectBuffer:sgpu + cmds->job];
+                    break;
+                }
                 for (u64 r = 0; r < records; r++) {
                     u64 rec = off + 20 * r;
                     if (o[0] == 0 || (o[0] == 1 && rect_expanded_next)) {
@@ -2338,6 +2355,21 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             compute_dirty = 0;
                         }
                         mtl4_dispatch_clamp_batch(ce4, at_c, scratch, jobs_off, ji);
+                        u64 icb_jobs[2], icb_at[2];
+                        icb_plan(&icb, w, at + len, scan_end, 0, indirect_seen, clamped_at, scratch, &scratch_used, icb_jobs, icb_at);
+                        if (icb_jobs[0] || icb_jobs[1]) {
+                            // The records are the clamp program's; the render pass's fence waits for the commands as for them.
+                            [ce4 barrierAfterEncoderStages:MTLStageDispatch
+                                       beforeEncoderStages:MTLStageDispatch
+                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                            for (int m = 0; m < 2; m++) {
+                                if (!icb_jobs[m]) continue;
+                                [ce4 setComputePipelineState:icb_program(m)];
+                                [at_c setAddress:scratch.gpuAddress + icb_at[m] atIndex:0];
+                                [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)icb_jobs[m], 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            }
+                        }
                         ce4_stages_dirty |= MTLStageDispatch;
                         M4_RESET_C();
                     }
@@ -4765,6 +4797,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 free(drawn);
             }
         }
+        void (^icb_read)(void) = ok ? icb_reader(&icb, scratch) : nil;
+        if (icb_read) {
+            if (!cb_post_done) cb_post_done = [NSMutableArray new];
+            [cb_post_done addObject:[^(int ok_done) { if (ok_done) icb_read(); } copy]];
+        }
         free(clamped_at);
         free(rect_offs);
 
@@ -4776,6 +4813,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
                 if (event) hg_tell(q4, event, err_serial);
             }
+            icb_end(&icb, mid_committed ? last_serial : 0);
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
             if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
@@ -4792,6 +4830,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         atomic_store_explicit(&mtl4_last_serial_pub, serial, memory_order_release);
         if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = serial;
         if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = serial;
+        icb_end(&icb, serial);
 
         dispatch_semaphore_t done_sem = mtl4_sem[slot];
         id done_gth = gt4_heap;
