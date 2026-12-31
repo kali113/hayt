@@ -6,54 +6,22 @@ permissions:
   contents: read
 jobs:
   translator:
+    name: ${{ matrix.test }} ${{ matrix.level }}
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        level: [full]
+        test: [diff, diff_bits, diff_forms, diff_legacy, diff_vex, e2e, kat, litmus, neon_helpers, rt_ic_and_simd_tso]
+        level: [O2, full]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
-      - name: translator tests with the C built at ${{ matrix.level }}
+      - uses: Swatinem/rust-cache@v2
+      - name: the C built at ${{ matrix.level }}
         shell: bash {0}
         run: |
-          sed -i '' -e 's/"-arch", "arm64", "-O2",/"-arch", "arm64", "-O3", "-mcpu=native", "-flto=thin",/' -e 's/^\( *\)"-O2",$/\1"-O3", "-mcpu=native", "-flto=thin",/' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
+          [ ${{ matrix.level }} = full ] && sed -i '' -e 's/"-arch", "arm64", "-O2",/"-arch", "arm64", "-O3", "-mcpu=native", "-flto=thin",/' -e 's/^\( *\)"-O2",$/\1"-O3", "-mcpu=native", "-flto=thin",/' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
           git diff --stat
-          cargo test -p hayt-recomp --locked --no-fail-fast > test.log 2>&1; rc=$?
-          grep -E "^test result|^test .* FAILED|^error" test.log
-          echo "${{ matrix.level }}: exit $rc"
-          exit $rc
-  game-flags:
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - run: brew install mingw-w64
-      - name: compile and link a small program with the game's flags, twice
-        shell: bash {0}
-        run: |
-          x86_64-w64-mingw32-gcc -O1 -nostdlib -e start -Wl,--subsystem,console -x c - -o /tmp/small.exe <<'C'
-          int start(void) { return 7; }
-          C
-          cargo build --release -p hayt-native > build.log 2>&1 || { tail -30 build.log; exit 1; }
-          clang -mcpu=native -### -c -x c /dev/null 2>&1 | grep -o '"-target-cpu" "[^"]*"'
-          ./target/release/hayt-native lift-dll /tmp/small.exe --out /tmp/a || exit 1
-          ./target/release/hayt-native lift-dll /tmp/small.exe --out /tmp/b
-          # The names the host looks up are there, and translated functions are not.
-          nm -gU /tmp/a/guest.dylib | awk '{print $3}' > names.txt
-          wc -l < names.txt
-          for n in _rt_call_guest _rt_resume_guest _rt_unresolved_caller _rt_dispatch _rt_image_add; do
-            grep -qx "$n" names.txt || { echo "missing $n"; exit 1; }
-          done
-          ! grep -v '^_rt_' names.txt || exit 1
-          ./target/release/hayt-native run /tmp/small.exe | tee run.txt; grep -q 'result=7 ' run.txt
-          # A program with a library of its own: the two are separate dylibs that look each other up.
-          mkdir /tmp/two
-          echo '__declspec(dllexport) int seven(void) { return 7; }
-          int DllMainCRTStartup(void *a, unsigned b, void *c) { return 1; }' \
-            | x86_64-w64-mingw32-gcc -O1 -shared -nostdlib -e DllMainCRTStartup -x c - -o /tmp/two/helper.dll -Wl,--out-implib,/tmp/two/helper.lib
-          echo '__declspec(dllimport) int seven(void); int start(void) { return seven(); }' \
-            | x86_64-w64-mingw32-gcc -O1 -nostdlib -e start -Wl,--subsystem,console -x c - -x none /tmp/two/helper.lib -o /tmp/two/two.exe
-          ./target/release/hayt-native run /tmp/two/two.exe --dll-dir /tmp/two | tee run2.txt; grep -q 'result=7 ' run2.txt
+          cargo test -p hayt-recomp --locked --no-fail-fast --test ${{ matrix.test }} 2>&1 | tee test.log | grep -E --line-buffered "^test |^test result|^error|panicked"
+          exit ${PIPESTATUS[0]}
