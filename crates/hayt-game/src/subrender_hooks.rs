@@ -59,7 +59,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::subrender::{Act, By, Fill, Subrender, Table};
 
-#[cfg(target_arch = "x86_64")]
 #[path = "subrender_lpt.rs"]
 mod lpt;
 
@@ -539,6 +538,17 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     result
 }
 
+/// ARM64EC keeps the title's recording threads: only the frame's splits.
+#[cfg(not(target_arch = "x86_64"))]
+extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
+    lpt::begin_frame_splits(list);
+    let result = original(list, b, c, d);
+    lpt::end_frame_splits();
+    result
+}
+
 /// The function of `reset` as it was.
 static RESET: AtomicUsize = AtomicUsize::new(0);
 
@@ -810,7 +820,16 @@ pub fn recording_threads(base: usize) {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn recording_threads(_base: usize) {
+pub fn recording_threads(base: usize) {
+    // The lighting split and job order need only the table and the title's
+    // own five threads.
+    match crate::tables::subrender(None) {
+        Ok((s, origin)) => match fits(s).and_then(|()| table_matches(s, base)) {
+            Ok(()) => lpt::install_lpt_scheduler(s, base, BUILT, run_phases as *const () as usize, &RUN_PHASES),
+            Err(e) => tracing::warn!("subrender splits: the image is not the code the table ({origin}) names: {e}"),
+        },
+        Err(e) => tracing::debug!("subrender splits: {e}"),
+    }
     if std::env::var("HAYT_SUBRENDER_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > BUILT) {
         tracing::warn!("recording threads: extra workers require x86_64 thunks; keeping the title's {BUILT} on ARM64EC");
     }

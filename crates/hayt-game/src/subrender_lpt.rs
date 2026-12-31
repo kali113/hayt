@@ -8,7 +8,7 @@
 //! (4-way; tiers with `HAYT_LIGHTING_SPLIT_3WAY` / `_4WAY`),
 //! `HAYT_LIGHTING_BOOST` (priority from `HAYT_SUBRENDER_BOOST_PRIORITY`).
 //! Opt-in: `HAYT_P11_SPLIT=1`, `HAYT_RT_PHASE_BOOST=1`.
-//! x86_64 guests only; measured on no Apple chip with these defaults.
+//! x86_64 and ARM64EC guests; measured on no Apple chip with these defaults.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -1560,7 +1560,10 @@ unsafe fn read_tls_base() -> usize {
     let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
     let table: *const usize;
     unsafe {
+        #[cfg(target_arch = "x86_64")]
         std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+        #[cfg(target_arch = "arm64ec")]
+        std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
         *table.add(idx)
     }
 }
@@ -2295,6 +2298,7 @@ extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
     f(ctx, marker_id)
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn hayt_light_at_3f();
     fn hayt_light_at_5120();
@@ -2317,6 +2321,10 @@ unsafe extern "C" {
 //
 // Stack: the title's call site has rsp 16-aligned; four pushes keep it so,
 // and `sub rsp, 0x60` reserves the 32-byte shadow space plus xmm0..xmm3.
+//
+// An ARM64EC guest cannot assemble x86-64, so it writes the same stubs as
+// bytes at run time (`split_stub`).
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     "
     .globl hayt_light_at_3f
@@ -2508,6 +2516,155 @@ hayt_p11_at_6d:
     resume_p11_58 = sym P11_58_RESUME,
     resume_p11_6d = sym P11_6D_RESUME,
 );
+
+/// What one split stub does around the frame all of them share.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+struct StubSpec {
+    /// Sets the helper's arguments; nothing for a helper that takes none.
+    args: &'static [u8],
+    /// The Rust helper: 0 to run the original call, else where to go.
+    helper: u64,
+    /// The function the patched call named.
+    original: u64,
+    /// The instruction after the patched call.
+    resume: u64,
+    /// The `3f` stub: 16 more bytes of frame, whose first 8 the helper
+    /// writes and the redirect takes in rdi.
+    rdi_out: bool,
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+const ARGS_3F: &[u8] = &[0x48, 0x89, 0xD9, 0x48, 0x8D, 0x54, 0x24, 0x60]; // mov rcx, rbx / lea rdx, [rsp+60h]
+#[cfg(not(target_arch = "x86_64"))]
+const ARGS_RDI: &[u8] = &[0x48, 0x89, 0xF9]; // mov rcx, rdi
+
+/// The x86-64 code of one split stub, the same as its `global_asm` twin but
+/// with its addresses in the code.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn split_stub(spec: &StubSpec) -> Vec<u8> {
+    let frame = if spec.rdi_out { 0x70 } else { 0x60 };
+    let mov_rax = |code: &mut Vec<u8>, value: u64| {
+        code.extend([0x48, 0xB8]);
+        code.extend(value.to_le_bytes());
+    };
+    // push rcx, rdx, r8, r9 / sub rsp, frame
+    let mut code = vec![0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, frame];
+    // movups [rsp+20h..50h], xmm0..xmm3
+    let xmm = [[0x44, 0x24, 0x20], [0x4C, 0x24, 0x30], [0x54, 0x24, 0x40], [0x5C, 0x24, 0x50]];
+    for at in xmm {
+        code.extend([0x0F, 0x11]);
+        code.extend(at);
+    }
+    code.extend_from_slice(spec.args);
+    mov_rax(&mut code, spec.helper);
+    code.extend([0xFF, 0xD0]); // call rax
+    for at in xmm {
+        code.extend([0x0F, 0x10]);
+        code.extend(at);
+    }
+    if spec.rdi_out {
+        code.extend([0x4C, 0x8B, 0x54, 0x24, 0x60]); // mov r10, [rsp+60h]
+    }
+    // add rsp, frame / pop r9, r8, rdx, rcx / test rax, rax / jnz redirect
+    code.extend([0x48, 0x83, 0xC4, frame, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x48, 0x85, 0xC0, 0x75, 26]);
+    // The original: mov rax, original / call rax / jmp [rip] -> resume
+    mov_rax(&mut code, spec.original);
+    code.extend([0xFF, 0xD0, 0xFF, 0x25, 0, 0, 0, 0]);
+    code.extend(spec.resume.to_le_bytes());
+    if spec.rdi_out {
+        code.extend([0x4C, 0x89, 0xD7]); // mov rdi, r10
+    }
+    code.extend([0xFF, 0xE0]); // jmp rax
+    code
+}
+
+/// Where each split stub starts, in the order of [`Stub`].
+#[derive(Clone, Copy)]
+enum Stub {
+    At3f,
+    At5120,
+    At49,
+    At63b4,
+    P11At58,
+    P11At6d,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn stub_addr(stub: Stub) -> Option<usize> {
+    Some(match stub {
+        Stub::At3f => hayt_light_at_3f as *const () as usize,
+        Stub::At5120 => hayt_light_at_5120 as *const () as usize,
+        Stub::At49 => hayt_light_at_49 as *const () as usize,
+        Stub::At63b4 => hayt_light_at_63b4 as *const () as usize,
+        Stub::P11At58 => hayt_p11_at_58 as *const () as usize,
+        Stub::P11At6d => hayt_p11_at_6d as *const () as usize,
+    })
+}
+
+/// ARM64EC: the stubs as x86-64 code in a page of ours, written once. The
+/// statics they read at x86-64 are set before the first call.
+#[cfg(not(target_arch = "x86_64"))]
+fn stub_addr(stub: Stub) -> Option<usize> {
+    static PAGE: OnceLock<Option<usize>> = OnceLock::new();
+    const STRIDE: usize = 256;
+    let page = *PAGE.get_or_init(|| {
+        let at = |slot: &AtomicUsize| slot.load(Ordering::Acquire) as u64;
+        let spec = |args, helper: *const (), original: &AtomicUsize, resume: &AtomicUsize, rdi_out| StubSpec {
+            args,
+            helper: helper as u64,
+            original: at(original),
+            resume: at(resume),
+            rdi_out,
+        };
+        let marker = &LIGHT_MARKER_TARGET;
+        let code = [
+            spec(ARGS_3F, on_light_at_3f as *const (), marker, &LIGHT_3F_RESUME, true),
+            spec(&[], on_light_at_5120 as *const (), &LIGHT_5120_TARGET, &LIGHT_5120_RESUME, false),
+            spec(&[], on_light_at_49 as *const (), marker, &LIGHT_49_RESUME, false),
+            spec(&[], on_light_at_63b4 as *const (), &LIGHT_63B4_TARGET, &LIGHT_63B4_RESUME, false),
+            spec(ARGS_RDI, on_p11_at_58 as *const (), marker, &P11_58_RESUME, false),
+            spec(&[], on_p11_at_6d as *const (), marker, &P11_6D_RESUME, false),
+        ]
+        .map(|spec| split_stub(&spec));
+        executable_page(&code, STRIDE)
+    });
+    page.map(|page| page + stub as usize * STRIDE)
+}
+
+/// The pieces of code `stride` bytes apart in new read-and-execute memory,
+/// which ARM64EC runs as x86-64. Never freed.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn executable_page(code: &[Vec<u8>], stride: usize) -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        fn VirtualProtect(addr: *const u8, size: usize, protect: u32, old: *mut u32) -> i32;
+        fn FlushInstructionCache(process: isize, addr: *const u8, size: usize) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+    if code.iter().any(|piece| piece.len() > stride) {
+        return None;
+    }
+    let size = code.len() * stride;
+    // SAFETY: a private allocation of `size` bytes, written while writable
+    // and then only executed.
+    unsafe {
+        let page = VirtualAlloc(std::ptr::null(), size, 0x3000, 0x04);
+        if page.is_null() {
+            return None;
+        }
+        std::ptr::write_bytes(page, 0xCC, size);
+        for (n, piece) in code.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(piece.as_ptr(), page.add(n * stride), piece.len());
+        }
+        let mut old = 0;
+        if VirtualProtect(page, size, 0x20, &mut old) == 0 {
+            return None;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, size);
+        Some(page as usize)
+    }
+}
 
 /// Parses `HAYT_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
 /// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
@@ -2931,6 +3088,10 @@ pub(super) fn install_lpt_scheduler(
             false
         };
 
+        // The stubs exist, or there is no page for them and nothing splits.
+        let free_ok = free_ok && stub_addr(Stub::At3f).is_some();
+        let at = |stub| stub_addr(stub).unwrap_or_default();
+
         // 4. Lighting split (2-way -> 3-way -> 4-way). Each tier is verified
         //    and placed whole or not at all; a later tier failing leaves the
         //    earlier, complete tiers in use. The split stubs are entered by
@@ -2942,9 +3103,9 @@ pub(super) fn install_lpt_scheduler(
                     install_sites(
                         base,
                         &[
-                            (SITE_LIGHT_3F, jump(hayt_light_at_3f as *const () as usize)),
+                            (SITE_LIGHT_3F, jump(at(Stub::At3f))),
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
-                            (SITE_LIGHT_49, jump(hayt_light_at_49 as *const () as usize)),
+                            (SITE_LIGHT_49, jump(at(Stub::At49))),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
                             (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
                         ],
@@ -2961,7 +3122,7 @@ pub(super) fn install_lpt_scheduler(
                                 base,
                                 &[
                                     (SITE_LIGHT_48, call(light_at_48 as *const () as usize)),
-                                    (SITE_LIGHT_63B4, jump(hayt_light_at_63b4 as *const () as usize)),
+                                    (SITE_LIGHT_63B4, jump(at(Stub::At63b4))),
                                 ],
                             )
                         });
@@ -2974,7 +3135,7 @@ pub(super) fn install_lpt_scheduler(
                         }
                     }
                     if three_way_ok && lighting_split_4way_enabled() {
-                        match install_sites(base, &[(SITE_LIGHT_5120, jump(hayt_light_at_5120 as *const () as usize))]) {
+                        match install_sites(base, &[(SITE_LIGHT_5120, jump(at(Stub::At5120)))]) {
                             Ok(()) => {
                                 SPLIT_4WAY_INSTALLED.store(true, Ordering::Release);
                                 four_way_ok = true;
@@ -2997,8 +3158,8 @@ pub(super) fn install_lpt_scheduler(
                 install_sites(
                     base,
                     &[
-                        (SITE_P11_58, jump(hayt_p11_at_58 as *const () as usize)),
-                        (SITE_P11_6D, jump(hayt_p11_at_6d as *const () as usize)),
+                        (SITE_P11_58, jump(at(Stub::P11At58))),
+                        (SITE_P11_6D, jump(at(Stub::P11At6d))),
                     ],
                 )
             });
@@ -3114,6 +3275,50 @@ mod tests {
         assert!(out.iter().position(|&t| t == 1) < out.iter().position(|&t| t == 3));
         assert!(out.iter().position(|&t| t == 4) < out.iter().position(|&t| t == 2));
         assert!(out.iter().position(|&t| t == 4) < out.iter().position(|&t| t == 3));
+    }
+
+    static STUB_REDIRECT: AtomicUsize = AtomicUsize::new(0);
+    static STUB_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn stub_helper(rbx: usize, rdi_out: *mut usize) -> usize {
+        STUB_SEEN.store(rbx, Ordering::SeqCst);
+        // SAFETY: the stub's own stack slot.
+        unsafe { rdi_out.write(0x5150) };
+        STUB_REDIRECT.load(Ordering::SeqCst)
+    }
+
+    /// The written stub as x86-64 code enters it (natively, or emulated under
+    /// ARM64EC): both ways out keep the stack and the registers.
+    #[test]
+    fn a_written_split_stub_calls_rust_and_takes_both_ways_out() {
+        // add rsp, 28h / pop rdi / pop rbx / ret
+        let leave: [u8; 7] = [0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5B, 0xC3];
+        // mov eax, 11 / ret
+        let original = vec![0xB8, 11, 0, 0, 0, 0xC3];
+        // mov rax, rdi / leave
+        let redirect = [&[0x48, 0x89, 0xF8][..], &leave].concat();
+        let pieces = executable_page(&[original, redirect, leave.to_vec()], 64).unwrap();
+        let stub = split_stub(&StubSpec {
+            args: ARGS_3F,
+            helper: stub_helper as *const () as u64,
+            original: pieces as u64,
+            resume: pieces as u64 + 128,
+            rdi_out: true,
+        });
+        let stub = executable_page(&[stub], 256).unwrap();
+        // push rbx / push rdi / sub rsp, 28h / mov rbx, 1234h / jmp [rip] -> stub
+        let mut enter = vec![0x53, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0xBB];
+        enter.extend(0x1234u64.to_le_bytes());
+        enter.extend([0xFF, 0x25, 0, 0, 0, 0]);
+        enter.extend((stub as u64).to_le_bytes());
+        let enter = executable_page(&[enter], 64).unwrap();
+        // SAFETY: the code above is a whole `extern "system"` function.
+        let run: extern "system" fn() -> usize = unsafe { std::mem::transmute(enter) };
+        STUB_REDIRECT.store(0, Ordering::SeqCst);
+        assert_eq!(run(), 11);
+        assert_eq!(STUB_SEEN.load(Ordering::SeqCst), 0x1234);
+        STUB_REDIRECT.store(pieces + 64, Ordering::SeqCst);
+        assert_eq!(run(), 0x5150);
     }
 
     #[test]

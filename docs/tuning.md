@@ -861,7 +861,7 @@ All switches below are shader-cache-neutral (no retranslation required).
   (supported build only; each site byte-checked independently). `0` turns them
   off. Earlier GPU-bound M4 Max runs showed occasional skipped frames in one
   pass; not measured again.
-- **`HAYT_LIGHTING_SPLIT`** *(default on, x86_64 guests only)*: Records the
+- **`HAYT_LIGHTING_SPLIT`** *(default on)*: Records the
   lighting phase in up to four parts on separate threads, with
   `HAYT_LIGHTING_BOOST` and the `HAYT_SUBRENDER_LPT` job order (both on too).
   `0` turns each off. Not measured on any Apple chip with these defaults.
