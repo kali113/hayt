@@ -29,6 +29,10 @@
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
+// Written for more of the title's functions than are replaced here.
+#[allow(dead_code)]
+mod four;
+pub mod small_hidden;
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]

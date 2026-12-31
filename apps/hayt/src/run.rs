@@ -952,6 +952,10 @@ pub fn run(
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe { hayt_loader::title_loops::install(image.base(), image.info().size_of_image as usize) };
+    // The small triangles of the search for hidden objects in NEON (ARM64EC).
+    // SAFETY: mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe { hayt_loader::small_hidden::install(image.base(), image.info().size_of_image as usize) };
     // Always-on queue-turn backoff for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
