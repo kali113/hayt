@@ -24,6 +24,7 @@
 //! left out on its own, and leaves another build as it is. On by default;
 //! `HAYT_TITLE_GUARDS=0` leaves all of them out.
 
+mod asm;
 mod entities;
 mod loading;
 mod menus;
@@ -49,6 +50,23 @@ struct Known {
     at: usize,
     len: usize,
     fnv: u64,
+}
+
+/// As [`Known`], by the first eight bytes of its BLAKE3.
+#[derive(Clone, Copy)]
+struct Print {
+    at: usize,
+    len: usize,
+    blake3: u64,
+}
+
+const fn print(at: usize, len: usize, blake3: u64) -> Print {
+    Print { at, len, blake3 }
+}
+
+fn blake3_start(bytes: &[u8]) -> u64 {
+    let hash = blake3::hash(bytes);
+    u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes"))
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -99,6 +117,106 @@ impl Title {
             }
         }
         Ok(())
+    }
+
+    /// [`Title::compare`] for code known by the start of its BLAKE3.
+    ///
+    /// # Safety
+    /// As [`Title::compare`].
+    unsafe fn compare_prints(self, prints: &[Print]) -> Result<(), String> {
+        for p in prints {
+            let at = self.address(p.at, p.len)?;
+            // SAFETY: inside the mapped image, by the check above.
+            if blake3_start(unsafe { std::slice::from_raw_parts(at as *const u8, p.len) }) != p.blake3 {
+                return Err(format!("title+{:#x} is not the code this was written for", p.at));
+            }
+        }
+        Ok(())
+    }
+
+    /// Several changes that are only right together: after an error the code
+    /// is as it was.
+    ///
+    /// # Safety
+    /// As [`install`], and `edit` only makes changes the title can run with
+    /// once all of them are made.
+    #[cfg(windows)]
+    unsafe fn together(self, edit: impl FnOnce(&mut Edits) -> Result<(), String>) -> Result<(), String> {
+        let mut edits = Edits { title: self, before: Vec::new() };
+        edit(&mut edits).inspect_err(|_| {
+            for (at, was) in edits.before.iter().rev() {
+                // SAFETY: the bytes that were there, over what was put there.
+                unsafe {
+                    let now = std::slice::from_raw_parts(*at as *const u8, was.len()).to_vec();
+                    let _ = hayt_loader::patch(*at, &now, was);
+                }
+            }
+        })
+    }
+}
+
+/// The changes made so far of a [`Title::together`]. Each names code by its
+/// offset and length; the caller compared it before.
+#[cfg(windows)]
+struct Edits {
+    title: Title,
+    before: Vec<(usize, Vec<u8>)>,
+}
+
+#[cfg(windows)]
+impl Edits {
+    fn make(
+        &mut self,
+        at: usize,
+        len: usize,
+        write: impl FnOnce(usize, &[u8]) -> Result<(), hayt_loader::DetourError>,
+    ) -> Result<(), String> {
+        let address = self.title.address(at, len)?;
+        // SAFETY: inside the mapped image.
+        let was = unsafe { std::slice::from_raw_parts(address as *const u8, len) }.to_vec();
+        write(address, &was).map_err(|e| format!("title+{at:#x}: {e}"))?;
+        self.before.push((address, was));
+        Ok(())
+    }
+
+    /// `new` over the code at `at`.
+    ///
+    /// # Safety
+    /// As [`hayt_loader::patch`].
+    unsafe fn patch(&mut self, at: usize, new: &[u8]) -> Result<(), String> {
+        // SAFETY: by contract.
+        self.make(at, new.len(), |address, was| unsafe { hayt_loader::patch(address, was, new) })
+    }
+
+    /// A jump to `stub` over the `len` bytes at `at`.
+    ///
+    /// # Safety
+    /// As [`hayt_loader::jump_stub`].
+    unsafe fn jump(&mut self, at: usize, len: usize, stub: &[u8]) -> Result<(), String> {
+        // SAFETY: by contract.
+        self.make(at, len, |address, was| unsafe { hayt_loader::jump_stub(address, was, stub) })
+    }
+
+    /// The call at `at` made one of `hook`.
+    ///
+    /// # Safety
+    /// As [`hayt_loader::call_site`].
+    unsafe fn call(&mut self, at: usize, hook: usize) -> Result<(), String> {
+        self.make(at, 5, |address, was| {
+            let was = was.try_into().expect("five bytes");
+            // SAFETY: by contract.
+            unsafe { hayt_loader::call_site(address, was, hook) }
+        })
+    }
+
+    /// `hook` in place of the function that starts with the `len` bytes at
+    /// `at`, or of the jump there to a function that ends this one.
+    ///
+    /// # Safety
+    /// As [`hayt_loader::replace`].
+    unsafe fn replace(&mut self, at: usize, len: usize, hook: usize) -> Result<(), String> {
+        // SAFETY: by contract.
+        self.make(at, len, |address, was| unsafe { hayt_loader::replace(address, was, hook) })
     }
 }
 
@@ -191,5 +309,42 @@ mod tests {
         assert!(known(1, 2, fnv1a(&[2, 3])).is_ok());
         assert!(known(1, 2, fnv1a(&[2, 4])).unwrap_err().contains("not the code"));
         assert!(known(3, 2, fnv1a(&[4, 5])).unwrap_err().contains("past the image"));
+        // BLAKE3's own test value for nothing.
+        assert_eq!(blake3_start(b""), 0xAF13_49B9_F5F9_A1A6);
+        let printed = |at, len, blake3| {
+            // SAFETY: the array above.
+            unsafe { title.compare_prints(&[print(at, len, blake3)]) }
+        };
+        assert!(printed(1, 2, blake3_start(&[2, 3])).is_ok());
+        assert!(printed(1, 2, blake3_start(&[2, 4])).unwrap_err().contains("not the code"));
+        assert!(printed(3, 2, blake3_start(&[4, 5])).unwrap_err().contains("past the image"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changes_made_together_are_undone_together() {
+        let image = testing::Image::new(&[]);
+        let code = [0x90u8, 0x90, 0x90, 0x90, 0xE8, 1, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90];
+        image.write(0x1000, &code);
+        let read = || {
+            // SAFETY: written above.
+            unsafe { std::slice::from_raw_parts((image.base + 0x1000) as *const u8, code.len()) }.to_vec()
+        };
+        let all = |fail: bool| {
+            // SAFETY: the code of the test's own image, which nothing runs.
+            unsafe {
+                image.title().together(|edits| {
+                    edits.patch(0x1000, &[1, 2])?;
+                    edits.call(0x1004, image.base)?;
+                    edits.jump(0x1009, 5, &[0xC3])?;
+                    edits.patch(0x1000, &[3])?;
+                    if fail { Err("no".into()) } else { Ok(()) }
+                })
+            }
+        };
+        assert_eq!(all(true).unwrap_err(), "no");
+        assert_eq!(read(), code);
+        all(false).unwrap();
+        assert_eq!((read()[..2].to_vec(), read()[4], read()[9]), (vec![3, 2], 0xE8, 0xE9));
     }
 }

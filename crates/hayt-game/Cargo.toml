@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 hayt-core.workspace = true
 hayt-formats.workspace = true
 hayt-loader.workspace = true

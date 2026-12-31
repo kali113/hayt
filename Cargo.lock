@@ -318,6 +318,7 @@ name = "hayt-game"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "hayt-core",
  "hayt-formats",
  "hayt-loader",
