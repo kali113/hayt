@@ -3933,6 +3933,7 @@ mod tests {
     // was replaced by a `jmp` to the split stub (`SiteHook::Jump`): the stub
     // must make the call itself, with the arguments and stack of the call
     // site, and come back to the instruction after it with the result.
+    #[cfg(target_arch = "x86_64")]
     std::arch::global_asm!(
         "
         .globl hayt_test_site_5120
@@ -3953,15 +3954,18 @@ mod tests {
         "
     );
 
+    #[cfg(target_arch = "x86_64")]
     unsafe extern "C" {
         fn hayt_test_site_5120(a: u64, b: u64) -> u64;
         fn hayt_test_resume_5120();
     }
 
+    #[cfg(target_arch = "x86_64")]
     extern "C" fn fake_5120_callee(a: u64, b: u64) -> u64 {
         a.wrapping_mul(3) ^ b
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jumped_split_stub_makes_the_original_call_and_resumes_after_the_site() {
         LIGHT_5120_TARGET.store(fake_5120_callee as *const () as usize, Ordering::Release);
