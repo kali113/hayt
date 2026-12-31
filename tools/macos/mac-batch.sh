@@ -120,6 +120,30 @@ lane3="$lane3
 $(printf 'ab/%s:crates\n' probe-spacing queue-turn sweep-picture tequila title-loops update-rollback wake-for-work watch-quiet x3-combined)
 ab/update-rollback:$t/bridge-config-apply.sh
 ab/x3-combined:all"
+# The branches pushed after that: their own checks and Rust tests; the whole host tests where a branch changes much.
+lane1="$lane1
+ab/eh-early-submit:tools/macos/tests/anti-lag.sh
+ab/eh-early-submit:crates
+ab/mw-fast-blas:crates
+ab/mw-lod-test:$t/as-heap.sh,$t/sampler-lod-bias.sh
+ab/mw-lod-test:crates
+pr/dpad-stick:all
+pr/dpad-stick:crates"
+lane2="$lane2
+ab/mw-m2-atomics:$t/air-direct.sh,$t/placed-atomic.sh
+ab/mw-m2-atomics:crates
+ab/zver-put-off:crates
+ab/zver-rects:$t/air-direct.sh,$t/single-clamp.sh
+ab/zver-rects:crates
+pr/drain-clamp:all
+pr/drain-clamp:crates"
+lane3="$lane3
+ab/zver-mesh-more:all
+ab/zver-mesh-more:crates
+pr/first-lane:all
+pr/first-lane:crates
+pr/read-retry:all
+pr/read-retry:crates"
 own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//' | sort -u)
 # Toolchain and downloads first, one at a time, so that no build waits for another's.
 cargo --version > /dev/null
@@ -185,16 +209,17 @@ lane() {
     n=$1
     printf '%s\n' "$2" | while IFS=: read -r branch list; do
         borrow "$branch" "$n"
+        id=$(echo "${branch#ab/}" | tr / -)
         case $list in
         crates)
-            part "crates-${branch#ab/}" "Rust tests of $branch" \
+            part "crates-$id" "Rust tests of $branch" \
                 bash tools/macos/mac-batch-host-tests.sh crates "$branch" < /dev/null ;;
         all)
-            part "${branch#ab/}" "tests of $branch, several at once" \
+            part "$id" "tests of $branch, several at once" \
                 bash tools/macos/mac-batch-host-tests.sh side "$branch" < /dev/null ;;
         *)
             # shellcheck disable=SC2046
-            part "${branch#ab/}" "own checks of $branch" \
+            part "$id" "own checks of $branch" \
                 bash tools/macos/mac-batch-host-tests.sh side "$branch" $(echo "$list" | tr ',' ' ') < /dev/null ;;
         esac
         give_back
@@ -240,7 +265,7 @@ printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch li
         # The command line tool the tests run has to be this branch's.
         (cd "$tree" && cargo build -q -p hayt-cli) > /dev/null 2>&1 < /dev/null
         # shellcheck disable=SC2046
-        part "${branch#ab/}-alone" "own checks of $branch that failed, one at a time" \
+        part "$(echo "${branch#ab/}" | tr / -)-alone" "own checks of $branch that failed, one at a time" \
             bash tools/macos/mac-batch-host-tests.sh alone "$branch" $(echo "$list" | tr ',' ' ') < /dev/null
         give_back
     fi
