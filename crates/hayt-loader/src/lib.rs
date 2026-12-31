@@ -33,6 +33,8 @@ pub mod descriptor_sites;
 #[allow(dead_code)]
 mod four;
 pub mod small_hidden;
+#[cfg(any(windows, test))]
+pub mod rt_gather;
 #[cfg(windows)]
 mod after;
 #[cfg(windows)]

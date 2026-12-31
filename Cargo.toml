@@ -29,6 +29,7 @@ hayt-pipeline = { path = "crates/hayt-pipeline" }
 hayt-game = { path = "crates/hayt-game" }
 hayt-ultrawide = { path = "crates/hayt-ultrawide" }
 hayt-deflate = { path = "crates/hayt-deflate" }
+hayt-rt-gather = { path = "crates/hayt-rt-gather" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify parity before updating.

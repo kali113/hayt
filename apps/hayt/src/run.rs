@@ -976,15 +976,15 @@ pub fn run(
     // Always-on far-shadow cull for this A/B branch (factor 48.0).
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::far_shadows::install(image.base(), image.info().size_of_image as usize) };
-    // Always: without ray tracing the title's scene for the rays rests.
+    // Always: without ray tracing the title's scene for the rays rests; with it, the scene is gathered by our own walk
+    // (`HAYT_RT_GATHER=0` for the title's).
     // SAFETY: mapped title image; no title thread runs yet.
     #[cfg(windows)]
     unsafe {
-        crate::ray_scene::install(
-            image.base(),
-            image.info().size_of_image as usize,
-            hayt_gpu::pro_look::no_ray_finds() && !hayt_hle::bvh::wanted(),
-        )
+        let (base, size) = (image.base(), image.info().size_of_image as usize);
+        let rests = hayt_gpu::pro_look::no_ray_finds() && !hayt_hle::bvh::wanted();
+        crate::ray_scene::install(base, size, rests);
+        hayt_loader::rt_gather::install(base, size, rests);
     };
     // Always: places the title's scripts name now and then stay named in between.
     // SAFETY: mapped title image; no title thread runs yet.

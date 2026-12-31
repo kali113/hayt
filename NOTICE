@@ -333,6 +333,13 @@ fork are GPL-3.0-or-later. See LICENSE.
   the title's search for hidden objects, adapted from EngineHook
   (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,
   GPL-3.0-or-later), rewritten for Hayt so that the same sums run in NEON.
+- crates/hayt-rt-gather/ and its tests, and crates/hayt-loader/src/rt_gather.rs
+  with rt_gather/: the title's walk of a scene for its ray-tracing instances in
+  our own code, adapted from EngineHook
+  (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,
+  GPL-3.0-or-later), changed for Hayt on 31 December 2026: the packed
+  arithmetic in plain Rust so that it also runs as ARM64EC code, no AVX-512
+  form, no helper thread, no measuring build.
 - crates/hayt-loader/src/four.rs: sums on four numbers at a time, adapted from
   WinMac (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
   mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that they run in NEON

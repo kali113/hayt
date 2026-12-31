@@ -403,6 +403,7 @@ dependencies = [
  "blake3",
  "hayt-core",
  "hayt-pe",
+ "hayt-rt-gather",
  "iced-x86",
  "tempfile",
  "thiserror",
@@ -472,6 +473,10 @@ dependencies = [
  "windows",
  "windows-sys",
 ]
+
+[[package]]
+name = "hayt-rt-gather"
+version = "0.2.0"
 
 [[package]]
 name = "hayt-runtime"
