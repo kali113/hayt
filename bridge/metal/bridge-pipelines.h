@@ -1213,17 +1213,7 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "static inline uint pack_rgb9e5(float3 v) {"
-            "float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));"
-            "float max_c = max(c.r, max(c.g, c.b));"
-            "int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;"
-            "float denom = exp2(float(exp_shared - 24));"
-            "int max_m = int(floor(max_c / denom + 0.5f));"
-            "if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }"
-            "uint r = min(511u, uint(floor(c.r / denom + 0.5f)));"
-            "uint g = min(511u, uint(floor(c.g / denom + 0.5f)));"
-            "uint b = min(511u, uint(floor(c.b / denom + 0.5f)));"
-            "return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u); }\n"
+            PACK_RGB9E5_SOURCE
             "kernel void upscale(texture2d<float,access::sample> src [[texture(0)]],"
             "texture2d<float,access::write> dst [[texture(1)]],constant uint4 &size [[buffer(0)]],"
             "uint2 p [[thread_position_in_grid]]) {"
@@ -1306,18 +1296,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct Args { uint w; uint h; float sharpness; float pad; };\n"
-            "static inline uint pack_rgb9e5(float3 v) {\n"
-            "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
-            "    float max_c = max(c.r, max(c.g, c.b));\n"
-            "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
-            "    float denom = exp2(float(exp_shared - 24));\n"
-            "    int max_m = int(floor(max_c / denom + 0.5f));\n"
-            "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
-            "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
-            "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
-            "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
-            "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
-            "}\n"
+            PACK_RGB9E5_SOURCE
             "static inline float luma(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
             "static inline float3 to_perceptual(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma(c)); }\n"
             "static inline float3 from_perceptual(float3 v) { return v / max(1.0f - luma(v), 1e-4f); }\n"
