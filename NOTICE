@@ -20,6 +20,10 @@ licence.
 
 Adapted code
 ------------
+- crates/hayt-game/src/subrender_lpt.rs: holding Part C of the four-way
+  lighting split until Part A1 has left the title, adapted from
+  Vodka but my way (https://github.com/JonasGMorsch/vodka-but-my-way,
+  GPL-3.0-or-later) and the VODKA change it carries, rewritten for Hayt.
 - bridge/metal/fg-presenter.h: deferred drawable acquisition architecture
   adapted from munder6's WinMac contribution
   (https://github.com/sahib453/WinMac/pull/457, GPL-3.0-or-later), changed

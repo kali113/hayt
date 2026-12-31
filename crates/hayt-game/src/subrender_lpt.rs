@@ -4,14 +4,11 @@
 //!
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
-//! All features in this module are **opt-in** by default (zero hooks are placed
-//! unless an explicit `HAYT_*` environment variable enables one):
-//! - `HAYT_SUBRENDER_LPT=dynamic` (or `1`, `top4`, `top6`, `all`, `<N>`)
-//! - `HAYT_LIGHTING_SPLIT=1` (enables 4-way Lighting split; disable tiers with
-//!   `HAYT_LIGHTING_SPLIT_3WAY=0` / `HAYT_LIGHTING_SPLIT_4WAY=0`)
-//! - `HAYT_P11_SPLIT=1` (enables Phase 11 2-way split)
-//! - `HAYT_LIGHTING_BOOST=1` / `HAYT_RT_PHASE_BOOST=1` (priority boost,
-//!   configured via `HAYT_SUBRENDER_BOOST_PRIORITY=above|highest|critical|off`)
+//! On unless set to `0`: `HAYT_SUBRENDER_LPT` (dynamic), `HAYT_LIGHTING_SPLIT`
+//! (4-way; tiers with `HAYT_LIGHTING_SPLIT_3WAY` / `_4WAY`),
+//! `HAYT_LIGHTING_BOOST` (priority from `HAYT_SUBRENDER_BOOST_PRIORITY`).
+//! Opt-in: `HAYT_P11_SPLIT=1`, `HAYT_RT_PHASE_BOOST=1`.
+//! x86_64 and ARM64EC guests; measured on no Apple chip with these defaults.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -368,7 +365,7 @@ enum LptMode {
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     let Some(val) = val else {
-        return LptMode::Off;
+        return LptMode::Dynamic;
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -460,13 +457,16 @@ fn fast_pop_enabled() -> bool {
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("HAYT_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| default_on(std::env::var("HAYT_SUBRENDER_A2_FIRST").ok().as_deref()))
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
 /// In four-way frames A2 owns the same signal and optionally precedes B too.
 struct LightingOrder {
     producer: usize,
+    /// The exact Part A1 instance (four-way) until a worker takes it: Part C
+    /// waits for its exit, so it is queued before C.
+    a1: Option<usize>,
     before_b: bool,
     before_c: bool,
 }
@@ -484,9 +484,12 @@ impl LightingOrder {
 
     fn new(split_3way: bool, split_4way: bool, source: usize, a2_first: bool, sync: ThreeWaySync) -> Option<Self> {
         let producer = if split_4way { PART_A2_PHASE.addr() } else { source };
-        let before_b = split_4way && a2_first;
+        // In two- and three-way sets B waits on the short Part A, which the
+        // weights would otherwise queue behind it: A takes B's place.
+        let before_b = !split_4way || a2_first;
         let before_c = split_3way && sync != ThreeWaySync::None;
-        (producer != 0 && (before_b || before_c)).then_some(Self { producer, before_b, before_c })
+        let a1 = (split_4way && source != 0).then_some(source);
+        (producer != 0 && (before_b || before_c)).then_some(Self { producer, a1, before_b, before_c })
     }
 
     fn is_consumer(&self, phase: usize) -> bool {
@@ -494,8 +497,11 @@ impl LightingOrder {
     }
 
     fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
-        let (mut producer, mut b, mut c) = (None, None, None);
+        let (mut producer, mut a1, mut b, mut c) = (None, None, None, None);
         for (task, phase) in ready {
+            if self.a1 == Some(phase) {
+                a1 = Some(task);
+            }
             if phase == self.producer {
                 producer = Some(task);
             } else if self.before_b && phase == PART_B_PHASE.addr() {
@@ -508,6 +514,9 @@ impl LightingOrder {
             for consumer in [b, c].into_iter().flatten() {
                 order_lighting_producer(out, producer, consumer);
             }
+        }
+        if let (Some(a1), Some(c)) = (a1, c) {
+            order_lighting_producer(out, a1, c);
         }
     }
 
@@ -1151,6 +1160,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
         );
+        let a1 = order.as_ref().and_then(|order| order.a1);
+        let mut a1_j = None;
         let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
         let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
         let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
@@ -1183,6 +1194,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 if order.as_ref().is_some_and(|order| phase == order.producer) {
                     producer_j = Some(j);
                 }
+                if a1 == Some(phase) {
+                    a1_j = Some(j);
+                }
                 if w > best_w {
                     best_phase = phase;
                     best_w = w;
@@ -1204,6 +1218,17 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
         if let Some(order) = order {
             best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j);
+            // Never start C while A1 is still queued.
+            let picked = if best_j == 0 {
+                head_phase
+            } else {
+                (ring.add((read_idx + 1 + best_j) & 127).read() as *const usize).read()
+            };
+            if picked == PART_C_PHASE.addr()
+                && let Some(j) = a1_j
+            {
+                best_j = j;
+            }
         }
         if best_j > 0 {
             let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
@@ -1226,14 +1251,18 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     res
 }
 
+fn default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 fn lighting_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_opt_in("HAYT_LIGHTING_BOOST"))
+    *ON.get_or_init(|| default_on(std::env::var("HAYT_LIGHTING_BOOST").ok().as_deref()))
 }
 
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_opt_in("HAYT_LIGHTING_SPLIT"))
+    *ON.get_or_init(|| default_on(std::env::var("HAYT_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -1459,6 +1488,10 @@ static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
 static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
 static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
+/// Part A1 of a four-way set has left the title (true in every other set).
+static PART_A1_DONE_FAST: AtomicBool = AtomicBool::new(true);
+/// The longest Part C waits for A1, so a set whose A1 never runs cannot hang.
+const A1_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(100);
 // (epoch, past_46, past_47, part_a_done, part_b_done)
 static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
     (Mutex::new((0, true, true, true, true)), Condvar::new());
@@ -1527,7 +1560,10 @@ unsafe fn read_tls_base() -> usize {
     let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
     let table: *const usize;
     unsafe {
+        #[cfg(target_arch = "x86_64")]
         std::arch::asm!("mov {}, gs:[0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
+        #[cfg(target_arch = "arm64ec")]
+        std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) table, options(nostack, readonly, preserves_flags));
         *table.add(idx)
     }
 }
@@ -1545,6 +1581,7 @@ fn light_sync_reset() -> u64 {
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_DONE_FAST.store(LIGHT_TIER.load(Ordering::Acquire) != 4, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
     LIGHT_SYNC.1.notify_all();
     epoch
@@ -1614,7 +1651,38 @@ fn light_wait_past_46() {
     }
 }
 
+/// Part A1 unlocks the render targets that Part C locks again, through the
+/// title's shared lock state: in a four-way set C starts after A1 has exited.
+fn light_signal_part_a1_done() {
+    if PART_A1_DONE_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Taken and dropped so a waiter cannot miss the notify.
+    drop(LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner()));
+    LIGHT_SYNC.1.notify_all();
+}
+
+fn light_wait_part_a1() {
+    if PART_A1_DONE_FAST.load(Ordering::Acquire) {
+        return;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    let g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (g, waited) = LIGHT_SYNC
+        .1
+        .wait_timeout_while(g, A1_WAIT_CAP, |g| g.0 == my_epoch && !PART_A1_DONE_FAST.load(Ordering::Acquire))
+        .unwrap_or_else(|e| e.into_inner());
+    drop(g);
+    if waited.timed_out() {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("lighting split: Part C went on without Part A1 after {} ms", A1_WAIT_CAP.as_millis());
+        }
+    }
+}
+
 fn light_wait_part_c() {
+    light_wait_part_a1();
     let mode = lighting_3way_sync();
     if mode == ThreeWaySync::None {
         return;
@@ -2230,6 +2298,7 @@ extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
     f(ctx, marker_id)
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn hayt_light_at_3f();
     fn hayt_light_at_5120();
@@ -2252,6 +2321,10 @@ unsafe extern "C" {
 //
 // Stack: the title's call site has rsp 16-aligned; four pushes keep it so,
 // and `sub rsp, 0x60` reserves the 32-byte shadow space plus xmm0..xmm3.
+//
+// An ARM64EC guest cannot assemble x86-64, so it writes the same stubs as
+// bytes at run time (`split_stub`).
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     "
     .globl hayt_light_at_3f
@@ -2443,6 +2516,155 @@ hayt_p11_at_6d:
     resume_p11_58 = sym P11_58_RESUME,
     resume_p11_6d = sym P11_6D_RESUME,
 );
+
+/// What one split stub does around the frame all of them share.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+struct StubSpec {
+    /// Sets the helper's arguments; nothing for a helper that takes none.
+    args: &'static [u8],
+    /// The Rust helper: 0 to run the original call, else where to go.
+    helper: u64,
+    /// The function the patched call named.
+    original: u64,
+    /// The instruction after the patched call.
+    resume: u64,
+    /// The `3f` stub: 16 more bytes of frame, whose first 8 the helper
+    /// writes and the redirect takes in rdi.
+    rdi_out: bool,
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+const ARGS_3F: &[u8] = &[0x48, 0x89, 0xD9, 0x48, 0x8D, 0x54, 0x24, 0x60]; // mov rcx, rbx / lea rdx, [rsp+60h]
+#[cfg(not(target_arch = "x86_64"))]
+const ARGS_RDI: &[u8] = &[0x48, 0x89, 0xF9]; // mov rcx, rdi
+
+/// The x86-64 code of one split stub, the same as its `global_asm` twin but
+/// with its addresses in the code.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn split_stub(spec: &StubSpec) -> Vec<u8> {
+    let frame = if spec.rdi_out { 0x70 } else { 0x60 };
+    let mov_rax = |code: &mut Vec<u8>, value: u64| {
+        code.extend([0x48, 0xB8]);
+        code.extend(value.to_le_bytes());
+    };
+    // push rcx, rdx, r8, r9 / sub rsp, frame
+    let mut code = vec![0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, frame];
+    // movups [rsp+20h..50h], xmm0..xmm3
+    let xmm = [[0x44, 0x24, 0x20], [0x4C, 0x24, 0x30], [0x54, 0x24, 0x40], [0x5C, 0x24, 0x50]];
+    for at in xmm {
+        code.extend([0x0F, 0x11]);
+        code.extend(at);
+    }
+    code.extend_from_slice(spec.args);
+    mov_rax(&mut code, spec.helper);
+    code.extend([0xFF, 0xD0]); // call rax
+    for at in xmm {
+        code.extend([0x0F, 0x10]);
+        code.extend(at);
+    }
+    if spec.rdi_out {
+        code.extend([0x4C, 0x8B, 0x54, 0x24, 0x60]); // mov r10, [rsp+60h]
+    }
+    // add rsp, frame / pop r9, r8, rdx, rcx / test rax, rax / jnz redirect
+    code.extend([0x48, 0x83, 0xC4, frame, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x48, 0x85, 0xC0, 0x75, 26]);
+    // The original: mov rax, original / call rax / jmp [rip] -> resume
+    mov_rax(&mut code, spec.original);
+    code.extend([0xFF, 0xD0, 0xFF, 0x25, 0, 0, 0, 0]);
+    code.extend(spec.resume.to_le_bytes());
+    if spec.rdi_out {
+        code.extend([0x4C, 0x89, 0xD7]); // mov rdi, r10
+    }
+    code.extend([0xFF, 0xE0]); // jmp rax
+    code
+}
+
+/// Where each split stub starts, in the order of [`Stub`].
+#[derive(Clone, Copy)]
+enum Stub {
+    At3f,
+    At5120,
+    At49,
+    At63b4,
+    P11At58,
+    P11At6d,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn stub_addr(stub: Stub) -> Option<usize> {
+    Some(match stub {
+        Stub::At3f => hayt_light_at_3f as *const () as usize,
+        Stub::At5120 => hayt_light_at_5120 as *const () as usize,
+        Stub::At49 => hayt_light_at_49 as *const () as usize,
+        Stub::At63b4 => hayt_light_at_63b4 as *const () as usize,
+        Stub::P11At58 => hayt_p11_at_58 as *const () as usize,
+        Stub::P11At6d => hayt_p11_at_6d as *const () as usize,
+    })
+}
+
+/// ARM64EC: the stubs as x86-64 code in a page of ours, written once. The
+/// statics they read at x86-64 are set before the first call.
+#[cfg(not(target_arch = "x86_64"))]
+fn stub_addr(stub: Stub) -> Option<usize> {
+    static PAGE: OnceLock<Option<usize>> = OnceLock::new();
+    const STRIDE: usize = 256;
+    let page = *PAGE.get_or_init(|| {
+        let at = |slot: &AtomicUsize| slot.load(Ordering::Acquire) as u64;
+        let spec = |args, helper: *const (), original: &AtomicUsize, resume: &AtomicUsize, rdi_out| StubSpec {
+            args,
+            helper: helper as u64,
+            original: at(original),
+            resume: at(resume),
+            rdi_out,
+        };
+        let marker = &LIGHT_MARKER_TARGET;
+        let code = [
+            spec(ARGS_3F, on_light_at_3f as *const (), marker, &LIGHT_3F_RESUME, true),
+            spec(&[], on_light_at_5120 as *const (), &LIGHT_5120_TARGET, &LIGHT_5120_RESUME, false),
+            spec(&[], on_light_at_49 as *const (), marker, &LIGHT_49_RESUME, false),
+            spec(&[], on_light_at_63b4 as *const (), &LIGHT_63B4_TARGET, &LIGHT_63B4_RESUME, false),
+            spec(ARGS_RDI, on_p11_at_58 as *const (), marker, &P11_58_RESUME, false),
+            spec(&[], on_p11_at_6d as *const (), marker, &P11_6D_RESUME, false),
+        ]
+        .map(|spec| split_stub(&spec));
+        executable_page(&code, STRIDE)
+    });
+    page.map(|page| page + stub as usize * STRIDE)
+}
+
+/// The pieces of code `stride` bytes apart in new read-and-execute memory,
+/// which ARM64EC runs as x86-64. Never freed.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn executable_page(code: &[Vec<u8>], stride: usize) -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+        fn VirtualProtect(addr: *const u8, size: usize, protect: u32, old: *mut u32) -> i32;
+        fn FlushInstructionCache(process: isize, addr: *const u8, size: usize) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+    if code.iter().any(|piece| piece.len() > stride) {
+        return None;
+    }
+    let size = code.len() * stride;
+    // SAFETY: a private allocation of `size` bytes, written while writable
+    // and then only executed.
+    unsafe {
+        let page = VirtualAlloc(std::ptr::null(), size, 0x3000, 0x04);
+        if page.is_null() {
+            return None;
+        }
+        std::ptr::write_bytes(page, 0xCC, size);
+        for (n, piece) in code.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(piece.as_ptr(), page.add(n * stride), piece.len());
+        }
+        let mut old = 0;
+        if VirtualProtect(page, size, 0x20, &mut old) == 0 {
+            return None;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, size);
+        Some(page as usize)
+    }
+}
 
 /// Parses `HAYT_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
 /// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
@@ -2670,6 +2892,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
 
     if is_lighting {
+        if light_kind == 1 && is_4way {
+            light_signal_part_a1_done();
+        }
         // Deadlock-proof safety net: if Part A/A2 or Part B exits by any path, always unblock waiters.
         if (light_kind == 1 && !is_4way) || light_kind == 5 {
             light_signal_part_a_done();
@@ -2863,6 +3088,10 @@ pub(super) fn install_lpt_scheduler(
             false
         };
 
+        // The stubs exist, or there is no page for them and nothing splits.
+        let free_ok = free_ok && stub_addr(Stub::At3f).is_some();
+        let at = |stub| stub_addr(stub).unwrap_or_default();
+
         // 4. Lighting split (2-way -> 3-way -> 4-way). Each tier is verified
         //    and placed whole or not at all; a later tier failing leaves the
         //    earlier, complete tiers in use. The split stubs are entered by
@@ -2874,9 +3103,9 @@ pub(super) fn install_lpt_scheduler(
                     install_sites(
                         base,
                         &[
-                            (SITE_LIGHT_3F, jump(hayt_light_at_3f as *const () as usize)),
+                            (SITE_LIGHT_3F, jump(at(Stub::At3f))),
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
-                            (SITE_LIGHT_49, jump(hayt_light_at_49 as *const () as usize)),
+                            (SITE_LIGHT_49, jump(at(Stub::At49))),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
                             (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
                         ],
@@ -2893,7 +3122,7 @@ pub(super) fn install_lpt_scheduler(
                                 base,
                                 &[
                                     (SITE_LIGHT_48, call(light_at_48 as *const () as usize)),
-                                    (SITE_LIGHT_63B4, jump(hayt_light_at_63b4 as *const () as usize)),
+                                    (SITE_LIGHT_63B4, jump(at(Stub::At63b4))),
                                 ],
                             )
                         });
@@ -2906,7 +3135,7 @@ pub(super) fn install_lpt_scheduler(
                         }
                     }
                     if three_way_ok && lighting_split_4way_enabled() {
-                        match install_sites(base, &[(SITE_LIGHT_5120, jump(hayt_light_at_5120 as *const () as usize))]) {
+                        match install_sites(base, &[(SITE_LIGHT_5120, jump(at(Stub::At5120)))]) {
                             Ok(()) => {
                                 SPLIT_4WAY_INSTALLED.store(true, Ordering::Release);
                                 four_way_ok = true;
@@ -2929,8 +3158,8 @@ pub(super) fn install_lpt_scheduler(
                 install_sites(
                     base,
                     &[
-                        (SITE_P11_58, jump(hayt_p11_at_58 as *const () as usize)),
-                        (SITE_P11_6D, jump(hayt_p11_at_6d as *const () as usize)),
+                        (SITE_P11_58, jump(at(Stub::P11At58))),
+                        (SITE_P11_6D, jump(at(Stub::P11At6d))),
                     ],
                 )
             });
@@ -3031,8 +3260,70 @@ unsafe fn install_sites(base: usize, sites: &[(CallSitePatch, SiteHook)]) -> Res
 mod tests {
     use super::*;
     #[test]
+    fn the_short_part_a_is_queued_before_the_parts_that_wait_for_it() {
+        let (a, b, c) = (12, PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        // Two-way, B weighed ahead of A: they change places.
+        let two = LightingOrder::new(false, false, a, false, ThreeWaySync::Past46).unwrap();
+        let mut out = [2, 1];
+        two.order_wave(&mut out, [(2, b), (1, a)].into_iter());
+        assert_eq!(out, [1, 2]);
+        // Four-way, C ahead of A1: A1 goes first.
+        let a2 = PART_A2_PHASE.addr();
+        let four = LightingOrder::new(true, true, a, true, ThreeWaySync::Past46).unwrap();
+        let mut out = [3, 4, 2, 1];
+        four.order_wave(&mut out, [(3, c), (4, a2), (2, b), (1, a)].into_iter());
+        assert!(out.iter().position(|&t| t == 1) < out.iter().position(|&t| t == 3));
+        assert!(out.iter().position(|&t| t == 4) < out.iter().position(|&t| t == 2));
+        assert!(out.iter().position(|&t| t == 4) < out.iter().position(|&t| t == 3));
+    }
+
+    static STUB_REDIRECT: AtomicUsize = AtomicUsize::new(0);
+    static STUB_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn stub_helper(rbx: usize, rdi_out: *mut usize) -> usize {
+        STUB_SEEN.store(rbx, Ordering::SeqCst);
+        // SAFETY: the stub's own stack slot.
+        unsafe { rdi_out.write(0x5150) };
+        STUB_REDIRECT.load(Ordering::SeqCst)
+    }
+
+    /// The written stub as x86-64 code enters it (natively, or emulated under
+    /// ARM64EC): both ways out keep the stack and the registers.
+    #[test]
+    fn a_written_split_stub_calls_rust_and_takes_both_ways_out() {
+        // add rsp, 28h / pop rdi / pop rbx / ret
+        let leave: [u8; 7] = [0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5B, 0xC3];
+        // mov eax, 11 / ret
+        let original = vec![0xB8, 11, 0, 0, 0, 0xC3];
+        // mov rax, rdi / leave
+        let redirect = [&[0x48, 0x89, 0xF8][..], &leave].concat();
+        let pieces = executable_page(&[original, redirect, leave.to_vec()], 64).unwrap();
+        let stub = split_stub(&StubSpec {
+            args: ARGS_3F,
+            helper: stub_helper as *const () as u64,
+            original: pieces as u64,
+            resume: pieces as u64 + 128,
+            rdi_out: true,
+        });
+        let stub = executable_page(&[stub], 256).unwrap();
+        // push rbx / push rdi / sub rsp, 28h / mov rbx, 1234h / jmp [rip] -> stub
+        let mut enter = vec![0x53, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0xBB];
+        enter.extend(0x1234u64.to_le_bytes());
+        enter.extend([0xFF, 0x25, 0, 0, 0, 0]);
+        enter.extend((stub as u64).to_le_bytes());
+        let enter = executable_page(&[enter], 64).unwrap();
+        // SAFETY: the code above is a whole `extern "system"` function.
+        let run: extern "system" fn() -> usize = unsafe { std::mem::transmute(enter) };
+        STUB_REDIRECT.store(0, Ordering::SeqCst);
+        assert_eq!(run(), 11);
+        assert_eq!(STUB_SEEN.load(Ordering::SeqCst), 0x1234);
+        STUB_REDIRECT.store(pieces + 64, Ordering::SeqCst);
+        assert_eq!(run(), 0x5150);
+    }
+
+    #[test]
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_in() {
-        assert_eq!(parse_lpt_mode(None), LptMode::Off);
+        assert_eq!(parse_lpt_mode(None), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("1")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("on")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("true")), LptMode::Dynamic);
@@ -3570,7 +3861,6 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split(list.addr(), base), (false, false, false));
         assert_eq!(inject_lighting_split_with(list.addr(), base, false, false), (true, false, false));
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
@@ -3643,6 +3933,7 @@ mod tests {
     // was replaced by a `jmp` to the split stub (`SiteHook::Jump`): the stub
     // must make the call itself, with the arguments and stack of the call
     // site, and come back to the instruction after it with the result.
+    #[cfg(target_arch = "x86_64")]
     std::arch::global_asm!(
         "
         .globl hayt_test_site_5120
@@ -3663,15 +3954,18 @@ mod tests {
         "
     );
 
+    #[cfg(target_arch = "x86_64")]
     unsafe extern "C" {
         fn hayt_test_site_5120(a: u64, b: u64) -> u64;
         fn hayt_test_resume_5120();
     }
 
+    #[cfg(target_arch = "x86_64")]
     extern "C" fn fake_5120_callee(a: u64, b: u64) -> u64 {
         a.wrapping_mul(3) ^ b
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jumped_split_stub_makes_the_original_call_and_resumes_after_the_site() {
         LIGHT_5120_TARGET.store(fake_5120_callee as *const () as usize, Ordering::Release);
@@ -3709,10 +4003,13 @@ mod tests {
                 assert_eq!(order.worker_pick(Some(99), c, 1, Some(2)), 2);
                 assert_eq!(order.worker_pick(Some(99), c, 1, None), 1);
             }
-            assert!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none());
+            // With no wait for C, only the two- and three-way B still waits on A.
+            assert_eq!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none(), four_way);
         }
         assert!(LightingOrder::new(true, false, 0, true, ThreeWaySync::Past46).is_none());
-        assert!(LightingOrder::new(false, false, source, true, ThreeWaySync::Past46).is_none());
+        // Two-way: the short Part A is queued before B.
+        let two = LightingOrder::new(false, false, source, false, ThreeWaySync::Past46).unwrap();
+        assert!(two.before_b && !two.before_c && two.a1.is_none());
     }
 
     #[test]

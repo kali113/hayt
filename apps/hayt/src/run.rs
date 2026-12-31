@@ -858,7 +858,7 @@ pub fn run(
     // Guards where the title's own code ends the game (`HAYT_TITLE_GUARDS`).
     // SAFETY: the mapped title image, stays mapped; no title thread runs yet.
     unsafe { hayt_game::title_guards::install(image.base(), image.info().size_of_image as usize) };
-    // Opt-in: less contention on the title's lock, job queue and frame allocator (`HAYT_SPIN_FIXES=1`).
+    // Less contention on the title's lock, job queue and frame allocator (`HAYT_SPIN_FIXES=0` turns it off).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::spin_fixes::install(image.base()) };
     // Finished lists go to the GPU in smaller groups (`HAYT_EARLY_SUBMIT`, on).

@@ -1,11 +1,11 @@
 use super::*;
 
 #[test]
-fn the_switch_is_off_unless_asked_for() {
-    for on in ["1", "on", "true", " yes "] {
-        assert!(asked(Some(on)));
+fn the_fixes_are_on_unless_turned_off() {
+    for on in [None, Some(""), Some("1"), Some("on")] {
+        assert!(asked(on));
     }
-    for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+    for off in [Some("0"), Some("off"), Some("false"), Some(" no ")] {
         assert!(!asked(off));
     }
 }
