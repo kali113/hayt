@@ -91,7 +91,7 @@ open Hayt.app
 - **Configuration & bridge discipline:**
   - Register every user-facing `HAYT_*` variable in `crates/hayt-core/src/run_config.rs` (never scatter ad-hoc `getenv()` defaults in shell scripts).
   - Put Apple GPU / RAM / macOS / runtime rules in `HardwarePolicy` (`crates/hayt-core/src/run_config.rs`).
-  - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 42) and verify with `sh tools/tests/bridge-abi-parity.sh`.
+  - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 43) and verify with `sh tools/tests/bridge-abi-parity.sh`.
 - **Build commands:**
   - Host CLI: `cargo build --release -p hayt-cli`
   - Guest runtime (ARM64EC for ARM64 Wine / `x86_64` for Mast): `cargo build --release -p hayt --target arm64ec-pc-windows-msvc` or `--target x86_64-pc-windows-gnullvm`

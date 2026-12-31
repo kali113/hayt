@@ -119,6 +119,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(any(windows, test))]
 mod bands;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod compact;
 
 use crate::metal::mipcard::{self, Hosted, Shape};
 #[cfg(windows)]
@@ -1846,6 +1848,8 @@ pub(crate) fn trim_for_pressure(target: u64, over: u64) {
 /// The store's look at the card's memory once a drain
 /// (`crate::metal::mipcard::drain`).
 pub(crate) fn submission() {
+    #[cfg(windows)]
+    compact::start();
     static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static MISSES: AtomicU64 = AtomicU64::new(0);
     if *DEFER.get_or_init(|| std::env::var("HAYT_TRIM_DEFER").as_deref() == Ok("1")) {
@@ -2367,7 +2371,7 @@ mod tests {
     }
 
     /// The op queue is one for the process: the tests that take from it run one at a time.
-    static QUEUE: Mutex<()> = Mutex::new(());
+    pub(super) static QUEUE: Mutex<()> = Mutex::new(());
 
     fn range(kind: Kind, first: u32, size: u64) -> Range {
         Range { kind, texinfo: 0x1000, class: 7, desc: desc(), first, size, cpu_read: false, shifted: false, content: None }

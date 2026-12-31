@@ -10,12 +10,13 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
             atomic_fetch_add(&pruned_bytes, (u64)eh.size);
+            if ((uintptr_t)(__bridge void *)eh == atomic_load(&emptying)) atomic_store(&emptying, 0);
             unresident(eh);
             [pool removeObjectAtIndex:(NSUInteger)k];
             removed = 1;
         }
     }
-    if (removed && (pool == tex_heaps || pool == rt_heaps)) {
+    if (removed && (pool == tex_heaps || pool == mip_heaps || pool == rt_heaps)) {
         atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
     }
 }
@@ -65,6 +66,7 @@ static void prune_empty_tex_heaps(void)
     keep_heaps(keep);
     os_unfair_lock_lock(&tex_heap_lock);
     prune_heap_pool_locked(tex_heaps, keep[0]);
+    prune_heap_pool_locked(mip_heaps, keep[0]);
     prune_heap_pool_locked(rt_heaps, keep[1]);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);

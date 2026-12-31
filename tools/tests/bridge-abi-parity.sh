@@ -66,4 +66,4 @@ C
 ) | grep -E '^[A-Za-z0-9_]+=[0-9]+$' > "$TMP/rs.txt"
 
 diff -u "$TMP/rs.txt" "$TMP/c.txt"
-echo "bridge-abi-parity: PASS (38 fields, ABI 42, exact Rust <-> Obj-C offset match)"
+echo "bridge-abi-parity: PASS (38 fields, ABI 43, exact Rust <-> Obj-C offset match)"

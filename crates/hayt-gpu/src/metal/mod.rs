@@ -1342,6 +1342,39 @@ impl Metal {
         args
     }
 
+    /// The heap of streamed textures with the least in it, of those less than `below` hundredths full, if they leave
+    /// more than `unused` bytes unused in all: nothing is placed in it from now on ([`Self::heap_reopened`]). Not one
+    /// of `but`. What it found of all these heaps comes with it (`heap` 0: none is to be emptied).
+    pub(crate) fn heap_to_empty(&self, unused: u64, below: u64, but: &[u64]) -> bridge::HeapEmptyArgs {
+        let mut a = bridge::HeapEmptyArgs { op: 0, list: but.as_ptr() as u64, count: but.len() as u64, unused, below, ..Default::default() };
+        // SAFETY: the entry's struct; the list lives until the call returns.
+        unsafe { self.bridge.call(Call::HeapEmpty, &mut a) };
+        a
+    }
+
+    /// Keeps of `textures`, which the caller holds, those in the heap being emptied.
+    pub(crate) fn in_heap_to_empty(&self, textures: &mut Vec<Handle>) {
+        let mut a = bridge::HeapEmptyArgs { op: 1, list: textures.as_mut_ptr() as u64, count: textures.len() as u64, ..Default::default() };
+        // SAFETY: the entry's struct; the handles are live textures, and the list is ours to write.
+        unsafe { self.bridge.call(Call::HeapEmpty, &mut a) };
+        textures.truncate(a.count as usize);
+    }
+
+    /// The bytes still used in the heap being emptied; 0 also when it was given back.
+    pub(crate) fn heap_left(&self) -> u64 {
+        let mut a = bridge::HeapEmptyArgs { op: 2, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HeapEmpty, &mut a) };
+        a.used
+    }
+
+    /// Textures are placed again in the heap that was being emptied; empty ones are given back.
+    pub(crate) fn heap_reopened(&self) {
+        let mut a = bridge::HeapEmptyArgs { op: 3, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HeapEmpty, &mut a) };
+    }
+
     /// The size and alignment a private texture of `desc` takes in a heap
     /// (`poolheap`); `None` for one a heap cannot hold.
     pub(crate) fn heap_texture_size(&self, desc: &TextureArgs) -> Option<(u64, u64)> {

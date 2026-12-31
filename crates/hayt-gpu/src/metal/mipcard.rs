@@ -189,6 +189,35 @@ impl Hosted {
             .as_ref()
     }
 
+    /// A texture like it, made at once in another heap that is there (`crate::mips::compact`); none: no such has room,
+    /// or it is a volume, whose levels no change of a handle's ever copied on the card.
+    #[cfg(windows)]
+    pub(crate) fn moved(&self) -> Option<Arc<Hosted>> {
+        if !self.can_move() {
+            return None;
+        }
+        let made = super::texture::for_handle_moved(&resource_desc(&self.key), self.first)?;
+        MADE.fetch_add(1, Relaxed);
+        MADE_BYTES.fetch_add(self.bytes, Relaxed);
+        Some(Arc::new(Hosted { texture: OnceLock::from(Some(Arc::new(made))), ..*self }))
+    }
+
+    /// Whether it is of a kind that is moved to another heap ([`Self::moved`]).
+    pub(crate) fn can_move(&self) -> bool {
+        self.depth == 1
+    }
+
+    /// The Metal texture's handle, if it is made.
+    #[cfg(windows)]
+    pub(crate) fn made(&self) -> Option<super::Handle> {
+        self.texture.get()?.as_ref().map(|t| t.handle)
+    }
+
+    /// Every level and slice it holds, by title level.
+    pub(crate) fn pieces(&self) -> Vec<(u32, u32)> {
+        (self.first..self.mips).flat_map(|level| (0..self.slices).map(move |slice| (level, slice))).collect()
+    }
+
     /// Whether Metal was asked for it and made none.
     pub(crate) fn unmade(&self) -> bool {
         #[cfg(windows)]

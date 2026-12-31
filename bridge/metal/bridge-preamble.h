@@ -234,8 +234,11 @@ static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
 static _Atomic long long mem_wrap, mem_buf, mem_tex;
-static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
-// tex_heap_lock guards tex_heaps and rt_heaps, buf_heap_lock buf_heaps. say_memory reads the pools under them
+static NSMutableArray<id<MTLHeap>> *tex_heaps, *mip_heaps, *rt_heaps, *buf_heaps;
+// The heap of mip_heaps (streamed textures) in which nothing is placed until it is empty (heap-empty.h); 0: none.
+// Written with tex_heap_lock held.
+static _Atomic uintptr_t emptying;
+// tex_heap_lock guards tex_heaps, mip_heaps and rt_heaps, buf_heap_lock buf_heaps. say_memory reads the pools under them
 // too: unlocked, its enumeration raced a prune on another thread and the process ended with an uncaught
 // NSGenericException ("Collection was mutated while being enumerated").
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
@@ -258,16 +261,16 @@ static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
 static void say_memory(const char *when)
 {
-    int nt = 0, nr = 0, nb = 0;
-    double gt, ut = 0, gr, ur = 0, gb, ub = 0;
+    int nt = 0, nm = 0, nr = 0, nb = 0;
+    double gt, ut = 0, gm, um = 0, gr, ur = 0, gb, ub = 0;
     os_unfair_lock_lock(&tex_heap_lock);
-    gt = pool_gib(tex_heaps, &nt, &ut); gr = pool_gib(rt_heaps, &nr, &ur);
+    gt = pool_gib(tex_heaps, &nt, &ut); gm = pool_gib(mip_heaps, &nm, &um); gr = pool_gib(rt_heaps, &nr, &ur);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
     gb = pool_gib(buf_heaps, &nb, &ub);
     os_unfair_lock_unlock(&buf_heap_lock);
     fprintf(stderr, "hayt_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
-            mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
+            mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt + nm, gt + gm, ut + um, nr, gr, ur, nb, gb, ub);
     if (atomic_load(&placed_heaps))
         fprintf(stderr, "hayt_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
     if (atomic_load(&direct_tex_heaps))

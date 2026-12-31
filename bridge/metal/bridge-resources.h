@@ -96,7 +96,8 @@ static NTSTATUS placed(void *p)
 
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
-struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+// `place`: alloc_private_texture's; for 2 (a move) a texture in a heap that is there, or none.
+struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id, place; };
 
 static NTSTATUS make_texture(void *p)
 {
@@ -120,9 +121,10 @@ static NTSTATUS make_texture(void *p)
         id<MTLTexture> t = nil;
         int pooled = 0;
         if (a->storage == MTLStorageModePrivate) {
-            t = alloc_private_texture(d);
+            t = alloc_private_texture(d, a->place);
             pooled = (t != nil);
         }
+        if (!t && a->place == 2) return 0;
         if (!t) t = [device newTextureWithDescriptor:d];
         if (!t && (d.usage & kAtomic)) {
             static _Atomic uint32_t atomic_fb_warn = 0;
@@ -133,7 +135,7 @@ static NTSTATUS make_texture(void *p)
             }
             d.usage &= ~kAtomic;
             if (a->storage == MTLStorageModePrivate) {
-                t = alloc_private_texture(d);
+                t = alloc_private_texture(d, a->place);
                 pooled = (t != nil);
             }
             if (!t) t = [device newTextureWithDescriptor:d];
@@ -668,6 +670,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     anti_lag,
     read_ahead_off,
     release_many,
+    heap_empty,
 };
 
 static int32_t hayt_mast_metal_call(uint32_t code, void *args)
