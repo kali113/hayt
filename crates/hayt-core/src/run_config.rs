@@ -1257,6 +1257,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_STAGING_FIT", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_STREAM_BUDGET", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_UPLOAD_ASSIST", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_ARENA_KEEP_MB", category: SettingCategory::HardwarePolicy, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LEAN_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SPILL_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2454,6 +2455,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // M1 Pro with 16 GB. Less than this blurred roads there.
         if h.ram_gb <= 16 {
             set(&mut entries, "HAYT_STREAM_BUDGET", "2800", ValueSource::HardwarePolicy("apple7-8-16gb-stream-budget"));
+        }
+        // Three helpers for texture uploads want cores to spare: every M1 and M2 Pro, Max and Ultra
+        // has 6 or more performance cores, the base chips have 4.
+        if matches!(h.chip_tier, ChipTier::Pro | ChipTier::Max | ChipTier::Ultra) {
+            set(&mut entries, "HAYT_UPLOAD_ASSIST", "1", ValueSource::HardwarePolicy("apple7-8-6p-upload-assist"));
         }
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -4483,6 +4489,33 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(resolved.get("HAYT_STREAM_BUDGET"), own);
+        }
+    }
+
+    #[test]
+    fn upload_helpers_run_on_apple7_8_with_six_performance_cores_alone() {
+        let host = |gpu_family, chip_tier| HostCaps { gpu_family, chip_tier, ..HostCaps::default() };
+        for gpu_family in [7, 8, 9, 10] {
+            for (tier, enough) in [
+                (ChipTier::Unknown, false),
+                (ChipTier::Base, false),
+                (ChipTier::Pro, true),
+                (ChipTier::Max, true),
+                (ChipTier::Ultra, true),
+            ] {
+                let resolved = resolve(&ResolveInput { host: host(gpu_family, tier), ..Default::default() });
+                let on = if enough && gpu_family <= 8 { "1" } else { "0" };
+                assert_eq!(resolved.get("HAYT_UPLOAD_ASSIST"), on, "family {gpu_family}, {tier:?}");
+            }
+        }
+        // The user's own choice wins, both ways.
+        for (tier, own) in [(ChipTier::Pro, "0"), (ChipTier::Base, "1")] {
+            let resolved = resolve(&ResolveInput {
+                host: host(7, tier),
+                explicit_env: BTreeMap::from([("HAYT_UPLOAD_ASSIST".to_owned(), own.to_owned())]),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_UPLOAD_ASSIST"), own);
         }
     }
 
