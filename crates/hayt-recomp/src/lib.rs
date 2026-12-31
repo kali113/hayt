@@ -3,6 +3,7 @@
 pub mod analyze;
 pub mod discover;
 pub mod image;
+pub mod jit;
 pub mod lift;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.

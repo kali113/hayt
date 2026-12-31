@@ -181,7 +181,13 @@ struct Rt {
     callback_context: CallbackContext,
     unresolved_caller: UnresolvedCount,
     dispatch: Dispatch,
+    #[cfg(target_arch = "aarch64")]
+    resolves: Resolves,
+    #[cfg(target_arch = "aarch64")]
+    dispatch_from_fallback: Dispatch,
 }
+#[cfg(target_arch = "aarch64")]
+type Resolves = unsafe extern "C" fn(u64) -> i32;
 type Dispatch = unsafe extern "C" fn(*mut Cpu, u64);
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
@@ -223,6 +229,57 @@ pub fn set_fallback(f: unsafe extern "C" fn(*mut Cpu, u64)) -> Result<()> {
 pub fn unresolved_caller() -> u64 {
     // SAFETY: a plain query of the runtime's thread-local state.
     RT.get().map_or(0, |rt| unsafe { (rt.unresolved_caller)() })
+}
+
+/// For the fallback: runs title code the lifter has no function for, translated on the spot (`hayt_recomp::jit`).
+/// `None` if `target` is not in an executable section of an attached image; `Err` says what the translation cannot do.
+///
+/// # Safety
+/// `cpu` and `target` are what the runtime gave the fallback.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn run_missed(cpu: *mut Cpu, target: u64) -> Option<Result<(), String>> {
+    use hayt_recomp::jit;
+    const _: () = assert!(
+        std::mem::size_of::<Cpu>() == jit::CPU_SIZE
+            && std::mem::offset_of!(Cpu, x) == jit::CPU_X as usize
+            && std::mem::offset_of!(Cpu, xh) == jit::CPU_XH as usize
+            && std::mem::offset_of!(Cpu, gs_base) == jit::CPU_GS_BASE as usize
+    );
+    fn resolves(target: u64) -> bool {
+        // SAFETY: a plain query.
+        RT.get().is_some_and(|rt| unsafe { (rt.resolves)(target) } != 0)
+    }
+    unsafe fn dispatch(cpu: *mut c_void, target: u64) {
+        let rt = RT.get().expect("no host loaded");
+        // SAFETY: forwarded.
+        unsafe { (rt.dispatch_from_fallback)(cpu.cast(), target) };
+    }
+    static JIT: OnceLock<jit::run::Jit> = OnceLock::new();
+    code_at(target)?;
+    let jit = JIT.get_or_init(|| jit::run::Jit::new(jit::run::Runtime { resolves, dispatch, code_at }));
+    // SAFETY: forwarded.
+    Some(unsafe { jit.run(cpu.cast(), target) })
+}
+
+/// The executable section of an attached image that holds `addr`: its start and length.
+#[cfg(target_arch = "aarch64")]
+fn code_at(addr: u64) -> Option<(u64, usize)> {
+    let base = image_containing(addr)?;
+    // SAFETY: an attached image is mapped with its headers in front and stays so; the offsets are the PE format's.
+    unsafe {
+        let u16_at = |at: usize| ((base + at) as *const u16).read_unaligned();
+        let u32_at = |at: usize| ((base + at) as *const u32).read_unaligned();
+        if u16_at(0) != 0x5a4d {
+            return None;
+        }
+        let pe = u32_at(0x3c) as usize;
+        let table = pe + 24 + u16_at(pe + 20) as usize;
+        (0..u16_at(pe + 6) as usize).map(|i| table + 40 * i).find_map(|s| {
+            let (len, rva, flags) = (u32_at(s + 8) as usize, u32_at(s + 12) as usize, u32_at(s + 36));
+            let start = (base + rva) as u64;
+            (flags & 0x2000_0000 != 0 && (start..start + len as u64).contains(&addr)).then_some((start, len))
+        })
+    }
 }
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
@@ -379,6 +436,12 @@ pub fn open(dylib: &Path) -> Result<()> {
                 "rt_unresolved_caller",
             )?),
             dispatch: std::mem::transmute::<*mut c_void, Dispatch>(sym("rt_dispatch")?),
+            #[cfg(target_arch = "aarch64")]
+            resolves: std::mem::transmute::<*mut c_void, Resolves>(sym("rt_resolves")?),
+            #[cfg(target_arch = "aarch64")]
+            dispatch_from_fallback: std::mem::transmute::<*mut c_void, Dispatch>(sym(
+                "rt_dispatch_from_fallback",
+            )?),
         }
     };
     if RT.set(rt).is_err() {

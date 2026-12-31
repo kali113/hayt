@@ -269,11 +269,22 @@ fn cmd_bridge_check() -> Result<()> {
     bail!("hayt-native bridge-check is macOS ARM64 only")
 }
 
-/// Hard-stop handler for any missing Windows or console import.
+/// The fallback for every call the runtime cannot resolve: a COM method of ours, title code the ahead-of-time pass
+/// missed, or a missing Windows or console import. The last is a hard stop.
 /// Never silently stubs: always prints the exact name and exits non-zero.
 fn missing_import_trap(cpu: *mut hayt_rt::Cpu, target: u64) {
     if let Some(handled) = try_com_dispatch(cpu, target) {
         let _ = handled;
+        return;
+    }
+    // Title code the ahead-of-time pass missed: translated here. What the translator does not know still stops.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: called from the fallback with what the runtime gave it.
+    if let Some(done) = unsafe { hayt_rt::run_missed(cpu, target) } {
+        if let Err(why) = done {
+            eprintln!("hayt-native: STOPPED in title code that was not translated ahead of time ({target:#x}): {why}");
+            std::process::exit(97);
+        }
         return;
     }
     let name = hayt_rt::current_import().unwrap_or_else(|| format!("<unresolved@{target:#x}>"));
@@ -736,7 +747,7 @@ fn cmd_run(
     c_files.sort();
     let imports = native_imports();
 
-    // Bind fallback so any unresolved indirect/import call stops with its name.
+    // Missed title code is translated at run time; any other unresolved call stops with its name.
     let mut host = if let Some(ddir) = dll_dir {
         let rt_dylib = dll_loader::compile_multi_runtime(&work)?;
         let main_unit = dll_loader::compile_unit_dylib(&work)?;

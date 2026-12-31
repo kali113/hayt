@@ -368,6 +368,22 @@ void rt_dispatch(Cpu *c, u64 target) {
   rt_afp_leave(afp_prev);
 }
 
+/* For a fallback that runs guest code itself (a run-time translator). */
+int rt_resolves(u64 t) {
+  for (unsigned i = 0, n = images_n(); i < n; i++)
+    if (t - (u64)images[i].base < images[i].size) return lookup(&images[i], (u32)(t - (u64)images[i].base)) != 0;
+  return rt_import_name(t) != 0;
+}
+
+void rt_dispatch_from_fallback(Cpu *c, u64 t) {
+  /* rt_unresolved suspended AFP for the fallback; lifted code counts on it. */
+#ifdef __aarch64__
+  if (rt_has_afp && rt_afp_depth > 0) rt_fpcr_set(rt_fpcr_get() | 2ull);
+#endif
+  rt_dispatch(c, t);
+  (void)rt_afp_suspend();
+}
+
 /* ---- guest threads and callbacks ---- */
 
 void rt_thread_init(u8 *gs, u8 *lo, u8 *hi) { tl_gs = gs; tl_lo = lo; tl_hi = hi; }

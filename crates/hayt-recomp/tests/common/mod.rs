@@ -1,10 +1,10 @@
-//! Shared helpers for the macOS-only tests: build C with the system clang, run
+//! Shared helpers for the tests that compare with x86-64: build C with the system clang, run
 //! the x86-64 flavour under Rosetta 2 and the lifted arm64 flavour natively.
-#![cfg(target_os = "macos")]
 #![allow(dead_code)]
 
 #[macro_use]
 pub mod difftest;
+pub mod cases;
 #[allow(unused_imports)]
 pub use difftest::*;
 

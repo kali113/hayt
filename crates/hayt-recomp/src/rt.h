@@ -40,6 +40,10 @@ void rt_trap(const char *why);
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
+/* For a fallback that runs guest code itself: whether rt_dispatch knows the address (lifted code or an import), and
+ * rt_dispatch for a call that code makes. */
+int rt_resolves(u64 target);
+void rt_dispatch_from_fallback(Cpu *c, u64 target);
 /* Runtime-detected FEAT_AFP (FPCR.AH): 1 on cores where hardware handles x86 NaN and min/max semantics directly. */
 extern int rt_has_afp;
 
