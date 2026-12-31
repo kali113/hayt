@@ -2311,6 +2311,17 @@ impl ShardedRwLock {
         self.shards[idx].0.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Self::read`] if no writer has or waits for the lock, else `None` at once.
+    #[inline]
+    pub(crate) fn try_read(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        let idx = BUILDING_SHARD.with(|&s| s);
+        match self.shards[idx].0.try_read() {
+            Ok(held) => Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     pub(crate) fn write(&self) -> ShardedWriteGuard<'_> {
         ShardedWriteGuard(std::array::from_fn(|i| {
             self.shards[i].0.write().unwrap_or_else(|e| e.into_inner())

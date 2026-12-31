@@ -2034,6 +2034,15 @@ impl MetalHeap {
         self.sync_changed(slots);
     }
 
+    /// [`Self::sync_indices`] for as long as `BUILDING` is free
+    /// (`crate::put_off`): never waits for it, and leaves in `slots` those not
+    /// made. Whether any was made.
+    pub(crate) fn sync_indices_free(&self, slots: &mut Vec<(u32, u64)>) -> bool {
+        crate::put_off::make_free(slots, || crate::metal::memory::BUILDING.try_read(), |piece, held| {
+            self.sync_piece(piece, Some(held));
+        })
+    }
+
     #[inline]
     pub(super) fn collect_changed_ranges(
         &self,
@@ -2133,7 +2142,23 @@ impl MetalHeap {
         });
     }
 
+    /// Makes the ascending `changed` slots, letting `BUILDING` go between
+    /// pieces of them (`crate::put_off`).
     pub(super) fn sync_changed(&self, changed: &[(u32, u64)]) {
+        if !crate::put_off::on() {
+            self.sync_piece(changed, None);
+            return;
+        }
+        let mut from = 0;
+        while from < changed.len() {
+            let end = crate::put_off::piece_end(changed, from);
+            self.sync_piece(&changed[from..end], None);
+            from = end;
+        }
+    }
+
+    /// Makes `changed` slots under one hold of `BUILDING`: `held`, or taken here.
+    fn sync_piece(&self, changed: &[(u32, u64)], held: Option<std::sync::RwLockReadGuard<'static, ()>>) {
         let timed = make_kinds_on();
         let _timed = SyncTimer::start_if(timed, 1);
         if timed {
@@ -2179,7 +2204,7 @@ impl MetalHeap {
             } = &mut *batch;
             {
                 let t = SyncTimer::start_if(timed, 5);
-                let _building = crate::metal::memory::BUILDING.read();
+                let _building = held.unwrap_or_else(|| crate::metal::memory::BUILDING.read());
                 let gone_stamp = if buf_cache { crate::metal::memory::gone_stamp() } else { 0 };
                 let wrap_epoch_before = crate::metal::memory::wrap_epoch();
                 drop(t);

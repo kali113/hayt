@@ -769,6 +769,8 @@ pub(crate) struct Recording {
     deferred_slots: [Vec<(u32, u64)>; 2],
     /// Direct-mapped L1 dedup cache of slot indices already queued in `deferred_slots`.
     deferred_seen: [[u32; 64]; 2],
+    /// How many of `deferred_slots` the last try found the slot builders' lock busy for (`crate::put_off`).
+    deferred_left: [usize; 2],
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     /// `HAYT_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
@@ -878,6 +880,7 @@ impl Default for Recording {
             changed_slots: Default::default(),
             deferred_slots: Default::default(),
             deferred_seen: [[u32::MAX; 64]; 2],
+            deferred_left: [0; 2],
             stage_args: Vec::new(),
             pass_wires: Vec::new(),
             pull: Default::default(),
@@ -2189,17 +2192,34 @@ impl Recording {
     /// Syncs plain buffer/CBV/sampler descriptor slots batched across draws/dispatches
     /// since the last heap bind or list reset in one `sync_indices` call per bound heap.
     fn flush_deferred_slots(&mut self) {
-        let has_any = !self.deferred_slots[0].is_empty() || !self.deferred_slots[1].is_empty();
-        if !has_any {
+        self.make_deferred_slots([crate::put_off::Now::Wait; 2]);
+    }
+
+    /// Makes the deferred slots of each heap as `how` says of it: all of them, or those that need no wait.
+    fn make_deferred_slots(&mut self, how: [crate::put_off::Now; 2]) {
+        use crate::put_off::Now;
+        if (0..2).all(|kind| how[kind] == Now::Collect || self.deferred_slots[kind].is_empty()) {
             return;
         }
         // If already inside `with_raw`'s `collecting_into` (`SINK` non-null), reuse it;
         // otherwise pin directly into `self.current.pins` (e.g., from `close_with`/`set_heaps`).
         let flush_inner = |this: &mut Self| {
             for kind in 0..2 {
-                if this.deferred_slots[kind].is_empty() {
+                if how[kind] == Now::Collect || this.deferred_slots[kind].is_empty() {
                     continue;
                 }
+                if how[kind] == Now::Try
+                    && let Some((_, _, _, twin)) = this.heap_spans[kind]
+                {
+                    let slots = &mut this.deferred_slots[kind];
+                    // A slot made may change again, so what is noted as collected goes with any made.
+                    if crate::metal::memory::ignoring_misses(|| twin.sync_indices_free(slots)) {
+                        this.deferred_seen[kind] = [u32::MAX; 64];
+                    }
+                    this.deferred_left[kind] = slots.len();
+                    continue;
+                }
+                this.deferred_left[kind] = 0;
                 let mut deferred = std::mem::take(&mut this.deferred_slots[kind]);
                 this.deferred_seen[kind] = [u32::MAX; 64];
                 if let Some((_, _, _, twin)) = this.heap_spans[kind] {
@@ -2233,11 +2253,10 @@ impl Recording {
             changed.clear();
             self.changed_slots[kind] = changed;
         }
-        const DEFERRED_SLOTS_FLUSH: usize = 64;
-        if self.deferred_slots[0].len() >= DEFERRED_SLOTS_FLUSH
-            || self.deferred_slots[1].len() >= DEFERRED_SLOTS_FLUSH
-        {
-            self.flush_deferred_slots();
+        if self.deferred_slots.iter().any(|slots| slots.len() >= crate::put_off::AGAIN) {
+            let on = crate::put_off::on();
+            let how = |kind: usize| crate::put_off::now(self.deferred_slots[kind].len(), self.deferred_left[kind], on);
+            self.make_deferred_slots([how(0), how(1)]);
         }
     }
 

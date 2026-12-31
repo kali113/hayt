@@ -220,6 +220,11 @@ Adapted code
   those of small programs made first, adapted from ZverDVD by Animacustoms
   (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
   GPL-3.0-or-later); changed for Hayt.
+- crates/hayt-gpu/src/put_off.rs: heap slots put off while the slot builders'
+  lock is busy, and that lock let go about every 256 slots, adapted from
+  ZverDVD by Animacustoms (https://github.com/Animacustoms/ZverDVD, commit
+  0796eb3, GPL-3.0-or-later); changed for Hayt: only slots without a texture
+  are put off, and none past the list's Close.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the

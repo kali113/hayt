@@ -162,6 +162,9 @@ mod mesh_run;
 mod kept_by_wrap;
 #[cfg(any(windows, target_os = "macos", test))]
 mod depth_bounds;
+// mac: heap slots put off while the slot builders' lock is busy; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod put_off;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(windows, test))]
