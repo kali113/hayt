@@ -1,6 +1,7 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-init.h); included in order by bridge.m.
 #pragma once
 #include "mast-bridge.h"
+#include "cpu-tier.h"
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -27,6 +28,14 @@ static NTSTATUS init(void *p)
         if (!nap_activity && want_no_nap) {
             nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"Hayt frame loop"];
             fprintf(stderr, "hayt_metal: App Nap off for this process (HAYT_METAL_NO_APP_NAP)\n");
+        }
+        // Under the same switch, but only in the game: shader preparation (flag 2) needs no short timers.
+        static int tier_set;
+        if (!tier_set && want_no_nap && !(a->flags & 2)) {
+            tier_set = 1;
+            kern_return_t kr = cpu_tier_best();
+            if (kr == KERN_SUCCESS) fprintf(stderr, "hayt_metal: best CPU tier for this process (HAYT_METAL_NO_APP_NAP)\n");
+            else fprintf(stderr, "hayt_metal: no CPU tier for this process: %s\n", mach_error_string(kr));
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
