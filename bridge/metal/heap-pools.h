@@ -108,7 +108,9 @@ static inline void tex_hint_invalidate_locked(uintptr_t heap_ptr, NSUInteger ali
     }
 }
 
-static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
+// `place`: 0 a texture as any other; 1 a streamed one, in heaps of their own; 2 a streamed one that is moved out of the
+// heap being emptied (heap-empty.h): into a heap that is there, or nil.
+static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 place)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
@@ -116,8 +118,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     int use_cache = tex_heap_cache_on();
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
+    if (!mip_heaps) mip_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
+    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : place ? mip_heaps : tex_heaps;
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : tex_heap_bytes();
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
@@ -127,6 +130,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
         uintptr_t hp = (uintptr_t)(__bridge void *)h;
+        if (hp == atomic_load(&emptying)) continue;
         if (use_cache && tex_hint_skip_locked(hp, sa.align, cur_gen, sa.size)) {
             continue;
         }
@@ -142,7 +146,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
             tex_hint_record_locked(hp, sa.align, cur_gen, avail);
         }
     }
-    if (t) {
+    if (t || place == 2) {
         os_unfair_lock_unlock(&tex_heap_lock);
         return t;
     }
@@ -184,6 +188,8 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     }
     return t;
 }
+
+#include "heap-empty.h"
 
 // Opt-in private MTLHeap pool for raytracing acceleration structures (HAYT_METAL_AS_HEAP=1).
 // Eliminates thousands of standalone BLAS/TLAS entries from the residency set and avoids
@@ -279,7 +285,11 @@ static NTSTATUS memory(void *p)
         a->pruned = atomic_load(&pruned_bytes);
         if (a->detail) {
             os_unfair_lock_lock(&tex_heap_lock);
+            u64 mip = 0, mip_used = 0;
             pool_bytes_locked(tex_heaps, &a->tex, &a->tex_used);
+            pool_bytes_locked(mip_heaps, &mip, &mip_used);
+            a->tex += mip;
+            a->tex_used += mip_used;
             pool_bytes_locked(rt_heaps, &a->rt, &a->rt_used);
             os_unfair_lock_unlock(&tex_heap_lock);
             os_unfair_lock_lock(&buf_heap_lock);

@@ -67,6 +67,23 @@ pub enum Call {
     ReadAheadOff = 35,
     /// Many handles released in one call (entry 36).
     ReleaseMany = 36,
+    /// The heaps of streamed textures emptied one by one (entry 37).
+    HeapEmpty = 37,
+}
+
+/// `heap_empty`'s (entry 37, `bridge/metal/heap-empty.h` says what the fields hold by `op`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct HeapEmptyArgs {
+    pub op: u64,
+    pub list: u64,
+    pub count: u64,
+    pub unused: u64,
+    pub below: u64,
+    pub heap: u64,
+    pub used: u64,
+    pub total: u64,
+    pub total_used: u64,
 }
 
 /// `anti_lag`'s (index 34, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is
@@ -659,6 +676,9 @@ pub struct TextureArgs {
     pub ok: u64,
     pub handle: u64,
     pub resource_id: u64,
+    /// Of the texture heaps: 0 a texture as any other, 1 a streamed one, in heaps of their own, 2 a streamed one
+    /// moved out of the heap being emptied ([`HeapEmptyArgs`]): into a heap that is there, or none.
+    pub place: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,

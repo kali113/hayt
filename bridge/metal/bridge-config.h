@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HAYT_BRIDGE_ABI_VERSION 42u
+#define HAYT_BRIDGE_ABI_VERSION 43u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
 // Frame generation kind, Redstone math, multiplier, and pacing packed into reserved[0]

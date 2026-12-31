@@ -599,6 +599,12 @@ contributors, https://github.com/JuanMediaBuyer/AeroFrame, Public Beta 0.1.0).
 Changed for Hayt on 31 December 2026:
 - crates/hayt-gpu/src/metal/texture/fit.rs and its use in texture.rs
   (HAYT_METAL_STAGING_FIT): texture staging memory of about the size used.
+- crates/hayt-gpu/src/mips/compact.rs and its use in mips.rs, metal/mipcard.rs,
+  metal/texture.rs and metal/mod.rs, bridge/metal/heap-empty.h and its use in
+  heap-pools.h and heap-prune.h, and tools/tests/heap-compact.sh
+  (HAYT_METAL_HEAP_COMPACT): streamed textures moved out of nearly empty heaps
+  so that the heaps are given back. Changed for Hayt: on by the Mac's memory,
+  textures not filled whole and volumes are never moved, tests of its own.
 
 No game files
 -------------

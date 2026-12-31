@@ -2757,7 +2757,7 @@ pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
 fn make(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>) -> Option<MetalTexture> {
-    make_as(memory, desc, more, want, None)
+    make_as(memory, desc, more, want, None, 0)
 }
 
 /// mac (`HAYT_MIPS_ON_CARD`): a mip handle's texture (`super::mipcard`),
@@ -2766,11 +2766,17 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>) -> Opt
 /// `HAYT_METAL_TEX_MIP_DROP` changes its levels, and it is in no table;
 /// its bytes come by the handles' uploads and card copies alone.
 pub(crate) fn for_handle(desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
-    make_as(0, desc, 0, None, Some(first))
+    make_as(0, desc, 0, None, Some(first), u64::from(crate::mips::compact::on()))
 }
 
-/// [`make`]; `card`: a mip handle's texture from that level ([`for_handle`]).
-fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, card: Option<u32>) -> Option<MetalTexture> {
+/// [`for_handle`], in a heap that is there and is not being emptied (`crate::mips::compact`); none: no such has room.
+#[cfg(windows)]
+pub(crate) fn for_handle_moved(desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
+    make_as(0, desc, 0, None, Some(first), 2)
+}
+
+/// [`make`]; `card`: a mip handle's texture from that level ([`for_handle`]); `place`: `TextureArgs`'s.
+fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, card: Option<u32>, place: u64) -> Option<MetalTexture> {
     let m = super::metal()?;
     let Described { format, samples, layers, kind, target, usage } = described(desc, more)?;
     let layout =
@@ -2820,7 +2826,8 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         }
     };
     let est_bytes = if direct.is_some() { 0 } else { est_bytes >> (2 * drop) };
-    if !target {
+    // (A moved one takes no new memory of the device: its heap is there.)
+    if !target && place != 2 {
         // mac (`HAYT_METAL_GOVERNOR`): counted with the device's use until the governor's next look.
         super::governor::growing(est_bytes);
     }
@@ -2836,6 +2843,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         usage,
         // Private: the GPU's memory only; uploads come by blit.
         storage: 2,
+        place,
         ..Default::default()
     };
     // mac (`HAYT_METAL_ALIAS_SHARE`): a target of the title's alias pool is placed in the pool's heap,
