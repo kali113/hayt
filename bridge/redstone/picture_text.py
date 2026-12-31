@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """picture_text.py: unser eigener Metal-Text um die Bildprogramme, die picture.py aus AMDs Datei macht."""
 import layout
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """coreml.py: schreibt ein kleines Netz als Core-ML-Paket (.mlpackage), nur mit der Standardbibliothek. Uebersetzt wird es auf demselben Mac von CoreML.framework selbst
 (MLModel.compileModel), dazu braucht es weder Xcode noch coremltools.
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """layout.py: wo was liegt. Orte im Arbeitspuffer und im Modell, Masse und Abstaende der Schichten. Es sind Tatsachen ueber das Netz, kein Text und kein Gewicht daraus. Aus
 derselben Tafel entstehen die Gewichte (weights.py), die Zahlen in unseren Kernen (metal) und der Plan (plan.py). Alles in Bytes.
 

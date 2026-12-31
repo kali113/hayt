@@ -492,6 +492,9 @@ Adapted third-party GPL-3.0-or-later code
   deferred presenter shows the pictures, and the marks are laid over by a
   compute step. Under that project's additional terms (GPL version 3,
   section 7 b and c):
+  Copyright (C) 2026 bobaknabe; changed for Hayt in December 2026. Under that
+  project's additional terms (GPL version 3, section 7 b) the line that names
+  its author stays at the top of the Python files, and:
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
 

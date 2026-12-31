@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """convert.py: macht auf dem Mac des Spielers aus AMDs Datei den Ordner redstone/, mit dem die Bruecke Zwischenbilder rechnet.
 
   convert.py --dll DATEI --to ORDNER [--spirv-cross PFAD]     aus amd_fidelityfx_framegeneration_vk.dll

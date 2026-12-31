@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """Dateien und Stuecke von Dateien aus dem Netz, jedes mit fest eingetragener Pruefsumme.
 
 Ein Stueck ist eine ganze Datei oder ein Teil einer groesseren: ein Eintrag eines ZIP-Archivs, die Zahlen eines Modells mitten in einer

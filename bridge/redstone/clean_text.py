@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """clean_text.py: unser eigener letzter Schritt als Metal-Text. Er ersetzt AMDs letzten Schritt, sobald es ein Bild davor gibt, und fragt das Netz nur noch dort, wo er es
 selbst nicht weiss (rs_network aus picture_text.py)."""
 
