@@ -6,6 +6,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod cityhash;
+pub mod early_submit;
 pub mod gi_ultra;
 pub mod handle_table;
 pub mod hooks;

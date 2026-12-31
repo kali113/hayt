@@ -1174,6 +1174,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TEXTURE_RECORDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_STALE_JOBS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_EMPTY_READS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    // Experiment, not run in the game: sends the title's finished lists in smaller groups (`hayt_game::early_submit`).
+    SettingSpec { key: "HAYT_EARLY_SUBMIT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TITLE_GUARDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FIRST_LEVEL", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SHADOWS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -3366,6 +3368,7 @@ mod tests {
                             "HAYT_STALE_JOBS",
                             "HAYT_EMPTY_READS",
                             "HAYT_TITLE_GUARDS",
+                            "HAYT_EARLY_SUBMIT",
                             "HAYT_METAL_OCCLUSION",
                             "HAYT_CHARACTER_GRAPH",
                             "HAYT_METAL_TILE_KINDS",

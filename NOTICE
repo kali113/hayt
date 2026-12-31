@@ -324,6 +324,14 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5
   by james1238, GPL-3.0-or-later), changed for Hayt.
 
+- crates/hayt-game/src/early_submit.rs: finished lists sent in smaller groups
+  while the next recording job is not done, adapted from Tequila
+  (https://github.com/recompdev/tequila, native engine/hand_over.rs), which has
+  it from LarpSandwich Native by MochaMishu; the place of the title's group and
+  its counters was compared with EngineHook
+  (https://git.gtahub.st/SavageCore/EngineHook, early_submit). All
+  GPL-3.0-or-later; changed for Hayt: code that runs on ARM64EC too, the
+  frame's first send left alone, a count of the early ones.
 - crates/hayt-loader/src/batch_fill.rs and its tests: the title's fill of its
   batch lists with plain stores, adapted from EngineHook
   (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,
