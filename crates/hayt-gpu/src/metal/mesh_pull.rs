@@ -25,16 +25,8 @@ pub(crate) const MOST_DRAWS: usize = 8192;
 /// Where the draws' vertices and indices start.
 const DATA_AT: u64 = (PULL_RECORDS_AT as u64 + MOST_DRAWS as u64 * PULL_RECORD_BYTES as u64).next_multiple_of(4096);
 
-/// The ring's size in MiB (`HAYT_METAL_MESH_PULL`, which the run configuration sets by chip and
-/// memory); 0 turns the route off.
-pub(crate) fn ring_mib() -> u64 {
-    static MIB: OnceLock<u64> = OnceLock::new();
-    *MIB.get_or_init(|| {
-        let asked = std::env::var("HAYT_METAL_MESH_PULL").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-        // (The indices are 32-bit words and the records' places 32-bit bytes.)
-        asked.min(2048)
-    })
-}
+/// The ring's size in MiB; 0 turns the route off.
+pub(crate) use crate::mac_switches::mesh_pull_mib as ring_mib;
 
 /// The scratch ring and the program that claims places in it.
 pub(crate) struct Ring {

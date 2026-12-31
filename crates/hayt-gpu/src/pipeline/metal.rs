@@ -122,7 +122,7 @@ pub(crate) struct MetalPipeline {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) writes: bool,
     /// `HAYT_METAL_MESH_PULL`: a mesh pipeline whose draws may run as compute.
-    #[cfg(windows)]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) pull: Option<Box<PullPipeline>>,
     /// `HAYT_METAL_MERGE_DRAWS`: a mesh pipeline whose neighbouring draws may run as one.
     #[cfg(windows)]
@@ -132,7 +132,7 @@ pub(crate) struct MetalPipeline {
 /// `HAYT_METAL_MESH_PULL` ([`crate::metal::mesh_pull`]): a mesh pipeline's second form. Its
 /// draws run as `compute` before their pass and as an indexed draw of `render` in it: the vertex
 /// program that reads what `compute` wrote, with the title pipeline's pixel program and targets.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct PullPipeline {
     /// The mesh program as a compute pipeline with its own layout; its arguments are made from
     /// the graphics roots, as the mesh stage's are.
@@ -146,19 +146,18 @@ pub(crate) struct PullPipeline {
     pub(crate) stride: u32,
 }
 
-#[cfg(windows)]
 impl Drop for PullPipeline {
     fn drop(&mut self) {
         bury_handle(self.render);
     }
 }
 
-#[cfg(windows)]
 impl PullPipeline {
     /// The compute form of mesh program `ms`, drawn with pixel program `fragment` into
     /// `targets`; `None` where the program stays on the mesh route (`translate`'s refusals) or
-    /// Metal refuses either pipeline.
-    fn new(m: &crate::metal::Metal, ms: &Arc<Shader>, fragment: Option<&[u8]>, targets: &RenderTargets) -> Option<Box<PullPipeline>> {
+    /// Metal refuses either pipeline. For a pre-build (`prebuild`) both are made and archived as a
+    /// run makes them, without the samplers' table, which only a draw needs.
+    fn new(m: &crate::metal::Metal, ms: &Arc<Shader>, fragment: Option<&[u8]>, targets: &RenderTargets, prebuild: bool) -> Option<Box<PullPipeline>> {
         use hayt_shader::emit::root::ParamKind;
         let mesh = &ms.translated()?.host;
         // (Writes the mesh program makes itself would run ahead of the pass's earlier draws.)
@@ -212,8 +211,16 @@ impl PullPipeline {
                 return None;
             }
         };
-        let samplers = layout.root.for_stage(Visibility::All).samplers;
-        let samplers = if samplers.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&samplers).unwrap_or(0) };
+        #[cfg(windows)]
+        let samplers = {
+            let samplers = layout.root.for_stage(Visibility::All).samplers;
+            if prebuild || samplers.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&samplers).unwrap_or(0) }
+        };
+        #[cfg(not(windows))]
+        let samplers = {
+            let _ = prebuild;
+            0
+        };
         let compute = MetalPipeline {
             alias_before: false,
             compute: true,
@@ -226,6 +233,7 @@ impl PullPipeline {
             depth: 0,
             raster: Raster::default(),
             layout,
+            #[cfg(windows)]
             plans: vec![Default::default()],
             stages: vec![(pulled.clone(), Visibility::All)],
             geometry: None,
@@ -243,6 +251,7 @@ impl PullPipeline {
             rect_vertex: None,
             writes: false,
             pull: None,
+            #[cfg(windows)]
             merge: None,
         };
         // Triangles, whatever the mesh pipeline's state names.
@@ -1379,7 +1388,6 @@ impl MetalPipeline {
                     heap_ray_queries,
                     heap_only_rtas,
                     writes: false,
-                    #[cfg(windows)]
                     pull: None,
                     #[cfg(windows)]
                     merge: None,
@@ -1807,11 +1815,10 @@ impl MetalPipeline {
         });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
         // `HAYT_METAL_MESH_PULL`: the mesh program as the title has it (not a linked pair's),
-        // with none of the variants that change what a pipeline draws.
-        #[cfg(windows)]
+        // with none of the variants that change what a pipeline draws. A pre-build makes it too, so
+        // that a run on Apple 7 and 8 finds both of its pipelines in the archive.
         let pull = if is_mesh
-            && !prebuild
-            && crate::metal::mesh_pull::ring_mib() != 0
+            && crate::mac_switches::mesh_pull_mib() != 0
             && !has_geometry
             && grid_plain.is_none()
             && !use_glass_frag
@@ -1820,7 +1827,7 @@ impl MetalPipeline {
             && mesh.is_some_and(|ms| Arc::ptr_eq(&stages[0].0, ms))
         {
             let fragment = (containers.len() > 1).then(|| containers[1].as_ref());
-            let pull = PullPipeline::new(m, &stages[0].0, fragment, &targets);
+            let pull = PullPipeline::new(m, &stages[0].0, fragment, &targets, prebuild);
             // (A probe of the compiled pipelines that found the pulled form missing is made
             // again whole at first use, as for the pipeline itself.)
             if pull.is_none() && crate::metal::not_cached() {
@@ -1874,7 +1881,6 @@ impl MetalPipeline {
             heap_ray_queries: false,
             heap_only_rtas: false,
             writes,
-            #[cfg(windows)]
             pull,
             #[cfg(windows)]
             merge,

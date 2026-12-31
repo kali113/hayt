@@ -367,10 +367,7 @@ impl Shader {
                     // blend re-translation and fused geometry mesh lowering can read them.
                     // (And a mesh container, for its compute and merged forms,
                     // `HAYT_METAL_MESH_PULL` and `HAYT_METAL_MERGE_DRAWS`.)
-                    #[cfg(windows)]
-                    let pulls = self.stage == "mesh" && crate::metal::mesh_pull::ring_mib() != 0;
-                    #[cfg(not(windows))]
-                    let pulls = false;
+                    let pulls = self.stage == "mesh" && crate::mac_switches::mesh_pull_mib() != 0;
                     let keep_air = crate::mac_switches::air_direct()
                         && (self.stage == "pixel" || self.stage == "vertex" || pulls || (self.stage == "mesh" && crate::mesh_run::on()));
                     let keep_rect = self.stage == "vertex"
@@ -552,7 +549,6 @@ impl Shader {
     }
 
     /// The options this shader's translation is made with, for a form of it that differs in one.
-    #[cfg(windows)]
     pub(crate) fn translation_options(&self) -> hayt_shader::emit::Options {
         self.options.or_else(|| lighting_options(self.stage, &self.hash)).unwrap_or_else(crate::shader_cache::runtime_options)
     }

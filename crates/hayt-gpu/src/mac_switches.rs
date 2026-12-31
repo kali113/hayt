@@ -515,6 +515,18 @@ pub(crate) fn rect_vertex() -> bool {
     })
 }
 
+/// `HAYT_METAL_MESH_PULL`: the size in MiB of the scratch ring of mesh programs run as compute
+/// (`metal::mesh_pull`), which the run configuration sets by chip and memory; 0 turns the route
+/// off. The offline pre-build reads it too: it makes those pipelines ahead of play.
+pub(crate) fn mesh_pull_mib() -> u64 {
+    static MIB: OnceLock<u64> = OnceLock::new();
+    *MIB.get_or_init(|| {
+        let asked = std::env::var("HAYT_METAL_MESH_PULL").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        // (The indices are 32-bit words and the records' places 32-bit bytes.)
+        asked.min(2048)
+    })
+}
+
 /// Known title shaders that rely on D3D12/console zero-on-out-of-bounds buffer reads:
 /// - Two irradiance-cache compute shaders reading a sentinel out-of-range probe index
 ///   (avoids uninitialized memory polluting indirect bounce light in night/shaded scenes).

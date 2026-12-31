@@ -566,6 +566,10 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     }) {
         key.update(b"rect-vertex-1");
     }
+    // Mesh programs' compute forms are pre-built too; the ring's size changes none of them.
+    if std::env::var("HAYT_METAL_MESH_PULL").is_ok_and(|v| v.trim().parse::<u64>().is_ok_and(|mib| mib != 0)) {
+        key.update(b"mesh-pull");
+    }
     if let Ok(v) = std::env::var("HAYT_NOFENCE") {
         let t = v.trim();
         if !t.is_empty() && t != "0" {
