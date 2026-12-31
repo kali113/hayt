@@ -1,7 +1,7 @@
 #!/bin/sh
 # Everything that needs a real Mac, in one run. It never starts the game.
-# What can overlap runs at the same time: the game's translation and compile, the branch tests and the x3 checks.
-# Anything that measures speed runs alone at the end. A test that failed while others ran is run again alone.
+# The tests of the branches that have not run on a real chip run side by side; a branch that fails is run again alone.
+# Last, alone: the game is translated and compiled from nothing, to show what holds that back.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
 set -u
@@ -16,12 +16,12 @@ unset CARGO_TARGET_DIR
 
 exe=${1-}
 if [ -z "$exe" ]; then
-    printf 'Drag the game .exe here and press Return (or just Return to skip the game parts): '
+    printf 'Drag the game .exe here and press Return (or just Return to skip the game part): '
     # Without -r, the backslashes Terminal adds when a file is dragged in are undone.
     read exe || exe=
 fi
 if [ -n "$exe" ] && [ ! -f "$exe" ]; then
-    echo "No file at: $exe (the game parts are skipped)"
+    echo "No file at: $exe (the game part is skipped)"
     exe=
 fi
 if [ -n "$exe" ]; then
@@ -74,83 +74,53 @@ say "$(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741
 # Keeps the Mac awake until this script ends.
 caffeinate -i -w $$ &
 
-# Downloads together. The toolchain is installed first, so that two builds never install it at once.
+branches="ab/everything ab/everything-risky ab/heap-compact ab/path-tracing"
+# The toolchain is installed first, so that two builds never install it at once.
 cargo --version > /dev/null
-part get-host "download: branch tests" bash tools/macos/mac-batch-host-tests.sh prepare &
-d1=$!
-part get-x3 "download: x3 checks" sh tools/macos/mac-batch-x3check.sh prepare &
-d2=$!
-part get-intersector "download: intersector check" sh tools/macos/mac-batch-intersector.sh prepare &
-d3=$!
-wait $d1; wait $d2; wait $d3
+# shellcheck disable=SC2086
+part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepare $branches
 
-# The side builds get a part of the cores, so that the game's compile (which watches memory) keeps room.
-side=$(($(sysctl -n hw.ncpu) / 3))
-[ "$side" -ge 2 ] || side=2
-
-# Lane 1: the branch tests. Lane 2: the x3 checks, then the intersector build.
-(
-    export CARGO_BUILD_JOBS=$side
-    part host "Mac tests of the newest branches on a real chip" bash tools/macos/mac-batch-host-tests.sh
-) &
-lane1=$!
-(
-    export CARGO_BUILD_JOBS=$side
-    part x3 "x3 frame generation checks on made-up pictures" sh tools/macos/mac-batch-x3check.sh
-    part build-intersector "intersector check: build" sh tools/macos/mac-batch-intersector.sh build
-) &
-lane2=$!
-
-# Lane 3, here: native, then the game.
-native=./target/release/hayt-native
-failed=
-part build-native "build native" cargo build --release -p hayt-native
-part build-bridge "build metal bridge" sh tools/macos/build-metal-bridge.sh target/metal none
-part bridge-check "bridge check" "$native" bridge-check || failed="$failed bridge-check"
-part draw-clear "draw on the graphics chip (clear)" "$native" proof-b || failed="$failed draw-clear"
-part draw-triangle "draw on the graphics chip (triangle)" "$native" proof-b-draw --out "$tmp/proof.ppm" ||
-    failed="$failed draw-triangle"
+# Everything that does not measure speed, at once. The cores are shared between the builds.
+CARGO_BUILD_JOBS=$(($(sysctl -n hw.ncpu) / 4))
+[ "$CARGO_BUILD_JOBS" -ge 2 ] || CARGO_BUILD_JOBS=2
+export CARGO_BUILD_JOBS
+pids=
+for branch in $branches; do
+    part "${branch#ab/}" "Mac tests of $branch" bash tools/macos/mac-batch-host-tests.sh "$branch" &
+    pids="$pids $!:$branch"
+done
+part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
+    sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
+contact=$!
 if [ -n "$exe" ]; then
-    part imports "what the game needs that native lacks (exit 1 means something is missing)" \
-        "$native" check-imports "$exe" --dll-dir "$(dirname "$exe")"
-    show=1
-    part translate "translate and compile the game (not started; timed while the tests ran)" \
-        sh tools/macos/native-translate.sh "$exe"
-    show=0
-else
-    say ""
-    say "=== game parts skipped: no .exe given"
+    part build-native "build native" cargo build --release -p hayt-native &
+    native_build=$!
 fi
 
-echo ">>> waiting for the tests"
-wait $lane1 || failed="$failed host"
-wait $lane2
-grep -q '^0$' "$tmp/x3.rc" 2>/dev/null || failed="$failed x3"
+failed=
+for job in $pids; do
+    wait "${job%%:*}" || failed="$failed ${job#*:}"
+done
+wait $contact
+[ -z "$exe" ] || wait $native_build
+unset CARGO_BUILD_JOBS
 
 # From here on, one thing at a time.
-for id in $failed; do
-    case $id in
-    bridge-check) part "$id-alone" "bridge check, again alone" "$native" bridge-check ;;
-    draw-clear) part "$id-alone" "draw (clear), again alone" "$native" proof-b ;;
-    draw-triangle) part "$id-alone" "draw (triangle), again alone" "$native" proof-b-draw --out "$tmp/proof.ppm" ;;
-    host)
-        branches=$(cat "$HOME/hayt-mac-batch/scout/failed.txt" 2>/dev/null)
-        # shellcheck disable=SC2086
-        part "$id-alone" "branch tests that failed, again alone" bash tools/macos/mac-batch-host-tests.sh $branches
-        ;;
-    x3) part "$id-alone" "x3 checks, again alone" sh tools/macos/mac-batch-x3check.sh ;;
-    esac
+for branch in $failed; do
+    part "${branch#ab/}-alone" "Mac tests of $branch, again alone" bash tools/macos/mac-batch-host-tests.sh "$branch"
 done
 
-part intersector "intersector speed (runs alone) and same answer on a made-up scene" \
-    sh tools/macos/mac-batch-intersector.sh
-
-if grep -q detile "$HOME/hayt-mac-batch/bcpack/result.txt" 2>/dev/null; then
-    say ""
-    say "=== speed timings skipped: already measured, in ~/hayt-mac-batch/bcpack/result.txt"
+if [ -n "$exe" ]; then
+    # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
+    mkdir -p "$tmp/home"
+    show=1
+    part compile "translate and compile the game from nothing, alone (not started)" \
+        env HOME="$tmp/home" ./target/release/hayt-native lift-dll "$exe" --out "$tmp/translate"
+    show=0
+    say "$(grep -E '^hayt-native: [0-9]+ s,' "$logs/compile.log")"
 else
-    part bcpack "BCPack texture unpacking and changed-byte compare speed (runs alone)" \
-        bash tools/macos/mac-batch-bcpack.sh
+    say ""
+    say "=== game part skipped: no .exe given"
 fi
 
 say ""

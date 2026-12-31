@@ -1,24 +1,38 @@
 #!/bin/bash
-# Measures: whether the Mac host tests of the newest port work pass on a real Apple chip (GitHub's Macs are virtual and have no Neural Engine or ray-tracing hardware).
-# Branches: kali113/hayt ab/everything-next (safe finds, not yet built on any Mac), ab/everything-risky, ab/new-mfg, ab/more-pic. Needs git, Xcode command line tools, rustup.
-# Takes about 40 minutes (estimate). Never starts the game, asks nothing. Exit 1 if any branch fails.
+# The Mac host tests of the branches that have not run on a real chip, one branch per call so that they can run side by side.
+# Needs git, Xcode command line tools, rustup. Never starts the game, asks nothing. Exit 1 if the branch fails.
+#   prepare BRANCH...  downloads and checks out every branch (one at a time).
+#   BRANCH             runs that branch's tests.
 set -uo pipefail
 DIR="$HOME/hayt-mac-batch/scout"
-mkdir -p "$DIR" && cd "$DIR" || exit 1
-[ -d hayt ] || git clone -q https://github.com/kali113/hayt hayt || exit 1
-git -C hayt fetch -q origin || exit 1
-# `prepare` only downloads. Branch names as arguments run just those.
-[ "${1-}" = prepare ] && exit 0
-branches=${*:-ab/everything-next ab/everything-risky ab/new-mfg ab/more-pic}
-: > "$DIR/failed.txt"
-bad=0
+tree() { echo "$DIR/wt/${1#ab/}"; }
+if [ "${1-}" = prepare ]; then
+    shift
+    mkdir -p "$DIR/wt" && cd "$DIR" || exit 1
+    [ -d hayt ] || git clone -q https://github.com/kali113/hayt hayt || exit 1
+    git -C hayt fetch -q --prune origin || exit 1
+    git -C hayt worktree prune
+    for branch in "$@"; do
+        t=$(tree "$branch")
+        rm -f "$t.ready"
+        git -C hayt rev-parse -q --verify "origin/$branch" > /dev/null || { echo "$branch is not on the fork"; continue; }
+        if [ -e "$t/.git" ]; then
+            git -C "$t" checkout -q --force --detach "origin/$branch" || continue
+        else
+            git -C hayt worktree add -q --force --detach "$t" "origin/$branch" || continue
+        fi
+        # One at a time, so that two builds never install a toolchain at once.
+        (cd "$t" && cargo --version > /dev/null) || continue
+        : > "$t.ready"
+        echo "$branch at $(git -C "$t" rev-parse --short HEAD)"
+    done
+    exit 0
+fi
+branch=${1?branch}
+t=$(tree "$branch")
+[ -e "$t.ready" ] || { echo "error: $branch was not checked out"; exit 1; }
+cd "$t" || exit 1
+echo "$branch at $(git rev-parse --short HEAD)"
 # Some tests compile Metal shaders, which needs Xcode's separate Metal Toolchain.
-xcrun -f metal >/dev/null 2>&1 || echo "No Metal Toolchain (those tests will fail). Get it with: xcodebuild -downloadComponent MetalToolchain"
-for branch in $branches; do
-  echo "== $branch"
-  git -C hayt checkout -q --detach "origin/$branch" || { echo "FAILED to check out"; echo "$branch" >> "$DIR/failed.txt"; continue; }
-  (cd hayt && env -u CARGO_TARGET_DIR sh tools/tests/run-host.sh > "$DIR/${branch#ab/}.log" 2>&1) \
-    && echo "passed" || { echo "FAILED, last lines:"; tail -25 "$DIR/${branch#ab/}.log"; echo "$branch" >> "$DIR/failed.txt"; }
-done 2>&1 | tee "$DIR/result.txt"
-grep -q FAILED "$DIR/result.txt" && bad=1
-exit $bad
+xcrun -f metal > /dev/null 2>&1 || echo "No Metal Toolchain (those tests will fail). Get it with: xcodebuild -downloadComponent MetalToolchain"
+env -u CARGO_TARGET_DIR sh tools/tests/run-host.sh
