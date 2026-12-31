@@ -11,4 +11,9 @@ echo "== Speed (synthetic scene) =="
 swiftc -O tools/tests/intersect-bench.swift -o "$tmp/bench"
 "$tmp/bench"
 echo "== Same answer (translated shaders) =="
-sh tools/tests/air-direct.sh 2>&1 | grep -E "tier3_ray|error|fail|Fatal|SKIP"
+if sh tools/tests/air-direct.sh >"$tmp/air.log" 2>&1; then
+    grep -E "tier3_ray|SKIP" "$tmp/air.log"
+else
+    tail -n 25 "$tmp/air.log"
+    exit 1
+fi
