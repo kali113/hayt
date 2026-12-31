@@ -3180,6 +3180,19 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
+    // Apple 9 and newer trace rays in hardware: the bottom levels the title builds once are built for fast traversal
+    // (3: static bottom levels alone; top levels, which are refitted, are left as they are), an option of macOS 26.
+    // Not measured yet. A profile's or the environment's own choice stays.
+    if h.gpu_family >= 9
+        && h.macos_major >= 26
+        && matches!(rays.as_str(), "1" | "hw" | "hybrid")
+        && entries
+            .get("HAYT_METAL_RT_FAST_TRACE")
+            .is_none_or(|e| matches!(e.source, ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)))
+    {
+        set(&mut entries, "HAYT_METAL_RT_FAST_TRACE", "3", ValueSource::HardwarePolicy("apple9+-fast-static-blas"));
+    }
+
     // Match crates/hayt-gpu/src/full_reflections.rs: when HAYT_PRO_LOOK=1 and ray tracing
     // is active, enable full-resolution RT reflections unless explicitly set by profile or env.
     let pro_look_on = entries
@@ -4679,6 +4692,19 @@ mod tests {
         assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "1");
         assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "1");
         assert_eq!(r.get("HAYT_METAL_RT_TOP_REFIT"), "12");
+        // Static bottom levels are built for fast traversal there with hardware rays, and only then.
+        for family in [9u32, 10] {
+            for rays in ["1", "hw", "hybrid"] {
+                let r = with_rays(host(family, 27), rays);
+                assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "3", "family {family} rays {rays}");
+            }
+            for rays in ["0", "off", "compute"] {
+                assert_ne!(with_rays(host(family, 27), rays).get("HAYT_METAL_RT_FAST_TRACE"), "3");
+            }
+        }
+        assert_ne!(with_rays(host(9, 15), "1").get("HAYT_METAL_RT_FAST_TRACE"), "3");
+        let r = resolve(&ResolveInput { host: host(9, 27), profile_file: Some(profile), explicit_env: prof_env, ..Default::default() });
+        assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "1", "a profile's own choice wins");
     }
 
     #[test]

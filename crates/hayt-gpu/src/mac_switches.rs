@@ -1366,17 +1366,18 @@ pub(crate) fn metal_rt_top_new_pct() -> usize {
     })
 }
 
-/// mac, `HAYT_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
+/// mac, `HAYT_METAL_RT_FAST_TRACE` (3 with hardware rays on Apple 9 and newer with macOS 26+, else 0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
-/// (D3D12 `PREFER_FAST_TRACE`) and never updates, which are built once; they may grow.
+/// (D3D12 `PREFER_FAST_TRACE`) and never updates, which are built once; they may grow. `3`: those bottom levels
+/// alone, every top level as with `0` (top levels are refitted, and stay apart from this build).
 pub(crate) fn metal_rt_fast_trace() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("HAYT_METAL_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
-        let on = if metal_rt() { asked.min(2) } else { 0 };
+        let on = if metal_rt() { asked.min(3) } else { 0 };
         if on != 0 {
-            tracing::info!("HAYT_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too)");
+            tracing::info!("HAYT_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too, 3 static bottom levels alone)");
         } else if asked != 0 {
             tracing::warn!("HAYT_METAL_RT_FAST_TRACE is ignored: it needs HAYT_METAL_RT=1");
         }
