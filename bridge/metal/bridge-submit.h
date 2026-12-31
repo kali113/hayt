@@ -21,6 +21,7 @@ static inline id<MTLBuffer> hayt_rog_anchor_get(void)
 }
 #include "draw-runs.h"
 #include "pass-ends.h"
+#include "icb-draws.h"
 
 // HAYT_METAL_CPU_TIMES: the indirect draw records the GPU has run (Metal 4 command path), and those that drew nothing.
 static _Atomic u64 ind_draws_all, ind_draws_empty;
@@ -48,6 +49,9 @@ static void draw_runs_note(const u64 *w, u64 words)
             " | split inside by a barrier %llu | indirect draw records %llu, drew nothing %llu (%.1f%%)\n", gpu_family - 1000, ends.passes,
             why[PASS_END_TARGETS], why[PASS_END_SAME], why[PASS_END_COMPUTE], why[PASS_END_COPY], why[PASS_END_RAYS], why[PASS_END_SUBMIT],
             why[PASS_END_OTHER], ends.back, ends.splits, all, empty, all ? 100.0 * (double)empty / (double)all : 0.0);
+    const u64 icb_all = atomic_exchange(&icb_records, 0), icb_drew = atomic_exchange(&icb_live, 0);
+    if (icb_all) fprintf(stderr, "hayt_metal: indirect command buffers (5 s, Apple family %d): %llu records, of which %llu drew (%.1f%%)\n",
+                         gpu_family - 1000, icb_all, icb_drew, 100.0 * (double)icb_drew / (double)icb_all);
     memset(&sum, 0, sizeof(sum));
     memset(&ends, 0, sizeof(ends));
     since = now;
@@ -327,9 +331,12 @@ static NTSTATUS submit(void *p)
         int has_indirect_draws = 0, scan_drained = 0, just_drained = 0; // the next indirect dispatch is the first behind a K_DRAIN
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0, *rt_scratch_serial_slot = NULL;
+        struct icb_need icb_need = { { 0 }, 0, 0 };
+        const u64 icb_least = icb_mode() == ICB_OFF ? ~0ull : icb_mode() == ICB_ALL ? 1 : ICB_LEAST;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (!l || l > a->words - i) break;
+            icb_need_step(&icb_need, k, l, w + i + 1, icb_least);
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -356,6 +363,7 @@ static NTSTATUS submit(void *p)
             }
             i += l;
         }
+        scratch_bytes += icb_need.draws * sizeof(struct icb_job);
         if (rt_scratch_bytes) {
             // One private buffer for the submission's builds, reused once the GPU has finished the submission before.
             static u64 rt_serial[8];
@@ -411,6 +419,8 @@ static NTSTATUS submit(void *p)
             if (scratch) memset(scratch.contents, 0, 16);
             clamped_at = calloc(indirect, sizeof(u64));
         }
+        struct icb_sub icb;
+        icb_begin(&icb, &icb_need, indirect, done_serial);
         static u64 tlab_serial[32];
         static __strong id<MTLBuffer> tlab_buf[32];
         id<MTLBuffer> tlab = nil;
@@ -645,6 +655,14 @@ static NTSTATUS submit(void *p)
                                            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                                              threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
                     }
+                    break;
+                }
+                const struct icb_draw *cmds = rect_expanded_next || occ.active || cur_bounds != DEPTH_BOUNDS_OFF ? NULL : icb_ready(&icb, k, cur_rpipe);
+                if (cmds) {
+                    // The same pipeline in the form Metal wants here; it may stay bound, draws are the same with either.
+                    [render setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)cmds->with];
+                    [render executeCommandsInBuffer:icb_pool[cmds->mesh][icb.slot[cmds->mesh]].commands
+                                     indirectBuffer:scratch indirectBufferOffset:cmds->job];
                     break;
                 }
                 for (u64 r = 0; r < records; r++) {
@@ -1590,6 +1608,18 @@ static NTSTATUS submit(void *p)
                             compute_dirty = 0;
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                        u64 icb_jobs[2], icb_at[2];
+                        icb_plan(&icb, w, at + len, a->words, 1, indirect_seen, clamped_at, scratch, &scratch_used, icb_jobs, icb_at);
+                        if (icb_jobs[0] || icb_jobs[1]) {
+                            // The records are the clamp program's; the render pass's fence waits for the commands as for them.
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            for (int m = 0; m < 2; m++) {
+                                if (!icb_jobs[m]) continue;
+                                [compute setComputePipelineState:icb_program(m)];
+                                [compute setBuffer:scratch offset:icb_at[m] atIndex:0];
+                                [compute dispatchThreadgroups:MTLSizeMake(icb_jobs[m], 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            }
+                        }
                         RESET_COMPUTE_CACHE();
                     }
                     // GPU-side indirect RECTANGLE_LIST vertex expansion right after clamping.
@@ -2706,12 +2736,18 @@ static NTSTATUS submit(void *p)
             fg_composite_target = nil;
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
+            icb_end(&icb, last_serial + 1); // a part may have been committed: free again after the next submission
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
         residency_commit_dirty("submit");
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
+        void (^icb_read)(void) = icb_reader(&icb, scratch);
+        icb_end(&icb, serial);
+        if (icb_read) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusCompleted) icb_read();
+        }];
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rt_scratch_serial_slot) *rt_scratch_serial_slot = serial;
         [commands encodeSignalEvent:event value:serial];

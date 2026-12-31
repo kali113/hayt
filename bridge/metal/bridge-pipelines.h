@@ -586,6 +586,7 @@ static BOOL fg_composite_blend(const struct graphics_args *a)
 
 #include "wire-overlay.h"
 #include "lamp-grid.h"
+#include "icb-pipelines.h"
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -706,6 +707,7 @@ static NTSTATUS make_graphics(void *p)
                             if (apart) d4.maxVertexAmplificationCount = 2;      // lamp-grid.h
                             NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 1, a->topology | apart, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0])) : nil;
                             pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_RENDER, "render-mtl4", dkey, d4, fkey, a->colors, dual, &error);
+                            if (!apart) icb_remember(pipeline, d4, ARCHIVE_KIND_RENDER);
                         }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -770,6 +772,7 @@ static NTSTATUS make_graphics(void *p)
                             });
                         }
                     }
+                    if (!apart) icb_remember(pipeline, d, -1);
                 }
             } else if (a->kind == 2) {
                 three(json, "num_threads", a->threads);
@@ -797,6 +800,7 @@ static NTSTATUS make_graphics(void *p)
                             }
                             NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 2, mx, my, mz, NULL, 0) : nil;
                             pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_MESH, "mesh-mtl4", dkey, d4, fkey, a->colors, dual, &error);
+                            icb_remember(pipeline, d4, ARCHIVE_KIND_MESH);
                         }
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -863,6 +867,7 @@ static NTSTATUS make_graphics(void *p)
                             });
                         }
                     }
+                    icb_remember(pipeline, d, -1);
                 }
             } else if (a->kind == 3 && fused_geom) {
                 if (number(json, "geom_fused", 0) != 1) {
