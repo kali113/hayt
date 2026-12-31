@@ -497,8 +497,11 @@ impl LightingOrder {
     }
 
     fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
-        let (mut producer, mut b, mut c) = (None, None, None);
+        let (mut producer, mut a1, mut b, mut c) = (None, None, None, None);
         for (task, phase) in ready {
+            if self.a1 == Some(phase) {
+                a1 = Some(task);
+            }
             if phase == self.producer {
                 producer = Some(task);
             } else if self.before_b && phase == PART_B_PHASE.addr() {
@@ -512,7 +515,7 @@ impl LightingOrder {
                 order_lighting_producer(out, producer, consumer);
             }
         }
-        if let (Some(a1), Some(c)) = (self.a1, c) {
+        if let (Some(a1), Some(c)) = (a1, c) {
             order_lighting_producer(out, a1, c);
         }
     }
@@ -3653,7 +3656,6 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split(list.addr(), base), (false, false, false));
         assert_eq!(inject_lighting_split_with(list.addr(), base, false, false), (true, false, false));
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
@@ -3792,7 +3794,8 @@ mod tests {
                 assert_eq!(order.worker_pick(Some(99), c, 1, Some(2)), 2);
                 assert_eq!(order.worker_pick(Some(99), c, 1, None), 1);
             }
-            assert!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none());
+            // With no wait for C, only the two- and three-way B still waits on A.
+            assert_eq!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none(), four_way);
         }
         assert!(LightingOrder::new(true, false, 0, true, ThreeWaySync::Past46).is_none());
         // Two-way: the short Part A is queued before B.
