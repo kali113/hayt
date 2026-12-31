@@ -1,13 +1,19 @@
 #!/bin/sh
 # Live host test for native MTLSamplerDescriptor.lodBias (HAYT_METAL_NATIVE_LOD_BIAS=1)
-# and host_flags bit 2 (HOST_NATIVE_LOD_BIAS) reporting.
+# and host_flags bit 2 (HOST_NATIVE_LOD_BIAS) reporting. HardwarePolicy turns the setting on for
+# Apple 9 and 10 with macOS 26+, so there the bias must really move the mip the GPU samples: a chip that takes
+# the descriptor and still reads mip 0 fails here. Other hosts say loudly what was not checked.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/hayt-lod-bias.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" none >/dev/null
+DYLIB="${BRIDGE_DYLIB:-}"
+if [ -z "$DYLIB" ] || [ ! -f "$DYLIB" ]; then
+    HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" none >/dev/null
+    DYLIB="$TMP/out/arm64-unix/hayt_metal.dylib"
+fi
 
 {
     cat <<'HDR'
@@ -21,7 +27,9 @@ HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" n
 #include <string.h>
 typedef uint64_t u64;
 HDR
-    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct sampler_args /p' "$ROOT/tools/macos/build-metal-bridge.sh"
+    sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct sampler_args /p' \
+        "$ROOT/bridge/metal/bridge-config.h" "$ROOT/bridge/metal/bridge-preamble.h" \
+        "$ROOT/bridge/metal/bridge-present.h" "$ROOT/bridge/metal/bridge-resources.h"
     cat <<'OBJC'
 static u64 f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, 4); return (u64)u; }
 
@@ -29,6 +37,21 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 3) return 2;
         int expect_native = atoi(argv[2]);
+        id<MTLDevice> probe = MTLCreateSystemDefaultDevice();
+        if (!probe || ![probe supportsFamily:MTLGPUFamilyApple7]) {
+            printf("sampler-lod-bias (%s): SKIPPED, NOT CHECKED: no Apple silicon GPU here (virtual or headless Mac)\n",
+                expect_native ? "on" : "off");
+            return 0;
+        }
+        if (expect_native) {
+            int have = 0;
+            if (@available(macOS 26.0, *)) have = [probe supportsFamily:MTLGPUFamilyApple9];
+            if (!have) {
+                printf("sampler-lod-bias (on): SKIPPED, NOT CHECKED: %s; the setting is on only for Apple 9+ with macOS 26+\n",
+                    probe.name.UTF8String);
+                return 0;
+            }
+        }
         void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 3; }
         uint32_t (**calls)(void *) = dlsym(lib, "__wine_unix_call_funcs");
@@ -134,6 +157,6 @@ OBJC
     -x objective-c "$TMP/test.m" -o "$TMP/test"
 
 MTL_DEBUG_LAYER=1 HAYT_METAL_NATIVE_LOD_BIAS=1 HAYT_METAL_NO_CACHE=1 \
-    "$TMP/test" "$TMP/out/arm64-unix/hayt_metal.dylib" 1
+    "$TMP/test" "$DYLIB" 1
 MTL_DEBUG_LAYER=1 HAYT_METAL_NATIVE_LOD_BIAS=0 HAYT_METAL_NO_CACHE=1 \
-    "$TMP/test" "$TMP/out/arm64-unix/hayt_metal.dylib" 0
+    "$TMP/test" "$DYLIB" 0

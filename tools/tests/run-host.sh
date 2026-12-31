@@ -156,7 +156,9 @@ for test_script in \
     tools/tests/redstone-late.sh \
     tools/tests/neural-bench.sh \
     tools/tests/redstone-camera.sh \
-    tools/tests/redstone-hud.sh
+    tools/tests/redstone-hud.sh \
+    tools/tests/sampler-lod-bias.sh \
+    tools/tests/as-heap.sh
 do
     step "$test_script"
     sh "$test_script"
