@@ -316,6 +316,26 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// `stub`, at most a page of position-independent code, in a fresh
+/// executable page of ours within a 32-bit displacement of `target`. Never
+/// freed.
+pub fn place_stub(target: usize, stub: &[u8]) -> Result<usize, DetourError> {
+    if stub.is_empty() || stub.len() > PAGE {
+        return Err(DetourError::Length(stub.len()));
+    }
+    let page = near_data(target, PAGE)?;
+    // SAFETY: a fresh page of ours, filled before anything jumps to it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), page as *mut u8, stub.len());
+        let mut before = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut before) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        FlushInstructionCache(GetCurrentProcess(), page as *const _, stub.len());
+    }
+    Ok(page)
+}
+
 /// Replaces `old` at `target` with a relative `jmp` to a fresh executable page holding `stub`.
 ///
 /// # Safety
@@ -324,24 +344,12 @@ pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if old.len() < 5 {
         return Err(DetourError::Length(old.len()));
     }
-    if stub.is_empty() || stub.len() > SLOT {
-        return Err(DetourError::Length(stub.len()));
-    }
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
         return Err(DetourError::OtherCode(target));
     }
-    let page = near_data(target, SLOT)?;
+    let page = place_stub(target, stub)?;
     let jump = i32::try_from(page as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(page))?;
-    // SAFETY: a fresh page of ours, filled before anything jumps to it.
-    unsafe {
-        std::ptr::copy_nonoverlapping(stub.as_ptr(), page as *mut u8, stub.len());
-        let mut before = 0u32;
-        if VirtualProtect(page as *const _, SLOT, PAGE_EXECUTE_READ, &mut before) == 0 {
-            return Err(DetourError::Protect(page));
-        }
-        FlushInstructionCache(GetCurrentProcess(), page as *const _, stub.len());
-    }
     let mut new = vec![0xcc; old.len()];
     new[0] = 0xe9;
     new[1..5].copy_from_slice(&jump.to_le_bytes());

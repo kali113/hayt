@@ -238,6 +238,14 @@ Adapted code
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
   GPL-3.0-or-later; `CutJudge` in its pager.rs), changed for Hayt on 31 December
   2026: what the title's own count grew by is counted for the cuts.
+- crates/hayt-game/src/title_guards/ (tasks.rs, spawns.rs, jobs.rs,
+  collisions.rs, legs.rs, scripts.rs, record_sets.rs): further guards of the
+  title's own crashes and hangs, adapted from Florida Driving Sim by
+  RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which has them
+  from PengVIn by Panzanella, and the record sets from Darner by trustno1-coder
+  and Tequila (https://github.com/recompdev/tequila); all GPL-3.0-or-later,
+  changed for Hayt.
 - crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
   dynamic bottom-level acceleration structures and skipping in-place refits for
   non-opaque geometries, adapted from Florida Driving Sim by

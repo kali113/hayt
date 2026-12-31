@@ -125,7 +125,7 @@ pub use patch::patch_code;
 #[cfg(windows)]
 pub use after::call_after;
 #[cfg(windows)]
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jump_stub, near_data, patch, place_stub, replace};
 pub use relocate::{MoveError, Moved, function_ends};
 #[cfg(windows)]
 pub use relocate::move_data;
