@@ -781,6 +781,36 @@ static void fg_motion_result(BOOL fast)
         if (left) atomic_compare_exchange_strong(&fg_motion_hold, &left, left - 1);
     }
 }
+#include "fg-fast-gate.h"
+static _Atomic unsigned fg_fast_left;
+static BOOL fg_fast_gate_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("HAYT_METALFX_FG_FAST_GATE"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
+// What wmMotionRisk said of a rendered frame; `ok`: the GPU finished it.
+static void fg_motion_word(BOOL ok, uint32_t word)
+{
+    fg_motion_result(!ok || (word & FG_RISK));
+    if (!ok) return;
+    unsigned left = atomic_load(&fg_fast_left);
+    while (!atomic_compare_exchange_weak(&fg_fast_left, &left, fg_fast_next(left, word))) {}
+}
+// Whether this frame goes without a made picture. The caller holds submit_lock.
+static BOOL fg_too_fast(void)
+{
+    // Without projection nobody measures (Apple families 7 and 8): never too fast, and nothing old stays in force.
+    BOOL fast = fg_fast_gate_on() && fg_project_enabled && !fg_project_failed && atomic_load(&fg_fast_left);
+    static BOOL was;
+    static unsigned said;
+    if (fast != was && said < 16) {
+        said++;
+        fprintf(stderr, "hayt_metal: FG fast gate: %s\n", fast ? "the whole picture moves too fast, rendered frames only" : "making frames again");
+    }
+    was = fast;
+    return fast;
+}
 #include "fg-split-repeat.h"
 static void fg_drop_projection(void)
 {

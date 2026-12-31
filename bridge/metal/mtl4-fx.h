@@ -838,7 +838,8 @@ static int fg_pass_capture_mtl4(
             mtl4_note_fault_gen("present_fg_pass_cap", frame_id, cap_qgen, fb.error);
         }
         if (has_risk) {
-            fg_motion_result(fb.error != nil || !risk_buf || *(const uint32_t *)((const uint8_t *)risk_buf.contents + risk_off) != 0);
+            BOOL ok = fb.error == nil && risk_buf;
+            fg_motion_word(ok, ok ? *(const uint32_t *)((const uint8_t *)risk_buf.contents + risk_off) : 0);
         }
         dispatch_semaphore_signal(csem);
     }];
@@ -859,8 +860,8 @@ static int fg_pass_capture_mtl4(
 #include "fg-settle.h"
 #include "fg-scene.h"
 
-// Whether anybody asks how fast the picture moves: the settle step takes fast motion too (`risky` below).
-static BOOL fg_risk_wanted(void) { return !(fg_settle_mode() == 1 && fg_settle_now()); }
+// Whether anybody asks how fast the picture moves: the fast gate does, the settle step takes fast motion too (`risky` below).
+static BOOL fg_risk_wanted(void) { return fg_fast_gate_on() || !(fg_settle_mode() == 1 && fg_settle_now()); }
 
 // With `second` (the settle step only) `dst` is the picture at one third of the way and that one the picture at two thirds;
 // else `dst` is the middle one.
@@ -1264,7 +1265,7 @@ static BOOL present_mtl4_body_impl(
                         fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
                     }
                     int hitch_skip = fg_hitch_skip_on();
-                    int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                    int skip_interp = (hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080) || fg_too_fast();
                     int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                     if (skip_interp) {
                         rs_stat_hitch++;
@@ -1795,7 +1796,7 @@ static BOOL present_mtl4_body_impl(
                         fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
                     }
                     int hitch_skip = fg_hitch_skip_on();
-                    int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                    int skip_interp = (hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080) || fg_too_fast();
                     int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                     if (skip_interp) {
                         fg_seed_dst = fg_prev_color;

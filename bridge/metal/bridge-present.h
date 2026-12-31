@@ -942,7 +942,7 @@ static NTSTATUS present(void *p)
                             fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
                         }
                         int hitch_skip = fg_hitch_skip_on();
-                        int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                        int skip_interp = (hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080) || fg_too_fast();
                         int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                         if (skip_interp) {
                             fg_seed_dst = fg_prev_color;
@@ -1243,7 +1243,7 @@ static NTSTATUS present(void *p)
                                 fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
                             }
                             int hitch_skip = fg_hitch_skip_on();
-                            int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                            int skip_interp = (hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080) || fg_too_fast();
                             int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                             if (skip_interp) {
                                 // Severe frame hitch: skip interpolation across a discontinuous

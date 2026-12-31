@@ -56,6 +56,7 @@ static id<MTLBuffer> fg_motion_risk(id<MTLComputeCommandEncoder> e, id<MTLTextur
     (void)e; (void)m; (void)sx; (void)sy; return nil;
 }
 static void fg_motion_result(BOOL fast) { (void)fast; }
+static void fg_motion_word(BOOL ok, uint32_t word) { (void)ok; (void)word; }
 
 #include "fg-pass-capture.h"
 

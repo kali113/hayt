@@ -183,7 +183,7 @@ static void checkMotionRisk(void)
         id<MTLBuffer> risk = fg_motion_risk(enc, tex[1], 1, 1);
         [enc endEncoding];
         finish(cb);
-        check(risk && *(uint32_t *)risk.contents == (test == 2 || test == 3), "motion guard selection");
+        check(risk && (*(uint32_t *)risk.contents & 1) == (test == 2 || test == 3), "motion guard selection");
     }
     puts("Motion guard selection passed");
 }
