@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [diff, diff_bits, diff_forms, diff_legacy, diff_vex, e2e, kat, litmus, neon_helpers, rt_ic_and_simd_tso]
+        test: [diff_forms, diff, diff_bits, diff_legacy, diff_vex, e2e, kat, litmus, neon_helpers, rt_ic_and_simd_tso]
         level: [O2, full]
     steps:
       - uses: actions/checkout@v5
@@ -23,5 +23,6 @@ jobs:
         run: |
           [ ${{ matrix.level }} = full ] && sed -i '' -e 's/"-arch", "arm64", "-O2",/"-arch", "arm64", "-O3", "-mcpu=native", "-flto=thin",/' -e 's/^\( *\)"-O2",$/\1"-O3", "-mcpu=native", "-flto=thin",/' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
           git diff --stat
-          cargo test -p hayt-recomp --locked --no-fail-fast --test ${{ matrix.test }} 2>&1 | tee test.log | grep -E --line-buffered "^test |^test result|^error|panicked"
-          exit ${PIPESTATUS[0]}
+          cargo test -p hayt-recomp --locked --no-fail-fast --test ${{ matrix.test }} > test.log 2>&1; rc=$?
+          grep -E -A1 "^test |^test result|^error|panicked|^MISMATCH|^CRASH|^forms run" test.log | cut -c1-200 | head -150
+          exit $rc
