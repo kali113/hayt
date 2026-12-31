@@ -158,7 +158,7 @@ With overlap enabled, Metal 4 batches compatible packed format-53 (`<= 2,048` tr
 
 ### Async Metal 4 RT lane
 
-On the Metal 4 command path, `HAYT_MTL4_RT_LANE` lets acceleration-structure builds run beside subsequent non-tracing work instead of stalling every encoder behind them (off by default):
+On the Metal 4 command path, `HAYT_MTL4_RT_LANE` lets acceleration-structure builds run beside subsequent non-tracing work instead of stalling every encoder behind them (on by default on M5 with macOS 26 or newer, off elsewhere):
 
 - `0` or unset: disabled; structures build in stream order.
 - `1`: narrow lane; builds, updates, and layer-only copies marked with `K_RT_LANE` run beside subsequent encoders, joining before any shader that reads a structure (`ResourceDescriptorHeap` or table-bound ray queries), `K_RT_VIEW`, `K_DRAIN`, `K_RT_JOIN`, or unmarked structure work.

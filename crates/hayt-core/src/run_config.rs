@@ -2493,6 +2493,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        // Redstone's two networks go to the Neural Engine (out of process). Dropped again further down without
+        // Redstone frame generation.
+        set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy("apple10-redstone-neural"));
+        // Ray structures are built beside the drawing that follows them (bridge/metal/rt-lane.h). Not measured by us.
+        if h.gpu_family == 10 && h.macos_major >= 26 {
+            set(&mut entries, "HAYT_MTL4_RT_LANE", "1", ValueSource::HardwarePolicy("apple10-rt-lane"));
+        }
     }
 
     // 40 MiB more: not for the small ones.
@@ -5861,6 +5868,21 @@ mod tests {
         assert_eq!(a10.get("HAYT_TRAFFIC_DENSITY"), "0.3");
         assert_eq!(a10.get("HAYT_DRAW_SCALE"), "0.5");
         assert_eq!(a10.get("HAYT_WIRE_OVERLAY"), "1");
+    }
+
+    #[test]
+    fn m5_gets_neural_redstone_and_the_rt_lane() {
+        let resolve_for = |gpu_family, macos_major, fg: &str| {
+            let host = HostCaps { gpu_family, ram_gb: 64, macos_major, redstone_installed: true, ..HostCaps::default() };
+            let env = BTreeMap::from([("HAYT_METALFX_FG".to_owned(), fg.to_owned())]);
+            resolve(&ResolveInput { host, explicit_env: env, ..Default::default() })
+        };
+        let m5 = resolve_for(10, 26, "redstone");
+        assert_eq!(m5.get("HAYT_REDSTONE_NEURAL"), "3");
+        assert_eq!(m5.get("HAYT_MTL4_RT_LANE"), "1");
+        assert_eq!(resolve_for(10, 26, "1").get("HAYT_REDSTONE_NEURAL"), "0");
+        assert_eq!(resolve_for(10, 15, "redstone").get("HAYT_MTL4_RT_LANE"), "");
+        assert_eq!(resolve_for(9, 26, "redstone").get("HAYT_MTL4_RT_LANE"), "");
     }
 
     #[test]
