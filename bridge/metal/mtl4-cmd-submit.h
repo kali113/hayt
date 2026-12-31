@@ -4665,6 +4665,24 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         M4_END_CE4();
         M4_END_R4();
+        if (ok && profile_cpu && has_indirect_draws && clamped_at && scratch) {
+            // Read once the GPU is done; the buffer goes back to the pool only after these blocks have run.
+            struct indirect_drawn *drawn = malloc((size_t)indirect * sizeof(*drawn));
+            const u64 n_drawn = drawn ? indirect_drawn_list(w, a->words, clamped_at, indirect, drawn, indirect) : 0;
+            if (n_drawn) {
+                id<MTLBuffer> records = scratch;
+                if (!cb_post_done) cb_post_done = [NSMutableArray new];
+                [cb_post_done addObject:[^(int ok_done) {
+                    u64 all = 0, empty = 0;
+                    if (ok_done) indirect_drawn_count(records.contents, records.length, drawn, n_drawn, &all, &empty);
+                    atomic_fetch_add(&ind_draws_all, all);
+                    atomic_fetch_add(&ind_draws_empty, empty);
+                    free(drawn);
+                } copy]];
+            } else {
+                free(drawn);
+            }
+        }
         free(clamped_at);
         free(rect_offs);
 

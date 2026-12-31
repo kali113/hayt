@@ -69,3 +69,42 @@ static void draw_runs_count(const u64 *w, u64 words, struct draw_runs *out)
         cut = moved = pixel = 0;
     }
 }
+
+// The indirect draws of a submission as the clamp program left them for the GPU, to count the records that draw
+// nothing once it has run: where a draw's first record is in the clamp buffer, how many it has, and its kind (K_INDIRECT).
+struct indirect_drawn { u64 at, records, kind; };
+
+static inline int indirect_draws_nothing(const uint32_t *r, u64 kind)
+{
+    if (kind >= 4) return !r[5] || !r[6] || !r[7]; // a geometry draw's groups, behind its arguments
+    if (kind == 3) return !r[0] || !r[1] || !r[2];
+    return !r[0] || !r[1];
+}
+
+// `clamped_at`: for each indirect command of the stream, in order, where its records are (0: nowhere). Gives how many
+// of `out`'s `most` were filled.
+static u64 indirect_drawn_list(const u64 *w, u64 words, const u64 *clamped_at, u64 indirect, struct indirect_drawn *out, u64 most)
+{
+    u64 n = 0;
+    for (u64 at = 0, k = 0; at < words && k < indirect && n < most;) {
+        const u64 len = w[at] >> 16 & 0xffff;
+        if (!len || len > words - at) break;
+        if ((w[at] & 0xffff) == K_INDIRECT && len == 17) {
+            const u64 *o = w + at + 1, off = clamped_at[k++];
+            if (o[0] != 2 && off && off != ~0ull) out[n++] = (struct indirect_drawn){ off, o[4], o[0] };
+        }
+        at += len;
+    }
+    return n;
+}
+
+static void indirect_drawn_count(const uint8_t *records, u64 bytes, const struct indirect_drawn *d, u64 n, u64 *all, u64 *empty)
+{
+    for (u64 i = 0; i < n; i++) {
+        const u64 size = d[i].kind >= 4 ? 32 : 20;
+        for (u64 r = 0; r < d[i].records && d[i].at + (r + 1) * size <= bytes; r++) {
+            ++*all;
+            *empty += (u64)indirect_draws_nothing((const uint32_t *)(records + d[i].at + r * size), d[i].kind);
+        }
+    }
+}
