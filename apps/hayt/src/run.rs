@@ -1053,6 +1053,8 @@ pub fn run(
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let joined = main.join();
     hayt_hle::modules::gameinput::stop_dualsense();
+    // The title's main thread returned without the CRT's `exit`.
+    hayt_loader::save_before_exit(hayt_gpu::pipeline::save_pipeline_cache);
     let code = joined
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");

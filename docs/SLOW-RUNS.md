@@ -32,6 +32,8 @@ defaults delete -g NSAppSleepDisabled              # undo
 
 ## If runs slow down partway
 
+On macOS 27 and newer, `hayt perf-trace` collects macOS's own Metal performance trace of the last hour (`--hours 5` for more) with Apple's `metalperftrace`. Nothing needs to be switched on before the run. The trace and a text overview go to `~/.cache/hayt/perf-traces`; the trace opens in Instruments. It covers every Metal app of that time, so look before you share it.
+
 Two signs tell the two causes apart. Run these right after a slow run. Type `/usr/bin/log` in full: in zsh, plain `log` is a different command.
 
 ```sh

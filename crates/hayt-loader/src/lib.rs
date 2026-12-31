@@ -30,6 +30,8 @@
 mod crash;
 pub mod descriptor_sites;
 pub mod bone_matrices;
+mod exit_save;
+pub use exit_save::save_before_exit;
 mod four;
 pub mod hidden_check;
 pub mod mixer_math;

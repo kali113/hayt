@@ -66,6 +66,7 @@ hayt diagnose --symptom water --json       # Filtered soaking-default checks for
 hayt diagnose --issue                      # Clean-room, text-only GitHub issue draft & pre-filled URL
 hayt run --safe <game.exe>                 # Fast Safe Mode (zero shader cache rebuild)
 hayt run --snap <game.exe>                 # Arm zero-overhead local burst capture; run `hayt snap` while playing
+hayt perf-trace --hours 2                  # Apple's Metal performance trace of a slow run (macOS 27+), kept local
 hayt workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water squares"
 hayt workaround list                       # Show active saved workarounds & last-known-good state
 hayt cache reset                           # Confirmed shader/pipeline cache reset (prompts [y/N], or --yes)

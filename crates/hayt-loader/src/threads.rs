@@ -129,7 +129,9 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    end_other_threads(&[watchdog]);
+    // A save that outlasted its limit goes on: ended, it would keep its locks.
+    let keep: Vec<u32> = std::iter::once(watchdog).chain(crate::exit_save::saving()).collect();
+    end_other_threads(&keep);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.

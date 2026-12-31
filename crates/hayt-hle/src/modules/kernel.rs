@@ -244,6 +244,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
     recorder_ending();
+    // Before the title's exit functions run and the other threads end:
+    // pipelines made since the last timed save would be made again next run.
+    #[cfg(windows)]
+    hayt_loader::save_before_exit(hayt_gpu::pipeline::save_pipeline_cache);
     host::exit(code)
 }
 
