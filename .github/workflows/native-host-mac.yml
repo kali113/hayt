@@ -1,0 +1,22 @@
+name: native-host-mac
+on:
+  push:
+    branches: [ci/native-host-mac]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: brew install mingw-w64
+      - uses: Swatinem/rust-cache@v2
+      - name: Mac batch script
+        run: |
+          x86_64-w64-mingw32-gcc -O1 -nostdlib -e start -Wl,--subsystem,console -x c - -o /tmp/small.exe <<'C'
+          int start(void) { return 7; }
+          C
+          echo /tmp/small.exe | /bin/sh tools/macos/mac-batch.sh 2>&1 | grep -E "^(>>>|Done|hayt-native:)"
+          cat "$HOME/hayt-mac-batch-results.txt" | cut -c1-200
