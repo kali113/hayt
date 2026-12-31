@@ -47,8 +47,11 @@ echo "$branch at $(git rev-parse --short HEAD)"
 
 if [ "$mode" = crates ]; then
     # A log outside $out, which "side" on the same branch removes.
-    env -u CARGO_TARGET_DIR cargo test --workspace --locked --no-fail-fast > "$t.crates.log" 2>&1
+    # Some tests write files with fixed names in the temporary folder, so branches testing side by side need one each.
+    own=$(mktemp -d "${TMPDIR:-/tmp}/b.XXXXXX") || exit 1
+    TMPDIR="$own" env -u CARGO_TARGET_DIR cargo test --workspace --locked --no-fail-fast > "$t.crates.log" 2>&1
     rc=$?
+    rm -rf "$own"
     grep -E "FAILED|panicked at|^error|could not compile" "$t.crates.log" | head -40
     echo "test programs that passed: $(grep -c '^test result: ok' "$t.crates.log")"
     exit $rc
@@ -87,7 +90,12 @@ if [ "$mode" = side ]; then
             printf 'printf "export %s=%%s\\n" "$(printf "%%q" "${%s-}" 2>/dev/null || echo "${%s-}")" >> "$BATCH_ENV"\n' "$v" "$v" "$v"
         done
     } > tools/tests/.batch-setup.sh
-    BATCH_ENV="$out/env.sh" env -u CARGO_TARGET_DIR bash tools/tests/.batch-setup.sh || exit 1
+    if ! BATCH_ENV="$out/env.sh" env -u CARGO_TARGET_DIR bash tools/tests/.batch-setup.sh; then
+        [ -n "$only" ] || exit 1
+        # An old base can fail a test of something else in its setup; the branch's own checks still say something.
+        echo "the setup of $branch failed; running its own checks without it"
+        echo : > "$out/env.sh"
+    fi
     . "$out/env.sh"
     export -f one
     export out
