@@ -3051,8 +3051,9 @@ mod tests {
         // Kernel 6 (Tier-3 inline ray query): traces ray from origin (0,0,-1) + (tid*10,0,0) toward +Z
         // against a single triangle at z=0 with contrib=0x1234, user_id=77, prim=0, geom=0.
         // Writes 8 dwords per thread: [status, t_bits, u_bits, v_bits, front, inst_idx, inst_id, contrib].
-        // Twice: stepped as a query, and taken whole by the intersector.
-        for (name, flags) in [("tier3_ray_query.metallib", 0), ("tier3_ray_intersect.metallib", crate::emit::queries::WHOLE_WALK)] {
+        // Stepped as a query, taken whole by the intersector, and the same
+        // ending at the first hit (one triangle: the same answer).
+        for (name, flags) in [("tier3_ray_query.metallib", 0), ("tier3_ray_intersect.metallib", crate::emit::queries::WHOLE_WALK), ("tier3_ray_first.metallib", crate::emit::queries::WHOLE_WALK | 0x04)] {
             let mut m6 = DxModule::default();
             let i32t = m6.int(32);
             let i8t = m6.int(8);

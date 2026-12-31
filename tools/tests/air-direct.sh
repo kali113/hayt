@@ -369,7 +369,7 @@ if device.supportsRaytracing {
     hdrBuf.contents().storeBytes(of: metaBuf.gpuAddress, toByteOffset: 8, as: UInt64.self)
 
     // The same ray as a stepped query and through the intersector.
-    for name in ["tier3_ray_query", "tier3_ray_intersect"] {
+    for name in ["tier3_ray_query", "tier3_ray_intersect", "tier3_ray_first"] {
         let rtURL = URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib")
         let rtData = try Data(contentsOf: rtURL)
         let rtLib = try device.makeLibrary(data: rtData.withUnsafeBytes { DispatchData(bytes: $0) })
