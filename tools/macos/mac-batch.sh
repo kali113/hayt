@@ -159,12 +159,32 @@ for branch in $branches; do
     part "${branch#ab/}" "tests of $branch, several at once" bash tools/macos/mac-batch-host-tests.sh side "$branch" &
     pids="$pids $!"
 done
+# The four tested branches build in their own trees. Every other tree borrows a line's build output for one part:
+# moved in, not linked, as tests tell paths inside the checkout from paths outside it. Its sources are touched, or
+# cargo would take another branch's newer output for its own.
+borrow() {
+    tree="$HOME/hayt-mac-batch/scout/wt/${1#ab/}"
+    kept="$HOME/hayt-mac-batch/scout/target-lane$2"
+    borrowed=0
+    [ ! -L "$tree/target" ] || rm "$tree/target"
+    case " $branches " in
+    *" $1 "*) ;;
+    *)
+        if [ -d "$tree" ]; then
+            rm -rf "$tree/target"
+            [ ! -d "$kept" ] || mv "$kept" "$tree/target"
+            (cd "$tree" && git ls-files -z | xargs -0 touch)
+            borrowed=1
+        fi ;;
+    esac
+}
+give_back() {
+    [ "$borrowed" = 0 ] || [ ! -d "$tree/target" ] || mv "$tree/target" "$kept"
+}
 lane() {
     n=$1
     printf '%s\n' "$2" | while IFS=: read -r branch list; do
-        tree="$HOME/hayt-mac-batch/scout/wt/${branch#ab/}"
-        mkdir -p "$HOME/hayt-mac-batch/scout/target-lane$n"
-        [ -e "$tree/target" ] || ln -s "$HOME/hayt-mac-batch/scout/target-lane$n" "$tree/target"
+        borrow "$branch" "$n"
         case $list in
         crates)
             part "crates-${branch#ab/}" "Rust tests of $branch" \
@@ -177,6 +197,7 @@ lane() {
             part "${branch#ab/}" "own checks of $branch" \
                 bash tools/macos/mac-batch-host-tests.sh side "$branch" $(echo "$list" | tr ',' ' ') < /dev/null ;;
         esac
+        give_back
     done
 }
 n=0
@@ -215,9 +236,13 @@ printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch li
     [ "$list" != all ] || list=
     if [ -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/failed.txt" ] ||
         [ ! -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/env.sh" ]; then
+        borrow "$branch" 1
+        # The command line tool the tests run has to be this branch's.
+        (cd "$tree" && cargo build -q -p hayt-cli) > /dev/null 2>&1 < /dev/null
         # shellcheck disable=SC2046
         part "${branch#ab/}-alone" "own checks of $branch that failed, one at a time" \
             bash tools/macos/mac-batch-host-tests.sh alone "$branch" $(echo "$list" | tr ',' ' ') < /dev/null
+        give_back
     fi
 done
 part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
