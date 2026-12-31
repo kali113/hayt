@@ -4,7 +4,7 @@ on:
   workflow_call:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ci/mw-m2-atomics]
 
 permissions:
   contents: read
