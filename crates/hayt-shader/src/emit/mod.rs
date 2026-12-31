@@ -354,6 +354,8 @@ mod water;
 pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
 mod denoise;
 pub use denoise::{shadow_denoise_for, take_denoise_applied, take_refusal as take_denoise_refusal, with_shadow_denoise};
+mod hit_sun;
+pub use hit_sun::take_hit_sun;
 pub use lower::reads_cube_array;
 #[cfg(test)]
 mod scalar_extra_tests;
@@ -1431,6 +1433,8 @@ fn prepare_for(
     full_reflections::apply(&mut native);
     // Local shadow denoiser patch [`with_shadow_denoise`] asks for.
     denoise::apply(&mut native);
+    // The sun's shadow on what a reflection's ray hit, always.
+    hit_sun::apply(&mut native, container);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;

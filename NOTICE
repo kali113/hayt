@@ -413,6 +413,12 @@ Changed for Hayt on 31 December 2026:
 - crates/hayt-gpu/src/metal/texture/fit.rs and its use in texture.rs
   (HAYT_METAL_STAGING_FIT): texture staging memory of about the size used.
 
+Florida Driving Sim credit, change of 31 December 2026 (GPL-3.0-or-later)
+------------------------------------------------------------------------
+- crates/hayt-shader/src/emit/hit_sun.rs: the sun's shadow on what a reflection's
+  ray hit, with a larger slope factor; how its places are found and the factor are
+  adapted from Florida Driving Sim by RobinWithoutBatman and contributors.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

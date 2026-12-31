@@ -1390,6 +1390,10 @@ pub(crate) fn host_shader_with_path(
                 }
             }
         }
+        if let Some(raised) = hayt_shader::emit::take_hit_sun() {
+            let hash = &blake3::hash(c).to_hex()[..16];
+            tracing::info!(%hash, raised, "reflections: a program that lights hits (raised: its sun shadow's slope factor is 1.25)");
+        }
         // A translation that reads its hits' vertices reads them from the positions' pool
         // (`hayt_shader::emit::queries::SLOT_POOL`, bound as for a replacement that declares
         // `positions`): with no pool the program's walks stay as they are.
