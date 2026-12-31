@@ -23,6 +23,7 @@ pub mod fidelityfx;
 pub mod files;
 pub use hayt_input::{gameinput, title_controls};
 pub mod kernel;
+pub mod load_ahead;
 #[cfg(windows)]
 pub mod lifecycle;
 #[cfg(windows)]

@@ -606,6 +606,15 @@ Changed for Hayt on 31 December 2026:
   so that the heaps are given back. Changed for Hayt: on by the Mac's memory,
   textures not filled whole and volumes are never moved, tests of its own.
 
+Florida Driving Sim and PengVIn credit, changes of 31 December 2026 (GPL-3.0-or-later)
+-------------------------------------------------------------------------------------
+Adapted from Florida Driving Sim by RobinWithoutBatman and contributors, which
+names PengVIn (Panzanella/PengVIn) as the source of its version:
+- apps/hayt/src/fast_load.rs (HAYT_FAST_LOAD): more files under way at once and
+  loading screens drawn at 60 Hz.
+- crates/hayt-hle/src/modules/load_ahead.rs (HAYT_LOAD_AHEAD): the places the last
+  load read are read ahead at the next start.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,
