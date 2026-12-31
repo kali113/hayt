@@ -167,7 +167,9 @@ fn outputs_the_ring_cannot_carry_stay_on_the_mesh_route() {
     let refused = |outputs: &[SigElement], prims: &[SigElement]| lower::pull_refused(outputs, prims).is_some();
     assert!(!refused(&[position.clone(), param.clone()], &[]));
     assert!(refused(std::slice::from_ref(&param), &[]), "no position");
-    assert!(refused(&[position.clone(), element("SV_ClipDistance", 6, 2, 2)], &[]));
+    let clip = element("SV_ClipDistance", 6, 2, 2);
+    assert!(!refused(&[position.clone(), clip.clone()], &[]));
+    assert!(refused(&[position.clone(), clip, element("SV_CullDistance", 7, 2, 3)], &[]));
     assert!(refused(&[position.clone(), element("SV_RenderTargetArrayIndex", 4, 1, 2)], &[]));
     assert!(refused(&[position], &[param]), "a per-primitive output");
     let mut writer = host(vec![]);
@@ -181,6 +183,186 @@ fn outputs_the_ring_cannot_carry_stay_on_the_mesh_route() {
     assert!(!super::pull_only_writes_ring(&writer), "a root UAV of its own");
 }
 
+/// [`PROGRAM`] with four clip distances (its x, which cuts the first groups' triangles, its depth,
+/// and 1.0 twice, which clips nothing) and a second parameter that [`PIXEL`] does not read.
+fn clipped_program() -> Vec<u32> {
+    let mut words = PROGRAM.to_vec();
+    let at = words.iter().position(|&w| w == 0xF800_020F).unwrap();
+    words.splice(at..at, [
+        0xF800_00DF, 0x0707_0904, // exp pos1 v4, v9, v7, v7
+        0xF800_021F, 0x0202_0202, // exp param1 v2, v2, v2, v2
+    ]);
+    words
+}
+
+/// Target 0 is the first parameter, interpolated.
+const PIXEL: &[u32] = &[
+    0xC808_0000, 0xC809_0001, // v_interp_p1/p2_f32 v2, attr0.x
+    0xC80C_0100, 0xC80D_0101, // v3, attr0.y
+    0xC810_0200, 0xC811_0201, // v4, attr0.z
+    0xC814_0300, 0xC815_0301, // v5, attr0.w
+    0xF800_180F, 0x0504_0302, // exp mrt0 v2, v3, v4, v5 done vm
+    0xBF81_0000, // s_endpgm
+];
+
+/// What a clipped pair is translated to: on its own, as compute, and linked as the pairs over
+/// Metal's limit on a mesh stage's outputs are.
+struct Clipped {
+    mesh: super::HostShader,
+    pixel: super::HostShader,
+    pulled: super::HostShader,
+    linked_mesh: super::HostShader,
+    linked_pixel: super::HostShader,
+}
+
+fn clipped() -> Clipped {
+    use crate::dxbc::{Container, FourCC};
+    let native = |stage, vgprs, io, words: &[u32]| NativeProgram {
+        stage,
+        wave64: true,
+        vgprs,
+        layout: vec![],
+        used: vec![],
+        io,
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let param = |param, row| VsOutput { param, usage: Usage::Generic, row, fp16: false, pack2: false };
+    let ms = native(
+        HwStage::Ms,
+        256,
+        StageIo::Ms(MeshIo {
+            outputs: vec![param(0, 2), param(1, 3)],
+            clip_cntl: 0x0040_000F,
+            threads: THREADS,
+            max_vertices: THREADS,
+            max_primitives: THREADS,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        &clipped_program(),
+    );
+    let ps = native(
+        HwStage::Ps,
+        8,
+        StageIo::Ps {
+            inputs: vec![crate::native::PsInput {
+                usage: Usage::Generic,
+                row: 2,
+                mask: 0xF,
+                attr: 0,
+                flat: false,
+                fp16: false,
+                pack2: false,
+                row2: 0,
+            }],
+            input_addr: 1 << 1,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        PIXEL,
+    );
+    let passed = |usage| {
+        let mut second = element("TEXCOORD", 0, 2, 3);
+        second.index = 1;
+        let mut list = vec![element("SV_Position", 3, 4, 0), element("SV_ClipDistance", 6, 2, 1), element("TEXCOORD", 0, 2, 2), second];
+        list.iter_mut().for_each(|e| e.usage = usage);
+        list
+    };
+    let ms_bytes = crate::dxbc::build(&[
+        (FourCC::OSG1, &super::container::signature(&passed(0xF), false)),
+        (FourCC::PSG1, &super::container::signature(&[], false)),
+    ]);
+    let ps_bytes = crate::dxbc::build(&[
+        (FourCC::ISG1, &super::container::signature(&passed(0), true)),
+        (FourCC::OSG1, &super::container::signature(&[element("SV_Target", 16, 0, 0)], false)),
+    ]);
+    // As the game is translated.
+    let options = super::Options { air_direct: true, air_bounds_check: true, dxil_fast_math: true, ..Default::default() };
+    let (mc, pc) = (Container::parse(&ms_bytes).unwrap(), Container::parse(&ps_bytes).unwrap());
+    let raised = |n: &NativeProgram| {
+        let p = ir::build(&n.patched_code(), n.wave64, n.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, n).unwrap();
+        (p, st, res, io)
+    };
+    let (m, p) = (raised(&ms), raised(&ps));
+    let ms_in = super::EmitInput { c: &mc, native: &ms, p: &m.0, st: &m.1, res: &m.2, io: &m.3 };
+    let ps_in = super::EmitInput { c: &pc, native: &ps, p: &p.0, st: &p.1, res: &p.2, io: &p.3 };
+    let pixel = super::emit_pruned(&ps_in, options, None).unwrap();
+    // As `translate_linked` plans level 8.
+    let outputs = super::signature(mc.part(FourCC::OSG1).unwrap().data).unwrap();
+    let live = lower::idle_clip(&m.0, &m.3, &outputs);
+    assert_eq!(live, [(1, 0b0011)], "two of the distances can clip");
+    let mut reads = super::pixel_input_reads(&pixel.dxil).unwrap();
+    lower::plan_merge(&mut reads, &outputs, false, true, true, false, true, None, &live);
+    Clipped {
+        mesh: super::emit_pruned(&ms_in, options, None).unwrap(),
+        pulled: super::emit_pruned(&ms_in, super::Options { mesh_pull: true, ..options }, None).unwrap(),
+        linked_mesh: super::emit_pruned(&ms_in, options, Some(&reads)).unwrap(),
+        linked_pixel: super::emit_pruned(&ps_in, options, Some(&reads)).unwrap(),
+        pixel,
+    }
+}
+
+/// The compute form of a linked pair's mesh program is made from the title's own program, so its
+/// vertex program declares every output as the title's own pixel program reads it.
+#[test]
+fn a_clipped_or_linked_pair_has_a_compute_form_of_the_titles_own_programs() {
+    use crate::dxbc::{Container, FourCC};
+    let mut c = clipped();
+    let declared = |dxil: &[u8], part| -> Vec<(String, u32, u8, Option<u32>, u8)> {
+        let c = Container::parse(dxil).unwrap();
+        let list = super::signature(c.part(part).unwrap().data).unwrap();
+        list.into_iter().filter(|e| e.row.is_some()).map(|e| (e.name, e.index, e.kind, e.row, e.cols)).collect()
+    };
+    assert!(super::pull_only_writes_ring(&c.pulled));
+    let (stride, vertex) = super::pull_split(&mut c.pulled).expect("a vertex program");
+    assert_eq!(stride, 64, "position, distances and two parameters");
+    let whole = declared(&c.mesh.dxil, FourCC::OSG1);
+    assert_eq!(whole.iter().map(|e| e.2).collect::<Vec<_>>(), [3, 6, 0, 0]);
+    assert_eq!(declared(&vertex, FourCC::OSG1), whole);
+    let linked = declared(&c.linked_mesh.dxil, FourCC::OSG1);
+    assert!(linked != whole && linked.iter().any(|e| (e.2, e.4) == (6, 2)) && linked.len() == 3, "{linked:?}");
+    for (what, dxil) in [
+        ("mesh", &c.mesh.dxil),
+        ("kernel", &c.pulled.dxil),
+        ("vertex", &vertex),
+        ("pixel", &c.pixel.dxil),
+        ("linked mesh", &c.linked_mesh.dxil),
+        ("linked pixel", &c.linked_pixel.dxil),
+    ] {
+        assert!(super::air::extract_hair_part(dxil).is_some(), "{what} lowered to AIR");
+    }
+    // The pixel stage's arguments are the linked program's: the title's own takes the same.
+    assert!(c.pixel.binds_as(&c.linked_pixel));
+    let mut other = c.pixel.clone();
+    other.root_srvs.push(3);
+    assert!(!other.binds_as(&c.linked_pixel));
+}
+
+/// The ring holds what earlier draws left in it: a distance the mesh program never writes must
+/// not be taken from there, where it may be negative.
+#[test]
+fn a_clip_distance_never_written_clips_nothing() {
+    use super::mesh_run_tests::{World, run};
+    let outputs = [
+        SigElement { usage: 0xF, ..element("SV_Position", 3, 4, 0) },
+        SigElement { usage: 0b0011, ..element("SV_ClipDistance", 6, 2, 1) },
+        SigElement { usage: 0b0001, ..element("TEXCOORD", 0, 2, 2) },
+    ];
+    let (program, stride) = lower::pull_vertex(&outputs);
+    assert_eq!(stride, 48);
+    let ring: Vec<u32> = (0..36).map(|k| 0x8000_0000 | k).collect();
+    let mut w = World { vertex: 2, srvs: vec![(super::PULL_RING, ring)], ..World::default() };
+    run(&program, &mut w);
+    for (element, column, bits) in &w.outputs {
+        let place = 0x8000_0000 | (2 * 12 + 4 * element + column);
+        assert_eq!(*bits, if *element == 1 && *column > 1 { 0 } else { place }, "element {element}, column {column}");
+    }
+    assert_eq!(w.outputs.len(), 12);
+}
+
 #[test]
 #[ignore = "writes the metallibs tools/tests/mesh-pull.sh runs"]
 fn writes_mesh_pull_metallibs() {
@@ -188,12 +370,27 @@ fn writes_mesh_pull_metallibs() {
     let mut pulled = host(translated(true).dxil);
     let (stride, vertex) = super::pull_split(&mut pulled).unwrap();
     assert_eq!(stride, 32);
+    let mut c = clipped();
+    let (stride, clip_vertex) = super::pull_split(&mut c.pulled).unwrap();
+    assert_eq!(stride, 64);
     for (name, container) in [
         ("mesh", translated(false).dxil),
+        ("mesh-pixel", pixel()),
         ("kernel", pulled.dxil),
         ("vertex", vertex),
         ("pixel", pixel()),
         ("prep", super::mesh_pull_prep(true)),
+        // The clipped pair: both stages as they are, and against the linked pair's mesh route.
+        ("clip-mesh", c.mesh.dxil),
+        ("clip-mesh-pixel", c.pixel.dxil.clone()),
+        ("linked-mesh", c.linked_mesh.dxil),
+        ("linked-mesh-pixel", c.linked_pixel.dxil),
+        ("clip-kernel", c.pulled.dxil.clone()),
+        ("clip-vertex", clip_vertex.clone()),
+        ("clip-pixel", c.pixel.dxil.clone()),
+        ("linked-kernel", c.pulled.dxil),
+        ("linked-vertex", clip_vertex),
+        ("linked-pixel", c.pixel.dxil),
     ] {
         std::fs::write(dir.join(format!("{name}.metallib")), metallib(&container)).unwrap();
     }

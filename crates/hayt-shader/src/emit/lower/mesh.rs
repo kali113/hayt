@@ -884,7 +884,10 @@ pub(crate) fn pull_places(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
     (places, bytes.max(4))
 }
 
-/// Why a mesh program with these outputs stays on the mesh route, if it does.
+/// Why a mesh program with these outputs stays on the mesh route, if it does. Clip distances are
+/// elements of the vertex like the others, and the vertex program declares them as the mesh
+/// program does, so the rasterizer clips by them. (Cull distances drop whole primitives, which
+/// Metal has no vertex output for.)
 pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement]) -> Option<&'static str> {
     if !prims.is_empty() {
         return Some("mesh pull: per-primitive outputs");
@@ -892,8 +895,8 @@ pub(crate) fn pull_refused(outputs: &[SigElement], prims: &[SigElement]) -> Opti
     if !outputs.iter().any(|e| e.kind == 3 && e.row.is_some()) {
         return Some("mesh pull: no position");
     }
-    if outputs.iter().any(|e| !matches!(e.kind, 0 | 3)) {
-        return Some("mesh pull: a system value besides the position (clip distances and the like)");
+    if outputs.iter().any(|e| !matches!(e.kind, 0 | 3 | 6)) {
+        return Some("mesh pull: a system value besides the position and clip distances");
     }
     None
 }
@@ -1007,7 +1010,17 @@ impl Pull {
 /// element loaded from the scratch ring (root SRV `t`[`PULL_RING`]) at `SV_VertexID` times the
 /// bytes of a vertex plus the element's place. The indices count from the ring's start and the
 /// draw's base vertex is 0.
+///
+/// A clip distance the mesh program never writes (`SigElement::usage`) is 0, which clips nothing:
+/// its place in the ring holds what an earlier draw left there, and a negative one would cut the
+/// triangle away.
 pub(crate) fn pull_vertex_program(outputs: &[SigElement], bounds_check: bool) -> (Vec<u8>, u32) {
+    let (s, stride) = pull_vertex(outputs);
+    (s.finish_with_air(0, true, bounds_check), stride)
+}
+
+/// [`pull_vertex_program`], not yet written.
+pub(crate) fn pull_vertex(outputs: &[SigElement]) -> (Shader, u32) {
     let (places, stride) = pull_places(outputs);
     let mut s = Shader::new(false);
     s.inputs.push(SigElement {
@@ -1044,12 +1057,13 @@ pub(crate) fn pull_vertex_program(outputs: &[SigElement], bounds_check: bool) ->
         let loaded = s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align]);
         let values: Vec<V> = (0..e.cols).map(|c| s.m.extract(b, loaded, u32::from(c))).collect();
         for (c, x) in values.into_iter().enumerate() {
+            let x = if e.kind == 6 && e.usage >> c & 1 == 0 { s.m.f32(0) } else { x };
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(c as u8), x];
             s.op(b, store, Attr::NoUnwind, void, 5, &args);
         }
     }
     s.m.terminate(b, Term::Ret);
-    (s.finish_with_air(0, true, bounds_check), stride)
+    (s, stride)
 }
 
 /// The layout of the scratch ring, shared by the preparing program and the host: a pass's claim in

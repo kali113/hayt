@@ -307,7 +307,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   GPU families 7 and 8, adapted from the same fork (commits d3da8ad and
   e4603ef by MarvinCdr, from ZverDVD's VICTORY_METAL_MESH_PULL,
   https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later), changed for
-  Hayt's Direct-AIR lowering and command stream.
+  Hayt's Direct-AIR lowering and command stream. Clip distances in that form
+  and the form of a linked pair (`unlinked_pixel` in pipeline/metal.rs,
+  `HostShader::binds_as` in crates/hayt-shader/src/emit/mod.rs) are adapted
+  from ZverDVD's VICTORY_METAL_MESH_PULL_MORE (as of commit 0796eb36,
+  same address), changed for Hayt: a distance never written clips nothing.
 - crates/hayt-shader/src/emit/lower/mesh_run.rs, crates/hayt-gpu/src/mesh_run.rs,
   list/metal/merge.rs and `MergeSlot` in pipeline/metal.rs: neighbouring mesh
   draws that differ only in their user data run as one on Apple GPU families 7
