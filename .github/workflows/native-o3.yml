@@ -1,0 +1,26 @@
+name: native-o3
+on:
+  push:
+    branches: [ci/native-o3]
+permissions:
+  contents: read
+jobs:
+  translator:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        level: [O2, O3]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - name: translator tests with the C built at ${{ matrix.level }}
+        shell: bash {0}
+        run: |
+          [ ${{ matrix.level }} = O3 ] && sed -i '' 's/"-O2"/"-O3"/g' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
+          git diff --stat
+          cargo test -p hayt-recomp --locked --no-fail-fast > test.log 2>&1; rc=$?
+          grep -E "^test result|^test .* FAILED|^error" test.log
+          echo "${{ matrix.level }}: exit $rc"
+          exit $rc
