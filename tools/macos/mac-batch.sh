@@ -1,7 +1,7 @@
 #!/bin/sh
 # Everything that needs a real Mac, in one run. It never starts the game.
-# The tests of the branches that have not run on a real chip run side by side; a branch that fails is run again alone.
-# Last, alone: the game is translated and compiled from nothing, to show what holds that back.
+# All at once, with more work queued than there are cores: the game translated and compiled from nothing, and the tests
+# of the branches that have not run on a real chip. Tests that measure time, and any that failed, run one at a time after.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
 set -u
@@ -75,53 +75,52 @@ say "$(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741
 caffeinate -i -w $$ &
 
 branches="ab/everything ab/everything-risky ab/heap-compact ab/path-tracing"
-# The toolchain is installed first, so that two builds never install it at once.
+# Toolchain and downloads first, one at a time, so that no build waits for another's.
 cargo --version > /dev/null
+cargo fetch -q
 # shellcheck disable=SC2086
 part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepare $branches
 
-# Everything that does not measure speed, at once. The cores are shared between the builds.
-CARGO_BUILD_JOBS=$(($(sysctl -n hw.ncpu) / 4))
-[ "$CARGO_BUILD_JOBS" -ge 2 ] || CARGO_BUILD_JOBS=2
-export CARGO_BUILD_JOBS
+if [ -n "$exe" ]; then
+    (
+        # The release profile as it is: without its whole-program step this tool does not link on macOS.
+        part build-native "build native" \
+            cargo build --release -p hayt-native || exit 1
+        # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
+        mkdir -p "$tmp/home"
+        show=1
+        part compile "translate and compile the game from nothing, beside the tests (not started)" \
+            env HOME="$tmp/home" ./target/release/hayt-native lift-dll "$exe" --out "$tmp/translate"
+    ) &
+    game=$!
+fi
+
 pids=
 for branch in $branches; do
-    part "${branch#ab/}" "Mac tests of $branch" bash tools/macos/mac-batch-host-tests.sh "$branch" &
-    pids="$pids $!:$branch"
+    part "${branch#ab/}" "tests of $branch, several at once" bash tools/macos/mac-batch-host-tests.sh side "$branch" &
+    pids="$pids $!"
 done
 part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
     sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
-contact=$!
-if [ -n "$exe" ]; then
-    part build-native "build native" cargo build --release -p hayt-native &
-    native_build=$!
-fi
+pids="$pids $!"
 
-failed=
-for job in $pids; do
-    wait "${job%%:*}" || failed="$failed ${job#*:}"
+for pid in $pids; do
+    wait "$pid"
 done
-wait $contact
-[ -z "$exe" ] || wait $native_build
-unset CARGO_BUILD_JOBS
-
-# From here on, one thing at a time.
-for branch in $failed; do
-    part "${branch#ab/}-alone" "Mac tests of $branch, again alone" bash tools/macos/mac-batch-host-tests.sh "$branch"
-done
-
 if [ -n "$exe" ]; then
-    # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
-    mkdir -p "$tmp/home"
-    show=1
-    part compile "translate and compile the game from nothing, alone (not started)" \
-        env HOME="$tmp/home" ./target/release/hayt-native lift-dll "$exe" --out "$tmp/translate"
-    show=0
-    say "$(grep -E '^hayt-native: [0-9]+ s,' "$logs/compile.log")"
+    wait $game
+    say "$(grep -E '^hayt-native: [0-9]+ s,' "$logs/compile.log" 2>/dev/null)"
 else
     say ""
     say "=== game part skipped: no .exe given"
 fi
+
+# From here on, one thing at a time: the Mac is meant to be quiet.
+echo ">>> now the tests that measure time, one at a time (low CPU is expected)"
+for branch in $branches; do
+    part "${branch#ab/}-alone" "tests of $branch that measure time or failed, one at a time" \
+        bash tools/macos/mac-batch-host-tests.sh alone "$branch"
+done
 
 say ""
 say "Done in $((($(date +%s) - begun) / 60)) minutes. Send back: $results"

@@ -1,10 +1,14 @@
 #!/bin/bash
-# The Mac host tests of the branches that have not run on a real chip, one branch per call so that they can run side by side.
-# Needs git, Xcode command line tools, rustup. Never starts the game, asks nothing. Exit 1 if the branch fails.
+# The Mac host tests of the branches that have not run on a real chip, side by side. It takes the setup and the test list
+# from each branch's tools/tests/run-host.sh. Needs git, Xcode command line tools, rustup. Never starts the game.
 #   prepare BRANCH...  downloads and checks out every branch (one at a time).
-#   BRANCH             runs that branch's tests.
+#   side BRANCH        setup, then every test that does not measure time, several at once.
+#   alone BRANCH       the tests that measure time and the ones that failed, one at a time. Exit 1 if one fails.
 set -uo pipefail
 DIR="$HOME/hayt-mac-batch/scout"
+# Tests that time the graphics chip or pace frames: a busy Mac would skew them.
+TIMED="present-in-turn mtl4-cmd fg-settle frame-pace clamp-barrier ambient-smooth mtl4-tbdr-polish redstone-net
+redstone-turn redstone-late redstone-hud fg-spacing fg-presenter fg-thirds slow-note hud-thermal neural-bench"
 tree() { echo "$DIR/wt/${1#ab/}"; }
 if [ "${1-}" = prepare ]; then
     shift
@@ -21,18 +25,77 @@ if [ "${1-}" = prepare ]; then
         else
             git -C hayt worktree add -q --force --detach "$t" "origin/$branch" || continue
         fi
-        # One at a time, so that two builds never install a toolchain at once.
-        (cd "$t" && cargo --version > /dev/null) || continue
+        # One at a time, so that no build later waits for another's toolchain install or download.
+        (cd "$t" && cargo --version > /dev/null && cargo fetch -q) || continue
         : > "$t.ready"
         echo "$branch at $(git -C "$t" rev-parse --short HEAD)"
     done
     exit 0
 fi
-branch=${1?branch}
+
+mode=${1?side or alone}
+branch=${2?branch}
 t=$(tree "$branch")
+out="$t.out"
 [ -e "$t.ready" ] || { echo "error: $branch was not checked out"; exit 1; }
 cd "$t" || exit 1
 echo "$branch at $(git rev-parse --short HEAD)"
-# Some tests compile Metal shaders, which needs Xcode's separate Metal Toolchain.
-xcrun -f metal > /dev/null 2>&1 || echo "No Metal Toolchain (those tests will fail). Get it with: xcodebuild -downloadComponent MetalToolchain"
-env -u CARGO_TARGET_DIR sh tools/tests/run-host.sh
+
+tests=$(sed -n '/^for test_script in/,/^do$/p' tools/tests/run-host.sh | grep -o 'tools/tests/[A-Za-z0-9._-]*\.sh')
+[ -n "$tests" ] || { echo "error: no test list in run-host.sh"; exit 1; }
+
+timed() {
+    case " $(echo $TIMED) " in
+    *" $(basename "$1" .sh) "*) return 0 ;;
+    esac
+    return 1
+}
+
+# One test, with its output in a log of its own. A failure is noted in failed.txt.
+one() {
+    log="$out/$(basename "$1" .sh).log"
+    sh "$1" > "$log" 2>&1 || echo "$1" >> "$out/failed.txt"
+}
+
+if [ "$mode" = side ]; then
+    rm -rf "$out"
+    mkdir -p "$out"
+    : > "$out/failed.txt"
+    # Some tests compile Metal shaders, which needs Xcode's separate Metal Toolchain.
+    xcrun -f metal > /dev/null 2>&1 || echo "No Metal Toolchain (those tests will fail). Get it with: xcodebuild -downloadComponent MetalToolchain"
+    # The branch's own setup, up to its test list, keeping what it builds for the tests.
+    {
+        sed -e "/^trap 'rm -rf/d" -e '/^for test_script in/,$d' tools/tests/run-host.sh
+        # Only what that setup exports, not your whole environment.
+        for v in $(sed -n 's/^ *export \([A-Z_][A-Z0-9_]*\)=.*/\1/p' tools/tests/run-host.sh) TMP; do
+            printf 'printf "export %s=%%s\\n" "$(printf "%%q" "${%s-}" 2>/dev/null || echo "${%s-}")" >> "$BATCH_ENV"\n' "$v" "$v" "$v"
+        done
+    } > tools/tests/.batch-setup.sh
+    BATCH_ENV="$out/env.sh" env -u CARGO_TARGET_DIR bash tools/tests/.batch-setup.sh || exit 1
+    . "$out/env.sh"
+    export -f one
+    export out
+    for test in $tests; do
+        timed "$test" || echo "$test"
+    done | xargs -P 8 -I{} bash -c 'one "$1"' _ {}
+    echo "failed while others ran (run again alone): $(tr '\n' ' ' < "$out/failed.txt")"
+    exit 0
+fi
+
+# alone: no setup left means it failed, so the whole of run-host.sh runs.
+[ -s "$out/env.sh" ] || exec env -u CARGO_TARGET_DIR sh tools/tests/run-host.sh
+. "$out/env.sh"
+again=$(cat "$out/failed.txt")
+: > "$out/failed.txt"
+for test in $tests; do
+    if timed "$test" || echo "$again" | grep -qx "$test"; then
+        echo "== $test"
+        one "$test"
+        if grep -qx "$test" "$out/failed.txt"; then
+            echo "error: $test failed, last lines:"
+            tail -20 "$out/$(basename "$test" .sh).log"
+        fi
+    fi
+done
+[ -z "${TMP-}" ] || case "$TMP" in */hayt-run-host.*) rm -rf "$TMP" ;; esac
+[ ! -s "$out/failed.txt" ]

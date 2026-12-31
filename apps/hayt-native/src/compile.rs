@@ -1,5 +1,5 @@
-//! Compiles translated C files with clang: one job per core as far as memory
-//! allows, and each object is kept under a hash of everything that goes into it, so
+//! Compiles translated C files with clang: more jobs than cores while memory
+//! pressure is normal, and each object is kept under a hash of everything that goes into it, so
 //! a stopped or repeated run only compiles what changed.
 
 use std::path::{Path, PathBuf};
@@ -18,9 +18,6 @@ const GIB: u64 = 1 << 30;
 /// What a clang job is taken to need until a few have been measured.
 const FIRST_BASE: u64 = 150 << 20;
 const FIRST_PER_BYTE: u64 = 300;
-
-/// Swap growth that means the jobs no longer fit.
-const SWAP_STEP: u64 = 512 << 20;
 
 /// Failed files after which the rest are not tried.
 const MAX_FAILURES: usize = 10;
@@ -62,10 +59,14 @@ pub fn default_cache_dir() -> PathBuf {
     }
 }
 
-/// One job per core.
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// A third more jobs than cores, so that no core waits while a job reads or writes its files.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    cores() + cores() / 3
 }
 
 fn read_memory() -> Option<Memory> {
@@ -166,26 +167,22 @@ struct Queue {
     /// `(source bytes, index)`, largest first.
     waiting: Vec<(u64, usize)>,
     running: usize,
-    /// The sum of the running jobs' estimates.
-    reserved: u64,
     /// Estimates of the jobs started since the last memory reading, which it does not show yet.
     unseen: u64,
     /// How long all jobs ran, added up, and how long memory kept a job from starting.
     busy: Duration,
     held: Duration,
-    /// The most jobs at once, lowered while swap grows.
+    /// The most jobs at once, lowered while the system reports memory pressure.
     limit: usize,
     max: usize,
     /// Largest memory per source byte measured so far.
     per_byte: u64,
     measured: usize,
     memory: Option<Memory>,
-    /// Memory the jobs may use between them, and what is left alone.
-    budget: u64,
+    /// Free memory that the large files are kept out of.
     reserve: u64,
     swap_start: u64,
-    swap_mark: u64,
-    swap_calm_since: Instant,
+    limit_changed: Instant,
     lowest_available: u64,
     cpu: Duration,
     peak_job: u64,
@@ -195,11 +192,10 @@ struct Queue {
 impl Queue {
     fn new(waiting: Vec<(u64, usize)>, max: usize, memory: Option<Memory>) -> Self {
         let m = memory.unwrap_or_default();
-        let reserve = (m.total / 12).max(2 * GIB).min(m.total / 4);
+        let reserve = (m.total / 16).max(GIB).min(m.total / 4);
         Queue {
             waiting,
             running: 0,
-            reserved: 0,
             unseen: 0,
             busy: Duration::ZERO,
             held: Duration::ZERO,
@@ -208,11 +204,9 @@ impl Queue {
             per_byte: 0,
             measured: 0,
             memory,
-            budget: m.available.saturating_sub(reserve),
             reserve,
             swap_start: m.swap_used,
-            swap_mark: m.swap_used,
-            swap_calm_since: Instant::now(),
+            limit_changed: Instant::now(),
             lowest_available: m.available,
             cpu: Duration::ZERO,
             peak_job: 0,
@@ -230,46 +224,40 @@ impl Queue {
         FIRST_BASE + bytes * per_byte
     }
 
-    /// The next file to start as `(bytes, index, estimate)`: the largest that fits beside
-    /// the running ones, so large and small files run together. One job always runs.
+    /// The next file to start as `(bytes, index, estimate)`. Every core gets a job while the system
+    /// reports no memory pressure. The estimates only choose which: the largest file that fits the memory
+    /// free right now, or else the smallest one. One job always runs.
     fn start(&mut self) -> Option<(u64, usize, u64)> {
-        let at = if self.running == 0 {
-            0
-        } else if self.running >= self.limit {
-            return None;
-        } else {
-            match self.memory {
-                None => 0,
-                Some(m) if m.pressured || m.available < self.reserve => return None,
-                Some(m) => {
-                    // The estimates assume the worst file seen, and others may have freed memory since the start:
-                    // half of what is free right now may be used too.
-                    let free = m.available.saturating_sub(self.reserve);
-                    let room = self
-                        .budget
-                        .saturating_sub(self.reserved)
-                        .max(free.saturating_sub(self.unseen) / 2);
-                    // Sorted by size, so estimates only fall along the list.
-                    self.waiting
-                        .partition_point(|&(b, _)| self.estimate(b) > room)
-                }
-            }
-        };
-        if at >= self.waiting.len() {
+        if self.waiting.is_empty() {
             return None;
         }
+        let at = match self.memory {
+            _ if self.running == 0 => 0,
+            _ if self.running >= self.limit => return None,
+            None => 0,
+            Some(m) if m.pressured => return None,
+            Some(m) => {
+                let room = m
+                    .available
+                    .saturating_sub(self.reserve)
+                    .saturating_sub(self.unseen);
+                // Sorted by size, so estimates only fall along the list.
+                let fits = self
+                    .waiting
+                    .partition_point(|&(b, _)| self.estimate(b) > room);
+                fits.min(self.waiting.len() - 1)
+            }
+        };
         let (bytes, index) = self.waiting.remove(at);
         let estimate = self.estimate(bytes);
         self.running += 1;
         self.most_running = self.most_running.max(self.running);
-        self.reserved += estimate;
         self.unseen += estimate;
         Some((bytes, index, estimate))
     }
 
-    fn finished(&mut self, bytes: u64, estimate: u64, usage: Option<Usage>) {
+    fn finished(&mut self, bytes: u64, usage: Option<Usage>) {
         self.running -= 1;
-        self.reserved -= estimate;
         if let Some(u) = usage {
             self.cpu += u.cpu;
             self.peak_job = self.peak_job.max(u.peak);
@@ -281,44 +269,29 @@ impl Queue {
         }
     }
 
-    /// Takes a new memory reading: fewer jobs while swap grows, more again once it is still.
+    /// Takes a new memory reading: fewer jobs under memory pressure, soon all of them again after it.
+    /// Swap alone does not count: macOS also moves idle apps' memory out while there is no pressure.
     fn observe(&mut self, m: Memory, now: Instant) {
         self.memory = Some(m);
         self.unseen = 0;
         self.lowest_available = self.lowest_available.min(m.available);
-        if m.swap_used > self.swap_mark + SWAP_STEP {
+        let since = now.duration_since(self.limit_changed);
+        if m.pressured && since >= Duration::from_secs(3) {
             self.limit = (self.running * 3 / 4).clamp(1, self.limit);
-            self.swap_mark = m.swap_used;
-            self.swap_calm_since = now;
-        } else if self.limit < self.max
-            && !m.pressured
-            && now.duration_since(self.swap_calm_since) >= Duration::from_secs(10)
-        {
-            self.limit += 1;
-            self.swap_calm_since = now;
+            self.limit_changed = now;
+        } else if !m.pressured && self.limit < self.max && since >= Duration::from_secs(2) {
+            self.limit = (self.limit + 2).min(self.max);
+            self.limit_changed = now;
         }
     }
 
     /// Whether a core is left idle only because of memory.
     fn holds_back(&self) -> bool {
-        if self.waiting.is_empty() || self.running >= self.max {
-            return false;
-        }
-        match self.memory {
-            None => false,
-            Some(m) => {
-                let free = m.available.saturating_sub(self.reserve);
-                let room = self
-                    .budget
-                    .saturating_sub(self.reserved)
-                    .max(free.saturating_sub(self.unseen) / 2);
-                let smallest = self.waiting.last().map_or(0, |&(b, _)| b);
-                self.running >= self.limit
-                    || m.pressured
-                    || free == 0
-                    || self.estimate(smallest) > room
-            }
-        }
+        !self.waiting.is_empty()
+            && self.running < self.max
+            && self
+                .memory
+                .is_some_and(|m| m.pressured || self.running >= self.limit)
     }
 
     /// One line on what the run took, to tune the next one by.
@@ -390,7 +363,7 @@ impl Build<'_> {
                         if closed(&q) {
                             return;
                         }
-                        let Some((bytes, i, estimate)) = q.start() else {
+                        let Some((bytes, i, _)) = q.start() else {
                             // Woken when a job ends or memory is read again.
                             drop(
                                 changed
@@ -418,7 +391,7 @@ impl Build<'_> {
                             }
                             Err(e) => lock(&failures).push(format!("{e:#}")),
                         }
-                        lock(&queue).finished(bytes, estimate, usage);
+                        lock(&queue).finished(bytes, usage);
                         changed.notify_all();
                     }
                 });
@@ -451,7 +424,7 @@ impl Build<'_> {
                 }
             });
         });
-        eprintln!("{}", lock(&queue).report(began.elapsed(), default_jobs()));
+        eprintln!("{}", lock(&queue).report(began.elapsed(), cores()));
         let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
         if !failures.is_empty() {
             // Every failed file is named, so that one run shows all there is to fix.
@@ -606,43 +579,38 @@ mod tests {
     }
 
     #[test]
-    fn small_files_fill_the_room_large_ones_leave() {
-        // 3 GiB to share: one 5 MiB file (about 1.6 GiB), then only what still fits.
-        let mut q = queue(&[5 << 20, 5 << 20, 1 << 20, 1 << 20], 8, 5 * GIB);
+    fn when_the_room_is_used_up_the_smallest_files_still_fill_every_core() {
+        // 3.5 GiB free above the reserve: two files of about 1.6 GiB, then the smallest first.
+        let mut q = queue(&[5 << 20, 5 << 20, 2 << 20, 1 << 20], 8, 5 * GIB);
         let started: Vec<usize> = std::iter::from_fn(|| q.start()).map(|j| j.1).collect();
-        assert_eq!(started, [0, 2, 3]);
+        assert_eq!(started, [0, 1, 3, 2]);
     }
 
     #[test]
-    fn one_job_runs_however_short_memory_is() {
-        let mut q = queue(&[5 << 20, 1 << 20], 8, GIB);
-        assert!(q.start().is_some());
-        assert!(q.start().is_none());
-    }
-
-    #[test]
-    fn memory_freed_since_the_start_is_used() {
-        let mut q = queue(&[5 << 20; 8], 8, 5 * GIB);
-        assert_eq!(std::iter::from_fn(|| q.start()).count(), 1);
-        assert!(q.holds_back());
+    fn swap_growing_without_pressure_keeps_every_job() {
+        let mut q = queue(&[1 << 20; 40], 12, 2 * GIB);
+        while q.start().is_some() {}
         let mut m = q.memory.unwrap();
-        m.available = 20 * GIB;
-        q.observe(m, Instant::now());
-        // 18 GiB are free above the reserve: every other core gets its file of about 1.6 GiB.
-        assert_eq!(std::iter::from_fn(|| q.start()).count(), 7);
+        m.swap_used += 4 * GIB;
+        q.observe(m, Instant::now() + Duration::from_secs(5));
+        assert_eq!((q.running, q.limit), (12, 12));
     }
 
     #[test]
-    fn growing_swap_lowers_the_job_count_and_calm_raises_it() {
+    fn pressure_lowers_the_job_count_and_calm_raises_it() {
         let mut q = queue(&[1 << 20; 40], 12, 20 * GIB);
         while q.start().is_some() {}
         let now = Instant::now();
         let mut m = q.memory.unwrap();
-        m.swap_used += GIB;
-        q.observe(m, now);
+        m.pressured = true;
+        q.observe(m, now + Duration::from_secs(4));
         assert_eq!(q.limit, 9);
-        q.observe(m, now + Duration::from_secs(11));
-        assert_eq!(q.limit, 10);
+        // A core freed now stays empty.
+        q.finished(1 << 20, None);
+        assert!(q.holds_back() && q.start().is_none());
+        m.pressured = false;
+        q.observe(m, now + Duration::from_secs(7));
+        assert_eq!(q.limit, 11);
     }
 
     #[test]
