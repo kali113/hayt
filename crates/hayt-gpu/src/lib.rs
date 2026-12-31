@@ -274,6 +274,9 @@ pub mod wcdemand;
 pub mod finals;
 #[cfg(windows)]
 pub mod streamed;
+/// Whether cuts of the title's streaming budget free anything (`pager`).
+#[cfg(any(windows, test))]
+mod cut_judge;
 /// mac: the layer's allocator in the title's pager's place
 /// (`HAYT_PAGER_ARENA`).
 #[cfg(windows)]

@@ -99,7 +99,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::cut_judge::CutJudge;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -360,6 +362,8 @@ fn next_elastic_budget(base: u64, current: u64, title_used: u64, dev_used: u64, 
 /// Adjusts the title's stream pool budget elastically based on Metal governor
 /// headroom so the title throttles streaming before hitting macOS working-set
 /// limits, and steps back up smoothly once headroom recovers.
+/// Cuts that do not bring the device's use down stop for a while, and the
+/// budget grows back meanwhile ([`crate::cut_judge`]).
 /// Set `HAYT_ELASTIC_STREAM_BUDGET=0` to disable elastic shrinking while
 /// keeping `HAYT_METAL_GOVERNOR=1` texture/RT eviction active.
 #[cfg(windows)]
@@ -380,7 +384,21 @@ pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     // SAFETY: the title's pool budget and live stream usage, eight bytes each in its mapped image.
     let current = unsafe { (t.budget as *const u64).read_volatile() };
     let title_used = unsafe { (t.used as *const u64).read_volatile() };
+    static JUDGE: Mutex<CutJudge> = Mutex::new(CutJudge::new());
+    let mut judge = JUDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let (verdict, freed_little) = judge.look(frame, used, title_used, Instant::now());
+    if let Some(m) = freed_little {
+        tracing::info!(
+            "streamed memory: {} MiB less budget brought Metal's use down by {} MiB only: the budget grows back, no \
+             cuts for {} frames or {} s",
+            m.cut >> 20,
+            m.fell >> 20,
+            m.frames,
+            m.time.as_secs()
+        );
+    }
     let next = next_elastic_budget(base, current, title_used, used, target);
+    let next = verdict.budget(base, current, next, used > target, ELASTIC_GROW_STEP);
     if next == current {
         return;
     }
@@ -388,12 +406,16 @@ pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     let rescue = current < live_floor;
     if !rescue {
         let last = LAST_BUDGET_FRAME.load(Relaxed);
-        let interval = if used > target { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
+        let interval = if next < current { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
         if frame < last.saturating_add(interval) {
             return;
         }
     }
     LAST_BUDGET_FRAME.store(frame, Relaxed);
+    if next < current {
+        judge.note(frame, used, title_used, current - next);
+    }
+    drop(judge);
     let cats = *BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = Locked::take();
     for (i, &base_cat) in cats.iter().enumerate() {
