@@ -203,7 +203,8 @@ static double al_forecast(u64 frame, u64 now, double *took)
 static void al_shown(u64 frame, int real, double time)     // when the window really showed it
 {
     if (!al_mode() || !(time > 0)) return;
-    char line[2][420];
+    char pic[512], line[2][420];                     // written under al_lock, printed after it: the log may block
+    pic[0] = 0;
     int lines = 0;
     os_unfair_lock_lock(&al_lock);
     struct al_picture *p = al_of((unsigned)frame);
@@ -211,7 +212,7 @@ static void al_shown(u64 frame, int real, double time)     // when the window re
     if (p && real && t->nr == (unsigned)frame) {
         const double o = t->origin;                 // all in ms from the title's look at the controller
         const ALFrame *f = &p->f;
-        fprintf(stderr, "ANTILAG %u %d%d at %.6f held %.3f slack %.3f ready %.3f flip %.3f called %.3f got %.3f sent %.3f from %.3f made %.3f to %.3f shown %.3f %.3f | did %.3f room %.3f lost %.3f cost %.3f reserve %.3f parts %d%s\n", f->nr, t->side, t->settled, o,
+        snprintf(pic, sizeof pic, "ANTILAG %u %d%d at %.6f held %.3f slack %.3f ready %.3f flip %.3f called %.3f got %.3f sent %.3f from %.3f made %.3f to %.3f shown %.3f %.3f | did %.3f room %.3f lost %.3f cost %.3f reserve %.3f parts %d%s\n", f->nr, t->side, t->settled, o,
                 (o - t->asked) * 1e3, t->slack * 1e3, (f->ready - o) * 1e3, f->flip > 0 ? (f->flip - o) * 1e3 : 0.0, (f->called - o) * 1e3, (f->got - o) * 1e3, (f->sent - o) * 1e3, (f->from - o) * 1e3, f->made > 0 ? (f->made - o) * 1e3 : 0.0,
                 (f->to - o) * 1e3, p->shown_made > 0 ? (p->shown_made - o) * 1e3 : 0.0, (time - o) * 1e3, p->did * 1e3, p->room * 1e3, p->lost * 1e3, p->cost * 1e3, p->reserve * 1e3, f->parts, f->lost ? " incomplete" : "");
     }
@@ -237,6 +238,7 @@ static void al_shown(u64 frame, int real, double time)     // when the window re
         al_told = time;
     }
     os_unfair_lock_unlock(&al_lock);
+    if (pic[0]) fputs(pic, stderr);
     for (int i = 0; i < lines; i++) fprintf(stderr, "%s\n", line[i]);
 }
 

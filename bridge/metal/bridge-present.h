@@ -734,7 +734,7 @@ static NTSTATUS present(void *p)
         u64 before_real = !job && before_fg && want_fg ? now_ns() : before_fg;
         id<CAMetalDrawable> drawable = job ? nil : [layer nextDrawable];
         a->waited_ns = job ? 0 : now_ns() - asked;
-        al_got(a->frame, asked, asked + a->waited_ns);
+        al_got(a->frame, asked, now_ns());           // window pictures, or a slot of the deferred presenter
         if (!job && (a->waited_ns > 100000000ULL || !drawable)) {
             static dispatch_once_t slow_stats_once;
             static int slow_stats_on;
@@ -1071,8 +1071,15 @@ static NTSTATUS present(void *p)
                                     spacing_delay(&spacing, 0, 1);
                                     os_unfair_lock_unlock(&spacing_lock);
                                 }
+                                al_sends(al_frame, 0);
+                                [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, 0, d.presentedTime); }];
+                                [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    const int al_well = done.status != MTLCommandBufferStatusError;
+                                    al_pair_over('g', al_frame, al_well ? done.GPUStartTime : 0, al_well ? done.GPUEndTime : 0, al_well);
+                                }];
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
+                                AL_PART_M3(cb_interp);
                                 commit_timed(cb_interp);
                                 fg_note_shown_kind(HUD_FG_REDSTONE);
                                 ++fg_interp_count;
@@ -1105,6 +1112,7 @@ static NTSTATUS present(void *p)
                                 drawable_interp = nil;
                             } else if (made == 0) {
                                 rs_depth_used = rs_depth_no[rs_turn];
+                                AL_PART_M3(cb_interp);
                                 commit_timed(cb_interp);
                                 fg_need_reset = 0;
                                 rs_prev_layered = (int)rs_layered;
@@ -1415,6 +1423,8 @@ static NTSTATUS present(void *p)
                                 [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, 0, d.presentedTime); }];
                                 u64 pace_id = before_fg ? a->frame : 0;
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    const int al_well = done.status != MTLCommandBufferStatusError;
+                                    al_pair_over('g', al_frame, al_well ? done.GPUStartTime : 0, al_well ? done.GPUEndTime : 0, al_well);
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
