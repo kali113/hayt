@@ -168,6 +168,11 @@ struct Queue {
     running: usize,
     /// The sum of the running jobs' estimates.
     reserved: u64,
+    /// Estimates of the jobs started since the last memory reading, which it does not show yet.
+    unseen: u64,
+    /// How long all jobs ran, added up, and how long memory kept a job from starting.
+    busy: Duration,
+    held: Duration,
     /// The most jobs at once, lowered while swap grows.
     limit: usize,
     max: usize,
@@ -195,6 +200,9 @@ impl Queue {
             waiting,
             running: 0,
             reserved: 0,
+            unseen: 0,
+            busy: Duration::ZERO,
+            held: Duration::ZERO,
             limit: max,
             max,
             per_byte: 0,
@@ -233,8 +241,14 @@ impl Queue {
             match self.memory {
                 None => 0,
                 Some(m) if m.pressured || m.available < self.reserve => return None,
-                Some(_) => {
-                    let room = self.budget.saturating_sub(self.reserved);
+                Some(m) => {
+                    // The estimates assume the worst file seen, and others may have freed memory since the start:
+                    // half of what is free right now may be used too.
+                    let free = m.available.saturating_sub(self.reserve);
+                    let room = self
+                        .budget
+                        .saturating_sub(self.reserved)
+                        .max(free.saturating_sub(self.unseen) / 2);
                     // Sorted by size, so estimates only fall along the list.
                     self.waiting
                         .partition_point(|&(b, _)| self.estimate(b) > room)
@@ -249,6 +263,7 @@ impl Queue {
         self.running += 1;
         self.most_running = self.most_running.max(self.running);
         self.reserved += estimate;
+        self.unseen += estimate;
         Some((bytes, index, estimate))
     }
 
@@ -269,6 +284,7 @@ impl Queue {
     /// Takes a new memory reading: fewer jobs while swap grows, more again once it is still.
     fn observe(&mut self, m: Memory, now: Instant) {
         self.memory = Some(m);
+        self.unseen = 0;
         self.lowest_available = self.lowest_available.min(m.available);
         if m.swap_used > self.swap_mark + SWAP_STEP {
             self.limit = (self.running * 3 / 4).clamp(1, self.limit);
@@ -283,6 +299,28 @@ impl Queue {
         }
     }
 
+    /// Whether a core is left idle only because of memory.
+    fn holds_back(&self) -> bool {
+        if self.waiting.is_empty() || self.running >= self.max {
+            return false;
+        }
+        match self.memory {
+            None => false,
+            Some(m) => {
+                let free = m.available.saturating_sub(self.reserve);
+                let room = self
+                    .budget
+                    .saturating_sub(self.reserved)
+                    .max(free.saturating_sub(self.unseen) / 2);
+                let smallest = self.waiting.last().map_or(0, |&(b, _)| b);
+                self.running >= self.limit
+                    || m.pressured
+                    || free == 0
+                    || self.estimate(smallest) > room
+            }
+        }
+    }
+
     /// One line on what the run took, to tune the next one by.
     fn report(&self, wall: Duration, cores: usize) -> String {
         let gib = |b: u64| b as f64 / GIB as f64;
@@ -292,6 +330,11 @@ impl Queue {
             wall.as_secs_f64(),
             self.most_running,
             gib(self.peak_job),
+        );
+        line += &format!(
+            ", {:.1} at once on average, memory held jobs back for {:.0} s",
+            self.busy.as_secs_f64() / wall.as_secs_f64().max(0.001),
+            self.held.as_secs_f64(),
         );
         if let Some(m) = self.memory {
             line += &format!(
@@ -358,7 +401,10 @@ impl Build<'_> {
                         };
                         drop(q);
                         let mut usage = None;
-                        match self.object(&base, &sources[i]) {
+                        let from = Instant::now();
+                        let object = self.object(&base, &sources[i]);
+                        lock(&queue).busy += from.elapsed();
+                        match object {
                             Ok((obj, used)) => {
                                 usage = used;
                                 lock(&objects)[i] = obj;
@@ -392,7 +438,12 @@ impl Build<'_> {
                     );
                     if read.elapsed() >= Duration::from_millis(500) {
                         if let Some(m) = read_memory() {
-                            lock(&queue).observe(m, Instant::now());
+                            let mut q = lock(&queue);
+                            if q.holds_back() {
+                                q.held += read.elapsed();
+                            }
+                            q.observe(m, Instant::now());
+                            drop(q);
                             changed.notify_all();
                         }
                         read = Instant::now();
@@ -567,6 +618,18 @@ mod tests {
         let mut q = queue(&[5 << 20, 1 << 20], 8, GIB);
         assert!(q.start().is_some());
         assert!(q.start().is_none());
+    }
+
+    #[test]
+    fn memory_freed_since_the_start_is_used() {
+        let mut q = queue(&[5 << 20; 8], 8, 5 * GIB);
+        assert_eq!(std::iter::from_fn(|| q.start()).count(), 1);
+        assert!(q.holds_back());
+        let mut m = q.memory.unwrap();
+        m.available = 20 * GIB;
+        q.observe(m, Instant::now());
+        // 18 GiB are free above the reserve: every other core gets its file of about 1.6 GiB.
+        assert_eq!(std::iter::from_fn(|| q.start()).count(), 7);
     }
 
     #[test]
