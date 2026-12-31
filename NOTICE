@@ -337,6 +337,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   WinMac (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
   mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that they run in NEON
   too.
+- apps/hayt/src/recorder_priority.rs: the title's recording threads and its
+  render thread at the priority of its job workers, adapted from EngineHook
+  (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,
+  GPL-3.0-or-later), changed for Hayt: up to what `HAYT_THREAD_PRIORITY_CAP`
+  leaves the job workers.
 
 Included third-party material
 -----------------------------

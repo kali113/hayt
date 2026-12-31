@@ -442,11 +442,17 @@ fn apply_priority_floor(priority: i32, floor: i32) -> i32 {
     priority.max(floor)
 }
 
+/// The priority a thread of the title's gets when it asks for `asked`: not above `HAYT_THREAD_PRIORITY_CAP`, not below
+/// `HAYT_THREAD_PRIORITY_FLOOR`.
+pub fn title_priority(asked: i32) -> i32 {
+    apply_priority_floor(apply_priority_cap(asked, priority_cap()), priority_floor())
+}
+
 /// Forwards `SetThreadPriority`, optionally capping priorities above
 /// `HAYT_THREAD_PRIORITY_CAP` (leaving `THREAD_MODE_BACKGROUND_*`
 /// `>= 0x10000` untouched), lifting those below `HAYT_THREAD_PRIORITY_FLOOR`, and logging each thread's first ask per `(tid, asked)`.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let applied = apply_priority_floor(apply_priority_cap(priority, priority_cap()), priority_floor());
+    let applied = title_priority(priority);
     host::note_priority(thread, priority, applied);
     host::set_thread_priority(thread, applied)
 }

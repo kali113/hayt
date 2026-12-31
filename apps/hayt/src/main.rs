@@ -28,6 +28,8 @@ mod inspect;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod job_batches;
 mod mods;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod recorder_priority;
 // The title's mip streaming replaced whole (`HAYT_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;

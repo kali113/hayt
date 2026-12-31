@@ -968,6 +968,9 @@ pub fn run(
     // Always-on 4× job-batch pool headroom for this A/B branch.
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { crate::job_batches::install(image.base()) };
+    // The recording threads and the render thread as the job workers.
+    // SAFETY: mapped title image, stays mapped; no title thread runs yet.
+    unsafe { crate::recorder_priority::install(image.base(), image.info().size_of_image as usize) };
     crate::camera_turn::install(image.base(), image.info().size_of_image as usize);
     // Always-on repairs of three faults of the title's in the picture.
     // SAFETY: mapped title image; no title thread runs yet.
