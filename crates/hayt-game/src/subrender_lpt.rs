@@ -4,14 +4,11 @@
 //!
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
-//! All features in this module are **opt-in** by default (zero hooks are placed
-//! unless an explicit `HAYT_*` environment variable enables one):
-//! - `HAYT_SUBRENDER_LPT=dynamic` (or `1`, `top4`, `top6`, `all`, `<N>`)
-//! - `HAYT_LIGHTING_SPLIT=1` (enables 4-way Lighting split; disable tiers with
-//!   `HAYT_LIGHTING_SPLIT_3WAY=0` / `HAYT_LIGHTING_SPLIT_4WAY=0`)
-//! - `HAYT_P11_SPLIT=1` (enables Phase 11 2-way split)
-//! - `HAYT_LIGHTING_BOOST=1` / `HAYT_RT_PHASE_BOOST=1` (priority boost,
-//!   configured via `HAYT_SUBRENDER_BOOST_PRIORITY=above|highest|critical|off`)
+//! On unless set to `0`: `HAYT_SUBRENDER_LPT` (dynamic), `HAYT_LIGHTING_SPLIT`
+//! (4-way; tiers with `HAYT_LIGHTING_SPLIT_3WAY` / `_4WAY`),
+//! `HAYT_LIGHTING_BOOST` (priority from `HAYT_SUBRENDER_BOOST_PRIORITY`).
+//! Opt-in: `HAYT_P11_SPLIT=1`, `HAYT_RT_PHASE_BOOST=1`.
+//! x86_64 guests only; measured on no Apple chip with these defaults.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -368,7 +365,7 @@ enum LptMode {
 
 fn parse_lpt_mode(val: Option<&str>) -> LptMode {
     let Some(val) = val else {
-        return LptMode::Off;
+        return LptMode::Dynamic;
     };
     let s = val.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -460,13 +457,16 @@ fn fast_pop_enabled() -> bool {
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("HAYT_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| default_on(std::env::var("HAYT_SUBRENDER_A2_FIRST").ok().as_deref()))
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
 /// In four-way frames A2 owns the same signal and optionally precedes B too.
 struct LightingOrder {
     producer: usize,
+    /// The exact Part A1 instance (four-way) until a worker takes it: Part C
+    /// waits for its exit, so it is queued before C.
+    a1: Option<usize>,
     before_b: bool,
     before_c: bool,
 }
@@ -484,9 +484,12 @@ impl LightingOrder {
 
     fn new(split_3way: bool, split_4way: bool, source: usize, a2_first: bool, sync: ThreeWaySync) -> Option<Self> {
         let producer = if split_4way { PART_A2_PHASE.addr() } else { source };
-        let before_b = split_4way && a2_first;
+        // In two- and three-way sets B waits on the short Part A, which the
+        // weights would otherwise queue behind it: A takes B's place.
+        let before_b = !split_4way || a2_first;
         let before_c = split_3way && sync != ThreeWaySync::None;
-        (producer != 0 && (before_b || before_c)).then_some(Self { producer, before_b, before_c })
+        let a1 = (split_4way && source != 0).then_some(source);
+        (producer != 0 && (before_b || before_c)).then_some(Self { producer, a1, before_b, before_c })
     }
 
     fn is_consumer(&self, phase: usize) -> bool {
@@ -508,6 +511,9 @@ impl LightingOrder {
             for consumer in [b, c].into_iter().flatten() {
                 order_lighting_producer(out, producer, consumer);
             }
+        }
+        if let (Some(a1), Some(c)) = (self.a1, c) {
+            order_lighting_producer(out, a1, c);
         }
     }
 
@@ -1151,6 +1157,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
         );
+        let a1 = order.as_ref().and_then(|order| order.a1);
+        let mut a1_j = None;
         let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
         let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
         let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
@@ -1183,6 +1191,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 if order.as_ref().is_some_and(|order| phase == order.producer) {
                     producer_j = Some(j);
                 }
+                if a1 == Some(phase) {
+                    a1_j = Some(j);
+                }
                 if w > best_w {
                     best_phase = phase;
                     best_w = w;
@@ -1204,6 +1215,17 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
         if let Some(order) = order {
             best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j);
+            // Never start C while A1 is still queued.
+            let picked = if best_j == 0 {
+                head_phase
+            } else {
+                (ring.add((read_idx + 1 + best_j) & 127).read() as *const usize).read()
+            };
+            if picked == PART_C_PHASE.addr()
+                && let Some(j) = a1_j
+            {
+                best_j = j;
+            }
         }
         if best_j > 0 {
             let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
@@ -1226,14 +1248,18 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     res
 }
 
+fn default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 fn lighting_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_opt_in("HAYT_LIGHTING_BOOST"))
+    *ON.get_or_init(|| default_on(std::env::var("HAYT_LIGHTING_BOOST").ok().as_deref()))
 }
 
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_opt_in("HAYT_LIGHTING_SPLIT"))
+    *ON.get_or_init(|| default_on(std::env::var("HAYT_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -1459,6 +1485,10 @@ static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
 static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
 static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
+/// Part A1 of a four-way set has left the title (true in every other set).
+static PART_A1_DONE_FAST: AtomicBool = AtomicBool::new(true);
+/// The longest Part C waits for A1, so a set whose A1 never runs cannot hang.
+const A1_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(100);
 // (epoch, past_46, past_47, part_a_done, part_b_done)
 static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
     (Mutex::new((0, true, true, true, true)), Condvar::new());
@@ -1545,6 +1575,7 @@ fn light_sync_reset() -> u64 {
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_DONE_FAST.store(LIGHT_TIER.load(Ordering::Acquire) != 4, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
     LIGHT_SYNC.1.notify_all();
     epoch
@@ -1614,7 +1645,38 @@ fn light_wait_past_46() {
     }
 }
 
+/// Part A1 unlocks the render targets that Part C locks again, through the
+/// title's shared lock state: in a four-way set C starts after A1 has exited.
+fn light_signal_part_a1_done() {
+    if PART_A1_DONE_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Taken and dropped so a waiter cannot miss the notify.
+    drop(LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner()));
+    LIGHT_SYNC.1.notify_all();
+}
+
+fn light_wait_part_a1() {
+    if PART_A1_DONE_FAST.load(Ordering::Acquire) {
+        return;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    let g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (g, waited) = LIGHT_SYNC
+        .1
+        .wait_timeout_while(g, A1_WAIT_CAP, |g| g.0 == my_epoch && !PART_A1_DONE_FAST.load(Ordering::Acquire))
+        .unwrap_or_else(|e| e.into_inner());
+    drop(g);
+    if waited.timed_out() {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("lighting split: Part C went on without Part A1 after {} ms", A1_WAIT_CAP.as_millis());
+        }
+    }
+}
+
 fn light_wait_part_c() {
+    light_wait_part_a1();
     let mode = lighting_3way_sync();
     if mode == ThreeWaySync::None {
         return;
@@ -2670,6 +2732,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
 
     if is_lighting {
+        if light_kind == 1 && is_4way {
+            light_signal_part_a1_done();
+        }
         // Deadlock-proof safety net: if Part A/A2 or Part B exits by any path, always unblock waiters.
         if (light_kind == 1 && !is_4way) || light_kind == 5 {
             light_signal_part_a_done();
@@ -3031,8 +3096,26 @@ unsafe fn install_sites(base: usize, sites: &[(CallSitePatch, SiteHook)]) -> Res
 mod tests {
     use super::*;
     #[test]
+    fn the_short_part_a_is_queued_before_the_parts_that_wait_for_it() {
+        let (a, b, c) = (12, PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        // Two-way, B weighed ahead of A: they change places.
+        let two = LightingOrder::new(false, false, a, false, ThreeWaySync::Past46).unwrap();
+        let mut out = [2, 1];
+        two.order_wave(&mut out, [(2, b), (1, a)].into_iter());
+        assert_eq!(out, [1, 2]);
+        // Four-way, C ahead of A1: A1 goes first.
+        let a2 = PART_A2_PHASE.addr();
+        let four = LightingOrder::new(true, true, a, true, ThreeWaySync::Past46).unwrap();
+        let mut out = [3, 4, 2, 1];
+        four.order_wave(&mut out, [(3, c), (4, a2), (2, b), (1, a)].into_iter());
+        assert!(out.iter().position(|&t| t == 1) < out.iter().position(|&t| t == 3));
+        assert!(out.iter().position(|&t| t == 4) < out.iter().position(|&t| t == 2));
+        assert!(out.iter().position(|&t| t == 4) < out.iter().position(|&t| t == 3));
+    }
+
+    #[test]
     fn lpt_mode_and_hoist_dep_parsing_defaults_and_opt_in() {
-        assert_eq!(parse_lpt_mode(None), LptMode::Off);
+        assert_eq!(parse_lpt_mode(None), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("1")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("on")), LptMode::Dynamic);
         assert_eq!(parse_lpt_mode(Some("true")), LptMode::Dynamic);
@@ -3712,7 +3795,9 @@ mod tests {
             assert!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none());
         }
         assert!(LightingOrder::new(true, false, 0, true, ThreeWaySync::Past46).is_none());
-        assert!(LightingOrder::new(false, false, source, true, ThreeWaySync::Past46).is_none());
+        // Two-way: the short Part A is queued before B.
+        let two = LightingOrder::new(false, false, source, false, ThreeWaySync::Past46).unwrap();
+        assert!(two.before_b && !two.before_c && two.a1.is_none());
     }
 
     #[test]

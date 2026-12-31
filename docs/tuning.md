@@ -856,11 +856,15 @@ All switches below are shader-cache-neutral (no retranslation required).
 - **`HAYT_NO_SPEED_DROP`** *(default `0`)*: Set to `1` to hold the title's
   texture-streaming speed threshold at `1e6` so distant/road textures are not
   demoted at high camera speeds (supported build only).
-- **`HAYT_SPIN_FIXES`** *(default `0`)*: Opt-in low-contention patches for the
+- **`HAYT_SPIN_FIXES`** *(default on)*: Low-contention patches for the
   title's critical section spin loop, job queue pop, and frame allocator
-  (supported build only; each site byte-checked independently). Verified to
-  install cleanly on ARM64EC CrossArch; kept opt-in because GPU-bound M4 Max
-  runs showed occasional skipped frames in one pass.
+  (supported build only; each site byte-checked independently). `0` turns them
+  off. Earlier GPU-bound M4 Max runs showed occasional skipped frames in one
+  pass; not measured again.
+- **`HAYT_LIGHTING_SPLIT`** *(default on, x86_64 guests only)*: Records the
+  lighting phase in up to four parts on separate threads, with
+  `HAYT_LIGHTING_BOOST` and the `HAYT_SUBRENDER_LPT` job order (both on too).
+  `0` turns each off. Not measured on any Apple chip with these defaults.
 - **`HAYT_LAMP_SHADOWS`** *(default off)*: `<least>[/<ms>]` (for example `3`)
   dynamically scales how many lamps receive a fresh shadow map per frame
   against GPU frame time (supported build only; fades shadows smoothly when

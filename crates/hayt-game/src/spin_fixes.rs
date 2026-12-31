@@ -1,4 +1,4 @@
-//! `HAYT_SPIN_FIXES=1` (off by default): less contention on three hot paths
+//! `HAYT_SPIN_FIXES` (on unless `0`): less contention on three hot paths
 //! of the title's own code, for the supported build only. Adapted from
 //! earlier GPL-3.0-or-later projects (see NOTICE).
 //!
@@ -192,10 +192,10 @@ unsafe extern "system" fn frame_alloc(size: u64, from_top: u64, class: u64, alig
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn asked(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on" | "true" | "yes"))
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
 }
 
-/// Places the three in the image at `base` with `HAYT_SPIN_FIXES=1`, each
+/// Places the three in the image at `base` unless `HAYT_SPIN_FIXES=0`, each
 /// where the bytes it replaces match.
 ///
 /// # Safety
