@@ -25,6 +25,7 @@
 //!   the world cleared only after the spawner ran ([`spawns`]).
 //! - Jobs: a place for a job when the title's pool has none ([`jobs`]).
 //! - Collisions: a pair whose object was removed meanwhile ([`collisions`]).
+//! - Legs: a ped whose physics bound is gone ([`legs`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -34,6 +35,7 @@ mod asm;
 mod collisions;
 mod entities;
 mod jobs;
+mod legs;
 mod loading;
 mod menus;
 mod objects;
@@ -251,7 +253,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 16] = [
+    let guards: [(&str, Place); 17] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -268,6 +270,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("ambient spawns", spawns::place),
         ("full job pool", jobs::place),
         ("collision pairs", collisions::place),
+        ("leg bounds", legs::place),
     ];
     let count = guards.len();
     let mut placed = 0;
