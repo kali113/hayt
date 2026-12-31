@@ -6,6 +6,7 @@
 //! - `hayt config`: inspect effective config (`text|env|toml|json`), explain provenance, list profiles
 //! - `hayt prewarm`: offline shader + Metal archive prebuild for a profile
 //! - `hayt doctor`: host environment, ARM64 Wine/SDK/bridge, Low Power Mode, and Chromium checks
+//! - `hayt perf-trace`: collect macOS's own Metal performance trace after a slow run
 //! - `hayt bench`: clean-room `scenario.jsonl` benchmark runner, scorer, visual comparator, flicker check, and A/B harness
 //! - `hayt test`: run Tier 1/2/3 regression test suites
 
@@ -287,6 +288,19 @@ enum TopCommand {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Collect macOS's own Metal performance trace after a slow run (macOS 27+).
+    ///
+    /// macOS records these metrics all the time, so run this after the slow run, not before it.
+    /// The trace covers every Metal app of that time, stays on this Mac and is never uploaded.
+    PerfTrace {
+        /// How many hours to look back.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=168))]
+        hours: u32,
+        /// Folder for the trace (defaults to ~/.cache/hayt/perf-traces, beside the session log).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
     /// Manage shared persistent local troubleshooting workarounds (`workarounds.toml`).
@@ -3168,6 +3182,72 @@ fn run_snap(frames: u32, stride: u32, label: Option<&str>, as_json: bool) -> Res
     Ok(ExitCode::SUCCESS)
 }
 
+/// The traces (`*.atrc`) in `dir`.
+fn perf_traces_in(dir: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "atrc"))
+        .collect()
+}
+
+/// Has `tool` (Apple's `metalperftrace`, macOS 27) collect the last `hours` into `dir`, and keeps its overview
+/// as text beside each new trace. Only the forms Apple documents are used: `collect <folder> --last <n>h` and
+/// `overview <trace>`. Returns the new traces.
+fn collect_perf_trace(tool: &OsString, dir: &Path, hours: u32) -> Result<Vec<PathBuf>> {
+    ensure_outside_repo(dir)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let before = perf_traces_in(dir);
+    let status = match Command::new(tool)
+        .arg("collect")
+        .arg(dir)
+        .arg("--last")
+        .arg(format!("{hours}h"))
+        .status()
+    {
+        Ok(status) => status,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("metalperftrace not found: it comes with macOS 27 and newer")
+        }
+        Err(e) => return Err(e).context("running metalperftrace collect"),
+    };
+    if !status.success() {
+        bail!("metalperftrace collect failed ({status})");
+    }
+    let new: Vec<PathBuf> = perf_traces_in(dir).difference(&before).cloned().collect();
+    if new.is_empty() {
+        bail!("metalperftrace collect wrote no new trace to {}", dir.display());
+    }
+    for trace in &new {
+        // The trace is what counts; without an overview it still opens in Instruments.
+        match Command::new(tool).arg("overview").arg(trace).output() {
+            Ok(out) if out.status.success() => {
+                std::fs::write(trace.with_extension("txt"), &out.stdout)?;
+            }
+            Ok(out) => eprintln!("metalperftrace overview failed ({})", out.status),
+            Err(e) => eprintln!("metalperftrace overview did not run: {e}"),
+        }
+    }
+    Ok(new)
+}
+
+fn run_perf_trace(hours: u32, out: Option<PathBuf>) -> Result<ExitCode> {
+    let dir = out
+        .or_else(|| Some(default_last_session_log_path()?.with_file_name("perf-traces")))
+        .context("cannot determine the trace folder (HOME / XDG_CACHE_HOME unset); pass --out")?;
+    for trace in collect_perf_trace(&"metalperftrace".into(), &dir, hours)? {
+        let overview = trace.with_extension("txt");
+        if let Ok(text) = std::fs::read_to_string(&overview) {
+            println!("{text}");
+            println!("overview: {}", overview.display());
+        }
+        println!("trace:    {} (opens in Instruments)", trace.display());
+    }
+    println!("note: covers every Metal app of that time; stays on this Mac");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_workaround(sub: WorkaroundSub) -> Result<ExitCode> {
     let path = default_workarounds_path()
         .context("cannot determine workarounds.toml path (HOME / XDG_CONFIG_HOME unset)")?;
@@ -4185,6 +4265,7 @@ fn main() -> Result<ExitCode> {
             label,
             json,
         } => run_snap(frames, stride, label.as_deref(), json),
+        TopCommand::PerfTrace { hours, out } => run_perf_trace(hours, out),
         TopCommand::Workaround { sub } => run_workaround(sub),
         TopCommand::Cache { sub } => match sub {
             CacheSub::Reset { yes, dir, dry_run } => run_cache_reset(yes, dir, dry_run),
@@ -4210,6 +4291,34 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf()
+    }
+
+    /// A stand-in for Apple's tool that takes only the documented forms.
+    #[test]
+    #[cfg(unix)]
+    fn perf_trace_collects_and_keeps_the_overview() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = tmp.path().join("tool");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\ncase \"$1 $3 $4\" in\n'collect --last 2h') echo t > \"$2/new.atrc\";;\n\
+             'overview  ') echo \"overview of $(cat \"$2\")\";;\n*) exit 1;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = tmp.path().join("perf traces");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("old.atrc"), "o").unwrap();
+        let tool = tool.into_os_string();
+        assert_eq!(collect_perf_trace(&tool, &dir, 2).unwrap(), [dir.join("new.atrc")]);
+        assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "overview of t\n");
+        assert!(!dir.join("old.txt").exists());
+        // Refused by the tool, and no tool at all.
+        assert!(collect_perf_trace(&tool, &dir, 3).is_err());
+        let missing = tmp.path().join("none").into_os_string();
+        let e = collect_perf_trace(&missing, &dir, 2).unwrap_err();
+        assert!(e.to_string().contains("macOS 27"), "{e}");
     }
 
     #[test]
