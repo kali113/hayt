@@ -53,7 +53,8 @@ impl DllExportIndex {
     }
 
     pub fn has_name(&self, dll: &str, name: &str) -> bool {
-        self.by_name.contains(&(dll.to_ascii_lowercase(), name.to_string()))
+        self.by_name
+            .contains(&(dll.to_ascii_lowercase(), name.to_string()))
     }
 
     pub fn has_ordinal(&self, dll: &str, ord: u16) -> bool {
@@ -61,7 +62,8 @@ impl DllExportIndex {
     }
 }
 
-/// Compiles translated sources: `-O3` ARM64, objects kept between runs.
+/// Compiles translated sources: `-O3` with ThinLTO for this Mac's own chip, objects kept
+/// between runs.
 #[cfg(target_os = "macos")]
 pub fn compile(
     work: &Path,
@@ -74,6 +76,8 @@ pub fn compile(
         "-arch",
         "arm64",
         "-O3",
+        "-mcpu=native",
+        "-flto=thin",
         // x86 code multiplies and adds in two steps, and the translator's tests compile
         // without fusing them; the game has to match both.
         "-ffp-contract=off",
@@ -85,14 +89,26 @@ pub fn compile(
         "-Wno-incompatible-pointer-types",
     ];
     cflags.extend_from_slice(extra_cflags);
-    let mut ldflags = vec!["-arch", "arm64", "-shared"];
+    let cache_dir = crate::compile::default_cache_dir();
+    // The link does the optimising across files. It keeps its work here, so that a later
+    // link only redoes what changed.
+    let lto_cache = format!("-Wl,-cache_path_lto,{}", cache_dir.join("lto").display());
+    let mut ldflags = vec![
+        "-arch",
+        "arm64",
+        "-shared",
+        "-O3",
+        "-mcpu=native",
+        "-flto=thin",
+        &lto_cache,
+    ];
     ldflags.extend_from_slice(extra_ldflags);
     crate::compile::Build {
         clang: Path::new("/usr/bin/clang"),
         cflags: &cflags,
         ldflags: &ldflags,
         include_dir: work,
-        cache_dir: &crate::compile::default_cache_dir(),
+        cache_dir: &cache_dir,
         jobs: crate::compile::default_jobs(),
     }
     .dylib(sources, out)?;
@@ -105,13 +121,12 @@ pub fn compile(
 pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize, usize, PathBuf)> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("creating output dir {}", out_dir.display()))?;
-    let bytes = std::fs::read(dll_path)
-        .with_context(|| format!("reading DLL {}", dll_path.display()))?;
+    let bytes =
+        std::fs::read(dll_path).with_context(|| format!("reading DLL {}", dll_path.display()))?;
     let img = hayt_recomp::Image::parse(&bytes)
         .with_context(|| format!("parsing DLL {}", dll_path.display()))?;
-    let (n_funcs, n_lifted, stubs, n_units) =
-        hayt_recomp::lift_image_split(&img, out_dir, 64, &[])
-            .with_context(|| format!("lifting DLL {} with hayt-recomp", dll_path.display()))?;
+    let (n_funcs, n_lifted, stubs, n_units) = hayt_recomp::lift_image_split(&img, out_dir, 64, &[])
+        .with_context(|| format!("lifting DLL {} with hayt-recomp", dll_path.display()))?;
 
     let mut c_files = Vec::new();
     for entry in std::fs::read_dir(out_dir)? {
@@ -156,13 +171,7 @@ pub fn compile_unit_dylib(work: &Path) -> Result<PathBuf> {
     }
     srcs.sort();
     let out = work.join("unit.dylib");
-    compile(
-        work,
-        &srcs,
-        &out,
-        &[],
-        &["-undefined", "dynamic_lookup"],
-    )
-    .with_context(|| format!("compiling lifted unit.dylib in {}", work.display()))?;
+    compile(work, &srcs, &out, &[], &["-undefined", "dynamic_lookup"])
+        .with_context(|| format!("compiling lifted unit.dylib in {}", work.display()))?;
     Ok(out)
 }

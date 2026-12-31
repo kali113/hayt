@@ -11,16 +11,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        level: [O2, O3]
+        level: [full]
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - name: translator tests with the C built at ${{ matrix.level }}
         shell: bash {0}
         run: |
-          [ ${{ matrix.level }} = O3 ] && sed -i '' 's/"-O2"/"-O3"/g' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
+          sed -i '' -e 's/"-arch", "arm64", "-O2",/"-arch", "arm64", "-O3", "-mcpu=native", "-flto=thin",/' -e 's/^\( *\)"-O2",$/\1"-O3", "-mcpu=native", "-flto=thin",/' $(grep -rl '"-O2"' crates/hayt-recomp/tests)
           git diff --stat
           cargo test -p hayt-recomp --locked --no-fail-fast > test.log 2>&1; rc=$?
           grep -E "^test result|^test .* FAILED|^error" test.log
           echo "${{ matrix.level }}: exit $rc"
           exit $rc
+  game-flags:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: brew install mingw-w64
+      - name: compile and link a small program with the game's flags, twice
+        shell: bash {0}
+        run: |
+          x86_64-w64-mingw32-gcc -O1 -nostdlib -e start -Wl,--subsystem,console -x c - -o /tmp/small.exe <<'C'
+          int start(void) { return 7; }
+          C
+          cargo build --release -p hayt-native > build.log 2>&1 || { tail -30 build.log; exit 1; }
+          clang -mcpu=native -### -c -x c /dev/null 2>&1 | grep -o '"-target-cpu" "[^"]*"'
+          ./target/release/hayt-native lift-dll /tmp/small.exe --out /tmp/a || exit 1
+          ./target/release/hayt-native lift-dll /tmp/small.exe --out /tmp/b
