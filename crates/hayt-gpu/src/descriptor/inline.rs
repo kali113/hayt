@@ -638,6 +638,21 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// The records `tools/tests/heap-translate.sh` checks the GPU's reading of (`bridge/metal/heap-translate.h`):
+    /// the same words there and here, so neither side's layout moves alone.
+    #[test]
+    fn the_gpus_test_records_are_this_layouts() {
+        for (words, address, size) in [
+            ([0x4940_1200, 0x4080_000d], 0xd_4940_1200, 256),
+            ([0x4940_1200, 0x6040_000d], 0xd_4940_1200, 1 << 15),
+            ([0xffff_ffff, 0x5fff_ffff], (1 << 47) - 1, (1 << 14) - 1),
+            ([0x0000_1000, 0x7fff_8000], 0x1000, (1 << 22) - 256),
+        ] {
+            assert_eq!(constant_words(address, size), Some(words), "{address:#x} {size}");
+        }
+        assert_eq!(kind_words(PLACED, 5 << PLACED_ADDRESS_BITS | 0xd_4940_0000), [0x4940_0000, 0x8000_050d]);
+    }
+
     /// Placed views are named whole only with `=all`; one shape stands for
     /// the views alike at any address below 1 TiB, unordered ones are
     /// another; memory past 1 TiB is a table entry.

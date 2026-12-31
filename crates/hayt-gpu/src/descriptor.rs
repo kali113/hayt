@@ -19,6 +19,8 @@ pub(crate) mod metal;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
+#[cfg(any(windows, test))]
+mod gpu_share;
 // mac: plain std too.
 #[cfg(any(windows, test))]
 pub(crate) mod pool;
