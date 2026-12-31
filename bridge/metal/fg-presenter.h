@@ -1,10 +1,12 @@
 // Offscreen composition ownership and late drawable presentation for Metal 4 FG.
 #pragma once
+#include <pthread.h>
 #import <QuartzCore/QuartzCore.h>
 #include "fg-pacing.h"
 #include "fg-thirds.h"
 
 static void note_present_error(NSError *error);
+static void da_kick(void);  // drawable-ahead-show.h, at the end
 
 enum {
     FG_PRESENT_SLOTS = 2,
@@ -55,6 +57,10 @@ struct fg_present_surface {
     dispatch_group_t users;
     dispatch_semaphore_t ready[FG_PRESENT_MAX_IMAGES];
     BOOL composed[FG_PRESENT_MAX_IMAGES]; // Published by signaling ready.
+    u64 ahead;   // frame generation is off: the frame's number in drawable-ahead.h
+    BOOL handed; // its composition went to the GPU, so fg_present_composed will come
+    BOOL spaced; // spaced pairs (HAYT_METALFX_FG_SPACING): shown_at, once set, gets both display times
+    void (^shown_at)(double time, BOOL is_real);
 }
 @end
 @implementation HaytFGPresent
@@ -100,6 +106,7 @@ static void fg_present_invalidate_surface(void)
     fg_present_surface.supported = NO;
     fg_present_surface.vrr_supported = NO;
     os_unfair_lock_unlock(&fg_present_lock);
+    da_kick();
 }
 
 static void fg_present_surface_rates(double *least_s, double *fine_s)
@@ -156,6 +163,7 @@ static void fg_present_update_surface(CAMetalLayer *camera, NSWindow *window, BO
         fg_present_epoch++;
     fg_present_surface = next;
     os_unfair_lock_unlock(&fg_present_lock);
+    da_kick();
 }
 
 // Slot sets are bound to composition command buffers. Keep their retirement
@@ -203,7 +211,10 @@ static BOOL fg_present_stop(BOOL failed)
     BOOL drained = fg_present_copies == 0 && CACurrentMediaTime() >= fg_present_last_at;
     if (drained) fg_present_last_at = 0.0;
     os_unfair_lock_unlock(&fg_present_lock);
-    if (was_active) fg_present_retire_unused();
+    if (was_active) {
+        fg_present_retire_unused();
+        da_kick();
+    }
     return drained;
 }
 
@@ -224,6 +235,7 @@ static void fg_present_fail_job(HaytFGPresent *job, NSString *reason, BOOL perma
     if (live) {
         fprintf(stderr, "hayt_metal: FG presenter %s, returning to inline presentation\n", reason.UTF8String);
         fg_present_retire_unused();
+        da_kick();
     }
 }
 
@@ -239,8 +251,13 @@ static id<MTLRenderPipelineState> fg_present_copy_pipeline(MTLPixelFormat format
 {
     static id<MTLLibrary> library;
     static id<MTLRenderPipelineState> pipelines[2];
+    static pthread_mutex_t making = PTHREAD_MUTEX_INITIALIZER; // the drawable fetcher makes it too
     NSUInteger index = format == MTLPixelFormatBGR10A2Unorm;
-    if (pipelines[index]) return pipelines[index];
+    pthread_mutex_lock(&making);
+    if (pipelines[index]) {
+        pthread_mutex_unlock(&making);
+        return pipelines[index];
+    }
     NSError *error = nil;
     if (!library) {
         // Input is already in the layer's pixel encoding, including PQ for HDR.
@@ -263,7 +280,9 @@ static id<MTLRenderPipelineState> fg_present_copy_pipeline(MTLPixelFormat format
     }
     if (error)
         fprintf(stderr, "hayt_metal: FG presenter copy pipeline: %s\n", error.localizedDescription.UTF8String);
-    return pipelines[index];
+    id<MTLRenderPipelineState> made = pipelines[index];
+    pthread_mutex_unlock(&making);
+    return made;
 }
 
 static void fg_present_release(NSUInteger index, u64 epoch)
@@ -304,6 +323,24 @@ static BOOL fg_present_thirds_room(BOOL able, double dt)
     return on;
 }
 
+// The copy queue, the slots and the pipeline, made on first use. nil: no copies here.
+static id<MTLRenderPipelineState> fg_present_ready_to_copy(MTLPixelFormat format)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#if __has_include(<Metal/MTL4CommandQueue.h>)
+        if (@available(macOS 26.0, *))
+            fg_present_copy_queue = [device newMTL4CommandQueue];
+#endif
+        fg_present_available = dispatch_semaphore_create(FG_PRESENT_SLOTS);
+    });
+    return fg_present_copy_queue ? fg_present_copy_pipeline(format) : nil;
+}
+
+static HaytFGPresent *fg_present_fill(CAMetalLayer *camera, MTLPixelFormat format, u64 frame, unsigned max_made,
+                                      BOOL trace, struct fg_present_surface geometry, u64 epoch,
+                                      id<MTLRenderPipelineState> copy, double called_s, double held_s, BOOL *drop);
+
 // Called before submit_lock and before any drawable request. A full pool is
 // backpressure, not permission for a later inline frame to overtake this pair.
 static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat format, u64 frame,
@@ -324,15 +361,7 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
         return nil;
     }
 
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-#if __has_include(<Metal/MTL4CommandQueue.h>)
-        if (@available(macOS 26.0, *))
-            fg_present_copy_queue = [device newMTL4CommandQueue];
-#endif
-        fg_present_available = dispatch_semaphore_create(FG_PRESENT_SLOTS);
-    });
-    id<MTLRenderPipelineState> copy = fg_present_copy_queue ? fg_present_copy_pipeline(format) : nil;
+    id<MTLRenderPipelineState> copy = fg_present_ready_to_copy(format);
     if (!copy) {
         fg_present_stop(YES);
         return nil;
@@ -355,7 +384,14 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
     double held_s = fmax(0.0, CACurrentMediaTime() - called_s);
     if (out_held_s) *out_held_s = held_s;
     fg_present_exhausted_since = 0;
+    return fg_present_fill(camera, format, frame, max_made, trace, geometry, epoch, copy, called_s, held_s, drop);
+}
 
+// The caller took a slot from fg_present_available. `max_made` 0: room for the rendered picture alone.
+static HaytFGPresent *fg_present_fill(CAMetalLayer *camera, MTLPixelFormat format, u64 frame, unsigned max_made,
+                                      BOOL trace, struct fg_present_surface geometry, u64 epoch,
+                                      id<MTLRenderPipelineState> copy, double called_s, double held_s, BOOL *drop)
+{
     os_unfair_lock_lock(&fg_present_lock);
     if (epoch != fg_present_epoch || fg_present_failed) {
         os_unfair_lock_unlock(&fg_present_lock);
@@ -371,10 +407,11 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
     fg_present_active = YES;
     os_unfair_lock_unlock(&fg_present_lock);
 
-    unsigned need_imgs = (max_made > 1) ? FG_PRESENT_MAX_IMAGES : 2;
-    BOOL size_mismatch = slot->picture[0].width != geometry.width
-        || slot->picture[0].height != geometry.height
-        || slot->picture[0].pixelFormat != format;
+    unsigned need_imgs = (max_made > 1) ? FG_PRESENT_MAX_IMAGES : (max_made ? 2 : 1);
+    unsigned first = need_imgs == 1 ? FG_PRESENT_REAL : 0, end = need_imgs == 1 ? FG_PRESENT_REAL + 1 : need_imgs;
+    BOOL size_mismatch = slot->picture[FG_PRESENT_REAL].width != geometry.width
+        || slot->picture[FG_PRESENT_REAL].height != geometry.height
+        || slot->picture[FG_PRESENT_REAL].pixelFormat != format;
     if (size_mismatch || slot->capacity < need_imgs) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                           width:geometry.width height:geometry.height mipmapped:NO];
@@ -382,7 +419,7 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> imgs[FG_PRESENT_MAX_IMAGES] = {};
         BOOL alloc_ok = YES;
-        for (unsigned j = 0; j < need_imgs; j++) {
+        for (unsigned j = first; j < end; j++) {
             imgs[j] = (!size_mismatch && slot->picture[j]) ? slot->picture[j] : [device newTextureWithDescriptor:d];
             if (!imgs[j]) alloc_ok = NO;
         }
@@ -396,12 +433,10 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
             return nil;
         }
         fg_present_clear_residency(slot->residency);
-        for (unsigned j = 0; j < need_imgs; j++) {
-            [pair_set addAllocation:imgs[j]];
+        for (unsigned j = 0; j < FG_PRESENT_MAX_IMAGES; j++) {
+            if (imgs[j]) [pair_set addAllocation:imgs[j]];
             slot->picture[j] = imgs[j];
         }
-        for (unsigned j = need_imgs; j < FG_PRESENT_MAX_IMAGES; j++)
-            slot->picture[j] = nil;
         [pair_set commit];
         slot->residency = pair_set;
         slot->capacity = need_imgs;
@@ -420,11 +455,12 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
     job->copy = copy;
     job->users = dispatch_group_create();
     dispatch_group_enter(job->users); // Producer has yet to submit composition.
-    for (unsigned j = 0; j < slot->capacity; j++) {
+    for (unsigned j = 0; j < FG_PRESENT_MAX_IMAGES; j++) {
+        if (!slot->picture[j]) continue;
         job->picture[j] = slot->picture[j];
         job->ready[j] = dispatch_semaphore_create(0);
     }
-    if (announce)
+    if (announce && max_made)
         fprintf(stderr, "hayt_metal: Metal 4 deferred FG presenter active (%d slots, %.2f Hz%s, up to %ux)\n",
                 FG_PRESENT_SLOTS, geometry.least_s > 0 ? 1.0 / geometry.least_s : 0.0,
                 geometry.refresh_ns ? "" : " VRR", slot->capacity);
@@ -437,8 +473,10 @@ static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat fo
     return fg_present_acquire_n(camera, format, frame, want_fg, 1, NO, trace, drop, NULL);
 }
 
+static void da_composed(HaytFGPresent *job, BOOL ok);
 static void fg_present_composed(HaytFGPresent *job, unsigned image, BOOL ok)
 {
+    if (job->ahead) da_composed(job, ok);
     job->composed[image] = ok;
     dispatch_semaphore_signal(job->ready[image]);
     dispatch_group_leave(job->users);
@@ -501,6 +539,10 @@ static void fg_present_commit(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> 
     fg_present_commit_at(queue, cb, options, drawable, hold, 0.0);
 }
 
+// Copies the picture into `drawable` and presents it. NO: nothing went to the GPU. `on_done`: the copy is over on the GPU.
+static BOOL fg_present_copy_mtl4(HaytFGPresent *job, unsigned image, id<CAMetalDrawable> drawable, double hold,
+                                 double at_time, void (^on_shown)(double), void (^on_done)(void)) API_AVAILABLE(macos(26.0));
+
 static BOOL fg_present_show_mtl4_at(HaytFGPresent *job, unsigned image, double hold, double at_time,
                                    double deadline, void (^on_shown)(double), double *out_got) API_AVAILABLE(macos(26.0))
 {
@@ -523,74 +565,82 @@ static BOOL fg_present_show_mtl4_at(HaytFGPresent *job, unsigned image, double h
             return NO;
         }
 
-        id<MTLTexture> picture = job->picture[image], dst = drawable.texture;
-        if (!dst || dst.width != picture.width || dst.height != picture.height || dst.pixelFormat != picture.pixelFormat) {
-            fg_present_fail_job(job, drawable ? @"drawable geometry changed" : @"could not acquire a drawable", NO);
-            return NO;
-        }
-        id<MTL4CommandQueue> queue = fg_present_copy_queue;
-        id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
-        id<MTL4CommandBuffer> cb = [device newCommandBuffer];
-        id<MTLResidencySet> layer_set = job->surface.residencySet;
-        MTL4CommitOptions *options = [MTL4CommitOptions new];
-        if (!allocator || !cb || !layer_set || !options) {
-            fg_present_fail_job(job, @"could not allocate the drawable copy", YES);
-            return NO;
-        }
-        [cb beginCommandBufferWithAllocator:allocator];
-        [cb useResidencySet:job->residency];
-        [cb useResidencySet:layer_set];
-        id<MTL4ArgumentTable> table = fg_present_encode_copy(cb, job->copy, picture, dst);
-        [cb endCommandBuffer];
-        if (!table) {
-            fg_present_fail_job(job, @"could not encode the drawable copy", YES);
-            return NO;
-        }
-
-        // Invalidation and final submission are serialized. A potentially blocking
-        // nextDrawable, an event wait, or a call to AppKit never holds this lock.
-        os_unfair_lock_lock(&fg_present_lock);
-        BOOL live = fg_present_live_locked(job);
-        if (live) {
-            double present_at = at_time;
-            if (present_at > 0) {
-                if (fg_present_last_at > 0 && present_at < fg_present_last_at + 0.002)
-                    present_at = fg_present_last_at + 0.002;
-                fg_present_last_at = present_at;
-            } else {
-                fg_present_last_at = 0.0;
-            }
-            fg_present_copies++;
-            // Metal 4 doesn't retain encoded resources. Keep the slot, both residency
-            // sets and the per-copy encoding objects alive through GPU feedback.
-            dispatch_group_enter(job->users);
-            [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
-                (void)allocator;
-                (void)cb;
-                (void)table;
-                (void)layer_set;
-                (void)drawable;
-                if (done.error) {
-                    fg_present_fail_job(job, done.error.localizedDescription ?: @"copy failed", YES);
-                    note_present_error(done.error);
-                }
-                os_unfair_lock_lock(&fg_present_lock);
-                fg_present_copies--;
-                os_unfair_lock_unlock(&fg_present_lock);
-                dispatch_group_leave(job->users);
-            }];
-            if (on_shown) {
-                void (^cb_shown)(double) = [on_shown copy];
-                [drawable addPresentedHandler:^(id<MTLDrawable> d) { cb_shown(d.presentedTime); }];
-            }
-            const u64 al_frame = job->frame;
-            [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, !is_made, d.presentedTime); }];
-            if (job->trace) pace_display(drawable, job->frame, is_made);
-            fg_present_commit_at(queue, cb, options, drawable, hold, present_at);
-        }
-        os_unfair_lock_unlock(&fg_present_lock);
-        return live;
+        return fg_present_copy_mtl4(job, image, drawable, hold, at_time, on_shown, nil);
     }
+}
+
+static BOOL fg_present_copy_mtl4(HaytFGPresent *job, unsigned image, id<CAMetalDrawable> drawable, double hold,
+                                 double at_time, void (^on_shown)(double), void (^on_done)(void))
+{
+    BOOL is_made = (image != FG_PRESENT_REAL);
+    id<MTLTexture> picture = job->picture[image], dst = drawable.texture;
+    if (!dst || dst.width != picture.width || dst.height != picture.height || dst.pixelFormat != picture.pixelFormat) {
+        fg_present_fail_job(job, drawable ? @"drawable geometry changed" : @"could not acquire a drawable", NO);
+        return NO;
+    }
+    id<MTL4CommandQueue> queue = fg_present_copy_queue;
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+    id<MTLResidencySet> layer_set = job->surface.residencySet;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    if (!allocator || !cb || !layer_set || !options) {
+        fg_present_fail_job(job, @"could not allocate the drawable copy", YES);
+        return NO;
+    }
+    [cb beginCommandBufferWithAllocator:allocator];
+    [cb useResidencySet:job->residency];
+    [cb useResidencySet:layer_set];
+    id<MTL4ArgumentTable> table = fg_present_encode_copy(cb, job->copy, picture, dst);
+    [cb endCommandBuffer];
+    if (!table) {
+        fg_present_fail_job(job, @"could not encode the drawable copy", YES);
+        return NO;
+    }
+
+    // Invalidation and final submission are serialized. A potentially blocking
+    // nextDrawable, an event wait, or a call to AppKit never holds this lock.
+    os_unfair_lock_lock(&fg_present_lock);
+    BOOL live = fg_present_live_locked(job);
+    if (live) {
+        double present_at = at_time;
+        if (present_at > 0) {
+            if (fg_present_last_at > 0 && present_at < fg_present_last_at + 0.002)
+                present_at = fg_present_last_at + 0.002;
+            fg_present_last_at = present_at;
+        } else {
+            fg_present_last_at = 0.0;
+        }
+        fg_present_copies++;
+        // Metal 4 doesn't retain encoded resources. Keep the slot, both residency
+        // sets and the per-copy encoding objects alive through GPU feedback.
+        dispatch_group_enter(job->users);
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
+            (void)allocator;
+            (void)cb;
+            (void)table;
+            (void)layer_set;
+            (void)drawable;
+            if (done.error) {
+                fg_present_fail_job(job, done.error.localizedDescription ?: @"copy failed", YES);
+                note_present_error(done.error);
+            }
+            os_unfair_lock_lock(&fg_present_lock);
+            fg_present_copies--;
+            os_unfair_lock_unlock(&fg_present_lock);
+            if (on_done) on_done();
+            dispatch_group_leave(job->users);
+        }];
+        if (on_shown) {
+            void (^cb_shown)(double) = [on_shown copy];
+            [drawable addPresentedHandler:^(id<MTLDrawable> d) { cb_shown(d.presentedTime); }];
+        }
+        const u64 al_frame = job->frame;
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, !is_made, d.presentedTime); }];
+        if (job->trace) pace_display(drawable, job->frame, is_made);
+        fg_present_commit_at(queue, cb, options, drawable, hold, present_at);
+    }
+    os_unfair_lock_unlock(&fg_present_lock);
+    return live;
 }
 
 static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold) API_AVAILABLE(macos(26.0))
@@ -618,10 +668,15 @@ static double fg_present_after_due(void)
 static void fg_present_pair(HaytFGPresent *job, BOOL made, double hold)
 {
     // This runs only after the producer has submitted the rendered picture.
+    void (^at)(double, BOOL) = job->shown_at;
+    job->shown_at = nil;
+    void (^made_at)(double) = nil, (^real_at)(double) = nil;
+    if (at) made_at = ^(double time) { at(time, NO); };
     BOOL shown_made = made && fg_present_wait(job, FG_PRESENT_MADE)
-                           && fg_present_show_at(job, FG_PRESENT_MADE, 0, fg_present_after_due(), 0.0, nil, NULL);
+                           && fg_present_show_at(job, FG_PRESENT_MADE, 0, fg_present_after_due(), 0.0, made_at, NULL);
+    if (at && shown_made) real_at = ^(double time) { at(time, YES); };
     if (fg_present_wait(job, FG_PRESENT_REAL))
-        fg_present_show_at(job, FG_PRESENT_REAL, shown_made ? hold : 0, shown_made ? 0 : fg_present_after_due(), 0.0, nil, NULL);
+        fg_present_show_at(job, FG_PRESENT_REAL, shown_made ? hold : 0, shown_made ? 0 : fg_present_after_due(), 0.0, real_at, NULL);
     fg_present_clock = (FGThirdsClock){0};
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
@@ -743,8 +798,10 @@ static void fg_present_row(HaytFGPresent *job, int made_count, const double *mad
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
 
+static void da_given_up(HaytFGPresent *job);
 static void fg_present_producer_done(HaytFGPresent *job)
 {
+    if (job->ahead && !job->handed) da_given_up(job);
     // The producer, worker, and GPU users overlap. Keeping the group nonempty
     // until submission ends prevents retirement between registering GPU users.
     dispatch_group_notify(job->users, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
@@ -755,3 +812,5 @@ static void fg_present_producer_done(HaytFGPresent *job)
     });
     dispatch_group_leave(job->users);
 }
+
+#include "drawable-ahead-show.h"

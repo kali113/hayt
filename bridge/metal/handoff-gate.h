@@ -60,7 +60,8 @@ static void hg_do(const struct hg_step *s) API_AVAILABLE(macos(26.0))
             const id<MTLDrawable> picture = s->what;
             [(id<MTL4CommandQueue>)s->queue signalDrawable:picture];
             if (s->tell_event) [(id<MTL4CommandQueue>)s->queue signalEvent:s->tell_event value:s->tell_value];
-            if (s->time > 0) [picture presentAtTime:(CFTimeInterval)s->time];
+            if (s->options) ((void (^)(void))s->options)();   // hg_show_by: this presents it
+            else if (s->time > 0) [picture presentAtTime:(CFTimeInterval)s->time];
             else if (s->number > 0) [picture presentAfterMinimumDuration:(CFTimeInterval)s->number];
             else [picture present];
             break;
@@ -186,6 +187,11 @@ static void hg_picture(id queue, id<MTLDrawable> picture) API_AVAILABLE(macos(26
 static void hg_show(id queue, id<MTLDrawable> picture, double least_s, double at_time, id<MTLSharedEvent> tell, u64 tell_value) API_AVAILABLE(macos(26.0))
 {
     if (@available(macOS 26.0, *)) hg_give(hg_row_of(queue), (struct hg_step){ .kind = HG_SHOW, .queue = queue, .what = picture, .number = least_s > 0 ? least_s : 0, .time = at_time, .tell_event = tell, .tell_value = tell_value });
+}
+// The same, but `present` presents the picture, now or later.
+static void hg_show_by(id queue, id<MTLDrawable> picture, void (^present)(void), id<MTLSharedEvent> tell, u64 tell_value) API_AVAILABLE(macos(26.0))
+{
+    if (@available(macOS 26.0, *)) hg_give(hg_row_of(queue), (struct hg_step){ .kind = HG_SHOW, .queue = queue, .what = picture, .options = [present copy], .tell_event = tell, .tell_value = tell_value });
 }
 static void hg_rs_wait(id<MTLSharedEvent> event, u64 value) API_AVAILABLE(macos(26.0))
 {

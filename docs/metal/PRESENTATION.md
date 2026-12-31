@@ -25,6 +25,18 @@ A covered or minimized window suspends new drawable requests. A visibility notif
 
 ## Selection and cost
 
-The presenter activates automatically with Metal 4 frame generation on a stable, display-synced fixed-refresh layer with a known window, drawable timeouts and a supported SDR or packed HDR format. Metal 3, variable refresh, transaction-based presentation, frame replay, frame-level diagnostics, and the existing spacing or deferred-submit modes retain the inline path. The presenter leaves layer opacity and display routing to the host.
+The presenter activates automatically with Metal 4 frame generation on a stable, display-synced fixed-refresh layer with a known window, drawable timeouts and a supported SDR or packed HDR format. Metal 3, variable refresh, transaction-based presentation, frame replay, frame-level diagnostics, and the deferred-submit mode retain the inline path. Spaced pairs (`HAYT_METALFX_FG_SPACING`) use the presenter on variable-refresh displays too, unless `HAYT_METAL_DRAWABLE_AHEAD=0`. The presenter leaves layer opacity and display routing to the host.
 
 Budget four full-size color textures plus allocation overhead and one full-surface render pass per presented picture. Queued pictures can add latency. The two slots bound memory and outstanding work.
+
+## Without frame generation
+
+`HAYT_METAL_DRAWABLE_AHEAD` (on unless `0`) keeps `nextDrawable` off the presenting thread with frame generation off. `drawable-ahead.h` has the rules, `drawable-ahead-show.h` the work.
+
+- One thread only fetches. It asks for the next drawable as soon as the last one is taken.
+- A drawable that is there is drawn into directly: no private picture and no copy.
+- If there is none, the frame goes into a slot's picture (one color texture, made on first need, given back after 600 direct frames). A second thread copies it once the GPU is done with it and a drawable has come. The slots, the copy and the epochs are those of the pairs.
+- Frames are presented in order. A direct frame's `present` waits while an older copy is on the GPU.
+- Nothing queues up. There is one such picture frame at a time, none while a finished frame still waits for the display, and a newer finished frame drops an older one that has no drawable. Without this rule a title at about the display's rate got one refresh of extra delay in the synthetic test. A title ahead of the display therefore waits for a drawable, as it did in `nextDrawable`.
+
+`tools/tests/drawable-ahead.sh` compares it with the former path on a made-up display. Real delay and pacing are not measured yet.

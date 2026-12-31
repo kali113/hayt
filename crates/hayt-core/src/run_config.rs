@@ -1057,6 +1057,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_PROJECT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FAST_GATE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_FWD_PROGRESS", category: SettingCategory::EngineBaseline, default_value: "2", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_DRAWABLE_AHEAD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_CONTENTION_RELIEF", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SHARED_PSO", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_MTL4_FLEX_PSO", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },

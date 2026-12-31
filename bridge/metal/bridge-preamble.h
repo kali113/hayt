@@ -389,7 +389,7 @@ static void spacing_note_active(int vrr_high_hz)
 
 // Handlers may arrive out of order. Each pair owns its timestamps and
 // neither handler retains a drawable. Only the second callback updates state.
-static double spacing_pair(id<MTLDrawable> generated, id<MTLDrawable> real, u64 frame, double dt, BOOL reset)
+static double spacing_open(u64 frame, double dt, BOOL reset, void (^*shown)(double time, BOOL is_real))
 {
     double target = fmin(0.030, fmax(0.004, dt * 0.5));
     os_unfair_lock_lock(&spacing_lock);
@@ -397,12 +397,18 @@ static double spacing_pair(id<MTLDrawable> generated, id<MTLDrawable> real, u64 
     u64 epoch = spacing.epoch;
     os_unfair_lock_unlock(&spacing_lock);
     __block double first = 0, second = 0;
-    void (^sample)(double, BOOL) = ^(double time, BOOL is_real) {
+    *shown = [^(double time, BOOL is_real) {
         os_unfair_lock_lock(&spacing_lock);
         if (is_real) second = time; else first = time;
         if (first && second) spacing_sample(&spacing, epoch, frame, target, first, second);
         os_unfair_lock_unlock(&spacing_lock);
-    };
+    } copy];
+    return delay;
+}
+static double spacing_pair(id<MTLDrawable> generated, id<MTLDrawable> real, u64 frame, double dt, BOOL reset)
+{
+    void (^sample)(double, BOOL) = nil;
+    double delay = spacing_open(frame, dt, reset, &sample);
     [generated addPresentedHandler:^(id<MTLDrawable> d) { sample(d.presentedTime, NO); }];
     [real addPresentedHandler:^(id<MTLDrawable> d) { sample(d.presentedTime, YES); }];
     return delay;
@@ -556,6 +562,7 @@ static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
 @class HaytFGPresent;
 static BOOL mtl4_fg_present_available(void);
+static BOOL mtl4_drawable_ahead_available(void);
 static BOOL mtl4_fg_thirds_now(void);
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
