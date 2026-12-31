@@ -181,16 +181,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_thread_that_spins_on_sleep_0_rests() {
+        assert_eq!(in_a_row(None, 9), 0);
+        assert_eq!(in_a_row(Some(Duration::from_micros(2)), 9), 10);
+        assert_eq!(in_a_row(Some(Duration::from_micros(2)), u32::MAX), u32::MAX);
+        assert_eq!(in_a_row(Some(Duration::from_millis(5)), 9), 0);
+        // A thread of its own, so that nothing was called there before. A busy machine can break the row, so only
+        // the calls that must not rest are held to it.
+        std::thread::spawn(|| {
+            assert!((0..FREE).all(|_| !spin()), "the first calls return at once");
+            let started = Instant::now();
+            let rested = (0..200).filter(|_| spin()).count() as u32;
+            assert!(started.elapsed() >= REST * rested);
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(!spin(), "the row is over");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn only_asked_for_sleeps_change() {
         for ms in [0, 1, 2, 10, u32::MAX] {
             assert_eq!(action(Mode::Off, true, ms), Action::Host);
-            assert_eq!(action(Mode::Audio, false, ms), Action::Host);
+            assert_eq!(action(Mode::Off, false, ms), Action::Host);
+            assert_eq!(action(Mode::Audio, false, ms), if ms == 0 { Action::Spin } else { Action::Host });
         }
         assert_eq!(action(Mode::Audio, true, 0), Action::Return);
         assert_eq!(action(Mode::Audio, true, 2), Action::Wait);
         assert_eq!(action(Mode::All, false, 2), Action::Wait);
-        // Other threads spin on Sleep(0): it stays the host's yield.
-        assert_eq!(action(Mode::All, false, 0), Action::Host);
+        // Other threads spin on Sleep(0).
+        assert_eq!(action(Mode::All, false, 0), Action::Spin);
         assert_eq!(action(Mode::All, true, 0), Action::Return);
         assert_eq!(action(Mode::All, true, u32::MAX), Action::Host);
         assert_eq!(action(Mode::All, false, u32::MAX), Action::Host);
