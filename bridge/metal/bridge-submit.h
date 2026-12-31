@@ -1222,12 +1222,13 @@ static NTSTATUS submit(void *p)
                                 compute_dirty = 1;
                                 if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
                                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
-                                    id<MTLBuffer> result = fg_motion_risk(compute, snap_m, sa.mv_sx, sa.mv_sy);
+                                    // Redstone's copy of the motion is in pixels already.
+                                    id<MTLBuffer> result = fg_motion_risk(compute, snap_m, use_rs_snap ? 1.0f : sa.mv_sx,
+                                                                        use_rs_snap ? 1.0f : sa.mv_sy);
                                     RESET_COMPUTE_CACHE();
                                     if (result) {
                                         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                            fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
-                                                             *(const uint32_t *)result.contents != 0);
+                                            fg_motion_word(done.status == MTLCommandBufferStatusCompleted, *(const uint32_t *)result.contents);
                                         }];
                                     } else fg_motion_result(YES);
                                 }
@@ -1508,8 +1509,7 @@ static NTSTATUS submit(void *p)
                                     id<MTLBuffer> result = fg_motion_risk(compute, snap_m, sa.mv_sx, sa.mv_sy);
                                     if (result) {
                                         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                            fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
-                                                             *(const uint32_t *)result.contents != 0);
+                                            fg_motion_word(done.status == MTLCommandBufferStatusCompleted, *(const uint32_t *)result.contents);
                                         }];
                                     } else {
                                         fg_motion_result(YES);

@@ -29,6 +29,13 @@ Adapted code
   ones (`HAYT_METALFX_FG_FACTOR=3`), adapted from Juanes3333's WinMac
   contribution (https://github.com/sahib453/WinMac/pull/837,
   GPL-3.0-or-later), changed for Hayt's settle step and deferred presenter.
+- bridge/metal/fg-fast-gate.h and `wmMotionRisk` in
+  tools/metal/fg-projection/projected.h: no generated frame while the picture
+  moves too fast, with the limits of 128 and 96 pixels and the three calm
+  frames, adapted from xnative by the xnative authors
+  (https://github.com/everycardcollected/xnative, GPL-3.0-or-later), changed
+  for Hayt: half of the picture instead of a twentieth, limits by the
+  picture's width, sampled in the motion check already there.
 - apps/hayt/src/camera_turn.rs: keeping full camera turn in motion vectors
   during fast camera pans, adapted from kali113's `ab/camera-turn` branch
   and WinMac PR #752 (GPL-3.0-or-later), adding the `HAYT_CAMERA_TURN`

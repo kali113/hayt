@@ -2173,7 +2173,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                                             if (!cb_post_done) cb_post_done = [NSMutableArray new];
                                             [cb_post_done addObject:[^(int ok_done) {
-                                                fg_motion_result(!ok_done || *(const uint32_t *)rbuf.contents != 0);
+                                                fg_motion_word(ok_done != 0, *(const uint32_t *)rbuf.contents);
                                             } copy]];
                                         } else {
                                             fg_motion_result(YES);
@@ -4392,7 +4392,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                             [cb_retain addObject:rbuf];
                                             if (!unres_list) unres_list = [NSMutableArray new];
                                             [unres_list addObject:rbuf];
-                                            float rscale[2] = { sa.mv_sx, sa.mv_sy };
+                                            // Redstone's copy of the motion is in pixels already.
+                                            float rscale[2] = { use_rs_snap ? 1.0f : sa.mv_sx, use_rs_snap ? 1.0f : sa.mv_sy };
                                             [ce4 setComputePipelineState:fg_risk_pso];
                                             M4_RESET_C();
                                             [at_c setTexture:snap_m.gpuResourceID atIndex:0];
@@ -4402,7 +4403,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                                             if (!cb_post_done) cb_post_done = [NSMutableArray new];
                                             [cb_post_done addObject:[^(int ok_done) {
-                                                fg_motion_result(!ok_done || *(const uint32_t *)rbuf.contents != 0);
+                                                fg_motion_word(ok_done != 0, *(const uint32_t *)rbuf.contents);
                                             } copy]];
                                         } else {
                                             fg_motion_result(YES);

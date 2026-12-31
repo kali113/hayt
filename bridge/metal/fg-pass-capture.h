@@ -404,8 +404,7 @@ static int fg_pass_capture_m3(id<MTLTexture> color)
         id<MTLBuffer> result = fg_motion_risk(ce, snap_m, sa.mv_sx, sa.mv_sy);
         if (result) {
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
-                                 *(const uint32_t *)result.contents != 0);
+                fg_motion_word(done.status == MTLCommandBufferStatusCompleted, *(const uint32_t *)result.contents);
             }];
         } else {
             fg_motion_result(YES);
