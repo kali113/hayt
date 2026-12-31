@@ -1155,6 +1155,28 @@ class BenchReportTests(unittest.TestCase):
             with self.assertRaises(report_bench.ReportError):
                 report_bench.generate_report(rs_log, require_fg_off=True)
 
+            for fg_tok, expected_variant in (
+                ("redstone/ane-worker", "ANE Worker"),
+                ("redstone/3x/ane-worker", "3x, ANE Worker"),
+            ):
+                var_log = Path(td) / f"fg_{fg_tok.replace('/', '_')}.log"
+                var_log.write_text(
+                    "\n".join(
+                        [
+                            f"2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg={fg_tok} out=1920x1080 up=fsr4/balanced rays=1 hdr=0 | host=apple10/16g/macos27/arm64-mast",
+                            _synthetic_summary(5, 22.0, 45.4, 40.0),
+                            _synthetic_summary(10, 24.0, 41.6, 38.0),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                var_res = report_bench.generate_report(var_log, chip_override="Apple M5", ram_gb_override=16)
+                self.assertEqual(var_res["frame_gen_mode"], "redstone")
+                self.assertIn(f"AMD Redstone FG ON ({expected_variant};", var_res["markdown"])
+                with self.assertRaises(report_bench.ReportError):
+                    report_bench.generate_report(var_log, require_fg_off=True)
+
             ok_log = Path(td) / "ok.log"
             ok_log.write_text(
                 "\n".join(

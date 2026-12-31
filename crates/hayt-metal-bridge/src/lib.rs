@@ -17,7 +17,10 @@ pub mod overlay;
 pub mod pipeline_trace;
 
 #[cfg(windows)]
-pub use bridge::{pin_memory_range, promote_current_thread_precedence, promote_current_thread_qos};
+pub use bridge::{
+    pin_memory_range, promote_current_thread_precedence, promote_current_thread_qos,
+    promote_current_thread_qos_rel,
+};
 #[cfg(windows)]
 pub use mouse::{MetalMouse, metal_poll_mouse};
 

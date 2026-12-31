@@ -347,9 +347,27 @@ struct BenchmarkReport: Equatable {
                   !raw.isEmpty else {
                 return .off
             }
-            if raw == "redstone" { return .redstone }
+            if raw == "redstone" || raw.hasPrefix("redstone/") { return .redstone }
             if raw == "0" || raw == "false" || raw == "off" || raw == "no" { return .off }
             return .metalfx
+        }
+
+        static func redstoneVariantLabel(from raw: String?) -> String? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  raw.hasPrefix("redstone/") else {
+                return nil
+            }
+            let parts = raw.split(separator: "/").dropFirst().compactMap { token -> String? in
+                switch token {
+                case "3x": return "3x"
+                case "4x": return "4x"
+                case "ane": return "ANE"
+                case "ane-force": return "ANE Force"
+                case "ane-worker": return "ANE Worker"
+                default: return nil
+                }
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: ", ")
         }
     }
 
@@ -379,6 +397,37 @@ struct BenchmarkReport: Equatable {
         }
     }
 
+    struct MeshPullSummary: Equatable {
+        var mode: String?
+        var ringCapacityMiB: Int?
+        var peakRingMiB: Double?
+        var totalDraws: Int
+        var totalGroups: Int
+        var totalDropped: Int
+        var windows: Int
+        var leanReads: Bool? = nil
+        var clip: Bool? = nil
+        var linked: Bool? = nil
+        var oneEnc: Bool? = nil
+
+        var modeLabel: String { mode ?? "on" }
+
+        var stepTag: String {
+            if mode == "depth" { return "depth" }
+            if clip == false && linked == false { return "safe-full" }
+            if ringCapacityMiB == 256 { return "full-256m" }
+            if mode == "all" { return "full" }
+            return modeLabel
+        }
+
+        var compactBadge: String {
+            if let peak = peakRingMiB, let cap = ringCapacityMiB {
+                return String(format: "Mesh-Pull (%@): peak %.1f/%d MiB · dropped=%d", stepTag, peak, cap, totalDropped)
+            }
+            return "Mesh-Pull (\(stepTag)): dropped=\(totalDropped)"
+        }
+    }
+
     var hardware: BenchmarkHardware
     var build: BuildMeta
     var telemetry: TelemetrySnapshot
@@ -386,6 +435,31 @@ struct BenchmarkReport: Equatable {
     var benchmarkModeLaunch: Bool
     var frameGenMode: FrameGenMode
     var rectVertex: RectVertexSummary? = nil
+    var meshPull: MeshPullSummary? = nil
+    var noBoundsComputeActive: Bool = false
+    var noFenceShaders: Int? = nil
+    var rtLaneMode: String? = nil
+    var launchedExperiments: [String] = []
+
+    var activeExperimentTags: [String] {
+        var tags: [String] = []
+        func appendUnique(_ tag: String) {
+            if !tags.contains(tag) { tags.append(tag) }
+        }
+        if let mp = meshPull { appendUnique("mesh-pull \(mp.stepTag)") }
+        if rectVertex != nil { appendUnique("rect-vertex") }
+        if noBoundsComputeActive { appendUnique("bounds-gfx") }
+        if noFenceShaders != nil { appendUnique("nofence") }
+        if let rt = rtLaneMode { appendUnique(rt == "2" ? "rt-lane-wide" : "rt-lane") }
+        for tag in launchedExperiments {
+            if tag.hasPrefix("mesh-pull ") && meshPull != nil { continue }
+            if tag == "rt-lane" && rtLaneMode != nil { continue }
+            appendUnique(tag)
+        }
+        return tags
+    }
+
+    var hasActiveExperiments: Bool { !activeExperimentTags.isEmpty }
 
     static func submissionKey(build: BuildMeta, profile: String) -> String {
         let ver = (build.gitShortSHA?.isEmpty == false) ? build.gitShortSHA! : build.appVersion
@@ -438,6 +512,18 @@ struct BenchmarkReport: Equatable {
     private static let rectVertexPipelineRegex = try! NSRegularExpression(
         pattern: #"HAYT_METAL_RECT_VERTEX:\s*a vertex program for its rectangles.*?why=(?:"([^"]+)"|([^\s]+))"#
     )
+    private static let meshPullEnabledRegex = try! NSRegularExpression(
+        pattern: #"HAYT_METAL_MESH_PULL enabled"#
+    )
+    private static let meshPullRingRegex = try! NSRegularExpression(
+        pattern: #"hayt_metal:\s*HAYT_METAL_MESH_PULL\s+ring=(\d+)\s+MiB(?:.*one_enc=(\d+))?"#
+    )
+    private static let meshPullWindowRegex = try! NSRegularExpression(
+        pattern: #"hayt_metal:\s*mesh-pull\s*\(5\s*s\):\s*draws=(\d+)\s+groups=(\d+)\s+peak=([0-9.]+)/(\d+)\s+MiB\s+dropped=(\d+)"#
+    )
+    private static let rtLaneModeRegex = try! NSRegularExpression(
+        pattern: #"HAYT_MTL4_RT_LANE=(\d+)"#
+    )
     private static let manifestRegex = try! NSRegularExpression(pattern: #"hayt-run:\s+.+$"#)
     private static let macUserPathRegex = try! NSRegularExpression(pattern: #"/Users/[^\s,;:'"()\[\]]+"#)
     private static let winUserPathRegex = try! NSRegularExpression(
@@ -454,6 +540,7 @@ struct BenchmarkReport: Equatable {
     )
 
     static let defaultSubmitBaseURL = "https://github.com/metalwatch-vi/metalwatch-vi.github.io/issues/new"
+    static let haytIssueBaseURL = "https://github.com/dartersfloss/hayt/issues/new"
     static let trackerHomeURL = URL(string: "https://metalwatch-vi.github.io/")!
 
     private struct FrameSummaryRow {
@@ -595,7 +682,8 @@ struct BenchmarkReport: Equatable {
         telemetry: TelemetrySnapshot,
         hardware: BenchmarkHardware,
         build: BuildMeta,
-        benchmarkModeLaunch: Bool
+        benchmarkModeLaunch: Bool,
+        launchedExperiments: [String] = []
     ) -> BenchmarkReportParseResult {
         var manifest: Manifest?
         var metalCompiler: String?
@@ -607,6 +695,31 @@ struct BenchmarkReport: Equatable {
         var rectVertexMade = 0
         var rectVertexSkipped = 0
         var rectVertexErrors = 0
+        var pullSeen = false
+        var pullMode: String?
+        var pullRingMiB: Int?
+        var pullPeakMiB: Double?
+        var pullDraws = 0
+        var pullGroups = 0
+        var pullDropped = 0
+        var pullWindows = 0
+        var pullLeanReads: Bool?
+        var pullClip: Bool?
+        var pullLinked: Bool?
+        var pullOneEnc: Bool?
+        var noBoundsComputeActive = false
+        var noFenceSeen = false
+        var noFenceShaderCount = 0
+        var rtLaneMode: String?
+
+        func parseBoolFlag(_ raw: String?) -> Bool? {
+            guard let v = raw?.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased() else {
+                return nil
+            }
+            if v == "true" || v == "1" { return true }
+            if v == "false" || v == "0" { return false }
+            return nil
+        }
 
         let cleaned = stripANSI(logText)
         for rawLine in cleaned.split(whereSeparator: \.isNewline) {
@@ -617,7 +730,36 @@ struct BenchmarkReport: Equatable {
             let isSummary = line.contains("metal frame summary")
             let isCPU = line.contains("metal cpu breakdown")
             let isRectVertex = line.contains("HAYT_METAL_RECT_VERTEX")
-            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex) {
+            let isPull = line.contains("HAYT_METAL_MESH_PULL") || line.contains("mesh-pull (5 s):")
+            let isBoundsGfx = line.contains("HAYT_METAL_BOUNDS: Direct-AIR bounds checks kept on graphics stages")
+            let isNoFence = line.contains("HAYT_NOFENCE:")
+            let isRtLane = line.contains("HAYT_MTL4_RT_LANE")
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull || isBoundsGfx || isNoFence || isRtLane) {
+                continue
+            }
+
+            if isBoundsGfx {
+                noBoundsComputeActive = true
+            }
+            if isNoFence {
+                if line.contains("compute pre-write heap UAV texture loads") {
+                    noFenceSeen = true
+                } else if line.contains("own_reads pass enabled for compute shader") {
+                    noFenceSeen = true
+                    noFenceShaderCount += 1
+                }
+            }
+            if isRtLane {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = rtLaneModeRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let mr = Range(m.range(at: 1), in: line) {
+                    rtLaneMode = String(line[mr])
+                } else if line.contains("ray tracing structures are marked to build beside") && rtLaneMode == nil {
+                    rtLaneMode = "1"
+                }
+            }
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull) {
                 continue
             }
 
@@ -636,6 +778,46 @@ struct BenchmarkReport: Equatable {
                             rectVertexErrors += 1
                         }
                     }
+                }
+                if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isPull) { continue }
+            }
+
+            if isPull {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if meshPullEnabledRegex.firstMatch(in: line, range: range) != nil {
+                    pullSeen = true
+                    let pkv = parseKeyValues(line)
+                    if let rawMode = pkv["mode"] {
+                        let cleanedMode = rawMode.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                        if !cleanedMode.isEmpty { pullMode = cleanedMode }
+                    }
+                    if let b = parseBoolFlag(pkv["lean_reads"]) { pullLeanReads = b }
+                    if let b = parseBoolFlag(pkv["clip"]) { pullClip = b }
+                    if let b = parseBoolFlag(pkv["linked"]) { pullLinked = b }
+                } else if let m = meshPullRingRegex.firstMatch(in: line, range: range),
+                          m.numberOfRanges >= 2,
+                          let cr = Range(m.range(at: 1), in: line) {
+                    pullSeen = true
+                    pullRingMiB = Int(line[cr])
+                    if m.numberOfRanges >= 3, let oe = Range(m.range(at: 2), in: line) {
+                        pullOneEnc = parseBoolFlag(String(line[oe]))
+                    }
+                } else if let m = meshPullWindowRegex.firstMatch(in: line, range: range),
+                          m.numberOfRanges >= 6,
+                          let dr = Range(m.range(at: 1), in: line),
+                          let gr = Range(m.range(at: 2), in: line),
+                          let pr = Range(m.range(at: 3), in: line),
+                          let cr = Range(m.range(at: 4), in: line),
+                          let opr = Range(m.range(at: 5), in: line) {
+                    pullSeen = true
+                    pullWindows += 1
+                    pullDraws += Int(line[dr]) ?? 0
+                    pullGroups += Int(line[gr]) ?? 0
+                    if let peak = Double(line[pr]) {
+                        pullPeakMiB = max(pullPeakMiB ?? 0, peak)
+                    }
+                    pullRingMiB = Int(line[cr]) ?? pullRingMiB
+                    pullDropped += Int(line[opr]) ?? 0
                 }
                 if !(isManifest || isMetalCache || isIR || isSummary || isCPU) { continue }
             }
@@ -770,6 +952,21 @@ struct BenchmarkReport: Equatable {
         let rectVertexSummary: RectVertexSummary? = rectVertexSeen
             ? RectVertexSummary(made: rectVertexMade, skipped: rectVertexSkipped, errors: rectVertexErrors)
             : nil
+        let meshPullSummary: MeshPullSummary? = pullSeen
+            ? MeshPullSummary(
+                mode: pullMode,
+                ringCapacityMiB: pullRingMiB,
+                peakRingMiB: pullPeakMiB,
+                totalDraws: pullDraws,
+                totalGroups: pullGroups,
+                totalDropped: pullDropped,
+                windows: pullWindows,
+                leanReads: pullLeanReads,
+                clip: pullClip,
+                linked: pullLinked,
+                oneEnc: pullOneEnc
+            )
+            : nil
 
         let report = BenchmarkReport(
             hardware: hardware,
@@ -779,6 +976,11 @@ struct BenchmarkReport: Equatable {
             benchmarkModeLaunch: benchmarkModeLaunch,
             frameGenMode: fgMode,
             rectVertex: rectVertexSummary,
+            meshPull: meshPullSummary,
+            noBoundsComputeActive: noBoundsComputeActive,
+            noFenceShaders: noFenceSeen ? noFenceShaderCount : nil,
+            rtLaneMode: rtLaneMode,
+            launchedExperiments: launchedExperiments,
             totalGameplayWindows: gameplay.count,
             trimmedWarmupWindows: trimCount,
             measuredWindows: measured.count,
@@ -892,6 +1094,14 @@ struct BenchmarkReport: Equatable {
             : "Stock release / unmodified main"
     }
 
+    var frameGenDescription: String {
+        if frameGenMode == .redstone,
+           let variant = FrameGenMode.redstoneVariantLabel(from: manifest?.fg) {
+            return "AMD Redstone FG ON (\(variant); rendered-only native FPS reported; includes FG GPU cost)"
+        }
+        return frameGenMode.description
+    }
+
     var markdown: String {
         let cacheState = warmCache ? "WARM" : "COLD"
         let heading = frameGenMode.isEnabled
@@ -913,10 +1123,40 @@ struct BenchmarkReport: Equatable {
         if !visualsLine.isEmpty {
             lines.append("- **Visuals:** \(visualsLine)")
         }
-        lines.append("- **Frame Generation:** \(frameGenMode.description)")
+        lines.append("- **Frame Generation:** \(frameGenDescription)")
         lines.append("- **Cache Status:** \(cacheState)" + (metalShardsRead.map { " (\($0) Metal shards read\(metalCompiler.map { ", \($0)" } ?? ""))" } ?? ""))
         if let rv = rectVertex {
             lines.append("- **Rectangle Vertex Path:** active (made=\(rv.made), skipped=\(rv.skipped), errors=\(rv.errors))")
+        }
+        if let mp = meshPull {
+            var parts = ["mode=\(mp.modeLabel)", "step=\(mp.stepTag)"]
+            let moreTags = [(mp.clip == true ? "clip" : nil), (mp.linked == true ? "linked" : nil)].compactMap { $0 }
+            if !moreTags.isEmpty {
+                parts.append("more=\(moreTags.joined(separator: ","))")
+            } else if mp.clip == false && mp.linked == false {
+                parts.append("more=off")
+            }
+            if mp.leanReads == true {
+                parts.append("lean=reads")
+            }
+            if mp.oneEnc == true {
+                parts.append("one_enc=1")
+            }
+            if let peak = mp.peakRingMiB, let cap = mp.ringCapacityMiB {
+                parts.append(String(format: "peak %.1f / %d MiB", peak, cap))
+            }
+            if mp.windows > 0 {
+                parts.append("draws=\(mp.totalDraws)")
+                parts.append("dropped=\(mp.totalDropped)")
+            }
+            lines.append("- **Compute Mesh-Pull:** active (\(parts.joined(separator: ", ")))")
+        }
+        if !activeExperimentTags.isEmpty {
+            var details = activeExperimentTags
+            if let nf = noFenceShaders, nf > 0, let idx = details.firstIndex(of: "nofence") {
+                details[idx] = "nofence (\(nf) shaders)"
+            }
+            lines.append("- **Active Experiments:** \(details.joined(separator: ", "))")
         }
         lines.append("")
         lines.append("**Native Performance (\(measuredWindows) measured 5s windows, \(trimmedWarmupWindows) warmup trimmed of \(totalGameplayWindows) total):**")
@@ -946,6 +1186,95 @@ struct BenchmarkReport: Equatable {
             lines.append("```")
         }
         return Self.sanitize(lines.joined(separator: "\n"))
+    }
+
+    func experimentIssueURL(overrideBase: String? = nil) -> URL? {
+        let baseRaw: String
+        if let override = overrideBase?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            guard override.hasPrefix("https://") else { return nil }
+            baseRaw = override
+        } else {
+            baseRaw = Self.haytIssueBaseURL
+        }
+        guard var components = URLComponents(string: baseRaw), components.scheme == "https" else {
+            return nil
+        }
+
+        let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
+        let resTag = manifest?.output ?? "native"
+        let tags = activeExperimentTags.isEmpty ? ["baseline"] : activeExperimentTags
+        let title = String(
+            format: "[Experiment Test] %@ (%d GB) %@: %.2f med native FPS — %@",
+            chip,
+            hardware.ramGB,
+            resTag,
+            fpsMedian,
+            tags.joined(separator: ", ")
+        )
+        var labels = ["experiment", "benchmark"]
+        if meshPull != nil { labels.append("mesh-pull") }
+        let body = Self.sanitize([
+            "- **Visuals** (any glitches, missing geometry, black patches, flicker, or Z-fighting?):",
+            "- **Stability** (any crashes, hangs, or stutters?):",
+            "- **Baseline comparison** (optional — turn experiments off, play the same spot ~30s, and paste Copy Report here):",
+            "- **Notes:**",
+            "",
+            "---",
+            "",
+            markdown,
+        ].joined(separator: "\n"))
+        components.queryItems = [
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "labels", value: labels.joined(separator: ",")),
+            URLQueryItem(name: "body", value: body),
+        ]
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+
+    func meshPullIssueURL(overrideBase: String? = nil) -> URL? {
+        let baseRaw: String
+        if let override = overrideBase?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            guard override.hasPrefix("https://") else { return nil }
+            baseRaw = override
+        } else {
+            baseRaw = Self.haytIssueBaseURL
+        }
+        guard var components = URLComponents(string: baseRaw), components.scheme == "https" else {
+            return nil
+        }
+
+        let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
+        let resTag = manifest?.output ?? "native"
+        let modeTag = meshPull.map { "mesh-pull \($0.stepTag)" } ?? "baseline off"
+        let title = String(
+            format: "[M1/M2 Mesh-Pull Test] %@ / %d GB: %@ — %.2f med native FPS (%@)",
+            chip,
+            hardware.ramGB,
+            resTag,
+            fpsMedian,
+            modeTag
+        )
+        let body = Self.sanitize([
+            "- **Visuals** (any missing geometry, black patches, flicker, or Z-fighting?):",
+            "- **Baseline comparison** (optional — turn Mesh-Pull Off, play the same spot ~30s, and paste Copy Report here):",
+            "- **Notes:**",
+            "",
+            "---",
+            "",
+            markdown,
+        ].joined(separator: "\n"))
+        components.queryItems = [
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "labels", value: "mesh-pull,benchmark"),
+            URLQueryItem(name: "body", value: body),
+        ]
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
     }
 
     func submitURL(overrideBase: String? = ProcessInfo.processInfo.environment["HAYT_BENCHMARK_SUBMIT_URL"]) -> URL? {

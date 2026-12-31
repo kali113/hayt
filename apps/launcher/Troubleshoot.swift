@@ -272,6 +272,7 @@ struct TroubleshootPage: View {
     @ViewState private var selectedSnapURL: URL? = nil
     @ViewState private var copiedIssue = false
     @ViewState private var savedBanner: String? = nil
+    @ViewState private var showDiagnosisTechnicalDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -415,94 +416,146 @@ struct TroubleshootPage: View {
                     } else if let r = report {
                         // Findings & host health
                         Panel {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                let statusBadge: (label: String, tint: Color) = {
+                                    switch r.confidence {
+                                    case "clean": return ("Looks healthy", ibad)
+                                    case "pinpointed": return ("Likely cause found", coralAlert)
+                                    case "suspected": return ("Worth checking", spiceGlow)
+                                    default: return ("Needs testing", spiceGlow)
+                                    }
+                                }()
+                                let offersPreparePipelines = r.headline.localizedCaseInsensitiveContains("Prepare all pipelines")
+                                    || r.findings.contains { ["pipeline-compile-skips", "first-run-shader-caching", "cold-shader-cache"].contains($0.id) }
+                                let hasTechnicalMetrics = r.log_summary.has_log && r.log_summary.gameplay_windows > 0
+                                let hasTechnicalDetails = hasTechnicalMetrics || !r.non_default_overrides.isEmpty || !r.changed_since_last_good.isEmpty
+
                                 HStack(spacing: 8) {
                                     Text("2. Diagnosis")
                                         .font(.headline)
                                         .foregroundStyle(.white)
-                                    TelemetryChip(text: r.confidence.uppercased(), tint: r.confidence == "clean" ? ibad : spiceGlow)
-                                    TelemetryChip(text: "GPU errors: \(r.log_summary.gpu_errors_max)", tint: r.log_summary.gpu_errors_max == 0 ? ibad : coralAlert)
+                                    diagnosisTag(statusBadge.label, tint: statusBadge.tint)
+                                    if r.log_summary.gpu_errors_max > 0 {
+                                        diagnosisTag("GPU errors: \(r.log_summary.gpu_errors_max)", tint: coralAlert)
+                                    } else if r.log_summary.has_log {
+                                        diagnosisTag("No GPU errors", tint: ibad)
+                                    }
+                                    if r.log_summary.redstone_ane_active == true,
+                                       let fbs = r.log_summary.redstone_ane_fallbacks, fbs >= 2 {
+                                        diagnosisTag("ANE fallbacks: \(fbs)", tint: coralAlert)
+                                    }
                                     Spacer()
-                                }
-                                if r.log_summary.has_log && r.log_summary.gameplay_windows > 0 {
-                                    let stutters = r.log_summary.stutter_windows ?? 0
-                                    let skips = r.log_summary.pipeline_skips_total ?? 0
-                                    HStack(spacing: 8) {
-                                        if let worst = r.log_summary.worst_gameplay_frame_ms {
-                                            TelemetryChip(
-                                                text: "Worst gameplay frame: \(worst) ms",
-                                                tint: worst >= 150 ? coralAlert : (worst >= 80 ? spiceGlow : ibad)
-                                            )
-                                        }
-                                        TelemetryChip(
-                                            text: "Stutter windows: \(stutters)",
-                                            tint: stutters >= 3 ? coralAlert : (stutters > 0 ? spiceGlow : ibad)
-                                        )
-                                        TelemetryChip(
-                                            text: "Pipeline skips: \(skips)",
-                                            tint: skips >= 150 ? coralAlert : (skips > 0 ? spiceGlow : ibad)
-                                        )
-                                        if let hitches = r.log_summary.hitches_total, hitches > 0 {
-                                            TelemetryChip(
-                                                text: "Hitches: \(hitches)",
-                                                tint: hitches >= 3 ? coralAlert : spiceGlow
-                                            )
-                                        }
-                                        if r.log_summary.redstone_ane_active == true {
-                                            let fbs = r.log_summary.redstone_ane_fallbacks ?? 0
-                                            if fbs > 0 {
-                                                TelemetryChip(
-                                                    text: "ANE fallbacks: \(fbs)",
-                                                    tint: fbs >= 2 ? coralAlert : spiceGlow
-                                                )
-                                            } else {
-                                                TelemetryChip(text: "ANE: Active", tint: ibad)
-                                            }
-                                        } else if r.log_summary.redstone_ane_untested == true {
-                                            TelemetryChip(text: "ANE: Untested", tint: spiceGlow)
-                                        }
+                                    if !r.candidates.isEmpty {
+                                        Text("See fixes below ↓")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(spiceGlow)
                                     }
                                 }
+
                                 Text(r.headline)
                                     .font(.callout)
                                     .foregroundStyle(.white)
                                     .fixedSize(horizontal: false, vertical: true)
+
+                                if offersPreparePipelines && !s.settings.exe.isEmpty {
+                                    HStack(spacing: 10) {
+                                        Button(s.prewarmState.isWarming ? "Preparing pipelines…" : "Prepare all pipelines") {
+                                            s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(s.running || s.prewarmState.isWarming || s.settings.exe.isEmpty)
+                                        Text("Prebuilds extra scene shaders upfront so new areas stutter less.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+
                                 if !r.changed_since_last_good.isEmpty {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("Changed since your last clean session:")
+                                        Text("Engine defaults updated since your last clean session:")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(spiceGlow)
                                         ForEach(r.changed_since_last_good) { c in
-                                            Text("• \(c.key): \(c.previous_value) -> \(c.current_value) (\(c.title))")
-                                                .font(.caption.monospaced())
+                                            Text("• \(c.title)")
+                                                .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
                                 }
+
                                 ForEach(r.findings) { f in
+                                    let sevLabel: String = {
+                                        switch f.severity {
+                                        case "critical": return "Alert"
+                                        case "warning": return "Note"
+                                        default: return "Tip"
+                                        }
+                                    }()
+                                    let sevTint: Color = f.severity == "critical" ? coralAlert : (f.severity == "warning" ? spiceGlow : ibad)
                                     HStack(alignment: .top, spacing: 8) {
-                                        TelemetryChip(
-                                            text: f.severity.uppercased(),
-                                            tint: f.severity == "critical" ? coralAlert : (f.severity == "warning" ? spiceGlow : ibad)
-                                        )
+                                        diagnosisTag(sevLabel, tint: sevTint)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(f.title).font(.caption.weight(.semibold)).foregroundStyle(.white)
                                             Text(f.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                         }
                                     }
                                 }
-                                if !r.non_default_overrides.isEmpty {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("Non-default overrides active:")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                        ForEach(r.non_default_overrides) { o in
-                                            Text("• \(o.key)=\(o.value) (\(o.source))")
-                                                .font(.caption.monospaced())
-                                                .foregroundStyle(.secondary)
+
+                                if hasTechnicalDetails {
+                                    DisclosureGroup("Technical details", isExpanded: $showDiagnosisTechnicalDetails) {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            if hasTechnicalMetrics {
+                                                let stutters = r.log_summary.stutter_windows ?? 0
+                                                let skips = r.log_summary.pipeline_skips_total ?? 0
+                                                let hitches = r.log_summary.hitches_total ?? 0
+                                                let metricLine: String = {
+                                                    var parts: [String] = []
+                                                    if let worst = r.log_summary.worst_gameplay_frame_ms {
+                                                        parts.append("Worst frame: \(worst) ms")
+                                                    }
+                                                    parts.append("Stutter windows: \(stutters)")
+                                                    parts.append("Pipeline skips: \(skips)")
+                                                    if hitches > 0 { parts.append("Hitches: \(hitches)") }
+                                                    if r.log_summary.redstone_ane_active == true {
+                                                        let fbs = r.log_summary.redstone_ane_fallbacks ?? 0
+                                                        parts.append(fbs > 0 ? "ANE fallbacks: \(fbs)" : "ANE: Active")
+                                                    } else if r.log_summary.redstone_ane_untested == true {
+                                                        parts.append("ANE: Untested")
+                                                    }
+                                                    return parts.joined(separator: " · ")
+                                                }()
+                                                Text(metricLine)
+                                                    .font(.system(.caption, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .textSelection(.enabled)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            if !r.changed_since_last_good.isEmpty {
+                                                ForEach(r.changed_since_last_good) { c in
+                                                    Text("Default changed: \(c.key) \(c.previous_value) -> \(c.current_value)")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .foregroundStyle(.secondary)
+                                                        .textSelection(.enabled)
+                                                }
+                                            }
+                                            if !r.non_default_overrides.isEmpty {
+                                                Text("Custom overrides active:")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                                ForEach(r.non_default_overrides) { o in
+                                                    Text("• \(o.key)=\(o.value) (\(o.source))")
+                                                        .font(.system(.caption, design: .monospaced))
+                                                        .foregroundStyle(.secondary)
+                                                        .textSelection(.enabled)
+                                                }
+                                            }
                                         }
+                                        .padding(.top, 4)
                                     }
-                                    .padding(.top, 2)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -750,6 +803,16 @@ struct TroubleshootPage: View {
         } message: {
             Text("This will delete cached Metal pipelines and translated shaders. Your next launch will recompile shaders and take longer. Are you sure you want to do this?")
         }
+    }
+
+    private func diagnosisTag(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(tint.opacity(0.92))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+            .allowsHitTesting(false)
     }
 
     private func priorityBadge(for cand: TroubleshootCandidateDTO, index: Int) -> (label: String, tint: Color) {

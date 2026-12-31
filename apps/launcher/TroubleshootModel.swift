@@ -71,6 +71,7 @@ struct DiagnosisLogSummaryDTO: Decodable, Equatable {
     let redstone_ane_untested: Bool?
     let redstone_ane_fallbacks: Int?
     let redstone_ane_busy_total: Int?
+    let mesh_pull_dropped_total: Int?
     let snap_markers_count: Int
 }
 

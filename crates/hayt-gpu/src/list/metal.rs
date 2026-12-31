@@ -3270,8 +3270,15 @@ const RECORD_PROMOTE_THRESHOLD: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordQosMode {
     Off,
+    TieredQos,
     Precedence(i32),
     UserInteractive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecuteQosTarget {
+    QosRel(i32),
+    Precedence(i32),
 }
 
 fn parse_record_qos(raw: Option<&str>, _under_mast: bool) -> RecordQosMode {
@@ -3279,11 +3286,11 @@ fn parse_record_qos(raw: Option<&str>, _under_mast: bool) -> RecordQosMode {
         return RecordQosMode::Off;
     };
     match trimmed.as_str() {
-        "1" | "true" | "yes" | "on" | "mid" => RecordQosMode::Precedence(14),
+        "1" | "true" | "yes" | "on" | "mid" => RecordQosMode::TieredQos,
         "ui" | "interactive" => RecordQosMode::UserInteractive,
         "" | "0" | "false" | "no" | "off" => RecordQosMode::Off,
         other => match other.parse::<i32>() {
-            Ok(n) if (1..=30).contains(&n) => RecordQosMode::Precedence(n),
+            Ok(n) if (2..=30).contains(&n) => RecordQosMode::Precedence(n),
             _ => RecordQosMode::Off,
         },
     }
@@ -3299,12 +3306,15 @@ fn record_qos_mode() -> RecordQosMode {
         let under_mast = false;
         let mode = parse_record_qos(raw.as_deref(), under_mast);
         match mode {
+            RecordQosMode::TieredQos => tracing::info!(
+                "HAYT_METAL_RECORD_QOS: promoting hot threads with tiered USER_INTERACTIVE QoS (record rel=-6, execute rel=-3, submit rel=0; Mach 14/20/31 fallback)"
+            ),
             RecordQosMode::Precedence(target) => tracing::info!(
                 target,
-                "HAYT_METAL_RECORD_QOS: promoting active command-list recording threads to Mach precedence {target}"
+                "HAYT_METAL_RECORD_QOS: promoting active command-list recording threads to explicit Mach precedence {target}"
             ),
             RecordQosMode::UserInteractive => tracing::info!(
-                "HAYT_METAL_RECORD_QOS=ui: promoting active command-list recording threads to USER_INTERACTIVE QoS"
+                "HAYT_METAL_RECORD_QOS=ui: promoting active command-list recording threads to USER_INTERACTIVE QoS (rel=0)"
             ),
             RecordQosMode::Off => {}
         }
@@ -3312,19 +3322,20 @@ fn record_qos_mode() -> RecordQosMode {
     })
 }
 
-fn execute_precedence_for(mode: RecordQosMode) -> Option<i32> {
+fn execute_target_for(mode: RecordQosMode) -> Option<ExecuteQosTarget> {
     match mode {
-        RecordQosMode::Precedence(target) => Some((target + 6).min(24)),
+        RecordQosMode::TieredQos => Some(ExecuteQosTarget::QosRel(-3)),
+        RecordQosMode::Precedence(target) => Some(ExecuteQosTarget::Precedence((target + 6).min(24))),
         RecordQosMode::Off | RecordQosMode::UserInteractive => None,
     }
 }
 
-/// Target Mach precedence for `ExecuteCommandLists` caller threads when
-/// `HAYT_METAL_RECORD_QOS` uses tiered precedence mode: strictly above
-/// recording threads (`target`, default `14`) and strictly below Metal
-/// submit (`31`), capped at `24`.
-pub(crate) fn record_qos_execute_precedence() -> Option<i32> {
-    execute_precedence_for(record_qos_mode())
+/// Target promotion for `ExecuteCommandLists` caller threads when
+/// `HAYT_METAL_RECORD_QOS` uses tiered mode: strictly above recording threads
+/// (`USER_INTERACTIVE` rel `-6` / Mach `14`) and strictly below Metal submit
+/// (`USER_INTERACTIVE` rel `0` / Mach `31`).
+pub(crate) fn record_qos_execute_target() -> Option<ExecuteQosTarget> {
+    execute_target_for(record_qos_mode())
 }
 
 fn claim_record_qos_slot(counter: &std::sync::atomic::AtomicU32, max: u32) -> Option<u32> {
@@ -3360,6 +3371,30 @@ fn maybe_promote_recording_thread(draws: u64, dispatches: u64) {
     if let Some(slot) = claim_record_qos_slot(&PROMOTED_RECORD_THREADS, MAX_PROMOTED_RECORD_THREADS)
     {
         match mode {
+            RecordQosMode::TieredQos => {
+                let (ok, qos_err, qos_rc, rt_kr) =
+                    crate::metal::bridge::promote_current_thread_qos_rel(-6);
+                if ok {
+                    tracing::info!(
+                        slot,
+                        relative = -6,
+                        qos_rc,
+                        rt_kr,
+                        draws,
+                        dispatches,
+                        "metal: promoted command-list recording thread to USER_INTERACTIVE QoS (rel=-6)"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot,
+                        relative = -6,
+                        qos_err,
+                        qos_rc,
+                        rt_kr,
+                        "metal: failed to promote command-list recording thread QoS"
+                    );
+                }
+            }
             RecordQosMode::Precedence(target) => {
                 let (ok, qos_err, prev_importance, rt_kr) =
                     crate::metal::bridge::promote_current_thread_precedence(target);
@@ -7658,11 +7693,11 @@ mod tests {
         assert_eq!(parse_record_qos(Some(" off "), true), RecordQosMode::Off);
         assert_eq!(parse_record_qos(Some("false"), true), RecordQosMode::Off);
         assert_eq!(parse_record_qos(Some("no"), true), RecordQosMode::Off);
-        assert_eq!(parse_record_qos(Some("1"), false), RecordQosMode::Precedence(14));
-        assert_eq!(parse_record_qos(Some(" TRUE "), false), RecordQosMode::Precedence(14));
-        assert_eq!(parse_record_qos(Some("yes"), false), RecordQosMode::Precedence(14));
-        assert_eq!(parse_record_qos(Some("on"), false), RecordQosMode::Precedence(14));
-        assert_eq!(parse_record_qos(Some("mid"), true), RecordQosMode::Precedence(14));
+        assert_eq!(parse_record_qos(Some("1"), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some(" TRUE "), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("yes"), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("on"), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("mid"), true), RecordQosMode::TieredQos);
         assert_eq!(parse_record_qos(Some("18"), true), RecordQosMode::Precedence(18));
         assert_eq!(parse_record_qos(Some("30"), false), RecordQosMode::Precedence(30));
         assert_eq!(parse_record_qos(Some("31"), false), RecordQosMode::Off);
@@ -7677,10 +7712,11 @@ mod tests {
         assert_eq!(claim_record_qos_slot(&counter, 2), Some(1));
         assert_eq!(claim_record_qos_slot(&counter, 2), None);
         assert_eq!(counter.load(Ordering::Relaxed), 2);
-        assert_eq!(execute_precedence_for(RecordQosMode::Off), None);
-        assert_eq!(execute_precedence_for(RecordQosMode::Precedence(14)), Some(20));
-        assert_eq!(execute_precedence_for(RecordQosMode::Precedence(22)), Some(24));
-        assert_eq!(execute_precedence_for(RecordQosMode::UserInteractive), None);
+        assert_eq!(execute_target_for(RecordQosMode::Off), None);
+        assert_eq!(execute_target_for(RecordQosMode::TieredQos), Some(ExecuteQosTarget::QosRel(-3)));
+        assert_eq!(execute_target_for(RecordQosMode::Precedence(14)), Some(ExecuteQosTarget::Precedence(20)));
+        assert_eq!(execute_target_for(RecordQosMode::Precedence(22)), Some(ExecuteQosTarget::Precedence(24)));
+        assert_eq!(execute_target_for(RecordQosMode::UserInteractive), None);
     }
 
     #[test]

@@ -469,26 +469,69 @@ struct thread_qos_args {
     u64 rt_kr;
 };
 
+static int hayt_qos_rank(qos_class_t qc)
+{
+    switch (qc) {
+    case QOS_CLASS_USER_INTERACTIVE: return 5;
+    case QOS_CLASS_USER_INITIATED: return 4;
+    case QOS_CLASS_DEFAULT: return 3;
+    case QOS_CLASS_UTILITY: return 2;
+    case QOS_CLASS_BACKGROUND: return 1;
+    default: return 0;
+    }
+}
+
+static int hayt_qos_fallback_importance(qos_class_t qc, int rel)
+{
+    if (qc == QOS_CLASS_USER_INTERACTIVE) {
+        if (rel >= 0) return 31;
+        if (rel <= -6) return 14;
+        return 20;
+    }
+    if (qc > QOS_CLASS_DEFAULT) return 14;
+    if (qc <= QOS_CLASS_BACKGROUND) return -31;
+    return -15;
+}
+
 static NTSTATUS set_thread_qos(void *p)
 {
     struct thread_qos_args *a = p;
+    qos_class_t before_qos = QOS_CLASS_UNSPECIFIED;
+    int before_rel = 0;
+    pthread_get_qos_class_np(pthread_self(), &before_qos, &before_rel);
+    thread_act_t mt = pthread_mach_thread_np(pthread_self());
+    thread_precedence_policy_data_t before_prec = {0};
+    mach_msg_type_number_t cnt = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t get_default = FALSE;
+    kern_return_t gkr = thread_policy_get(
+        mt,
+        THREAD_PRECEDENCE_POLICY,
+        (thread_policy_t)&before_prec,
+        &cnt,
+        &get_default
+    );
+    int before_imp = (gkr == KERN_SUCCESS) ? before_prec.importance : -999;
+
+    // Explicit Mach THREAD_PRECEDENCE_POLICY override path (qos_class == 0, relative != 0).
     if (a->qos_class == 0 && a->rt_period_ns == 0 && a->relative != 0) {
         int target = (int)(int64_t)a->relative;
         if (target < -31) target = -31;
         if (target > 30) target = 30;
-        thread_act_t mt = pthread_mach_thread_np(pthread_self());
-        thread_precedence_policy_data_t cur = {0};
-        mach_msg_type_number_t cnt = THREAD_PRECEDENCE_POLICY_COUNT;
-        boolean_t get_default = FALSE;
-        kern_return_t gkr = thread_policy_get(
-            mt,
-            THREAD_PRECEDENCE_POLICY,
-            (thread_policy_t)&cur,
-            &cnt,
-            &get_default
-        );
-        a->qos_rc = (gkr == KERN_SUCCESS) ? (u64)(int64_t)cur.importance : (u64)(int64_t)-999;
-        if (gkr == KERN_SUCCESS && (cur.importance >= target || cur.importance < 0)) {
+        a->qos_rc = (u64)(int64_t)before_imp;
+        // Calling THREAD_PRECEDENCE_POLICY clears pthread QoS TSD (_pthread_clear_qos_tsd);
+        // never strip QOS_CLASS_USER_INTERACTIVE (base pri 47) for a lower/equal precedence (< 17).
+        if (before_qos == QOS_CLASS_USER_INTERACTIVE && target < 17) {
+            fprintf(stderr,
+                    "hayt_metal: thread qos: before(qos=0x%02x rel=%d imp=%d) -> keep-ui req(prec=%d)\n",
+                    (unsigned)before_qos, before_rel, before_imp, target);
+            a->rt_kr = 0;
+            a->ok = 1;
+            return 0;
+        }
+        if (gkr == KERN_SUCCESS && (before_prec.importance >= target || before_prec.importance < 0)) {
+            fprintf(stderr,
+                    "hayt_metal: thread qos: before(qos=0x%02x rel=%d imp=%d) -> keep-prec req(prec=%d)\n",
+                    (unsigned)before_qos, before_rel, before_imp, target);
             a->rt_kr = 0;
             a->ok = 1;
             return 0;
@@ -501,11 +544,67 @@ static NTSTATUS set_thread_qos(void *p)
             (thread_policy_t)&prec,
             THREAD_PRECEDENCE_POLICY_COUNT
         );
+        qos_class_t after_qos = QOS_CLASS_UNSPECIFIED;
+        int after_rel = 0;
+        pthread_get_qos_class_np(pthread_self(), &after_qos, &after_rel);
+        thread_precedence_policy_data_t after_prec = {0};
+        mach_msg_type_number_t acnt = THREAD_PRECEDENCE_POLICY_COUNT;
+        boolean_t agd = FALSE;
+        kern_return_t agkr = thread_policy_get(
+            mt,
+            THREAD_PRECEDENCE_POLICY,
+            (thread_policy_t)&after_prec,
+            &acnt,
+            &agd
+        );
+        int after_imp = (agkr == KERN_SUCCESS) ? after_prec.importance : -999;
+        fprintf(stderr,
+                "hayt_metal: thread qos: before(qos=0x%02x rel=%d imp=%d) -> after(qos=0x%02x rel=%d imp=%d) req(prec=%d) kr=%d\n",
+                (unsigned)before_qos, before_rel, before_imp,
+                (unsigned)after_qos, after_rel, after_imp,
+                target, (int)kr);
         a->rt_kr = (u64)(int64_t)kr;
         a->ok = (kr == KERN_SUCCESS) ? 1 : 0;
         return 0;
     }
-    int rc = pthread_set_qos_class_self_np((qos_class_t)a->qos_class, (int)(int64_t)a->relative);
+
+    qos_class_t req_qos = (qos_class_t)a->qos_class;
+    int req_rel = (int)(int64_t)a->relative;
+    if (req_rel < QOS_MIN_RELATIVE_PRIORITY) req_rel = QOS_MIN_RELATIVE_PRIORITY;
+    if (req_rel > 0) req_rel = 0;
+    int before_rank = hayt_qos_rank(before_qos);
+    int req_rank = hayt_qos_rank(req_qos);
+    int fallback_imp = hayt_qos_fallback_importance(req_qos, req_rel);
+
+    // Keep pthread QoS monotonic: never demote a thread already at equal or higher QoS
+    // (or equal or higher explicit Mach precedence when QoS is unspecified).
+    if (a->rt_period_ns == 0 && req_qos != QOS_CLASS_UNSPECIFIED) {
+        if (before_rank > req_rank
+            || (before_rank == req_rank && before_rank > 0 && before_rel >= req_rel)) {
+            fprintf(stderr,
+                    "hayt_metal: thread qos: before(qos=0x%02x rel=%d imp=%d) -> keep-qos req(qos=0x%02x rel=%d)\n",
+                    (unsigned)before_qos, before_rel, before_imp,
+                    (unsigned)req_qos, req_rel);
+            a->qos_rc = 0;
+            a->rt_kr = 0;
+            a->ok = 1;
+            return 0;
+        }
+        if (before_qos == QOS_CLASS_UNSPECIFIED
+            && gkr == KERN_SUCCESS
+            && (before_prec.importance >= fallback_imp || before_prec.importance < 0)) {
+            fprintf(stderr,
+                    "hayt_metal: thread qos: before(qos=0x%02x rel=%d imp=%d) -> keep-prec req(qos=0x%02x rel=%d fallback_imp=%d)\n",
+                    (unsigned)before_qos, before_rel, before_imp,
+                    (unsigned)req_qos, req_rel, fallback_imp);
+            a->qos_rc = 0;
+            a->rt_kr = 0;
+            a->ok = 1;
+            return 0;
+        }
+    }
+
+    int rc = pthread_set_qos_class_self_np(req_qos, req_rel);
     a->qos_rc = (u64)(int64_t)rc;
     a->rt_kr = 0;
     int ok = (rc == 0);
@@ -519,26 +618,50 @@ static NTSTATUS set_thread_qos(void *p)
         tc.constraint = (uint32_t)((double)a->rt_constraint_ns * ns_to_abs);
         tc.preemptible = 1;
         kern_return_t kr = thread_policy_set(
-            pthread_mach_thread_np(pthread_self()),
+            mt,
             THREAD_TIME_CONSTRAINT_POLICY,
             (thread_policy_t)&tc,
             THREAD_TIME_CONSTRAINT_POLICY_COUNT
         );
         a->rt_kr = (u64)(int64_t)kr;
         if (kr == KERN_SUCCESS) ok = 1;
-    } else if (!ok && a->qos_class != 0 && a->qos_class != QOS_CLASS_DEFAULT) {
-        thread_precedence_policy_data_t prec;
-        prec.importance = (a->qos_class > QOS_CLASS_DEFAULT) ? 31
-            : (a->qos_class <= QOS_CLASS_BACKGROUND) ? -31 : -15;
-        kern_return_t kr = thread_policy_set(
-            pthread_mach_thread_np(pthread_self()),
-            THREAD_PRECEDENCE_POLICY,
-            (thread_policy_t)&prec,
-            THREAD_PRECEDENCE_POLICY_COUNT
-        );
-        a->rt_kr = (u64)(int64_t)kr;
-        if (kr == KERN_SUCCESS) ok = 1;
+    } else if (!ok && req_qos != QOS_CLASS_UNSPECIFIED && req_qos != QOS_CLASS_DEFAULT) {
+        // Fallback strictly for fixed-priority runtimes (e.g. Wine) where pthread QoS fails.
+        if (gkr == KERN_SUCCESS && (before_prec.importance >= fallback_imp || before_prec.importance < 0)) {
+            ok = 1;
+        } else {
+            thread_precedence_policy_data_t prec;
+            prec.importance = fallback_imp;
+            kern_return_t kr = thread_policy_set(
+                mt,
+                THREAD_PRECEDENCE_POLICY,
+                (thread_policy_t)&prec,
+                THREAD_PRECEDENCE_POLICY_COUNT
+            );
+            a->rt_kr = (u64)(int64_t)kr;
+            if (kr == KERN_SUCCESS) ok = 1;
+        }
     }
+    qos_class_t after_qos = QOS_CLASS_UNSPECIFIED;
+    int after_rel = 0;
+    pthread_get_qos_class_np(pthread_self(), &after_qos, &after_rel);
+    thread_precedence_policy_data_t after_prec = {0};
+    mach_msg_type_number_t acnt = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t agd = FALSE;
+    kern_return_t agkr = thread_policy_get(
+        mt,
+        THREAD_PRECEDENCE_POLICY,
+        (thread_policy_t)&after_prec,
+        &acnt,
+        &agd
+    );
+    int after_imp = (agkr == KERN_SUCCESS) ? after_prec.importance : -999;
+    fprintf(stderr,
+            "hayt_metal: thread qos: before(qos=0x%02x rel=%d imp=%d) -> after(qos=0x%02x rel=%d imp=%d) req(qos=0x%02x rel=%d rt=%llu) rc=%d kr=%d\n",
+            (unsigned)before_qos, before_rel, before_imp,
+            (unsigned)after_qos, after_rel, after_imp,
+            (unsigned)req_qos, req_rel, (unsigned long long)a->rt_period_ns,
+            rc, (int)(int64_t)a->rt_kr);
     a->ok = ok ? 1 : 0;
     return 0;
 }

@@ -117,6 +117,12 @@ struct EffectiveConfig: Decodable, Equatable {
         var id: String { "\(severity):\(key):\(message)" }
     }
 
+    struct PreflightNote: Equatable, Identifiable {
+        let id: String
+        let text: String
+        let isConflict: Bool
+    }
+
     let profile: String
     let intent_hash: String
     let effective_hash: String
@@ -128,6 +134,272 @@ struct EffectiveConfig: Decodable, Equatable {
     let fallbacks: [Fallback]
     let diagnostics: [Diagnostic]
     let memory_estimate: MemoryEstimate?
+
+    /// Fallbacks whose key or shared fallback rule does not already have a
+    /// human-readable entry in `diagnostics`, preventing duplicate raw-rule lines
+    /// (such as paired `HAYT_FSR4` + `HAYT_UPSCALER` entries under one rule).
+    var deduplicatedFallbacks: [Fallback] {
+        let diagKeys = Set(diagnostics.map(\.key))
+        let coveredRules = Set(fallbacks.filter { diagKeys.contains($0.key) }.map(\.rule))
+        return fallbacks.filter { !diagKeys.contains($0.key) && !coveredRules.contains($0.rule) }
+    }
+
+    var hasPreflightConflict: Bool {
+        diagnostics.contains { $0.severity.lowercased() == "conflict" }
+    }
+
+    /// Raw technical fallback and diagnostic lines shown inside the collapsed
+    /// "Technical details" disclosure for debugging.
+    var technicalPreflightLines: [String] {
+        var lines: [String] = []
+        for fb in deduplicatedFallbacks {
+            lines.append("Fallback: \(fb.key)=\(fb.value) (\(fb.rule))")
+        }
+        for diag in diagnostics {
+            lines.append("\(diag.severity.capitalized) [\(diag.key)]: \(diag.message)")
+        }
+        return lines
+    }
+
+    /// Plain-language descriptions of automatic Mac adjustments and setting conflicts
+    /// suitable for display on the Play tab without raw `HAYT_*` switch jargon.
+    var preflightNotes: [PreflightNote] {
+        preflightNotes(fixableKeys: [])
+    }
+
+    func preflightNotes(fixableKeys: Set<String> = []) -> [PreflightNote] {
+        var notes: [PreflightNote] = []
+        var seenGroups = Set<String>()
+        var ruleByKey: [String: String] = [:]
+        for fb in fallbacks {
+            ruleByKey[fb.key] = Self.normalizedFallbackRule(fb.rule)
+        }
+
+        func appendNote(id: String, text: String, isConflict: Bool = false, group: String? = nil) {
+            if let group {
+                guard seenGroups.insert(group).inserted else { return }
+            }
+            notes.append(PreflightNote(id: id, text: text, isConflict: isConflict))
+        }
+
+        for diag in diagnostics {
+            let key = diag.key
+            let msg = diag.message
+            let lowerMsg = msg.lowercased()
+            let rule = ruleByKey[key] ?? ""
+            let isConflict = diag.severity.lowercased() == "conflict"
+
+            if isConflict {
+                if let suggestion = Self.extractSuggestedKey(from: msg) {
+                    appendNote(
+                        id: "conflict:\(key)",
+                        text: "Ignored unrecognized custom switch “\(key)” (did you mean “\(suggestion)”?).",
+                        isConflict: true
+                    )
+                } else if fixableKeys.contains(key) {
+                    appendNote(
+                        id: "conflict:\(key)",
+                        text: "Ignored unrecognized custom switch “\(key)” — click Fix settings to remove it.",
+                        isConflict: true
+                    )
+                } else {
+                    appendNote(
+                        id: "conflict:\(key)",
+                        text: "Ignored unrecognized environment variable “\(key)” from your shell — unset it before opening Hayt.",
+                        isConflict: true
+                    )
+                }
+                continue
+            }
+
+            if rule == "fsr4-apple7-8-fallback" || (key == "HAYT_UPSCALER" && lowerMsg.contains("apple 7-8")) {
+                appendNote(
+                    id: "rule:fsr4-apple7-8-fallback",
+                    text: "Switched upscaling to MetalFX Temporal — it runs faster than FSR 4 on M1 and M2 Macs.",
+                    group: "fsr4-apple7-8-fallback"
+                )
+            } else if rule == "fsr4-not-installed" || (key == "HAYT_UPSCALER" && lowerMsg.contains("not installed")) {
+                appendNote(
+                    id: "rule:fsr4-not-installed",
+                    text: "Switched upscaling to MetalFX Temporal because FSR 4 isn’t installed on this Mac.",
+                    group: "fsr4-not-installed"
+                )
+            } else if rule == "macos26-mtl4-compiler-crash" || key == "HAYT_METAL_MTL4_COMPILER" {
+                appendNote(
+                    id: "rule:macos26-mtl4-compiler-crash",
+                    text: "Adjusted Metal 4 shader compilation for macOS 26 to prevent startup crashes.",
+                    group: "macos26-mtl4-compiler-crash"
+                )
+            } else if rule == "macos-pre26-no-mtl4" || lowerMsg.contains("requires macos 26+") {
+                appendNote(
+                    id: "rule:macos-pre26-no-mtl4",
+                    text: "Turned off Metal 4 and Frame Generation because they require macOS 26 or newer.",
+                    group: "macos-pre26-no-mtl4"
+                )
+            } else if rule == "fg-multiplier-requires-redstone"
+                || (key == "HAYT_FG_MULTIPLIER" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-multiplier-requires-redstone",
+                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    group: "fg-multiplier-requires-redstone"
+                )
+            } else if rule == "invalid-fg-multiplier"
+                || (key == "HAYT_FG_MULTIPLIER" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-multiplier",
+                    text: "Reset an invalid Frame Generation multiplier back to 2×.",
+                    group: "invalid-fg-multiplier"
+                )
+            } else if rule == "fg-ane-requires-redstone"
+                || (key == "HAYT_REDSTONE_NEURAL" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-ane-requires-redstone",
+                    text: "Turned off Neural Engine frame generation (requires AMD Redstone).",
+                    group: "fg-ane-requires-redstone"
+                )
+            } else if rule == "invalid-fg-ane"
+                || (key == "HAYT_REDSTONE_NEURAL" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-ane",
+                    text: "Reset an invalid Neural Engine frame generation setting to Off.",
+                    group: "invalid-fg-ane"
+                )
+            } else if key == "HAYT_FPS_CAP" && msg.contains("HAYT_FRAME_RATE") {
+                appendNote(
+                    id: "rule:fps-cap-frame-rate",
+                    text: "Your Frame Rate setting takes priority over your FPS cap.",
+                    group: "fps-cap-frame-rate"
+                )
+            } else if rule == "invalid-fps-cap" || (key == "HAYT_FPS_CAP" && lowerMsg.contains("invalid")) {
+                appendNote(
+                    id: "rule:invalid-fps-cap",
+                    text: "Reset an invalid FPS cap back to uncapped.",
+                    group: "invalid-fps-cap"
+                )
+            } else if rule == "residency-detach-requires-keep" || key == "HAYT_METAL_RESIDENCY_KEEP" {
+                appendNote(
+                    id: "rule:residency-detach-requires-keep",
+                    text: "Kept GPU memory residency active for 250 ms for stability.",
+                    group: "residency-detach-requires-keep"
+                )
+            } else if key == "HAYT_METAL_BOUNDS" && (lowerMsg.contains("gpu hangs") || lowerMsg.contains("apple family 7/8")) {
+                appendNote(
+                    id: "rule:metal-bounds-apple7-8",
+                    text: "Turning off all GPU bounds checks on M1/M2 can hang the GPU — reset to safe defaults or use Skip extra compute checks.",
+                    group: "metal-bounds-apple7-8"
+                )
+            } else {
+                appendNote(
+                    id: diag.id,
+                    text: Self.stripCLIHint(from: msg),
+                    isConflict: false
+                )
+            }
+        }
+
+        for fb in deduplicatedFallbacks {
+            let rule = Self.normalizedFallbackRule(fb.rule)
+            switch rule {
+            case "safe-mode", "safe-mode-full":
+                appendNote(
+                    id: "rule:safe-mode",
+                    text: "Safe Mode temporarily turned off advanced graphics features for troubleshooting.",
+                    group: "safe-mode"
+                )
+            case "fsr4-apple7-8-fallback":
+                appendNote(
+                    id: "rule:fsr4-apple7-8-fallback",
+                    text: "Switched upscaling to MetalFX Temporal — it runs faster than FSR 4 on M1 and M2 Macs.",
+                    group: "fsr4-apple7-8-fallback"
+                )
+            case "fsr4-not-installed":
+                appendNote(
+                    id: "rule:fsr4-not-installed",
+                    text: "Switched upscaling to MetalFX Temporal because FSR 4 isn’t installed on this Mac.",
+                    group: "fsr4-not-installed"
+                )
+            case "macos26-mtl4-compiler-crash":
+                appendNote(
+                    id: "rule:macos26-mtl4-compiler-crash",
+                    text: "Adjusted Metal 4 shader compilation for macOS 26 to prevent startup crashes.",
+                    group: "macos26-mtl4-compiler-crash"
+                )
+            case "macos-pre26-no-mtl4":
+                appendNote(
+                    id: "rule:macos-pre26-no-mtl4",
+                    text: "Turned off Metal 4 and Frame Generation because they require macOS 26 or newer.",
+                    group: "macos-pre26-no-mtl4"
+                )
+            case "fg-multiplier-requires-redstone":
+                appendNote(
+                    id: "rule:fg-multiplier-requires-redstone",
+                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    group: "fg-multiplier-requires-redstone"
+                )
+            case "invalid-fg-multiplier":
+                appendNote(
+                    id: "rule:invalid-fg-multiplier",
+                    text: "Reset an invalid Frame Generation multiplier back to 2×.",
+                    group: "invalid-fg-multiplier"
+                )
+            case "fg-ane-requires-redstone":
+                appendNote(
+                    id: "rule:fg-ane-requires-redstone",
+                    text: "Turned off Neural Engine frame generation (requires AMD Redstone).",
+                    group: "fg-ane-requires-redstone"
+                )
+            case "invalid-fg-ane":
+                appendNote(
+                    id: "rule:invalid-fg-ane",
+                    text: "Reset an invalid Neural Engine frame generation setting to Off.",
+                    group: "invalid-fg-ane"
+                )
+            case "invalid-fps-cap":
+                appendNote(
+                    id: "rule:invalid-fps-cap",
+                    text: "Reset an invalid FPS cap back to uncapped.",
+                    group: "invalid-fps-cap"
+                )
+            case "residency-detach-requires-keep":
+                appendNote(
+                    id: "rule:residency-detach-requires-keep",
+                    text: "Kept GPU memory residency active for 250 ms for stability.",
+                    group: "residency-detach-requires-keep"
+                )
+            default:
+                appendNote(
+                    id: fb.id,
+                    text: "Adjusted a hardware compatibility setting automatically for this Mac (see Technical details).",
+                    group: "fallback:\(rule)"
+                )
+            }
+        }
+
+        return notes
+    }
+
+    private static func normalizedFallbackRule(_ raw: String) -> String {
+        raw.hasPrefix("fallback:") ? String(raw.dropFirst("fallback:".count)) : raw
+    }
+
+    private static func extractSuggestedKey(from message: String) -> String? {
+        guard let marker = message.range(of: "did you mean '") else { return nil }
+        let rest = message[marker.upperBound...]
+        guard let end = rest.firstIndex(of: "'") else { return nil }
+        let cand = String(rest[..<end])
+        return cand.isEmpty ? nil : cand
+    }
+
+    private static func stripCLIHint(from message: String) -> String {
+        if let range = message.range(of: " (pass --allow-var ") {
+            return String(message[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return message
+    }
 }
 
 /// Bridge between SwiftUI `Hayt.app` and the native Rust `hayt` CLI (`apps/hayt-cli`).
@@ -203,6 +475,7 @@ enum RunConfigBridge {
         }
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "HAYT_LAUNCHER_PRESET")
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
         let pipe = Pipe()
@@ -246,6 +519,7 @@ enum RunConfigBridge {
         args.append(exe)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "HAYT_LAUNCHER_PRESET")
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
         let pipe = Pipe()

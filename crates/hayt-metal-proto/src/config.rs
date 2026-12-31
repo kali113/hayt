@@ -1,5 +1,5 @@
 //! Versioned, `#[repr(C)]` resolved Metal bridge configuration passed once at
-//! bridge init via `Call::Configure` (ABI 42).
+//! bridge init via `Call::Configure` (ABI 44).
 //!
 //! Every field is a 64-bit unsigned integer so Win64/ARM64EC and macOS ARM64
 //! SysV ABIs produce identical struct size and field offsets. Verified by
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
 /// Current Metal bridge ABI version (matches `ABI` in `bridge-preamble.h`).
-pub const BRIDGE_ABI_VERSION: u64 = 43;
+pub const BRIDGE_ABI_VERSION: u64 = 44;
 
 /// Current `BridgeConfig` struct schema version.
 pub const BRIDGE_CONFIG_VERSION: u64 = 1;
@@ -24,7 +24,7 @@ pub const FG_SPACING_OFF: u64 = 0;
 pub const FG_SPACING_ON: u64 = 1;
 pub const FG_SPACING_AUTO: u64 = 2;
 
-/// Frame generation backend encoded in `reserved[0]` low byte (ABI 42 unchanged;
+/// Frame generation backend encoded in `reserved[0]` low byte (ABI 44 unchanged;
 /// `reserved[2]` and `reserved[3]` are taken).
 pub const FG_KIND_MASK: u64 = 0xff;
 pub const FG_KIND_NONE: u64 = 0;
@@ -290,7 +290,7 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            // ABI 42 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
+            // ABI 44 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
             // `reserved[3]` carries HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
             reserved: [
                 fg_packed,

@@ -119,6 +119,30 @@ struct BenchmarkReportTests {
         let rsItems = URLComponents(url: rsReport.submitURL(overrideBase: nil)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         precondition(rsItems.first(where: { $0.name == "fg_mode" })?.value == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
 
+        // 2c. Suffixed Redstone manifests (ANE worker / 3x multiplier) must still detect .redstone and include variant label
+        for (fgToken, expectedVariant) in [
+            ("redstone/ane-worker", "ANE Worker"),
+            ("redstone/3x/ane-worker", "3x, ANE Worker"),
+        ] {
+            let varLog = """
+            hayt-run: profile=default intent=11112222 effective=33334444 | console=series-s out=1920x1080 up=fsr4/balanced rays=1 fg=\(fgToken) hdr=0 | host=apple10/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
+            \(summaryLine(sec: 10, fps: 22.0, frameMs: 45.4, gpuMs: 40.0))
+            \(summaryLine(sec: 15, fps: 24.0, frameMs: 41.6, gpuMs: 38.0))
+            """
+            let varResult = BenchmarkReport.parse(
+                logText: varLog,
+                telemetry: sampleTelemetry(),
+                hardware: sampleHardware(),
+                build: sampleBuild(),
+                benchmarkModeLaunch: false
+            )
+            guard case .ready(let varReport) = varResult else {
+                fatalError("expected .ready for \(fgToken), got \(varResult)")
+            }
+            precondition(varReport.frameGenMode == .redstone, "expected .redstone for \(fgToken), got \(varReport.frameGenMode)")
+            precondition(varReport.markdown.contains("AMD Redstone FG ON (\(expectedVariant);"), "missing variant '\(expectedVariant)' in: \(varReport.markdown)")
+        }
+
         // 3. Insufficient data when only menu/loading windows are present
         let menuLog = """
         hayt-run: profile=bench-seriesx-1440p-nofg intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
@@ -412,6 +436,113 @@ struct BenchmarkReportTests {
         precondition(rvReport.rectVertex == BenchmarkReport.RectVertexSummary(made: 2, skipped: 1, errors: 1))
         precondition(rvReport.rectVertex?.compactBadge == "Rect-Vertex: made=2 · skipped=1 · err=1")
         precondition(rvReport.markdown.contains("- **Rectangle Vertex Path:** active (made=2, skipped=1, errors=1)"))
+
+        // 13. Compute mesh-pull telemetry parsing & pre-filled GitHub issue URL
+        precondition(m3Warm.meshPull == nil, "non-mesh-pull report must leave meshPull nil")
+        let m1Hardware = BenchmarkHardware(
+            model: "MacBookPro17,1",
+            chip: "Apple M1",
+            gpuCores: 8,
+            ramGB: 16,
+            macOSVersion: "27.3.1",
+            macOSBuild: "26C91",
+            powerSource: "AC power"
+        )
+        let mpLog = """
+        hayt-run: profile=16gb-safe intent=11112222 effective=33334444 | console=series-s out=1280x720 up=metalfx/44% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=4 fallbacks=0 warnings=0
+        2026-12-31T10:00:00.000Z INFO hayt_gpu::pipeline: HAYT_METAL_MESH_PULL enabled (adapted from earlier GPL-3.0-or-later projects; see NOTICE) mode="all" lean_reads=true clip=true linked=true
+        hayt_metal: shader cache /Users/tester/Library/Caches/hayt/metal-cache (compiler=metal4, 90 shards read, req_tpg=1)
+        hayt_metal: HAYT_METAL_MESH_PULL ring=384 MiB ahead=0 one_enc=1
+        2026-12-31T10:00:02.000Z INFO shaders from the cache and translated so far hits=3100 misses=1
+        \(summaryLine(sec: 10, fps: 22.0, frameMs: 45.4, gpuMs: 42.0))
+        hayt_metal: mesh-pull (5 s): draws=4100 groups=82000 peak=84.5/384 MiB dropped=0
+        \(summaryLine(sec: 15, fps: 24.0, frameMs: 41.7, gpuMs: 38.5))
+        hayt_metal: mesh-pull (5 s): draws=4900 groups=98000 peak=112.2/384 MiB dropped=2
+        """
+        let mpParsed = BenchmarkReport.parse(
+            logText: mpLog,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        )
+        guard case .ready(let mpReport) = mpParsed else {
+            fatalError("expected .ready mesh-pull report, got \(mpParsed)")
+        }
+        guard let mp = mpReport.meshPull else {
+            fatalError("expected non-nil meshPull summary")
+        }
+        precondition(mp.mode == "all", "expected mode=all, got \(String(describing: mp.mode))")
+        precondition(mp.ringCapacityMiB == 384, "expected ringCapacityMiB=384, got \(String(describing: mp.ringCapacityMiB))")
+        precondition(approx(mp.peakRingMiB ?? 0, 112.2), "expected peakRingMiB=112.2, got \(String(describing: mp.peakRingMiB))")
+        precondition(mp.totalDraws == 9000, "expected totalDraws=9000, got \(mp.totalDraws)")
+        precondition(mp.totalGroups == 180_000, "expected totalGroups=180000, got \(mp.totalGroups)")
+        precondition(mp.totalDropped == 2, "expected totalDropped=2, got \(mp.totalDropped)")
+        precondition(mp.windows == 2, "expected windows=2, got \(mp.windows)")
+        precondition(mp.leanReads == true && mp.clip == true && mp.linked == true && mp.oneEnc == true)
+        precondition(mp.stepTag == "full", "expected stepTag=full, got \(mp.stepTag)")
+        precondition(mpReport.markdown.contains("- **Compute Mesh-Pull:** active (mode=all, step=full, more=clip,linked, lean=reads, one_enc=1, peak 112.2 / 384 MiB, draws=9000, dropped=2)"),
+                     "unexpected mesh-pull markdown: \(mpReport.markdown)")
+        precondition(!mpReport.markdown.contains("/Users/"), "user path leaked in mesh-pull markdown")
+
+        // Verify stepTag classification for all step-down presets.
+        precondition(BenchmarkReport.MeshPullSummary(mode: "all", ringCapacityMiB: 256, peakRingMiB: 90, totalDraws: 1, totalGroups: 1, totalDropped: 0, windows: 1, leanReads: true, clip: true, linked: true, oneEnc: true).stepTag == "full-256m")
+        precondition(BenchmarkReport.MeshPullSummary(mode: "all", ringCapacityMiB: 384, peakRingMiB: 90, totalDraws: 1, totalGroups: 1, totalDropped: 0, windows: 1, leanReads: true, clip: false, linked: false, oneEnc: true).stepTag == "safe-full")
+        precondition(BenchmarkReport.MeshPullSummary(mode: "depth", ringCapacityMiB: 384, peakRingMiB: 40, totalDraws: 1, totalGroups: 1, totalDropped: 0, windows: 1, leanReads: true, clip: false, linked: false, oneEnc: true).stepTag == "depth")
+
+        guard let issueURL = mpReport.meshPullIssueURL() else {
+            fatalError("expected valid meshPullIssueURL")
+        }
+        precondition(issueURL.absoluteString.hasPrefix("https://github.com/dartersfloss/hayt/issues/new?"))
+        precondition(issueURL.query?.contains("%2B") == true, "literal '+' must be percent-encoded as %2B in GitHub issue URL")
+        let issueItems = URLComponents(url: issueURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func iq(_ name: String) -> String? { issueItems.first(where: { $0.name == name })?.value }
+        precondition(iq("title")?.contains("[M1/M2 Mesh-Pull Test]") == true, "unexpected title: \(String(describing: iq("title")))")
+        precondition(iq("labels") == "mesh-pull,benchmark", "unexpected labels: \(String(describing: iq("labels")))")
+        precondition(iq("body")?.contains("Compute Mesh-Pull:") == true, "missing Compute Mesh-Pull line in issue body")
+        precondition(iq("body")?.contains("/Users/") == false, "user path leaked in issue body")
+
+        // 14. Combined multi-experiment scraping & sanitized experimentIssueURL
+        let multiExpLog = [
+            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=3 fallbacks=0 warnings=0",
+            "INFO hayt_gpu::mac_switches: HAYT_METAL_BOUNDS: Direct-AIR bounds checks kept on graphics stages and selective shaders, disabled on regular compute shaders",
+            "INFO hayt_gpu::mac_switches: HAYT_NOFENCE: compute pre-write heap UAV texture loads use read-only views (access::read)",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=8bbcbda6008eaa37",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=0184869d6e47e5fa",
+            "hayt_metal: ray tracing structures build beside drawing (HAYT_MTL4_RT_LANE=1)",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 40 shards read)",
+            summaryLine(sec: 10, fps: 38.0, frameMs: 26.3, gpuMs: 25.9),
+            summaryLine(sec: 15, fps: 38.8, frameMs: 25.8, gpuMs: 25.4),
+            summaryLine(sec: 20, fps: 38.6, frameMs: 25.9, gpuMs: 25.5),
+            summaryLine(sec: 25, fps: 38.9, frameMs: 25.7, gpuMs: 25.3),
+        ].joined(separator: "\n")
+        let multiParsed = BenchmarkReport.parse(
+            logText: multiExpLog,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: true,
+            launchedExperiments: ["native-f16", "direct-textures", "first-level"]
+        )
+        guard case .ready(let multiReport) = multiParsed else {
+            fatalError("expected .ready multi-experiment report, got \(multiParsed)")
+        }
+        precondition(multiReport.noBoundsComputeActive)
+        precondition(multiReport.noFenceShaders == 2, "expected 2 nofence shaders, got \(String(describing: multiReport.noFenceShaders))")
+        precondition(multiReport.rtLaneMode == "1")
+        precondition(multiReport.hasActiveExperiments)
+        precondition(multiReport.activeExperimentTags == ["bounds-gfx", "nofence", "rt-lane", "native-f16", "direct-textures", "first-level"], "unexpected tags: \(multiReport.activeExperimentTags)")
+        precondition(multiReport.markdown.contains("- **Active Experiments:** bounds-gfx, nofence (2 shaders), rt-lane, native-f16, direct-textures, first-level"))
+        guard let expURL = multiReport.experimentIssueURL() else {
+            fatalError("expected valid experimentIssueURL")
+        }
+        let expItems = URLComponents(url: expURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func eq(_ name: String) -> String? { expItems.first(where: { $0.name == name })?.value }
+        precondition(eq("title")?.contains("[Experiment Test]") == true)
+        precondition(eq("title")?.contains("nofence") == true)
+        precondition(eq("labels") == "experiment,benchmark")
+        precondition(eq("body")?.contains("Active Experiments:") == true)
+        precondition(eq("body")?.contains("/Users/") == false, "user path leaked in experiment issue body")
 
         print("BenchmarkReport tests passed")
     }

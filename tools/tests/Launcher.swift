@@ -223,6 +223,15 @@ struct LauncherTests {
         precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must clear fsrNeedsUpdate even if old v4.7 folder remains on disk")
         fsrGateSettings.values[upscaler.id] = nil
         precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must unlock Play")
+        // Stale bridge headers after a git pull must NOT cause false FSR 4 missing/update prompts (hayt run rebuilds automatically).
+        let staleHeader = repo.appendingPathComponent("bridge/metal/bridge-pipelines.h")
+        try fm.createDirectory(at: staleHeader.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "// updated header\n".write(to: staleHeader, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: staleHeader.path)
+        precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "newer bridge/metal/*.h must not invalidate installed FSR 4 v5.3")
+        precondition(Settings.fsrBridgeNeedsRebuild(root: repo, runtime: fakeFsrRuntime), "stale bridge header must still be detectable via fsrBridgeNeedsRebuild")
+        precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "stale bridge header + leftover v4.7 must not trigger fsrNeedsUpdate")
+        precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "stale bridge header + leftover v4.7 must not block Play")
         Settings.fsrDefaultOnChip = false
         var m1Settings = Settings(exe: exe.path, folder: temp.path)
         precondition(!m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 default MetalFX must not block Play on leftover legacy v4.7 folder")
@@ -401,7 +410,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 9, "expected 9 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 11, "expected 11 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -631,6 +640,17 @@ struct LauncherTests {
         precondition(Settings.searchOptions("intro").contains { $0.option.id == "HAYT_SKIP_MOVIES" && $0.page == .play })
         let skipByKey = Settings.searchOptions("HAYT_SKIP_MOVIES")
         precondition(skipByKey.count == 1 && skipByKey.first?.page == .play)
+        guard let keysOpt = quick.first(where: { $0.id == "HAYT_KEYS" }) else {
+            fatalError("missing HAYT_KEYS in quick")
+        }
+        precondition(keysOpt.defaultLabel == "Off (default)")
+        precondition(keysOpt.choices.first?.0 == "menu:Enter")
+        movieSet.values["HAYT_KEYS"] = "menu:Enter"
+        precondition(movieSet.environment["HAYT_KEYS"] == "menu:Enter")
+        movieSet.selectPreset("seriesx-1440p-rt")
+        precondition(movieSet.values["HAYT_KEYS"] == "menu:Enter", "selectPreset must preserve HAYT_KEYS")
+        let keysByKey = Settings.searchOptions("HAYT_KEYS")
+        precondition(keysByKey.count == 1 && keysByKey.first?.page == .play)
         precondition(Settings.searchOptions("HAYT_WINE_RUNTIME").first?.page == .system)
         precondition(Settings.searchOptions("HAYT_METAL_TEX_MIP_DROP").first?.page == .advanced)
         precondition(Settings.searchOptions("HAYT_METAL_HUD_SCALE").first?.page == .graphics)
@@ -892,6 +912,286 @@ struct LauncherTests {
         precondition(!nfSet.isNoFenceEnabled)
         precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "disabled nofence must be omitted from env")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence)")
+        // 26. Compute mesh-pull opt-in detection, companion flags, and zero-leak off state
+        let savedApple7Or8 = Settings.isApple7Or8
+        Settings.isApple7Or8 = true
+        precondition(Settings.isApple7Or8)
+        Settings.isApple7Or8 = false
+        precondition(!Settings.isApple7Or8)
+        Settings.isApple7Or8 = savedApple7Or8
+
+        var mpSet = Settings(exe: exe.path, folder: temp.path)
+        let mpKeys = [
+            "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN",
+            "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_AB",
+            "HAYT_METAL_MESH_PULL_MB",
+        ]
+        let baseEnv = mpSet.environment
+        for k in mpKeys {
+            precondition(baseEnv[k] == nil, "mesh-pull key \(k) leaked into default environment")
+        }
+        precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
+
+        mpSet.setMeshPullTestEnabled(true)
+        precondition(mpSet.isMeshPullEnabled && mpSet.meshPullMode == "all")
+        // The run configuration sets the ring by chip: a test's choice leaves it, or names its MiB.
+        for k in mpKeys {
+            precondition(mpSet.environment[k] == nil, "mesh-pull key \(k) must be the run configuration's")
+        }
+        mpSet.selectMeshPullStep(.lowRAM)
+        precondition(mpSet.environment["HAYT_METAL_MESH_PULL"] == "256")
+        for step in [Settings.MeshPullStep.safeFull, .depthOnly, .full] {
+            mpSet.selectMeshPullStep(step)
+            precondition(mpSet.environment["HAYT_METAL_MESH_PULL"] == nil)
+        }
+
+        mpSet.selectMeshPullStep(.full)
+        precondition(mpSet.meshPullStep == .full)
+
+        // A ring named by the earlier test's switch is taken over; the switches themselves never leave.
+        mpSet.extra["HAYT_METAL_PULL_ONE_ENC"] = "0"
+        mpSet.extra["HAYT_METAL_MESH_PULL_MB"] = "256"
+        let mpOverrideEnv = mpSet.environment
+        precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL"] == "256")
+        for k in Settings.meshPullCompanions {
+            precondition(mpOverrideEnv[k] == nil)
+        }
+
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_PULL_ONE_ENC")
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_MB")
+        mpSet.setMeshPullTestEnabled(false)
+        precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
+        let mpOffEnv = mpSet.environment
+        for k in mpKeys {
+            precondition(mpOffEnv[k] == nil, "mesh-pull key \(k) remained after turning off")
+        }
+        // The player's own Off and ring go out as they are, and turning tests off leaves them.
+        mpSet.turnMeshPullOff()
+        mpSet.disableAllExperiments()
+        precondition(mpSet.environment["HAYT_METAL_MESH_PULL"] == "0")
+        mpSet.values["HAYT_METAL_MESH_PULL"] = "512"
+        precondition(!mpSet.isMeshPullEnabled && mpSet.environment["HAYT_METAL_MESH_PULL"] == "512")
+
+        // Play-screen invite predicate strictly gates to Apple 7–8 and never spams Apple 9+/enabled/dismissed users.
+        func invite(
+            gpuFamily: Int?,
+            fallback: Bool = false,
+            needsSetup: Bool = false,
+            running: Bool = false,
+            settingUp: Bool = false,
+            hasExe: Bool = true,
+            enabled: Bool = false,
+            dismissed: Bool = false
+        ) -> Bool {
+            Settings.shouldShowMeshPullInvite(
+                gpuFamily: gpuFamily,
+                fallbackApple7Or8: fallback,
+                needsSetup: needsSetup,
+                running: running,
+                settingUp: settingUp,
+                hasExe: hasExe,
+                meshPullEnabled: enabled,
+                dismissed: dismissed
+            )
+        }
+        precondition(invite(gpuFamily: 7), "Apple 7 (M1) should see mesh-pull invite")
+        precondition(invite(gpuFamily: 8), "Apple 8 (M2) should see mesh-pull invite")
+        precondition(!invite(gpuFamily: 9), "Apple 9 (M3/M4) must never see mesh-pull invite")
+        precondition(!invite(gpuFamily: 10), "Apple 10 (M5) must never see mesh-pull invite")
+        precondition(!invite(gpuFamily: 7, enabled: true), "invite must hide once enabled")
+        precondition(!invite(gpuFamily: 7, dismissed: true), "invite must hide once dismissed")
+        precondition(!invite(gpuFamily: 7, needsSetup: true))
+        precondition(!invite(gpuFamily: 7, running: true))
+        precondition(!invite(gpuFamily: 7, settingUp: true))
+        precondition(!invite(gpuFamily: 7, hasExe: false))
+        precondition(invite(gpuFamily: nil, fallback: true))
+        precondition(!invite(gpuFamily: nil, fallback: false))
+
+        // 27. Pre-flight hardware notes deduplication and one-click Fix settings
+        func makePreflightConfig(
+            fallbacks: [EffectiveConfig.Fallback] = [],
+            diagnostics: [EffectiveConfig.Diagnostic] = []
+        ) -> EffectiveConfig {
+            EffectiveConfig(
+                profile: "default",
+                intent_hash: "11111111",
+                effective_hash: "22222222",
+                shader_hash: "33333333",
+                manifest: "hayt-run: profile=default",
+                host: EffectiveConfig.Host(
+                    gpu_family: 7,
+                    ram_gb: 16,
+                    macos_major: 26,
+                    runtime: "arm64-mast",
+                    fsr4_installed: false,
+                    redstone_installed: false,
+                    fanless: false,
+                    chip_tier: "base"
+                ),
+                env: [:],
+                sources: [:],
+                fallbacks: fallbacks,
+                diagnostics: diagnostics,
+                memory_estimate: nil
+            )
+        }
+        let hostOnlyCfg = makePreflightConfig(
+            fallbacks: [EffectiveConfig.Fallback(key: "HAYT_METAL_MTL4_COMPILER", value: "0", rule: "macos26-mtl4-compiler-crash")],
+            diagnostics: [EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL_MTL4_COMPILER", message: "forced to 0 on macOS 26")]
+        )
+        precondition(hostOnlyCfg.deduplicatedFallbacks.isEmpty, "fallback with matching diagnostic key must be deduplicated")
+        var pfSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(pfSet.preflightFixPlan(for: hostOnlyCfg).isEmpty, "purely host-forced fallback must not offer Fix settings")
+
+        pfSet.extra["HAYT_STALE_FLAG"] = "1"
+        pfSet.values["HAYT_FG_MULTIPLIER"] = "4"
+        pfSet.values[upscaler.id] = "fsr4-lite"
+        pfSet.values["HAYT_FPS_CAP"] = "60"
+        pfSet.extra["HAYT_FRAME_RATE"] = "40"
+        pfSet.values["HAYT_METAL_BOUNDS"] = "0"
+        let conflictedCfg = makePreflightConfig(
+            fallbacks: [
+                EffectiveConfig.Fallback(key: "HAYT_FG_MULTIPLIER", value: "2", rule: "fg-multiplier-requires-redstone"),
+                EffectiveConfig.Fallback(key: "HAYT_UPSCALER", value: "metalfx", rule: "fsr4-not-installed"),
+                EffectiveConfig.Fallback(key: "HAYT_METAL_MTL4_COMPILER", value: "0", rule: "macos26-mtl4-compiler-crash"),
+            ],
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_STALE_FLAG", message: "unknown variable 'HAYT_STALE_FLAG'"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_FG_MULTIPLIER", message: "requires AMD Redstone FG"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_FPS_CAP", message: "explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL_BOUNDS", message: "HAYT_METAL_BOUNDS=0 on Apple family 7/8 risks GPU hangs"),
+            ]
+        )
+        let fixPlan = pfSet.preflightFixPlan(for: conflictedCfg)
+        precondition(
+            fixPlan.keys == ["HAYT_FG_MULTIPLIER", "HAYT_FIDELITYFX_METALFX", "HAYT_FRAME_RATE", "HAYT_METAL_BOUNDS", "HAYT_STALE_FLAG"],
+            "unexpected preflight fix keys: \(fixPlan.keys)"
+        )
+        let clearedCount = pfSet.applyPreflightFix(for: conflictedCfg)
+        precondition(clearedCount == 5, "expected 5 cleared keys, got \(clearedCount)")
+        precondition(pfSet.extra["HAYT_STALE_FLAG"] == nil)
+        precondition(pfSet.values["HAYT_FG_MULTIPLIER"] == nil)
+        precondition(pfSet.values[upscaler.id] == nil)
+        precondition(pfSet.extra["HAYT_FRAME_RATE"] == nil)
+        precondition(pfSet.values["HAYT_FPS_CAP"] == "60", "fixing HAYT_FRAME_RATE precedence must preserve user's HAYT_FPS_CAP")
+        precondition(pfSet.values["HAYT_METAL_BOUNDS"] == nil)
+        precondition(pfSet.preflightFixPlan(for: conflictedCfg).isEmpty)
+
+        // Rule-level deduplication & plain-language PreflightNote rendering
+        let linkedFsrCfg = makePreflightConfig(
+            fallbacks: [
+                EffectiveConfig.Fallback(key: "HAYT_FSR4", value: "0", rule: "fallback:fsr4-apple7-8-fallback"),
+                EffectiveConfig.Fallback(key: "HAYT_UPSCALER", value: "metalfx", rule: "fallback:fsr4-apple7-8-fallback"),
+            ],
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_UPSCALER", message: "FSR 4 is slower than MetalFX temporal on Apple 7-8; fell back to MetalFX temporal"),
+            ]
+        )
+        precondition(linkedFsrCfg.deduplicatedFallbacks.isEmpty, "linked fallbacks sharing a rule with a diagnostic must deduplicate: \(linkedFsrCfg.deduplicatedFallbacks)")
+        precondition(linkedFsrCfg.preflightNotes.count == 1, "expected 1 plain-language note, got \(linkedFsrCfg.preflightNotes)")
+        precondition(linkedFsrCfg.preflightNotes[0].text.contains("MetalFX Temporal"))
+        precondition(!linkedFsrCfg.preflightNotes[0].text.contains("HAYT_FSR4"))
+        precondition(!linkedFsrCfg.preflightNotes[0].text.contains("Fallback:"))
+        precondition(linkedFsrCfg.technicalPreflightLines.count == 1 && linkedFsrCfg.technicalPreflightLines[0].contains("HAYT_UPSCALER"))
+
+        let pre26AndConflictCfg = makePreflightConfig(
+            fallbacks: [
+                EffectiveConfig.Fallback(key: "HAYT_METALFX_FG", value: "0", rule: "fallback:macos-pre26-no-mtl4"),
+                EffectiveConfig.Fallback(key: "HAYT_METAL4_CMD", value: "0", rule: "fallback:macos-pre26-no-mtl4"),
+            ],
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METALFX_FG", message: "disabled on macOS 15 (requires macOS 26+)"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL4_CMD", message: "disabled on macOS 15 (requires macOS 26+)"),
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_TYPO_KEY", message: "unknown variable 'HAYT_TYPO_KEY' (pass --allow-var HAYT_TYPO_KEY or HAYT_ALLOW_UNKNOWN=HAYT_TYPO_KEY for opt-in experiments)"),
+            ]
+        )
+        precondition(pre26AndConflictCfg.hasPreflightConflict)
+        precondition(pre26AndConflictCfg.preflightNotes.count == 2, "multi-key macos-pre26-no-mtl4 must collapse to 1 note + 1 conflict note: \(pre26AndConflictCfg.preflightNotes)")
+        let conflictNoteShell = pre26AndConflictCfg.preflightNotes(fixableKeys: []).first { $0.isConflict }
+        precondition(conflictNoteShell != nil && conflictNoteShell!.text.contains("HAYT_TYPO_KEY") && conflictNoteShell!.text.contains("shell") && !conflictNoteShell!.text.contains("Fix settings") && !conflictNoteShell!.text.contains("--allow-var"))
+        let conflictNoteFixable = pre26AndConflictCfg.preflightNotes(fixableKeys: ["HAYT_TYPO_KEY"]).first { $0.isConflict }
+        precondition(conflictNoteFixable != nil && conflictNoteFixable!.text.contains("Fix settings") && !conflictNoteFixable!.text.contains("--allow-var"))
+        precondition(pre26AndConflictCfg.technicalPreflightLines.count == 3)
+
+        // 28. Unified hardware-gated Speed Boost Tests catalog & zero-leak incremental toggles
+        let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
+        precondition(
+            m1_16 == [.rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            "unexpected M1 16 GB experiments: \(m1_16)"
+        )
+        let m1_16_pre26 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 15, raysEnabled: false)
+        precondition(
+            m1_16_pre26 == [.rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            "macOS <26 M1 must omit Metal 4 clampBarrier/nativeLodBias: \(m1_16_pre26)"
+        )
+        let m2_36 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 36, macosMajor: 27, raysEnabled: false)
+        precondition(
+            m2_36 == [.rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence],
+            "36 GB M2 must omit RAM-saving <=24GB tests: \(m2_36)"
+        )
+        let m4_64_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true)
+        precondition(m4_64_rt == [.noFence, .rtLane], "M4 64 GB RT must never show Apple 7-8 or <=24GB experiments: \(m4_64_rt)")
+        let m4_24_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 24, macosMajor: 27, raysEnabled: true)
+        precondition(m4_24_rt == [.noFence, .rtLane, .directTextures, .targetEvictAny, .firstLevel], "M4 24 GB RT mismatch: \(m4_24_rt)")
+        let m4_16_nort = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
+        precondition(m4_16_nort == [.noFence, .directTextures, .targetEvictAny, .firstLevel], "M4 16 GB No-RT must omit rtLane: \(m4_16_nort)")
+        let m5_16_nort = ExperimentCatalog.eligible(gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
+        precondition(m5_16_nort == [.noFence, .firstLevel], "M5 16 GB must not show M5 defaults directTextures/targetEvictAny: \(m5_16_nort)")
+        let m5_24_rt = ExperimentCatalog.eligible(gpuFamily: 10, fallbackApple7Or8: false, ramGB: 24, macosMajor: 27, raysEnabled: true)
+        precondition(m5_24_rt == [.noFence, .rtLane, .firstLevel], "M5 24 GB RT mismatch: \(m5_24_rt)")
+        let m4_old_os = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: true)
+        precondition(m4_old_os == [.noFence], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
+
+        precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
+        precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: true))
+        precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: true), "active experiments must stay visible even if invite was dismissed")
+        precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: true, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: false))
+        precondition(!ExperimentCatalog.shouldShowCard(eligible: [], needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
+
+        var expSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
+        for exp in ExperimentID.allCases {
+            expSet.setExperiment(exp, enabled: true)
+            precondition(expSet.isExperimentActive(exp), "expected \(exp) active")
+        }
+        precondition(expSet.anyExperimentActive)
+        precondition(expSet.environment["HAYT_MTL4_RT_LANE"] == "1")
+        precondition(expSet.environment["HAYT_FIRST_LEVEL"] == "1")
+        precondition(expSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
+        precondition(expSet.environment["HAYT_METAL_BOUNDS"] == "nobounds_compute")
+        precondition(expSet.environment["HAYT_METAL_NULL_GUARD"] == "1")
+        precondition(expSet.environment["HAYT_NATIVE_F16"] == "1")
+        precondition(expSet.environment["HAYT_AGX_FAST_VALU"] == "1")
+        precondition(expSet.environment["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] == "3")
+        precondition(expSet.environment["HAYT_MTL4_CLAMP_BARRIER"] == "1")
+        precondition(expSet.environment["HAYT_METAL_NATIVE_LOD_BIAS"] == "1")
+        precondition(expSet.environment["HAYT_DIRECT_TEXTURES"] == "1")
+        precondition(expSet.environment["HAYT_METAL_TARGET_EVICT_ANY"] == "1")
+        precondition(expSet.environment["HAYT_NOFENCE"] == "1")
+        precondition(expSet.environment["HAYT_METAL_MESH_PULL"] == nil)
+        expSet.disableAllExperiments()
+        precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
+        let expOffEnv = expSet.environment
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+            precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
+        }
+
+        // Shader pre-warm tagging & 1-click "Try all recommended" sizing
+        precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel])
+        var recM1 = Settings(exe: exe.path, folder: temp.path)
+        recM1.enableRecommendedExperiments(from: m1_16, ramGB: 16)
+        precondition(recM1.meshPullStep == nil, "M1 has mesh-pull by default")
+        precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNativeF16ValuEnabled && recM1.isDirectIndirectComputeEnabled && recM1.isClampBarrierEnabled && recM1.isNativeLodBiasEnabled && recM1.isNoFenceEnabled && recM1.isDirectTexturesEnabled && recM1.isTargetEvictAnyEnabled)
+        precondition(!recM1.isFirstLevelEnabled, "recommended batch must leave optional pop-in firstLevel off")
+        var recM2 = Settings(exe: exe.path, folder: temp.path)
+        recM2.enableRecommendedExperiments(from: m2_36, ramGB: 36)
+        precondition(recM2.meshPullStep == nil, "M2 has mesh-pull by default")
+        precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled)
+        var recM4 = Settings(exe: exe.path, folder: temp.path)
+        recM4.enableRecommendedExperiments(from: m4_64_rt, ramGB: 64)
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled)
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard)")
     }
 }

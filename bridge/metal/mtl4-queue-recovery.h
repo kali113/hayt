@@ -50,7 +50,11 @@ static _Atomic uint64_t mtl4_disp_recover_pending = 0;
 static _Atomic uint32_t mtl4_queue_gen = 1;
 static _Atomic uint32_t mtl4_disp_gen = 1;
 
-enum { MTL4_GEN_RING = 8 };
+// A retired queue can still deliver completion callbacks. Keep each generation's
+// counter distinct through the replacement limit and the one forced test swap.
+enum { MTL4_GEN_RING = 64 };
+_Static_assert((MTL4_GEN_RING & (MTL4_GEN_RING - 1)) == 0, "generation mask needs a power of two");
+_Static_assert(MTL4_GEN_RING > MTL4_MAX_QUEUE_REPLACES + 1, "queue generations must not share counters");
 #ifndef MTL4_SILENT_STALL_NS
 #define MTL4_SILENT_STALL_NS 8000000000ull
 #endif

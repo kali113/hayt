@@ -306,11 +306,26 @@ def default_last_session_log() -> Path:
 
 def frame_gen_mode(manifest: dict[str, str]) -> str:
     raw = (manifest.get("fg") or "").strip().lower()
-    if raw == "redstone":
+    if raw == "redstone" or raw.startswith("redstone/"):
         return "redstone"
     if not raw or raw in ("0", "false", "off", "no"):
         return "off"
     return "metalfx"
+
+
+def _redstone_variant_label(raw_fg: str) -> str:
+    raw = (raw_fg or "").strip().lower()
+    if not raw.startswith("redstone/"):
+        return ""
+    mapping = {
+        "3x": "3x",
+        "4x": "4x",
+        "ane": "ANE",
+        "ane-force": "ANE Force",
+        "ane-worker": "ANE Worker",
+    }
+    parts = [mapping[tok] for tok in raw.split("/")[1:] if tok in mapping]
+    return ", ".join(parts)
 
 
 def _fg_dropdown(fg_mode: str) -> str:
@@ -319,10 +334,13 @@ def _fg_dropdown(fg_mode: str) -> str:
     return "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)"
 
 
-def _fg_description(fg_mode: str) -> str:
+def _fg_description(fg_mode: str, raw_fg: str = "") -> str:
     if fg_mode == "metalfx":
         return "MetalFX FG ON (rendered-only native FPS reported; includes FG GPU cost)"
     if fg_mode == "redstone":
+        variant = _redstone_variant_label(raw_fg)
+        if variant:
+            return f"AMD Redstone FG ON ({variant}; rendered-only native FPS reported; includes FG GPU cost)"
         return "AMD Redstone FG ON (rendered-only native FPS reported; includes FG GPU cost)"
     return "OFF (pure native FPS)"
 
@@ -579,7 +597,7 @@ def generate_report(
         md_lines.append(f"- **Scene:** {scene}")
     if visuals_line:
         md_lines.append(f"- **Visuals:** {visuals_line}")
-    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode)}")
+    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode, manifest.get('fg') or '')}")
     md_lines.append(f"- **Cache Status:** {cache_state}{cache_detail}")
     md_lines.append("")
     if scripted:

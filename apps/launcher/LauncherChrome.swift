@@ -1090,12 +1090,11 @@ struct QuickPerformanceBar: View {
     var onMoreGraphics: () -> Void
 
     @ViewBuilder
-    private func controls(
+    private func primaryControls(
         showFG: Bool,
         fgPaused: Bool,
         fgChoices: [DropdownChoice],
-        capChoices: [DropdownChoice],
-        skipChoices: [DropdownChoice]
+        capChoices: [DropdownChoice]
     ) -> some View {
         if showFG {
             HStack(spacing: 6) {
@@ -1149,7 +1148,10 @@ struct QuickPerformanceBar: View {
             .disabled(s.running)
             .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
         }
+    }
 
+    @ViewBuilder
+    private func launchControls(skipChoices: [DropdownChoice]) -> some View {
         HStack(spacing: 6) {
             Text("Skip movies")
                 .font(.caption.weight(.semibold))
@@ -1168,6 +1170,19 @@ struct QuickPerformanceBar: View {
             .disabled(s.running)
             .help("Skips startup intro videos (or all Bink2 movies) to reach the menu faster.")
         }
+
+        let autoStartOn = Binding<Bool>(
+            get: { !(s.settings.values["HAYT_KEYS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+            set: { s.settings.values["HAYT_KEYS"] = $0 ? "menu:Enter" : nil }
+        )
+        Toggle("Auto-load", isOn: autoStartOn)
+            .toggleStyle(.checkbox)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(s.running)
+            .help("Automatically presses Enter on startup and menu screens to load straight into your save, then turns off once in game (HAYT_KEYS=menu:Enter).")
     }
 
     var body: some View {
@@ -1205,29 +1220,29 @@ struct QuickPerformanceBar: View {
 
         let row = ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                controls(
+                primaryControls(
                     showFG: showFG,
                     fgPaused: fgPaused,
                     fgChoices: fgChoices,
-                    capChoices: capChoices,
-                    skipChoices: skipChoices
+                    capChoices: capChoices
                 )
+                launchControls(skipChoices: skipChoices)
                 Spacer(minLength: 6)
                 moreLink
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    controls(
+                    primaryControls(
                         showFG: showFG,
                         fgPaused: fgPaused,
                         fgChoices: fgChoices,
-                        capChoices: capChoices,
-                        skipChoices: skipChoices
+                        capChoices: capChoices
                     )
                     Spacer(minLength: 0)
                 }
-                HStack {
-                    Spacer()
+                HStack(spacing: 10) {
+                    launchControls(skipChoices: skipChoices)
+                    Spacer(minLength: 6)
                     moreLink
                 }
             }
@@ -1908,7 +1923,7 @@ struct StickyLaunchBar: View {
             if s.settings.exe.isEmpty { return "Choose your game" }
             if memBlocked { return "Exceeds memory limit" }
             switch s.prewarmState {
-            case .coldPending(let secs): return "Shader prep starts in \(secs)s"
+            case .coldPending(let secs): return "Starter shaders prepare in \(secs)s"
             case .warming(let p):
                 let stepInfo = p?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
                     ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
@@ -1923,7 +1938,13 @@ struct StickyLaunchBar: View {
                     ? "Launching after prep · \(stepTag)\(stageText)"
                     : "\(stepTag)\(stageText)"
             case .failed: return "Shader prep failed"
-            case .checking, .warm, .idle: return "Ready to play"
+            case .checking, .warm, .idle:
+                if let cfg = s.effectiveConfig, !cfg.preflightNotes.isEmpty {
+                    return cfg.hasPreflightConflict
+                        ? "Ready to play · settings issue"
+                        : "Ready to play · settings adjusted"
+                }
+                return "Ready to play"
             }
         }()
         let subtitleLabel: String = {
@@ -1935,6 +1956,19 @@ struct StickyLaunchBar: View {
             }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
+            }
+            if !s.running && !s.settings.exe.isEmpty {
+                switch s.prewarmState {
+                case .coldPending:
+                    return "Starting soon so launch is smooth — new areas or effects may still stutter once on first visit."
+                case .warming(let prog):
+                    let detail = prog?.detailLine ?? "Scanning shader pack…"
+                    return "\(detail) · new areas may stutter once, then stay smooth"
+                case .failed(let msg):
+                    return msg
+                case .checking, .warm, .idle:
+                    break
+                }
             }
             return s.settings.recipeSummary(effective: s.effectiveConfig, fsrInstalled: s.fsrInstalled, redstoneInstalled: s.redstoneInstalled)
         }()
@@ -1976,6 +2010,7 @@ struct StickyLaunchBar: View {
                 HStack(spacing: 8) {
                     Text(statusLabel)
                         .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.95))
                     if s.running && !s.settingUp && s.launchPhase.isPreparing {
                         if let badge = s.launchPhase.badgeText {
@@ -2017,6 +2052,32 @@ struct StickyLaunchBar: View {
                 }
             }
             Spacer()
+            if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
+                switch s.prewarmState {
+                case .coldPending:
+                    Button("Prepare now") {
+                        s.startBackgroundPrewarm(fullSpeed: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .warming:
+                    if !s.launchAfterPrewarm {
+                        Button("Cancel") {
+                            s.cancelBackgroundPrewarm(resetToIdle: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                case .failed:
+                    Button("Retry") {
+                        s.startBackgroundPrewarm(fullSpeed: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .checking, .warm, .idle:
+                    EmptyView()
+                }
+            }
             HStack(spacing: 0) {
                 Button(action: onPrimaryAction) {
                     HStack(spacing: 7) {

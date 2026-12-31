@@ -141,20 +141,23 @@ enum SwitchLine {
     }
 
     private static let fallbackKnownKeys: Set<String> = [
-        "HAYT_ALPHA_LIGHT", "HAYT_AMBIENT", "HAYT_AMBIENT_FLOOR", "HAYT_AMBIENT_REFLECT_FLOOR",
+        "HAYT_AGX_FAST_VALU", "HAYT_ALPHA_LIGHT", "HAYT_AMBIENT", "HAYT_AMBIENT_FLOOR", "HAYT_AMBIENT_REFLECT_FLOOR",
         "HAYT_AMBIENT_SETTLE", "HAYT_AMBIENT_SKY", "HAYT_APU_ASYNC", "HAYT_AUDIO_CUSHION_MS",
-        "HAYT_AUDIO_DIAG", "HAYT_AUDIO_PRIORITY", "HAYT_AUDIO_STEADY", "HAYT_DSP_ASYNC",
+        "HAYT_AUDIO_DIAG", "HAYT_AUDIO_PRIORITY", "HAYT_AUDIO_STEADY", "HAYT_DIRECT_TEXTURES", "HAYT_DSP_ASYNC",
         "HAYT_DSTORAGE_BATCH", "HAYT_DSTORAGE_MEMCACHE", "HAYT_DSTORAGE_MEMCACHE_CHECK",
         "HAYT_DSTORAGE_MEMCACHE_MB", "HAYT_DSTORAGE_MEMCACHE_ZLIB", "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB",
         "HAYT_DSTORAGE_ZLIB", "HAYT_FPS_CAP", "HAYT_FRAME_RATE", "HAYT_FSR4", "HAYT_FSR4_MODE",
         "HAYT_HDR_PAPER_WHITE", "HAYT_HDR_SHADOWS", "HAYT_LOW_LATENCY", "HAYT_METAL4_CMD",
         "HAYT_METALFX_FG_PROJECT", "HAYT_METALFX_FG_SETTLE", "HAYT_METALFX_FG_SPACING",
         "HAYT_METALFX_SHARPNESS", "HAYT_METAL_BOUNDS", "HAYT_METAL_BUDGET_GB", "HAYT_METAL_COLORSPACE",
-        "HAYT_METAL_DISPLAY_SYNC", "HAYT_METAL_F16_RNE", "HAYT_METAL_FPS_OVERLAY",
+        "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_METAL_DISPLAY_SYNC", "HAYT_METAL_F16_RNE", "HAYT_METAL_FPS_OVERLAY",
         "HAYT_METAL_GOVERNOR", "HAYT_METAL_GOVERNOR_GB", "HAYT_METAL_HUD_SCALE",
-        "HAYT_METAL_INIT_PROBE_RAYS", "HAYT_METAL_MTL4_COMPILER", "HAYT_METAL_NO_APP_NAP",
-        "HAYT_METAL_NULL_GUARD", "HAYT_METAL_RECT_VERTEX",
-        "HAYT_METAL_SINGLE_CLAMP", "HAYT_METAL_STATS", "HAYT_MTL4_FX", "HAYT_NOFENCE", "HAYT_NO_HANG_WATCHDOG",
+        "HAYT_METAL_INIT_PROBE_RAYS", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_AB",
+        "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB", "HAYT_METAL_MESH_PULL_MORE",
+        "HAYT_METAL_MTL4_COMPILER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_METAL_NO_APP_NAP", "HAYT_METAL_NULL_GUARD",
+        "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_RECT_VERTEX",
+        "HAYT_METAL_SINGLE_CLAMP", "HAYT_METAL_STATS", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_MTL4_CLAMP_BARRIER",
+        "HAYT_MTL4_FX", "HAYT_MTL4_RT_LANE", "HAYT_NATIVE_F16", "HAYT_NOFENCE", "HAYT_NO_HANG_WATCHDOG",
         "HAYT_PREWARM_PIPELINES", "HAYT_RAYS", "HAYT_RAY_SKIP", "HAYT_SERIES_S_POOLS",
         "HAYT_SHADOW_26", "HAYT_SPATIAL_QUEUE", "HAYT_WAIT_FOR_CULL", "HAYT_WIRE_OVERLAY",
     ]
@@ -296,12 +299,12 @@ enum SwitchLine {
 enum ConfigMapping {
     /// The player's own controls: a shared config neither carries nor changes them.
     static let personal: Set<String> = Set(inputOptions.map(\.id)).union(PadOptions.keys)
-        .union(["HAYT_DUALSENSE_SWIPES", "HAYT_MOUSE_PAD", "HAYT_STEER_RAMP"])
+        .union(["HAYT_DUALSENSE_SWIPES", "HAYT_KEYS", "HAYT_MOUSE_PAD", "HAYT_STEER_RAMP"])
 
     /// Switches that describe one machine's install or session, or that the launcher adds by itself.
     static let machine: Set<String> = [
         "HAYT_TITLE_PROFILE", "HAYT_GAME_DIR", "HAYT_WINE_ARM64", "HAYT_ARM64_TRANSLATOR",
-        "HAYT_METAL_HITCH_MS", "HAYT_GPU", "RAYS_PLUS", "HAYT_RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
+        "HAYT_METAL_HITCH_MS", "HAYT_GPU", "HAYT_MODS", "RAYS_PLUS", "HAYT_RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
     ]
 
     /// The ARM64 Wine translator choice (CrossArch or FEX) depends on what this Mac has installed: kept on apply.
@@ -327,13 +330,12 @@ enum ConfigMapping {
         return out
     }
 
-    /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
-    /// runtime and the player's controls stay as they are.
-    static func apply(_ switches: [String: String], to current: Settings) -> Settings {
-        var out = current
-        out.values = current.values.filter { !shareable($0.key) }
-        out.extra = current.extra.filter { !shareable($0.key) }
-        var rest = switches.filter { shareable($0.key) || $0.key == "HAYT_RAYS" }
+    static func mergeable(_ key: String) -> Bool {
+        shareable(key) || key == "HAYT_RAYS" || key == "HAYT_MODS"
+    }
+
+    private static func applyNormalized(_ switches: [String: String], to out: inout Settings) {
+        var rest = switches
         if let haytRays = rest.removeValue(forKey: "HAYT_RAYS"), rest["RAYS"] == nil {
             rest["RAYS"] = haytRays
         }
@@ -345,22 +347,47 @@ enum ConfigMapping {
         let known = Set(upscaler.choices.map(\.0))
         if let fsr, fsr != "0" {
             let choice = "fsr4-" + (mode ?? "lite")
-            if choice != "fsr4-lite" && known.contains(choice) { out.values[upscaler.id] = choice }
+            if choice == "fsr4-lite" {
+                out.values[upscaler.id] = nil
+            } else if known.contains(choice) {
+                out.values[upscaler.id] = choice
+            }
         } else if let path, known.contains(path), !path.hasPrefix("fsr4-") {
             out.values[upscaler.id] = path
         } else if fsr == "0" {
             out.values[upscaler.id] = "temporal"
         }
 
-        if let quality = rest.removeValue(forKey: renderQuality.id), !["balanced", "58%"].contains(quality) {
-            out.values[renderQuality.id] = quality
+        if let quality = rest.removeValue(forKey: renderQuality.id) {
+            out.values[renderQuality.id] = ["balanced", "58%"].contains(quality) ? nil : quality
         }
 
         let options = Set(allOptions.map(\.id))
         for (key, value) in rest {
             if options.contains(key) { out.values[key] = value } else { out.extra[key] = value }
         }
+    }
+
+    /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
+    /// runtime, local mod activation, and the player's controls stay as they are.
+    static func apply(_ switches: [String: String], to current: Settings) -> Settings {
+        var out = current
+        out.values = current.values.filter { !shareable($0.key) }
+        out.extra = current.extra.filter { !shareable($0.key) }
+        let rest = switches.filter { shareable($0.key) || $0.key == "HAYT_RAYS" }
+        applyNormalized(rest, to: &out)
         return out
+    }
+
+    /// Merges only the supplied switches into `current`, keeping all untouched settings intact.
+    /// Accepts local `HAYT_MODS` in addition to shareable switches, while still leaving personal
+    /// controls and machine paths unchanged.
+    static func merge(_ switches: [String: String], into current: Settings) -> (settings: Settings, appliedCount: Int) {
+        let filtered = switches.filter { mergeable($0.key) }
+        guard !filtered.isEmpty else { return (current, 0) }
+        var out = current
+        applyNormalized(filtered, to: &out)
+        return (out, filtered.count)
     }
 }
 

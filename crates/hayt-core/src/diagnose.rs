@@ -640,6 +640,7 @@ pub struct SessionLogSummary {
     pub redstone_ane_untested: bool,
     pub redstone_ane_fallbacks: u32,
     pub redstone_ane_busy_total: u32,
+    pub mesh_pull_dropped_total: u32,
     pub snap_markers: Vec<SnapMarker>,
 }
 
@@ -888,6 +889,14 @@ pub fn parse_session_log(
             && let Some(busy) = extract_u32_kv(line, "busy=")
         {
             s.redstone_ane_busy_total = s.redstone_ane_busy_total.saturating_add(busy);
+        }
+        if lower.contains("mesh-pull (5 s):")
+            && let Some(dropped) = extract_u32_kv(line, "dropped=")
+        {
+            s.mesh_pull_dropped_total = s.mesh_pull_dropped_total.saturating_add(dropped);
+        }
+        if lower.contains("did not fit the scratch ring") {
+            s.mesh_pull_dropped_total = s.mesh_pull_dropped_total.saturating_add(extract_u32_kv(line, "draws=").unwrap_or(1).max(1));
         }
         if lower.contains("redstone")
             && !lower.contains("falling back to gpu redstone")
@@ -1537,6 +1546,163 @@ pub fn analyze_session(
         });
     }
 
+    let mesh_pull_active = !matches!(resolved.get("HAYT_METAL_MESH_PULL").trim(), "" | "0");
+    // Rule 3c: Opt-in Speed Boost experiments active during a crash, GPU fault, or mesh-pull ring drop
+    let (active_exp_names, active_exp_rollbacks, active_exp_rebuilds_shaders) = {
+        let mut names: Vec<&'static str> = Vec::new();
+        let mut rollbacks: BTreeMap<String, String> = BTreeMap::new();
+        let mut rebuilds = false;
+        let is_opt_in = |key: &str| {
+            resolved
+                .entries
+                .get(key)
+                .is_some_and(|e| matches!(e.source, ValueSource::ExplicitEnv | ValueSource::Workaround(_)))
+        };
+        // (On by default on Apple 7-8: an experiment only where it was asked for.)
+        if is_opt_in("HAYT_METAL_MESH_PULL") && mesh_pull_active {
+            names.push("Faster 3D geometry (Mesh-Pull)");
+            rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        if resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
+            names.push("Faster 2D effects & menus");
+            rollbacks.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        let bounds = resolved.get("HAYT_METAL_BOUNDS").trim().to_ascii_lowercase();
+        if matches!(bounds.as_str(), "nobounds_compute" | "graphics") {
+            names.push("Faster background GPU work");
+            rollbacks.insert(
+                "HAYT_METAL_BOUNDS".to_owned(),
+                if resolved.host.gpu_family <= 8 { "1" } else { "0" }.to_owned(),
+            );
+            rebuilds = true;
+        }
+        if resolved.host.gpu_family <= 8 {
+            let f16_on = is_opt_in("HAYT_NATIVE_F16") && resolved.get("HAYT_NATIVE_F16").trim() == "1";
+            let valu_on = is_opt_in("HAYT_AGX_FAST_VALU") && resolved.get("HAYT_AGX_FAST_VALU").trim() == "1";
+            if f16_on || valu_on {
+                names.push("Faster 16-bit GPU math");
+                rollbacks.insert("HAYT_NATIVE_F16".to_owned(), "0".to_owned());
+                rollbacks.insert("HAYT_AGX_FAST_VALU".to_owned(), "0".to_owned());
+                rebuilds = true;
+            }
+            let dic = resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE").trim();
+            if is_opt_in("HAYT_METAL_DIRECT_INDIRECT_COMPUTE") && !dic.is_empty() && dic != "0" {
+                names.push("Faster GPU compute dispatch");
+                rollbacks.insert("HAYT_METAL_DIRECT_INDIRECT_COMPUTE".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_MTL4_CLAMP_BARRIER") && resolved.get("HAYT_MTL4_CLAMP_BARRIER").trim() == "1" {
+                names.push("Lighter Metal 4 barriers");
+                rollbacks.insert("HAYT_MTL4_CLAMP_BARRIER".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_METAL_NATIVE_LOD_BIAS") && resolved.get("HAYT_METAL_NATIVE_LOD_BIAS").trim() == "1" {
+                names.push("Native texture sharpness math");
+                rollbacks.insert("HAYT_METAL_NATIVE_LOD_BIAS".to_owned(), "0".to_owned());
+            }
+        }
+        let nf = resolved.get("HAYT_NOFENCE").trim();
+        if !nf.is_empty() && nf != "0" {
+            names.push("Faster fog & lighting");
+            rollbacks.insert("HAYT_NOFENCE".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        let rtl = resolved.get("HAYT_MTL4_RT_LANE").trim();
+        // (On by default on Apple 10.)
+        if is_opt_in("HAYT_MTL4_RT_LANE") && !rtl.is_empty() && rtl != "0" {
+            names.push("Parallel ray-tracing updates");
+            rollbacks.insert("HAYT_MTL4_RT_LANE".to_owned(), "0".to_owned());
+        }
+        if resolved.host.gpu_family <= 9 {
+            if is_opt_in("HAYT_DIRECT_TEXTURES") && resolved.get("HAYT_DIRECT_TEXTURES").trim() == "1" {
+                names.push("Direct texture memory");
+                rollbacks.insert("HAYT_DIRECT_TEXTURES".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_METAL_TARGET_EVICT_ANY") && resolved.get("HAYT_METAL_TARGET_EVICT_ANY").trim() == "1" {
+                names.push("Free idle render targets");
+                rollbacks.insert("HAYT_METAL_TARGET_EVICT_ANY".to_owned(), "0".to_owned());
+            }
+        }
+        if resolved.get("HAYT_FIRST_LEVEL").trim() == "1" {
+            names.push("Lower memory spikes");
+            rollbacks.insert("HAYT_FIRST_LEVEL".to_owned(), "0".to_owned());
+        }
+        (names, rollbacks, rebuilds)
+    };
+    if log_summary.mesh_pull_dropped_total > 0 && mesh_pull_active {
+        findings.push(DiagnosisFinding {
+            id: "mesh-pull-ring-dropped".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "Faster 3D geometry (Mesh-Pull) ring overflowed ({} dropped draw(s))",
+                log_summary.mesh_pull_dropped_total
+            ),
+            detail: "The compute mesh-pull scratch ring ran out of room during busy frames. Give it more room (HAYT_METAL_MESH_PULL, in MiB), or turn Mesh-Pull off.".to_owned(),
+            rule: "log:mesh-pull-ring-dropped".to_owned(),
+        });
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+        push_pinpointed(TroubleshootCandidate {
+            id: "disable-mesh-pull".to_owned(),
+            title: "Turn off Faster 3D geometry (Mesh-Pull)".to_owned(),
+            reason: "Stops mesh-pull scratch ring drops while keeping all other settings intact."
+                .to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: true,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+    let experiment_fault_seen = log_summary.gpu_errors_max > 0
+        || log_summary.mtl4_halted
+        || log_summary.mtl4_semaphore_timeout
+        || log_summary.mtl4_queue_recovery_limit
+        || log_summary.mtl4_silent_stall
+        || log_summary.guest_crash_exception.is_some()
+        || log_summary.exit_code.is_some_and(|c| c != 0);
+    if experiment_fault_seen && !active_exp_names.is_empty() {
+        let severity = if log_summary.gpu_errors_max > 0
+            || log_summary.mtl4_halted
+            || log_summary.guest_crash_exception.is_some()
+        {
+            FindingSeverity::Critical
+        } else {
+            FindingSeverity::Warning
+        };
+        findings.push(DiagnosisFinding {
+            id: "active-experiments-fault".to_owned(),
+            severity,
+            title: format!(
+                "Session hit an error while opt-in speed experiments were active ({})",
+                active_exp_names.join(", ")
+            ),
+            detail: "Turn off the active speed experiments and retry to confirm whether one of them caused the crash or GPU error.".to_owned(),
+            rule: "config:active-experiments-fault".to_owned(),
+        });
+        push_pinpointed(TroubleshootCandidate {
+            id: "disable-active-experiments".to_owned(),
+            title: "Turn off active speed experiments".to_owned(),
+            reason: format!(
+                "Disables {} and retries on proven baseline defaults.",
+                active_exp_names.join(", ")
+            ),
+            env_overrides: active_exp_rollbacks,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: active_exp_rebuilds_shaders,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+
     // Rule 4: Metal 4 semaphore timeout / queue recovery halt / fatal GPU fault
     if log_summary.mtl4_halted
         || log_summary.mtl4_semaphore_timeout
@@ -1939,19 +2105,13 @@ pub fn analyze_session(
     if auto_pipeline_stalls {
         let (title, detail) = if clean_caching_session {
             (
-                format!(
-                    "In-game scene effects cached during play ({} skipped draw(s) across {} window(s))",
-                    log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
-                ),
-                "Metal compiled new scene-specific pipelines as you entered new areas or effects. That is normal on early runs or after changing graphics settings, and those effects are now saved for future runs (no need to reset your shader cache). You can also run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`) to prebuild more upfront.".to_owned(),
+                "New in-game effects saved during play".to_owned(),
+                "New areas and visual effects compiled once as you visited them and are now saved for future runs. No need to reset your shader cache — or click Prepare all pipelines to build more upfront.".to_owned(),
             )
         } else {
             (
-                format!(
-                    "In-game pipeline compilation stalls ({} skipped draw(s) across {} window(s))",
-                    log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
-                ),
-                "New Metal pipelines compiled during play alongside a cache or GPU error. Address the primary cache/GPU finding above first, then run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`).".to_owned(),
+                "In-game shader compilation stalled during an error".to_owned(),
+                "New effects were compiling alongside a cache or GPU error. Fix the primary error above first, then run Prepare all pipelines.".to_owned(),
             )
         };
         findings.push(DiagnosisFinding {
@@ -1965,10 +2125,7 @@ pub fn analyze_session(
         findings.push(DiagnosisFinding {
             id: "first-run-shader-caching".to_owned(),
             severity: FindingSeverity::Tip,
-            title: format!(
-                "Normal first-run effect caching ({} skipped draw(s))",
-                log_summary.pipeline_skips_total
-            ),
+            title: "Normal first-run effect caching".to_owned(),
             detail: "New scene-specific effects compiled once during play and are now saved in your shader cache, so future visits to those areas will be smoother. Do not reset your shader cache unless you see visual corruption or load errors.".to_owned(),
             rule: "log:first-run-caching".to_owned(),
         });
@@ -2207,19 +2364,15 @@ pub fn analyze_session(
             }
         }
         if !changed_since_last_good.is_empty() {
-            let names: Vec<&str> = changed_since_last_good
-                .iter()
-                .map(|c| c.key.as_str())
-                .collect();
             findings.push(DiagnosisFinding {
                 id: "changed-since-last-good".to_owned(),
                 severity: FindingSeverity::Tip,
                 title: format!(
-                    "{} default(s) changed since your last clean session on v{}",
+                    "{} engine default(s) updated since your last clean session (v{})",
                     changed_since_last_good.len(),
                     lkg.version
                 ),
-                detail: format!("Changed soaking defaults: {}", names.join(", ")),
+                detail: "No action needed if the game runs fine — your next clean session updates this baseline automatically. If a new glitch or crash started after updating, try the marked rollback test in Suggested Fixes below.".to_owned(),
                 rule: "history:last-known-good".to_owned(),
             });
         }
@@ -2419,19 +2572,16 @@ pub fn analyze_session(
                     .unwrap_or_default();
                 format!("Frequent gameplay hitches detected{worst}. Top pacing checks:")
             } else if auto_pipeline_stalls {
-                format!(
-                    "New in-game effects compiled during play ({} skipped draws). They are now saved for future visits, or run Prepare all pipelines to prebuild more upfront.",
-                    log_summary.pipeline_skips_total
-                )
+                "New in-game effects compiled during play. They are now saved for future visits, or run Prepare all pipelines to build more upfront.".to_owned()
             } else {
-                "Session log is clean; defaults changed since your last clean session.".to_owned()
+                "Session log looks clean. An engine default changed since your last clean session — no action needed unless you noticed a new issue (see Suggested Fixes below).".to_owned()
             }
         }
         TriageConfidence::Clean => {
             if log_summary.has_log {
-                "Session log looks clean (0 GPU errors). Pass --symptom <water|flicker|fg|stutter|crash|memory> for guided checks.".to_owned()
+                "Session log looks clean (0 GPU errors). Choose a symptom above if you noticed an issue.".to_owned()
             } else {
-                "No session log found yet. Pass --symptom <water|flicker|fg|stutter|crash|memory> for guided checks.".to_owned()
+                "No session log found yet. Play a session or choose a symptom above for guided checks.".to_owned()
             }
         }
     };
@@ -2847,6 +2997,10 @@ impl DiagnosisReport {
             self.log_summary.redstone_ane_busy_total
         ));
         out.push_str(&format!(
+            "    \"mesh_pull_dropped_total\": {},\n",
+            self.log_summary.mesh_pull_dropped_total
+        ));
+        out.push_str(&format!(
             "    \"snap_markers_count\": {}\n",
             self.log_summary.snap_markers.len()
         ));
@@ -2977,6 +3131,19 @@ fn is_internal_override_key(key: &str) -> bool {
             | "HAYT_VISUAL_SHOT_FG"
             | "HAYT_HOST_CAPS"
             | "HAYT_METAL_CACHE"
+            | "HAYT_ARM64_TRANSLATOR"
+            | "HAYT_WINE_ARM64"
+            | "HAYT_GPU"
+            | "HAYT_GAME_DIR"
+            | "HAYT_CACHE_DIR"
+            | "HAYT_DATA_DIR"
+            | "HAYT_LAUNCHER_PRESET"
+            | "HAYT_APP"
+            | "HAYT_TITLE_PROFILE"
+            | "HAYT_METAL_HITCH_MS"
+            | "HAYT_DISPLAY_MODE_EXPLICIT"
+            | "HAYT_PREFERRED_DISPLAY_EXPLICIT"
+            | "HAYT_PREFERRED_DISPLAY_NAME"
     )
 }
 
@@ -3837,6 +4004,11 @@ mod tests {
         env.insert("HAYT_REPO_ROOT".to_owned(), "/tmp/repo".to_owned());
         env.insert("HAYT_WORKAROUNDS_FILE".to_owned(), "/tmp/wa.toml".to_owned());
         env.insert("HAYT_VISUAL_SHOT_DIR".to_owned(), "/tmp/snaps".to_owned());
+        env.insert("HAYT_ARM64_TRANSLATOR".to_owned(), "mast".to_owned());
+        env.insert("HAYT_WINE_ARM64".to_owned(), "1".to_owned());
+        env.insert("HAYT_GPU".to_owned(), "metal".to_owned());
+        env.insert("HAYT_GAME_DIR".to_owned(), "Z:\\Users\\tester\\game".to_owned());
+        env.insert("HAYT_CACHE_DIR".to_owned(), "/tmp/cache".to_owned());
         env.insert("HAYT_METAL_CANONICAL_SPANS".to_owned(), "0".to_owned());
         let resolved = resolve(&ResolveInput {
             host: sample_host(9, 64, WineRuntime::Arm64Mast),
@@ -4545,5 +4717,144 @@ mod tests {
                 pair[1].id
             );
         }
+    }
+
+    #[test]
+    fn active_experiments_fault_pinpoints_rollback_and_clean_run_stays_quiet() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_NOFENCE".to_owned(), "1".to_owned());
+        env.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "1".to_owned());
+        env.insert("HAYT_METAL_BOUNDS".to_owned(), "nobounds_compute".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=90 hitches=0 skipped=0\n";
+        let fault_report = analyze_session(
+            fault_log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(fault_report.confidence, TriageConfidence::Pinpointed);
+        assert!(fault_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &fault_report.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_NOFENCE").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_RECT_VERTEX").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_BOUNDS").map(String::as_str), Some("1"));
+
+        let clean_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=25.0 gpu_ms=35.0 gpu_errors=0 worst_ms=45 hitches=0 skipped=0\n";
+        let clean_report = analyze_session(
+            clean_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!clean_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!clean_report.candidates.iter().any(|c| c.id == "disable-active-experiments"));
+    }
+
+    #[test]
+    fn mesh_pull_ring_drops_pinpoint_disable_mesh_pull() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            hayt_metal: mesh-pull (5 s): draws=4100 groups=82000 peak=255.8/256 MiB dropped=12\n\
+            metal frame summary frame=100 fps=24.0 gpu_ms=38.0 gpu_errors=0 worst_ms=48 hitches=0 skipped=0\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.log_summary.mesh_pull_dropped_total, 12);
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report.findings.iter().any(|f| f.id == "mesh-pull-ring-dropped"));
+        assert_eq!(report.candidates[0].id, "disable-mesh-pull");
+        assert_eq!(report.candidates[0].env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
+
+        // The line this build says it with, and the ring the chip has by default.
+        let default = resolve(&ResolveInput { host: sample_host(7, 16, WineRuntime::Arm64Mast), ..Default::default() });
+        let log = "hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            WARN hayt_gpu::metal::mesh_pull: HAYT_METAL_MESH_PULL: draws did not fit the scratch ring and drew nothing; mesh draws stay mesh draws from here on draws=7 mib=384\n";
+        let report = analyze_session(log, None, Some(0), &default, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert_eq!(report.log_summary.mesh_pull_dropped_total, 7);
+        assert_eq!(report.candidates[0].id, "disable-mesh-pull");
+    }
+
+    #[test]
+    fn cross_family_opt_in_experiments_only_trigger_rollback_where_not_default() {
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=60 hitches=0 skipped=0\n";
+
+        // 1. Apple 7 with opt-in HAYT_NATIVE_F16=1 -> pinpoints rollback with shader rebuild.
+        let mut a7_env = BTreeMap::new();
+        a7_env.insert("HAYT_NATIVE_F16".to_owned(), "1".to_owned());
+        let a7_res = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: a7_env,
+            ..Default::default()
+        });
+        let a7_rep = analyze_session(fault_log, None, Some(0), &a7_res, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(a7_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert_eq!(a7_rep.candidates[0].id, "disable-active-experiments");
+        assert!(a7_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a7_rep.candidates[0].env_overrides.get("HAYT_NATIVE_F16").map(String::as_str), Some("0"));
+
+        // 2. Apple 9 with DEFAULT HAYT_NATIVE_F16=1 -> must NOT flag active-experiments-fault.
+        let a9_def = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let a9_def_rep = analyze_session(fault_log, None, Some(0), &a9_def, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(!a9_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+
+        // 3. Apple 9 with opt-in HAYT_DIRECT_TEXTURES=1 -> pinpoints rollback (no shader rebuild).
+        let mut a9_dt_env = BTreeMap::new();
+        a9_dt_env.insert("HAYT_DIRECT_TEXTURES".to_owned(), "1".to_owned());
+        let a9_dt_res = resolve(&ResolveInput {
+            host: sample_host(9, 24, WineRuntime::Arm64Mast),
+            explicit_env: a9_dt_env,
+            ..Default::default()
+        });
+        let a9_dt_rep = analyze_session(fault_log, None, Some(0), &a9_dt_res, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(a9_dt_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!a9_dt_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a9_dt_rep.candidates[0].env_overrides.get("HAYT_DIRECT_TEXTURES").map(String::as_str), Some("0"));
+
+        // 4. Apple 10 16 GB where HAYT_DIRECT_TEXTURES=1 is default -> must NOT flag active-experiments-fault.
+        let a10_def = resolve(&ResolveInput {
+            host: sample_host(10, 16, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let a10_def_rep = analyze_session(fault_log, None, Some(0), &a10_def, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(!a10_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
     }
 }

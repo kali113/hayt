@@ -598,6 +598,23 @@ int main(void) {
                 mtl4_note_q4_done(1, fake_now_ns);
                 assert(atomic_load(&mtl4_gen_inflight[2]) == 0);
             }
+
+            // Keep a submission outstanding on the first queue until after each
+            // possible replacement. Its late completion must not hide a stall.
+            for (uint32_t swaps = 1; swaps <= MTL4_MAX_QUEUE_REPLACES + 1; swaps++) {
+                uint32_t active = 1 + swaps;
+                uint32_t slot = active & (MTL4_GEN_RING - 1);
+                atomic_store(&mtl4_queue_gen, 1);
+                atomic_store(&mtl4_gen_inflight[1], 0);
+                mtl4_note_q4_commit(1, fake_now_ns);
+                atomic_store(&mtl4_gen_inflight[slot], 0);
+                atomic_store(&mtl4_queue_gen, active);
+                mtl4_note_q4_commit(active, fake_now_ns);
+                mtl4_note_q4_done(1, fake_now_ns);
+                assert(atomic_load(&mtl4_gen_inflight[slot]) == 1);
+                mtl4_note_q4_done(active, fake_now_ns);
+                assert(atomic_load(&mtl4_gen_inflight[slot]) == 0);
+            }
             completion_word = NULL;
         }
     }

@@ -1424,7 +1424,7 @@ fn maybe_promote_execute_thread() {
     if next < EXEC_PROMOTE_THRESHOLD {
         return;
     }
-    let Some(target) = crate::list::metal::record_qos_execute_precedence() else {
+    let Some(target) = crate::list::metal::record_qos_execute_target() else {
         return;
     };
     static PROMOTED_EXEC_THREADS: std::sync::atomic::AtomicU32 =
@@ -1433,25 +1433,51 @@ fn maybe_promote_execute_thread() {
         (cur < MAX_PROMOTED_EXEC_THREADS).then_some(cur + 1)
     });
     if let Ok(slot) = slot {
-        let (ok, qos_err, prev_importance, rt_kr) =
-            super::bridge::promote_current_thread_precedence(target);
-        if ok {
-            tracing::info!(
-                slot,
-                target,
-                prev_importance,
-                rt_kr,
-                "metal: promoted ExecuteCommandLists thread to Mach precedence {target}"
-            );
-        } else {
-            tracing::warn!(
-                slot,
-                target,
-                prev_importance,
-                qos_err,
-                rt_kr,
-                "metal: failed to promote ExecuteCommandLists thread precedence"
-            );
+        match target {
+            crate::list::metal::ExecuteQosTarget::QosRel(rel) => {
+                let (ok, qos_err, qos_rc, rt_kr) =
+                    super::bridge::promote_current_thread_qos_rel(rel);
+                if ok {
+                    tracing::info!(
+                        slot,
+                        relative = rel,
+                        qos_rc,
+                        rt_kr,
+                        "metal: promoted ExecuteCommandLists thread to USER_INTERACTIVE QoS (rel={rel})"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot,
+                        relative = rel,
+                        qos_err,
+                        qos_rc,
+                        rt_kr,
+                        "metal: failed to promote ExecuteCommandLists thread QoS"
+                    );
+                }
+            }
+            crate::list::metal::ExecuteQosTarget::Precedence(imp) => {
+                let (ok, qos_err, prev_importance, rt_kr) =
+                    super::bridge::promote_current_thread_precedence(imp);
+                if ok {
+                    tracing::info!(
+                        slot,
+                        target = imp,
+                        prev_importance,
+                        rt_kr,
+                        "metal: promoted ExecuteCommandLists thread to Mach precedence {imp}"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot,
+                        target = imp,
+                        prev_importance,
+                        qos_err,
+                        rt_kr,
+                        "metal: failed to promote ExecuteCommandLists thread precedence"
+                    );
+                }
+            }
         }
     }
 }

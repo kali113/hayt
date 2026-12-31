@@ -269,6 +269,18 @@ fn bink_hooked() -> bool {
     false
 }
 
+/// Returns whether `BinkNextFrame` should return without invoking the original
+/// advance after `BinkGoto(..., frames, BINKGOTOQUICK)`. When `BinkGoto` already
+/// positioned `FrameNum` on the final frame, calling `BinkNextFrame` immediately
+/// wraps `FrameNum` back to 1 and replays the entire movie.
+pub(crate) fn should_skip_orig_next_frame(
+    frames: u32,
+    frame_after: u32,
+    goto_present: bool,
+) -> bool {
+    frames > 1 && goto_present && frame_after >= frames
+}
+
 #[cfg(windows)]
 mod bink {
     use super::*;
@@ -298,6 +310,8 @@ mod bink {
     struct FastHandle {
         handle: usize,
         jumped: bool,
+        frames: u32,
+        opened_at: std::time::Instant,
     }
 
     static FAST_HANDLES: Mutex<Vec<FastHandle>> = Mutex::new(Vec::new());
@@ -480,6 +494,7 @@ mod bink {
         let handle = open_fn();
         if handle != 0 && skip && cfg.mode == SkipMode::FastFinish {
             let total = FAST_TRACKED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut tracked_frames = 0u32;
             if is_readable(handle as *const c_void, 0x18) {
                 let ptr = handle as *const u32;
                 // SAFETY: verified readable for 0x18 bytes (Bink2 public header:
@@ -491,6 +506,7 @@ mod bink {
                         ptr.add(2).read_unaligned(),
                     )
                 };
+                tracked_frames = frames;
                 let key = (label.clone(), width, height, frames);
                 let mut seen = SEEN_FAST.lock().unwrap_or_else(|e| e.into_inner());
                 if seen.len() < 64 && !seen.contains(&key) {
@@ -520,6 +536,8 @@ mod bink {
             list.push(FastHandle {
                 handle,
                 jumped: false,
+                frames: tracked_frames,
+                opened_at: std::time::Instant::now(),
             });
             drop(list);
 
@@ -621,6 +639,7 @@ mod bink {
             // SAFETY: verified readable for 0x18 bytes (+0x0C frame_num, +0x10 last_frame).
             let (frame_after, last_after) =
                 unsafe { (ptr.add(3).read_unaligned(), ptr.add(4).read_unaligned()) };
+            let skip_orig_next = should_skip_orig_next_frame(frames, frame_after, goto != 0);
             static JUMP_LOGS: AtomicU64 = AtomicU64::new(0);
             if JUMP_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::info!(
@@ -630,6 +649,7 @@ mod bink {
                     frame_after,
                     last_after,
                     goto_present = goto != 0,
+                    skip_orig_next,
                     "Bink fast-finish jump (HAYT_SKIP_MOVIES)"
                 );
             } else {
@@ -640,8 +660,12 @@ mod bink {
                     frame_after,
                     last_after,
                     goto_present = goto != 0,
+                    skip_orig_next,
                     "Bink fast-finish jump (HAYT_SKIP_MOVIES)"
                 );
+            }
+            if skip_orig_next {
+                return;
             }
         }
 
@@ -655,10 +679,44 @@ mod bink {
 
     /// IAT hook for `Bink2Scarlett.dll!BinkClose`.
     pub extern "system" fn bink_close(bink: usize) {
-        FAST_HANDLES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|h| h.handle != bink);
+        let closed = {
+            let mut list = FAST_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = list.iter().position(|h| h.handle == bink) {
+                Some(list.swap_remove(pos))
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = closed {
+            let (frame_num, last_frame) = if is_readable(bink as *const c_void, 0x18) {
+                let ptr = bink as *const u32;
+                // SAFETY: verified readable for 0x18 bytes (+0x0C frame_num, +0x10 last_frame).
+                unsafe { (ptr.add(3).read_unaligned(), ptr.add(4).read_unaligned()) }
+            } else {
+                (0, 0)
+            };
+            let elapsed_ms = entry.opened_at.elapsed().as_millis() as u64;
+            static CLOSE_LOGS: AtomicU64 = AtomicU64::new(0);
+            if CLOSE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    frames = entry.frames,
+                    jumped = entry.jumped,
+                    frame_num,
+                    last_frame,
+                    elapsed_ms,
+                    "Bink fast-finish closed (HAYT_SKIP_MOVIES)"
+                );
+            } else {
+                tracing::debug!(
+                    frames = entry.frames,
+                    jumped = entry.jumped,
+                    frame_num,
+                    last_frame,
+                    elapsed_ms,
+                    "Bink fast-finish closed (HAYT_SKIP_MOVIES)"
+                );
+            }
+        }
         let orig = ORIG_CLOSE.load(Ordering::Acquire);
         if orig != 0 {
             // SAFETY: original `BinkClose(HBINK)`.
@@ -834,5 +892,15 @@ mod tests {
         assert!(intro.should_skip_loose_file("intro.bk2", false, false));
         assert!(!intro.should_skip_loose_file("intro.bk2", false, true));
         assert!(!intro.should_skip_loose_file("intro.bk2", true, false));
+    }
+
+    #[test]
+    fn fast_finish_skips_orig_next_frame_only_when_goto_reached_end() {
+        assert!(should_skip_orig_next_frame(450, 450, true));
+        assert!(should_skip_orig_next_frame(450, 451, true));
+        assert!(!should_skip_orig_next_frame(450, 1, true));
+        assert!(!should_skip_orig_next_frame(450, 449, true));
+        assert!(!should_skip_orig_next_frame(450, 450, false));
+        assert!(!should_skip_orig_next_frame(1, 1, true));
     }
 }

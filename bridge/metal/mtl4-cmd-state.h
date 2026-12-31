@@ -220,7 +220,7 @@ static int mtl4_rt_split_n(void)
 // consecutive calls is one run and one round trip between the queues.
 // HAYT_MTL4_RT_M3_LEAN=1: passes of the open compute encoder take a buffer barrier only after a pass that wrote
 // what they read or write (last 16 written buffers/ranges).
-// Mode and LEAN arrive in BridgeConfig.reserved[2..4] (ABI 42 unchanged); env is the standalone fallback.
+// Mode and LEAN arrive in BridgeConfig.reserved[2..4] (ABI 44 unchanged); env is the standalone fallback.
 static id<MTLFence> mtl4_rt_m3_fence;
 static _Atomic u64 mtl4_rt_m3_runs;
 static id<MTLCommandQueue> mtl4_rt_m3_queue;

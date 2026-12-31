@@ -78,7 +78,7 @@ hayt cache reset                           # Confirmed shader/pipeline cache res
 - **Confirmed cache resets:** Both `hayt run --reset-cache` (isolated temp cache test) and `hayt cache reset` require explicit confirmation (`[y/N]` or `--yes`) before discarding or bypassing cached shaders/pipelines.
 - **Clean-room boundary:** Local burst PNGs (`hayt run --snap` + `hayt snap`) stay strictly on the user's Mac outside the repository and are never included in `--issue` output.
 
-## Shader Cache Decoupling & BridgeConfig ABI 43
+## Shader Cache Decoupling & BridgeConfig ABI 44
 
 - `crates/hayt-gpu/src/shader_cache.rs` keys cache buckets on explicit `SHADER_CACHE_FORMAT_VERSION` and `shader_option_bitmask()` rather than `include_bytes!("shader_cache.rs")`, avoiding spurious cache invalidations on unrelated edits.
-- `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`) defines 34 explicit `u64` fields plus `reserved: [u64; 4]` (38 `u64` slots / 304 bytes total, ABI 42) sent to the Metal bridge via `Call::Configure = 31` right before `Call::Init`. Exact struct size and field offsets are verified by `tools/tests/bridge-abi-parity.sh`.
+- `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`) defines 34 explicit `u64` fields plus `reserved: [u64; 4]` (38 `u64` slots / 304 bytes total, ABI 44) sent to the Metal bridge via `Call::Configure = 31` right before `Call::Init`. Exact struct size and field offsets are verified by `tools/tests/bridge-abi-parity.sh`.

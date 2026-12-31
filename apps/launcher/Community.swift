@@ -96,7 +96,7 @@ struct CommunityPresets: View {
             id: "perf",
             title: "Performance & Lightweight",
             items: [
-                .init(id: "default", title: "Auto", subtitle: "Tuned automatically for your Mac’s chip, RAM, and cooling.", resolution: "Auto", lighting: "Auto", isRT: false, minRAMGB: nil),
+                .init(id: "default", title: "Auto", subtitle: "Tuned automatically for your Mac’s chip, RAM, and cooling.", resolution: "Mac-tuned", lighting: "", isRT: false, minRAMGB: nil),
                 .init(id: "16gb-safe", title: "16 GB Safe", subtitle: "Lowest memory footprint for 16 GB Macs.", resolution: "720p / 1080p", lighting: "No RT", isRT: false, minRAMGB: nil),
                 .init(id: "max-fps-720p", title: "Max FPS 720p", subtitle: "Highest frame rates for lightweight and fanless Macs.", resolution: "720p", lighting: "No RT", isRT: false, minRAMGB: nil),
                 .init(id: "max-fps-1080p", title: "Max FPS 1080p", subtitle: "High frame rates at 1080p with stand-in lighting.", resolution: "1080p", lighting: "No RT", isRT: false, minRAMGB: nil),
@@ -149,29 +149,33 @@ struct CommunityPresets: View {
                                 HStack(spacing: 6) {
                                     Text(item.title)
                                         .font(.subheadline.weight(.semibold))
-                                    Text(item.resolution)
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6).padding(.vertical, 1)
-                                        .background(basaltRaised, in: Capsule())
-                                    Text(item.lighting)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(item.isRT ? ibad : .secondary)
-                                        .padding(.horizontal, 6).padding(.vertical, 1)
-                                        .background((item.isRT ? ibad : Color.white).opacity(0.10), in: Capsule())
+                                    if !item.resolution.isEmpty {
+                                        Text(item.resolution)
+                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                                    }
+                                    if !item.lighting.isEmpty {
+                                        Text(item.lighting)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(item.isRT ? ibad : .secondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background((item.isRT ? ibad : Color.white).opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                                    }
                                     if let minRAM = item.minRAMGB, overRAM {
                                         Text("Needs \(minRAM)+ GB")
-                                            .font(.system(size: 10, weight: .semibold))
+                                            .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(coralAlert)
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(coralAlert.opacity(0.12), in: Capsule())
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(coralAlert.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                                     }
                                     if isActive {
                                         Text("Active")
-                                            .font(.system(size: 10, weight: .semibold))
+                                            .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(spiceGlow)
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(spice.opacity(0.14), in: Capsule())
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(spice.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                                     }
                                 }
                                 Text(item.subtitle)
@@ -212,17 +216,17 @@ struct CommunityPresets: View {
                 }
                 Divider()
                 Text("Or paste a line of switches").font(.headline)
-                Text("Accepts HAYT_* switches as well as prefixed switches from other launchers (remapped automatically).")
+                Text("Updates only the switches you paste and keeps your other settings intact. Accepts HAYT_* switches and prefixed switches from other launchers.")
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("RAYS='1' HAYT_OUTPUT='1920x1080' …", text: $importText, axis: .vertical)
                     .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.system(.caption, design: .monospaced))
                 let importEmpty = importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 HStack(spacing: 8) {
-                    Button("Import & Apply") { importSwitchLine(applyNow: true) }
+                    Button("Merge into Current") { importSwitchLine(mergeNow: true) }
                         .buttonStyle(.borderedProminent)
                         .tint(spice)
                         .disabled(importEmpty || s.running)
-                    Button("Save") { importSwitchLine(applyNow: false) }
+                    Button("Save as Preset") { importSwitchLine(mergeNow: false) }
                         .disabled(importEmpty)
                 }
             }
@@ -233,7 +237,7 @@ struct CommunityPresets: View {
         }
     }
 
-    private func importSwitchLine(applyNow: Bool) {
+    private func importSwitchLine(mergeNow: Bool) {
         let parsed = SwitchLine.parseDetailed(importText)
         guard !parsed.switches.isEmpty else {
             undoSettings = nil
@@ -245,7 +249,6 @@ struct CommunityPresets: View {
             return
         }
         let name = "Imported " + Date().formatted(date: .abbreviated, time: .shortened)
-        let preset = SavedConfig(name: name, switches: parsed.switches)
         var notes: [String] = []
         if !parsed.remapped.isEmpty {
             let n = parsed.remapped.count
@@ -255,17 +258,29 @@ struct CommunityPresets: View {
             notes.append("skipped unrecognized: \(parsed.skippedSummary)")
         }
         let suffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
-        if applyNow {
+        if mergeNow {
             let previous = s.settings
-            store.save(SavedConfig(name: "Before \(name)", from: previous, backup: true))
-            store.save(preset)
-            s.settings = preset.apply(to: previous)
+            let (merged, appliedCount) = ConfigMapping.merge(parsed.switches, into: previous)
+            guard appliedCount > 0 else {
+                undoSettings = nil
+                store.message = "None of the pasted switches can be merged (paths and controller settings stay local)\(suffix)."
+                return
+            }
+            let backupLabel = "Before Merged " + Date().formatted(date: .abbreviated, time: .shortened)
+            store.save(SavedConfig(name: backupLabel, from: previous, backup: true))
+            s.settings = merged
             undoSettings = previous
-            store.message = "Applied \(parsed.switches.count) switches\(suffix). Your previous settings were backed up below."
+            store.message = "Merged \(appliedCount) \(appliedCount == 1 ? "switch" : "switches") into your current settings\(suffix). Your previous settings were backed up below."
         } else {
             undoSettings = nil
+            let shareableSwitches = parsed.switches.filter { ConfigMapping.shareable($0.key) || $0.key == "HAYT_RAYS" }
+            guard !shareableSwitches.isEmpty else {
+                store.message = "Only local-only switches (such as HAYT_MODS) were found — use Merge into Current to apply them directly\(suffix)."
+                return
+            }
+            let preset = SavedConfig(name: name, switches: shareableSwitches)
             store.save(preset)
-            store.message = "Saved \(parsed.switches.count) switches\(suffix)."
+            store.message = "Saved \(shareableSwitches.count) \(shareableSwitches.count == 1 ? "switch" : "switches") as a preset\(suffix)."
         }
         importText = ""
     }
