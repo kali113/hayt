@@ -27,7 +27,7 @@ use hayt_core::diagnose::{
     analyze_session, default_active_snap_session_path, default_snaps_root,
     default_workarounds_path, github_issue_url, load_workarounds, parse_session_log,
     render_clean_room_issue, save_active_snap_session, save_workarounds, scan_latest_snap_session,
-    trigger_snap_burst,
+    trigger_flash_watch, trigger_snap_burst,
 };
 use hayt_core::ensure_outside_repo;
 use hayt_core::run_config::{
@@ -285,6 +285,18 @@ enum TopCommand {
         /// Optional burst label (defaults to snap-01, snap-02, ...).
         #[arg(long)]
         label: Option<String>,
+        /// Instead of a burst: watch for things that flash or go black for 1 to 3 pictures and save the
+        /// pictures around each, for this many minutes (5 without a number, at most 60; 0 ends it).
+        /// Judges only while the camera is still or slow, and not with HDR.
+        #[arg(
+            long,
+            value_name = "MINUTES",
+            num_args = 0..=1,
+            default_missing_value = "5",
+            value_parser = clap::value_parser!(u32).range(0..=60),
+            conflicts_with_all = ["frames", "stride", "label", "json"]
+        )]
+        watch: Option<u32>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -3173,6 +3185,22 @@ fn run_diagnose(
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_flash_watch(minutes: u32) -> Result<ExitCode> {
+    let session_file = default_active_snap_session_path()
+        .context("cannot determine active snap session path (HOME / XDG_CACHE_HOME unset)")?;
+    let dir = trigger_flash_watch(&session_file, minutes)?;
+    if minutes == 0 {
+        println!("hayt snap: flash watch ended");
+    } else {
+        println!(
+            "hayt snap: flash watch on for {minutes} min; stand still or walk slowly where the picture flashes"
+        );
+        println!("  pictures around each find (watch-01-b0.png, ...): {}", dir.display());
+        println!("  note: they stay strictly local on this Mac; look at them yourself, a muzzle flash is found too");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_snap(frames: u32, stride: u32, label: Option<&str>, as_json: bool) -> Result<ExitCode> {
     let session_file = default_active_snap_session_path()
         .context("cannot determine active snap session path (HOME / XDG_CACHE_HOME unset)")?;
@@ -4273,7 +4301,11 @@ fn main() -> Result<ExitCode> {
             stride,
             label,
             json,
-        } => run_snap(frames, stride, label.as_deref(), json),
+            watch,
+        } => match watch {
+            Some(minutes) => run_flash_watch(minutes),
+            None => run_snap(frames, stride, label.as_deref(), json),
+        },
         TopCommand::PerfTrace { hours, out } => run_perf_trace(hours, out),
         TopCommand::Workaround { sub } => run_workaround(sub),
         TopCommand::Cache { sub } => match sub {
@@ -5652,6 +5684,40 @@ TeamIdentifier=ABCDE12345
         assert!(moment.contains("hayt-snap: id=snap-01 frames=6 stride=1"));
         assert!(!moment.contains("example"));
         assert!(moment.contains("<redacted-path>"));
+    }
+
+    #[test]
+    fn flash_watch_is_started_and_ended_through_the_snap_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("active-snap-session.toml");
+        assert!(trigger_flash_watch(&session_file, 5).is_err(), "no session is running");
+        let trigger_path = dir.path().join("snaps/trigger");
+        save_active_snap_session(
+            &session_file,
+            &ActiveSnapSession {
+                snap_dir: dir.path().join("snaps"),
+                trigger_path: trigger_path.clone(),
+                log_path: None,
+                manifest: String::new(),
+                started_at_unix: 1000,
+                next_seq: 0,
+            },
+        )
+        .unwrap();
+        for (minutes, line) in [(5, ".watch 5\n"), (600, ".watch 60\n"), (0, ".watch 0\n")] {
+            trigger_flash_watch(&session_file, minutes).unwrap();
+            assert_eq!(std::fs::read_to_string(&trigger_path).unwrap(), line);
+        }
+
+        let watch = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.command) {
+            Ok(TopCommand::Snap { watch, .. }) => Some(watch),
+            _ => None,
+        };
+        assert_eq!(watch(&["hayt", "snap"]), Some(None));
+        assert_eq!(watch(&["hayt", "snap", "--watch"]), Some(Some(5)));
+        assert_eq!(watch(&["hayt", "snap", "--watch", "0"]), Some(Some(0)));
+        assert_eq!(watch(&["hayt", "snap", "--watch", "61"]), None);
+        assert_eq!(watch(&["hayt", "snap", "--watch", "--frames", "3"]), None);
     }
 
     #[test]

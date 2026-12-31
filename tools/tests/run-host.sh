@@ -108,6 +108,7 @@ for test_script in \
     tools/tests/fg-scene-latch.sh \
     tools/tests/residency-teardown.sh \
     tools/tests/visual-shot-roundtrip.sh \
+    tools/tests/flash-watch.sh \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
     tools/tests/fg-pacing.sh \

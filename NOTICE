@@ -36,6 +36,12 @@ Adapted code
   (https://github.com/everycardcollected/xnative, GPL-3.0-or-later), changed
   for Hayt: half of the picture instead of a twentieth, limits by the
   picture's width, sampled in the motion check already there.
+- bridge/metal/flash-watch.h: finding what is on the screen for one to three
+  pictures only (the comparison of small pictures by cells, the search around a
+  cell and the test for other light), adapted from xnative by the xnative
+  authors (https://github.com/everycardcollected/xnative, GPL-3.0-or-later),
+  changed for Hayt: colours only, judged only while the camera is still or slow,
+  with black areas told apart in the same pass.
 - apps/hayt/src/camera_turn.rs: keeping full camera turn in motion vectors
   during fast camera pans, adapted from kali113's `ab/camera-turn` branch
   and WinMac PR #752 (GPL-3.0-or-later), adding the `HAYT_CAMERA_TURN`

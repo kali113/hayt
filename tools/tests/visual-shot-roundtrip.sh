@@ -4,6 +4,8 @@
 # 1. Verifies zero activation when env vars are unset.
 # 2. Triggers capture on a synthetic 64x64 Metal texture, drains the I/O queue,
 #    and verifies a valid PNG (\x89PNG, 64x64 IHDR) is written cleanly.
+# 3. Starts the flash watch through the trigger file, gives it drawn pictures with one
+#    black area, and verifies the three pictures around it are saved.
 set -eu
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -78,6 +80,41 @@ int main(int argc, char **argv) {
         assert(w == 64 && h == 64);
         printf("visual-shot-roundtrip (on): PASS (%s, %ux%u, %lu bytes)\n",
                path.UTF8String, w, h, (unsigned long)png.length);
+
+        // The flash watch: nothing before it is started, then one find in twelve pictures.
+        assert(flash_watch_slot(640, 360, MTLPixelFormatBGRA8Unorm) == -1 && fw_kept == 0);
+        NSString *trigger = [NSString stringWithUTF8String:visual_shot_trig_buf];
+        assert([@".watch 1\n" writeToFile:trigger atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+        assert(visual_shot_next_path() != nil); // the burst of the hotkey above still runs
+        assert(atomic_load(&fw_on));
+        uint8_t *pic = malloc(640 * 360 * 4);
+        for (int i = 0; i < 12; i++) {
+            for (int y = 0; y < 360; y++) for (int x = 0; x < 640; x++) {
+                const uint32_t c = (uint32_t)(x / 20 * 7919 + y / 20 * 104729) * 2654435761u;
+                const BOOL gone = i == 6 && x >= 200 && x < 400 && y >= 200;
+                for (int k = 0; k < 3; k++) pic[(y * 640 + x) * 4 + k] = gone ? 0 : (uint8_t)(60 + (c >> (8 * k + 8) & 127));
+                pic[(y * 640 + x) * 4 + 3] = 255;
+            }
+            const int slot = flash_watch_slot(640, 360, MTLPixelFormatBGRA8Unorm);
+            assert(slot >= 0);
+            [fw_tex[slot] replaceRegion:MTLRegionMake2D(0, 0, 640, 360) mipmapLevel:0 withBytes:pic bytesPerRow:640 * 4];
+            atomic_store(&fw_busy[slot], 1);
+            fw_next++;
+            flash_watch_finish(slot, fw_seq, YES);
+            dispatch_sync(flash_watch_queue(), ^{});
+        }
+        free(pic);
+        assert(fw_finds == 1);
+        dispatch_sync(visual_shot_io_queue(), ^{});
+        for (int i = 0; i < 4; i++) {
+            NSString *saved = [NSString stringWithFormat:@"%s/watch-01-b%d.png", visual_shot_dir_buf, i];
+            assert([[NSFileManager defaultManager] fileExistsAtPath:saved] == (i < 3));
+        }
+        // Its end gives the pictures back.
+        flash_watch_start(0);
+        dispatch_sync(flash_watch_queue(), ^{});
+        assert(flash_watch_slot(640, 360, MTLPixelFormatBGRA8Unorm) == -1 && fw_kept == 0);
+        puts("flash watch: PASS");
         return 0;
     }
 }

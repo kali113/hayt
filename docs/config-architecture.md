@@ -66,6 +66,7 @@ hayt diagnose --symptom water --json       # Filtered soaking-default checks for
 hayt diagnose --issue                      # Clean-room, text-only GitHub issue draft & pre-filled URL
 hayt run --safe <game.exe>                 # Fast Safe Mode (zero shader cache rebuild)
 hayt run --snap <game.exe>                 # Arm zero-overhead local burst capture; run `hayt snap` while playing
+hayt snap --watch 5                        # In a --snap session: save the pictures around anything that flashes for 1-3 pictures
 hayt perf-trace --hours 2                  # Apple's Metal performance trace of a slow run (macOS 27+), kept local
 hayt workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water squares"
 hayt workaround list                       # Show active saved workarounds & last-known-good state
@@ -74,6 +75,7 @@ hayt cache reset                           # Confirmed shader/pipeline cache res
 
 - **Surgical single-flag fixes first:** When log triage pinpoints a specific failure (outdated Mast, 16 GB OOM, Redstone init failure, Metal 4 halt, or binary archive corruption), `hayt diagnose` recommends disabling only that single feature rather than jumping straight to Safe Mode.
 - **Confirmed cache resets:** Both `hayt run --reset-cache` (isolated temp cache test) and `hayt cache reset` require explicit confirmation (`[y/N]` or `--yes`) before discarding or bypassing cached shaders/pipelines.
+- **Flash watch:** `hayt snap --watch [minutes]` (5 by default, `0` ends it) looks at every rendered picture for places that are wrong for one to three pictures, such as a road going black or a lost tile, and saves the picture before, the wrong ones and the one after as `watch-NN-b0.png` and so on (at most 24 finds; `hayt bench flicker` reads them). It only collects; a person judges, because muzzle flashes and lightning are found too. It compares colours without the motion of the picture, so it judges only while the camera is still or slow. It does not see generated frames, faults of four pictures or more, or HDR output. It costs a full-screen copy a picture, some CPU time and about 120 MB at 1440p while on, so do not measure speed with it. Not yet run in the title.
 - **Clean-room boundary:** Local burst PNGs (`hayt run --snap` + `hayt snap`) stay strictly on the user's Mac outside the repository and are never included in `--issue` output.
 
 ## Shader Cache Decoupling & BridgeConfig ABI 42
