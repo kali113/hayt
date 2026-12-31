@@ -144,6 +144,51 @@ int main(int argc, char **argv) {
                 px0[0], px0[1], px0[2], px1[0], px1[1], px1[2]);
             return 8;
         }
+
+        // Gradient samples: does the hardware apply the sampler's bias to them? Host flag bit 3 says no, and then the
+        // shader adds it; if the two disagree, those samples get the bias twice or never.
+        MTLTextureDescriptor *gd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:16 mipmapped:YES];
+        gd.usage = MTLTextureUsageShaderRead; gd.storageMode = MTLStorageModeShared;
+        id<MTLTexture> levels = [dev newTextureWithDescriptor:gd];
+        for (NSUInteger l = 0; l < 5; l++) {
+            uint8_t v[256];
+            memset(v, (int)(l * 50), sizeof(v));
+            [levels replaceRegion:MTLRegionMake2D(0, 0, 16 >> l, 16 >> l) mipmapLevel:l withBytes:v bytesPerRow:16 >> l];
+        }
+        id<MTLLibrary> glib = [dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "kernel void grad(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]]) {\n"
+             "  *out = t.sample(s, float2(0.5), gradient2d(float2(0.25, 0), float2(0, 0.25))).x * 255.0 / 50.0;\n"
+             "}\n" options:nil error:&err];
+        id<MTLComputePipelineState> gpso = [dev newComputePipelineStateWithFunction:[glib newFunctionWithName:@"grad"] error:&err];
+        if (!gpso) { fprintf(stderr, "gradient kernel failed: %s\n", err.description.UTF8String); return 9; }
+        int skips = (ia.host_flags & 8ull) != 0, wrong = 0;
+        const float biases[3] = { 0.0f, -0.75f, 1.0f };
+        for (int k = 0; k < 3; k++) {
+            struct sampler_args g = s0;
+            g.min = g.mag = 1; g.mip = 2;
+            g.lod_bias = f32_bits(biases[k]);
+            if (calls[10](&g) || !g.ok) { fprintf(stderr, "make_sampler failed\n"); return 7; }
+            id<MTLBuffer> o = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> gcb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ge = [gcb computeCommandEncoder];
+            [ge setComputePipelineState:gpso];
+            [ge setTexture:levels atIndex:0];
+            [ge setSamplerState:(__bridge id<MTLSamplerState>)(void *)(uintptr_t)g.handle atIndex:0];
+            [ge setBuffer:o offset:0 atIndex:0];
+            [ge dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [ge endEncoding];
+            [gcb commit]; [gcb waitUntilCompleted];
+            float got = *(float *)o.contents, want = 2.0f + (skips ? 0.0f : biases[k]);
+            printf("sampler-lod-bias: gradient for level 2, bias %+.2f: level %.2f, expected %.2f\n", biases[k], got, want);
+            if (!(got > want - 0.1f && got < want + 0.1f)) wrong = 1;
+            struct release_args rg = { .handle = g.handle };
+            calls[5](&rg);
+        }
+        if (wrong) {
+            fprintf(stderr, "gradient samples and host flag bit 3 (%d) disagree: fix the rule in bridge-init.h\n", skips);
+            return 10;
+        }
         struct release_args r0 = { .handle = s0.handle }, r1 = { .handle = s1.handle };
         calls[5](&r0); calls[5](&r1);
         printf("sampler-lod-bias (on): PASS (bias0=RED mip0, bias+2=BLUE mip2)\n");

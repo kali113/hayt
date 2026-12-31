@@ -54,7 +54,7 @@ pub(crate) struct Entry {
 /// Physical 16-byte aligned descriptor slot in GPU memory:
 /// - buffer/RTAS heap half: `{ gpu, size_bytes }`
 /// - texture heap half:     `{ texture_resource_id, min_lod_f32_bits }`
-/// - sampler heap / table:  `{ sampler_resource_id, lod_bias_f32_bits }`
+/// - sampler heap / table:  `{ sampler_resource_id, lod_bias_f32_bits | gradient_lod_bias_f32_bits << 32 }`
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Slot16 {
@@ -6810,12 +6810,14 @@ pub(crate) fn quantize_lod_bias_s4_6(bits: u32) -> u32 {
 
 /// LOD bias is per heap entry when software bias is active, or baked into the
 /// native Metal sampler (`MTLSamplerDescriptor.lodBias`) when `native_lod_bias()`
-/// is enabled (with `metadata = 0` so shaders never double-bias).
+/// is enabled (with `metadata = 0` so shaders never double-bias). Gradient samples
+/// read the upper word (`hayt_metal_proto::texel::sampler_bias_words`).
 fn sampler_entry(mut words: SamplerKey) -> Entry {
-    let native = crate::metal::metal().is_some_and(|m| m.native_lod_bias());
+    let (native, grad_ignores_native) =
+        crate::metal::metal().map_or((false, false), |m| (m.native_lod_bias(), m.grad_ignores_native_bias()));
     let bias = if native {
         words[4] = quantize_lod_bias_s4_6(words[4]);
-        0
+        words[4]
     } else {
         std::mem::take(&mut words[4])
     };
@@ -6828,7 +6830,7 @@ fn sampler_entry(mut words: SamplerKey) -> Entry {
             id
         }
     };
-    Entry { gpu, view: 0, metadata: u64::from(bias) }
+    Entry { gpu, view: 0, metadata: hayt_metal_proto::texel::sampler_bias_words(bias, native, grad_ignores_native) }
 }
 
 /// The table Apple's converter adds after a root signature's parameters
@@ -8182,7 +8184,11 @@ mod tests {
         assert_ne!(plain.gpu, 0);
         words[4] = (-0.75f32).to_bits();
         let biased = sampler_entry(words);
-        assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
+        let m = crate::metal::metal().unwrap();
+        let bias = hayt_metal_proto::texel::sampler_bias_words(words[4], m.native_lod_bias(), m.grad_ignores_native_bias());
+        assert_eq!(biased.metadata, bias);
+        // Without a native bias both share one sampler.
+        assert_eq!(biased.gpu == plain.gpu, !m.native_lod_bias());
         assert_eq!(std::thread::spawn(move || sampler_entry(words)).join().unwrap(), biased);
         assert_eq!(plain.metadata, 0);
     }

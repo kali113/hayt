@@ -135,12 +135,12 @@ pub(super) struct LowerCtx<'a> {
     pub(super) top_ab_cbuf: [Option<AirV>; 4],
     pub(super) root_buf_cache: HashMap<u32, AirV>,
     pub(super) static_tbl_ptr: Option<AirV>,
-    pub(super) static_sampler_cache: HashMap<u32, (AirV, Option<AirV>)>,
+    pub(super) static_sampler_cache: HashMap<(u32, i64), (AirV, Option<AirV>)>,
     pub(super) res_entry_cache: HashMap<(usize, AirV, bool), AirV>,
     pub(super) smp_entry_cache: HashMap<(usize, AirV), AirV>,
     pub(super) buf_desc_cache: HashMap<(usize, AirV), (AirV, Option<(AirV, AirV)>)>,
     pub(super) tex_desc_cache: HashMap<(usize, AirV, AirTy), (AirV, Option<AirV>)>,
-    pub(super) smp_desc_cache: HashMap<(usize, AirV), (AirV, Option<AirV>)>,
+    pub(super) smp_desc_cache: HashMap<(usize, AirV, i64), (AirV, Option<AirV>)>,
     pub(super) rtas_desc_cache: HashMap<(usize, AirV), AirV>,
     pub(super) userdata_cache: HashMap<(CbufKind, u32), AirV>,
 
@@ -2562,6 +2562,83 @@ mod tests {
         bad.call(bbb, rf, vec![c179]);
         bad.terminate(bbb, Term::Ret);
         assert!(lower_compute_module(&bad, [64, 1, 1], &[]).is_none());
+    }
+
+    /// `sampleGrad`: every gradient is multiplied by exp2 of the bias at
+    /// `Slot16 + 12`; the bias at `+ 8` stays with the implicit samples.
+    #[test]
+    fn sample_grad_scales_gradients_by_the_sampler_bias() {
+        let mut m = DxModule::default();
+        let (i32t, i8t, i1t, f32t, void_t) = (m.int(32), m.int(8), m.int(1), m.float(), m.void());
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let bb = m.new_block();
+        let ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = m.function("dx.op.createHandleFromBinding", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let mk_hp = m.function("dx.op.createHandleFromHeap", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        let ann = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+        let mut args = vec![i32t, handle_t, handle_t, f32t, f32t, f32t, f32t, i32t, i32t, i32t];
+        args.extend([f32t; 7]);
+        let ty = m.func_ty(res_f32, args);
+        let grad = m.function("dx.op.sampleGrad.f32", ty, Some(Attr::ReadOnly), false);
+        let ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let store = m.function("dx.op.rawBufferStore.i32", ty, Some(Attr::NoUnwind), false);
+
+        let [c0, c1, c2, c4, c63, c140, c216, c217, c218] = [0, 1, 2, 4, 63, 140, 216, 217, 218].map(|v| m.i32(v));
+        let (c1_i8, c3_i8, no) = (m.i8(1), m.i8(3), m.bool(false));
+        let (half, quarter) = (m.f32(0.5f32.to_bits()), m.f32(0.25f32.to_bits()));
+        let (fu, iu) = (m.undef(f32t), m.undef(i32t));
+        let uav = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let smp = m.aggregate(bind_t, &[c0, c0, c0, c3_i8]);
+        let h_uav = m.call(bb, mk_h, vec![c217, uav, c0, no]);
+        let h_smp = m.call(bb, mk_h, vec![c217, smp, c0, no]);
+        let raw = m.call(bb, mk_hp, vec![c218, c0, no, no]);
+        let tex_2d = m.aggregate(props_t, &[c2, c0]);
+        let h_tex = m.call(bb, ann, vec![c216, raw, tex_2d]);
+        let r = m.call(
+            bb,
+            grad,
+            vec![c63, h_tex, h_smp, half, half, fu, fu, iu, iu, iu, quarter, quarter, fu, quarter, quarter, fu, fu],
+        );
+        let x = m.extract(bb, r, 0);
+        let x = m.cast(bb, Cast::Bitcast, x, i32t);
+        let _ = m.call(bb, store, vec![c140, h_uav, c0, iu, x, iu, iu, iu, c1_i8, c4]);
+        m.terminate(bb, Term::Ret);
+        let slots = [
+            TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 },
+            TopAbSlot::StaticSamplersTable { byte_offset: 8 },
+        ];
+        let bc = lower_compute_module(&m, [32, 1, 1], &slots).expect("sampleGrad lowers");
+        let Some(dis) = ["/opt/homebrew/opt/llvm/bin/llvm-dis", "/usr/bin/llvm-dis"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        else {
+            println!("SKIPPED the text of sampleGrad: no llvm-dis");
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("hayt-air-grad-{}.bc", std::process::id()));
+        std::fs::write(&tmp, &bc).unwrap();
+        let out = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "llvm-dis failed: {}", String::from_utf8_lossy(&out.stderr));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let value = |line: &str| line.trim().split(" = ").next().unwrap().to_string();
+        let line = |what: &str| txt.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what}:\n{txt}"));
+        // Back from exp2's operand: the load, a cast, the entry's address.
+        let scale_line = line("call float @air.fast_exp2.f32");
+        let bias = scale_line.split("(float ").nth(1).unwrap().split(')').next().unwrap();
+        let load = line(&format!(" {bias} = load float"));
+        let cast = line(&format!(" {} = bitcast", load.split("addrspace(2) ").nth(1).unwrap().split(',').next().unwrap()));
+        let from = cast.split("addrspace(2) ").nth(1).unwrap().split(' ').next().unwrap();
+        assert!(line(&format!(" {from} = getelementptr")).ends_with("i64 12"), "{txt}");
+        let scale = value(scale_line);
+        let scaled = txt.lines().filter(|l| l.contains("fmul float") && l.contains(&scale)).count();
+        assert_eq!(scaled, 4, "two gradients of two components:\n{txt}");
     }
 
     #[test]
