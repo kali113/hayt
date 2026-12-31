@@ -347,6 +347,7 @@ impl Build<'_> {
         let (done, reused) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let objects: Mutex<Vec<PathBuf>> = Mutex::new(vec![PathBuf::new(); total]);
         let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let times: Mutex<Vec<(Duration, usize)>> = Mutex::new(Vec::new());
         let jobs = self.jobs.clamp(1, total.max(1));
         let queue = Mutex::new(Queue::new(order, jobs, read_memory()));
         let changed = Condvar::new();
@@ -380,6 +381,9 @@ impl Build<'_> {
                         match object {
                             Ok((obj, used)) => {
                                 usage = used;
+                                if used.is_some() {
+                                    lock(&times).push((from.elapsed(), i));
+                                }
                                 lock(&objects)[i] = obj;
                                 if used.is_none() {
                                     reused.fetch_add(1, Relaxed);
@@ -425,6 +429,18 @@ impl Build<'_> {
             });
         });
         eprintln!("{}", lock(&queue).report(began.elapsed(), cores()));
+        let mut times = times.into_inner().unwrap_or_else(|e| e.into_inner());
+        times.sort_by(|a, b| b.cmp(a));
+        for (took, i) in times.iter().take(5) {
+            eprintln!(
+                "hayt-native: slowest: {:.1} s {}",
+                took.as_secs_f64(),
+                sources[*i]
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            );
+        }
         let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
         if !failures.is_empty() {
             // Every failed file is named, so that one run shows all there is to fix.
@@ -436,11 +452,18 @@ impl Build<'_> {
         }
 
         let objects = objects.into_inner().unwrap_or_else(|e| e.into_inner());
+        // Thousands of object paths do not fit on a command line, so clang reads them
+        // from a file.
+        let list = out.with_extension("objects");
+        std::fs::write(&list, response_file(&objects)?)
+            .with_context(|| format!("writing {}", list.display()))?;
+        let mut at = std::ffi::OsString::from("@");
+        at.push(&list);
         let status = Command::new(self.clang)
             .args(self.ldflags)
             .arg("-o")
             .arg(out)
-            .args(&objects)
+            .arg(at)
             .status()
             .with_context(|| format!("running {} to link", self.clang.display()))?;
         if !status.success() {
@@ -524,6 +547,25 @@ impl Build<'_> {
         std::fs::rename(&tmp, &obj).with_context(|| format!("saving {}", obj.display()))?;
         Ok((obj, Some(usage)))
     }
+}
+
+/// One quoted path per line, as clang reads an `@file` argument.
+fn response_file(paths: &[PathBuf]) -> Result<String> {
+    let mut text = String::new();
+    for p in paths {
+        let p = p
+            .to_str()
+            .with_context(|| format!("{} is not UTF-8", p.display()))?;
+        text.push('"');
+        for c in p.chars() {
+            if c == '"' || c == '\\' {
+                text.push('\\');
+            }
+            text.push(c);
+        }
+        text.push_str("\"\n");
+    }
+    Ok(text)
 }
 
 /// Adds one length-prefixed item, so that items cannot run into each other.
@@ -630,7 +672,8 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let (src, cache) = (dir.path().join("src"), dir.path().join("cache"));
+        // A space in the path, as a home folder may have.
+        let (src, cache) = (dir.path().join("src"), dir.path().join("the cache"));
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("v.h"), "#define V 1\n").unwrap();
         std::fs::write(
@@ -661,5 +704,36 @@ mod tests {
         std::fs::write(src.join("b.c"), "int b(void) { return }\n").unwrap();
         let e = format!("{:#}", build.dylib(&sources, &out).err().unwrap());
         assert!(e.contains("a.c") && e.contains("b.c"), "{e}");
+    }
+
+    /// Slow, so it is run by hand or in CI: `cargo test -p hayt-native -- --ignored`.
+    #[test]
+    #[ignore = "compiles thousands of files"]
+    fn links_more_objects_than_a_command_line_holds() {
+        let Some(clang) = clang() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("a".repeat(200)).join("b".repeat(200));
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // 7000 paths of over 450 bytes are more than any command line takes.
+        let sources: Vec<PathBuf> = (0..7000)
+            .map(|i| {
+                let p = src.join(format!("f{i}.c"));
+                std::fs::write(&p, format!("int f{i}(void) {{ return {i}; }}\n")).unwrap();
+                p
+            })
+            .collect();
+        let build = Build {
+            clang: &clang,
+            cflags: &["-fPIC"],
+            ldflags: &["-shared"],
+            include_dir: &src,
+            cache_dir: &cache,
+            jobs: default_jobs(),
+        };
+        let out = dir.path().join("lib.so");
+        assert_eq!(build.dylib(&sources, &out).unwrap().compiled, 7000);
     }
 }

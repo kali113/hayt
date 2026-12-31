@@ -3,12 +3,12 @@
 # from each branch's tools/tests/run-host.sh. Needs git, Xcode command line tools, rustup. Never starts the game.
 #   prepare BRANCH...  downloads and checks out every branch (one at a time).
 #   side BRANCH        setup, then every test that does not measure time, several at once.
-#   alone BRANCH       the tests that measure time and the ones that failed, one at a time. Exit 1 if one fails.
+#   alone BRANCH       the tests that measure speed and the ones that failed, one at a time. Exit 1 if one fails.
 set -uo pipefail
 DIR="$HOME/hayt-mac-batch/scout"
-# Tests that time the graphics chip or pace frames: a busy Mac would skew them.
-TIMED="present-in-turn mtl4-cmd fg-settle frame-pace clamp-barrier ambient-smooth mtl4-tbdr-polish redstone-net
-redstone-turn redstone-late redstone-hud fg-spacing fg-presenter fg-thirds slow-note hud-thermal neural-bench"
+# Tests that report speeds: a busy Mac would skew the numbers. Every other test only passes or fails, so it runs
+# beside the rest, and runs again alone if it failed.
+TIMED="neural-bench"
 tree() { echo "$DIR/wt/${1#ab/}"; }
 if [ "${1-}" = prepare ]; then
     shift
@@ -54,7 +54,9 @@ timed() {
 # One test, with its output in a log of its own. A failure is noted in failed.txt.
 one() {
     log="$out/$(basename "$1" .sh).log"
+    start=$(date +%s)
     sh "$1" > "$log" 2>&1 || echo "$1" >> "$out/failed.txt"
+    echo "$(($(date +%s) - start)) s $(basename "$1")" >> "$out/times.txt"
 }
 
 if [ "$mode" = side ]; then
@@ -79,6 +81,7 @@ if [ "$mode" = side ]; then
         timed "$test" || echo "$test"
     done | xargs -P 8 -I{} bash -c 'one "$1"' _ {}
     echo "failed while others ran (run again alone): $(tr '\n' ' ' < "$out/failed.txt")"
+    echo "slowest tests: $(sort -rn "$out/times.txt" | head -8 | tr '\n' ';')"
     exit 0
 fi
 
