@@ -101,6 +101,9 @@ pub fn compile(
         "-mcpu=native",
         "-flto=thin",
         &lto_cache,
+        // Only the runtime's names are looked up from outside. Hiding the rest lets the
+        // link inline across files.
+        "-Wl,-exported_symbol,_rt_*",
     ];
     ldflags.extend_from_slice(extra_ldflags);
     crate::compile::Build {
