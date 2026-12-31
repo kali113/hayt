@@ -16,6 +16,7 @@
 //! misses (untracked memory) is not uploaded.
 
 mod assist;
+mod fit;
 mod here;
 
 use std::cell::RefCell;
@@ -947,41 +948,19 @@ pub(crate) fn evict_unused(frame: u64, part: Option<u64>) {
     if let Some(cutoff) = idle_cutoff {
         let mut dropped_c = 0u64;
         let mut dropped_b = 0u64;
-        let dropped_large = {
-            let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-            let old = std::mem::take(&mut *free);
-            let mut out = Vec::new();
-            for (raw, last) in old {
-                if last <= cutoff {
-                    dropped_c += 1;
-                    dropped_b += raw.len as u64;
-                    out.push(raw);
-                } else {
-                    free.push_back((raw, last));
-                }
+        for pool in [&FREE_CHUNKS, &FREE_SMALL].into_iter().chain(&fit::FREE) {
+            let dropped: Vec<RawChunk> = {
+                let mut free = pool.lock().unwrap_or_else(|e| e.into_inner());
+                let (old, kept): (VecDeque<_>, VecDeque<_>) =
+                    std::mem::take(&mut *free).into_iter().partition(|&(_, last)| last <= cutoff);
+                *free = kept;
+                old.into_iter().map(|(raw, _)| raw).collect()
+            };
+            for raw in dropped {
+                dropped_c += 1;
+                dropped_b += raw.len as u64;
+                release_raw_chunk(raw);
             }
-            out
-        };
-        for raw in dropped_large {
-            release_raw_chunk(raw);
-        }
-        let dropped_small = {
-            let mut free = FREE_SMALL.lock().unwrap_or_else(|e| e.into_inner());
-            let old = std::mem::take(&mut *free);
-            let mut out = Vec::new();
-            for (raw, last) in old {
-                if last <= cutoff {
-                    dropped_c += 1;
-                    dropped_b += raw.len as u64;
-                    out.push(raw);
-                } else {
-                    free.push_back((raw, last));
-                }
-            }
-            out
-        };
-        for raw in dropped_small {
-            release_raw_chunk(raw);
         }
         crate::idle_memory::add(crate::idle_memory::CHUNKS, dropped_c);
         crate::idle_memory::add(crate::idle_memory::CHUNK_BYTES, dropped_b);
@@ -3534,6 +3513,14 @@ fn trim_staging_pools(frame: u64) {
     for raw in dropped_small {
         release_raw_chunk(raw);
     }
+
+    for pool in &fit::FREE {
+        let dropped = {
+            let mut free = pool.lock().unwrap_or_else(|e| e.into_inner());
+            drain_idle_front(&mut free, frame, 0, POOL_IDLE_FRAMES, TRIM_CHUNKS_PER_PASS)
+        };
+        dropped.into_iter().for_each(release_raw_chunk);
+    }
 }
 
 /// The free pool chunks of `len` bytes return to, and its size limit.
@@ -3541,6 +3528,7 @@ fn pool(len: usize) -> Option<(&'static Mutex<VecDeque<(RawChunk, u64)>>, usize)
     match len {
         CHUNK_BYTES => Some((&FREE_CHUNKS, MAX_POOLED_CHUNKS)),
         SMALL_CHUNK_BYTES => Some((&FREE_SMALL, MAX_POOLED_SMALL)),
+        len if fit::on() || cfg!(test) => fit::pool(len),
         _ => None,
     }
 }
@@ -3606,6 +3594,10 @@ struct StagingBatch {
 
 impl StagingBatch {
     fn alloc(&mut self, bytes: usize) -> Option<(Handle, u64, *mut u8, usize)> {
+        self.alloc_fit(bytes, fit::on())
+    }
+
+    fn alloc_fit(&mut self, bytes: usize, fit: bool) -> Option<(Handle, u64, *mut u8, usize)> {
         let aligned = bytes.next_multiple_of(256).max(256);
         let need_new = match &self.current {
             Some((chunk, used)) => used.checked_add(aligned).is_none_or(|end| end > chunk.raw().len),
@@ -3615,7 +3607,10 @@ impl StagingBatch {
             if let Some((old, _)) = self.current.take() {
                 self.done.push(old);
             }
-            let chunk = StagingChunk::acquire(aligned)?;
+            let chunk = match fit::next(fit, aligned, self.done.len()) {
+                Some(size) => StagingChunk::sized(size)?,
+                None => StagingChunk::acquire(aligned)?,
+            };
             self.current = Some((chunk, 0));
         }
         let (chunk, used) = self.current.as_mut()?;
@@ -3661,7 +3656,8 @@ unsafe impl Sync for Staging {}
 
 /// `bytes` of staging memory for the GPU to read from.
 pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
-    let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
+    let size = fit::whole(fit::on(), bytes).unwrap_or_else(|| bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES));
+    let chunk = StagingChunk::sized(size)?;
     let raw = chunk.raw();
     let (handle, at) = (raw.handle, raw.at);
     Some((handle, at, Staging { _chunks: vec![chunk], _late: None, _page_patches: None }))
