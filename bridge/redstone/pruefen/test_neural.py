@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """Die beiden Netze fuer die Neural Engine, ohne AMDs Datei, ohne Grafikkarte und ohne Core ML zu starten: mit einem ausgedachten Modell und einem zweiten, einfachen Rechenweg.
 /usr/bin/python3 -I -B bridge/redstone/pruefen/test_neural.py          Ob die Modelle auf der Neural Engine laufen, prueft ../neural.sh."""
 from array import array

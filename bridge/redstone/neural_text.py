@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """neural_text.py: was die Karte tut, wenn die beiden Netze auf der Neural Engine rechnen (neural.py): vier kleine Kerne, die Zahlen zwischen dem Arbeitspuffer und den Flaechen
 der Neural Engine umlegen, und die Schritte in drei Akten, dazwischen rechnet jemand anderes. Adapted from earlier GPL-3.0-or-later projects (see NOTICE)."""
 import layout

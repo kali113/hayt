@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """sums.py: SHA-256 des Metal-Texts, den spirv-cross (Marke vulkan-sdk-1.4.363.0) aus jedem Programm macht, bevor picture.py ihn anpasst. Mit genau diesem Text ist alles
 geprueft; eine andere Fassung, die denselben schreibt, ist genauso gut. Neu schreiben: convert.py --sums."""
 RAW = {

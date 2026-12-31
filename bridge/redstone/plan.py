@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """plan.py: der Plan eines Zwischenbilds, plan.json: welches Programm mit welchen Bildern, Puffern und Gruppen, in welcher Reihenfolge. Die Bruecke (redstone-net.h) fuehrt ihn
 nur aus. Zu jeder Ausgabe (layout.DISPLAYS) steht darin ein ganzer Plan, die Texte sind fuer alle dieselben: ihre Zahlen setzt erst der Uebersetzer ein. Jeder hat drei Wege: m5
 (Matrix-Einheiten in den Kernen des M5), simd (M3, M4) und simd32 (M1, M2: ohne 64-Bit-Atomics in Bildern)."""

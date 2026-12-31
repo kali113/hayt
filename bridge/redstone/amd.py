@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """amd.py: liest aus AMDs Datei, was der Umwandler braucht: das Modell und die Programme (SPIR-V). Die Datei wird nie ausgefuehrt. Hier stehen nur Orte,
 Groessen und Pruefsummen; alles andere kommt auf dem Mac des Spielers aus seiner eigenen Kopie von AMDs Datei."""
 import hashlib

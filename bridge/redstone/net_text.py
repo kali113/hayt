@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """net_text.py: unsere eigenen Rechenkerne fuer die Schichten des Netzes aus AMDs FidelityFX SDK 2.4.0 (ML Frame Generation 4.0.2), als Metal-Text. Weder die Gewichte noch
 ein Programm von AMD sind dabei; die Orte und Masse kommen aus layout.py. m5() rechnet mit den Matrix-Einheiten in den Kernen des M5, simd() auf jedem anderen Chip."""
 import layout

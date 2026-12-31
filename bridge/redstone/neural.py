@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """neural.py: AMDs zwei Netze als kleine Core-ML-Modelle fuer Apples Neural Engine. Sie entstehen auf dem Mac des Spielers aus amd/model.bin.
 
   neural.py --make REDSTONE BREITExHOEHE ...      schreibt je Ausgabe den Ordner REDSTONE/neural/BREITExHOEHE neu

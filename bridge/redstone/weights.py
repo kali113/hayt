@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """weights.py: ordnet die Gewichte des Modells so um, wie unsere Kerne sie lesen. Kein Wert aendert sich; was im Modell FP8 (E4M3) ist, wird FP16, das jeden dieser Werte
 genau trifft. Das Modell liegt in Kacheln von 16x16 (Ausgang, Eingang). Alles laeuft ueber Schnitte in Feldern, sonst dauerte es in Python Minuten."""
 from array import array

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """AMD Redstone: ein Zwischenbild, das ein neuronales Netz rechnet (FSR ML Frame Generation 4.0.2), aus AMDs eigener Datei.
 
 Bei uns liegt davon nichts. Setup laedt eine Datei aus AMDs FidelityFX SDK und nimmt daraus das Modell und die gebrauchten Programme. Sie wird nie

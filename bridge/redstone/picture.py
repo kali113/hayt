@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 bobaknabe (https://github.com/TheHandsomeShr3k). Additional terms: NOTICE
 """picture.py: macht aus dem Metal-Text, den spirv-cross fuer AMDs Bildprogramme schreibt, die Programme, die unsere Bruecke ruft. Es sind eng gefasste Ersetzungen: jede
 nennt, wie oft sie passen muss. Passt eine Stelle nicht genau so, bricht der Umwandler ab, statt etwas Falsches zu schreiben. AMDs Text selbst steht hier nirgends."""
 import re
