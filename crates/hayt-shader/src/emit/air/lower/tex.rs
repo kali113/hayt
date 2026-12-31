@@ -8,6 +8,11 @@ use crate::emit::bitcode::V as DxV;
 
 /// Maximum sampler descriptor heap index (`HEAP_SAMPLERS - 1`).
 pub(super) const SMP_HEAP_MAX_IDX: i32 = 2047;
+/// Where a sampler's entry has the LOD bias the shader adds to implicit samples.
+const SMP_BIAS_AT: i64 = 8;
+/// Where it has the one the shader adds to gradient samples: not always the
+/// same, since a native sampler bias can leave those out (`hayt-gpu` decides).
+const SMP_GRAD_BIAS_AT: i64 = 12;
 /// Maximum resource descriptor heap index (`HEAP_VIEWS - 1`).
 pub(super) const RES_HEAP_MAX_IDX: i32 = (1 << 21) - 1;
 
@@ -99,7 +104,11 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_entry_lod_f32(&mut self, target_ab: usize, entry_i8: AirV) -> AirV {
-        let c8 = self.air.c_i64(8);
+        self.emit_entry_f32(target_ab, entry_i8, SMP_BIAS_AT)
+    }
+
+    fn emit_entry_f32(&mut self, target_ab: usize, entry_i8: AirV, at: i64) -> AirV {
+        let c8 = self.air.c_i64(at);
         let lod_i8 = self.air.emit(
             target_ab,
             self.i8_p2,
@@ -148,18 +157,21 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Resolves a sampler handle (heap or static table) to `(sampler_ptr, Option<f32_lod_bias>)`,
-    /// loading `Slot16 + 8` only when `need_bias` is true and caching in `entry_ab`/`def_ab`.
-    pub(super) fn resolve_sampler_ex(&mut self, h: Handle, need_bias: bool) -> Option<(AirV, Option<AirV>)> {
+    /// loading the bias at `bias_at` in the entry ([`SMP_BIAS_AT`], [`SMP_GRAD_BIAS_AT`]) only when
+    /// one is asked for and caching in `entry_ab`/`def_ab`.
+    pub(super) fn resolve_sampler_ex(&mut self, h: Handle, bias_at: Option<i64>) -> Option<(AirV, Option<AirV>)> {
+        let need_bias = bias_at.is_some();
+        let at = bias_at.unwrap_or(SMP_BIAS_AT);
         match h {
             Handle::HeapSampler { def_ab, idx } => {
                 let target_ab = if self.air.const_int(idx).is_some() { self.entry_ab } else { def_ab };
-                let key = (target_ab, idx);
+                let key = (target_ab, idx, at);
                 if let Some(&(smp, bias)) = self.smp_desc_cache.get(&key) {
                     if !need_bias || bias.is_some() {
                         return Some((smp, bias));
                     }
                     let entry_i8 = self.resolve_smp_entry_i8(def_ab, idx)?;
-                    let b = self.emit_entry_lod_f32(target_ab, entry_i8);
+                    let b = self.emit_entry_f32(target_ab, entry_i8, at);
                     self.smp_desc_cache.insert(key, (smp, Some(b)));
                     return Some((smp, Some(b)));
                 }
@@ -167,7 +179,7 @@ impl<'a> LowerCtx<'a> {
                 let smp_p2 = self.air.ptr(self.sampler_p, 2);
                 let smp_slot = self.air.emit(target_ab, smp_p2, AirOp::Cast { op: CastOp::Bitcast, v: entry_i8 });
                 let smp = self.air.emit(target_ab, self.sampler_p, AirOp::Load { ptr: smp_slot, align_log2: 3, volatile: false });
-                let bias = need_bias.then(|| self.emit_entry_lod_f32(target_ab, entry_i8));
+                let bias = need_bias.then(|| self.emit_entry_f32(target_ab, entry_i8, at));
                 self.smp_desc_cache.insert(key, (smp, bias));
                 Some((smp, bias))
             }
@@ -194,7 +206,7 @@ impl<'a> LowerCtx<'a> {
                     self.static_tbl_ptr = Some(t);
                     t
                 };
-                if let Some(&(smp, bias)) = self.static_sampler_cache.get(&reg) {
+                if let Some(&(smp, bias)) = self.static_sampler_cache.get(&(reg, at)) {
                     if !need_bias || bias.is_some() {
                         return Some((smp, bias));
                     }
@@ -208,8 +220,8 @@ impl<'a> LowerCtx<'a> {
                             AirOp::Gep { inbounds: true, pointee: self.i8_ty, ptr: tbl_i8, indices: vec![ent_off] },
                         )
                     };
-                    let b = self.emit_entry_lod_f32(target_ab, entry_i8);
-                    self.static_sampler_cache.insert(reg, (smp, Some(b)));
+                    let b = self.emit_entry_f32(target_ab, entry_i8, at);
+                    self.static_sampler_cache.insert((reg, at), (smp, Some(b)));
                     return Some((smp, Some(b)));
                 }
                 let entry_i8 = if reg == 0 {
@@ -225,8 +237,8 @@ impl<'a> LowerCtx<'a> {
                 let smp_p2 = self.air.ptr(self.sampler_p, 2);
                 let smp_slot = self.air.emit(target_ab, smp_p2, AirOp::Cast { op: CastOp::Bitcast, v: entry_i8 });
                 let smp = self.air.emit(target_ab, self.sampler_p, AirOp::Load { ptr: smp_slot, align_log2: 3, volatile: false });
-                let bias = need_bias.then(|| self.emit_entry_lod_f32(target_ab, entry_i8));
-                self.static_sampler_cache.insert(reg, (smp, bias));
+                let bias = need_bias.then(|| self.emit_entry_f32(target_ab, entry_i8, at));
+                self.static_sampler_cache.insert((reg, at), (smp, bias));
                 Some((smp, bias))
             }
             Handle::StaticSamplerDyn { def_ab, idx } => {
@@ -262,7 +274,7 @@ impl<'a> LowerCtx<'a> {
                 let smp_p2 = self.air.ptr(self.sampler_p, 2);
                 let smp_slot = self.air.emit(def_ab, smp_p2, AirOp::Cast { op: CastOp::Bitcast, v: entry_i8 });
                 let smp = self.air.emit(def_ab, self.sampler_p, AirOp::Load { ptr: smp_slot, align_log2: 3, volatile: false });
-                let bias = need_bias.then(|| self.emit_entry_lod_f32(def_ab, entry_i8));
+                let bias = need_bias.then(|| self.emit_entry_f32(def_ab, entry_i8, at));
                 Some((smp, bias))
             }
             _ => {
@@ -351,6 +363,12 @@ impl<'a> LowerCtx<'a> {
                 Some(self.air.c_u32(n))
             }
         }
+    }
+
+    /// A gradient of `sampleGrad` times `scale`.
+    fn scaled_gradient(&mut self, ab: usize, v: Option<&DxV>, scale: AirV) -> Option<AirV> {
+        let g = self.val_of(*v?)?;
+        Some(self.air.emit(ab, self.f32_ty, AirOp::Bin { op: BinOp::Mul, a: g, b: scale, fast_math: 0 }))
     }
 
     fn opt_f32_or_zero(&mut self, v: Option<&DxV>) -> Option<AirV> {
@@ -628,8 +646,12 @@ impl<'a> LowerCtx<'a> {
             return None;
         };
         let sh = self.handle_of(*args.get(2)?)?;
-        let need_bias = matches!(opcode, 60 | 61 | 64);
-        let (smp, smp_bias) = self.resolve_sampler_ex(sh, need_bias)?;
+        let bias_at = match opcode {
+            60 | 61 | 64 => Some(SMP_BIAS_AT),
+            63 => Some(SMP_GRAD_BIAS_AT),
+            _ => None,
+        };
+        let (smp, smp_bias) = self.resolve_sampler_ex(sh, bias_at)?;
         let tex_ty = self.tex_ptr_ty(kind)?;
         if kind == 10 {
             super::super::set_why("sample_tbuf");
@@ -838,6 +860,10 @@ impl<'a> LowerCtx<'a> {
             }
             63 => {
                 // sampleGrad(63, tex, smp, c0..c3, o0..o2, ddx0..ddx2, ddy0..ddy2, clamp)
+                // The sampler's LOD bias, where the hardware leaves it out of gradient samples:
+                // log2(rho * 2^bias) = log2(rho) + bias, before the clamps, as D3D12 adds it.
+                let exp2 = self.air.declare_fn("air.fast_exp2.f32", self.f32_ty, vec![self.f32_ty], 3);
+                let scale = self.air.emit(ab, self.f32_ty, AirOp::Call { func: exp2, args: vec![smp_bias?] });
                 let dx_clamp = self.opt_f32_or_zero(args.get(16))?;
                 let clamp = self.air.emit(ab, self.f32_ty, AirOp::Call { func: fmax_fn, args: vec![tex_min_lod, dx_clamp] });
                 match kind {
@@ -847,9 +873,9 @@ impl<'a> LowerCtx<'a> {
                         let uv = self.mk_v2f32(ab, u, v);
                         let ox = self.opt_const_i32_offset(args.get(7))?;
                         let off = self.air.c_v2i32(ox, 0);
-                        let ddx_x = self.val_of(*args.get(10)?)?;
+                        let ddx_x = self.scaled_gradient(ab, args.get(10), scale)?;
                         let ddx = self.mk_v2f32(ab, ddx_x, zf);
-                        let ddy_x = self.val_of(*args.get(13)?)?;
+                        let ddy_x = self.scaled_gradient(ab, args.get(13), scale)?;
                         let ddy = self.mk_v2f32(ab, ddy_x, zf);
                         let fn_id = self.air.declare_fn(
                             "air.sample_texture_2d_grad.v4f32",
@@ -871,9 +897,9 @@ impl<'a> LowerCtx<'a> {
                         let slice = f_to_slice(self, s_f);
                         let ox = self.opt_const_i32_offset(args.get(7))?;
                         let off = self.air.c_v2i32(ox, 0);
-                        let ddx_x = self.val_of(*args.get(10)?)?;
+                        let ddx_x = self.scaled_gradient(ab, args.get(10), scale)?;
                         let ddx = self.mk_v2f32(ab, ddx_x, zf);
-                        let ddy_x = self.val_of(*args.get(13)?)?;
+                        let ddy_x = self.scaled_gradient(ab, args.get(13), scale)?;
                         let ddy = self.mk_v2f32(ab, ddy_x, zf);
                         let fn_id = self.air.declare_fn(
                             "air.sample_texture_2d_array_grad.v4f32",
@@ -894,11 +920,11 @@ impl<'a> LowerCtx<'a> {
                         let ox = self.opt_const_i32_offset(args.get(7))?;
                         let oy = self.opt_const_i32_offset(args.get(8))?;
                         let off = self.air.c_v2i32(ox, oy);
-                        let ddx_x = self.val_of(*args.get(10)?)?;
-                        let ddx_y = self.val_of(*args.get(11)?)?;
+                        let ddx_x = self.scaled_gradient(ab, args.get(10), scale)?;
+                        let ddx_y = self.scaled_gradient(ab, args.get(11), scale)?;
                         let ddx = self.mk_v2f32(ab, ddx_x, ddx_y);
-                        let ddy_x = self.val_of(*args.get(13)?)?;
-                        let ddy_y = self.val_of(*args.get(14)?)?;
+                        let ddy_x = self.scaled_gradient(ab, args.get(13), scale)?;
+                        let ddy_y = self.scaled_gradient(ab, args.get(14), scale)?;
                         let ddy = self.mk_v2f32(ab, ddy_x, ddy_y);
                         let fn_id = self.air.declare_fn(
                             "air.sample_texture_2d_grad.v4f32",
@@ -921,11 +947,11 @@ impl<'a> LowerCtx<'a> {
                         let ox = self.opt_const_i32_offset(args.get(7))?;
                         let oy = self.opt_const_i32_offset(args.get(8))?;
                         let off = self.air.c_v2i32(ox, oy);
-                        let ddx_x = self.val_of(*args.get(10)?)?;
-                        let ddx_y = self.val_of(*args.get(11)?)?;
+                        let ddx_x = self.scaled_gradient(ab, args.get(10), scale)?;
+                        let ddx_y = self.scaled_gradient(ab, args.get(11), scale)?;
                         let ddx = self.mk_v2f32(ab, ddx_x, ddx_y);
-                        let ddy_x = self.val_of(*args.get(13)?)?;
-                        let ddy_y = self.val_of(*args.get(14)?)?;
+                        let ddy_x = self.scaled_gradient(ab, args.get(13), scale)?;
+                        let ddy_y = self.scaled_gradient(ab, args.get(14), scale)?;
                         let ddy = self.mk_v2f32(ab, ddy_x, ddy_y);
                         let fn_id = self.air.declare_fn(
                             "air.sample_texture_2d_array_grad.v4f32",
@@ -948,13 +974,13 @@ impl<'a> LowerCtx<'a> {
                         let oy = self.opt_const_i32_offset(args.get(8))?;
                         let oz = self.opt_const_i32_offset(args.get(9))?;
                         let off = self.air.c_v3i32(ox, oy, oz);
-                        let dx0 = self.val_of(*args.get(10)?)?;
-                        let dx1 = self.val_of(*args.get(11)?)?;
-                        let dx2 = self.val_of(*args.get(12)?)?;
+                        let dx0 = self.scaled_gradient(ab, args.get(10), scale)?;
+                        let dx1 = self.scaled_gradient(ab, args.get(11), scale)?;
+                        let dx2 = self.scaled_gradient(ab, args.get(12), scale)?;
                         let ddx = self.mk_v3f32(ab, dx0, dx1, dx2);
-                        let dy0 = self.val_of(*args.get(13)?)?;
-                        let dy1 = self.val_of(*args.get(14)?)?;
-                        let dy2 = self.val_of(*args.get(15)?)?;
+                        let dy0 = self.scaled_gradient(ab, args.get(13), scale)?;
+                        let dy1 = self.scaled_gradient(ab, args.get(14), scale)?;
+                        let dy2 = self.scaled_gradient(ab, args.get(15), scale)?;
                         let ddy = self.mk_v3f32(ab, dy0, dy1, dy2);
                         let fn_id = self.air.declare_fn(
                             "air.sample_texture_3d_grad.v4f32",
@@ -975,13 +1001,13 @@ impl<'a> LowerCtx<'a> {
                         let s_f = self.val_of(*args.get(6)?)?;
                         let uvw = self.mk_v3f32(ab, u, v, w);
                         let slice = f_to_slice(self, s_f);
-                        let dx0 = self.val_of(*args.get(10)?)?;
-                        let dx1 = self.val_of(*args.get(11)?)?;
-                        let dx2 = self.val_of(*args.get(12)?)?;
+                        let dx0 = self.scaled_gradient(ab, args.get(10), scale)?;
+                        let dx1 = self.scaled_gradient(ab, args.get(11), scale)?;
+                        let dx2 = self.scaled_gradient(ab, args.get(12), scale)?;
                         let ddx = self.mk_v3f32(ab, dx0, dx1, dx2);
-                        let dy0 = self.val_of(*args.get(13)?)?;
-                        let dy1 = self.val_of(*args.get(14)?)?;
-                        let dy2 = self.val_of(*args.get(15)?)?;
+                        let dy0 = self.scaled_gradient(ab, args.get(13), scale)?;
+                        let dy1 = self.scaled_gradient(ab, args.get(14), scale)?;
+                        let dy2 = self.scaled_gradient(ab, args.get(15), scale)?;
                         let ddy = self.mk_v3f32(ab, dy0, dy1, dy2);
                         let fn_id = self.air.declare_fn(
                             "air.sample_texture_cube_array_grad.v4f32",
@@ -1126,7 +1152,7 @@ impl<'a> LowerCtx<'a> {
             return None;
         };
         let sh = self.handle_of(*args.get(2)?)?;
-        let (smp, _) = self.resolve_sampler_ex(sh, false)?;
+        let (smp, _) = self.resolve_sampler_ex(sh, None)?;
         let tex_ty = self.tex_ptr_ty(kind)?;
         if kind == 10 {
             super::super::set_why("calc_lod_tbuf");
@@ -1202,7 +1228,7 @@ impl<'a> LowerCtx<'a> {
             return None;
         };
         let sh = self.handle_of(*args.get(2)?)?;
-        let (smp, _) = self.resolve_sampler_ex(sh, false)?;
+        let (smp, _) = self.resolve_sampler_ex(sh, None)?;
         let tex_ty = self.tex_ptr_ty(kind)?;
         let tex = self.resolve_tex_ptr(th, tex_ty)?;
         let t_true = self.air.c_i1(true);

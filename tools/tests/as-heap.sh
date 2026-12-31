@@ -7,7 +7,11 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/hayt-as-heap.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" none >/dev/null
+DYLIB="${BRIDGE_DYLIB:-}"
+if [ -z "$DYLIB" ] || [ ! -f "$DYLIB" ]; then
+    HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" none >/dev/null
+    DYLIB="$TMP/out/arm64-unix/hayt_metal.dylib"
+fi
 
 {
     cat <<'HDR'
@@ -20,12 +24,18 @@ HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" n
 #include <string.h>
 typedef uint64_t u64;
 HDR
-    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct structure_args /p' "$ROOT/tools/macos/build-metal-bridge.sh"
-    sed -n '/^struct memory_args /p' "$ROOT/bridge/metal/heap-pools.h"
+    sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct structure_args /p; /^struct memory_args /p' \
+        "$ROOT/bridge/metal/bridge-config.h" "$ROOT/bridge/metal/bridge-preamble.h" "$ROOT/bridge/metal/bridge-pipelines.h" \
+        "$ROOT/bridge/metal/bridge-present.h" "$ROOT/bridge/metal/bridge-resources.h" "$ROOT/bridge/metal/heap-pools.h"
     cat <<'OBJC'
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
+        id<MTLDevice> probe = MTLCreateSystemDefaultDevice();
+        if (!probe || ![probe supportsFamily:MTLGPUFamilyApple7] || !probe.supportsRaytracing) {
+            printf("as-heap: SKIPPED, NOT CHECKED: no Apple silicon GPU with ray tracing here (virtual or headless Mac)\n");
+            return 0;
+        }
         void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 3; }
         uint32_t (**calls)(void *) = dlsym(lib, "__wine_unix_call_funcs");
@@ -93,4 +103,4 @@ OBJC
     -x objective-c "$TMP/test.m" -o "$TMP/test"
 
 MTL_DEBUG_LAYER=1 HAYT_METAL_AS_HEAP=1 HAYT_METAL_AS_HEAP_MB=16 HAYT_METAL_NO_CACHE=1 \
-    "$TMP/test" "$TMP/out/arm64-unix/hayt_metal.dylib"
+    "$TMP/test" "$DYLIB"

@@ -96,6 +96,10 @@ static NTSTATUS init(void *p)
             hflags |= 2ull;
         if (native_lod_bias_on())
             hflags |= 4ull;
+        // Bit 3: the sampler's own bias does not reach gradient samples, so the shader adds it. Seen elsewhere on one
+        // Apple 10 (M5 Pro) with -0.75; not measured by us. Apple 9 (M3, M4) is unknown and keeps what it had.
+        if (native_lod_bias_on() && gpu_family != 1009)
+            hflags |= 8ull;
         a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;

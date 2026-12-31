@@ -140,6 +140,7 @@ pub(crate) fn anti_lag(told: crate::anti_lag::Told) {
 pub(crate) struct Metal {
     bridge: Bridge,
     native_lod_bias: bool,
+    grad_ignores_native_bias: bool,
     #[cfg(windows)]
     presenting: Mutex<Presenting>,
 }
@@ -149,6 +150,12 @@ impl Metal {
     /// `IRCompatibilityFlagSamplerLODBias` (bit 3) so `Entry.metadata` must be 0.
     pub(crate) fn native_lod_bias(&self) -> bool {
         self.native_lod_bias
+    }
+
+    /// Whether the native bias does not reach gradient samples (Apple 10 and
+    /// later), so their shaders add it from the sampler's entry.
+    pub(crate) fn grad_ignores_native_bias(&self) -> bool {
+        self.grad_ignores_native_bias
     }
 }
 
@@ -489,6 +496,7 @@ fn make() -> Result<Metal, String> {
     Ok(Metal {
         bridge,
         native_lod_bias: init.host_flags & 4 != 0,
+        grad_ignores_native_bias: init.host_flags & 8 != 0,
         #[cfg(windows)]
         presenting: Mutex::new(Presenting::default()),
     })

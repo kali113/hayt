@@ -447,6 +447,9 @@ fn detect_gpu_family(repo_root: &Path, selected_bridge_dir: Option<&Path>) -> Op
         && out.status.success()
         && let Ok(brand) = std::str::from_utf8(&out.stdout)
     {
+        if brand.contains("M6") {
+            return Some(11);
+        }
         if brand.contains("M5") {
             return Some(10);
         }
@@ -2499,7 +2502,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple10-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple10-atomics"));
         set(&mut entries, "HAYT_NATIVE_F16", "1", ValueSource::HardwarePolicy("apple10-f16"));
-        set(&mut entries, "HAYT_AGX_FAST_VALU", "1", ValueSource::HardwarePolicy("apple10-valu"));
+        // Its rewrites rest on the GPU reading 32-bit denormals as zeros. Apple 11 (M6) keeps them (Apple's feature
+        // tables, October 2026), so there they would change results.
+        if h.gpu_family == 10 {
+            set(&mut entries, "HAYT_AGX_FAST_VALU", "1", ValueSource::HardwarePolicy("apple10-valu"));
+        } else {
+            set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple11-keeps-denormals"));
+        }
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
@@ -2515,6 +2524,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if h.gpu_family == 10 && h.macos_major >= 26 {
             set(&mut entries, "HAYT_MTL4_RT_LANE", "1", ValueSource::HardwarePolicy("apple10-rt-lane"));
         }
+    }
+
+    // Only Apple 11 (M6) promises that SIMD groups waiting on each other get on (Apple's feature tables, October 2026):
+    // the pipelines ask for it there, elsewhere Metal picks by program, its default. Before macOS 27 nothing reads this,
+    // and changing it would only rebuild the pipeline archive. Not measured.
+    if h.gpu_family <= 10 && h.macos_major >= 27 {
+        set(&mut entries, "HAYT_METAL_FWD_PROGRESS", "0", ValueSource::HardwarePolicy("apple7-10-no-forward-progress"));
     }
 
     // 40 MiB more: not for the small ones.
@@ -3731,6 +3747,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_env_beats_the_apple_11_policies() {
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 11, macos_major: 27, ..HostCaps::default() },
+            explicit_env: [("HAYT_AGX_FAST_VALU", "1"), ("HAYT_METAL_FWD_PROGRESS", "0")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_AGX_FAST_VALU"), "1");
+        assert_eq!(resolved.get("HAYT_METAL_FWD_PROGRESS"), "0");
+    }
+
+    #[test]
     fn exhaustive_host_caps_safety_matrix() {
         for gpu_family in [7u32, 8, 9, 10, 11] {
             for ram_gb in [16u32, 24, 32, 36, 64] {
@@ -3827,6 +3857,12 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
                         }
+                        // Invariant 5b: the float rewrites need a GPU that drops denormals, forward progress one that has it
+                        assert_eq!(resolved.get("HAYT_AGX_FAST_VALU"), if matches!(gpu_family, 9 | 10) { "1" } else { "0" });
+                        assert_eq!(
+                            resolved.get("HAYT_METAL_FWD_PROGRESS"),
+                            if gpu_family <= 10 && macos_major >= 27 { "0" } else { "2" }
+                        );
                         // Invariant 6: <=24 GB Macs get governor + lean/spilled shaders; <=16 GB also gets tight heap caps
                         if ram_gb <= 24 {
                             assert_eq!(resolved.get("HAYT_METAL_GOVERNOR"), "1");

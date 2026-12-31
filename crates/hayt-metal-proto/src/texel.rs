@@ -167,6 +167,15 @@ pub fn gap(offset: u64, element: u32, align: u32) -> Option<u32> {
     Some((gap / u64::from(element)) as u32)
 }
 
+/// The bias word of a sampler's entry (float bits): low half what the shader
+/// adds to implicit samples, high half to gradient ones. `native`: Metal's
+/// sampler has the bias; `grad_ignores_native`: gradient samples miss it there.
+pub fn sampler_bias_words(bias: u32, native: bool, grad_ignores_native: bool) -> u64 {
+    let implicit = if native { 0 } else { bias };
+    let gradient = if native && !grad_ignores_native { 0 } else { bias };
+    u64::from(implicit) | u64::from(gradient) << 32
+}
+
 /// The metadata word of a typed buffer entry: the view's bytes in the low
 /// 32 bits, the misalignment in bits 32-39 and the typed bit (the
 /// converter's `kIRTypedBufferOffset`).
@@ -190,6 +199,19 @@ pub fn entry(gpu: u64, resource: u64, misalign: u32, bytes: u64, allow_fold: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradient_samples_get_the_bias_the_hardware_leaves_out() {
+        let b = (-0.75f32).to_bits();
+        let (low, high) = (u64::from(b), u64::from(b) << 32);
+        // Apple 7 and 8: no native bias, the shader adds both.
+        assert_eq!(super::sampler_bias_words(b, false, false), low | high);
+        // Apple 9: the sampler's own bias alone.
+        assert_eq!(super::sampler_bias_words(b, true, false), 0);
+        // Apple 10 and later: the sampler's own, and the shader's for gradients.
+        assert_eq!(super::sampler_bias_words(b, true, true), high);
+        assert_eq!(super::sampler_bias_words(0, false, false), 0);
+    }
 
     #[test]
     fn formats_have_the_size_of_their_element() {
