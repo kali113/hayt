@@ -1210,6 +1210,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PRO_LOOK_FOG", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_STAGING_FIT", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_ARENA_KEEP_MB", category: SettingCategory::HardwarePolicy, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LEAN_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2404,6 +2405,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
+        set(&mut entries, "HAYT_METAL_STAGING_FIT", "1", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("ram-16gb"));
         // Measured on one Apple 9 Mac with 18 GB only; 16 GB has nothing to spare.
         if h.ram_gb > 16 {
@@ -2447,6 +2449,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-24gb-idle"));
+        set(&mut entries, "HAYT_METAL_STAGING_FIT", "1", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_LEAN_SHADERS", "1", ValueSource::HardwarePolicy("ram-24gb-lean-shaders"));
         set(&mut entries, "HAYT_SPILL_SHADERS", "1", ValueSource::HardwarePolicy("ram-24gb-lean-shaders"));
         if h.gpu_family >= 10 {
@@ -3454,6 +3457,7 @@ mod tests {
                             resolved.get("HAYT_IDLE_TEXTURE_MEMORY"),
                             if ram_gb <= 24 { "30" } else { "60" }
                         );
+                        assert_eq!(resolved.get("HAYT_METAL_STAGING_FIT"), if ram_gb <= 24 { "1" } else { "0" });
                         assert_eq!(resolved.get("HAYT_SERIES_S_POOLS"), "fit");
                         // Invariant 14b: Direct textures default on for Apple 10+ <=24 GB
                         assert_eq!(
