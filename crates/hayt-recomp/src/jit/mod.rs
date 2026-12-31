@@ -6,16 +6,19 @@
 //! It covers a subset (integer and scalar code, SSE moves, bitwise and packed arithmetic, and the 128-bit VEX forms
 //! of the same). An instruction outside it ends the run with its text when it is reached, never before and never
 //! silently. What it does not do:
-//! - no `lock`, no exchange with memory, no string instructions, no 256-bit vectors, no x87, no MXCSR changes;
+//! - no 256-bit vectors, no x87, no MXCSR changes, no direction flag;
+//! - a locked instruction across a 16-byte line stops too: arm64 cannot do one in one piece;
 //! - a fault inside translated code is not turned into a title exception, and a function with its own handler cannot
 //!   catch what its callees raise (the runtime has no frame for it);
-//! - every access not based on `rsp` or `gs:` is followed or preceded by a barrier: right, and slow.
+//! - a vector access not based on `rsp` or `gs:` has a barrier beside it: right, and slow. The others are
+//!   load-acquire and store-release.
 //!
 //! The translated code follows the lifted code's rules, so both can call each other: guest addresses are host
 //! addresses, a function takes the runtime's `Cpu` at its entry with the return address on the guest stack and pops
 //! it when it returns, and flags and the high halves of the ymm registers do not live across a call.
 
 mod a64;
+mod int;
 #[cfg(all(target_arch = "aarch64", unix))]
 pub mod run;
 
@@ -46,6 +49,8 @@ pub mod exit {
     pub const UNSUPPORTED: u64 = 3;
     /// The division at `target` faults on x86, or has a dividend wider than 64 bits.
     pub const DIVIDE: u64 = 4;
+    /// The locked instruction at `target` crosses a 16-byte line.
+    pub const SPLIT_LOCK: u64 = 5;
 }
 
 /// What a region reads its state from and leaves its exit in.
@@ -123,7 +128,7 @@ pub fn translate(code: &[u8], base: u64, entry: u64, resolves: &dyn Fn(u64) -> b
     }
     let live = liveness(&insns, TRACKED);
     let direct = liveness(&insns, 0);
-    let mut e = Emitter { a: Asm::default(), at: HashMap::new(), jumps: vec![], stops: vec![], leaves: vec![] };
+    let mut e = Emitter { a: Asm::default(), at: HashMap::new(), jumps: vec![], stops: vec![], leaves: vec![], split: vec![] };
     e.prologue();
     if insns.is_empty() {
         e.stop(exit::UNSUPPORTED, entry);
@@ -135,12 +140,13 @@ pub fn translate(code: &[u8], base: u64, entry: u64, resolves: &dyn Fn(u64) -> b
         let word = e.a.here();
         e.at.insert(ip, word);
         let live_out = live.get(&ip).map_or(TRACKED, |l| l.1);
-        let marks = (e.jumps.len(), e.stops.len(), e.leaves.len());
+        let marks = (e.jumps.len(), e.stops.len(), e.leaves.len(), e.split.len());
         if e.instruction(i, live_out & written(i) != 0).is_err() {
             e.a.w.truncate(word);
             e.jumps.truncate(marks.0);
             e.stops.truncate(marks.1);
             e.leaves.truncate(marks.2);
+            e.split.truncate(marks.3);
             e.stop(exit::UNSUPPORTED, ip);
             continue;
         }
@@ -190,8 +196,11 @@ fn liveness(insns: &BTreeMap<u64, Instruction>, jump_out: u32) -> Live {
             if i.flow_control() == FlowControl::IndirectBranch {
                 out |= jump_out;
             }
-            // A shift by cl leaves the flags alone when the count is zero.
-            let kills = if i.op_count() == 2 && i.op1_kind() == OpKind::Register && i.op1_register() == Register::CL && is_shift(i) {
+            // A shift by cl leaves the flags alone when the count is zero, and so does a repeated string instruction.
+            // Nothing reads flags from before the function through one of those (`repne scasb` begins many a strlen),
+            // so that alone does not count as reading them.
+            let by_cl = |n: u32| i.op_kind(n) == OpKind::Register && i.op_register(n) == Register::CL;
+            let kills = if is_shift(i) && by_cl(i.op_count() - 1) || i.is_string_instruction() && jump_out != 0 {
                 0
             } else {
                 written(i)
@@ -209,7 +218,7 @@ fn liveness(insns: &BTreeMap<u64, Instruction>, jump_out: u32) -> Live {
 
 fn is_shift(i: &Instruction) -> bool {
     use Mnemonic::*;
-    matches!(i.mnemonic(), Shl | Sal | Shr | Sar | Rol | Ror)
+    matches!(i.mnemonic(), Shl | Sal | Shr | Sar | Rol | Ror | Shld | Shrd)
 }
 
 struct Emitter {
@@ -222,6 +231,8 @@ struct Emitter {
     stops: Vec<(usize, u64, u64)>,
     /// Branches to the epilogue.
     leaves: Vec<usize>,
+    /// Ordered accesses that turned out to cross a 16-byte line: the branch, what to do, and the word to go on at.
+    split: Vec<(usize, [u32; 2], usize)>,
 }
 
 fn bits(size: u32) -> u32 {
@@ -273,6 +284,13 @@ impl Emitter {
             let to = self.a.here();
             ok &= self.a.patch(site, to);
             self.stop(kind, ip);
+        }
+        for (site, words, back) in std::mem::take(&mut self.split) {
+            let to = self.a.here();
+            ok &= self.a.patch(site, to);
+            self.a.w.extend(words);
+            let b = self.a.b();
+            ok &= self.a.patch(b, back);
         }
         let end = self.a.here();
         for site in std::mem::take(&mut self.leaves) {
@@ -361,16 +379,37 @@ impl Emitter {
     }
 
     fn load(&mut self, d: u32, size: u32, shared: bool) {
-        self.a.ldr(log2(size), d, ADDR, 0);
-        if shared {
-            self.a.dmb_ishld();
+        if !shared {
+            return self.a.ldr(log2(size), d, ADDR, 0);
         }
+        let mut plain = Asm::default();
+        plain.ldr(log2(size), d, ADDR, 0);
+        plain.dmb_ishld();
+        self.ordered(size, plain, |a| a.ldapr(log2(size), d, ADDR));
     }
     fn store(&mut self, s: u32, size: u32, shared: bool) {
-        if shared {
-            self.a.dmb_ish();
+        if !shared {
+            return self.a.str(log2(size), s, ADDR, 0);
         }
-        self.a.str(log2(size), s, ADDR, 0);
+        let mut plain = Asm::default();
+        plain.dmb_ish();
+        plain.str(log2(size), s, ADDR, 0);
+        self.ordered(size, plain, |a| a.stlr(log2(size), s, ADDR));
+    }
+
+    /// The load-acquire and store-release instructions order an access as x86 does and cost next to nothing, but fault
+    /// where it crosses a 16-byte line (every Mac takes any other misalignment). There, out of line, a plain access
+    /// with a barrier does it. Changes the host's flags.
+    fn ordered(&mut self, size: u32, plain: Asm, access: impl FnOnce(&mut Asm)) {
+        let crosses = (size > 1).then(|| {
+            self.a.low_bits(TMP, ADDR, 4);
+            self.a.cmp_imm(TMP, 16 - size);
+            self.a.b_cond(cc::HI)
+        });
+        access(&mut self.a);
+        if let Some(site) = crosses {
+            self.split.push((site, [plain.w[0], plain.w[1]], self.a.here()));
+        }
     }
 
     fn size(&self, i: &Instruction, n: u32) -> R<u32> {
@@ -475,8 +514,9 @@ impl Emitter {
         }
     }
     fn vstore(&mut self, i: &Instruction, s: u32, size: u32) -> R {
+        // Every load is ordered before this already.
         if self.address(i, true)? {
-            self.a.dmb_ish();
+            self.a.dmb_ishst();
         }
         self.a.str_v(log2(size), s, ADDR, 0);
         Ok(())
@@ -524,10 +564,7 @@ impl Emitter {
                 return Ok(if c == C::be { cc::LS } else { cc::HI });
             }
             C::p | C::np => {
-                self.a.rrr_shift(EOR, false, TMP, PAR, PAR, 1, 4);
-                self.a.rrr_shift(EOR, false, TMP, TMP, TMP, 1, 2);
-                self.a.rrr_shift(EOR, false, TMP, TMP, TMP, 1, 1);
-                self.a.low_bits(TMP, TMP, 1);
+                self.odd_parity(TMP);
                 self.a.rrr(SUBS, true, ZR, TMP, ZR);
                 return Ok(if c == C::p { cc::EQ } else { cc::NE });
             }
@@ -541,8 +578,18 @@ impl Emitter {
 
     fn instruction(&mut self, i: &Instruction, flags: bool) -> R {
         use Mnemonic as M;
-        if i.has_lock_prefix() || i.is_string_instruction() || !matches!(i.encoding(), EncodingKind::Legacy | EncodingKind::VEX) {
+        if !matches!(i.encoding(), EncodingKind::Legacy | EncodingKind::VEX) {
             return Err(No);
+        }
+        if i.is_string_instruction() {
+            return self.string(i);
+        }
+        // `xchg` with memory is locked without the prefix. The other two are not, and may be.
+        if i.has_lock_prefix()
+            || i.op0_kind() == OpKind::Memory
+                && matches!(i.mnemonic(), M::Xchg | M::Xadd | M::Cmpxchg | M::Cmpxchg8b | M::Cmpxchg16b)
+        {
+            return self.locked(i, flags);
         }
         match i.mnemonic() {
             M::Nop | M::Endbr64 | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw | M::Pause => {}
@@ -581,13 +628,38 @@ impl Emitter {
                 self.push(4);
             }
             M::Pop => {
-                if i.op0_kind() != OpKind::Register || i.stack_pointer_increment() != 8 {
+                if i.stack_pointer_increment() != 8 {
                     return Err(No);
                 }
                 self.a.ldr(3, 4, RSP, 0);
                 self.a.add_imm(RSP, RSP, 8);
-                self.write_reg(i.op0_register(), 4)?;
+                // An address based on rsp takes the new one.
+                let shared = i.op0_kind() == OpKind::Memory && self.address(i, true)?;
+                self.write(i, 4, shared)?;
             }
+            M::Pushfq => {
+                self.pack_flags();
+                self.push(4);
+            }
+            M::Popfq => {
+                self.a.ldr(3, 4, RSP, 0);
+                self.a.add_imm(RSP, RSP, 8);
+                self.unpack_flags(true);
+            }
+            M::Lahf => {
+                self.pack_flags();
+                self.write_reg(Register::AH, 4)?;
+            }
+            M::Sahf => {
+                self.a.ubfx(true, 4, RAX, 8, 8);
+                self.unpack_flags(false);
+            }
+            M::Clc | M::Stc => {
+                self.a.imm(4, u64::from(i.mnemonic() == M::Stc));
+                self.set_c(4);
+            }
+            M::Cmc => self.a.flip_bit(FL, FL, 29),
+            M::Cld => {}
             M::Leave if i.code() == Code::Leaveq => {
                 self.a.mov(true, RSP, RBP);
                 self.a.ldr(3, RBP, RSP, 0);
@@ -626,6 +698,15 @@ impl Emitter {
                 let g = G[i.op0_register().number()];
                 self.a.rev(i.op0_register().size() == 8, g, g);
             }
+            M::Xadd | M::Cmpxchg => self.exchange_add(i, flags)?,
+            M::Shld | M::Shrd => self.double_shift(i, flags)?,
+            M::Movbe => self.movbe(i)?,
+            M::Movnti => {
+                let (s, _) = self.read(i, 1, 4)?;
+                let shared = self.address(i, true)?;
+                self.write(i, s, shared)?;
+            }
+            M::Crc32 => self.crc32(i)?,
             M::Bsf | M::Bsr | M::Tzcnt | M::Lzcnt | M::Popcnt => self.bit_scan(i, flags)?,
             M::Bt | M::Bts | M::Btr | M::Btc => self.bit_test(i, flags)?,
             M::Call => {
@@ -671,6 +752,7 @@ impl Emitter {
                 self.a.csel(size == 8, 4, s, g, c);
                 self.write(i, 4, false)?;
             }
+            _ if self.bmi(i, flags)? => {}
             _ => self.vector(i, flags)?,
         }
         Ok(())
@@ -771,19 +853,21 @@ impl Emitter {
         match i.mnemonic() {
             M::Not => self.a.rrr(ORN, true, 6, ZR, x),
             M::Neg => self.add_sub(ZR, x, size, false, true, flags),
-            m => {
-                // CF stays.
-                if flags {
-                    self.a.ubfx(true, 9, FL, 29, 1);
-                }
-                self.a.imm(5, 1);
-                self.add_sub(x, 5, size, false, m == M::Dec, flags);
-                if flags {
-                    self.set_c(9);
-                }
-            }
+            m => self.step(x, size, m == M::Dec, flags),
         }
         self.write(i, 6, shared)
+    }
+
+    /// x6 = x + 1 or x - 1; CF stays.
+    fn step(&mut self, x: u32, size: u32, down: bool, flags: bool) {
+        if flags {
+            self.a.ubfx(true, 9, FL, 29, 1);
+        }
+        self.a.imm(5, 1);
+        self.add_sub(x, 5, size, false, down, flags);
+        if flags {
+            self.set_c(9);
+        }
     }
 
     /// The count of a shift or rotate: `Some(n)` known (masked), or in w5 with a branch to patch past the
@@ -959,25 +1043,31 @@ impl Emitter {
     fn div(&mut self, i: &Instruction) -> R {
         let size = self.size(i, 0)?;
         let signed = i.mnemonic() == Mnemonic::Idiv;
-        if size < 4 {
-            return Err(No);
-        }
         let (x, _) = self.read(i, 0, 5)?;
         self.extend(5, x, size, signed);
         let mut stops = vec![self.a.cbz(true, 5)];
         let a = &mut self.a;
         let op = if signed { SDIV } else { UDIV };
-        if size == 4 {
-            a.mov(false, 4, RAX);
-            a.bfi(true, 4, RDX, 32, 32);
+        if size < 8 {
+            // The dividend is ax, or half in dx and half in ax.
+            let n = bits(size);
+            a.mov(true, 4, RAX);
+            if size > 1 {
+                a.bfi(true, 4, RDX, n, n);
+            }
+            if signed {
+                a.sbfx(true, 4, 4, 0, 2 * n);
+            } else {
+                a.ubfx(true, 4, 4, 0, 2 * n);
+            }
             a.rrr(op, true, 6, 4, 5);
             // The quotient has to fit.
             if signed {
-                a.sbfx(true, 7, 6, 0, 32);
+                a.sbfx(true, 7, 6, 0, n);
                 a.rrr(SUBS, true, ZR, 7, 6);
                 stops.push(a.b_cond(cc::NE));
             } else {
-                a.lsr(true, 7, 6, 32);
+                a.lsr(true, 7, 6, n);
                 stops.push(a.cbnz(true, 7));
             }
         } else {
@@ -996,8 +1086,14 @@ impl Emitter {
             a.rrr(op, true, 6, 4, 5);
         }
         a.msub(true, 7, 6, 5, 4);
-        a.mov(size == 8, RAX, 6);
-        a.mov(size == 8, RDX, 7);
+        let (quotient, rest) = match size {
+            1 => (Register::AL, Register::AH),
+            2 => (Register::AX, Register::DX),
+            4 => (Register::EAX, Register::EDX),
+            _ => (Register::RAX, Register::RDX),
+        };
+        self.write_reg(quotient, 6)?;
+        self.write_reg(rest, 7)?;
         self.stops.extend(stops.into_iter().map(|s| (s, exit::DIVIDE, i.ip())));
         Ok(())
     }
@@ -1005,7 +1101,9 @@ impl Emitter {
     fn bit_scan(&mut self, i: &Instruction, flags: bool) -> R {
         use Mnemonic as M;
         let size = self.size(i, 0)?;
-        if size < 4 {
+        // A 16-bit value is scanned as a word with a one just above it (from below) or as the word's upper half.
+        let narrow = size == 2;
+        if size == 1 {
             return Err(No);
         }
         let sf = size == 8;
@@ -1024,10 +1122,18 @@ impl Emitter {
             }
             M::Lzcnt | M::Tzcnt => {
                 if i.mnemonic() == M::Tzcnt {
-                    a.rbit(sf, 6, 4);
+                    a.mov(true, 6, 4);
+                    if narrow {
+                        a.imm(7, 1 << 16);
+                        a.rrr(ORR, false, 6, 6, 7);
+                    }
+                    a.rbit(sf, 6, 6);
                     a.clz(sf, 6, 6);
                 } else {
                     a.clz(sf, 6, 4);
+                    if narrow {
+                        a.add_imm(6, 6, -16);
+                    }
                 }
                 if flags {
                     self.flags_of(6, size);
@@ -1042,7 +1148,7 @@ impl Emitter {
                     a.clz(sf, 6, 6);
                 } else {
                     a.clz(sf, 6, 4);
-                    a.imm(7, u64::from(bits(size)) - 1);
+                    a.imm(7, if sf { 63 } else { 31 });
                     a.rrr(SUB, true, 6, 7, 6);
                 }
                 if flags {
@@ -1051,6 +1157,11 @@ impl Emitter {
                 // A source of zero leaves the destination as it was.
                 let g = G[i.op0_register().number()];
                 let a = &mut self.a;
+                if narrow {
+                    a.mov(true, 7, g);
+                    a.bfi(true, 7, 6, 0, 16);
+                    a.mov(true, 6, 7);
+                }
                 a.rrr(SUBS, true, ZR, 4, ZR);
                 a.csel(true, g, g, 6, cc::EQ);
                 return Ok(());
@@ -1059,27 +1170,49 @@ impl Emitter {
         self.write(i, 6, false)
     }
 
+    /// `bt` and the three that change the bit, locked or not.
     fn bit_test(&mut self, i: &Instruction, flags: bool) -> R {
         use Mnemonic as M;
         let size = self.size(i, 0)?;
         let by_reg = i.op1_kind() == OpKind::Register;
-        // With memory and a register, the bit can be outside the operand.
-        if size < 4 || by_reg && i.op0_kind() == OpKind::Memory {
-            return Err(No);
-        }
-        let (x, shared) = self.read(i, 0, 4)?;
+        let lg = log2(size) + 3;
+        let mem = i.op0_kind() == OpKind::Memory;
+        let shared = mem && self.address(i, true)?;
         if by_reg {
-            self.a.ubfx(true, 5, G[i.op1_register().number()], 0, if size == 8 { 6 } else { 5 });
+            let g = G[i.op1_register().number()];
+            if mem {
+                // The bit can be outside the operand: move the address by whole operands.
+                self.extend(4, g, size, true);
+                self.a.asr(true, 4, 4, lg);
+                self.a.rrr_shift(ADD, true, ADDR, ADDR, 4, 0, log2(size));
+            }
+            self.a.ubfx(true, 5, g, 0, lg);
         } else {
             self.a.imm(5, i.immediate(1) & u64::from(bits(size) - 1));
         }
+        self.a.imm(8, 1);
+        self.a.rrr(LSLV, true, 8, 8, 5);
+        let x = if i.has_lock_prefix() {
+            self.whole(i, size);
+            let op = match i.mnemonic() {
+                M::Bts => LDSET,
+                M::Btr => LDCLR,
+                _ => LDEOR,
+            };
+            self.a.amo(op, log2(size), 8, 4, ADDR);
+            4
+        } else if mem {
+            self.load(4, size, shared);
+            4
+        } else {
+            G[i.op0_register().number()]
+        };
         if flags {
             self.a.rrr(LSRV, true, 7, x, 5);
             self.set_c(7);
         }
-        self.a.imm(8, 1);
-        self.a.rrr(LSLV, true, 8, 8, 5);
         let op = match i.mnemonic() {
+            _ if i.has_lock_prefix() => return Ok(()),
             M::Bts => ORR,
             M::Btr => BIC,
             M::Btc => EOR,

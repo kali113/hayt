@@ -113,6 +113,8 @@ impl Jit {
         };
         if kind == exit::DIVIDE {
             format!("`{i}` at {ip:#x} divides by zero, overflows or has a dividend over 64 bits")
+        } else if kind == exit::SPLIT_LOCK {
+            format!("the locked instruction `{i}` at {ip:#x} crosses a 16-byte line, which arm64 cannot do in one piece")
         } else {
             format!("the instruction `{i}` at {ip:#x} is not supported by the run-time translator")
         }

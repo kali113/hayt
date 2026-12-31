@@ -4,7 +4,10 @@
 
 #[macro_use]
 pub mod difftest;
+pub mod bits_cases;
 pub mod cases;
+pub mod legacy_cases;
+pub mod vex_cases;
 #[allow(unused_imports)]
 pub use difftest::*;
 

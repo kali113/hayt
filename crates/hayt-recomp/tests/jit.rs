@@ -11,6 +11,7 @@ mod common;
 use std::ffi::c_void;
 use std::fmt::Write as _;
 
+use common::bits_cases::*;
 use common::cases::{fp_cases, int_cases};
 use common::difftest::*;
 use iced_x86::IcedError;
@@ -375,6 +376,9 @@ fn translated_instruction_classes_match_x86() {
     int_cases(&mut cases);
     fp_cases(&mut cases);
     more_cases(&mut cases);
+    for add in [lock_cases, bt_cases, bmi_cases, misc_cases] {
+        add(&mut cases);
+    }
     let (blob, spans) = assemble(&cases);
     let base = host::load(&blob);
     let (mut hashes, mut full) = (String::new(), String::new());
@@ -434,25 +438,23 @@ mod stops {
             a.test(rcx, rcx)?;
             a.je(skip)?;
             a.mov(rax, rdx)?;
-            a.lock().xadd(qword_ptr(rdx), rax)?;
+            a.fsin()?;
             a.set_label(&mut skip)?;
             a.mov(eax, 7)?;
             a.ret()
         });
         assert_eq!(host::call(at, |_| ()).unwrap().r[0], 7);
         let e = host::call(at, |c| c.r[1] = 1).err().unwrap();
-        assert!(e.contains("xadd") && e.contains("not supported"), "{e}");
+        assert!(e.contains("fsin") && e.contains("not supported"), "{e}");
         for f in [
-            (|a: Asm| a.rep().movsb()) as fn(Asm) -> Result<(), IcedError>,
-            |a| a.xchg(qword_ptr(rdx), rax),
-            |a| a.vaddps(ymm0, ymm1, ymm2),
-            |a| a.vmovups(ymm0, ymmword_ptr(rdx)),
+            (|a: Asm| a.std()) as fn(Asm) -> Result<(), IcedError>,
+            |a| a.vaddps(zmm0, zmm1, zmm2),
+            |a| a.vpcmpistri(xmm0, xmm1, 0),
             |a| a.mov(rax, qword_ptr(rcx).fs()),
             |a| a.fld1(),
             |a| a.ldmxcsr(dword_ptr(rdx)),
             |a| a.int3(),
             |a| a.ud2(),
-            |a| a.div(cl),
         ] {
             let e = host::call(load(f), |_| ()).err().unwrap();
             assert!(e.contains("not supported"), "{e}");
@@ -471,12 +473,123 @@ mod stops {
         for (lo, hi, by) in [(1, 0, 0), (1 << 63, u64::MAX, u64::MAX), (0, 5, 9)] {
             assert!(div(lo, hi, by).err().unwrap().contains("divides by zero"));
         }
+        assert!(host::call(load(|a| a.div(cl)), |_| ()).err().unwrap().contains("divides by zero"));
         let e = host::call(load(|a| a.adc(rax, rcx)), |_| ()).err().unwrap();
         assert!(e.contains("needs flags"), "{e}");
         // Three bytes, then the end: that address goes to the dispatcher.
         let at = load(|a| a.add(rcx, rcx));
         host::LIFTED.set((at + 3, 0));
         assert_eq!(host::call(at, |c| c.r[1] = 4).unwrap().r[0], 1008);
+    }
+
+    /// Runs code with rcx, rdx and r8 set.
+    fn run3(at: u64, a: u64, b: u64, c: u64) -> Result<host::Cpu, String> {
+        host::call(at, |cpu| (cpu.r[1], cpu.r[2], cpu.r[8]) = (a, b, c))
+    }
+
+    #[test]
+    fn accesses_at_every_misalignment() {
+        let copy = load(|a| {
+            a.mov(rax, qword_ptr(rcx))?;
+            a.mov(qword_ptr(rdx), rax)?;
+            a.mov(eax, dword_ptr(rcx + 8))?;
+            a.mov(dword_ptr(rdx + 8), eax)?;
+            a.movzx(eax, word_ptr(rcx + 12))?;
+            a.mov(word_ptr(rdx + 12), ax)?;
+            a.movups(xmm0, xmmword_ptr(rcx + 14))?;
+            a.movups(xmmword_ptr(rdx + 14), xmm0)?;
+            a.ret()
+        });
+        let add = load(|a| {
+            a.mov(eax, 1)?;
+            a.lock().xadd(qword_ptr(rcx), rax)?;
+            a.ret()
+        });
+        #[repr(align(64))]
+        struct Buf([u8; 128]);
+        for at in 0..32 {
+            let from = Buf(std::array::from_fn(|k| (k * 7 % 251 + 1) as u8));
+            let mut to = Buf([0; 128]);
+            run3(copy, from.0.as_ptr() as u64 + at, to.0.as_mut_ptr() as u64 + 31 - at, 0).unwrap();
+            let (f, t) = (at as usize, 31 - at as usize);
+            assert_eq!(to.0[t..t + 30], from.0[f..f + 30]);
+            assert!(to.0[..t].iter().chain(&to.0[t + 30..]).all(|&b| b == 0));
+            // A locked instruction works at any address inside a 16-byte line, and stops by name across two.
+            let got = run3(add, to.0.as_mut_ptr() as u64 + at, 0, 0);
+            if at % 16 <= 8 {
+                got.unwrap();
+            } else {
+                assert!(got.err().unwrap().contains("crosses a 16-byte line"));
+            }
+        }
+    }
+
+    #[test]
+    fn locked_instructions_do_not_lose_each_others_writes() {
+        let at = load(|a| {
+            let (mut top, mut again) = (a.create_label(), a.create_label());
+            a.set_label(&mut top)?;
+            a.lock().inc(dword_ptr(rcx))?;
+            a.lock().add(word_ptr(rcx + 4), 3)?;
+            a.mov(eax, dword_ptr(rcx + 8))?;
+            a.set_label(&mut again)?;
+            a.lea(r9d, ptr(rax + 5))?;
+            a.lock().cmpxchg(dword_ptr(rcx + 8), r9d)?;
+            a.jne(again)?;
+            a.stc()?;
+            a.lock().adc(qword_ptr(rcx + 16), 0)?;
+            a.mov(eax, 1)?;
+            a.lock().xadd(byte_ptr(rcx + 24), al)?;
+            a.lock().neg(qword_ptr(rcx + 32))?;
+            a.dec(rdx)?;
+            a.jne(top)?;
+            a.ret()
+        });
+        let mut m = [0u64, 0, 0, 0, 9];
+        let p = m.as_mut_ptr() as u64;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| run3(at, p, 2000, 0).unwrap());
+            }
+        });
+        assert_eq!(m, [8000 | (24000 & 0xffff) << 32, 40000, 8000, 8000 & 0xff, 9]);
+    }
+
+    #[test]
+    fn repeated_moves_and_stores_are_bytewise_also_when_they_overlap() {
+        let movs = load(|a| {
+            a.mov(rdi, rcx)?;
+            a.mov(rsi, rdx)?;
+            a.mov(rcx, r8)?;
+            a.rep().movsb()?;
+            a.ret()
+        });
+        let stos = load(|a| {
+            a.mov(rdi, rcx)?;
+            a.mov(eax, edx)?;
+            a.mov(rcx, r8)?;
+            a.rep().stosd()?;
+            a.ret()
+        });
+        let start: Vec<u8> = (0..512).map(|k| (k * 31 % 251) as u8).collect();
+        for n in [0usize, 1, 31, 32, 33, 64, 100, 200] {
+            for (to, from) in [(0usize, 256usize), (256, 0), (101, 100), (100, 101), (131, 100), (132, 100), (100, 132), (140, 100)] {
+                let (mut got, mut want) = (start.clone(), start.clone());
+                for k in 0..n {
+                    want[to + k] = want[from + k];
+                }
+                let p = got.as_mut_ptr() as u64;
+                let c = run3(movs, p + to as u64, p + from as u64, n as u64).unwrap();
+                assert_eq!(got, want, "{n} bytes from {from} to {to}");
+                assert_eq!((c.r[7], c.r[6], c.r[1]), (p + (to + n) as u64, p + (from + n) as u64, 0));
+            }
+            let mut got = start.clone();
+            let c = run3(stos, got.as_mut_ptr() as u64 + 3, 0x0403_0201, n as u64 / 4).unwrap();
+            let end = 3 + n / 4 * 4;
+            assert!(got[3..end].iter().enumerate().all(|(k, &b)| b as usize == k % 4 + 1));
+            assert!(got[..3] == start[..3] && got[end..] == start[end..]);
+            assert_eq!(c.r[7], got.as_ptr() as u64 + end as u64);
+        }
     }
 
     #[test]

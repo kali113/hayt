@@ -42,6 +42,12 @@ pub const SDIV: u32 = 0x1ac0_0c00;
 pub const SMULH: u32 = 0x1b40_7c00;
 pub const UMULH: u32 = 0x1bc0_7c00;
 
+pub const LDADD: u32 = 0;
+pub const LDCLR: u32 = 0x1000;
+pub const LDEOR: u32 = 0x2000;
+pub const LDSET: u32 = 0x3000;
+pub const SWP: u32 = 0x8000;
+
 pub const V_AND: u32 = 0x4e20_1c00;
 pub const V_BIC: u32 = 0x4e60_1c00;
 pub const V_ORR: u32 = 0x4ea0_1c00;
@@ -89,6 +95,10 @@ impl Asm {
         let op = if v < 0 { 0xd100_0000 } else { 0x9100_0000 };
         debug_assert!(v.unsigned_abs() < 4096);
         self.op(op | v.unsigned_abs() << 10 | n << 5 | d);
+    }
+    /// Compares `n` with `v < 4096`, 64-bit.
+    pub fn cmp_imm(&mut self, n: u32, v: u32) {
+        self.op(0xf100_0000 | v << 10 | n << 5 | ZR);
     }
     fn bfm(&mut self, op32: u32, sf: bool, d: u32, n: u32, r: u32, s: u32) {
         let sf = if sf { 0x8040_0000 } else { 0 };
@@ -161,6 +171,42 @@ impl Asm {
     pub fn dmb_ish(&mut self) {
         self.op(0xd503_3bbf);
     }
+    pub fn dmb_ishst(&mut self) {
+        self.op(0xd503_3abf);
+    }
+    /// Load-acquire (RCpc) and store-release of `1 << log2` bytes at `n`; both fault across a 16-byte line.
+    pub fn ldapr(&mut self, log2: u32, t: u32, n: u32) {
+        self.op(0x38bf_c000 | log2 << 30 | n << 5 | t);
+    }
+    pub fn stlr(&mut self, log2: u32, t: u32, n: u32) {
+        self.op(0x089f_fc00 | log2 << 30 | n << 5 | t);
+    }
+    /// `t = [n]; [n] = t op s`, fully ordered ([`LDADD`] and so on).
+    pub fn amo(&mut self, op: u32, log2: u32, s: u32, t: u32, n: u32) {
+        self.op(0x38e0_0000 | op | log2 << 30 | s << 16 | n << 5 | t);
+    }
+    /// `if [n] == s { [n] = t }; s = the old [n]`, fully ordered.
+    pub fn cas(&mut self, log2: u32, s: u32, t: u32, n: u32) {
+        self.op(0x08e0_fc00 | log2 << 30 | s << 16 | n << 5 | t);
+    }
+    /// The same for the pairs `s, s + 1` and `t, t + 1`, both even; `sf` is 16 bytes, else 8.
+    pub fn casp(&mut self, sf: bool, s: u32, t: u32, n: u32) {
+        self.op(0x0860_fc00 | (sf as u32) << 30 | s << 16 | n << 5 | t);
+    }
+    /// Load / store of `1 << log2` bytes at `n`, then `n += by`.
+    pub fn ldr_post(&mut self, log2: u32, t: u32, n: u32, by: u32) {
+        self.op(0x3840_0400 | log2 << 30 | by << 12 | n << 5 | t);
+    }
+    pub fn str_post(&mut self, log2: u32, t: u32, n: u32, by: u32) {
+        self.op(0x3800_0400 | log2 << 30 | by << 12 | n << 5 | t);
+    }
+    /// 32 bytes at `n` in or from two vector registers, then `n += 32`.
+    pub fn ldp_q_post(&mut self, t: u32, t2: u32, n: u32) {
+        self.op(0xacc1_0000 | t2 << 10 | n << 5 | t);
+    }
+    pub fn stp_q_post(&mut self, t: u32, t2: u32, n: u32) {
+        self.op(0xac81_0000 | t2 << 10 | n << 5 | t);
+    }
     /// Zero-extending load / store of `1 << log2` bytes at `n + off` (a multiple of the size).
     pub fn ldr(&mut self, log2: u32, t: u32, n: u32, off: u32) {
         self.op(0x3940_0000 | log2 << 30 | (off >> log2) << 10 | n << 5 | t);
@@ -168,13 +214,13 @@ impl Asm {
     pub fn str(&mut self, log2: u32, t: u32, n: u32, off: u32) {
         self.op(0x3900_0000 | log2 << 30 | (off >> log2) << 10 | n << 5 | t);
     }
-    /// Loads / stores of a vector register's low 4, 8 or 16 bytes (`log2` 2, 3, 4); a load clears the rest.
+    /// Loads / stores of a vector register's low 1 to 16 bytes; a load clears the rest.
     pub fn ldr_v(&mut self, log2: u32, t: u32, n: u32, off: u32) {
-        let op = [0xbd40_0000, 0xfd40_0000, 0x3dc0_0000][log2 as usize - 2];
+        let op = [0x3d40_0000, 0x7d40_0000, 0xbd40_0000, 0xfd40_0000, 0x3dc0_0000][log2 as usize];
         self.op(op | (off >> log2) << 10 | n << 5 | t);
     }
     pub fn str_v(&mut self, log2: u32, t: u32, n: u32, off: u32) {
-        let op = [0xbd00_0000, 0xfd00_0000, 0x3d80_0000][log2 as usize - 2];
+        let op = [0x3d00_0000, 0x7d00_0000, 0xbd00_0000, 0xfd00_0000, 0x3d80_0000][log2 as usize];
         self.op(op | (off >> log2) << 10 | n << 5 | t);
     }
     pub fn ldp(&mut self, t: u32, t2: u32, n: u32, off: u32) {
@@ -292,6 +338,10 @@ impl Asm {
     }
     pub fn v_dup(&mut self, dbl: bool, d: u32, n: u32) {
         self.op(if dbl { 0x4e08_0c00 } else { 0x4e04_0c00 } | n << 5 | d);
+    }
+    /// Every lane = the general register `s`.
+    pub fn v_dup_gpr(&mut self, log2: u32, d: u32, s: u32) {
+        self.op(0x4e00_0c00 | 1 << log2 << 16 | s << 5 | d);
     }
     /// The population count of the low 8 bytes of `n`, in `d`.
     pub fn v_popcnt(&mut self, d: u32, n: u32) {
