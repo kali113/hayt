@@ -852,7 +852,10 @@ measurement of time blocked on compilation.
 - **Note on `HAYT_METAL_GPU_TIMES` with `HAYT_METAL4_CMD=1`:** Metal 4
   `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
   in the command buffer; use `HAYT_METAL_GPU_TIMES=1..4` for pass attribution
-  and leave it off (`0`) when benchmarking frame rate.
+  and leave it off (`0`) when benchmarking frame rate. For a minute after a
+  GPU error the same marks are on by themselves (`bridge/metal/step-marks.h`,
+  all Apple families), and a lost submission then says in the log which
+  encoders the GPU came out of (`steps of the lost submission`).
 
 ---
 

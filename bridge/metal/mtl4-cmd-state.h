@@ -1055,7 +1055,9 @@ static int mtl4_rt_sizes_try(
     return 0;
 }
 
-// --- MTL4CounterHeap pool (feeds HAYT_METAL_GPU_TIMES=1..4) ---
+#include "step-marks.h"
+
+// --- MTL4CounterHeap pool (feeds HAYT_METAL_GPU_TIMES=1..4 and step-marks.h) ---
 
 static os_unfair_lock gt4_pool_lock = OS_UNFAIR_LOCK_INIT;
 static __strong id gt4_pool[GT4_POOL_MAX];
@@ -1065,7 +1067,7 @@ static _Atomic int gt4_cap_hit = 0;
 
 static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
 {
-    if (gt_env_level() <= 0) return nil;
+    if (gt_env_level() <= 0 && !step_marks_on()) return nil;
     int heavy = (words >= 1500ull);
     id h = nil;
     os_unfair_lock_lock(&gt4_pool_lock);
@@ -1114,7 +1116,7 @@ static void mtl4_gt_release(id h) API_AVAILABLE(macos(26.0))
 static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n) API_AVAILABLE(macos(26.0))
 {
     if (!h) return;
-    if (n > 0) {
+    if (n > 0 && gt_env_level() > 0) {
         id<MTL4CounterHeap> ch = (id<MTL4CounterHeap>)h;
         NSData *data = [ch resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * n))];
         if (data && data.length >= (NSUInteger)(16 * n)) {

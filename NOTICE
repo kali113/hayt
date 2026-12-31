@@ -575,6 +575,8 @@ Changed for Hayt on 1 January 2027:
   pipelines that draw into the first of six targets alone, made ahead of play.
 - spin and in_a_row in crates/hayt-hle/src/modules/sleep_direct.rs: a thread
   that spins on Sleep(0) rests between its looks.
+- bridge/metal/step-marks.h, its use in mtl4-cmd-state.h, mtl4-cmd-submit.h and
+  mtl4-fx.h and tools/tests/step-marks.sh: the steps of a lost submission.
 
 No game files
 -------------
