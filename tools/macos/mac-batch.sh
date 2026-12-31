@@ -71,6 +71,12 @@ else
         bash tools/macos/mac-batch-bcpack.sh
 fi
 
+part "intersector speed and same answer on a made-up scene (a few minutes)" \
+    sh tools/macos/mac-batch-intersector.sh
+
+part "x3 frame generation checks on made-up pictures (a few minutes)" \
+    sh tools/macos/mac-batch-x3check.sh
+
 part "Mac tests of the newest branches on a real chip (about 40 minutes)" \
     bash tools/macos/mac-batch-host-tests.sh
 
