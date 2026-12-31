@@ -108,7 +108,19 @@ ab/tex-plain:$t/placed-atomic.sh"
 lane3="ab/big-outdoor-shade:$t/ambient-open.sh,$t/ambient-hold-cache.sh,$t/ambient-smooth.sh
 ab/more-pic:$t/cones-smooth.sh
 ab/new-hm-picture:$t/picture-viewport.sh"
-own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//')
+# Then the Rust tests of every branch not inside those four (ab/everything first, to compare against), and the whole host
+# tests of ab/x3-combined. "crates" stands for the Rust tests, "all" for the whole host tests.
+lane1="$lane1
+$(printf 'ab/%s:crates\n' everything anti-lag arm-fast-paths bcpack-neon big-fades big-made-frames big-probe-loop far-shadow-cull)
+ab/anti-lag:tools/macos/tests/anti-lag.sh,$t/fg-drawable.sh
+ab/big-made-frames:$t/fg-sun.sh,$t/fg-settle.sh"
+lane2="$lane2
+$(printf 'ab/%s:crates\n' halves-apart idle-thread-rest kept-pipelines lighting-split more-mem-picture more-zver-picture new-hm-shade no-pixel-format-view)"
+lane3="$lane3
+$(printf 'ab/%s:crates\n' probe-spacing queue-turn sweep-picture tequila title-loops update-rollback wake-for-work watch-quiet x3-combined)
+ab/update-rollback:$t/bridge-config-apply.sh
+ab/x3-combined:all"
+own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//' | sort -u)
 # Toolchain and downloads first, one at a time, so that no build waits for another's.
 cargo --version > /dev/null
 cargo fetch -q
@@ -153,9 +165,18 @@ lane() {
         tree="$HOME/hayt-mac-batch/scout/wt/${branch#ab/}"
         mkdir -p "$HOME/hayt-mac-batch/scout/target-lane$n"
         [ -e "$tree/target" ] || ln -s "$HOME/hayt-mac-batch/scout/target-lane$n" "$tree/target"
-        # shellcheck disable=SC2046
-        part "${branch#ab/}" "own checks of $branch" \
-            bash tools/macos/mac-batch-host-tests.sh side "$branch" $(echo "$list" | tr ',' ' ') < /dev/null
+        case $list in
+        crates)
+            part "crates-${branch#ab/}" "Rust tests of $branch" \
+                bash tools/macos/mac-batch-host-tests.sh crates "$branch" < /dev/null ;;
+        all)
+            part "${branch#ab/}" "tests of $branch, several at once" \
+                bash tools/macos/mac-batch-host-tests.sh side "$branch" < /dev/null ;;
+        *)
+            # shellcheck disable=SC2046
+            part "${branch#ab/}" "own checks of $branch" \
+                bash tools/macos/mac-batch-host-tests.sh side "$branch" $(echo "$list" | tr ',' ' ') < /dev/null ;;
+        esac
     done
 }
 n=0
@@ -190,6 +211,8 @@ done
 
 kill "$sampler" 2>/dev/null
 printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch list; do
+    [ "$list" != crates ] || continue
+    [ "$list" != all ] || list=
     if [ -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/failed.txt" ] ||
         [ ! -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/env.sh" ]; then
         # shellcheck disable=SC2046

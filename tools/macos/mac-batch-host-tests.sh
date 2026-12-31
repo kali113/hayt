@@ -3,6 +3,7 @@
 # from each branch's tools/tests/run-host.sh. Needs git, Xcode command line tools, rustup. Never starts the game.
 #   prepare BRANCH...  downloads and checks out every branch (one at a time).
 #   side BRANCH        setup, then every test that does not measure time, several at once.
+#   crates BRANCH      the Rust tests of every crate, on this Mac's own processor and graphics chip.
 #   With test paths after BRANCH, side and alone run only those: a branch whose other tests another branch covers.
 #   alone BRANCH       the tests that measure speed and the ones that failed, one at a time. Exit 1 if one fails.
 set -uo pipefail
@@ -34,7 +35,7 @@ if [ "${1-}" = prepare ]; then
     exit 0
 fi
 
-mode=${1?side or alone}
+mode=${1?side, alone or crates}
 branch=${2?branch}
 shift 2
 only="$*"
@@ -43,6 +44,15 @@ out="$t.out"
 [ -e "$t.ready" ] || { echo "error: $branch was not checked out"; exit 1; }
 cd "$t" || exit 1
 echo "$branch at $(git rev-parse --short HEAD)"
+
+if [ "$mode" = crates ]; then
+    # A log outside $out, which "side" on the same branch removes.
+    env -u CARGO_TARGET_DIR cargo test --workspace --locked --no-fail-fast > "$t.crates.log" 2>&1
+    rc=$?
+    grep -E "FAILED|panicked at|^error|could not compile" "$t.crates.log" | head -40
+    echo "test programs that passed: $(grep -c '^test result: ok' "$t.crates.log")"
+    exit $rc
+fi
 
 tests=$(sed -n '/^for test_script in/,/^do$/p' tools/tests/run-host.sh | grep -o 'tools/tests/[A-Za-z0-9._-]*\.sh')
 [ -z "$only" ] || tests=$only
