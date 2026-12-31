@@ -148,6 +148,30 @@ pub(crate) struct PullPipeline {
     pub(crate) stride: u32,
 }
 
+/// The title's own pixel program `own`, translated by itself, where it can take the place of a
+/// linked pair's `theirs` in the pair's pulled form: `theirs` reads the pair's pruned outputs,
+/// `own` the title's mesh outputs as they are, which the pulled form's vertex program declares.
+/// The draw's pixel arguments are made for `theirs`, so both must bind alike. With what the
+/// pipeline asks of a pixel program: `dual_blend`, a second blend source; `no_order`, no raster
+/// order groups. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+fn unlinked_pixel(own: &Arc<Shader>, theirs: &Shader, dual_blend: bool, no_order: bool) -> Option<Arc<Shader>> {
+    let fits = |ps: &Shader| {
+        ps.dxil().as_deref().and_then(direct_hair).map(|h| [dual_blend && !hair_has_dual_source(h), no_order && hair_uses_rog(h)])
+    };
+    let mut own = own.clone();
+    let [dual, order] = fits(&own)?;
+    if dual || order {
+        let mut options = own.translation_options();
+        options.dual_source |= dual;
+        options.hair_order &= !order;
+        own = own.retranslate_with(options).ok()?;
+        if fits(&own)? != [false, false] {
+            return None;
+        }
+    }
+    own.translated()?.host.binds_as(&theirs.translated()?.host).then_some(own)
+}
+
 impl Drop for PullPipeline {
     fn drop(&mut self) {
         bury_handle(self.render);
@@ -1302,6 +1326,7 @@ impl MetalPipeline {
         let linked_dual = g
             .and_then(|gs| graphics(gs).ok())
             .is_some_and(|(t, _, _, _)| is_dual_blend(t.blend[0]));
+        let mut linked = false;
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
             && let Some(bytes) = ms.dxil().and_then(|d| hayt_shader::emit::mesh_outputs(&d).map(|o| o.bytes()))
             && bytes > super::link_mesh_over()
@@ -1309,6 +1334,7 @@ impl MetalPipeline {
         {
             stages = vec![(ms, Visibility::Mesh)];
             stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
+            linked = true;
         }
         // `HAYT_SHADER_REPLACE`: a named program's stage takes its replacement's
         // code, and the interface it binds through, in the translation's place: the layout, the
@@ -1316,6 +1342,8 @@ impl MetalPipeline {
         for (s, _) in &mut stages {
             if let Some(with) = super::replaced(s) {
                 *s = with;
+                // (No longer the pair's code, which the title's own two could stand in for.)
+                linked = false;
             }
         }
         let host: Vec<(&hayt_shader::emit::HostShader, Visibility)> =
@@ -1817,9 +1845,19 @@ impl MetalPipeline {
             })
         });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
-        // `HAYT_METAL_MESH_PULL`: the mesh program as the title has it (not a linked pair's),
-        // with none of the variants that change what a pipeline draws. A pre-build makes it too, so
+        // `HAYT_METAL_MESH_PULL`: the mesh program as the title has it, with none of the variants
+        // that change what a pipeline draws. A pair was linked only to bring the mesh stage's
+        // outputs under Metal's limit, which a vertex program is not held to: its pulled form is
+        // made of the title's own two programs ([`unlinked_pixel`]). A pre-build makes it too, so
         // that a run on Apple 7 and 8 finds both of its pipelines in the archive.
+        let own_pixel = (linked && crate::mac_switches::mesh_pull_mib() != 0).then(|| {
+            let theirs = stages.get(1).map(|(s, _)| s);
+            match (find("pixel"), theirs) {
+                (Some(own), Some(theirs)) => unlinked_pixel(own, theirs, dual_blend, rog_unsafe).map(Some),
+                (None, None) => Some(None),
+                _ => None,
+            }
+        });
         let pull = if is_mesh
             && crate::mac_switches::mesh_pull_mib() != 0
             && !has_geometry
@@ -1827,10 +1865,22 @@ impl MetalPipeline {
             && !use_glass_frag
             && hair_share.is_none()
             && !raster.scene_wire
-            && mesh.is_some_and(|ms| Arc::ptr_eq(&stages[0].0, ms))
+            && !matches!(own_pixel, Some(None))
+            && let Some(ms) = mesh.filter(|ms| linked || Arc::ptr_eq(&stages[0].0, ms))
         {
-            let fragment = (containers.len() > 1).then(|| containers[1].as_ref());
-            let pull = PullPipeline::new(m, &stages[0].0, fragment, &targets, prebuild);
+            let own = own_pixel.flatten().flatten();
+            let own_dxil = own.as_ref().and_then(|ps| ps.dxil());
+            let fragment = if linked {
+                own_dxil.as_deref().and_then(direct_hair)
+            } else {
+                (containers.len() > 1).then(|| containers[1].as_ref())
+            };
+            let pull = PullPipeline::new(m, ms, fragment, &targets, prebuild);
+            drop(own_dxil);
+            if linked {
+                Shader::release_dxil(ms);
+                own.iter().for_each(Shader::release_dxil);
+            }
             // (A probe of the compiled pipelines that found the pulled form missing is made
             // again whole at first use, as for the pipeline itself.)
             if pull.is_none() && crate::metal::not_cached() {

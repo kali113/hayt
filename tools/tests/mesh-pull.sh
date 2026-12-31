@@ -2,6 +2,8 @@
 # Mesh programs run as compute (HAYT_METAL_MESH_PULL, Apple GPU families 7 and 8) against the
 # mesh route on the GPU: the same pixels and the same depth bit for bit, one route's depth passing
 # the other's equal test, indirect and direct draws, several in one pass, and a ring too small.
+# For a plain mesh program, one with clip distances, and that one linked with its pixel program
+# (the mesh route draws the linked pair, the other route the two programs made each by itself).
 # Skips on hosts without a Metal device that draws meshes (CI's paravirtual runners).
 set -eu
 cd "$(dirname "$0")/../.."
@@ -27,23 +29,35 @@ func function(_ name: String) -> MTLFunction {
     return library.makeFunction(name: "main")!
 }
 let prep = try! device.makeComputePipelineState(function: function("prep"))
-let kernel = try! device.makeComputePipelineState(function: function("kernel"))
-let pixel = function("pixel")
 let size = 128
 
-let meshDescriptor = MTLMeshRenderPipelineDescriptor()
-meshDescriptor.meshFunction = function("mesh")
-meshDescriptor.fragmentFunction = pixel
-meshDescriptor.colorAttachments[0].pixelFormat = .rgba32Float
-meshDescriptor.depthAttachmentPixelFormat = .depth32Float
-let meshPipeline = try! device.makeRenderPipelineState(descriptor: meshDescriptor, options: []).0
+// The kind tested now: its programs' names, and the bytes of a vertex in the ring.
+struct Kind { var name: String; var prefix: String; var stride: UInt32 }
+let kinds = [Kind(name: "plain", prefix: "", stride: 32), Kind(name: "clip distances", prefix: "clip-", stride: 64),
+             Kind(name: "linked pair", prefix: "linked-", stride: 64)]
+var stride: UInt32 = 0
+var kernel: MTLComputePipelineState! = nil
+var meshPipeline: MTLRenderPipelineState! = nil
+var pullPipeline: MTLRenderPipelineState! = nil
 
-let pullDescriptor = MTLRenderPipelineDescriptor()
-pullDescriptor.vertexFunction = function("vertex")
-pullDescriptor.fragmentFunction = pixel
-pullDescriptor.colorAttachments[0].pixelFormat = .rgba32Float
-pullDescriptor.depthAttachmentPixelFormat = .depth32Float
-let pullPipeline = try! device.makeRenderPipelineState(descriptor: pullDescriptor)
+func use(_ kind: Kind) {
+    stride = kind.stride
+    kernel = try! device.makeComputePipelineState(function: function(kind.prefix + "kernel"))
+
+    let meshDescriptor = MTLMeshRenderPipelineDescriptor()
+    meshDescriptor.meshFunction = function(kind.prefix + "mesh")
+    meshDescriptor.fragmentFunction = function(kind.prefix + "mesh-pixel")
+    meshDescriptor.colorAttachments[0].pixelFormat = .rgba32Float
+    meshDescriptor.depthAttachmentPixelFormat = .depth32Float
+    meshPipeline = try! device.makeRenderPipelineState(descriptor: meshDescriptor, options: []).0
+
+    let pullDescriptor = MTLRenderPipelineDescriptor()
+    pullDescriptor.vertexFunction = function(kind.prefix + "vertex")
+    pullDescriptor.fragmentFunction = function(kind.prefix + "pixel")
+    pullDescriptor.colorAttachments[0].pixelFormat = .rgba32Float
+    pullDescriptor.depthAttachmentPixelFormat = .depth32Float
+    pullPipeline = try! device.makeRenderPipelineState(descriptor: pullDescriptor)
+}
 
 func depthState(_ compare: MTLCompareFunction, _ write: Bool) -> MTLDepthStencilState {
     let d = MTLDepthStencilDescriptor()
@@ -64,7 +78,7 @@ let queue = device.makeCommandQueue()!
 
 // The ring's layout (lower::mesh).
 let recordsAt = 256, recordBytes = 64, dataAt = 4096
-let threads: UInt32 = 3, stride: UInt32 = 32
+let threads: UInt32 = 3
 
 // `lone`: an indirect record of (groups, 0, 0), which the host counts as (groups, 1, 1).
 struct Draw { var groups: UInt32; var indirect: Bool; var lone = false }
@@ -195,55 +209,66 @@ func covered(_ depth: Data) -> Int {
 func overflows(_ ring: MTLBuffer) -> UInt32 { ring.contents().load(fromByteOffset: 4, as: UInt32.self) }
 
 var failed = 0
+var testing = ""
 func check(_ ok: Bool, _ what: String) {
-    if !ok { print("mesh-pull: FAILED: \(what)"); failed += 1 }
+    if !ok { print("mesh-pull: FAILED: \(testing): \(what)"); failed += 1 }
 }
 
-let draws = [Draw(groups: 1, indirect: true), Draw(groups: 3, indirect: true), Draw(groups: 0, indirect: true),
-             Draw(groups: 2, indirect: false), Draw(groups: 1, indirect: true, lone: true),
-             Draw(groups: 4, indirect: true)]
-let big = 1 << 16
-let mesh = frame(.mesh, draws, dataAt + big, big)
-let pull = frame(.pull, draws, dataAt + big, big)
-check(covered(mesh.1) > 1000, "the mesh route drew (\(covered(mesh.1)) pixels)")
-check(mesh.0 == pull.0, "the same colour")
-check(mesh.1 == pull.1, "the same depth")
-check(overflows(pull.2) == 0, "nothing overflowed")
+var pixels: [Int] = []
+for kind in kinds {
+    use(kind)
+    testing = kind.name
+    let draws = [Draw(groups: 1, indirect: true), Draw(groups: 3, indirect: true), Draw(groups: 0, indirect: true),
+                 Draw(groups: 2, indirect: false), Draw(groups: 1, indirect: true, lone: true),
+                 Draw(groups: 4, indirect: true)]
+    let big = 1 << 16
+    let mesh = frame(.mesh, draws, dataAt + big, big)
+    pixels.append(covered(mesh.1))
+    let pull = frame(.pull, draws, dataAt + big, big)
+    check(covered(mesh.1) > 1000, "the mesh route drew (\(covered(mesh.1)) pixels)")
+    check(mesh.0 == pull.0, "the same colour")
+    check(mesh.1 == pull.1, "the same depth")
+    check(overflows(pull.2) == 0, "nothing overflowed")
 
-// One route's depth, the other's colour pass with an equal test: every covered pixel passes.
-for (first, then) in [(Route.mesh, Route.pull), (Route.pull, Route.mesh)] {
-    let ring = shared(dataAt + big)
-    memset(ring.contents(), 0, ring.length)
-    let title = records(draws)
-    let color = texture(.rgba32Float), depth = texture(.depth32Float)
-    let cb = queue.makeCommandBuffer()!
-    compute(cb, draws, title, ring, big)
-    render(cb, first, draws, title, ring, color, depth, less, keepDepth: false)
-    render(cb, then, draws, title, ring, color, depth, equal, keepDepth: true)
-    let c = read(cb, color, 16)
-    finish(cb)
-    check(data(c) == mesh.0, "an equal-depth colour pass of the \(then) route over the \(first) route's depth")
+    // One route's depth, the other's colour pass with an equal test: every covered pixel passes.
+    for (first, then) in [(Route.mesh, Route.pull), (Route.pull, Route.mesh)] {
+        let ring = shared(dataAt + big)
+        memset(ring.contents(), 0, ring.length)
+        let title = records(draws)
+        let color = texture(.rgba32Float), depth = texture(.depth32Float)
+        let cb = queue.makeCommandBuffer()!
+        compute(cb, draws, title, ring, big)
+        render(cb, first, draws, title, ring, color, depth, less, keepDepth: false)
+        render(cb, then, draws, title, ring, color, depth, equal, keepDepth: true)
+        let c = read(cb, color, 16)
+        finish(cb)
+        check(data(c) == mesh.0, "an equal-depth colour pass of the \(then) route over the \(first) route's depth")
+    }
+
+    // A ring with room for the first two draws' 1 and 3 groups and not the 4 of the last: 3 threads *
+    // (stride + 12) bytes + stride a draw, claimed in whole 64 bytes.
+    let need = { (groups: Int) in (groups * 3 * (Int(stride) + 12) + Int(stride) + 63) / 64 * 64 }
+    let tiny = need(1) + need(3) + need(2) + need(1) + 16
+    let guardBytes = 4096
+    // The draw that does not fit comes before the last one, which must still fit: it claims nothing.
+    var spill = draws
+    spill.swapAt(4, 5)
+    let small = frame(.pull, spill, dataAt + tiny + guardBytes, tiny)
+    check(overflows(small.2) == 1, "one draw did not fit (\(overflows(small.2)))")
+    var fitting = spill
+    fitting.remove(at: 4)
+    let without = frame(.mesh, fitting, dataAt + big, big)
+    check(small.0 == without.0 && small.1 == without.1, "the draws that fit, and nothing of the one that did not")
+    let past = Data(bytes: small.2.contents() + dataAt + tiny, count: guardBytes)
+    check(past.allSatisfy { $0 == 0xAB }, "nothing written past the ring")
 }
-
-// A ring with room for the first two draws' 1 and 3 groups and not the 4 of the last: 3 threads *
-// 44 bytes + 32 a group count, claimed in whole 64 bytes.
-let need = { (groups: Int) in (groups * 3 * 44 + 32 + 63) / 64 * 64 }
-let tiny = need(1) + need(3) + need(2) + need(1) + 16
-let guardBytes = 4096
-// The draw that does not fit comes before the last one, which must still fit: it claims nothing.
-var spill = draws
-spill.swapAt(4, 5)
-let small = frame(.pull, spill, dataAt + tiny + guardBytes, tiny)
-check(overflows(small.2) == 1, "one draw did not fit (\(overflows(small.2)))")
-var fitting = spill
-fitting.remove(at: 4)
-let without = frame(.mesh, fitting, dataAt + big, big)
-check(small.0 == without.0 && small.1 == without.1, "the draws that fit, and nothing of the one that did not")
-let past = Data(bytes: small.2.contents() + dataAt + tiny, count: guardBytes)
-check(past.allSatisfy { $0 == 0xAB }, "nothing written past the ring")
+// The three kinds draw the same triangles, the last two with a part cut off.
+testing = "clipping"
+check(pixels[1] < pixels[0], "the distances cut something away (\(pixels))")
+check(pixels[1] == pixels[2], "a pair without the distances that never clip draws the same (\(pixels))")
 
 if failed != 0 { exit(1) }
-print("mesh-pull: ok (\(device.name), \(covered(mesh.1)) pixels)")
+print("mesh-pull: ok (\(device.name), \(pixels) pixels)")
 SWIFT
 
 xcrun swiftc -O -o "$tmp/check" "$tmp/check.swift"

@@ -16,6 +16,9 @@ pub(super) struct World {
     pub(super) group: u32,
     pub(super) srvs: Vec<(u8, Vec<u32>)>,
     pub(super) uavs: Vec<(u8, Vec<u32>)>,
+    /// `SV_VertexID`, and what a vertex program stores: (element, column, bits).
+    pub(super) vertex: u32,
+    pub(super) outputs: Vec<(u32, u32, u32)>,
 }
 
 /// Runs `s` (one thread) on `w`: only what these programs are made of.
@@ -28,6 +31,7 @@ pub(super) fn run(s: &Shader, w: &mut World) {
             V::Const(c) => match &consts[c as usize].1 {
                 Const::Int(x) if matches!(types[consts[c as usize].0.0 as usize], TypeDef::Int(1)) => vec![*x as u32 & 1],
                 Const::Int(x) => vec![*x as u32],
+                Const::Float(x) => vec![*x],
                 _ => vec![0xBAD0_BAD0],
             },
             _ => panic!("a global or function as a value"),
@@ -116,6 +120,11 @@ pub(super) fn run(s: &Shader, w: &mut World) {
                         w.constants[one(args[2]) as usize * 4..][..4].to_vec()
                     } else if name.starts_with("dx.op.groupId") {
                         vec![w.group]
+                    } else if name.starts_with("dx.op.loadInput") {
+                        vec![w.vertex]
+                    } else if name.starts_with("dx.op.storeOutput") {
+                        w.outputs.push((one(args[1]), one(args[3]), one(args[4])));
+                        vec![0]
                     } else {
                         // Handles, which loads and stores name by themselves.
                         assert!(name.contains("andle"), "{name}");

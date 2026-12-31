@@ -724,6 +724,40 @@ pub struct HostShader {
 }
 
 impl HostShader {
+    /// Whether the host binds `other` as it binds this program: the arguments made for one are
+    /// the other's. (Everything but the code itself.)
+    pub fn binds_as(&self, other: &HostShader) -> bool {
+        let HostShader {
+            stage,
+            dxil: _,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_srv_bytes,
+            memory,
+            memory_writes,
+            view_addresses,
+            heap,
+            heap_writes,
+            view_marks,
+            host_reads,
+        } = self;
+        *stage == other.stage
+            && *user_data == other.user_data
+            && *samplers == other.samplers
+            && *static_samplers == other.static_samplers
+            && *root_cbvs == other.root_cbvs
+            && *root_srvs == other.root_srvs
+            && *root_uavs == other.root_uavs
+            && *root_srv_bytes == other.root_srv_bytes
+            && [*memory, *memory_writes, *view_addresses, *heap, *heap_writes, *view_marks]
+                == [other.memory, other.memory_writes, other.view_addresses, other.heap, other.heap_writes, other.view_marks]
+            && *host_reads == other.host_reads
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {

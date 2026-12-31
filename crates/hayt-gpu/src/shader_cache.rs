@@ -961,7 +961,8 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     let key = if options.mesh_pull {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"mesh pull 1");
+        // (2: with clip distances.)
+        h.update(b"mesh pull 2");
         *h.finalize().as_bytes()
     } else {
         key
