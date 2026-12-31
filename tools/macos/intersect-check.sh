@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "== Speed (synthetic scene) =="
-swiftc -O tools/macos/intersect-bench.swift -o "$tmp/bench"
+swiftc -O tools/tests/intersect-bench.swift -o "$tmp/bench"
 "$tmp/bench"
 echo "== Same answer (translated shaders) =="
 sh tools/tests/air-direct.sh 2>&1 | grep -E "tier3_ray|error|fail|Fatal|SKIP"
