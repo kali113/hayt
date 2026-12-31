@@ -87,12 +87,26 @@ static inline X128 h_vroundpd(X128 a, int m) { X128 r; LP(2) r.g[k] = rnd_d(a.g[
 static inline X128 h_vroundss(X128 a, X128 b, int m) { a.f[0] = rnd_f(b.f[0], m); return a; }
 static inline X128 h_vroundsd(X128 a, X128 b, int m) { a.g[0] = rnd_d(b.g[0], m); return a; }
 
+/* A NaN operand comes out unchanged but quiet, the first one winning. Picked from the bits: the compiler may write the
+ * subtracting lanes as an add of the negated operand, which would flip the NaN's sign. */
+static inline float nanop_f(float r, float a, float b) {
+  u32 ba, bb; memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
+  if ((ba << 1) > 0xFF000000u) { ba |= 0x400000u; memcpy(&r, &ba, 4); }
+  else if ((bb << 1) > 0xFF000000u) { bb |= 0x400000u; memcpy(&r, &bb, 4); }
+  return r;
+}
+static inline double nanop_d(double r, double a, double b) {
+  u64 ba, bb; memcpy(&ba, &a, 8); memcpy(&bb, &b, 8);
+  if ((ba << 1) > 0xFFE0000000000000ull) { ba |= 0x8000000000000ull; memcpy(&r, &ba, 8); }
+  else if ((bb << 1) > 0xFFE0000000000000ull) { bb |= 0x8000000000000ull; memcpy(&r, &bb, 8); }
+  return r;
+}
 static inline X128 RT_NH(h_vhaddps)(X128 a, X128 b) { X128 r; r.f[0] = nanfix_f(a.f[0] + a.f[1], a.f[0], a.f[1]); r.f[1] = nanfix_f(a.f[2] + a.f[3], a.f[2], a.f[3]); r.f[2] = nanfix_f(b.f[0] + b.f[1], b.f[0], b.f[1]); r.f[3] = nanfix_f(b.f[2] + b.f[3], b.f[2], b.f[3]); return r; }
-static inline X128 h_vhsubps(X128 a, X128 b) { X128 r; r.f[0] = nanfix_f(a.f[0] - a.f[1], a.f[0], a.f[1]); r.f[1] = nanfix_f(a.f[2] - a.f[3], a.f[2], a.f[3]); r.f[2] = nanfix_f(b.f[0] - b.f[1], b.f[0], b.f[1]); r.f[3] = nanfix_f(b.f[2] - b.f[3], b.f[2], b.f[3]); return r; }
+static inline X128 h_vhsubps(X128 a, X128 b) { X128 r; r.f[0] = nanop_f(nanfix_f(a.f[0] - a.f[1], a.f[0], a.f[1]), a.f[0], a.f[1]); r.f[1] = nanop_f(nanfix_f(a.f[2] - a.f[3], a.f[2], a.f[3]), a.f[2], a.f[3]); r.f[2] = nanop_f(nanfix_f(b.f[0] - b.f[1], b.f[0], b.f[1]), b.f[0], b.f[1]); r.f[3] = nanop_f(nanfix_f(b.f[2] - b.f[3], b.f[2], b.f[3]), b.f[2], b.f[3]); return r; }
 static inline X128 h_vhaddpd(X128 a, X128 b) { X128 r; r.g[0] = nanfix_d(a.g[0] + a.g[1], a.g[0], a.g[1]); r.g[1] = nanfix_d(b.g[0] + b.g[1], b.g[0], b.g[1]); return r; }
-static inline X128 h_vhsubpd(X128 a, X128 b) { X128 r; r.g[0] = nanfix_d(a.g[0] - a.g[1], a.g[0], a.g[1]); r.g[1] = nanfix_d(b.g[0] - b.g[1], b.g[0], b.g[1]); return r; }
-static inline X128 h_vaddsubps(X128 a, X128 b) { X128 r; LP(4) r.f[k] = (k & 1) ? nanfix_f(a.f[k] + b.f[k], a.f[k], b.f[k]) : nanfix_f(a.f[k] - b.f[k], a.f[k], b.f[k]); return r; }
-static inline X128 h_vaddsubpd(X128 a, X128 b) { X128 r; LP(2) r.g[k] = (k & 1) ? nanfix_d(a.g[k] + b.g[k], a.g[k], b.g[k]) : nanfix_d(a.g[k] - b.g[k], a.g[k], b.g[k]); return r; }
+static inline X128 h_vhsubpd(X128 a, X128 b) { X128 r; r.g[0] = nanop_d(nanfix_d(a.g[0] - a.g[1], a.g[0], a.g[1]), a.g[0], a.g[1]); r.g[1] = nanop_d(nanfix_d(b.g[0] - b.g[1], b.g[0], b.g[1]), b.g[0], b.g[1]); return r; }
+static inline X128 h_vaddsubps(X128 a, X128 b) { X128 r; LP(4) r.f[k] = nanop_f((k & 1) ? nanfix_f(a.f[k] + b.f[k], a.f[k], b.f[k]) : nanfix_f(a.f[k] - b.f[k], a.f[k], b.f[k]), a.f[k], b.f[k]); return r; }
+static inline X128 h_vaddsubpd(X128 a, X128 b) { X128 r; LP(2) r.g[k] = nanop_d((k & 1) ? nanfix_d(a.g[k] + b.g[k], a.g[k], b.g[k]) : nanfix_d(a.g[k] - b.g[k], a.g[k], b.g[k]), a.g[k], b.g[k]); return r; }
 
 /* Compare predicates 0..31 (quiet/signalling variants behave the same without exceptions). */
 static inline int cmp_pred(double a, double b, int p) {
@@ -325,18 +339,15 @@ static inline double nan3d(double r, double a, double b, double c) {
   if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull && (bc << 1) <= 0xFFE0000000000000ull) br = 0xFFF8000000000000ull;
   memcpy(&r, &br, 8); return r;
 }
-/* A NaN operand passes through unchanged (negation applies only to the arithmetic). */
+/* A NaN operand comes out quiet with its own sign (negation applies only to the arithmetic), a before b before c. Picked
+ * from the bits after the arithmetic: the compiler may fold a negation into a fused instruction, which flips a NaN's sign. */
 static inline float fma1f(float a, float b, float c, int ng, int sc) {
-  if (a != a) return a;
-  if (b != b) return b;
-  if (c != c) return c;
-  return nan3f(fmaf(ng ? -a : a, b, sc ? -c : c), a, b, c);
+  float r = nan3f(fmaf(ng ? -a : a, b, sc ? -c : c), a, b, c);
+  return nanop_f(nanop_f(r, b, c), a, a);
 }
 static inline double fma1d(double a, double b, double c, int ng, int sc) {
-  if (a != a) return a;
-  if (b != b) return b;
-  if (c != c) return c;
-  return nan3d(fma(ng ? -a : a, b, sc ? -c : c), a, b, c);
+  double r = nan3d(fma(ng ? -a : a, b, sc ? -c : c), a, b, c);
+  return nanop_d(nanop_d(r, b, c), a, a);
 }
 static inline X128 RT_NH(h_fma_ps)(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], ng, sc); return r; }
 static inline X128 RT_NH(h_fma_pd)(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(2) r.g[k] = fma1d(a.g[k], b.g[k], c.g[k], ng, sc); return r; }
