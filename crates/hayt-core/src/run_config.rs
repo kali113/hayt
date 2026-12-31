@@ -1177,6 +1177,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_AMBIENT_LARGE_GROUPS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_AMBIENT_DEPTH_CACHE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_AMBIENT_UNROLL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_AMBIENT_FAR", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AMBIENT_NOISE_MOVES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_AMBIENT_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SAVES_FOLDER", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
@@ -4403,6 +4404,7 @@ mod tests {
         assert_eq!(off.get("HAYT_ALPHA_LIGHT"), "0");
         assert_eq!(off.get("HAYT_RAY_SKIP"), "activate,shadow");
         assert_eq!(off.get("HAYT_METAL_AMBIENT_RECIP"), "1");
+        assert_eq!(off.get("HAYT_METAL_AMBIENT_FAR"), "1");
         assert_eq!(off.get("HAYT_METAL_RT_FREE"), "");
 
         let mut compute_env = BTreeMap::new();
