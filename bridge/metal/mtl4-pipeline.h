@@ -4,6 +4,7 @@
 // pipeline hints, and adaptive compiler XPC concurrency scaling.
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/sysctl.h>
+#include "compile-gate.h"
 
 struct converted_fn {
     __strong id<MTLFunction> fn;
@@ -12,6 +13,11 @@ struct converted_fn {
     __strong MTLFunctionConstantValues *constants;
     uint8_t is_direct_air;
     uint8_t heap_mask;
+    // The caller's bytes of `lib` (only good during the call that made this) and its `ir_cache` key: what a compile
+    // that lost the compiler service loads the library from again (renew_programs).
+    const void *air;
+    u64 air_len;
+    __strong NSString *cache_key;
 };
 
 static NSString *archive_root;
@@ -609,55 +615,119 @@ static void compiler_xpc_note_interrupt(void)
     fprintf(stderr, "hayt_metal: compiler XPC interrupt — stepping compiler jobs down %d -> %d\n", prev, effective_cap);
 }
 
-static id compile_with_retry(const char *kind_name, NSError **out_error, id (^build)(NSError **))
+// Compiles and archive saves go through this gate together; a retry has it to itself.
+static struct compile_gate compile_gate = COMPILE_GATE_INIT;
+
+// The programs of the pipeline this thread is making (the compute, vertex or mesh program, then the fragment program).
+struct compile_programs { struct converted_fn *fn[2]; int renewed; };
+static _Thread_local struct compile_programs compile_programs;
+
+static int compile_programs_begin(struct converted_fn *first, struct converted_fn *fragment)
+{
+    compile_programs = (struct compile_programs){ .fn = { first, fragment } };
+    return 1;
+}
+
+static void compile_programs_end(int *guard)
+{
+    (void)guard;
+    compile_programs = (struct compile_programs){ .fn = { NULL, NULL } };
+}
+
+// From here to the end of the scope, a retry on this thread can load these programs again.
+#define COMPILE_PROGRAMS(first, fragment) \
+    __attribute__((cleanup(compile_programs_end), unused)) int compile_programs_guard = compile_programs_begin((first), (fragment))
+
+#if HAYT_HAVE_MTL4
+static MTL4FunctionDescriptor *mtl4_fn_desc(const struct converted_fn *cf) API_AVAILABLE(macos(26.0));
+#endif
+
+// Points a pipeline descriptor (Metal 3 or 4) at the programs loaded again, if this thread did so.
+static void take_renewed_programs(id desc)
+{
+    if (!compile_programs.renewed) return;
+    struct converted_fn *first = compile_programs.fn[0], *fragment = compile_programs.fn[1];
+    if (first && first->fn) {
+        if ([desc respondsToSelector:@selector(setComputeFunction:)]) [desc setComputeFunction:first->fn];
+        else if ([desc respondsToSelector:@selector(setVertexFunction:)]) [desc setVertexFunction:first->fn];
+        else if ([desc respondsToSelector:@selector(setMeshFunction:)]) [desc setMeshFunction:first->fn];
+    }
+    if (fragment && fragment->fn && [desc respondsToSelector:@selector(setFragmentFunction:)])
+        [desc setFragmentFunction:fragment->fn];
+#if HAYT_HAVE_MTL4
+    if (@available(macOS 26.0, *)) {
+        if (first && first->fn) {
+            if ([desc respondsToSelector:@selector(setComputeFunctionDescriptor:)]) [desc setComputeFunctionDescriptor:mtl4_fn_desc(first)];
+            else if ([desc respondsToSelector:@selector(setVertexFunctionDescriptor:)]) [desc setVertexFunctionDescriptor:mtl4_fn_desc(first)];
+            else if ([desc respondsToSelector:@selector(setMeshFunctionDescriptor:)]) [desc setMeshFunctionDescriptor:mtl4_fn_desc(first)];
+        }
+        if (fragment && fragment->fn && [desc respondsToSelector:@selector(setFragmentFunctionDescriptor:)])
+            [desc setFragmentFunctionDescriptor:mtl4_fn_desc(fragment)];
+    }
+#endif
+}
+
+// Loads this thread's programs again from their bytes, for `desc` and for later pipelines. A function that was
+// loaded when the compiler service stopped is reported to answer with the same failure without compiling again.
+static void renew_programs(id desc)
+{
+    for (int i = 0; i < 2; i++) {
+        struct converted_fn *cf = compile_programs.fn[i];
+        if (!cf || !cf->air || !cf->air_len || !cf->entry) continue;
+        dispatch_data_t data = dispatch_data_create(cf->air, (size_t)cf->air_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id<MTLLibrary> lib = [device newLibraryWithData:data error:nil];
+        id<MTLFunction> fn = [lib newFunctionWithName:cf->entry];
+        if (!fn) continue;
+        cf->lib = lib;
+        cf->fn = fn;
+        compile_programs.renewed = 1;
+        if (!cf->cache_key) continue;
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSArray *old = ir_cache[cf->cache_key];
+        if (old) ir_cache[cf->cache_key] = @[lib, old[1], old[2]];
+        os_unfair_lock_unlock(&ir_cache_lock);
+    }
+    take_renewed_programs(desc);
+}
+
+// Builds a pipeline from `desc`. When the compiler service stops, every compile under way fails with the one that
+// stopped it; each is then tried again on its own, with its programs loaded again and no archive being saved, so
+// that it can fail only through itself.
+static id compile_with_retry(const char *kind_name, NSError **out_error, id desc, id (^build)(NSError **))
 {
     dispatch_semaphore_t sem = compiler_xpc_sem();
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     NSError *err = nil;
+    compile_gate_enter(&compile_gate);
     id obj = build(&err);
+    compile_gate_leave(&compile_gate);
     compiler_xpc_release(sem);
     if (!obj && is_transient_compiler_error(err)) {
         pthread_mutex_lock(&compiler_retry_lock);
         compiler_xpc_note_interrupt();
+        pthread_mutex_unlock(&compiler_retry_lock);
         static _Atomic u64 retry_logs;
-        if (atomic_fetch_add(&retry_logs, 1) < 12)
-            fprintf(stderr, "hayt_metal: compiler service interrupted; retrying %s pipeline\n", kind_name);
+        int say = atomic_fetch_add(&retry_logs, 1) < 12;
+        if (say) fprintf(stderr, "hayt_metal: compiler service interrupted; retrying %s pipeline alone\n", kind_name);
         for (int attempt = 0; attempt < 2 && !obj; attempt++) {
             usleep(attempt == 0 ? 150000 : 500000);
             err = nil;
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            // No compiler permit here: others may hold them all while they wait at the gate.
+            compile_gate_alone(&compile_gate);
+            renew_programs(desc);
             obj = build(&err);
-            compiler_xpc_release(sem);
+            compile_gate_alone_end(&compile_gate);
             if (!obj && !is_transient_compiler_error(err)) break;
         }
-        pthread_mutex_unlock(&compiler_retry_lock);
+        if (say) fprintf(stderr, "hayt_metal: %s pipeline %s\n", kind_name, obj ? "made on a retry" : "failed alone too");
     }
     if (out_error) *out_error = err;
     return obj;
 }
 
-static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, BOOL (^build)(NSError **))
+static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, id desc, BOOL (^build)(NSError **))
 {
-    dispatch_semaphore_t sem = compiler_xpc_sem();
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-    NSError *err = nil;
-    BOOL ok = build(&err);
-    compiler_xpc_release(sem);
-    if (!ok && is_transient_compiler_error(err)) {
-        pthread_mutex_lock(&compiler_retry_lock);
-        compiler_xpc_note_interrupt();
-        for (int attempt = 0; attempt < 2 && !ok; attempt++) {
-            usleep(attempt == 0 ? 150000 : 500000);
-            err = nil;
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            ok = build(&err);
-            compiler_xpc_release(sem);
-            if (!ok && !is_transient_compiler_error(err)) break;
-        }
-        pthread_mutex_unlock(&compiler_retry_lock);
-    }
-    if (out_error) *out_error = err;
-    return ok;
+    return compile_with_retry(kind_name, out_error, desc, ^id(NSError **e) { return build(e) ? @YES : nil; }) != nil;
 }
 
 static void save_archive_at_exit(void);
@@ -1018,6 +1088,7 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
             *transient = 1;
             return 0;
         }
+        compile_gate_enter(&compile_gate);
         for (archive_add_block add in adds) add(archive, hint_path);
         err = nil;
         if (archive_fail_next_save) {
@@ -1026,6 +1097,7 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
         } else {
             saved = [archive serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
         }
+        compile_gate_leave(&compile_gate);
     }
     if (saved) {
         int idx = append_idx;
@@ -1092,11 +1164,14 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
             atomic_compare_exchange_strong_explicit(&mtl4_active_slot[kind], &expected,
                 (slot + 1) % mtl4_slot_count, memory_order_acq_rel, memory_order_acquire);
         }
+        // The gate before the slot, as a compile takes them.
+        compile_gate_enter(&compile_gate);
         pthread_rwlock_wrlock(&mtl4_slot_rwlock[kind][slot]);
         u64 dirty = atomic_exchange_explicit(&mtl4_slot_dirty[kind][slot], 0, memory_order_acq_rel);
         if (!dirty) {
             atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
             pthread_rwlock_unlock(&mtl4_slot_rwlock[kind][slot]);
+            compile_gate_leave(&compile_gate);
             return;
         }
         NSString *tmp = [archive_root stringByAppendingPathComponent:
@@ -1105,6 +1180,7 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
         if (!external_cache_path(tmp)) {
             atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
             pthread_rwlock_unlock(&mtl4_slot_rwlock[kind][slot]);
+            compile_gate_leave(&compile_gate);
             archive_warn(&archive_save_failures, "save", tmp, "path inside the source tree");
             return;
         }
@@ -1114,6 +1190,7 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
         BOOL ok = [ser serializeAsArchiveAndFlushToURL:tmp_url error:&err];
         atomic_store_explicit(&mtl4_slot_flush_queued[kind][slot], 0, memory_order_release);
         pthread_rwlock_unlock(&mtl4_slot_rwlock[kind][slot]);
+        compile_gate_leave(&compile_gate);
         if (!ok) {
             unlink(tmp.UTF8String);
             NSString *desc = err.localizedDescription ?: @"";
@@ -1397,7 +1474,7 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
     __block int compiled_slot = 0;
     __block u64 dirty_after = 0;
     u64 t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    pipeline = compile_with_retry(label, &err, ^id(NSError **e) {
+    pipeline = compile_with_retry(label, &err, d4, ^id(NSError **e) {
         int s = mtl4_acquire_slot_wrlock(archive_kind);
         id<MTL4Compiler> comp4 = mtl4_compilers[archive_kind][s];
         id<MTLRenderPipelineState> pso = [comp4 newRenderPipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
@@ -1438,7 +1515,9 @@ static void prebuild_serialize_detached(int kind, id<MTLBinaryArchive> archive,
             return;
         }
         NSError *err = nil;
+        compile_gate_enter(&compile_gate);
         BOOL saved = [archive serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
+        compile_gate_leave(&compile_gate);
         if (saved) {
             int idx = atomic_fetch_add(&write_shard_idx[kind], 1);
             if (idx > ARCHIVE_MAX_SHARDS) {
@@ -1478,7 +1557,7 @@ static void prebuild_serialize_detached(int kind, id<MTLBinaryArchive> archive,
     }
 }
 
-static BOOL prebuild_archive_add(int kind, const char *kind_name,
+static BOOL prebuild_archive_add(int kind, const char *kind_name, id desc,
                                  BOOL (^add_fn)(id<MTLBinaryArchive>, NSError **), NSError **out_error)
 {
     if (!prebuild_slots_inited) return NO;
@@ -1505,7 +1584,7 @@ static BOOL prebuild_archive_add(int kind, const char *kind_name,
             return NO;
         }
     }
-    BOOL ok = compile_with_retry_bool(kind_name, &err, ^BOOL(NSError **e) {
+    BOOL ok = compile_with_retry_bool(kind_name, &err, desc, ^BOOL(NSError **e) {
         return add_fn(s->archive, e);
     });
     if (!ok) {
@@ -1841,6 +1920,7 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline_flex(
             os_unfair_lock_unlock(&mtl4_flex_lock);
         }
     }
+    take_renewed_programs(d4); // the base's retry may have loaded them again
     if (basePso) {
         NSError *spec_err = nil;
         int s = mtl4_acquire_slot_wrlock(archive_kind);
