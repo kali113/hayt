@@ -4,7 +4,7 @@ on:
   workflow_call:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ci/dm-upstream]
 
 permissions:
   contents: read
@@ -45,3 +45,15 @@ jobs:
         env:
           AR_x86_64_pc_windows_gnullvm: x86_64-w64-mingw32-ar
         run: cargo check --workspace --target x86_64-pc-windows-gnullvm
+
+  macos:
+    name: macOS (Tier 3 host, Metal bridge, ABI parity, Swift launcher)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unified macOS host regression suite
+        run: sh tools/tests/run-host.sh
