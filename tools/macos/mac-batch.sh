@@ -1,7 +1,7 @@
 #!/bin/sh
 # Everything that needs a real Mac, in one run. It never starts the game.
-# The tests of the branches that have not run on a real chip run side by side; a branch that fails is run again alone.
-# Last, alone: the game is translated and compiled from nothing, to show what holds that back.
+# All at once: the tests of the branches that have not run on a real chip, and the game translated and compiled from
+# nothing. The tests mostly use one core each, so the compile fills the rest. A branch that fails is run again alone.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
 set -u
@@ -80,8 +80,8 @@ cargo --version > /dev/null
 # shellcheck disable=SC2086
 part get "download the branches" bash tools/macos/mac-batch-host-tests.sh prepare $branches
 
-# Everything that does not measure speed, at once. The cores are shared between the builds.
-CARGO_BUILD_JOBS=$(($(sysctl -n hw.ncpu) / 4))
+# Everything at once. Each cargo build may use half the cores; the game's compile takes all the memory allows.
+CARGO_BUILD_JOBS=$(($(sysctl -n hw.ncpu) / 2))
 [ "$CARGO_BUILD_JOBS" -ge 2 ] || CARGO_BUILD_JOBS=2
 export CARGO_BUILD_JOBS
 pids=
@@ -93,8 +93,16 @@ part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
     sh tools/macos/mac-batch-contact.sh "$HOME/hayt-mac-batch/scout/wt/path-tracing" &
 contact=$!
 if [ -n "$exe" ]; then
-    part build-native "build native" cargo build --release -p hayt-native &
-    native_build=$!
+    (
+        part build-native "build native" cargo build --release -p hayt-native || exit 1
+        unset CARGO_BUILD_JOBS
+        # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
+        mkdir -p "$tmp/home"
+        show=1
+        part compile "translate and compile the game from nothing, beside the tests (not started)" \
+            env HOME="$tmp/home" ./target/release/hayt-native lift-dll "$exe" --out "$tmp/translate"
+    ) &
+    game=$!
 fi
 
 failed=
@@ -102,26 +110,19 @@ for job in $pids; do
     wait "${job%%:*}" || failed="$failed ${job#*:}"
 done
 wait $contact
-[ -z "$exe" ] || wait $native_build
+if [ -n "$exe" ]; then
+    wait $game
+    say "$(grep -E '^hayt-native: [0-9]+ s,' "$logs/compile.log" 2>/dev/null)"
+else
+    say ""
+    say "=== game part skipped: no .exe given"
+fi
 unset CARGO_BUILD_JOBS
 
 # From here on, one thing at a time.
 for branch in $failed; do
     part "${branch#ab/}-alone" "Mac tests of $branch, again alone" bash tools/macos/mac-batch-host-tests.sh "$branch"
 done
-
-if [ -n "$exe" ]; then
-    # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
-    mkdir -p "$tmp/home"
-    show=1
-    part compile "translate and compile the game from nothing, alone (not started)" \
-        env HOME="$tmp/home" ./target/release/hayt-native lift-dll "$exe" --out "$tmp/translate"
-    show=0
-    say "$(grep -E '^hayt-native: [0-9]+ s,' "$logs/compile.log")"
-else
-    say ""
-    say "=== game part skipped: no .exe given"
-fi
 
 say ""
 say "Done in $((($(date +%s) - begun) / 60)) minutes. Send back: $results"
