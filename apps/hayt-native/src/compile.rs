@@ -459,16 +459,19 @@ impl Build<'_> {
             .with_context(|| format!("writing {}", list.display()))?;
         let mut at = std::ffi::OsString::from("@");
         at.push(&list);
-        let status = Command::new(self.clang)
-            .args(self.ldflags)
-            .arg("-o")
-            .arg(out)
-            .arg(at)
-            .status()
-            .with_context(|| format!("running {} to link", self.clang.display()))?;
-        if !status.success() {
-            bail!("clang failed linking {}: {status}", out.display());
+        let from = Instant::now();
+        let mut link = Command::new(self.clang);
+        link.args(self.ldflags).arg("-o").arg(out).arg(at);
+        let (ok, usage) =
+            run(&mut link).with_context(|| format!("running {} to link", self.clang.display()))?;
+        if !ok {
+            bail!("clang failed linking {}", out.display());
         }
+        eprintln!(
+            "hayt-native: linked in {:.0} s, peak {:.1} GB",
+            from.elapsed().as_secs_f64(),
+            usage.peak as f64 / GIB as f64
+        );
         let reused = reused.into_inner();
         eprintln!(
             "hayt-native: {} compiled, {reused} kept from before",
@@ -491,6 +494,10 @@ impl Build<'_> {
         for flag in self.cflags {
             add(&mut h, flag.as_bytes());
         }
+        // `native` means a different chip on another Mac, so its name is part of the key.
+        if self.cflags.contains(&"-mcpu=native") {
+            add(&mut h, self.native_cpu()?.as_bytes());
+        }
         let mut headers = Vec::new();
         for entry in std::fs::read_dir(self.include_dir)? {
             let p = entry?.path();
@@ -507,6 +514,21 @@ impl Build<'_> {
             add(&mut h, &std::fs::read(&p)?);
         }
         Ok(h)
+    }
+
+    /// The chip `-mcpu=native` stands for here, as the compiler names it.
+    fn native_cpu(&self) -> Result<String> {
+        let out = Command::new(self.clang)
+            .args(["-mcpu=native", "-###", "-c", "-x", "c", "/dev/null"])
+            .output()
+            .with_context(|| format!("asking {} for the CPU", self.clang.display()))?;
+        let text = String::from_utf8_lossy(&out.stderr);
+        let mut words = text.split_whitespace();
+        words
+            .find(|w| *w == "\"-target-cpu\"")
+            .and_then(|_| words.next())
+            .map(str::to_owned)
+            .context("the compiler did not name this CPU")
     }
 
     /// The object for `source`, and what compiling it took (nothing if it was kept).
