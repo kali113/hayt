@@ -61,7 +61,7 @@ impl DllExportIndex {
     }
 }
 
-/// Compiles translated sources: `-O2` ARM64, objects kept between runs.
+/// Compiles translated sources: `-O3` ARM64, objects kept between runs.
 #[cfg(target_os = "macos")]
 pub fn compile(
     work: &Path,
@@ -73,7 +73,7 @@ pub fn compile(
     let mut cflags = vec![
         "-arch",
         "arm64",
-        "-O2",
+        "-O3",
         // x86 code multiplies and adds in two steps, and the translator's tests compile
         // without fusing them; the game has to match both.
         "-ffp-contract=off",
