@@ -184,9 +184,10 @@ static void card(void)
     enum { FRAMES = 900, FLIGHT = 3, ALL = 1200 };
     NSError *error = nil;
     resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
-    CHECK(resident, "%s", error.description.UTF8String);
+    // A virtual Mac gives none: then each frame names the heaps itself (useHeap).
+    if (!resident) puts("card: no residency set, the heaps are named to each pass");
     id<MTLCommandQueue> queue = [device newCommandQueue];
-    [queue addResidencySet:resident];
+    if (resident) [queue addResidencySet:resident];
     id<MTLLibrary> library = [device newLibraryWithSource:SHADER options:nil error:&error];
     CHECK(library, "%s", error.description.UTF8String);
     id<MTLComputePipelineState> look = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"look"] error:&error];
@@ -279,6 +280,7 @@ static void card(void)
         uint32_t f = (uint32_t)frame;
         id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
         [compute waitForFence:fence];
+        if (!resident) for (id<MTLHeap> h in mip_heaps) [compute useHeap:h];
         [compute setComputePipelineState:look];
         [compute setBuffer:table offset:0 atIndex:0];
         [compute setBuffer:numbers offset:0 atIndex:1];
