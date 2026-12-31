@@ -21,6 +21,8 @@
 //!   made anew ([`renderer`]).
 //! - Tasks: none ended at once while any part of the title still walks them
 //!   ([`tasks`]).
+//! - Spawns: a place of the ambient pool seen only once it is filled in, and
+//!   the world cleared only after the spawner ran ([`spawns`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -35,6 +37,7 @@ mod records;
 mod renderer;
 mod saves;
 mod sound;
+mod spawns;
 mod tasks;
 #[cfg(all(test, windows))]
 mod testing;
@@ -244,7 +247,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 13] = [
+    let guards: [(&str, Place); 14] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -258,6 +261,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("sound lock", sound::place),
         ("renderer's pass", renderer::place),
         ("ending tasks", tasks::place),
+        ("ambient spawns", spawns::place),
     ];
     let count = guards.len();
     let mut placed = 0;
