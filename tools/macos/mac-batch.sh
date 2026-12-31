@@ -94,8 +94,10 @@ part contact "contact shadow and sun ray pipelines (ab/path-tracing)" \
 contact=$!
 if [ -n "$exe" ]; then
     (
-        part build-native "build native" cargo build --release -p hayt-native || exit 1
         unset CARGO_BUILD_JOBS
+        # Without the release profile's whole-program step, which runs on one core: this build only compiles the game.
+        part build-native "build native" env CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            cargo build --release -p hayt-native || exit 1
         # A home of its own gives an empty object cache, so everything is compiled and nothing of yours is removed.
         mkdir -p "$tmp/home"
         show=1
