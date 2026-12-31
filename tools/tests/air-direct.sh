@@ -1070,6 +1070,82 @@ do {
     print("air-direct: c2_fused_rect_mesh PASS (non-indexed + 16-bit indexed, both triangles bit-exact)")
 }
 
+// 23b. The same rectangle program as a mesh program and as a vertex program that completes its rectangles
+// (HAYT_RECT_VERTICES): every pixel, its interpolated coordinate, depth and flat number, to the bit.
+do {
+    let fragment = try device.makeLibrary(source: """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct In { float4 place [[position]]; float3 uv [[user(texcoord0)]]; uint number [[user(number0), flat]]; };
+    struct Out { float4 a [[color(0)]]; float4 b [[color(1)]]; };
+    fragment Out p_all(In in [[stage_in]]) { return { float4(in.uv, float(in.number)), in.place }; }
+    """, options: nil).makeFunction(name: "p_all")!
+    let targets = 2, side = 256
+    let md = MTLMeshRenderPipelineDescriptor()
+    md.meshFunction = try loadLib("rect_mesh.metallib").makeFunction(name: "main")!
+    md.fragmentFunction = fragment
+    md.maxTotalThreadsPerMeshThreadgroup = 24
+    let vd = MTLRenderPipelineDescriptor()
+    vd.vertexFunction = try loadLib("rect_vertex.metallib").makeFunction(name: "main")!
+    vd.fragmentFunction = fragment
+    vd.inputPrimitiveTopology = .triangle
+    for i in 0..<targets {
+        md.colorAttachments[i].pixelFormat = .rgba32Float
+        vd.colorAttachments[i].pixelFormat = .rgba32Float
+    }
+    let (mesh, _) = try device.makeRenderPipelineState(descriptor: md, options: [])
+    let vertex = try device.makeRenderPipelineState(descriptor: vd)
+
+    func pictures(_ byVertices: Bool, count: Int, first: Int, instances: Int, base: Int) -> [UInt32] {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: side, height: side, mipmapped: false)
+        desc.usage = .renderTarget
+        desc.storageMode = .shared
+        let made = (0..<targets).map { _ in device.makeTexture(descriptor: desc)! }
+        let pass = MTLRenderPassDescriptor()
+        for i in 0..<targets {
+            pass.colorAttachments[i].texture = made[i]
+            pass.colorAttachments[i].loadAction = .clear
+            pass.colorAttachments[i].clearColor = MTLClearColor(red: -7, green: -7, blue: -7, alpha: -7)
+            pass.colorAttachments[i].storeAction = .store
+        }
+        let cb = queue.makeCommandBuffer()!
+        let enc = cb.makeRenderCommandEncoder(descriptor: pass)!
+        if byVertices {
+            enc.setRenderPipelineState(vertex)
+            if count >= 3 {
+                enc.drawPrimitives(type: .triangle, vertexStart: first, vertexCount: count / 3 * 6, instanceCount: instances, baseInstance: base)
+            }
+        } else {
+            enc.setRenderPipelineState(mesh)
+            var args: [UInt32] = [UInt32(count), UInt32(instances), UInt32(first), UInt32(base), 0]
+            var info: [UInt64] = [0, 0]
+            enc.setMeshBytes(&args, length: 20, index: 4)
+            enc.setMeshBytes(&info, length: 16, index: 5)
+            enc.drawMeshThreadgroups(MTLSize(width: (count + 23) / 24, height: instances, depth: 1),
+                                     threadsPerObjectThreadgroup: MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerMeshThreadgroup: MTLSize(width: 24, height: 1, depth: 1))
+        }
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        precondition(cb.status == .completed, "rectangles failed: \(String(describing: cb.error))")
+        return made.flatMap { t -> [UInt32] in
+            var px = [UInt32](repeating: 0, count: side * side * 4)
+            t.getBytes(&px, bytesPerRow: side * 16, from: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0)
+            return px
+        }
+    }
+    for (count, first, instances, base) in [(36, 0, 1, 0), (36, 0, 3, 0), (35, 0, 1, 0), (2, 0, 1, 0), (24, 0, 2, 2), (24, 4, 1, 0), (72, 3, 2, 1)] {
+        let old = pictures(false, count: count, first: first, instances: instances, base: base)
+        let new = pictures(true, count: count, first: first, instances: instances, base: base)
+        let drawn = stride(from: 0, to: side * side * 4, by: 4).filter { old[$0] != Float(-7).bitPattern }.count
+        precondition(count < 3 ? drawn == 0 : drawn > 1000, "\(count) from \(first): \(drawn) pixels")
+        let wrong = zip(old, new).filter { $0.0 != $0.1 }.count
+        precondition(wrong == 0, "\(count) from \(first), \(instances) from \(base): \(wrong) values differ, \(drawn) pixels drawn")
+    }
+    print("air-direct: rect_vertices PASS (the vertex program's rectangles are the mesh program's, bit-exact)")
+}
+
 // 24. Phase C2: Constant global array lookup table (addrspace(2) constant + !invariant.load).
 do {
     let lib = try loadLib("c2_const_table.metallib")

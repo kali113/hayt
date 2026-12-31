@@ -29,12 +29,12 @@ func pipeline(fast: Bool, mesh: Bool) throws -> MTLComputePipelineState {
 
 let args = device.makeBuffer(length: 32, options: .storageModeShared)!
 let output = device.makeBuffer(length: 64, options: .storageModeShared)!
-func run(_ pipeline: MTLComputePipelineState, kind: UInt32, count: UInt32, budget: UInt32) -> Data {
-    let input: [UInt32] = [3, 2, 1, 0, 0, count]
+func run(_ pipeline: MTLComputePipelineState, kind: UInt32, count: UInt32, budget: UInt32, vertices: UInt32 = 32, drawn: UInt32 = 3) -> Data {
+    let input: [UInt32] = [drawn, 2, 1, 0, 0, count]
     input.withUnsafeBytes { args.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
     // One ClampJob. Output starts after the budget and a padding word.
     let job: [UInt64] = [args.gpuAddress, args.gpuAddress + 20, 8 | UInt64(kind) << 32,
-                         20 | 1 << 32, 1 | 65535 << 32, 32]
+                         20 | 1 << 32, 1 | 65535 << 32, UInt64(vertices)]
     memset(output.contents(), 0xaa, output.length)
     output.contents().storeBytes(of: budget, as: UInt32.self)
     let buffer = queue.makeCommandBuffer()!
@@ -64,6 +64,20 @@ for mesh in [false, true] {
                 precondition(a == b, "kind \(kind), count \(count), budget \(budget), mesh \(mesh)")
             }
         }
+    }
+}
+// Rectangles for a vertex program that makes six vertices of three corners: whole ones, by the title's own budget.
+for fast in [false, true] {
+    let p = try pipeline(fast: fast, mesh: false)
+    for (drawn, made) in [(0, 0), (2, 0), (3, 6), (35, 66), (36, 72), (UInt32.max, (1 << 24) / 3 * 6)] as [(UInt32, UInt32)] {
+        func words(_ vertices: UInt32, _ budget: UInt32) -> [UInt32] {
+            run(p, kind: 0, count: 1, budget: budget, vertices: vertices, drawn: drawn).withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)) }
+        }
+        var (plain, whole) = (words(0, 0), words(1, 0))
+        precondition(whole[2] == made, "\(drawn) corners make \(whole[2]) vertices")
+        plain[2] = 0; whole[2] = 0
+        precondition(plain == whole, "\(drawn) corners: only the count differs")
+        precondition(words(1, 1 << 27)[2] == 0, "\(drawn) corners past the budget")
     }
 }
 print("Single-record clamp matches the original kernel on", device.name)

@@ -1027,7 +1027,8 @@ enum {
     K_VERTEX_BUFFERS = 22, // count, then per buffer: the title's slot, buffer, offset, stride
     K_INDIRECT = 21, // ExecuteIndirect of one argument: kind (0 draw, 1 indexed draw, 2 dispatch, 3 mesh
                      // dispatch), records buffer, offset, stride, most records, count buffer (0: none),
-                     // offset, the most groups in x; then a draw's primitive, an indexed draw's primitive,
+                     // offset, the most groups in x; then a draw's primitive (and 1 if its vertex
+                     // program makes six vertices of each rectangle's three), an indexed draw's primitive,
                      // index type (0 16-bit, 1 32-bit), index buffer and offset, a dispatch's pipeline,
                      // resource heap, sampler heap, tlab address, tlab bytes, threads x y z, a mesh
                      // dispatch's threads x y z (16 operands in all)

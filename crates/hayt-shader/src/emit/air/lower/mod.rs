@@ -19,7 +19,7 @@ mod tex;
 mod wave;
 
 pub use geom::FusedGeom;
-pub(crate) use geom::lower_fused_geom_mesh;
+pub(crate) use geom::{lower_fused_geom_mesh, rectangle_vertices_module};
 pub(crate) use graphics::GfxSpec;
 
 use std::collections::HashMap;
@@ -3208,6 +3208,9 @@ mod tests {
         std::fs::write(dir.join("c2_frag_lod_dual.metallib"), super::super::metallib::build_mtlb_for(&c2_lod_dual_bc, "main", super::super::metallib::StageKind::Fragment)).unwrap();
         let c2_fused_rect_bc = build_c2_fused_rect_mesh_module();
         std::fs::write(dir.join("c2_fused_rect_mesh.metallib"), super::super::metallib::build_mtlb_for(&c2_fused_rect_bc, "main", super::super::metallib::StageKind::Mesh)).unwrap();
+        let [rect_mesh, rect_vertex] = build_rectangle_modules();
+        std::fs::write(dir.join("rect_mesh.metallib"), super::super::metallib::build_mtlb_for(&rect_mesh, "main", super::super::metallib::StageKind::Mesh)).unwrap();
+        std::fs::write(dir.join("rect_vertex.metallib"), super::super::metallib::build_mtlb_for(&rect_vertex, "main", super::super::metallib::StageKind::Vertex)).unwrap();
         let c2_lut_bc = build_c2_const_global_table_module();
         std::fs::write(dir.join("c2_const_table.metallib"), super::super::metallib::build_mtlb(&c2_lut_bc, "main")).unwrap();
         let c2_hphi_bc = build_c2_handle_phi_module();
@@ -5120,6 +5123,16 @@ mod tests {
         lower_fused_geom_mesh(&vs, &vs_in, &vs_out, &[], false, FusedGeom::Rectangle).expect("lower fused rect").0
     }
 
+    /// The same program of rectangle lists as a mesh program and as a vertex program that completes them.
+    fn build_rectangle_modules() -> [Vec<u8>; 2] {
+        use crate::emit::bitcode::rect_vertices::tests::{rectangles, signatures};
+        let (vs, (inputs, outputs)) = (rectangles(""), signatures());
+        let mesh = lower_fused_geom_mesh(&vs, &inputs, &outputs, &[], false, FusedGeom::Rectangle).expect("a mesh program").0;
+        let whole = rectangle_vertices_module(&vs, &inputs, &outputs).expect("a program for it");
+        let spec = GfxSpec { stage: StageKind::Vertex, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        [mesh, lower_graphics_module_opts(&whole, &spec, &[], false).expect("a vertex program").0]
+    }
+
     fn build_c2_const_global_table_module() -> Vec<u8> {
         let mut m = DxModule::default();
         let i32t = m.int(32);
@@ -5280,6 +5293,12 @@ mod tests {
             assert!(ll.contains("air.set_position_mesh"));
             assert!(ll.contains("air.set_index_mesh"));
             assert!(ll.contains("air.wg.barrier"));
+        }
+        let [_, whole] = build_rectangle_modules();
+        if let Some(ll) = verify_bc("rect-vertices", &whole) {
+            assert!(ll.contains("!air.vertex ="), "a vertex program:\n{ll}");
+            assert!(ll.contains("udiv i32") && ll.contains("air.base_vertex"));
+            assert!(!ll.contains("air.mesh"));
         }
         let b5 = build_c2_const_global_table_module();
         if let Some(ll) = verify_bc("const-table", &b5) {

@@ -247,6 +247,7 @@ impl Request<'_> {
             }
             Kind::Linked { pixel, merge } => out.extend([1, pixel.is_some() as u8, merge]),
             Kind::Fused(FusedGeom::Rectangle) => out.push(2),
+            Kind::Fused(FusedGeom::RectangleVertices) => out.push(4),
             Kind::Fused(FusedGeom::Conservative {
                 culled,
                 ccw,
@@ -359,6 +360,7 @@ fn read_request<'a>(
             Kind::Linked { pixel, merge }
         }
         2 => Kind::Fused(FusedGeom::Rectangle),
+        4 => Kind::Fused(FusedGeom::RectangleVertices),
         3 => Kind::Fused(FusedGeom::Conservative {
             culled: match r.byte()? {
                 0 => Culled::None,

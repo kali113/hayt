@@ -7,6 +7,9 @@
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
+// Kind 0 with `vertices` 1: rectangles of three corners for a vertex program
+// that makes six vertices of them (HAYT_RECT_VERTICES); limits and budget go
+// by the title's own count, as they do for the mesh program.
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -20,6 +23,7 @@ static const char *CLAMP_SOURCE =
     "            uint gx = (count && instances && vertices) ? (count + vertices - 1u) / vertices : 0u;\n"
     "            d[5] = gx; d[6] = gx ? instances : 0u; d[7] = gx ? 1u : 0u;\n"
     "        }\n"
+    "        if (kind == 0 && vertices == 1u) d[0] = count / 3u * 6u;\n"
     "        return count * instances;\n"
     "    }\n"
     "    uint3 g = uint3(a[0], a[1], a[2]);\n"

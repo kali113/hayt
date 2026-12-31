@@ -179,6 +179,24 @@ pub(crate) fn emit_fused_geom_hair(
     geom: FusedGeom,
 ) -> Option<Vec<u8>> {
     clear_why();
+    if geom == FusedGeom::RectangleVertices {
+        let Some(whole) = lower::rectangle_vertices_module(m, inputs, outputs) else {
+            record_reject("rect_vertices", take_why());
+            return None;
+        };
+        let spec = lower::GfxSpec {
+            stage: metallib::StageKind::Vertex,
+            inputs,
+            outputs,
+            prims: &[],
+            mesh: None,
+            threads: None,
+            early_depth: false,
+            dual_source: false,
+            hair_order: false,
+        };
+        return emit_graphics_hair(&whole, &spec, top_ab_slots, bounds_check);
+    }
     let Some((air_bc, extra_json)) =
         lower::lower_fused_geom_mesh(m, inputs, outputs, top_ab_slots, bounds_check, geom)
     else {

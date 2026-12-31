@@ -762,6 +762,8 @@ pub(crate) struct Recording {
     /// Direct-mapped L1 dedup cache of slot indices already queued in `deferred_slots`.
     deferred_seen: [[u32; 64]; 2],
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
+    /// `HAYT_RECT_VERTICES`: the draw being recorded goes by its pipeline's vertex program for rectangles.
+    rect_draw: bool,
     /// `HAYT_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
     colors: Vec<Option<RtvRecord>>,
@@ -852,6 +854,7 @@ impl Default for Recording {
             deferred_slots: Default::default(),
             deferred_seen: [[u32::MAX; 64]; 2],
             stage_args: Vec::new(),
+            rect_draw: false,
             pass_wires: Vec::new(),
             colors: Vec::new(),
             depth: None,
@@ -2587,10 +2590,12 @@ impl Recording {
         }
         let mut ok_stages = true;
         let plain = self.grid_plain(p);
+        let whole = p.rect_vertices.as_ref().filter(|_| self.rect_draw);
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
+                _ if whole.is_some() => RenderStage::Vertex,
                 // Geometry emulation runs the vertex program as an object
                 // program (or mesh directly when fused under Direct-AIR).
                 _ if p.fused_geom && plain.is_none() => RenderStage::Mesh,
@@ -2646,7 +2651,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
+        let rpipe = match whole {
+            Some(whole) => whole.handle_for(&self.pass_formats),
+            None => plain.unwrap_or_else(|| p.handle_for(&self.pass_formats)),
+        };
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
@@ -3004,6 +3012,11 @@ fn smallest(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 /// The console's rectangle lists: three corners each, the fourth added by
 /// the pipeline's geometry program.
 const RECTANGLE_LIST: u32 = 17;
+
+/// The vertices of the triangles that `vertices` corners of rectangles make: six for every whole three.
+fn whole_vertices(vertices: u32) -> u32 {
+    (vertices / 3).saturating_mul(6)
+}
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as `MTLPrimitiveType`. The console's triangle
 /// fans, line loops, quads and quad strips are drawn as triangle lists, as
@@ -3382,6 +3395,12 @@ impl Recording {
             _ => Ok(None),
         }
     }
+
+    /// Whether a draw of the bound pipeline without indices goes by its vertex program for rectangles.
+    fn draws_whole_rectangles(&self) -> bool {
+        self.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| p.rect_vertices.is_some())
+    }
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
@@ -3403,8 +3422,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if let Some(p) = r.bind_draw() {
+        r.rect_draw = r.draws_whole_rectangles();
+        let bound = r.bind_draw();
+        let whole = std::mem::take(&mut r.rect_draw);
+        if let Some(p) = bound {
             match geometry {
+                // (The vertex program's numbers start at 0 wherever the draw does, as the mesh program's.)
+                Some(_) if whole => {
+                    if vertices >= 3 && instances > 0 {
+                        r.current.stream.draw(3, 0, whole_vertices(vertices), instances, first_instance);
+                    }
+                }
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
                     let emit = |s: &mut crate::metal::Stream| s.draw(kind, first, vertices, instances, first_instance);
@@ -5356,8 +5384,12 @@ impl Recording {
             },
             _ => None,
         };
-        let Some(p) = self.bind_draw() else { return true };
+        self.rect_draw = kind == 0 && geometry.is_some() && self.draws_whole_rectangles();
+        let bound = self.bind_draw();
+        let whole = std::mem::take(&mut self.rect_draw);
+        let Some(p) = bound else { return true };
         let what = match (kind, geometry, primitive, index) {
+            _ if whole => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
                 Indirect::Geometry { sizes, indices: Some(crate::metal::stream::GeometryIndices { wide, address: gpu }) }
@@ -6466,6 +6498,13 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn whole_rectangles_make_six_vertices_each() {
+        for (corners, made) in [(0, 0), (2, 0), (3, 6), (35, 66), (36, 72), (u32::MAX, u32::MAX)] {
+            assert_eq!(whole_vertices(corners), made);
+        }
+    }
 
     #[test]
     fn rt_only_keeps_heap_ray_query_walks_and_drops_unreplaced_walks() {

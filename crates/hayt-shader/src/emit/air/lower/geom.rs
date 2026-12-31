@@ -26,6 +26,9 @@ use crate::emit::rect::{CONSERVATIVE_MARGIN, Culled};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FusedGeom {
     Rectangle,
+    /// Rectangles completed by the vertex program itself, a plain vertex stage for a triangle list of six
+    /// vertices for every three of the title's (`emit::bitcode::rect_vertices`): no mesh program.
+    RectangleVertices,
     Conservative { culled: Culled, ccw: bool, layers: u32 },
 }
 
@@ -109,6 +112,35 @@ fn emit_mesh_out_write(
     air.emit(ab, void_ty, AirOp::Call { func: fn_id, args: vec![mesh_out, ai, vidx, v] });
 }
 
+/// The vertex program `dx` made to complete its rectangles by itself
+/// ([`FusedGeom::RectangleVertices`]), for the programs the mesh form takes.
+pub(crate) fn rectangle_vertices_module(dx: &DxModule, inputs: &[SigElement], outputs: &[SigElement]) -> Option<DxModule> {
+    if inputs.iter().any(|e| !matches!(e.kind, 1 | 2))
+        || outputs.iter().any(|e| !matches!(e.kind, 0 | 3) || !matches!(e.comp, 4 | 5 | 9))
+    {
+        super::super::set_why("rect_vertices_signature");
+        return None;
+    }
+    let position = outputs.iter().position(|e| e.kind == 3 && e.comp == 9 && e.cols >= 2)?;
+    let Some(vertex) = inputs.iter().position(|e| e.kind == 1) else {
+        super::super::set_why("rect_vertices_no_vertex_id");
+        return None;
+    };
+    let made_of: Vec<_> = outputs
+        .iter()
+        .enumerate()
+        .map(|(id, e)| crate::emit::bitcode::rect_vertices::Output { id: id as u32, cols: e.cols, float: e.comp == 9 })
+        .collect();
+    let mut m = dx.clone();
+    match m.complete_rectangles(vertex as u32, &made_of, position) {
+        Ok(()) => Some(m),
+        Err(why) => {
+            super::super::set_why(why);
+            None
+        }
+    }
+}
+
 /// Lowers an input-layout-free Vertex `DxModule` fused with `Rectangle` or
 /// `Conservative` geometry expansion directly into a `StageKind::Mesh` AIR 2.7 module.
 pub(crate) fn lower_fused_geom_mesh(
@@ -130,6 +162,7 @@ pub(crate) fn lower_fused_geom_mesh(
     }
     let pos_idx = outputs.iter().position(|e| e.kind == 3 && e.comp == 9)?;
     match geom {
+        FusedGeom::RectangleVertices => return None, // `rectangle_vertices_module`
         FusedGeom::Rectangle if outputs[pos_idx].cols < 2 => return None,
         FusedGeom::Conservative { layers, .. } if outputs[pos_idx].cols != 4 || layers > 1 => {
             // Layered conservative grid stays conservative until RT array index mesh output is wired.
@@ -750,6 +783,7 @@ pub(crate) fn lower_fused_geom_mesh(
     let fm = ctx.fast_math;
 
     match geom {
+        FusedGeom::RectangleVertices => return None,
         FusedGeom::Rectangle => {
             // Side lengths squared in XY to pick the right-angle corner (matches rect.rs).
             let pos_xy = [0u32, 1, 2].map(|k| [load_corner(&mut ctx.air, arg_tid, k, pos_off, false), load_corner(&mut ctx.air, arg_tid, k, pos_off + 1, false)]);

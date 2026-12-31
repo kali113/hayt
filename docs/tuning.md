@@ -904,6 +904,12 @@ All switches below are shader-cache-neutral (no retranslation required).
     `HAYT_METAL_BOUNDS=1` to avoid an AGX LLVM backend crash when `JOIN` and
     `NEED` combine with per-load bounds diamonds (default `HAYT_METAL_BOUNDS=0`
     keeps `JOIN` enabled).
+  - `HAYT_RECT_VERTICES` (`1` by default on Apple GPU families 7/8, `0` on
+    Apple 9+, which run mesh programs in hardware): rectangle lists drawn
+    without indices are completed by their vertex programs and drawn as
+    triangles, with the same bits, instead of by mesh programs. Programs it
+    is not for (memory writes, reads of other lanes) stay mesh programs.
+    Measured elsewhere on an M1 Max only; not yet measured in Hayt.
   - `HAYT_HAIR_ORDER` (`1` by default on Apple GPU families 7/8, `0` on Apple
     9+ where hardware 64-bit texture atomics are active): replaces software
     lock loops for pixel-local 64-bit `umax`/`umin` atomics on 2D `RG32Uint`

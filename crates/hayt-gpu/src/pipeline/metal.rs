@@ -85,6 +85,9 @@ pub(crate) struct MetalPipeline {
     /// ([`conservative_grid`]). The same pipeline without it, for draws that are no triangle lists
     /// or run in a pass without the grid's layers.
     pub(crate) grid_plain: Option<Arc<SharedRender>>,
+    /// `HAYT_RECT_VERTICES`: beside a rectangle list's mesh program, the same pipeline with the vertex program
+    /// that completes the rectangles by itself, for draws without indices: six vertices for every three.
+    pub(crate) rect_vertices: Option<Arc<SharedRender>>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -171,7 +174,7 @@ impl SharedRender {
     /// the wrong encoding for the target, so what the target is read back as is noise. Made once for each set
     /// of formats. `HAYT_METAL_RT_VARIANTS=0` keeps the title's pipeline.
     #[cfg(windows)]
-    fn handle_for(&self, attached: &[u64; 8]) -> Handle {
+    pub(crate) fn handle_for(&self, attached: &[u64; 8]) -> Handle {
         let Some(src) = &self.variant_src else { return self.handle };
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("HAYT_METAL_RT_VARIANTS").map_or(true, |v| v != "0")) {
@@ -353,6 +356,12 @@ impl<T> Shared<T> {
 fn render_log(key: &[u8; 32], shared: bool) -> String {
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     format!("{hex}\t{}", if shared { "shared" } else { "made" })
+}
+
+/// Whether pixel container `ps` reads the number of its triangle, which a mesh program and a triangle list do not
+/// count alike.
+fn reads_primitive_id(ps: &[u8]) -> bool {
+    signature_has(ps, hayt_shader::FourCC::ISG1, 10)
 }
 
 /// A rectangle list without an input layout: drawn through the geometry
@@ -710,6 +719,11 @@ fn hair_uses_rog(hair: &[u8]) -> bool {
 /// Returns `true` if a DXBC container's `OSG1` or `ISG1` signature declares
 /// `SV_RenderTargetArrayIndex` (system value kind `4`).
 fn dxil_has_rt_array_index(dxil: &[u8], part: hayt_shader::FourCC) -> bool {
+    signature_has(dxil, part, 4)
+}
+
+/// Whether signature `part` of `dxil` has an element of the system value `kind`.
+fn signature_has(dxil: &[u8], part: hayt_shader::FourCC, kind: u32) -> bool {
     let Ok(c) = hayt_shader::Container::parse(dxil) else {
         return false;
     };
@@ -721,7 +735,7 @@ fn dxil_has_rt_array_index(dxil: &[u8], part: hayt_shader::FourCC) -> bool {
         return false;
     };
     for i in 0..count as usize {
-        if word(base as usize + 32 * i + 12) == Some(4) {
+        if word(base as usize + 32 * i + 12) == Some(kind) {
             return true;
         }
     }
@@ -1034,6 +1048,7 @@ impl MetalPipeline {
                     geometry: None,
                     fused_geom: false,
                     grid_plain: None,
+                    rect_vertices: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -1066,6 +1081,7 @@ impl MetalPipeline {
         // expand rectangles into triangles at submission (`primitive::expand_rects`).
         let first_dxil = stages[0].0.dxil();
         let pixel_dxil = stages.get(1).and_then(|(s, _)| s.dxil());
+        let numbered = pixel_dxil.as_deref().is_some_and(reads_primitive_id);
         let (geometry, fused_kind) = if rect_list(g, &inputs) {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
@@ -1362,6 +1378,40 @@ impl MetalPipeline {
         } else {
             result
         };
+        // `HAYT_RECT_VERTICES`: the rectangles completed by their vertex program, beside the mesh program, which
+        // draws the indexed ones. Programs not made for it are drawn as before.
+        let mut rect_vertices = None;
+        if result.is_ok()
+            && fused_kind == Some(hayt_shader::emit::FusedGeom::Rectangle)
+            && fused_geom_hair.is_some()
+            && crate::mac_switches::rect_vertices()
+            && !numbered
+            && let Some(vs_bytes) = stages[0].0.raw_container()
+        {
+            let options = stages[0].0.options.unwrap_or_else(crate::shader_cache::runtime_options);
+            let made = hayt_shader::emit::translate_fused_geom(&vs_bytes, options, hayt_shader::emit::FusedGeom::RectangleVertices)
+                .map_err(|e| e.to_string())
+                .and_then(|vertex| {
+                    let fragment = (containers.len() > 1).then(|| containers[1].as_ref());
+                    let source = || VariantSource {
+                        stages: stages.clone(),
+                        root: layout.root.clone(),
+                        use_hair: [false, use_hair[1]],
+                        fused_geom_hair: Some(vertex.clone()),
+                        glass: None,
+                        geometry: None,
+                        mesh: false,
+                        targets,
+                        inputs: Vec::new(),
+                    };
+                    render_shared(m, share, Program::Vertex(&vertex), fragment, &targets, &[], source)
+                });
+            match made {
+                Ok((whole, _)) => rect_vertices = Some(whole),
+                Err(_) if crate::metal::not_cached() => return None,
+                Err(why) => tracing::debug!(why, ?shaders, "HAYT_RECT_VERTICES: rectangles stay with their mesh program"),
+            }
+        }
         let is_fused = fused_geom_hair.is_some();
         let _ = (geometry_bytes, is_fused);
         let (render, shared) = match result {
@@ -1435,6 +1485,7 @@ impl MetalPipeline {
             geometry: has_geometry.then_some(threads),
             fused_geom: has_geometry && fused_geom_hair.is_some(),
             grid_plain,
+            rect_vertices,
             vertex_slots,
             rect_inputs,
             static_samplers,

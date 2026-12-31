@@ -388,6 +388,20 @@ pub(crate) fn air_direct() -> bool {
     true
 }
 
+/// `HAYT_RECT_VERTICES`: rectangle lists without indices are completed by their vertex programs and drawn as
+/// triangles, not by mesh programs (`hayt_shader::emit::FusedGeom::RectangleVertices`). On where the run
+/// configuration says so (Apple GPU families 7 and 8, which have no mesh hardware).
+pub(crate) fn rect_vertices() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HAYT_RECT_VERTICES").ok().as_deref(), false);
+        if on {
+            tracing::info!("HAYT_RECT_VERTICES=1: rectangle lists are completed by their vertex programs and drawn as triangles");
+        }
+        on
+    })
+}
+
 /// Whether Direct-AIR emits explicit per-access heap buffer bounds checks.
 /// Mirrors `HAYT_METAL_BOUNDS` (`1`, `graphics`, or `nobounds_compute` -> on;
 /// `0` / default on Apple 9/10 -> off).

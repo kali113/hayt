@@ -843,6 +843,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_IR_YIELD", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NATIVE_ATOMICS", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_HAIR_ORDER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
+    // (Families 7 and 8 have no mesh hardware; an indirect mesh draw costs them a pass of its own.)
+    SettingSpec { key: "HAYT_RECT_VERTICES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AGX_FAST_VALU", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     // (Unset, so off, except on Apple family 9: other families keep their shader caches.)
@@ -2314,6 +2316,8 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_IR_YIELD", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_HAIR_ORDER", "1", ValueSource::HardwarePolicy("apple7-8-rog"));
+        // Gain measured elsewhere on an M1 Max only. Families 9 and later run mesh programs in hardware: not set there.
+        set(&mut entries, "HAYT_RECT_VERTICES", "1", ValueSource::HardwarePolicy("apple7-8-rectangles"));
         set(&mut entries, "HAYT_NATIVE_F16", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
@@ -3234,6 +3238,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_IR_YIELD"), "1");
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "0");
                             assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "1");
+                            assert_eq!(resolved.get("HAYT_RECT_VERTICES"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "0");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "0");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");
@@ -3242,6 +3247,7 @@ mod tests {
                         } else {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
                             assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "0");
+                            assert_eq!(resolved.get("HAYT_RECT_VERTICES"), "0");
                         }
                         // Invariant 3b: one made picture on every chip; two are a choice (less delay between controller and screen)
                         assert_eq!(resolved.get("HAYT_METALFX_FG_FACTOR"), "2");
