@@ -208,13 +208,14 @@ pub fn run(
         image.info().image_base
     );
     // clwb faults under Rosetta and CrossArchitecture.framework, an exception
-    // per write-back loop. `HAYT_NOP_CLWB=0` turns it off and `1` turns it on
-    // elsewhere.
+    // per write-back loop. FEX translates it to a cache write-back a line,
+    // work for nothing: the GPU sees the CPU's caches on Apple Silicon.
+    // `HAYT_NOP_CLWB=0` turns it off and `1` turns it on elsewhere.
     #[cfg(windows)]
     if match std::env::var("HAYT_NOP_CLWB").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => hayt_core::crossarch() || hayt_core::under_mast(),
+        _ => hayt_core::native_arm64_wine() || hayt_core::under_mast(),
     } {
         println!(
             "clwb loops     {} made NOPs",
