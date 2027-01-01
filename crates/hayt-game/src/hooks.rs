@@ -140,7 +140,7 @@ pub struct SettingsManager {
     pub hdr_paper_white: usize,
 }
 
-/// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD=1`).
+/// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD`).
 #[derive(Debug, Clone, Copy)]
 pub struct InstanceList {
     pub add: Function,
@@ -185,7 +185,7 @@ pub struct Hooks {
     pub aim_vignette: Option<AimVignette>,
     /// The title's frame settings manager (for `motion_blur`, `motion_blur_limit`, `motion_blur_scale`).
     pub settings: Option<SettingsManager>,
-    /// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD=1`).
+    /// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD`).
     pub instance_list: Option<InstanceList>,
     /// Offset in the image of the texture streaming motion state (`+0x10` camera speed `f32`,
     /// `+0x30` speed threshold `f32`, used by `HAYT_NO_SPEED_DROP=1`).

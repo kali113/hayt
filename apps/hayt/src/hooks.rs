@@ -794,11 +794,25 @@ pub fn speed_drop(base: usize) {
     }
 }
 
-/// Opt-in bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD=1`).
+/// Bounded append guard for the 47,500-entry instance array, on by default
+/// (`HAYT_INSTANCE_LIST_GUARD=0` leaves it out).
 pub fn install_instance_list_guard(base: usize, size_of_image: usize) {
-    if std::env::var_os("HAYT_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+    if instance_list_wanted(std::env::var("HAYT_INSTANCE_LIST_GUARD").ok().as_deref()) {
         instance_list::install(base, size_of_image);
     }
+}
+
+fn instance_list_wanted(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+#[test]
+fn only_a_zero_leaves_the_instance_list_guard_out() {
+    for on in [None, Some(""), Some("1")] {
+        assert!(instance_list_wanted(on), "{on:?}");
+    }
+    assert!(!instance_list_wanted(Some("0")));
+    assert!(!instance_list_wanted(Some(" 0 ")));
 }
 
 mod instance_list {
@@ -969,7 +983,7 @@ mod instance_list {
             hayt_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
         } {
             Ok(()) => {
-                println!("instance guard on (47,500-entry array; HAYT_INSTANCE_LIST_GUARD=1)");
+                println!("instance guard on (47,500-entry array)");
                 tracing::info!("instance list: bounded append guard installed");
             }
             Err(e) => tracing::warn!("instance list: detour failed: {e}"),
