@@ -1128,6 +1128,7 @@ impl<'a> Lower<'a> {
                         )?;
                     }
                 }
+                let lane = self.named_lane(lane);
                 let lane = self.own_half_lane(lane);
                 let r = self.read_lane(a, lane);
                 let r = if self.s.pixel {
@@ -1154,6 +1155,7 @@ impl<'a> Lower<'a> {
                     None => self.s.m.i32(0),
                 };
                 self.cross_lane(false)?;
+                let lane = self.named_lane(lane);
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);

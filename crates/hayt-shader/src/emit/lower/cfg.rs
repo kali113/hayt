@@ -846,6 +846,17 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         self.fill_lane_slot_phis();
         let live = self.live_edges();
+        // What `kept_phis` take in through other phis is kept too.
+        let mut work: Vec<Value> = self.kept_phis.iter().copied().collect();
+        while let Some(v) = work.pop() {
+            if let Some(&(b, i)) = self.phi_at.get(&v) {
+                for &a in &p.blocks[b].phis[i].args {
+                    if self.phi_at.contains_key(&a) && self.kept_phis.insert(a) {
+                        work.push(a);
+                    }
+                }
+            }
+        }
         let mut missing = Vec::new();
         'phis: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -903,7 +914,9 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
-                    (Some(Val::Missing(why)), _) if read => {
+                    (Some(Val::Missing(why)), _)
+                        if read || self.kept_phis.contains(&phi.value) && super::halves_refusal(why) =>
+                    {
                         missing.push((phi.value, why));
                         // A join only forwarded to later joins cannot affect
                         // the instruction walk, its live edges or an earlier
