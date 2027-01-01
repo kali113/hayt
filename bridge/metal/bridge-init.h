@@ -73,8 +73,6 @@ static NTSTATUS init(void *p)
 #if HAYT_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("HAYT_METALFX_FG_PROJECT");
-                const char *budget = getenv("HAYT_FRAME_BUDGET");
-                fg_project_adaptive = budget && !strcmp(budget, "adaptive");
                 fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family >= 1009;
                 const char *ui_split_raw = getenv("HAYT_METALFX_FG_UI_SPLIT");
 #ifdef HAYT_BRIDGE_CONFIG_VERSION

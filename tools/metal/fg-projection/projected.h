@@ -9,22 +9,18 @@
 #include <stdio.h>
 #include "../../../bridge/metal/fg-settle-source.h" // there, as every header of that folder is tracked for a rebuild
 
-// Adaptive balanced path, measured on M5 Pro only.
-static BOOL fg_project_adaptive;
-
+// Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 37% of it on a side, in nearly its shape. Sides are
+// rounded to 16 pixels, which on a small 16:10 picture is more than 3%. The kernels take the sizes as numbers; how they stay
+// inside their buffers at odd ones: tools/tests/fg-size.sh. Contains code from WinMac by sahib453 and the WinMac contributors,
+// https://github.com/sahib453/WinMac (the 16 pixels and the rule's form; see NOTICE).
 static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInteger outH)
 {
     // 10-bit motionRank leaves 22 bits for the source pixel index (up to 4,194,304 px).
     if (!w || !h || w > (1u << 22) / h) return NO;
-    if (outW == 1280 && outH == 720)
-        return (w == 640 && h == 360) || (w == 752 && h == 416) || (w == 768 && h == 432) || (w == 854 && h == 480);
-    if (outW == 1920 && outH == 1080)
-        return (w == 1120 && h == 624) || (w == 1120 && h == 630) || (w == 1280 && h == 720) || (fg_project_adaptive && w == 960 && h == 544);
-    if (outW == 1728 && outH == 1080) return (w == 1008 && h == 624) || (w == 1008 && h == 630); // 16:10, Balanced (Series S / Series X)
-    if (outW == 2304 && outH == 1440) return w == 1344 && h == 840; // 16:10 on the Series X profile, Balanced
-    if (outW == 2560 && outH == 1440)
-        return (w == 1280 && h == 720) || (w == 1472 && h == 828) || (w == 1600 && h == 900) || (w == 1706 && h == 960) || (w == 1728 && h == 972);
-    return outW == 3840 && outH == 2160 && ((w == 2240 && h == 1260) || (w == 2560 && h == 1440));
+    if (outW < 1280 || outH < 720 || outW > 3840 || outH > 2160 || w > outW || h > outH) return NO;
+    if ((w + 1) * 100 < outW * 37 || (h + 1) * 100 < outH * 37) return NO;
+    double shape = (double)(w * outH) / (double)(h * outW);
+    return (shape > 0.97 && shape < 1.03) || fabs((double)h - (double)(w * outH) / (double)outW) <= 16;
 }
 
 typedef struct {

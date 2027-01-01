@@ -121,6 +121,7 @@ for test_script in \
     tools/tests/residency-partition.sh \
     tools/tests/fg-spacing.sh \
     tools/tests/fg-thirds.sh \
+    tools/tests/fg-size.sh \
     tools/tests/fg-fast-gate.sh \
     tools/tests/archive-batch.sh \
     tools/tests/placed-atomic.sh \

@@ -124,8 +124,8 @@ scaler in the background. One additional scaler may be resident.
 ## Frame generation at half size
 
 The projected interpolation path used on M5 Pro previously rejected
-960×544. Adaptive mode admits this grid and recreates the motion history
-when the dimensions change. Run `sh tools/metal/fg-projection/run.sh --time`
+960×544. Every mode admits this grid now, and the motion history is made
+anew when the dimensions change. Run `sh tools/metal/fg-projection/run.sh --time`
 to validate the four grids and time generated inputs. At 960×544 the
 two cases took 0.21 and 0.40 ms with projection, compared with 1.84 and
 1.85 ms for the MetalFX fallback. Projection won all 48 pairs in each
