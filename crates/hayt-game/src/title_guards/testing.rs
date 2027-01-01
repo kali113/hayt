@@ -31,12 +31,12 @@ fn reserve() -> usize {
 }
 
 /// Never freed: hooks that a test placed keep its addresses.
-pub(super) struct Image {
-    pub(super) base: usize,
+pub(crate) struct Image {
+    pub(crate) base: usize,
 }
 
 impl Image {
-    pub(super) fn new(sites: &[&Site]) -> Self {
+    pub(crate) fn new(sites: &[&Site]) -> Self {
         let image = Self { base: reserve() };
         for site in sites {
             image.write(site.at, site.bytes);
@@ -44,11 +44,11 @@ impl Image {
         image
     }
 
-    pub(super) fn title(&self) -> Title {
+    pub(crate) fn title(&self) -> Title {
         Title { base: self.base, size: SIZE }
     }
 
-    pub(super) fn write(&self, at: usize, bytes: &[u8]) {
+    pub(crate) fn write(&self, at: usize, bytes: &[u8]) {
         assert!(at + bytes.len() <= SIZE);
         // SAFETY: inside the addresses kept above; the pages of these bytes
         // are made first (again changes nothing).
