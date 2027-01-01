@@ -6671,7 +6671,12 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         let level = level.min(dst_tex.mips.saturating_sub(1));
         let is_3d = dst_tex.kind == crate::metal::texture::kind::THREE;
         let max_slices = if is_3d { (dst_tex.depth_or_layers >> level).max(1) } else { dst_tex.depth_or_layers.max(1) };
-        let first_slice = if is_3d { 0 } else { first_slice.min(max_slices.saturating_sub(1)) };
+        // A 3D view (dimension 8) names the W slices it reaches; one with no description reaches all.
+        let volume_slices = is_3d && dim == 8;
+        if volume_slices && first_slice >= max_slices {
+            return;
+        }
+        let first_slice = if is_3d && !volume_slices { 0 } else { first_slice.min(max_slices.saturating_sub(1)) };
         let avail_slices = max_slices.saturating_sub(first_slice).max(1);
         let view_kind = if is_3d {
             crate::metal::texture::kind::THREE
@@ -6705,7 +6710,14 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         } else {
             vals
         };
-        let z = if is_3d { max_slices } else { view_slices };
+        let z = match (is_3d, volume_slices) {
+            (true, true) => slice_count.min(avail_slices),
+            (true, false) => max_slices,
+            _ => view_slices,
+        };
+        // The bridge's 3D kernels start at the W slice in the mode's high word.
+        let mode: u64 = base + type_off;
+        let mode = mode | if is_3d { u64::from(first_slice) << 32 } else { 0 };
         note_clear(v.handle, || {
             format!(
                 "texture {:#x} {}x{}x{} kind {} format {} mips {}, level {level} slices {v_sl}+{v_cnt}, view format {view_format}, values {clear_vals:x?}, rects {}",
@@ -6714,7 +6726,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         });
         if rects.is_empty() {
             r.current.stream.clear_uav(
-                base + type_off,
+                mode,
                 v.handle,
                 0,
                 u64::from(mip_w) | (u64::from(mip_h) << 32),
@@ -6729,7 +6741,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 let y1 = (rc.bottom.max(0) as u32).min(mip_h);
                 if x1 > x0 && y1 > y0 {
                     r.current.stream.clear_uav(
-                        base + type_off,
+                        mode,
                         v.handle,
                         u64::from(x0) | (u64::from(y0) << 32),
                         u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
@@ -7579,6 +7591,39 @@ mod tests {
             assert_eq!(read_texels(m, plane, 0)[0] & 0xffff, want, "a clear to {value}");
             release_test_list(list);
         }
+    }
+
+    /// A clear of a 3D texture's unordered view reaches its W slices only.
+    #[test]
+    fn a_clear_of_a_3d_unordered_view_stays_in_its_slices() {
+        let name = "a_clear_of_a_3d_unordered_view_stays_in_its_slices";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let null = std::ptr::null();
+        // DXGI R32_UINT, 16x16x8, with unordered access; views of dimension 8 (3D) name mip, first W
+        // slice and W size.
+        let volume = crate::resource::test_texture_shaped(4, (16, 16, 8), 42, 1, 4);
+        let t = crate::metal::texture::texture(volume).expect("volume");
+        let cleared = |first: u32, size: u32, value: u32| {
+            let slot = [0u64; 16];
+            let uav = slot.as_ptr() as u64;
+            crate::descriptor::create_uav(null, volume, null, &[42, 8, 0, first, size, 0, 0, 0, 0, 0], uav);
+            let list = new_test_list(null);
+            clear_unordered(list.1, uav, &[value; 4], false, 0, null.cast());
+            run_test_list(m, list.1);
+            release_test_list(list);
+        };
+        let slices = || (0..8).map(|z| read_texels(m, &t, z)[0]).collect::<Vec<_>>();
+        cleared(0, u32::MAX, 1);
+        assert_eq!(slices(), [1; 8], "the whole volume");
+        cleared(2, 3, 2);
+        assert_eq!(slices(), [1, 1, 2, 2, 2, 1, 1, 1], "slices 2, 3 and 4");
+        cleared(6, u32::MAX, 3);
+        assert_eq!(slices(), [1, 1, 2, 2, 2, 1, 3, 3], "from slice 6 on");
+        cleared(8, 1, 4);
+        assert_eq!(slices(), [1, 1, 2, 2, 2, 1, 3, 3], "past the volume");
     }
 
     #[test]

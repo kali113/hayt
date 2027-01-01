@@ -669,6 +669,12 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
 - crates/hayt-gpu/src/list/metal.rs: a clear does not join a pass smaller than
   its target, adapted from macbox-gdk by Jason Zhong
   (https://github.com/ZhongDev/macbox-gdk, commit 5b98388), changed for Hayt.
+- crates/hayt-gpu/src/list.rs and list/metal.rs: a list made with a pipeline
+  records with it; float clears of D16 unordered views store UNORM values; and
+  clears of 3D unordered views stay in their slices (also the bridge's clear
+  kernels). Found in VIctory-SebMac
+  (https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac, commits 7674f40,
+  1ea94f2 and e3cc9af), written for Hayt.
 
 No game files
 -------------

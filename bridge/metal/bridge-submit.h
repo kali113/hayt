@@ -2433,7 +2433,7 @@ static NTSTATUS submit(void *p)
                 if (profile_cpu) atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
-                u64 mode = o[0];
+                u64 mode = o[0] & 0xffffffffull;
                 if (mode == FG_SUN_KEEP) { // the title's mask of the sun's shadow, for the made frames (fg-sun.h)
                     __unsafe_unretained id<MTLTexture> mask = o[1] ? OBJ(o[1]) : nil;
                     if (!mfx_fg_enabled) break;
@@ -2456,7 +2456,7 @@ static NTSTATUS submit(void *p)
                     .w = (uint32_t)o[3],
                     .h = (uint32_t)(o[3] >> 32),
                     .slices = (uint32_t)o[4],
-                    .channels = (uint32_t)(o[3] >> 32),
+                    .channels = mode ? (uint32_t)(o[0] >> 32) : (uint32_t)(o[3] >> 32), // textures: a 3D one's first slice
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
