@@ -124,6 +124,7 @@ static NTSTATUS submit(void *p)
         id<MTLAccelerationStructureCommandEncoder> accel = nil;
         int acc_has_blas = 0;
         int acc_has_tlas = 0;
+        int acc_fresh = 0; // fresh bottom-level builds in the open encoder (`rt_side_break`)
         u64 acc_dst[256];
         int acc_n = 0;
         id<MTLBuffer> rt_scratch = nil;
@@ -374,7 +375,7 @@ static NTSTATUS submit(void *p)
                 scan_drained = 1;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
-                u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
+                u64 out_b = (w[i + 5] & 0xffffffffu) * rect_records(w[i + 5]) * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
             } else if ((k == K_BUILD_BOTTOM && l >= 6) || (k == K_BUILD_TOP && l == 9)) {
                 u64 need = (w[i + 3] + 255) & ~255ull;
@@ -1640,7 +1641,7 @@ static NTSTATUS submit(void *p)
                                         .records = (uint32_t)c[4],
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
-                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
+                                        .vertices = clamp_vertices(c),
                                         .budget = clamp_budget_word(&budgets, c[7], scratch, &scratch_used),
                                     };
                                     clamped_at[k] = out_off;
@@ -1694,7 +1695,7 @@ static NTSTATUS submit(void *p)
                                     while (group_end < a->words) {
                                         u64 gh = w[group_end], gl = (gh >> 16) & 0xffff;
                                         if (gl == 0 || (gh & 0xffff) != K_EXPAND_RECTS_INDIRECT || gl < 9) break;
-                                        if (w[group_end + 5] < min_max_rects) min_max_rects = w[group_end + 5];
+                                        if ((w[group_end + 5] & 0xffffffffu) < min_max_rects) min_max_rects = w[group_end + 5] & 0xffffffffu;
                                         if ((w[group_end + 1] >> 33) & 1u) group_indexed = 1;
                                         group_end += gl;
                                     }
@@ -1703,11 +1704,11 @@ static NTSTATUS submit(void *p)
                                         u64 gl = (w[gi] >> 16) & 0xffff;
                                         const u64 *ro = w + gi + 1;
                                         u64 stride = ro[3] & 0xffffffffu, src_verts = ro[3] >> 32;
-                                        u64 max_rects = ro[4], elen = ro[5];
+                                        u64 max_rects = ro[4] & 0xffffffffu, records = rect_records(ro[4]), elen = ro[5];
                                         uint32_t is_idx = (uint32_t)((ro[0] >> 33) & 1u);
                                         uint32_t wide_idx = (uint32_t)((ro[0] >> 32) & 1u);
                                         if (elen > 16) elen = 16;
-                                        u64 out_b = (max_rects * 6ull * stride + 15) & ~15ull;
+                                        u64 out_b = (max_rects * records * 6ull * stride + 15) & ~15ull;
                                         u64 out_off = rect_scratch_used;
                                         rect_scratch_used += out_b;
                                         if (rect_prepped < rect_expands) rect_offs[rect_prepped++] = out_off;
@@ -1715,6 +1716,7 @@ static NTSTATUS submit(void *p)
                                             struct rect_expand_params prm = {0};
                                             prm.stride = (uint32_t)stride;
                                             prm.max_rects = (uint32_t)max_rects;
+                                            prm.records = (uint32_t)records;
                                             prm.elems_len = (uint32_t)elen;
                                             prm.indexed = is_idx ? (wide_idx ? 2u : 1u) : 0u;
                                             prm.src_verts = (uint32_t)src_verts;
@@ -1730,18 +1732,19 @@ static NTSTATUS submit(void *p)
                                             [compute setBuffer:rect_scratch offset:out_off atIndex:2];
                                             [compute setBytes:&prm length:sizeof(prm) atIndex:3];
                                             [compute setBuffer:(is_idx ? OBJ(ro[6]) : scratch) offset:(is_idx ? ro[7] : 0) atIndex:4];
-                                            [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, 1, 1)
+                                            [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, records, 1)
                                                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                                         }
                                         gi += gl;
                                     }
                                     if (rp && args_off && min_max_rects != ~0ull) {
-                                        struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed };
+                                        const u64 rw_records = rect_records(w[group_start + 5]);
+                                        struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed, (uint32_t)rw_records };
                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                         [compute setComputePipelineState:rp];
                                         [compute setBuffer:scratch offset:args_off atIndex:0];
                                         [compute setBytes:&rw length:sizeof(rw) atIndex:1];
-                                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                        [compute dispatchThreadgroups:MTLSizeMake(rw_records, 1, 1)
                                                 threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                     }
@@ -2114,6 +2117,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                if (o[2] < draw_least(o[0])) break;
                 FLUSH_RENDER_BARRIER();
                 if (fg_pass_desc) {
                     fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
@@ -2126,6 +2130,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                if (o[1] < draw_least(o[0])) break;
                 FLUSH_RENDER_BARRIER();
                 if (fg_pass_desc) {
                     fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
@@ -2501,6 +2506,8 @@ static NTSTATUS submit(void *p)
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
                 if (accel && (acc_has_tlas || ACC_WROTE(o[0]))) { END_ACCEL ACC_RESET(); }
+                if (!accel) acc_fresh = 0;
+                if (rt_side_break(&acc_fresh, !(o[1] & 0x100), rt_side())) { END_ACCEL }
                 RT_SCRATCH(o[2])
                 GT_ACCEL_KIND((o[1] & 0x100) ? GT_ACCEL + 1 : GT_ACCEL)
                 if (gt_cur) gt_cur->calls++;

@@ -407,6 +407,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         // range); a pass takes the barrier only when it reads one of those buffers or writes over one of those ranges.
         const void *m3rt_w_obj[16]; u64 m3rt_w_lo[16], m3rt_w_hi[16]; int m3rt_w_n = 0;
         u64 m3rt_used = 0;
+        int m3rt_fresh = 0; // fresh bottom-level builds in the run's open structure encoder
         int m3rt_fenced = 0;
         // A submission's runs, the commands in them and the CPU time encoding them (a line when it is long).
         u64 m3rt_sub_runs = 0, m3rt_sub_cmds = 0, m3rt_sub_ns = 0, m3rt_t0 = 0, m3rt_sub_said = 0;
@@ -496,7 +497,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 scan_drained = 1;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
-                u64 stride = w[i + 4] & 0xffffffffu, max_r = w[i + 5];
+                u64 stride = w[i + 4] & 0xffffffffu, max_r = (w[i + 5] & 0xffffffffu) * rect_records(w[i + 5]);
                 rect_scratch_bytes += (max_r * 6ull * stride + 15) & ~15ull;
             } else if ((k == K_BUILD_BOTTOM && l >= 6) || (k == K_BUILD_TOP && l == 9)) {
                 u64 need = (w[i + 3] + 255) & ~255ull;
@@ -1174,6 +1175,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (rt_scratch_used + m3rt_used + rt_need > rt_scratch.length) { M4_RT_M3_ENC_END(); m3rt_used = 0; }
                     rt_at = rt_scratch_used + m3rt_used;
                     m3rt_used += rt_need;
+                }
+                // (`rt_side_break`: the builds of one encoder run side by side.)
+                if (kind == K_BUILD_BOTTOM) {
+                    if (m3rt_kind != 1) m3rt_fresh = 0;
+                    if (rt_side_break(&m3rt_fresh, !(o[1] & 0x100), rt_side())) M4_RT_M3_ENC_END();
                 }
                 if (want && m3rt_kind != want) {
                     M4_RT_M3_ENC_END();
@@ -2342,7 +2348,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         .records = (uint32_t)c[4],
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
-                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
+                                        .vertices = clamp_vertices(c),
                                         .budget = clamp_budget_word(&budgets, c[7], scratch, &scratch_used),
                                     };
                                     clamped_at[k] = out_off;
@@ -2403,7 +2409,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     while (group_end < a->words) {
                                         u64 gh = w[group_end], gl = (gh >> 16) & 0xffff;
                                         if (gl == 0 || (gh & 0xffff) != K_EXPAND_RECTS_INDIRECT || gl < 9) break;
-                                        if (w[group_end + 5] < min_max_rects) min_max_rects = w[group_end + 5];
+                                        if ((w[group_end + 5] & 0xffffffffu) < min_max_rects) min_max_rects = w[group_end + 5] & 0xffffffffu;
                                         if ((w[group_end + 1] >> 33) & 1u) group_indexed = 1;
                                         group_end += gl;
                                     }
@@ -2412,11 +2418,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         u64 gl = (w[gi] >> 16) & 0xffff;
                                         const u64 *ro = w + gi + 1;
                                         u64 stride = ro[3] & 0xffffffffu, src_verts = ro[3] >> 32;
-                                        u64 max_rects = ro[4], elen = ro[5];
+                                        u64 max_rects = ro[4] & 0xffffffffu, records = rect_records(ro[4]), elen = ro[5];
                                         uint32_t is_idx = (uint32_t)((ro[0] >> 33) & 1u);
                                         uint32_t wide_idx = (uint32_t)((ro[0] >> 32) & 1u);
                                         if (elen > 16) elen = 16;
-                                        u64 out_b = (max_rects * 6ull * stride + 15) & ~15ull;
+                                        u64 out_b = (max_rects * records * 6ull * stride + 15) & ~15ull;
                                         u64 out_off = rect_scratch_used;
                                         rect_scratch_used += out_b;
                                         if (rect_prepped < rect_expands) rect_offs[rect_prepped++] = out_off;
@@ -2424,6 +2430,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                             struct rect_expand_params prm = {0};
                                             prm.stride = (uint32_t)stride;
                                             prm.max_rects = (uint32_t)max_rects;
+                                            prm.records = (uint32_t)records;
                                             prm.elems_len = (uint32_t)elen;
                                             prm.indexed = is_idx ? (wide_idx ? 2u : 1u) : 0u;
                                             prm.src_verts = (uint32_t)src_verts;
@@ -2439,20 +2446,21 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                             [at_c setAddress:rect_scratch.gpuAddress + out_off atIndex:2];
                                             [at_c setAddress:M4_TLAB(&prm, sizeof(prm)) atIndex:3];
                                             [at_c setAddress:(is_idx ? (((id<MTLBuffer>)OBJ(ro[6])).gpuAddress + ro[7]) : scratch.gpuAddress) atIndex:4];
-                                            [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)((max_rects + 63) / 64), 1, 1)
+                                            [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)((max_rects + 63) / 64), (NSUInteger)records, 1)
                                                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                                         }
                                         gi += gl;
                                     }
                                     if (rp && args_off && min_max_rects != ~0ull) {
-                                        struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed };
+                                        const u64 rw_records = rect_records(w[group_start + 5]);
+                                        struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed, (uint32_t)rw_records };
                                         [ce4 barrierAfterEncoderStages:MTLStageDispatch
                                                    beforeEncoderStages:MTLStageDispatch
                                                      visibilityOptions:MTL4VisibilityOptionDevice];
                                         [ce4 setComputePipelineState:rp];
                                         [at_c setAddress:scratch.gpuAddress + args_off atIndex:0];
                                         [at_c setAddress:M4_TLAB(&rw, sizeof(rw)) atIndex:1];
-                                        [ce4 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)rw_records, 1, 1)
                                             threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
                                         [ce4 barrierAfterEncoderStages:MTLStageDispatch
                                                    beforeEncoderStages:MTLStageDispatch
@@ -2890,6 +2898,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_DRAW:
                 if (len != 6 || !r4) { ok = 0; break; }
+                if (o[2] < draw_least(o[0])) break;
                 if (fg_pass_desc) {
                     fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
                     if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
@@ -2906,6 +2915,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             case K_DRAW_INDEXED: {
                 if (len != 9 || !r4) { ok = 0; break; }
+                if (o[1] < draw_least(o[0])) break;
                 if (fg_pass_desc) {
                     fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
                     if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
@@ -3367,10 +3377,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (acc_dst[i] == o[0] || acc_src[i] == o[0] || (rt_at < acc_se[i] && acc_sb[i] < rt_at + rt_need)) { acc_haz = 1; break; }
                     }
                 }
-                // No more than eight bottom levels are built from nothing side by side: an M3 Max never got done with
-                // an order that built 256 at once, where the world is loaded. Refits are not counted.
+                // (`rt_side_break`: how many bottom levels may be built from nothing side by side.)
                 const int is_new = !(o[1] & 0x100);
-                if (acc_haz || acc_n >= 256 || (is_new && fresh >= 8)) {
+                int side = fresh; // the fresh builds since the last barrier
+                if (rt_side_break(&side, is_new, rt_side()) || acc_haz || acc_n >= 256) {
                     [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];

@@ -1786,10 +1786,10 @@ static const char *EXPAND_RECTS_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct RectExpandParams {\n"
-    "    uint stride; uint max_rects; uint elems_len; uint indexed; uint src_verts;\n"
+    "    uint stride; uint max_rects; uint elems_len; uint indexed; uint src_verts; uint records;\n"
     "    uint elem_off[16]; uint elem_kind[16]; uint elem_n[16];\n"
     "};\n"
-    "struct RectRewriteParams { uint max_rects; uint is_indexed; };\n"
+    "struct RectRewriteParams { uint max_rects; uint is_indexed; uint records; };\n"
     "static inline uint elem_bytes(uint k) { return k == 0 ? 4u : ((k == 1 || k == 2 || k == 4) ? 2u : 1u); }\n"
     "static inline float read_comp(const device uchar *p, uint k) {\n"
     "    if (k == 0) { uint u = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24); return as_type<float>(u); }\n"
@@ -1815,13 +1815,16 @@ static const char *EXPAND_RECTS_SOURCE =
     "    return uint(clamp(v, 0, max(int(max_v) - 1, 0)));\n"
     "}\n"
     "kernel void expand_rects_indirect(\n"
-    "    const device uint *args [[buffer(0)]],\n"
+    "    const device uint *all_args [[buffer(0)]],\n"
     "    const device uchar *src [[buffer(1)]],\n"
     "    device uchar *dst [[buffer(2)]],\n"
     "    constant RectExpandParams &p [[buffer(3)]],\n"
     "    const device uchar *ib [[buffer(4)]],\n"
-    "    uint rid [[thread_position_in_grid]]\n"
+    "    uint2 gid [[thread_position_in_grid]]\n"
     ") {\n"
+    "    uint rid = gid.x, rec = gid.y;\n"
+    "    if (rec >= p.records) return;\n"
+    "    const device uint *args = all_args + rec * 5u;\n"
     "    uint rects = min(args[0] / 3u, p.max_rects);\n"
     "    if (rid >= rects || p.stride == 0 || p.src_verts == 0) return;\n"
     "    uint start_i = args[2];\n"
@@ -1858,7 +1861,7 @@ static const char *EXPAND_RECTS_SOURCE =
     "    uint a = (right + 2u) % 3u, b = (right + 1u) % 3u;\n"
     "    uint sv[3] = { s0, s1, s2 };\n"
     "    uint map[6] = { 0u, 1u, 2u, a, b, a };\n"
-    "    uint db = rid * 6u * p.stride;\n"
+    "    uint db = (rec * p.max_rects + rid) * 6u * p.stride;\n"
     "    for (uint slot = 0; slot < 6u; slot++) {\n"
     "        uint sp = sv[map[slot]], dp = db + slot * p.stride;\n"
     "        for (uint i = 0; i < p.stride; i++) dst[dp + i] = src[sp + i];\n"
@@ -1878,18 +1881,24 @@ static const char *EXPAND_RECTS_SOURCE =
     "        }\n"
     "    }\n"
     "}\n"
-    "kernel void rewrite_rect_indirect(device uint *args [[buffer(0)]], constant RectRewriteParams &rw [[buffer(1)]]) {\n"
+    "kernel void rewrite_rect_indirect(device uint *all_args [[buffer(0)]], constant RectRewriteParams &rw [[buffer(1)]],\n"
+    "                                  uint rec [[thread_position_in_grid]]) {\n"
+    "    if (rec >= rw.records) return;\n"
+    "    device uint *args = all_args + rec * 5u;\n"
     "    uint rects = min(args[0] / 3u, rw.max_rects);\n"
     "    args[0] = rects * 6u;\n"
-    "    args[2] = 0u;\n"
+    "    args[2] = rec * rw.max_rects * 6u;\n"
     "    if (rw.is_indexed != 0u) args[3] = args[4];\n"
     "}\n";
 
 struct rect_expand_params {
-    uint32_t stride, max_rects, elems_len, indexed, src_verts;
+    uint32_t stride, max_rects, elems_len, indexed, src_verts, records;
     uint32_t elem_off[16], elem_kind[16], elem_n[16];
 };
-struct rect_rewrite_params { uint32_t max_rects, is_indexed; };
+struct rect_rewrite_params { uint32_t max_rects, is_indexed, records; };
+// K_EXPAND_RECTS_INDIRECT's operand 4: the most rectangles a record in its low half, the records (each expands into a
+// run of that many) in its high half.
+static inline u64 rect_records(u64 operand) { return operand >> 32 ? operand >> 32 : 1; }
 
 static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 {
@@ -2033,6 +2042,22 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     return made;
 }
 
+// The vertices one primitive of Metal primitive type `p` takes. A draw of fewer makes nothing, as on D3D12, and one
+// with millions of instances is said to hang an Apple GPU (kIOGPUCommandBufferCallbackErrorHang, seen in macbox-gdk):
+// such direct draws are not submitted, and such indirect records run empty.
+static uint32_t draw_least(u64 p)
+{
+    return p == 1 || p == 2 ? 2 : p == 3 || p == 4 ? 3 : 1; // a line and its strip; a triangle and its strip
+}
+// A clamp job's `vertices` for the operands `c` of a K_INDIRECT: a geometry draw's vertices a group; of a plain or
+// indexed draw, `draw_least` above whether it draws rectangles.
+static uint32_t clamp_vertices(const u64 *c)
+{
+    if (c[0] >= 4) return (uint32_t)c[8];
+    if (c[0] > 1) return 0;
+    return draw_least(c[8]) << 4 | (c[0] == 0 && c[9]);
+}
+
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
@@ -2174,6 +2199,24 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSS
 // a whole vertex range out of it, or whatever indices lie in it. Such a geometry, and one whose buffer is shorter than
 // what the build reads, is built with no triangle (it keeps its place, and so its index) and counted.
 #define RT_GEOMETRY_WORDS 13
+// No more than eight bottom levels are built from nothing side by side, four on a Mac with 16 GB or less: an M3 Max
+// never got done with an order that built 256 at once, where the world is loaded, and more than eight hang the
+// builder (also seen in Florida Driving Sim). Refits are not counted. `rt_side_break`: whether a barrier (or the end
+// of a Metal 3 structure encoder) comes before this build, `fresh` counting the fresh builds since the last one.
+static int rt_side_limit(u64 memory) { return memory <= (16ull << 30) ? 4 : 8; }
+static int rt_side_break(int *fresh, int is_new, int limit)
+{
+    if (!is_new) return 0;
+    const int full = *fresh >= limit;
+    *fresh = full ? 1 : *fresh + 1;
+    return full;
+}
+static int rt_side(void)
+{
+    static int limit;
+    if (!limit) limit = rt_side_limit(NSProcessInfo.processInfo.physicalMemory);
+    return limit;
+}
 static _Atomic u64 rt_emptied;
 static MTLPrimitiveAccelerationStructureDescriptor *rt_bottom(const u64 *g, u64 n, u64 usage, u64 unmapped)
 {
