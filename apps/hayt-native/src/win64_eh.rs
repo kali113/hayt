@@ -10,6 +10,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use core::ffi::c_void;
+use std::cell::RefCell;
 
 use hayt_rt::{Binding, Cpu, Import, reg};
 
@@ -19,6 +20,7 @@ const UNW_FLAG_CHAININFO: u8 = 0x04;
 const EXCEPTION_UNWINDING: u32 = 0x02;
 const EXCEPTION_EXIT_UNWIND: u32 = 0x04;
 const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
 
 // Win64 CONTEXT offsets (1232 bytes).
 const CTX_RAX: usize = 0x78; // integer register `i` is at 0x78 + i * 8
@@ -57,6 +59,32 @@ struct DispatcherContext {
     history_table: *mut c_void,
     scope_index: u32,
     fill0: u32,
+}
+
+type Context = [u8; 1232];
+
+// What Windows finds on the stack itself and our walk cannot, because a handler or a catch block runs as a
+// fresh callback: where the exceptions in flight were raised, and the frame each running catch block belongs to.
+// Entries are dropped by stack depth, since `hayt_rt::resume` skips the host frames that pushed them.
+std::thread_local! {
+    static RAISED: RefCell<Vec<Context>> = const { RefCell::new(Vec::new()) };
+    static CATCHING: RefCell<Vec<Context>> = const { RefCell::new(Vec::new()) };
+}
+
+fn ctx_u64(ctx: &Context, offset: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&ctx[offset..offset + 8]);
+    u64::from_le_bytes(bytes)
+}
+
+/// The frame to go on with when a walk reaches the bottom of a callback: the one whose catch block is running.
+fn frame_below_callback(ctx: &mut Context, seen: &mut usize) -> bool {
+    CATCHING.with_borrow(|catching| {
+        let Some(parent) = catching.len().checked_sub(*seen + 1).map(|i| &catching[i]) else { return false };
+        *seen += 1;
+        *ctx = *parent;
+        true
+    })
 }
 
 unsafe fn read_ctx_gpr(ctx: *const u8, idx: usize) -> u64 {
@@ -293,18 +321,28 @@ extern "C" fn rtl_unwind_ex(
         | if target_frame == 0 { EXCEPTION_EXIT_UNWIND } else { 0 };
     unsafe { write_ctx_gpr(ctx, 0, return_val) };
 
-    let mut matched = false;
     let is_consolidate = rec.exception_code == STATUS_UNWIND_CONSOLIDATE;
-    for _ in 0..256 {
-        let pc = unsafe { (ctx.add(CTX_RIP) as *const u64).read_unaligned() };
+    // The walk starts where the exception was raised, not at `ctx`, which is only a buffer for it: the frames
+    // between the raise and the target have locals to destroy.
+    let mut walk: Context = RAISED.with_borrow(|raised| raised.last().copied()).unwrap_or_else(|| {
+        let mut current = [0u8; 1232];
+        // SAFETY: `ctx` is the caller's CONTEXT.
+        unsafe { core::ptr::copy_nonoverlapping(ctx, current.as_mut_ptr(), 1232) };
+        current
+    });
+    let mut below = 0;
+    let mut matched = false;
+    for _ in 0..4096 {
+        let pc = ctx_u64(&walk, CTX_RIP);
         let mut base = 0u64;
         let rf = lookup_rf(pc, &mut base);
         if rf.is_null() {
+            if frame_below_callback(&mut walk, &mut below) {
+                continue;
+            }
             break;
         }
-        let frame_ctx = ctx;
-        let mut next_ctx = [0u8; 1232];
-        unsafe { core::ptr::copy_nonoverlapping(ctx, next_ctx.as_mut_ptr(), 1232) };
+        let mut next_ctx = walk;
         let mut hdata: *mut u8 = core::ptr::null_mut();
         let mut est: u64 = 0;
         let handler = rtl_virtual_unwind(
@@ -317,9 +355,12 @@ extern "C" fn rtl_unwind_ex(
             &mut est,
             core::ptr::null_mut(),
         );
-        if target_frame != 0 && est == target_frame {
-            matched = true;
-            break;
+        matched = target_frame != 0 && est == target_frame;
+        if matched {
+            rec.exception_flags |= EXCEPTION_TARGET_UNWIND;
+            // SAFETY: `ctx` takes the target frame's registers.
+            unsafe { core::ptr::copy_nonoverlapping(walk.as_ptr(), ctx, 1232) };
+            unsafe { write_ctx_gpr(ctx, 0, return_val) };
         }
         if handler != 0 {
             let mut dc = DispatcherContext {
@@ -328,7 +369,7 @@ extern "C" fn rtl_unwind_ex(
                 function_entry: rf,
                 establisher_frame: est,
                 target_ip,
-                context_record: frame_ctx,
+                context_record: walk.as_mut_ptr(),
                 language_handler: handler,
                 handler_data: hdata,
                 history_table: history,
@@ -337,31 +378,45 @@ extern "C" fn rtl_unwind_ex(
             };
             let _ = hayt_rt::call_guest(
                 handler,
-                &[(&raw mut rec) as u64, est, frame_ctx as u64, (&raw mut dc) as u64],
+                &[(&raw mut rec) as u64, est, walk.as_mut_ptr() as u64, (&raw mut dc) as u64],
                 0,
             );
         }
-        unsafe { core::ptr::copy_nonoverlapping(next_ctx.as_ptr(), ctx, 1232) };
+        if matched {
+            break;
+        }
+        walk = next_ctx;
     }
     if matched {
+        // SAFETY: `ctx` holds the target frame's registers, copied above.
+        let mut target: Context = unsafe { core::ptr::read_unaligned(ctx.cast()) };
+        let rsp = ctx_u64(&target, CTX_RSP);
         let resume_ip = if is_consolidate
             && rec.number_parameters >= 1
             && rec.exception_information[0] != 0
         {
             let cb = rec.exception_information[0];
+            CATCHING.with_borrow_mut(|catching| catching.push(target));
             let (cont_ip, _) = hayt_rt::call_guest(cb, &[(&raw mut rec) as u64], 0);
             cont_ip
         } else {
             target_ip
         };
         if resume_ip != 0 {
+            // Everything raised or caught below the target frame is over.
+            CATCHING.with_borrow_mut(|c| c.retain(|f| ctx_u64(f, CTX_RSP) > rsp));
+            RAISED.with_borrow_mut(|r| r.retain(|f| ctx_u64(f, CTX_RSP) > rsp));
+            target[CTX_RAX..CTX_RAX + 8].copy_from_slice(&return_val.to_le_bytes());
             let mut gprs = [0u64; 16];
             for (i, slot) in gprs.iter_mut().enumerate() {
-                *slot = unsafe { read_ctx_gpr(ctx, i) };
+                *slot = ctx_u64(&target, CTX_RAX + i * 8);
             }
-            gprs[0] = return_val;
-            let rc = hayt_rt::resume_guest(resume_ip, &gprs);
-            std::process::exit(rc as i32);
+            let mut xmm = [[0u8; 16]; 16];
+            for (i, slot) in xmm.iter_mut().enumerate() {
+                slot.copy_from_slice(&target[CTX_XMM0 + i * 16..CTX_XMM0 + i * 16 + 16]);
+            }
+            // SAFETY: the address is a landing pad of the target frame's function, which is still live.
+            unsafe { hayt_rt::resume(&gprs, &xmm, resume_ip, 0) };
         }
     }
 }
@@ -402,17 +457,29 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
     let mut ctx = [0u8; 1232];
     for i in 0..16 {
         unsafe { write_ctx_gpr(ctx.as_mut_ptr(), i, c.r[i]) };
+        ctx[CTX_XMM0 + i * 16..CTX_XMM0 + i * 16 + 16].copy_from_slice(&c.x[i]);
     }
     unsafe {
         (ctx.as_mut_ptr().add(CTX_RSP) as *mut u64).write_unaligned(rsp.wrapping_add(8));
         (ctx.as_mut_ptr().add(CTX_RIP) as *mut u64).write_unaligned(ret_ip);
     }
 
-    for _ in 0..256 {
-        let pc = unsafe { (ctx.as_ptr().add(CTX_RIP) as *const u64).read_unaligned() };
+    // A later raise at or above this depth replaces what an earlier one left.
+    let depth = ctx_u64(&ctx, CTX_RSP);
+    RAISED.with_borrow_mut(|raised| {
+        raised.retain(|f| ctx_u64(f, CTX_RSP) != depth);
+        raised.push(ctx);
+    });
+
+    let mut below = 0;
+    for _ in 0..4096 {
+        let pc = ctx_u64(&ctx, CTX_RIP);
         let mut base = 0u64;
         let rf = lookup_rf(pc, &mut base);
         if rf.is_null() {
+            if frame_below_callback(&mut ctx, &mut below) {
+                continue;
+            }
             break;
         }
         let mut next_ctx = ctx;
@@ -448,8 +515,8 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
                 0,
             );
             if disp as i32 == 0 {
-                // ExceptionContinueExecution
-                c.r[reg::RSP] = c.r[reg::RSP].wrapping_add(8);
+                // ExceptionContinueExecution: the runtime pops the return address after a raw handler.
+                RAISED.with_borrow_mut(|raised| raised.pop());
                 return;
             }
         }

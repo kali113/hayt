@@ -48,6 +48,7 @@ const CASES: &[Case] = &[
     c("d3d12_triangle", "d3d12_triangle.c", &["d3d12_xs", "user32"]),
     c("tiny_dll", "tiny_dll_caller.c", &["tiny_dll"]),
     Case { name: "cxx_eh_fh3", source: "msvc_cxx_eh_test.cpp", kind: Kind::Msvc },
+    Case { name: "cxx_eh_fh3_hard", source: "msvc_cxx_eh_hard_test.cpp", kind: Kind::Msvc },
     Case { name: "cxx_eh_fh4", source: "msvc_fh4_test.S", kind: Kind::Msvc },
 ];
 
