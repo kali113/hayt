@@ -255,8 +255,8 @@ static u64 compute_pso(int skind, int dkind) {
 }
 
 // ---- operations ----
-enum { OP_PASS, OP_MSPASS, OP_COMPUTE, OP_ARGSWRITE, OP_COPYTEX, OP_UPLOAD, OP_DOWNLOAD, OP_BUFCOPY, OP_FILL, OP_CLEARRECT, OP_CLEARUAV, OP_RESOLVE, OP_ALIAS, OP_CLEARPASS, OP_DISCARD, OP_INDCOMPUTE, OP_QRESOLVE, NOPS };
-static const char *OPNAME[] = { "pass", "mspass", "compute", "argswrite", "copytex", "upload", "download", "bufcopy", "fill", "clearrect", "clearuav", "resolve", "alias", "clearpass", "discard", "indcompute", "qresolve" };
+enum { OP_PASS, OP_MSPASS, OP_COMPUTE, OP_ARGSWRITE, OP_COPYTEX, OP_UPLOAD, OP_DOWNLOAD, OP_BUFCOPY, OP_FILL, OP_CLEARRECT, OP_CLEARUAV, OP_RESOLVE, OP_ALIAS, OP_CLEARPASS, OP_DISCARD, OP_INDCOMPUTE, OP_QRESOLVE, OP_CLEARBUF, NOPS };
+static const char *OPNAME[] = { "pass", "mspass", "compute", "argswrite", "copytex", "upload", "download", "bufcopy", "fill", "clearrect", "clearuav", "resolve", "alias", "clearpass", "discard", "indcompute", "qresolve", "clearbuf" };
 
 // An operation is a seed and a kind; what it does follows from them and from what is valid when it comes.
 struct op { int kind; uint32_t seed; int off; };
@@ -370,7 +370,8 @@ static void draws(struct stream *s, const struct set *set, struct built *b, cons
                 PUT(s, K_INDIRECT, 0, set->args.handle, 16 * below(16 - (uint32_t)recs), 16, recs, 0, 0, 0, MTLPrimitiveTypeTriangle, 0, 0, 0, 0, 0, 0, 0);
             }
         }
-        if (query >= 0) PUT(s, K_QUERY_END, set->qh.handle, (u64)query);
+        const int across = query >= 0 && uav && chance(50);
+        if (query >= 0 && !across) PUT(s, K_QUERY_END, set->qh.handle, (u64)query);
         // A barrier inside the pass, then draws that read what the fragment shader added up.
         if (uav && chance(70)) {
             PUT(s, K_BARRIER, 8 | 128 | 256);
@@ -382,6 +383,7 @@ static void draws(struct stream *s, const struct set *set, struct built *b, cons
             PUT(s, K_DRAW, MTLPrimitiveTypeTriangle, 0, 3, 1, 0);
             uav = 0;
         }
+        if (across) PUT(s, K_QUERY_END, set->qh.handle, (u64)query);
     }
 }
 
@@ -666,6 +668,13 @@ static int build(struct stream *s, const struct set *set, const struct op *o, st
         PUT(s, K_QUERY_RESOLVE, set->qh.handle, kind, first, count, set->buf[d].handle, off);
         return 1;
     }
+    case OP_CLEARBUF: {
+        const int d = (int)below(NBUF);
+        const u64 at = 4 * below(6000), n = 1 + below(5000), c0 = rnd(), c1 = rnd();
+        use(b, R_BUF0 + d, S_D, 1);
+        PUT(s, K_CLEAR_UAV, 0, set->buf[d].handle, at, n | 1ull << 32, 0, c0, c1);
+        return 1;
+    }
     case OP_ALIAS: {
         const int t = chance(50) ? T_ALIAS_X : T_ALIAS_Y, other = t == T_ALIAS_X ? T_ALIAS_Y : T_ALIAS_X;
         const struct shape *sh = shape_of(t);
@@ -696,7 +705,7 @@ static int nops;
 static void make_ops(uint32_t seed) {
     seed_rng((uint64_t)seed ^ 0x5151515151ull);
     nops = 20 + (int)below(chance(10) ? 190 : 70);
-    static const int W[NOPS] = { 38, 6, 14, 6, 10, 6, 5, 5, 3, 4, 3, 3, 3, 5, 6, 5, 4 };
+    static const int W[NOPS] = { 38, 6, 14, 6, 10, 6, 5, 5, 3, 4, 3, 3, 3, 5, 6, 5, 4, 3 };
     int total = 0;
     for (int i = 0; i < NOPS; i++) total += W[i];
     // Some cases are mostly one or two kinds: long runs of the same.
