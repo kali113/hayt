@@ -7004,8 +7004,14 @@ mod tests {
                 // Use fresh addresses for the seven-slot batch to require pins.
                 let offset = index % 128 + if count == 7 { 128 } else { 0 };
                 let v = View::Constant(at + offset as u64 * 256, 256);
-                let [i, generation] = super::super::inline::words(&v, false).unwrap();
-                r[..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+                // The seven as table entries: a constant buffer named whole in its record is written
+                // without a look at the table, and so pins no view.
+                if count == 7 {
+                    super::super::record_entry(r.as_mut_ptr() as u64, v);
+                } else {
+                    let [i, generation] = super::super::inline::words(&v, false).unwrap();
+                    r[..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+                }
             }
             h.sync_ranges(&[(0, 260)], records.as_ptr() as u64, step);
             for (idx, r) in records.iter().enumerate() {
@@ -8156,7 +8162,13 @@ mod tests {
         assert_ne!(plain.gpu, 0);
         words[4] = (-0.75f32).to_bits();
         let biased = sampler_entry(words);
-        assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
+        if crate::metal::metal().is_some_and(|m| m.native_lod_bias()) {
+            // The bias is part of the Metal sampler: another sampler, and none left for the shader to add.
+            assert_ne!(biased.gpu, plain.gpu);
+            assert_eq!(biased, Entry { gpu: biased.gpu, view: 0, metadata: 0 });
+        } else {
+            assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
+        }
         assert_eq!(std::thread::spawn(move || sampler_entry(words)).join().unwrap(), biased);
         assert_eq!(plain.metadata, 0);
     }
