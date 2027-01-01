@@ -236,7 +236,14 @@ for path in 1 0; do
             echo "icb-draws: failed with HAYT_METAL4_CMD=$path HAYT_METAL_ICB_DRAWS=$icb" >&2
             exit 1
         fi
-        if [ "$icb" = all ]; then
+        if [ "$icb" = all ] && [ "${MTL_SHADER_VALIDATION:-0}" != 0 ]; then
+            # The bridge draws with the loop there (icb-pipelines.h says why).
+            if grep -q 'indirect command buffers (5 s' "$TMP/log"; then
+                echo "icb-draws: indirect command buffers ran under shader validation" >&2
+                exit 1
+            fi
+            echo "icb-draws: not checked under shader validation: draws from indirect command buffers (the bridge keeps the loop there)"
+        elif [ "$icb" = all ]; then
             grep 'indirect command buffers (5 s' "$TMP/log" || { cat "$TMP/log" >&2; echo "icb-draws: nothing ran from an indirect command buffer" >&2; exit 1; }
         elif grep -q 'indirect command buffers (5 s' "$TMP/log"; then
             echo "icb-draws: HAYT_METAL_ICB_DRAWS=0 did not switch them off" >&2
@@ -244,6 +251,6 @@ for path in 1 0; do
         fi
     done
     cmp "$TMP/0.rgba" "$TMP/all.rgba" || { echo "icb-draws: the pictures differ (HAYT_METAL4_CMD=$path)" >&2; exit 1; }
-    echo "icb-draws: HAYT_METAL4_CMD=$path: the same picture and counts as the loop"
+    echo "icb-draws: HAYT_METAL4_CMD=$path: the same picture and counts with HAYT_METAL_ICB_DRAWS=0 and =all"
 done
 echo "icb-draws: PASS"

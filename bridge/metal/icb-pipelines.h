@@ -6,6 +6,10 @@
 // HAYT_METAL_ICB_DRAWS: 1 or unset on Apple family 9 and newer (M3 on), 0 off, all: every indirect draw that fits, with
 // neither the least number of records nor the density check (for tests). Families 7 and 8 have no mesh draws in
 // indirect command buffers and keep the loop.
+//
+// So does everything under shader validation (MTL_SHADER_VALIDATION): there a buffer offset set between two executions
+// does not reach the second, also in a plain Metal program, and the commands the compute program wrote drew nothing,
+// with no error.
 #pragma once
 enum { ICB_OFF, ICB_ON, ICB_ALL };
 static int icb_mode(void)
@@ -13,7 +17,8 @@ static int icb_mode(void)
     static int mode = -1;
     if (mode < 0) {
         const char *e = getenv("HAYT_METAL_ICB_DRAWS");
-        mode = gpu_family < 1009 || (e && !strcmp(e, "0")) ? ICB_OFF : e && !strcmp(e, "all") ? ICB_ALL : ICB_ON;
+        const char *validated = getenv("MTL_SHADER_VALIDATION");
+        mode = gpu_family < 1009 || (e && !strcmp(e, "0")) || (validated && atoi(validated)) ? ICB_OFF : e && !strcmp(e, "all") ? ICB_ALL : ICB_ON;
         if (mode) fprintf(stderr, "hayt_metal: sparse indirect draws run from indirect command buffers (Apple family %d%s)\n",
                           gpu_family - 1000, mode == ICB_ALL ? ", all of them" : "");
     }
