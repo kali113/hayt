@@ -117,6 +117,8 @@ for test_script in \
     tools/tests/fg-settle.sh \
     tools/tests/fg-settle-hud.sh \
     tools/tests/fg-sun.sh \
+    tools/tests/fg-projection.sh \
+    tools/metal/fg-snapshot/run.sh \
     tools/tests/fg-on-step.sh \
     tools/tests/residency-partition.sh \
     tools/tests/fg-spacing.sh \
