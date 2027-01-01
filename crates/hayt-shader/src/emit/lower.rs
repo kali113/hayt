@@ -2047,8 +2047,27 @@ impl<'a> Lower<'a> {
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        // Written in a loop that lanes leave one by one, and read after it:
+        // not what each lane's last round wrote.
+        if let Some(def) = self.def_block(lo)
+            && let Some(empty) = self.left_loop(def, m)
+        {
+            return match empty {
+                true => Ok(self.s.m.i32(0)),
+                false => Err("a lane mask of a per-lane loop read after it"),
+            };
+        }
         if !self.x.st.active.contains(&lo) && !self.ballots.contains_key(&lo) {
             let xy = self.mask_number(lo)?;
+            self.ballots.insert(lo, xy);
+        }
+        // A group that leaves lanes of its last wave out: a ballot has no
+        // bit for them, the console's scalar operation on data does
+        // (`s_xnor_b32 s0, s0, exec`), so work it out where it can be.
+        if self.partial_group()
+            && !self.ballots.contains_key(&lo)
+            && let Ok(xy) = self.mask_number(lo)
+        {
             self.ballots.insert(lo, xy);
         }
         let (x, y) = match self.ballots.get(&lo) {
@@ -2112,6 +2131,50 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// Where mask `m` of block `def` is read outside a per-lane loop that
+    /// holds `def`: whether it is empty there. It is where a lane it holds
+    /// cannot leave the loop: the wave's last round then set it in none.
+    fn left_loop(&self, def: usize, m: Bool) -> Option<bool> {
+        let blocks = &self.x.p.blocks;
+        let mut empty = None;
+        for (latch, exit) in self.x.st.exits.iter().enumerate() {
+            let LaneExit::Branch { when, taken, not_taken } = *exit else { continue };
+            let back = |h: usize| self.block[latch].is_some() && self.rpo[h] <= self.rpo[latch];
+            let (header, stays) = if back(taken) {
+                (taken, true)
+            } else if back(not_taken) {
+                (not_taken, false)
+            } else {
+                continue;
+            };
+            let bools = &self.x.st.bools;
+            if bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+                continue;
+            }
+            let mut inside = vec![false; blocks.len()];
+            inside[header] = true;
+            let mut stack = vec![latch];
+            while let Some(b) = stack.pop() {
+                if !std::mem::replace(&mut inside[b], true) {
+                    stack.extend(blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()));
+                }
+            }
+            if inside[def] && !inside[self.cur_ir] {
+                let reach = self.x.st.reach[latch];
+                let leaves = bools.meet(&[(m, true), (reach, true), (when, !stays)]);
+                empty = Some(empty.unwrap_or(true) && !leaves);
+            }
+        }
+        empty
+    }
+
+    /// Whether some wave of the compute group lacks lanes.
+    fn partial_group(&self) -> bool {
+        let StageIo::Cs(cs) = self.x.native.io else { return false };
+        let wave = if self.x.native.wave64 { 64 } else { 32 };
+        cs.threads.iter().product::<u32>() % wave != 0
     }
 
     /// Both dwords of a mask holding lanes that do not reach the block
