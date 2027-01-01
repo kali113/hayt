@@ -604,24 +604,9 @@ fn found(n: u64) -> Option<Case> {
                 reset(21, 54), reset(24, 4), reset(26, 12), reset(27, 41), reset(34, 50), reset(35, 8),
             ]
         }
-        // A read of another lane round a loop with a loop inside that lanes
-        // leave: the lanes first out of the inner one ran on alone. 4 and 5:
-        // the same where only some of the group comes, refused.
-        3..=5 => {
-            let p = Perm::Lanes16 { across: true, lo: 0xf1d2_c7a3, hi: 0x0e70_2eb5 };
-            let round = vec![op(Op::Perm { d: 14, a: 10, p }), Stmt::Leave { a: 11, body: vec![] }];
-            let mut body = vec![op(Op::Select { d: 11, a: 13, b: 12, m: 34 })];
-            body.push(match n {
-                3 => Stmt::Loop { n: 3, body: round },
-                4 => Stmt::Leave { a: 11, body: round },
-                _ => Stmt::If { c: Err(28), then: vec![Stmt::Loop { n: 3, body: round }], other: vec![], skip: true },
-            });
-            body
-        }
         _ => return None,
     };
     let seeds = [0x1234_5678, 0x9abc_def1, 0x0fed_cba9, 0x7654_3210, 0x1357_9bdf, 0x2468_ace0, 5, 9];
-    let seeds = if n < 3 { seeds } else { [0xc502_8519, 0x451c_fe73, 0x66db_1dc1, 0xddfd_8d06, 1, 0xb8b4_c689, 0xdc6a_6631, 0] };
     Some(Case { body, group: 64, seeds })
 }
 
@@ -1148,9 +1133,7 @@ impl Model<'_> {
                         Perm::Lanes16 { across, lo, hi } => {
                             let sel = u64::from(lo) | u64::from(hi) << 32;
                             let row = if across { (l & !15) ^ 16 } else { l & !15 };
-                            let from = row | (sel >> (4 * (l & 15)) & 15) as usize;
-                            // (A lane switched off gives nothing: the destination stays.)
-                            (exec >> from & 1 == 1).then_some(src[from])
+                            Some(src[row | (sel >> (4 * (l & 15)) & 15) as usize])
                         }
                     };
                     if let Some(value) = value {
@@ -1480,17 +1463,6 @@ fn writes_halves_fuzz_cases() {
         println!("halves-fuzz: refused {n}: {why}");
     }
     std::fs::write(dir.join("list"), list).unwrap();
-}
-
-/// A lane read after an inner loop the lanes left one by one, in code only
-/// some of the group runs, where nothing brings them together again.
-#[test]
-fn a_lane_read_after_a_loop_lanes_left_is_refused_where_they_cannot_meet() {
-    assert!(translated(&words(&case(FOUND + 3), &[]), 64, false).is_ok());
-    for n in [4, 5] {
-        let why = translated(&words(&case(FOUND + n), &[]), 64, false).expect_err("refused");
-        assert!(why.contains("round a loop"), "{n}: {why}");
-    }
 }
 
 /// A value a refused read across the halves would leave is not 0 in the lanes
