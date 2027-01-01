@@ -2474,6 +2474,15 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // M1 and M2 have no mesh stage in their GPU, and every mesh draw costs them a fixed time:
         // neighbours whose order cannot show are drawn as one.
         set(&mut entries, "HAYT_METAL_MERGE_DRAWS", "1", ValueSource::HardwarePolicy("apple7-8-merge-draws"));
+        // A/B set for an M1 Max in crowds; not measured with Hayt on any chip. Rectangle lists completed by
+        // their vertex programs (no mesh emulation), and read-only views for the first reads of the 32
+        // volumetric-light programs. HAYT_METAL_BOUNDS stays 1: checks left out of every compute program are
+        // recorded as breaking culling and indirect work.
+        set(&mut entries, "HAYT_METAL_RECT_VERTEX", "1", ValueSource::HardwarePolicy("apple7-8-crowd-ab"));
+        set(&mut entries, "HAYT_NOFENCE", "1", ValueSource::HardwarePolicy("apple7-8-crowd-ab"));
+        // Compute ordered by the title's barriers and the targeted ones of HAYT_METAL_BARRIER_AFTER_PIPES
+        // (whose default list this needs: without it frames were all white on Apple 10).
+        set(&mut entries, "HAYT_METAL_SERIAL_COMPUTE", "0", ValueSource::HardwarePolicy("apple7-8-crowd-ab"));
         // The title's own pool for streamed textures and geometry (3977 MB as a Series S) leaves
         // 16 GB short: fewer slow frames while turning with 2.8 GB, measured outside Hayt on one
         // M1 Pro with 16 GB. Less than this blurred roads there.
@@ -5160,7 +5169,8 @@ mod tests {
     /// Compute encoders overlap within one pipeline and the bridge orders a
     /// change of pipeline itself, rather than every dispatch serialized or
     /// left to the title's barriers alone (which white-screened frames
-    /// without a targeted barrier after the exposure clear).
+    /// without a targeted barrier after the exposure clear). Apple 7-8 have
+    /// the title's barriers and the targeted ones alone (`apple7-8-crowd-ab`).
     #[test]
     fn serial_compute_defaults_to_pipeline_mode() {
         for gpu_family in [7u32, 8, 9, 10] {
@@ -5168,13 +5178,49 @@ mod tests {
                 host: HostCaps { gpu_family, ..HostCaps::default() },
                 ..Default::default()
             });
-            assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "pipeline", "family {gpu_family}");
+            let want = if gpu_family <= 8 { "0" } else { "pipeline" };
+            assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), want, "family {gpu_family}");
         }
         // An explicit choice still wins.
         let mut env = BTreeMap::new();
         env.insert("HAYT_METAL_SERIAL_COMPUTE".to_owned(), "0".to_owned());
         let r = resolve(&ResolveInput { host: HostCaps::default(), explicit_env: env, ..Default::default() });
         assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "0");
+    }
+
+    /// The crowd A/B set is on for Apple 7-8 only, keeps the bounds checks
+    /// and the targeted barriers, and gives way to the user's environment.
+    #[test]
+    fn crowd_ab_set_is_on_for_apple7_8_and_env_wins() {
+        let set = [("HAYT_METAL_RECT_VERTEX", "1"), ("HAYT_NOFENCE", "1"), ("HAYT_METAL_SERIAL_COMPUTE", "0")];
+        for gpu_family in [7u32, 8, 9, 10] {
+            let host = HostCaps { gpu_family, ..HostCaps::default() };
+            let r = resolve(&ResolveInput { host: host.clone(), ..Default::default() });
+            for (key, on) in set {
+                let policy = r.entries[key].source == ValueSource::HardwarePolicy("apple7-8-crowd-ab");
+                assert_eq!(policy, gpu_family <= 8, "{key} family {gpu_family}");
+                if gpu_family <= 8 {
+                    assert_eq!(r.get(key), on, "{key} family {gpu_family}");
+                    assert_eq!(r.env_map().get(key).map(String::as_str), Some(on), "{key} reaches the game");
+                } else {
+                    assert_ne!(r.get(key), on, "{key} family {gpu_family}");
+                }
+            }
+            if gpu_family <= 8 {
+                assert_eq!(r.get("HAYT_METAL_BOUNDS"), "1");
+                assert!(r.get("HAYT_METAL_BARRIER_AFTER_PIPES").contains("d511f57ab09c0a90"));
+            }
+            let off = [("HAYT_METAL_RECT_VERTEX", "0"), ("HAYT_NOFENCE", "0"), ("HAYT_METAL_SERIAL_COMPUTE", "pipeline")];
+            let r = resolve(&ResolveInput {
+                host,
+                explicit_env: off.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+                ..Default::default()
+            });
+            for (key, v) in off {
+                assert_eq!(r.get(key), v, "{key} family {gpu_family}");
+                assert_eq!(r.entries[key].source, ValueSource::ExplicitEnv);
+            }
+        }
     }
 
     /// The exposure histogram's clear and the distant lit windows' culling

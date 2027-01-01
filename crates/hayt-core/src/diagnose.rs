@@ -1564,7 +1564,8 @@ pub fn analyze_session(
             rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
             rebuilds = true;
         }
-        if resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
+        // (On by default on Apple 7-8, as HAYT_NOFENCE below.)
+        if is_opt_in("HAYT_METAL_RECT_VERTEX") && resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
             names.push("Faster 2D effects & menus");
             rollbacks.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "0".to_owned());
             rebuilds = true;
@@ -1602,7 +1603,7 @@ pub fn analyze_session(
             }
         }
         let nf = resolved.get("HAYT_NOFENCE").trim();
-        if !nf.is_empty() && nf != "0" {
+        if is_opt_in("HAYT_NOFENCE") && !nf.is_empty() && nf != "0" {
             names.push("Faster fog & lighting");
             rollbacks.insert("HAYT_NOFENCE".to_owned(), "0".to_owned());
             rebuilds = true;
