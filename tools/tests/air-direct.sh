@@ -8,6 +8,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 HAYT_AIR_DUMP_DIR="$tmp" cargo test -p hayt-shader --locked --lib emit::air::lower::tests::air_direct_dump_fixture -- --ignored --exact >/dev/null
+HAYT_AIR_DUMP_DIR="$tmp" cargo test -p hayt-shader --locked --lib emit::mac_tests::helper_lane_dump_fixture -- --ignored --exact >/dev/null
 
 cat > "$tmp/check.swift" <<'SWIFT'
 import Foundation
@@ -1697,6 +1698,44 @@ for (name, offset) in [("depth_le", Float(-0.2)), ("depth_any_le", -0.2), ("dept
 }
 precondition(depthWrong.isEmpty, "conservative depth:\n" + depthWrong.joined(separator: "\n"))
 print("air-direct: conservative depth PASS (2 bounds and unbounded, less/lequal/greater/gequal, 8 overdrawn layers)")
+
+// 8. A lane read in a quad a triangle covers only partly: one pixel drawn, which
+// shows what its helper neighbour has of the read, a scalar on the console.
+for (fixture, want) in [("helper_lane_read", Float(2)), ("helper_lane_loop", 2)] {
+    let data = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(fixture).metallib"))
+    let lib = try device.makeLibrary(data: data.withUnsafeBytes { DispatchData(bytes: $0) })
+    let d = MTLRenderPipelineDescriptor()
+    d.vertexFunction = depthVSLib.makeFunction(name: "depth_vs")
+    d.fragmentFunction = lib.makeFunction(name: "main")
+    d.colorAttachments[0].pixelFormat = .rgba32Float
+    let pso = try device.makeRenderPipelineState(descriptor: d)
+    let color = depthTexture(.rgba32Float, 8)
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = color
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: -1, green: -1, blue: -1, alpha: -1)
+    pass.colorAttachments[0].storeAction = .store
+    let cb = queue.makeCommandBuffer()!
+    let e = cb.makeRenderCommandEncoder(descriptor: pass)!
+    e.setRenderPipelineState(pso)
+    // Pixel (2, 0) alone: its neighbour across, x = 3, is a helper.
+    e.setScissorRect(MTLScissorRect(x: 2, y: 0, width: 1, height: 1))
+    for b in 0..<3 { e.setFragmentBuffer(dummyHeap, offset: 0, index: b) }
+    e.drawPrimitives(type: .triangle, vertexStart: 12, vertexCount: 6, instanceCount: 1)
+    e.endEncoding()
+    let out = device.makeBuffer(length: 16, options: .storageModeShared)!
+    let blit = cb.makeBlitCommandEncoder()!
+    blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 2, y: 0, z: 0),
+              sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: out, destinationOffset: 0,
+              destinationBytesPerRow: 16, destinationBytesPerImage: 16)
+    blit.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed, "helper lane draw failed: \(String(describing: cb.error))")
+    let seen = out.contents().load(as: Float.self)
+    precondition(seen == want, "\(fixture): the neighbour of pixel x=2 has \(seen), not \(want)")
+    print("air-direct: \(fixture) PASS")
+}
 
 // `sh tools/tests/air-direct.sh time`: GPU time of 64 layers at 2048 x 2048.
 if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "time" {

@@ -1611,7 +1611,7 @@ impl<'a> Lower<'a> {
             r
         };
         let r = if float { self.as_int(r) } else { r };
-        Ok(self.helper_reads_own_reduce(op, prefix.is_some(), x, r))
+        Ok(self.helper_reads_own_reduce(op, prefix.is_some(), x, r, on))
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -2951,6 +2951,15 @@ impl<'a> Lower<'a> {
         let inst = self.def_inst(lo)?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
         inst.write(pick(reg)?)
+    }
+
+    /// Whether this lane is in EXEC at `inst`, of the block being lowered,
+    /// which runs whatever EXEC holds; `None` where every lane that gets there
+    /// is, or where that cannot be told.
+    fn exec_here(&mut self, inst: &Inst) -> Option<V> {
+        let b = self.cur_ir;
+        let i = self.x.p.blocks[b].insts.iter().position(|y| std::ptr::eq(y, inst))?;
+        self.guard(b, i).ok().flatten()
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {

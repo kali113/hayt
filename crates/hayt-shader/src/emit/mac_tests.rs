@@ -1080,3 +1080,97 @@ fn spill_only_writelane_and_one_host_wave_tighten_wave32() {
         assert!(!l32.dxil.windows(b"flattenedThreadIdInGroup".len()).any(|w| w == b"flattenedThreadIdInGroup"));
     }
 }
+
+/// A pixel program that reads the first lane's pixel column over the quad and writes
+/// what the quad neighbour across holds of it (`v_mov_b32` with
+/// `quad_perm:[1,0,3,2]`): on the console a scalar, the same in every lane.
+fn a_lane_read_seen_across_the_quad() -> NativeProgram {
+    let w = [
+        0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+        0x7E0C_0F02, // v_cvt_u32_f32 v6, v2 (the pixel's x)
+        0xBE83_137E, // s_ff1_i32_b32 s3, exec_lo
+        0xD760_0004,
+        0x0000_0706, // v_readlane_b32 s4, v6, s3
+        0x7E0E_0204, // v_mov_b32 v7, s4
+        0x7E10_02FA,
+        0xFF00_B107, // v_mov_b32 v8, v7 quad_perm:[1,0,3,2]
+        0x7E12_0D08, // v_cvt_f32_u32 v9, v8
+        0xF800_180F,
+        0x0909_0909, // exp mrt0 v9, v9, v9, v9 done vm
+        S_ENDPGM,
+    ];
+    pixel(&w, 0, POSITION)
+}
+
+/// A loop that serves one distinct pixel column a round, whose lanes count
+/// their rounds, and the count of the quad neighbour across. Alone with its
+/// covered neighbour, a helper lane goes round while that one is in the loop
+/// and once more by itself: 2.
+fn a_loop_over_lane_reads_seen_across_the_quad() -> NativeProgram {
+    let w = [
+        0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+        0xBE85_037E, // s_mov_b32 s5, exec_lo
+        0x7E0C_0F02, // v_cvt_u32_f32 v6, v2 (the pixel's x)
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0xBE83_137E, // s_ff1_i32_b32 s3, exec_lo
+        0xD760_0004,
+        0x0000_0706, // v_readlane_b32 s4, v6, s3
+        0x4A12_1281, // v_add_nc_u32 v9, 1, v9
+        0x7D8A_0C04, // v_cmp_ne_u32 vcc_lo, s4, v6
+        0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+        0xBF89_FFF9, // s_cbranch_execnz back to s_ff1
+        0xBEFE_0305, // s_mov_b32 exec_lo, s5
+        0x7E10_02FA,
+        0xFF00_B109, // v_mov_b32 v8, v9 quad_perm:[1,0,3,2]
+        0x7E12_0D08, // v_cvt_f32_u32 v9, v8
+        0xF800_180F,
+        0x0909_0909, // exp mrt0 v9, v9, v9, v9 done vm
+        S_ENDPGM,
+    ];
+    pixel(&w, 0, POSITION)
+}
+
+/// Dumps the two programs above as Direct-AIR to
+/// `HAYT_AIR_DUMP_DIR`, for the draw over one pixel of a quad in
+/// `tools/tests/air-direct.sh`.
+#[test]
+#[ignore]
+fn helper_lane_dump_fixture() {
+    let dir = std::path::PathBuf::from(std::env::var("HAYT_AIR_DUMP_DIR").expect("HAYT_AIR_DUMP_DIR unset"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, native) in [
+        ("helper_lane_read", a_lane_read_seen_across_the_quad()),
+        ("helper_lane_loop", a_loop_over_lane_reads_seen_across_the_quad()),
+    ] {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let position = SigElement { interp: 4, ..element("SV_Position", 3, 9, Some(0), 4) };
+    let mac = Mac { air_direct: true, native_metal: true, quad_swap: true, ..Mac::default() };
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![position],
+        outputs: vec![target()],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        host_wave32: true,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac,
+        view_marks: false,
+    })
+    .unwrap();
+    let hair = super::air::extract_hair_part(&l.dxil).expect("Direct-AIR");
+    let word = |at: usize| u32::from_le_bytes(hair[at..at + 4].try_into().unwrap()) as usize;
+    std::fs::write(dir.join(format!("{name}.metallib")), &hair[16 + word(4) + word(8)..]).unwrap();
+    }
+}
