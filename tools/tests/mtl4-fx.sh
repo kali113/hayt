@@ -270,10 +270,27 @@ static int test_fg4_direct(void) {
     return 0;
 }
 
+// A fence the caller saw done is done for `release` too: the buffer is let go at once, as a title does.
+static int release_after_wait(uint32_t (**calls)(void *)) {
+    for (int i = 0; i < 300; i++) {
+        struct new_buffer_args b = { .len = 65536 };
+        if (calls[16](&b) || !b.ok) return 50;
+        u64 s[] = { 4ull | (5ull << 16), b.handle, 0, 65536, 0 }; // K_FILL
+        struct submit_args sa = { .stream = (u64)(uintptr_t)s, .words = 5 };
+        if (calls[7](&sa) || !sa.ok) return 51;
+        struct wait_args wa = { .serial = sa.serial, .timeout_ms = 5000 };
+        if (calls[8](&wa) || wa.done < sa.serial) return 52;
+        struct release_args ra = { .handle = b.handle };
+        calls[5](&ra);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        int release_test = (argc == 3 && strcmp(argv[2], "--release-test") == 0);
         int clamp_test = (argc == 3 && strcmp(argv[2], "--clamp-test") == 0);
-        if (argc != 2 && !clamp_test) return 2;
+        if (argc != 2 && !clamp_test && !release_test) return 2;
         void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 3; }
         uint32_t (**calls)(void *) = dlsym(lib, "__wine_unix_call_funcs");
@@ -287,6 +304,8 @@ int main(int argc, char **argv) {
         ia.errors = (u64)(uintptr_t)&errs;
         ia.gpu_ns = (u64)(uintptr_t)&gpu_ns;
         if (calls[0](&ia) || !ia.ok) { fprintf(stderr, "init failed: %s\n", ia.err); return 5; }
+
+        if (release_test) return release_after_wait(calls);
 
         // Buffers: upload color (64x64 RGBA16F = 32 KiB), upload depth (64x64 R32F = 16 KiB),
         // upload motion (64x64 RG16F = 16 KiB), readback dst (128x128 RGBA16F = 128 KiB * 2).
@@ -456,5 +475,13 @@ for mode in m4-inline m4-fallback m3; do
         exit 1
     fi
 done
+
+# 5. Metal 3: a resource released as soon as its work is waited for, under API validation.
+MTL_DEBUG_LAYER=1 HAYT_METAL4_CMD=0 HAYT_METAL_NO_CACHE=1 \
+    "$TMP/fx_smoke" "$TMP/out/arm64-unix/hayt_metal.dylib" --release-test > "$TMP/release.log" 2>&1 || {
+    echo "release after wait failed:" >&2
+    cat "$TMP/release.log"
+    exit 1
+}
 
 echo "mtl4-fx.sh: arm64 build, HAYT_HAVE_MTL4=0 check, live MetalFX 4 GPU test, and temporal clamp tests passed"
