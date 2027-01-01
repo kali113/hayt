@@ -31,6 +31,9 @@ const POINTERS: [usize; 2] = [0x7B9_7610, 0x861_5FE8];
 static POINTERS_AT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// For the tests that point the statics above at their own words: one at a time.
+#[cfg(test)]
+static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// In front of the function: its caller gets what it answers, and 0 where it
 /// is left out.
@@ -76,6 +79,7 @@ mod tests {
 
     #[test]
     fn the_pass_runs_only_with_its_target_and_its_effect() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         static THERE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
         static RUNS: AtomicUsize = AtomicUsize::new(0);
         const ANSWER: u64 = 0xA5A5_0004_0000_0005;
@@ -113,6 +117,7 @@ mod order_tests {
 
     #[test]
     fn a_pass_s_two_pointers_are_read_with_acquire() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let shared = Shared::new(1);
         for (n, at) in POINTERS_AT.iter().enumerate() {
             // SAFETY: committed memory of ours.
