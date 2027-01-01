@@ -604,8 +604,11 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
+                    // `fma`, `fmac`: one rounding, by the narrowing below.
+                    // shortcut: with `f16_host`, FMad in f32, which rounds
+                    // twice (`host16`, as for `v_fma_f16`).
+                    _ if self.x.mac.dxil_fast_math || self.f16_host() => self.fmad(xs[0], xs[1], xs[2]),
+                    _ => self.fma_odd_sum(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
                     f = self.unary(7, f);

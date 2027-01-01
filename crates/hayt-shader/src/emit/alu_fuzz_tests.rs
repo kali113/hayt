@@ -1364,7 +1364,7 @@ fn options(plain: bool) -> Options {
 }
 
 /// The kernel's Metal library, or why there is none.
-fn translate(case: &Case, plain: bool) -> Result<Vec<u8>, String> {
+fn translate(case: &Case, plain: bool, exact16: bool) -> Result<Vec<u8>, String> {
     let native = case.native();
     let empty = container::build(&[]);
     let c = dxbc::Container::parse(&empty).map_err(|e| e.to_string())?;
@@ -1374,7 +1374,9 @@ fn translate(case: &Case, plain: bool) -> Result<Vec<u8>, String> {
     let io = io::raise(&p, &native).map_err(|e| e.to_string())?;
     let st = st.map_err(|e| e.to_string())?;
     let input = EmitInput { c: &c, native: &native, p: &p, st: &st, io: &io, res: &res };
-    let host = emit_pruned(&input, options(plain), None).map_err(|e| e.to_string())?;
+    let mut o = options(plain);
+    o.f16_host &= !exact16;
+    let host = emit_pruned(&input, o, None).map_err(|e| e.to_string())?;
     let hair = air::extract_hair_part(&host.dxil).ok_or("the AIR lowering declined it")?;
     // "HAIR", three lengths, the entry, its JSON, the library.
     let len = |at: usize| u32::from_le_bytes(hair[at..at + 4].try_into().unwrap()) as usize;
@@ -1410,6 +1412,8 @@ struct Fuzz {
     dir: PathBuf,
     runner: PathBuf,
     plain: bool,
+    /// f16 results in integer code, not through `f16_host`.
+    exact16: bool,
 }
 
 enum Outcome {
@@ -1425,7 +1429,7 @@ impl Fuzz {
         let mut list = String::new();
         let mut inputs = BTreeMap::new();
         for (n, case) in cases.iter().enumerate() {
-            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate(case, self.plain)));
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate(case, self.plain, self.exact16)));
             match made {
                 Ok(Ok(lib)) => {
                     let (l, i, o) = (self.dir.join(format!("{n}.lib")), self.dir.join(format!("{n}.in")), self.dir.join(format!("{n}.out")));
@@ -1618,7 +1622,7 @@ fn sample(d: &Def, scalar: bool, wave64: bool) -> Inst {
 /// Whether the translator takes a program of this one instruction.
 fn taken(i: Inst) -> Result<(), String> {
     let case = Case { seed: 0, wave64: false, threads: 32, groups: 1, body: vec![Node::Inst(i)] };
-    std::panic::catch_unwind(|| translate(&case, false).map(|_| ()).map_err(|e| at_instruction(&case, e)))
+    std::panic::catch_unwind(|| translate(&case, false, false).map(|_| ()).map_err(|e| at_instruction(&case, e)))
         .unwrap_or_else(|_| Err(format!("{}: the translator panicked", case.text())))
 }
 
@@ -1725,7 +1729,7 @@ fn alu_fuzz() {
         eprintln!("no Metal runner (xcrun clang); skipped");
         return;
     };
-    let fuzz = Fuzz { dir: dir.clone(), runner, plain };
+    let fuzz = Fuzz { dir: dir.clone(), runner, plain, exact16: false };
     let t = tables();
     if long.is_some() {
         eprintln!("not translated, and left out: {}", t.refused.join(", "));
@@ -1793,13 +1797,19 @@ fn alu_fuzz() {
 
 /// Hand-written programs: each must give the console's values.
 fn hand(tag: &str, shapes: Vec<(&str, bool, u32, Vec<Node>)>) {
+    hand_as(tag, false, false, shapes);
+}
+
+/// [`hand`], translated with no clean-up passes and no fast forms if `plain`,
+/// and without `f16_host` if `exact16`.
+fn hand_as(tag: &str, plain: bool, exact16: bool, shapes: Vec<(&str, bool, u32, Vec<Node>)>) {
     let dir = std::env::temp_dir().join(format!("hayt-alu-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let Some(runner) = runner(&dir) else {
         eprintln!("no Metal runner (xcrun clang); skipped");
         return;
     };
-    let fuzz = Fuzz { dir: dir.clone(), runner, plain: false };
+    let fuzz = Fuzz { dir: dir.clone(), runner, plain, exact16 };
     let cases: Vec<Case> = shapes
         .iter()
         .map(|(_, wave64, threads, body)| Case { seed: 7, wave64: *wave64, threads: *threads, groups: 2, body: body.clone() })
@@ -1981,4 +1991,24 @@ fn an_output_modifier_turns_minus_zero_into_plus_zero() {
         shapes.push(("omod of -0", false, 32, vec![Node::Inst(rndne), Node::Inst(ldexp)]));
     }
     hand("omod-zero", shapes);
+}
+
+/// Without `f16_host`, a packed fused f16 result rounds once: sums whose f32
+/// is the midpoint of two halves and whose exact value is not.
+#[test]
+fn a_packed_f16_multiply_add_rounds_once() {
+    use Src::{Lit, S, V};
+    // 1.5 * 4108 + 2^-14 and 1.5 * (683 / 1024) + 2^-24, and their negations.
+    let mut body = Vec::new();
+    for (at, k) in [(20, 0x3E00_3E00), (21, 0x3956_6C03), (22, 0x0001_0400), (23, 0xB956_EC03), (24, 0x8001_8400)] {
+        body.push(make("s_mov_b32", at, &[Lit(k)], "b>b"));
+        // A register in some lanes, so that the host does not fold the sum.
+        body.push(make("v_mov_b32", at, &[S(at)], "b>b"));
+    }
+    for (at, b, c) in [(2, 21, 22), (3, 23, 24)] {
+        body.push(make("v_pk_fma_f16", at, &[V(20), V(b), V(c)], "hhh>b"));
+    }
+    for plain in [false, true] {
+        hand_as("fma16", plain, true, vec![("fma16", false, 32, body.clone())]);
+    }
 }
