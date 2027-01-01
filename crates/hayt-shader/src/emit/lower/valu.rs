@@ -1274,7 +1274,7 @@ impl<'a> Lower<'a> {
                     // first or nothing else answers ([`Lower::across_first`]).
                     if self.across_first() && self.across_here() {
                         let a = s(self, 0)?;
-                        let r = self.first_lane_across(a)?;
+                        let r = self.first_lane_across(a, inst)?;
                         return int(self, r);
                     }
                     self.same_half(halves::FIRST_ACROSS)?;

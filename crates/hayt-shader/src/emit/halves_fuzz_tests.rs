@@ -604,6 +604,19 @@ fn found(n: u64) -> Option<Case> {
                 reset(21, 54), reset(24, 4), reset(26, 12), reset(27, 41), reset(34, 50), reset(35, 8),
             ]
         }
+        // A first-lane read under an EXEC narrowed to lanes of the upper
+        // half: the upper half's got the lower half's first lane. (4: the
+        // same behind a skip, which halves may refuse.)
+        3 | 4 => vec![
+            Stmt::Reset { s: 34, k: 0 },
+            Stmt::Reset { s: 35, k: 60 },
+            Stmt::If {
+                c: Err(34),
+                then: vec![op(Op::ReadFirst { d: 21, a: 9 }), op(Op::FromScalar { d: 15, s: 21 })],
+                other: vec![],
+                skip: n == 4,
+            },
+        ],
         _ => return None,
     };
     let seeds = [0x1234_5678, 0x9abc_def1, 0x0fed_cba9, 0x7654_3210, 0x1357_9bdf, 0x2468_ace0, 5, 9];
@@ -1413,7 +1426,8 @@ fn writes_halves_fuzz_cases() {
     let (first, count) = (var("HAYT_FUZZ_FIRST", 0), var("HAYT_FUZZ_COUNT", 100));
     let mut list = String::new();
     let mut refused = std::collections::BTreeMap::<String, u32>::new();
-    for seed in first..first + count {
+    // The written-out programs first.
+    for seed in (FOUND..).take_while(|&n| found(n - FOUND).is_some()).chain(first..first + count) {
         let case = case(seed);
         let words = words(&case, &drop);
         let mut want = false;
