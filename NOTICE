@@ -754,6 +754,10 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
 - tools/macos/patches-wine12/wineserver-wake-up-uaf.patch (LGPL-2.1-or-later, as Wine):
   from Florida Driving Sim by RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim).
+- tools/macos/patches-wine12/coreaudio-zz-sleep.patch (LGPL-2.1-or-later, as Wine) and
+  tools/tests/wine-audio-timer.sh: after Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim),
+  written anew.
 
 No game files
 -------------

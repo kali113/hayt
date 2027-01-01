@@ -1,0 +1,106 @@
+winecoreaudio: the event timer after the Mac slept.
+
+The timer's clock counts the time asleep. Afterwards it made up for the whole
+sleep half a period at a time, ticking twice as fast for as long as the Mac
+had slept (the lateness also overflowed an int), and while the device was not
+yet asking for sound again every tick woke the client to a full buffer.
+
+A jump of more than four periods now starts the schedule anew, and a stream
+whose buffer is full and whose device has not asked for sound for 20 ticks is
+not signaled. After Florida Driving Sim's coreaudio-zzzz-sleep-and-progress.patch
+by RobinWithoutBatman
+(https://codeberg.org/RobinWithoutBatman/florida-driving-sim); written anew.
+Like Wine, under the LGPL 2.1 or later.
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 1ac33b6..93645e5 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -117,6 +117,8 @@ struct coreaudio_stream
+     UINT64 report_at_frames;
+     /* Ticks in a row that found more than the cushion wants, and ticks left out for it (see unix_timer_loop). */
+     UINT32 high_ticks, skipped_ticks, reported_skips;
++    /* Calls of the device's callback, and what the timer saw of them (see device_stalled). */
++    UINT32 render_calls, seen_render_calls, stalled_ticks;
+ };
+ 
+ /* An event-driven client that writes one period at each event (Wine's spatial audio streams do) never has
+@@ -498,6 +500,7 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+     UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, chunk_frames, lcl_offs_bytes;
+ 
+     os_unfair_lock_lock(&stream->lock);
++    stream->render_calls++;
+ 
+     if(stream->playing && stream->cushion_hold){
+         /* Enough for this callback and the cushion, or as much as ever fits, or waited long enough. */
+@@ -1934,12 +1937,48 @@ static BOOL level_too_high(struct coreaudio_stream *stream)
+     return skip;
+ }
+ 
++/* Whether the buffer has no room for a period and the device has not asked for sound for 20 ticks, as while the
++ * Mac sleeps: waking the client then is only for it to find the buffer full, over and over. */
++static BOOL device_stalled(struct coreaudio_stream *stream)
++{
++    BOOL stalled = FALSE;
++
++    os_unfair_lock_lock(&stream->lock);
++    if(stream->flow == eRender && stream->playing && stream->render_calls == stream->seen_render_calls &&
++       stream->held_frames + stream->period_frames > stream->bufsize_frames){
++        if(stream->stalled_ticks < 20) stream->stalled_ticks++;
++        else stalled = TRUE;
++    }else
++        stream->stalled_ticks = 0;
++    stream->seen_render_calls = stream->render_calls;
++    os_unfair_lock_unlock(&stream->lock);
++    return stalled;
++}
++
++/* The wait before the next tick, `now` and `next` in 100 ns. Small lateness is made up half a period at a time.
++ * A jump of the clock (the Mac slept) is not: made up for, it ran the timer twice as fast for as long as the sleep
++ * had lasted, and past 214 s it did not fit the 32 bits it was kept in. */
++static LONGLONG timer_delay(LONGLONG now, LONGLONG period, LONGLONG *next)
++{
++    LONGLONG late = *next - now;
++
++    if(late < -4 * period || late > 4 * period){
++        *next = now + period;
++        return -period;
++    }
++    if(late > period / 2)
++        late = period / 2;
++    else if(late < -period / 2)
++        late = -period / 2;
++    *next += period;
++    return -(period + late);
++}
++
+ static void unix_timer_loop(void *args)
+ {
+     struct coreaudio_stream *stream = args;
+     LARGE_INTEGER delay, next, last;
+     BOOL level = not_off("HAYT_AUDIO_LEVEL");
+-    int adjust;
+ 
+     /* Only event-driven streams have an event for this timer to signal. */
+     if (!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
+@@ -1952,18 +1991,11 @@ static void unix_timer_loop(void *args)
+     next.QuadPart = last.QuadPart + stream->period;
+ 
+     while(!stream->please_quit){
+-        if(!level || !level_too_high(stream)) NtSetEvent(stream->event, NULL);
++        if(!device_stalled(stream) && (!level || !level_too_high(stream))) NtSetEvent(stream->event, NULL);
+         NtDelayExecution(FALSE, &delay);
+         NtQueryPerformanceCounter(&last, NULL);
+ 
+-        adjust = next.QuadPart - last.QuadPart;
+-        if(adjust > stream->period / 2)
+-            adjust = stream->period / 2;
+-        else if(adjust < -stream->period / 2)
+-            adjust = -stream->period / 2;
+-
+-        delay.QuadPart = -(stream->period + adjust);
+-        next.QuadPart += stream->period;
++        delay.QuadPart = timer_delay(last.QuadPart, stream->period, &next.QuadPart);
+     }
+ }
+ 
