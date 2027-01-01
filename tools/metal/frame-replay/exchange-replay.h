@@ -43,7 +43,7 @@ static BOOL exchangeRun(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor *
             [encoder useResource:indices usage:MTLResourceUsageRead];
             [encoder useResource:blank usage:MTLResourceUsageRead];
             [encoder useResource:target usage:MTLResourceUsageWrite];
-            if (bounded) check(maskEncode(commands,encoder,state,1,NO)!=nil,@"Mask dispatch failed");
+            if (bounded) check(maskEncode(commands,encoder,state,heap,1,NO)!=nil,@"Mask dispatch failed");
             else [encoder dispatchThreadgroups:MTLSizeMake(104,58,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
             [encoder endEncoding];
         };

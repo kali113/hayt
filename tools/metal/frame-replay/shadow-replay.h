@@ -102,8 +102,20 @@ static BOOL shadowRun(NSDictionary *sample,NSString *axis,int count,NSString *ou
             [encoder useResource:input usage:MTLResourceUsageRead];
             [encoder useResource:state[@"target"] usage:MTLResourceUsageWrite];
             id<MTLBuffer> route=nil;
-            if ([mode isEqual:@"paired"]) route=shadowEncode(commands,encoder,original,state[@"heap"],vertical);
-            if (!route) [encoder dispatchThreadgroups:MTLSizeMake(32,32,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+            if ([mode isEqual:@"paired"]) route=shadowEncodeRoute(commands,encoder,state[@"heap"],vertical);
+            if (route) {
+                // As the bridge does: a new encoder, so that the indirect dispatch sees the route.
+                [encoder endEncoding];
+                encoder=[commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [encoder setComputePipelineState:original];
+                [encoder setBuffer:state[@"heap"] offset:0 atIndex:0];
+                [encoder setBuffer:table offset:0 atIndex:1];
+                [encoder setBytes:root length:sizeof root atIndex:2];
+                [encoder useResource:params usage:MTLResourceUsageRead];
+                [encoder useResource:input usage:MTLResourceUsageRead];
+                [encoder useResource:state[@"target"] usage:MTLResourceUsageWrite];
+                [encoder dispatchThreadgroupsWithIndirectBuffer:route indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+            } else [encoder dispatchThreadgroups:MTLSizeMake(32,32,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
             [encoder endEncoding];
             finish(commands);
             if (sampleIndex>=0) {

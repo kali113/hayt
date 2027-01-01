@@ -139,7 +139,7 @@ static BOOL maskRun(NSDictionary *sample,NSString *variant,int count,NSString *o
             [encoder useResource:blank usage:MTLResourceUsageRead];
             id<MTLBuffer> route=nil;
             if (candidate==1) {
-                route=maskEncode(commands,encoder,original,hair,NO);
+                route=maskEncode(commands,encoder,original,heap,hair,NO);
                 check(route!=nil,@"Cannot allocate indirect arguments");
             } else if (candidate==2 && maskDispatch(commands,encoder,original,heap,args)) {
                 if (iteration>=0) probes++;
