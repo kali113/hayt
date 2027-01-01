@@ -731,6 +731,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   shadow map, adapted from EngineHook by SavageCore
   (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), changed for
   Hayt: with more small lamps than maps the title's own place stays.
+- crates/hayt-game/src/title_guards/view_corners.rs: the corners of the view in
+  double precision, adapted from EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), which
+  names Mandy for the finding; changed for Hayt.
 
 No game files
 -------------
