@@ -99,6 +99,10 @@ enum Op {
     Typed { writable: bool, count: u32, d16: bool, index: At },
     /// `buffer_store_format_(d16_)xyzw`, an element per lane.
     TypedStore { d16: bool, values: [u32; 4] },
+    /// A load through a descriptor taken from the resource heap itself: the
+    /// raw input by byte, or the structured one by element, whose stride the
+    /// shader then reads from the host's table.
+    HeapLoad { count: u32, structured: bool, index: At, imm: u32 },
 }
 
 /// Bytes of the writable buffer each writing instruction has to itself.
@@ -466,6 +470,16 @@ fn reference(c: &Case, m: &Memory) -> (Vec<Want>, Vec<Want>, Vec<u8>) {
                     let back = if !glc { Want::Is(v) } else if shared { Want::Any } else { Want::Is(old) };
                     put(0, back);
                 }
+                Op::HeapLoad { count, structured, index, imm } => {
+                    let (data, view, from) = if structured {
+                        (&m.structured, c.stride * c.records, index.of(lane) * c.stride + imm)
+                    } else {
+                        (&m.raw, c.raw, index.of(lane) * 4 + imm)
+                    };
+                    for (k, w) in dwords(data, view, u64::from(from), count, c.bounds).into_iter().enumerate() {
+                        put(k as u32, w);
+                    }
+                }
                 Op::Typed { writable: uav, count, d16, index } => {
                     let f = c.views[usize::from(uav)];
                     let size = TYPED[f].1;
@@ -685,6 +699,23 @@ fn assemble(c: &Case, initial: &Memory) -> Vec<u32> {
                 a.mubuf(op, 4, 8, TYPED_DESC[usize::from(writable)], 128, 0, false, true, false);
                 store_out(&mut a, if d16 { count.div_ceil(2) } else { count });
             }
+            Op::HeapLoad { count, structured, index, imm } => {
+                // s40 = the heap's address (the user data past the tables).
+                a.0.push(0xBE80_0300 | 40 << 16 | RESOURCES as u32);
+                a.0.push(0xBE80_0380 | 41 << 16);
+                // Slot k is heap entry k + 1: 32 bytes a descriptor.
+                a.s_load(2, 64, 40, (u32::from(structured) + 2) * 32);
+                a.0.push(0xBF8C_C07F);
+                a.lane(8, index);
+                let op = [0x0C, 0x0D, 0x0F, 0x0E][count as usize - 1];
+                if structured {
+                    a.mubuf(op, 4, 8, 64, 128, imm, false, true, false);
+                } else {
+                    a.vop2(0x1A, 8, 128 + 2, 0, 8); // v_lshlrev_b32 v8, 2, v8
+                    a.mubuf(op, 4, 8, 64, 128, imm, true, false, false);
+                }
+                store_out(&mut a, count);
+            }
             Op::TypedStore { d16, .. } => {
                 a.lane_plus(8, 1, i as u32 * ELEMENTS);
                 // The data, each lane's own, from the input the case holds for
@@ -730,7 +761,17 @@ fn generate(seed: u64) -> Case {
 
 fn random_op(r: &mut Rng, c: &Case) -> Op {
     let count = 1 + r.below(4);
-    match r.below(10) {
+    match r.below(11) {
+        10 => {
+            let structured = r.below(2) == 0;
+            if structured {
+                let count = count.min(c.stride / 4);
+                let imm = 4 * r.below((c.stride - 4 * count) / 4 + 1);
+                Op::HeapLoad { count, structured, index: At { mul: r.below(7), mask: 63 }, imm }
+            } else {
+                Op::HeapLoad { count, structured, index: At { mul: r.below(7), mask: 127 }, imm: 4 * r.below(60) }
+            }
+        }
         8 => {
             let writable = r.below(2) == 0;
             let index = At { mul: r.below(9), mask: 255 };
@@ -834,9 +875,9 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 32,
-        layout: (0..RESOURCES as u8)
+        layout: (0..=RESOURCES as u8)
             .map(|slot| RootParam {
-                root: RootType::Table,
+                root: if usize::from(slot) == RESOURCES { RootType::ResourceHeap } else { RootType::Table },
                 table_offset_dwords: 0,
                 sgprs: 1,
                 base_register: 0,
@@ -854,7 +895,7 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
             range(ResourceType::Uav, 6, 0),
             range(ResourceType::Srv, 7, 0),
         ],
-        io: StageIo::Cs(ComputeIo { rsrc2: (RESOURCES as u32) << 1, threads: [LANES, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: (RESOURCES as u32 + 1) << 1, threads: [LANES, 1, 1] }),
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| format!("ir: {e}"))?;
@@ -892,7 +933,7 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
     // Slot k's descriptor is heap entry k + 1.
     let mut top = [0u32; 16];
     for u in &lowered.user_data {
-        top[u.index as usize] = (u32::from(u.slot) + 1) * 32;
+        top[u.index as usize] = if usize::from(u.slot) == RESOURCES { 0 } else { (u32::from(u.slot) + 1) * 32 };
     }
     let out = vec![POISON; (LANES * LANE_OUT / 4) as usize];
     let out: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -925,8 +966,13 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
     ];
     let mut file = Vec::new();
     // The view-stride table's address goes after the user data, in 8s.
-    let strides_at = if strides { (RESOURCES.next_multiple_of(4) * 4) as u32 } else { 0 };
+    // (The heap's own base is no user data: the translation takes it as 0.)
+    let dwords = lowered.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+    let strides_at = if strides { dwords.next_multiple_of(4) * 4 } else { 0 };
     let mut table = [0u32; 16];
+    // (A slot with a buffer view holds its stride; the raw one any but 0.)
+    table[2] = 4;
+    table[3] = c.stride;
     for (slot, f) in [(5, c.views[0]), (6, c.views[1])] {
         let (_, size, _, _, kind) = TYPED[f];
         table[slot + 1] = size
