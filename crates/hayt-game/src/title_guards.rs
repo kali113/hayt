@@ -45,6 +45,7 @@
 //! - Colliders: tables made anew before they name freed memory\n//!   ([`collider_tables`]).
 //! - Lamps: no two draw their shadows into one map ([`lamp_maps`]).
 //! - View corners: worked out in double precision ([`view_corners`]).
+//! - Paths: a link's region number is tested on both ways ([`path_regions`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -66,6 +67,7 @@ mod loading;
 mod menus;
 mod model_check;
 mod objects;
+mod path_regions;
 mod races;
 mod record_sets;
 mod records;
@@ -287,7 +289,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 34] = [
+    let guards: [(&str, Place); 35] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -322,6 +324,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("collider tables", collider_tables::place),
         ("lamp maps", lamp_maps::place),
         ("view corners", view_corners::place),
+        ("path regions", path_regions::place),
     ];
     let count = guards.len();
     let mut placed = 0;

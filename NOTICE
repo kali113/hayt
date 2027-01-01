@@ -740,6 +740,11 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   the list is read, adapted from Mandy
   (https://git.getmandy.ch/Mandy/Mandy, commit 6757580b1, GPL-3.0-or-later),
   changed for Hayt.
+- crates/hayt-game/src/title_guards/path_regions.rs: the untested region of a
+  path link, adapted from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt.
 
 No game files
 -------------
