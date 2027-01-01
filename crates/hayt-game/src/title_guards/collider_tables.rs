@@ -287,7 +287,8 @@ mod tests {
         assert_eq!(*ASKED.lock().unwrap(), [[0x68, 0x88, 0x98, 0xA8, 0xC8, 0]]);
         let child = Owner([0; 0x210]);
         owner.0[0xE8..0xF0].copy_from_slice(&(child.0.as_ptr() as u64).to_le_bytes());
-        owner.0[0x204] = MARK;
+        // SAFETY: inside the owner.
+        unsafe { at.add(0x204).write(MARK) };
         call(read, at, 0, 0);
         assert_eq!(ASKED.lock().unwrap()[1][5], child.0.as_ptr() as usize + 0xC8);
     }
