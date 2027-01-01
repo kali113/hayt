@@ -84,7 +84,9 @@ if [ "$mode" = side ]; then
     xcrun -f metal > /dev/null 2>&1 || echo "No Metal Toolchain (those tests will fail). Get it with: xcodebuild -downloadComponent MetalToolchain"
     # The branch's own setup, up to its test list, keeping what it builds for the tests.
     {
-        sed -e "/^trap 'rm -rf/d" -e '/^for test_script in/,$d' tools/tests/run-host.sh
+        # The resolver test means a Mac with a current Mast: naming the installed one leaves its age out of it.
+        sed -e "/^trap 'rm -rf/d" -e '/^for test_script in/,$d' \
+            -e 's|^sh tools/tests/config-resolver\.sh$|HAYT_MAST_DIR=/Applications/Mast.app &|' tools/tests/run-host.sh
         # Only what that setup exports, not your whole environment.
         for v in $(sed -n 's/^ *export \([A-Z_][A-Z0-9_]*\)=.*/\1/p' tools/tests/run-host.sh) TMP; do
             printf 'printf "export %s=%%s\\n" "$(printf "%%q" "${%s-}" 2>/dev/null || echo "${%s-}")" >> "$BATCH_ENV"\n' "$v" "$v" "$v"

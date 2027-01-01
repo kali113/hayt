@@ -333,6 +333,7 @@ impl Build<'_> {
             .with_context(|| format!("creating {}", self.cache_dir.display()))?;
         prune(self.cache_dir, SystemTime::now());
         let base = self.base_hash()?;
+        let pch = self.precompile();
 
         // Largest first, so the last jobs to finish are short ones.
         let mut order: Vec<(u64, usize)> = sources
@@ -376,7 +377,7 @@ impl Build<'_> {
                         drop(q);
                         let mut usage = None;
                         let from = Instant::now();
-                        let object = self.object(&base, &sources[i]);
+                        let object = self.object(&base, pch.as_deref(), &sources[i]);
                         lock(&queue).busy += from.elapsed();
                         match object {
                             Ok((obj, used)) => {
@@ -480,6 +481,32 @@ impl Build<'_> {
         })
     }
 
+    /// Parses `rt.h` once for all the translated files that start by including it: they are thousands, and parsing
+    /// it (and the system headers it includes) is a good part of compiling a small one. The objects are the same as
+    /// without; if this fails, the files are compiled without.
+    fn precompile(&self) -> Option<PathBuf> {
+        let header = self.include_dir.join("rt.h");
+        // Only a header with a guard can be included again by a file that already has it precompiled.
+        if !std::fs::read_to_string(&header).is_ok_and(|t| t.contains("#define HAYT_RT_H")) {
+            return None;
+        }
+        let pch = self.include_dir.join("rt.h.pch");
+        let ok = Command::new(self.clang)
+            .args(self.cflags)
+            .arg("-I")
+            .arg(self.include_dir)
+            .args(["-x", "c-header"])
+            .arg(&header)
+            .arg("-o")
+            .arg(&pch)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("hayt-native: rt.h could not be precompiled; compiling without");
+        }
+        ok.then_some(pch)
+    }
+
     /// Hash of the compiler, the flags and the headers.
     fn base_hash(&self) -> Result<blake3::Hasher> {
         let version = Command::new(self.clang)
@@ -510,12 +537,15 @@ impl Build<'_> {
     }
 
     /// The object for `source`, and what compiling it took (nothing if it was kept).
-    fn object(&self, base: &blake3::Hasher, source: &Path) -> Result<(PathBuf, Option<Usage>)> {
+    fn object(
+        &self,
+        base: &blake3::Hasher,
+        pch: Option<&Path>,
+        source: &Path,
+    ) -> Result<(PathBuf, Option<Usage>)> {
         let mut h = base.clone();
-        add(
-            &mut h,
-            &std::fs::read(source).with_context(|| format!("reading {}", source.display()))?,
-        );
+        let text = std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+        add(&mut h, &text);
         let key = h.finalize().to_hex();
         let obj = self.cache_dir.join(format!("{key}.o"));
         if let Ok(f) = std::fs::File::options().append(true).open(&obj) {
@@ -531,8 +561,12 @@ impl Build<'_> {
             SERIAL.fetch_add(1, Relaxed)
         ));
         let mut cmd = Command::new(self.clang);
-        cmd.args(self.cflags)
-            .arg("-I")
+        cmd.args(self.cflags);
+        // Not for a file that defines something else before the header, as it may change what the header says.
+        if let Some(pch) = pch.filter(|_| starts_with_the_runtime_header(&text)) {
+            cmd.arg("-include-pch").arg(pch);
+        }
+        cmd.arg("-I")
             .arg(self.include_dir)
             .arg("-c")
             .arg(source)
@@ -547,6 +581,42 @@ impl Build<'_> {
         std::fs::rename(&tmp, &obj).with_context(|| format!("saving {}", obj.display()))?;
         Ok((obj, Some(usage)))
     }
+}
+
+/// What a finished translation was made from and left in its output folder: a hash of `inputs`, then the name,
+/// size and time of every file with one of the `extensions`. While it reads the same, there is nothing to do.
+pub fn stamp(inputs: &[&[u8]], dir: &Path, extensions: &[&str]) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for input in inputs {
+        add(&mut h, input);
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| extensions.iter().any(|x| e == *x)) {
+            let meta = entry.metadata()?;
+            let at = meta
+                .modified()?
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default();
+            files.push(format!(
+                "{} {} {}\n",
+                entry.file_name().to_string_lossy(),
+                meta.len(),
+                at.as_nanos()
+            ));
+        }
+    }
+    files.sort();
+    Ok(format!("{}\n{}", h.finalize().to_hex(), files.concat()))
+}
+
+/// Whether `text` is a translated file as the lifter starts one: the image base, then `rt.h`.
+fn starts_with_the_runtime_header(text: &[u8]) -> bool {
+    let mut lines = text.split(|&b| b == b'\n');
+    lines.next().is_some_and(|l| l.starts_with(b"#define IMAGE_BASE "))
+        && lines.next() == Some(b"#include \"rt.h\"")
 }
 
 /// One quoted path per line, as clang reads an `@file` argument.
@@ -704,6 +774,62 @@ mod tests {
         std::fs::write(src.join("b.c"), "int b(void) { return }\n").unwrap();
         let e = format!("{:#}", build.dylib(&sources, &out).err().unwrap());
         assert!(e.contains("a.c") && e.contains("b.c"), "{e}");
+    }
+
+    #[test]
+    fn a_precompiled_header_gives_the_same_object() {
+        let Some(clang) = clang() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("rt.h"), hayt_recomp::lift::RT_HEADER).unwrap();
+        let unit = src.join("tu.c");
+        std::fs::write(
+            &unit,
+            "#define IMAGE_BASE 0x140000000ull\n#include \"rt.h\"\nu64 f(u8 *p) { return sld64(p) + H(0x140001000ull)[0]; }\n",
+        )
+        .unwrap();
+        let mut cflags = hayt_recomp::native_cflags();
+        cflags.retain(|f| *f != "-arch" && *f != "arm64");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let build = Build {
+            clang: &clang,
+            cflags: &cflags,
+            ldflags: &["-shared"],
+            include_dir: &src,
+            cache_dir: &cache,
+            jobs: 1,
+        };
+        let base = build.base_hash().unwrap();
+        let object = |pch: Option<&Path>| {
+            let obj = build.object(&base, pch, &unit).unwrap().0;
+            let bytes = std::fs::read(&obj).unwrap();
+            std::fs::remove_file(obj).unwrap();
+            bytes
+        };
+        let pch = build.precompile().expect("rt.h precompiles");
+        assert_eq!(object(None), object(Some(&pch)));
+    }
+
+    #[test]
+    fn a_stamp_changes_with_the_inputs_and_the_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.c"), "int a;").unwrap();
+        std::fs::write(dir.path().join("guest.dylib"), "x").unwrap();
+        let of = |inputs: &[&[u8]]| stamp(inputs, dir.path(), &["c", "dylib"]).unwrap();
+        let first = of(&[b"title", b"translator"]);
+        assert_eq!(first, of(&[b"title", b"translator"]));
+        assert_ne!(first, of(&[b"title", b"another translator"]));
+        // Not a file that the translation leaves, so not part of it.
+        std::fs::write(dir.path().join("rt.h.pch"), "y").unwrap();
+        assert_eq!(first, of(&[b"title", b"translator"]));
+        std::fs::write(dir.path().join("a.c"), "int b = 1;").unwrap();
+        assert_ne!(first, of(&[b"title", b"translator"]));
+        std::fs::remove_file(dir.path().join("guest.dylib")).unwrap();
+        assert!(!of(&[b"title", b"translator"]).contains("guest.dylib"));
     }
 
     /// Slow, so it is run by hand or in CI: `cargo test -p hayt-native -- --ignored`.

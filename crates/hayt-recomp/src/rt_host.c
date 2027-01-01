@@ -2,6 +2,7 @@
  * Prototype host and the real one share this file; the pluggable parts are rt_set_fallback (unresolved
  * targets) and the imports the host binds. */
 #include "rt.h"
+#undef rt_has_afp /* the variable itself is defined and set here */
 #include <pthread.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -100,6 +101,9 @@ static void rt_afp_detect(void) {
     rt_fpcr_set(orig);
   }
   rt_has_afp = has;
+#ifdef RT_HOST_AFP
+  if (!has) rt_trap("this code was compiled for a chip with FEAT_AFP, which this one does not have");
+#endif
 }
 #else
 static inline u64 rt_afp_enter(void) { return 0; }

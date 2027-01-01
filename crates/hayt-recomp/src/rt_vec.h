@@ -842,3 +842,4 @@ typedef X128 RtV;
 static inline RtV rtv_from(X128 x) { return x; }
 static inline X128 rtv_to(RtV v) { return v; }
 #endif
+#endif /* HAYT_RT_H */

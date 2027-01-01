@@ -1,6 +1,8 @@
 /* hayt-recomp runtime: the contract between lifted code and the host.
  * Guest pointers are host pointers. The image is mapped at `IMG` (host) with
  * relocations already applied, so guest address == IMG + rva. */
+#ifndef HAYT_RT_H /* closed at the end of rt_vec.h, which is appended to this file */
+#define HAYT_RT_H
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -49,6 +51,11 @@ extern int rt_has_afp;
 /* The guest's MXCSR, per thread: `ldmxcsr` puts its FTZ, DAZ and rounding control into FPCR (rt_host.c). */
 void rt_ldmxcsr(u32 v);
 u32 rt_stmxcsr(void);
+/* Set by hayt-native on a Mac that has FEAT_AFP: translated code then keeps only the paths it would take there at run
+ * time, and clang does not compile the others. rt_host.c still asks the chip, and stops if they disagree. */
+#ifdef RT_HOST_AFP
+#define rt_has_afp 1
+#endif
 
 /* Maps the table over an image already placed at `img` (size bytes): builds the lookup hash. */
 void rt_init(u8 *img, u64 size);

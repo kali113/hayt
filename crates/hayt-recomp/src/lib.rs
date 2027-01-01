@@ -12,6 +12,68 @@ pub const RT_HOST_C: &str = include_str!("rt_host.c");
 pub const RT_UNIT_C: &str = include_str!("rt_unit.c");
 pub const HARNESS_H: &str = include_str!("harness.h");
 
+/// [`NATIVE_CFLAGS`], and what depends on the chip: translated code is compiled on the Mac that runs it.
+pub fn native_cflags() -> Vec<&'static str> {
+    let mut flags = NATIVE_CFLAGS.to_vec();
+    if host_has_afp() {
+        flags.push("-DRT_HOST_AFP");
+    }
+    flags
+}
+
+/// Whether the chip has FEAT_AFP (the Apple M3 and later do, and FPCR.AH then gives x86's NaN and min/max rules).
+fn host_has_afp() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                old_len: *mut usize,
+                new: *mut std::ffi::c_void,
+                new_len: usize,
+            ) -> i32;
+        }
+        let mut value = 0i32;
+        let mut len = size_of::<i32>();
+        // SAFETY: the name is NUL-terminated, and `value` and `len` are live locals of the sizes given.
+        let status = unsafe {
+            sysctlbyname(
+                c"hw.optional.arm.FEAT_AFP".as_ptr(),
+                (&raw mut value).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        status == 0 && value == 1
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    false
+}
+
+/// What `hayt-native` hands clang for every translated file and the runtime beside it (without `-c`, `-o` and `-I`).
+/// Here rather than in the host so that the tests compile with exactly these.
+pub const NATIVE_CFLAGS: &[&str] = &[
+    "-arch",
+    "arm64",
+    "-O2",
+    // x86 code multiplies and adds in two steps, and the translator's tests compile
+    // without fusing them; the game has to match both.
+    "-ffp-contract=off",
+    // x86 keeps stores in order and loads in order; ARM does not unless the accesses say so (rt.h,
+    // "Memory ordering"). Without this, lock-free code in the title reads stale data.
+    "-DRT_TSO",
+    // The NEON fast paths of rt_vec.h, bit for bit the same as the scalar helpers (tests/neon_helpers.rs).
+    "-DRT_NEON_HELPERS",
+    "-fPIC",
+    "-Wno-unused-label",
+    "-Wno-unused-variable",
+    "-Wno-unused-but-set-variable",
+    "-Wno-parentheses-equality",
+    "-Wno-incompatible-pointer-types",
+];
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};

@@ -4,6 +4,7 @@
 # of the branches that have not run on a real chip. Tests that measure speed, and any that failed, run one at a time after.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
+# For the missed-code test: brew install llvm lld mingw-w64 (without them it says NOT RUN).
 #   sh tools/macos/mac-batch.sh quick      only what the last run left to check again, without the game
 set -u
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -116,7 +117,7 @@ ab/new-hm-picture:$t/picture-viewport.sh"
 # Then the Rust tests of every branch not inside those four (ab/everything first, to compare against), and the whole host
 # tests of ab/x3-combined. "crates" stands for the Rust tests, "all" for the whole host tests.
 lane1="$lane1
-$(printf 'ab/%s:crates\n' everything anti-lag arm-fast-paths bcpack-neon big-fades big-made-frames big-probe-loop far-shadow-cull)
+$(printf 'ab/%s:crates\n' everything everything-risky anti-lag arm-fast-paths bcpack-neon big-fades big-made-frames big-probe-loop far-shadow-cull)
 ab/anti-lag:tools/macos/tests/anti-lag.sh,$t/fg-drawable.sh
 ab/big-made-frames:$t/fg-sun.sh,$t/fg-settle.sh"
 lane2="$lane2
@@ -149,13 +150,28 @@ pr/first-lane:all
 pr/first-lane:crates
 pr/read-retry:all
 pr/read-retry:crates"
+# What ab/everything-risky does not hold: the M1/M2 made frames a person still has to judge, the translator for the
+# native route and the drawables fetched ahead. The rest of the night of Dec 31 is inside it, tested whole above.
+lane1="$lane1
+ab/nv-frames:all
+ab/nv-frames:crates"
+lane2="$lane2
+ab/xn-native:translator"
+# Left out of ab/everything-risky: its timing check was uneven on GitHub's virtual Mac, so a real chip has to say.
+lane3="$lane3
+ab/drawable:tools/tests/drawable-ahead.sh,tools/tests/fg-presenter.sh
+ab/drawable:crates"
 if [ -n "$quick" ]; then
-    # The Rust tests that shared a temporary folder, and the texture check its old setup kept from running.
-    branches=
-    lane1=$(printf 'ab/%s:crates\n' idle-thread-rest more-mem-picture big-made-frames)
-    lane2=$(printf 'ab/%s:crates\n' more-zver-picture new-hm-shade big-probe-loop)
-    lane3="$(printf 'ab/%s:crates\n' no-pixel-format-view far-shadow-cull)
-ab/tex-plain:bare:$t/placed-atomic.sh"
+    # What the run of Jan 1 left: the branches an older Mast stopped in their setup, the translator, and the Rust tests
+    # of ab/everything-risky.
+    branches="ab/everything ab/everything-risky"
+    lane1="ab/everything-risky:crates
+pr/dpad-stick:all
+pr/drain-clamp:all"
+    lane2="pr/first-lane:all
+pr/read-retry:all"
+    lane3="ab/nv-frames:all
+ab/xn-native:translator"
 fi
 own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//' | sort -u)
 # Toolchain and downloads first, one at a time, so that no build waits for another's.
@@ -224,6 +240,24 @@ lane() {
         borrow "$branch" "$n"
         id=$(echo "${branch#ab/}" | tr / -)
         case $list in
+        translator)
+            # Made-up code only: each piece of x86-64 against its translation, and title code the lifter missed.
+            part "$id" "translator tests of $branch" sh -c '
+                cd "$1" || exit 1
+                PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+                rc=0
+                cargo test -q --no-fail-fast -p hayt-recomp || rc=1
+                # The host in release, as it is run: without optimisation its tests do not link on a Mac.
+                CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+                    cargo test -q --release --no-fail-fast -p hayt-native || rc=1
+                if [ -x /opt/homebrew/opt/llvm/bin/llvm-dlltool ] && [ -x /opt/homebrew/opt/lld/bin/ld.lld ] &&
+                    [ -d /opt/homebrew/opt/mingw-w64 ]; then
+                    cargo test -q -p hayt-rt --test missed || rc=1
+                else
+                    echo "error: NOT RUN, the missed-code test needs: brew install llvm lld mingw-w64"
+                    rc=1
+                fi
+                exit $rc' sh "$tree" < /dev/null ;;
         bare:*)
             # The check alone: it needs nothing from the branch's setup.
             part "$id" "own check of $branch" sh "$tree/${list#bare:}" < /dev/null ;;
@@ -268,7 +302,6 @@ else
     say "=== game part skipped: $skipped"
 fi
 
-if [ -z "$quick" ]; then
 # From here on, one thing at a time: the Mac is meant to be quiet.
 echo ">>> now the speed tests and any that failed, one at a time (low CPU is expected)"
 for branch in $branches; do
@@ -278,7 +311,7 @@ done
 
 kill "$sampler" 2>/dev/null
 printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch list; do
-    [ "$list" != crates ] || continue
+    case $list in crates | translator | bare:*) continue ;; esac
     [ "$list" != all ] || list=
     if [ -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/failed.txt" ] ||
         [ ! -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/env.sh" ]; then
@@ -291,8 +324,9 @@ printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch li
         give_back
     fi
 done
-part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
-    sh "$HOME/hayt-mac-batch/scout/wt/everything/tools/macos/intersect-check.sh"
+if [ -z "$quick" ]; then
+    part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
+        sh "$HOME/hayt-mac-batch/scout/wt/everything/tools/macos/intersect-check.sh"
 fi
 
 say ""
