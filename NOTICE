@@ -804,6 +804,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   SavageCore (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later),
   changed for Hayt: tiny signatures in place of its hashed rows; the program's
   layout and the loading call are as it found them.
+- crates/hayt-game/src/script_fixes/missions.rs: the places and values of the
+  mends for broken missions and lost lines are as EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later) has them,
+  cut to one instruction each; changed for Hayt.
 - apps/hayt/src/hooks.rs: the second list that goes with the instance list,
   the visibility jobs' batches, is bounded too and places are counted before
   the list is read, adapted from Mandy
