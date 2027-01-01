@@ -12,6 +12,7 @@ trap 'unlink "$bin"' EXIT
 #include <assert.h>
 #include <math.h>
 static id<MTLDevice> device;
+#include "bridge/metal/env-switch.h"
 HEAD
     sed -n '
         /^struct fg_snap_args /p

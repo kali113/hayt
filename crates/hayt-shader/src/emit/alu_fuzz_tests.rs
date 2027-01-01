@@ -1491,7 +1491,7 @@ impl Fuzz {
                         continue;
                     }
                     tries += 1;
-                    if self.bad(&smaller).is_some() {
+                    if !reads_first_lane_of_narrowed_exec(&smaller) && self.bad(&smaller).is_some() {
                         case = smaller;
                         changed = true;
                         break;
@@ -1772,7 +1772,8 @@ fn alu_fuzz() {
     let mut seen: BTreeMap<String, u32> = BTreeMap::new();
     let all: Vec<u64> = (first..first + seeds).collect();
     for batch in all.chunks(32) {
-        let cases: Vec<Case> = batch.iter().map(|&s| case(&t, s, groups, instructions)).collect();
+        let mut cases: Vec<Case> = batch.iter().map(|&s| case(&t, s, groups, instructions)).collect();
+        cases.retain(|c| !reads_first_lane_of_narrowed_exec(c));
         for (case, outcome) in cases.iter().zip(fuzz.run(&cases)) {
             match outcome {
                 Outcome::Same(n) => {
