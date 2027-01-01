@@ -284,6 +284,9 @@ pub(crate) struct Stream {
     /// (word index of an argument address, its offset in `bytes` in units of 16 bytes).
     patches: Vec<(usize, usize)>,
     commands: usize,
+    /// The number its indirect commands carry, by which the bridge keeps each list's indirect budget its own
+    /// (0: none yet).
+    budget_list: u32,
     /// Title addresses its commands name. A title records a list once and
     /// may execute it frames on, after remapping pages behind those
     /// addresses: as on D3D12, an address means what is mapped there when
@@ -877,6 +880,15 @@ impl Stream {
         self.push(Kind::Copy, &[from.0, from.1, to.0, to.1, bytes]);
     }
 
+    /// This stream's number, taken at its first indirect command.
+    fn budget_list(&mut self) -> u32 {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        if self.budget_list == 0 {
+            self.budget_list = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+        }
+        self.budget_list
+    }
+
     /// ExecuteIndirect of one argument: `records` records `stride` bytes
     /// apart at `at` (buffer, offset), or as many of them as the count word
     /// at `count` says; the library clamps them on the GPU before they run
@@ -915,7 +927,7 @@ impl Stream {
             u64::from(records),
             count,
             count_at,
-            u64::from(widest),
+            u64::from(widest) | u64::from(self.budget_list()) << 32,
             rest[0],
             rest[1],
             rest[2],
@@ -1631,6 +1643,21 @@ mod tests {
 
     /// Commands put ahead of a pass and in the place of two draws: every command left keeps its
     /// arguments and title addresses, the new ones have theirs, those taken out leave none.
+    /// Every list's indirect commands carry a number of their own above `widest`: the bridge budgets by it.
+    #[test]
+    fn indirect_commands_name_their_streams_budget() {
+        let widest = |s: &mut Stream| {
+            s.indirect(Indirect::Rectangles, (1, 0), 16, 1, None, 7);
+            s.words()[s.words().len() - 9]
+        };
+        let (mut a, mut b) = (Stream::default(), Stream::default());
+        let (first, again, other) = (widest(&mut a), widest(&mut a), widest(&mut b));
+        assert_eq!(first, again, "one list");
+        assert_ne!(first >> 32, other >> 32, "another list");
+        assert_ne!(first >> 32, 0);
+        assert_eq!((first as u32, other as u32), (7, 7));
+    }
+
     #[test]
     fn an_edit_keeps_every_command_its_addresses_and_fixups() {
         let mut stream = Stream::default();

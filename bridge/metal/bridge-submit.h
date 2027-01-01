@@ -346,7 +346,7 @@ static NTSTATUS submit(void *p)
                 // Preserve ordinal slots for mixed streams, including direct dispatches.
                 u64 bytes = clamp_bytes(w + i + 1, direct_ind_c, scan_drained);
                 if (takes_drain(w + i + 1)) scan_drained = 0;
-                scratch_bytes += bytes;
+                scratch_bytes += bytes ? bytes + 16 : 0; // and a budget word if its list is a new one
                 direct_count += bytes == 0;
                 has_indirect_draws |= w[i + 1] != 2;
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
@@ -389,6 +389,7 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        struct clamp_budget budgets = { 0 };
         int need_scratch = indirect != direct_count;
         if (profile_cpu && direct_count) {
             atomic_fetch_add(&scratch_saved, direct_count * (32 + sizeof(struct clamp_job)));
@@ -416,7 +417,7 @@ static NTSTATUS submit(void *p)
                     }
                 }
             }
-            if (scratch) memset(scratch.contents, 0, 16);
+            if (scratch) { clamp_cuts_note(scratch); memset(scratch.contents, 0, 16); }
             clamped_at = calloc(indirect, sizeof(u64));
         }
         struct icb_sub icb;
@@ -549,7 +550,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .budget = clamp_budget_word(&budgets, co[7], scratch, &scratch_used),
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -1620,7 +1621,7 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
-                                        ._pad = 0,
+                                        .budget = clamp_budget_word(&budgets, c[7], scratch, &scratch_used),
                                     };
                                     clamped_at[k] = out_off;
                                 }
@@ -2433,7 +2434,7 @@ static NTSTATUS submit(void *p)
                 if (profile_cpu) atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
-                u64 mode = o[0];
+                u64 mode = o[0] & 0xffffffffull;
                 if (mode == FG_SUN_KEEP) { // the title's mask of the sun's shadow, for the made frames (fg-sun.h)
                     __unsafe_unretained id<MTLTexture> mask = o[1] ? OBJ(o[1]) : nil;
                     if (!mfx_fg_enabled) break;
@@ -2456,7 +2457,7 @@ static NTSTATUS submit(void *p)
                     .w = (uint32_t)o[3],
                     .h = (uint32_t)(o[3] >> 32),
                     .slices = (uint32_t)o[4],
-                    .channels = (uint32_t)(o[3] >> 32),
+                    .channels = mode ? (uint32_t)(o[0] >> 32) : (uint32_t)(o[3] >> 32), // textures: a 3D one's first slice
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
