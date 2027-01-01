@@ -1967,3 +1967,18 @@ fn denormal_constants_are_flushed_as_register_denormals_are() {
     }
     hand("denorm-const", shapes);
 }
+
+/// An output modifier gives +0 for a -0 result (RDNA2 ISA, 6.2.2).
+#[test]
+fn an_output_modifier_turns_minus_zero_into_plus_zero() {
+    use Src::{Inline, Lit};
+    let mut shapes = Vec::new();
+    for omod in 1..4 {
+        let mut rndne = make_inst("v_rndne_f32", 2, &[Lit((-0.3f32).to_bits())], "f>f");
+        (rndne.enc, rndne.opcode, rndne.omod) = (Enc::Vop3, rndne.opcode + 0x180, omod);
+        let mut ldexp = make_inst("v_ldexp_f32", 3, &[Lit(0x8000_0000), Inline(129)], "fb>f");
+        ldexp.omod = omod;
+        shapes.push(("omod of -0", false, 32, vec![Node::Inst(rndne), Node::Inst(ldexp)]));
+    }
+    hand("omod-zero", shapes);
+}
