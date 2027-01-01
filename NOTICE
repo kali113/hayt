@@ -710,6 +710,14 @@ Changed for Hayt on 1 January 2027:
 
 No game files
 -------------
+HybridMac credit, frame pacing of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+-------------------------------------------------------------------------------------------
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+Changed for Hayt on 1 January 2027:
+- bridge/metal/fg-pacing.h: on a screen without fixed steps a late row that all
+  but fills it begins anew (commit 958cef4; the case in tools/tests/fg-pacing.sh
+  written for Hayt).
+
 This repository contains no game executables, data, assets, benchmark DLLs,
 track files, or saves. You need your own legally obtained copy. Hayt is not
 affiliated with, endorsed by, or sponsored by any game developer, publisher,

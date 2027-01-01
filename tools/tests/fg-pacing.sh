@@ -284,6 +284,44 @@ static void run_fps_cap_scenario(double least, double fine, double native_fps, d
     printf("fg-pacing: %s -> avg_made=%.2f max_made=%d ok\n", label, avg, max_made);
 }
 
+// A variable screen of 40 to 60 Hz, 30 a second and one made each, which fills it. Every 7 s, for 0.8 s, each picture reaches the
+// window up to 45 ms late. Returns the mean time from the title's call to the real picture on the screen, in ms.
+static double run_variable_screen(int late)
+{
+    const double least = 1.0 / 60.0, way = 0.0045, dt = 1.0 / 30.0;
+    FGPlan s = { .least = least, .own = 1, .any = 1, .most = 1 };
+    double t = 10.0, seen = 0.0, sum = 0.0;
+    unsigned seed = 1;
+    int measured = 0;
+    for (int i = 0; i < 1800; i++, t += dt) {
+        const int ask = plan_many(&s, t);
+        FGPair p = { .many = ask };
+        const int planned = plan_pair(&s, &p, t, 0.0, 0, i == 0);
+        p.given = t + 0.001;
+        p.begun = t + 0.001;
+        p.ready = t + 0.010;
+        plan_done(&s, &p);
+        seed = seed * 1103515245u + 12345u;
+        const double got = p.ready + (late && fmod(t, 7.0) < 0.8 ? 0.045 * (0.6 + 0.4 * (seed >> 16 & 1023) / 1023.0) : 0);
+        for (int k = 0; k <= PLAN_MOST; k++) p.got[k] = got;
+        if (planned && p.row) {
+            // A made one that is not there in time for the real one is left out (fg-presenter.h).
+            for (int k = 0; k < p.n; k++) if (got <= plan_last(&s, p.real)) {
+                p.was[k] = seen = fmax(fmax(plan_ask(&p, p.at[k]), got + way), seen + least);
+            }
+            p.shown_real = seen = fmax(fmax(plan_ask(&p, p.real), got + way), seen + least);
+            p.shown_made = p.n ? p.was[0] : p.shown_real;
+        } else {
+            // At once, and the real one behind it: each waits for the screen to be free.
+            p.shown_made = seen = fmax(got + way, seen + least);
+            p.shown_real = seen = seen + least;
+        }
+        plan_shown(&s, &p);
+        if (i >= 600) { sum += p.shown_real - t; measured++; }
+    }
+    return 1e3 * sum / measured;
+}
+
 int main(void)
 {
     // 60 Hz fixed: 30 fps (2x), 40 fps (no multi-frame pileup).
@@ -310,6 +348,10 @@ int main(void)
     run_fps_cap_scenario(1.0 / 120.0, 1.0 / 240.0, 30.0, 60.0, 3, 0.99, 1.01, "120Hz cap=60 limit=30 most=3 (stays 2x)");
     run_fps_cap_scenario(1.0 / 120.0, 1.0 / 240.0, 30.0, 90.0, 3, 1.99, 2.01, "120Hz cap=90 limit=30 most=3 (stays 3x)");
     run_fps_cap_scenario(1.0 / 120.0, 1.0 / 240.0, 40.0, 120.0, 2, 1.90, 2.05, "120Hz cap=120 limit=40 most=2 (steady 3x)");
+    // There what is late must not stay late.
+    const double calm = run_variable_screen(0), late = run_variable_screen(1);
+    printf("fg-pacing: variable 40..60Hz @ 30fps: call to screen %.1fms, with late copies %.1fms\n", calm, late);
+    assert(late < calm + 20.0);
     puts("fg-pacing: PASS");
     return 0;
 }
