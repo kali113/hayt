@@ -1975,6 +1975,61 @@ fn sign_extended_halves_keep_their_high_bits() {
     hand("halves", shapes);
 }
 
+#[test]
+fn vcc_read_as_data_inside_a_per_lane_loop() {
+    use Src::{S, V};
+    let lanes = |from, body| vec![Node::Lanes { counter: 26, limit: 28, from, save: 36, body }];
+    let max = || make("v_max_f16", 6, &[S(VCC_LO), V(11)], "hh>h");
+    let cvt = || make("v_cvt_i16_f16", 15, &[S(VCC_LO)], "h>s");
+    let min = || make("v_min_i32", 16, &[S(VCC_LO), V(11)], "bb>b");
+    let mut shapes = vec![
+        ("max", true, 128, lanes(6, vec![max()])),
+        ("cvt", false, 16, lanes(3, vec![cvt()])),
+        ("cvt", false, 32, lanes(3, vec![cvt()])),
+        ("min", true, 96, lanes(15, vec![min()])),
+        ("min", true, 64, lanes(15, vec![min()])),
+    ];
+    shapes.push(("min", false, 32, lanes(15, vec![min()])));
+    // The loop body empty, the read after it: VCC is 0.
+    for (_, _, _, body) in &mut shapes {
+        let Node::Lanes { body: inner, .. } = &mut body[0] else { unreachable!() };
+        let read = std::mem::take(inner);
+        body.extend(read);
+    }
+    hand("m2", shapes);
+}
+
+#[test]
+fn a_logical_op_of_exec_and_data_keeps_the_absent_lanes_bits() {
+    use Src::{Inline, S};
+    let mut shapes = Vec::new();
+    for threads in [16, 48] {
+        for op in ["s_and_b32", "s_or_b32", "s_xor_b32", "s_andn2_b32", "s_orn2_b32", "s_nand_b32", "s_nor_b32", "s_xnor_b32"] {
+            for src in [[S(14), S(EXEC_LO)], [S(EXEC_LO), S(14)], [S(14), S(VCC_LO)]] {
+                let scc = make("s_cmp_lg_u32", 0, &[Inline(128), Inline(128)], "bb>b");
+                shapes.push((op, false, threads, vec![make(op, 12, &src, "bb>b"), scc]));
+            }
+        }
+    }
+    hand("m3", shapes);
+}
+
+#[test]
+fn s_cselect_b64_with_exec_in_a_partial_group() {
+    use Src::{Inline, S};
+    let mut shapes = Vec::new();
+    for threads in [32, 96] {
+        for src in [[S(EXEC_LO), S(14)], [S(14), S(EXEC_LO)], [S(EXEC_LO), Inline(193)]] {
+            for cmp in ["s_cmp_eq_u32", "s_cmp_lg_u32"] {
+                let mut c = make_inst(cmp, 0, &[S(12), S(12)], "bb>b");
+                c.n = 2;
+                shapes.push(("cselect", true, threads, vec![Node::Inst(c), make("s_cselect_b64", 16, &src, "qq>q")]));
+            }
+        }
+    }
+    hand("m4", shapes);
+}
+
 /// A 32-bit denormal constant, literal or held in an SGPR, is read as a zero
 /// of its sign; a move and `v_cmp_class_f32` see its bits.
 #[test]
