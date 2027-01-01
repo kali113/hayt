@@ -679,6 +679,10 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   crates/hayt-gpu/src/metal/stream.rs: an indirect budget per command list in a
   command buffer that holds many. Found in Palmera
   (https://github.com/maxritter/palmera, GPL-3.0-or-later), written for Hayt.
+- `clamp_draws` in bridge/metal/clamp-source.h, its dispatch and
+  tools/tests/single-clamp.sh: one thread and a SIMD group's budget charge for
+  indirect draws of one record, adapted from Palmera by Texasforever48 (pull
+  request 2, commit 4bd9515, GPL-3.0-or-later), written for Hayt.
 - bridge/metal/clamp-source.h, bridge-pipelines.h, the direct draws in
   bridge-submit.h and mtl4-cmd-submit.h and tools/tests/empty-draws.sh: draws of
   no whole primitive are not run, adapted from srt54558's macbox-gdk
