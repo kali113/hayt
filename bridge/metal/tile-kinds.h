@@ -1,9 +1,17 @@
-// Per-render-pass tile size selection for Apple family 9 GPUs.
-// Output pixels are identical across 32x32, 16x16, and 32x16 tile dimensions.
+// Per-render-pass tile size selection, the table chosen on Apple family 9.
+// A pass alone gives the same pixels with 32x32, 16x16 and 32x16 tiles. Passes
+// that follow closely on compressed targets do not on Apple family 10 (M5 Pro,
+// macOS 27.3): with 16x16 whole tiles are lost now and then, whatever the
+// passes wait for, and with 32x16 too where nothing orders them
+// (tools/tests/tile-race.sh; one chip measured, M3 and M4 not at all). A title's
+// colour targets and depth are compressed (usage_for), so there the table is not
+// applied: tile_kinds_safe.
 //
-// HAYT_METAL_TILE_KINDS=1: apply the table below (Metal 4 queue).
+// HAYT_METAL_TILE_KINDS=1: apply the table below (Metal 4 queue), on families
+// before Apple 10.
 // HAYT_METAL_TILE_SURVEY=1: time every render pass across all three tile sizes
-// (requires HAYT_METAL_GPU_TIMES=1) and log periodic summaries every 30 s.
+// (requires HAYT_METAL_GPU_TIMES=1) and log periodic summaries every 30 s. It
+// takes the small sizes on every family: its pictures may have the lost tiles.
 
 // Columns: width, height, color targets, depth, floor(bit_len(draws)/2),
 // instance bucket (0: <4, 1: <1024, 2: >=1024), tile code (1: 16x16, 2: 32x16).
@@ -83,6 +91,12 @@ static int tile_kinds_on(void)
                         sizeof(tile_kinds) / sizeof(*tile_kinds));
     });
     return on;
+}
+
+// Whether a GPU of `family` (hayt_family) keeps what compressed targets hold under small tiles.
+static int tile_kinds_safe(int family)
+{
+    return family < 1010;
 }
 
 // Returns 0 if the pass is absent from the table, else tile code + 1 (2: 16x16, 3: 32x16).
