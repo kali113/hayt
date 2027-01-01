@@ -715,6 +715,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
 - crates/hayt-game/src/title_guards/collider_tables.rs: the tables of an
   animation's colliders, adapted from PengVIn (GPL-3.0-or-later; https://git.gtahub.st/joshdude/PengVIn),
   changed for Hayt.
+- crates/hayt-game/src/gi_ultra.rs: no dark dots in reflecting glass and
+  water, adapted from Vodka but my way by JonasGMorsch
+  (https://github.com/JonasGMorsch/Vodka-but-my-way, commit 39a6aa9d,
+  GPL-3.0-or-later), changed for Hayt.
 
 No game files
 -------------
