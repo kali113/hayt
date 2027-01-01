@@ -243,6 +243,10 @@ pub(crate) struct MetalTexture {
     /// of a view of it (`crate::descriptor::metal`'s view caches) is not
     /// used again.
     evicted: AtomicBool,
+    /// When it was replaced ([`replaced_epoch`]) and the texture that took
+    /// over its contents: what lists recorded before then still write here is
+    /// carried there.
+    heir: OnceLock<(u64, std::sync::Weak<MetalTexture>)>,
     /// mac (`HAYT_METAL_TARGET_EVICT`): a target whose last resource the
     /// title released while its frame reset ran ([`frame_reset_begins`]);
     /// a look-up takes the mark off again.
@@ -2384,6 +2388,15 @@ pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>>
     texture_as_viewed(resource, dxgi, None)
 }
 
+/// The Metal texture of another resource over `resource`'s memory, of the
+/// same size, in DXGI format `format` with D3D12 `flags`.
+#[cfg(all(test, windows))]
+pub(crate) fn alias(resource: This, format: u32, flags: u32) -> Option<Arc<MetalTexture>> {
+    let (memory, mut desc) = crate::resource::texture_memory(resource)?;
+    (desc.format, desc.flags) = (format, flags);
+    texture_of(memory as usize, &desc, None)
+}
+
 /// [`texture_as`] for a heap slot's view from level `level`, as
 /// [`texture_viewed`] is to [`texture`].
 pub(crate) fn texture_as_viewed(resource: This, dxgi: u32, level: Option<u32>) -> Option<Arc<MetalTexture>> {
@@ -2523,6 +2536,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
                 if built.drop > built.floor {
                     VIEW_SMALL.fetch_add(1, Ordering::Relaxed);
                 }
+                // Queued under the shard's lock: no list can name `built` before.
+                if let Some(old) = s.map.get(&key) {
+                    old.bequeath(&built);
+                }
                 if let Some(old) = s.map.insert(key, built.clone()) {
                     old.evicted.store(true, Ordering::Release);
                     remade_old = Some(old);
@@ -2580,6 +2597,38 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
 /// (`super::direct`).
 fn of_old_pool(t: &MetalTexture) -> bool {
     t.pool.as_ref().is_some_and(|p| super::poolheap::stale(p.1)) || t.direct.as_ref().is_some_and(|d| d.ended())
+}
+
+/// Replaced textures and the ones that took their place, whose contents the
+/// next submission carries over ([`carry_replaced`]).
+static CARRIES: Mutex<Vec<(Arc<MetalTexture>, Arc<MetalTexture>)>> = Mutex::new(Vec::new());
+static HAS_CARRIES: AtomicBool = AtomicBool::new(false);
+static REPLACED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the replacements so far: a list closed at a count below a
+/// replacement's cannot name the new texture.
+pub(crate) fn replaced_epoch() -> u64 {
+    REPLACED_EPOCH.load(Ordering::Acquire)
+}
+
+pub(crate) fn has_carries() -> bool {
+    HAS_CARRIES.load(Ordering::Acquire)
+}
+
+/// Records the copies of replaced textures' contents into those that took
+/// their place; what to keep until the GPU has run them.
+pub(crate) fn carry_replaced(stream: &mut Stream) -> Option<Staging> {
+    if !HAS_CARRIES.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let carries = std::mem::take(&mut *CARRIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut kept = Vec::with_capacity(2 * carries.len());
+    // In order: a texture replaced twice passes its contents on twice.
+    for (old, new) in carries {
+        old.carry_to(&new, stream);
+        kept.extend([old, new]);
+    }
+    (!kept.is_empty()).then(|| Staging::textures(kept))
 }
 
 /// Textures replaced by one with more usage (heap slots may still name them).
@@ -2919,6 +2968,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
         evicted: AtomicBool::new(false),
+        heir: OnceLock::new(),
         reset_orphan: AtomicBool::new(false),
         pool,
         direct,
@@ -3687,6 +3737,7 @@ pub(crate) struct Staging {
     once: Vec<super::once::Once>,
     /// The title's textures uploaded from it: uploaded anew if the GPU may have lost that.
     fed: Vec<std::sync::Weak<MetalTexture>>,
+    _textures: Vec<Arc<MetalTexture>>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
@@ -3705,7 +3756,12 @@ pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
 
 impl Staging {
     fn of(chunks: Vec<StagingChunk>) -> Self {
-        Self { _chunks: chunks, _late: None, _page_patches: None, once: Vec::new(), fed: Vec::new() }
+        Self { _chunks: chunks, _late: None, _page_patches: None, once: Vec::new(), fed: Vec::new(), _textures: Vec::new() }
+    }
+
+    /// No memory: textures the commands name.
+    pub(crate) fn textures(textures: Vec<Arc<MetalTexture>>) -> Self {
+        Self { _textures: textures, ..Self::of(Vec::new()) }
     }
 
     /// No memory, only commands to bring again should they be lost.
@@ -4382,6 +4438,7 @@ impl MetalTexture {
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
                         evicted: AtomicBool::new(false),
+        heir: OnceLock::new(),
                         reset_orphan: AtomicBool::new(false),
                         pool: None,
                         direct: None,
@@ -4402,6 +4459,71 @@ impl MetalTexture {
                 Some(DepthTwin { planes, is_u16, newer: AtomicU8::new(DEPTH) })
             })
             .as_ref()
+    }
+
+    /// `to` takes this texture's place: queues the copy of what the GPU
+    /// holds of it, which the title's memory does not.
+    fn bequeath(self: &Arc<Self>, to: &Arc<Self>) {
+        let written = self.gpu_written.load(Ordering::Relaxed);
+        // Uploaded only: one of the title's fills itself from memory again, a target does not.
+        if !written && !(to.target && self.tried.load(Ordering::Relaxed)) {
+            return;
+        }
+        // Two placed in one heap of the alias pool lie over each other: no copy between them.
+        if self.pool.as_ref().zip(to.pool.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(&a.0, &b.0)) {
+            return;
+        }
+        to.gpu_written.store(true, Ordering::Relaxed);
+        to.tried.store(true, Ordering::Relaxed);
+        let at = REPLACED_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.heir.set((at, Arc::downgrade(to)));
+        CARRIES.lock().unwrap_or_else(|e| e.into_inner()).push((self.clone(), to.clone()));
+        HAS_CARRIES.store(true, Ordering::Release);
+    }
+
+    /// The texture now holding this one's contents, if it was replaced after
+    /// a list closed at count `closed` ([`replaced_epoch`]).
+    pub(crate) fn heir(&self, closed: u64) -> Option<Arc<MetalTexture>> {
+        let (at, heir) = self.heir.get()?;
+        if closed >= *at {
+            return None;
+        }
+        let mut heir = heir.upgrade()?;
+        while let Some((_, next)) = heir.heir.get() {
+            let Some(next) = next.upgrade() else { break };
+            heir = next;
+        }
+        Some(heir)
+    }
+
+    /// Records the copy of every level and slice into `to`, a texture of the
+    /// same memory, where Metal can copy between their formats.
+    pub(crate) fn carry_to(&self, to: &MetalTexture, stream: &mut Stream) {
+        let slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers.max(1) };
+        let whole = |t: &MetalTexture, format| t.view((format, t.kind, 0, t.mips, 0, slices, 0)).map(|v| v.handle);
+        // Metal copies between equal formats only; the bytes are the same.
+        let pair = if self.format == to.format {
+            Some((self.handle, to.handle))
+        } else if to.usage & 0x10 != 0 {
+            whole(to, self.format).map(|v| (self.handle, v))
+        } else if self.usage & 0x10 != 0 {
+            whole(self, to.format).map(|v| (v, to.handle))
+        } else {
+            None
+        };
+        let Some((source, target)) = pair else {
+            tracing::warn!(old = self.format, new = to.format, "metal: a remade texture starts empty: no copy between the formats");
+            return;
+        };
+        stream.barrier();
+        for level in self.drop.max(to.drop)..self.mips.min(to.mips) {
+            let depth = if self.kind == kind::THREE { (self.depth_or_layers >> level).max(1) } else { 1 };
+            let size = [(self.width >> level).max(1), (self.height >> level).max(1), depth];
+            for slice in 0..slices {
+                stream.copy_texture((source, level - self.drop, slice), [0; 3], size, (target, level - to.drop, slice), [0; 3]);
+            }
+        }
+        stream.barrier();
     }
 
     pub(crate) fn twin_newer(&self) -> Option<&AtomicU8> {
@@ -6210,6 +6332,7 @@ pub(crate) mod tests {
             twin: OnceLock::new(),
             written: AtomicU64::new(u64::MAX),
             evicted: AtomicBool::new(false),
+        heir: OnceLock::new(),
             reset_orphan: AtomicBool::new(false),
             pool: None,
             direct: None,
@@ -6282,6 +6405,7 @@ pub(crate) mod tests {
             twin: OnceLock::new(),
             written: AtomicU64::new(u64::MAX),
             evicted: AtomicBool::new(false),
+        heir: OnceLock::new(),
             reset_orphan: AtomicBool::new(false),
             pool: None,
             direct: None,

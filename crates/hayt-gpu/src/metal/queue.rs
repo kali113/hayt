@@ -1274,6 +1274,19 @@ fn pump(s: &mut State) -> u32 {
                 }
                 any_commands = true;
             }
+            // Recorded before a texture it writes was replaced: what it wrote belongs in the one that took its
+            // place.
+            let mut carry = super::Stream::default();
+            let mut heirs = Vec::new();
+            for (old, heir) in segment.heirs() {
+                old.carry_to(&heir, &mut carry);
+                heirs.push(heir);
+            }
+            if !heirs.is_empty() {
+                batch_words.stream(carry);
+                o.staging.push(super::texture::Staging::textures(heirs));
+                any_commands = true;
+            }
             // `HAYT_WIRE_OVERLAY`: the frame's wire coverage, over the output of the upscale this segment
             // ends with.
             if let Some(resolve) = segment.wire_resolve.as_ref().and_then(super::wire_overlay::resolve) {
@@ -1681,6 +1694,7 @@ fn upload_viewed() {
         && !crate::descriptor::metal::has_late()
         && !super::pages::has_pending_gpu_patches()
         && !crate::mips::has_ops()
+        && !super::texture::has_carries()
     {
         return;
     }
@@ -1694,6 +1708,8 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    // Textures made again since the last submission take over their predecessors' contents.
+    staging.extend(super::texture::carry_replaced(&mut uploads));
     // `HAYT_MIPS_ON_CARD`: the mip handles' uploads, card copies and exchanges, in the order queued; the
     // slots an exchange writes again take their entries late, below.
     if crate::mips::on() {
@@ -1772,6 +1788,15 @@ pub(crate) fn hold(queue: usize, segment: Arc<Segment>) {
     let waits = segment.waits.clone();
     s.held.push(queue, Item::Segment(HeldSegment::new(segment), waits));
     pump(&mut s);
+}
+
+/// Tests: `segments` as [`execute`] submits a list's.
+#[cfg(test)]
+pub(crate) fn execute_segments(queue: usize, segments: &[Arc<Segment>]) {
+    upload_viewed();
+    for segment in segments {
+        hold(queue, segment.clone());
+    }
 }
 
 /// Tests: whether `queue` holds work.

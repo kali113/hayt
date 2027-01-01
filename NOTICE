@@ -694,6 +694,13 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim, commit d4a2ce1,
   GPL-3.0-or-later), written for Hayt.
+- crates/hayt-gpu/src/metal/texture.rs, metal/queue.rs and list/metal.rs: a
+  texture made again with more usage keeps its contents, adapted from
+  srt54558's macbox-gdk (https://github.com/srt54558/macbox-gdk, pull request
+  386, commit 4455ac2, by lukaskraic, GPL-3.0-or-later) and from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim, commit c83355b,
+  GPL-3.0-or-later), changed for Hayt.
 
 WinMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------------------------------
