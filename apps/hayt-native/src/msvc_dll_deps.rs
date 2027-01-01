@@ -93,7 +93,6 @@ extern "C" fn dep_callnewh(sz: usize) -> i32 {
     r as i32
 }
 extern "C" fn dep_seh_filter_dll(_code: u32, _ep: *const c_void) -> i32 { 0 }
-extern "C" fn dep_execute_onexit_table(_table: *mut c_void) -> i32 { 0 }
 
 extern "C" fn dep_beginthreadex(
     _sa: *const c_void,
@@ -595,7 +594,6 @@ pub fn imports() -> Vec<Import> {
         Import { name: "_callnewh", binding: Binding::Typed(dep_callnewh as *const c_void, "i>w") },
         Import { name: "_set_new_handler", binding: Binding::Typed(dep_set_new_handler as *const c_void, "i>i") },
         Import { name: "_seh_filter_dll", binding: Binding::Typed(dep_seh_filter_dll as *const c_void, "ii>w") },
-        Import { name: "_execute_onexit_table", binding: Binding::Typed(dep_execute_onexit_table as *const c_void, "i>w") },
         Import { name: "_beginthreadex", binding: Binding::Typed(dep_beginthreadex as *const c_void, "iiiiii>i") },
         Import { name: "_endthreadex", binding: Binding::Typed(dep_endthreadex as *const c_void, "i>v") },
         Import { name: "isupper", binding: Binding::Typed(dep_isupper as *const c_void, "i>w") },
