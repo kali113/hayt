@@ -42,6 +42,7 @@
 //! - Kinds: an id none of the tables knows ([`kind_lookup`]).
 //! - Frame contexts: none free for a moment ([`frame_batch`]).
 //! - Breaking apart: an attachment whose bone is gone stays ([`skeleton_lookup`]).
+//! - Colliders: tables made anew before they name freed memory\n//!   ([`collider_tables`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -49,6 +50,7 @@
 
 mod asm;
 mod child_entities;
+mod collider_tables;
 mod collisions;
 mod element_pool;
 mod entities;
@@ -281,7 +283,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 31] = [
+    let guards: [(&str, Place); 32] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -313,6 +315,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("unknown ids", kind_lookup::place),
         ("frame contexts", frame_batch::place),
         ("bone lookup", skeleton_lookup::place),
+        ("collider tables", collider_tables::place),
     ];
     let count = guards.len();
     let mut placed = 0;

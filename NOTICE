@@ -712,6 +712,9 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
 - crates/hayt-game/src/title_guards/skeleton_lookup.rs: attachments moved as a
   thing breaks in two, adapted from PengVIn (GPL-3.0-or-later; https://git.gtahub.st/joshdude/PengVIn),
   changed for Hayt: the title's own lookup runs behind the tests.
+- crates/hayt-game/src/title_guards/collider_tables.rs: the tables of an
+  animation's colliders, adapted from PengVIn (GPL-3.0-or-later; https://git.gtahub.st/joshdude/PengVIn),
+  changed for Hayt.
 
 No game files
 -------------
