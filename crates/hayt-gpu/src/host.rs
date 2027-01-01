@@ -752,7 +752,7 @@ pub(crate) mod tests {
     /// forgotten, and a forgotten slot's next read is taken again.
     #[test]
     fn read_marks_of_both_bitmaps_are_taken() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         // No submission takes the marks meanwhile.
         let _shared = unwaited::shared(); // (the test lock first, as a submission takes them)
         let _one = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -775,7 +775,7 @@ pub(crate) mod tests {
     /// only once), and the marks are cleared for the next.
     #[test]
     fn heap_reads_since_the_last_pass_name_their_textures() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 4, 1, 0, 0, 0, 0, 0];
         let mut heap = null;
@@ -813,7 +813,7 @@ pub(crate) mod tests {
     /// as used; a list of ours (uploads) does not.
     #[test]
     fn textures_read_every_frame_stay_and_title_lists_stamp_theirs() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 8, 1, 0, 0, 0, 0, 0];
         let mut heap = null;
@@ -876,7 +876,7 @@ pub(crate) mod tests {
     /// uploaded; read in the last pass, it is.
     #[test]
     fn heap_textures_unread_lately_are_not_brought_up() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let address = crate::watch::tests::pool(1) as u64;
         let words: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0x100, 0, 0];
         let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
@@ -905,7 +905,7 @@ pub(crate) mod tests {
     /// side, each into its own staging and its own upload.
     #[test]
     fn heap_textures_brought_up_together_each_get_their_upload() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
         let pool = crate::watch::tests::pool(6);
         let viewed = std::sync::Arc::new(crate::bindless::Viewed::default());
@@ -940,7 +940,7 @@ pub(crate) mod tests {
 
     #[test]
     fn list_scratch_grows_to_fit_and_keeps_what_the_last_cycle_reached() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let list = host.new_list().unwrap();
         let chunks = || list.scratch.lock().unwrap().chunks.len();
         let first = list.scratch(1).unwrap();
@@ -984,7 +984,7 @@ pub(crate) mod tests {
 
     #[test]
     fn list_uploads_share_scratch_chunks_at_texture_alignment() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let list = host.new_list().unwrap();
         let (first, at, _) = list.upload(1).unwrap();
         assert_eq!(at, 0);
@@ -1104,7 +1104,7 @@ pub(crate) mod tests {
     /// list the runtime records under another object.
     #[test]
     fn is_node_reads_the_name_the_runtime_copied() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let Ok(list) = host.new_list() else { return };
         let mut wide: Vec<u16> = list_name(list.id).encode_utf16().collect();
         wide.push(0);
@@ -1171,7 +1171,7 @@ pub(crate) mod tests {
 
     #[test]
     fn bind_pipeline_deduplicates_kept_objects_until_reset() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let Ok(list) = host.new_list() else { return };
         let Ok((root, pso)) = crate::compute::pipeline(
             "[numthreads(1, 1, 1)] void main() {}",
@@ -1199,7 +1199,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fill_scratch_reuses_upload_until_title_copy_and_reset() {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let Ok(list) = host.new_list() else { return };
         let data = [0x11u8; 64];
         let a = list.fill_scratch(data.as_ptr(), 64).expect("first fill");
@@ -6170,6 +6170,12 @@ mod title_copies {
 
     #[test]
     fn protected_holes_inside_a_copy_preserve_the_readable_bytes() {
+        // Protection is by the host's page: 16 KiB natively on an Apple chip, where one 4 KiB hole
+        // would take the three beside it.
+        #[cfg(target_os = "macos")]
+        #[allow(non_snake_case)]
+        let PAGE = hayt_platform::mem::page_size();
+        #[cfg(not(target_os = "macos"))]
         const PAGE: usize = 4 << 10;
         // SAFETY: a fresh allocation, filled and protected by this test.
         let base = unsafe {

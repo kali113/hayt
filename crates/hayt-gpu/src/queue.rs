@@ -1426,6 +1426,19 @@ mod tests {
         );
         let signal = slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, signal_slot(q));
         assert_eq!(signal(q, fence, 7), S_OK);
+        // Metal signals from its submission thread, as D3D12 may at any time after the call: there the
+        // value is waited for.
+        #[cfg(target_os = "macos")]
+        if crate::metal::on() {
+            if crate::metal::metal().is_none() {
+                crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name());
+                return;
+            }
+            let began = std::time::Instant::now();
+            while crate::fence::value(fence) < 7 && began.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+        }
         assert_eq!(
             slot::<extern "system" fn(This) -> u64>(fence, 0x40)(fence),
             7
