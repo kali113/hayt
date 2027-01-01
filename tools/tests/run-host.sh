@@ -182,6 +182,7 @@ for test_script in \
     tools/tests/mesh-pull.sh \
     tools/tests/handoff-gate.sh \
     tools/tests/redstone-net.sh \
+    tools/tests/redstone-ways.sh \
     tools/tests/redstone-turn.sh \
     tools/tests/redstone-worker.sh \
     tools/tests/neural-bench.sh \
