@@ -331,5 +331,21 @@ mod tests {
             hook::mend(at, [ENDS].iter());
         }
         assert_eq!(code[14], op::GE);
+
+        // The title's call, run: through the hook into the constructor, which
+        // here only answers the program.
+        let image = Image::new(&[]);
+        image.write(hook::BEFORE, &hook::ARGUMENTS);
+        image.write(hook::CALL_AT, &hook::CALL);
+        image.write(hook::CONSTRUCT, &[0x48, 0x89, 0xC8, 0xC3]); // mov rax, rcx; ret
+        // SAFETY: as above.
+        unsafe { hook::place(image.title()) }.unwrap();
+        image.write(hook::CALL_AT - 4, &[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 28h
+        image.write(hook::CALL_AT + 5, &[0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 28h; ret
+        // SAFETY: the code just written, for this signature.
+        let load = unsafe {
+            std::mem::transmute::<usize, extern "system" fn(*mut u8, usize) -> *mut u8>(image.base + hook::CALL_AT - 4)
+        };
+        assert_eq!(load(at, 0), at);
     }
 }
