@@ -155,11 +155,11 @@ fn play(timing: &Timing, code: &[u8], fps: f64, frames: u32) -> (Option<u32>, f3
                     top = operand(4);
                     6
                 }
-                264 => {
+                530 => {
                     top = value(1);
                     3
                 }
-                411 => {
+                531 => {
                     top = value(4);
                     6
                 }
@@ -167,7 +167,7 @@ fn play(timing: &Timing, code: &[u8], fps: f64, frames: u32) -> (Option<u32>, f3
                     top = object.to_bits();
                     3
                 }
-                108 => {
+                532 => {
                     let table = |i: usize| f32::from_bits(timing.fields[i].load(Ordering::Relaxed));
                     let fitted = if operand(1) & 1 == 1 {
                         object * table(1)

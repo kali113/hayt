@@ -1,4 +1,5 @@
-//! The stubs and the clock put into the supported build.
+//! The stubs, the interpreter's table and the clock put into the supported
+//! build.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,21 +12,32 @@ const UPDATE: usize = 0x3DE_C110;
 /// The title's load of its frame time (seconds, `f32`), and where that is.
 const STEP_LOAD: (usize, [u8; 6]) = (0x14_12F0, [0x8B, 0x2D, 0x7E, 0x24, 0x80, 0x0A]);
 const STEP: usize = 0xA94_3774;
-/// The interpreter's load of its table of codes, and the table.
-const TABLE_LOAD: (usize, [u8; 7]) = (0x3DE_25D7, [0x4C, 0x8D, 0x25, 0x22, 0x13, 0x77, 0x02]);
+/// The interpreter's loads of its table of codes (each `lea r12, [table]`),
+/// the table, and how many codes it has: the pointer after the last is not one
+/// of the interpreter's, so no program of the title holds a higher code.
+const TABLE_LOADS: [usize; 10] = [
+    0x3DE_25D7, 0x3DE_5E1C, 0x3DE_5E47, 0x3DE_6EB1, 0x3DE_755C, 0x3DE_806A, 0x3DE_81D7, 0x3DE_8854,
+    0x3DE_89C2, 0x3DE_95FC,
+];
+const LEA_R12: [u8; 3] = [0x4C, 0x8D, 0x25];
 const TABLE: usize = 0x655_3900;
+const CODES: usize = 530;
 /// The unscrambling of operands: the load of the factor, the exclusive or with
 /// the key and the choice of each product's low byte. All name data by a
 /// displacement from their end.
 const FACTOR_LOAD: (usize, [u8; 5]) = (0x3DE_257D, [0xC4, 0xE2, 0x79, 0x79, 0x35]);
 const KEY_XOR: (usize, [u8; 4]) = (0x3DE_264B, [0xC5, 0xF9, 0xEF, 0x05]);
 const LOW_BYTES: (usize, [u8; 5]) = (0x3DE_265C, [0xC4, 0xE2, 0x79, 0x00, 0x05]);
-/// The multiplication that makes a code of the two bytes.
-const CODE_MULTIPLY: (usize, [u8; 6]) = (0x3DE_2671, [0x69, 0xC0, 0x15, 0x33, 0x00, 0x00]);
+/// The two multiplications that make a code of the two bytes, at the entry and
+/// between instructions.
+const CODE_MULTIPLY: [(usize, [u8; 6]); 2] = [
+    (0x3DE_2601, [0x69, 0xC7, 0x15, 0x33, 0x00, 0x00]),
+    (0x3DE_2671, [0x69, 0xC0, 0x15, 0x33, 0x00, 0x00]),
+];
 /// Where the interpreter goes on after three bytes, and after the word's load.
 const NEXT_OF_3: (usize, [u8; 5]) = (0x3DE_263C, [0xC5, 0xFB, 0x10, 0x46, 0x03]);
 const NEXT_OF_6: (usize, [u8; 5]) = (0x3DE_6FB7, [0x49, 0x83, 0x45, 0x00, 0x08]);
-/// The handlers of the title's three codes, and of the three of ours.
+/// The handlers of the title's three codes.
 const TITLE_HANDLERS: [(usize, &[u8]); 3] = [
     (
         0x3DE_5430,
@@ -42,17 +54,6 @@ const TITLE_HANDLERS: [(usize, &[u8]); 3] = [
         &[
             0x49, 0x8B, 0x45, 0x00, 0x0F, 0xB6, 0x54, 0x24, 0x30, 0x48, 0x8B, 0x48, 0xF8,
         ],
-    ),
-];
-const OUR_HANDLERS: [(usize, &[u8]); 3] = [
-    (0x3DE_365D, &[0x48, 0x8B, 0x45, 0x48, 0x49, 0x89, 0xF7]),
-    (
-        0x3DE_3EC1,
-        &[0x0F, 0xB7, 0x44, 0x24, 0x30, 0x49, 0x8B, 0x4D, 0x00],
-    ),
-    (
-        0x3DE_52E2,
-        &[0x49, 0x8B, 0x45, 0x00, 0x0F, 0xB7, 0x48, 0xF8],
     ),
 ];
 
@@ -82,8 +83,9 @@ unsafe fn bytes<'a>(title: Title, at: usize, len: usize) -> Result<&'a [u8], Str
     Ok(unsafe { std::slice::from_raw_parts(address as *const u8, len) })
 }
 
-/// Compares everything, then puts the stubs into the interpreter's table and
-/// the clock before the scripts' update.
+/// Compares everything, then gives the interpreter a table of its own codes and
+/// three more of ours, and puts the clock before the scripts' update. No
+/// handler of the title is replaced.
 ///
 /// # Safety
 /// `title` is the mapped image; no title thread runs yet.
@@ -98,21 +100,19 @@ pub(in crate::script_fixes) unsafe fn install(title: Title) -> Result<(), String
     for (at, expected) in [
         (UPDATE_CALL.0, &UPDATE_CALL.1[..]),
         (STEP_LOAD.0, &STEP_LOAD.1),
-        (TABLE_LOAD.0, &TABLE_LOAD.1),
     ] {
         same(at, expected)?;
     }
-    for (at, expected) in [
-        (CODE_MULTIPLY.0, &CODE_MULTIPLY.1[..]),
-        (NEXT_OF_3.0, &NEXT_OF_3.1),
-        (NEXT_OF_6.0, &NEXT_OF_6.1),
-    ] {
+    for (at, expected) in CODE_MULTIPLY {
+        same(at, &expected)?;
+    }
+    for (at, expected) in [(NEXT_OF_3.0, &NEXT_OF_3.1[..]), (NEXT_OF_6.0, &NEXT_OF_6.1)] {
         same(at, expected)?;
     }
-    for (at, expected) in TITLE_HANDLERS.into_iter().chain(OUR_HANDLERS) {
+    for (at, expected) in TITLE_HANDLERS {
         same(at, expected)?;
     }
-    // The data an instruction of `len` bytes names, at least `size` of it.
+    // The data an instruction that starts with `start` names, `size` bytes of it.
     let named = |(at, start): (usize, &[u8]), size: usize| {
         same(at, start)?;
         let len = start.len() + 4;
@@ -132,25 +132,27 @@ pub(in crate::script_fixes) unsafe fn install(title: Title) -> Result<(), String
     if named((LOW_BYTES.0, &LOW_BYTES.1), 8)? != [0, 2, 4, 6, 8, 10, 12, 14] || factor % 2 == 0 {
         return Err(other(LOW_BYTES.0));
     }
-    let mut places = [(0, 0, 0); 3];
-    for (i, place) in places.iter_mut().enumerate() {
-        for (code, handler) in [
-            (TITLE_CODES[i], TITLE_HANDLERS[i].0),
-            (OUR_CODES[i], OUR_HANDLERS[i].0),
-        ] {
-            let at = TABLE + usize::from(code) * 8;
-            // SAFETY: by contract.
-            if unsafe { bytes(title, at, 8) }? != ((title.base + handler) as u64).to_le_bytes() {
-                return Err(format!(
-                    "title+{at:#x} is not the table this was written for"
-                ));
-            }
+    // Each load of the table names it.
+    let mut loads = [[0u8; 4]; TABLE_LOADS.len()];
+    for (load, at) in loads.iter_mut().zip(TABLE_LOADS) {
+        same(at, &LEA_R12)?;
+        // SAFETY: `title` is the mapped image, by contract.
+        *load = unsafe { bytes(title, at + 3, 4) }?
+            .try_into()
+            .expect("four bytes");
+        if (at + 7).checked_add_signed(i32::from_le_bytes(*load) as isize) != Some(TABLE) {
+            return Err(other(at));
         }
-        *place = (
-            TABLE + usize::from(OUR_CODES[i]) * 8,
-            title.base + OUR_HANDLERS[i].0,
-            i,
-        );
+    }
+    // SAFETY: `title` is the mapped image, by contract.
+    let table = unsafe { bytes(title, TABLE, CODES * 8) }?;
+    for (code, (handler, _)) in TITLE_CODES.into_iter().zip(TITLE_HANDLERS) {
+        if table[usize::from(code) * 8..][..8] != ((title.base + handler) as u64).to_le_bytes() {
+            return Err(format!(
+                "title+{:#x} is not the table this was written for",
+                TABLE + usize::from(code) * 8
+            ));
+        }
     }
 
     let timing = TIMING.get_or_init(|| Timing::new(Cipher { key, factor }));
@@ -164,11 +166,33 @@ pub(in crate::script_fixes) unsafe fn install(title: Title) -> Result<(), String
         title.base + NEXT_OF_3.0,
     ));
     let page = hayt_loader::place_stub(title.base + TABLE, &stubs).map_err(|e| e.to_string())?;
+    // The table of the title's codes with ours behind them, where the loads can
+    // name it. Never freed.
+    let mut codes = table.to_vec();
+    for (code, stub) in OUR_CODES.into_iter().zip([0, word, field]) {
+        assert_eq!(
+            usize::from(code) * 8,
+            codes.len(),
+            "ours follow the title's"
+        );
+        codes.extend_from_slice(&((page + stub) as u64).to_le_bytes());
+    }
+    let copy = hayt_loader::near_data(title.base + TABLE_LOADS[0], codes.len())
+        .map_err(|e| e.to_string())?;
+    // SAFETY: fresh memory of ours of that size.
+    unsafe { std::ptr::copy_nonoverlapping(codes.as_ptr(), copy as *mut u8, codes.len()) };
+    let mut moved = [[0u8; 4]; TABLE_LOADS.len()];
+    for (by, at) in moved.iter_mut().zip(TABLE_LOADS) {
+        *by = i32::try_from(copy as i64 - (title.base + at + 7) as i64)
+            .map_err(|_| other(at))?
+            .to_le_bytes();
+    }
 
     TITLE_UPDATE.store(title.base + UPDATE, Ordering::Release);
     TITLE_STEP.store(title.base + STEP, Ordering::Release);
-    // SAFETY: a direct call, compared; the hook takes and answers the same.
-    // No script runs before the title starts.
+    // SAFETY: a direct call and the displacements of loads, all compared; no
+    // script runs before the title starts. A load left unmoved reads the same
+    // codes as a moved one, and until [`IN_PLACE`] no program holds ours.
     unsafe {
         hayt_loader::call_site(
             title.base + UPDATE_CALL.0,
@@ -176,15 +200,13 @@ pub(in crate::script_fixes) unsafe fn install(title: Title) -> Result<(), String
             update as *const () as usize,
         )
         .map_err(|e| e.to_string())?;
-        for ((at, was, _), stub) in places.into_iter().zip([0, word, field]) {
-            hayt_loader::patch(
-                title.base + at,
-                &(was as u64).to_le_bytes(),
-                &((page + stub) as u64).to_le_bytes(),
-            )
-            .map_err(|e| e.to_string())?;
+        for ((at, was), by) in TABLE_LOADS.into_iter().zip(loads).zip(moved) {
+            hayt_loader::patch(title.base + at + 3, &was, &by).map_err(|e| e.to_string())?;
         }
     }
     IN_PLACE.store(true, Ordering::Release);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

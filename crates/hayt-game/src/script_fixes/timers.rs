@@ -4,11 +4,12 @@
 //! it is adapted from an earlier GPL-3.0-or-later project (see NOTICE).
 //!
 //! The interpreter jumps through a table with a place for each of its codes.
-//! Three codes that no script of the title was seen to use get small stubs of
-//! ours: two put a value of [`Timing::values`] on the stack, as the title's
-//! own loads of a byte and of a word put a constant there, and one reads a
-//! number of an object and fits it to the frame. When a program is loaded, the
-//! one instruction a row names is turned into one of ours. Its constant is read
+//! It is given a copy of that table with three codes more at its end, which no
+//! program of the title can hold, and small stubs of ours behind them: two put
+//! a value of [`Timing::values`] on the stack, as the title's own loads of a
+//! byte and of a word put a constant there, and one reads a number of an
+//! object and fits it to the frame. When a program is loaded, the one
+//! instruction a row names is turned into one of ours. Its constant is read
 //! from the instruction itself then, so none is kept here, and what a row
 //! stores of the program is the instruction's two bytes of code.
 //!
@@ -198,9 +199,9 @@ const CODE_FACTOR: u16 = 0x3315;
 
 /// The title's load of a byte, of a word, and of a number of an object.
 const TITLE_CODES: [u16; 3] = [45, 46, 60];
-/// The codes no script was seen to use, which lead to our stubs in the same
-/// order.
-const OUR_CODES: [u16; 3] = [264, 411, 108];
+/// Our codes, the three after the title's last, which lead to our stubs in the
+/// same order.
+const OUR_CODES: [u16; 3] = [530, 531, 532];
 
 /// The two bytes that an instruction of `code` starts with.
 const fn code_bytes(code: u16) -> [u8; 2] {
