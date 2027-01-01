@@ -458,6 +458,11 @@ type EntryAddress = (usize, u32);
 
 type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
+/// Whether `why` is a read across 32-lane halves that cannot be made.
+fn halves_refusal(why: Why) -> bool {
+    why.contains("32-lane")
+}
+
 struct Lower<'a> {
     s: Shader,
     /// Mac (`Options::mesh_pull`): this mesh thread's places in the scratch ring.
@@ -496,6 +501,9 @@ struct Lower<'a> {
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
+    /// Phis only read as what the lanes of a guarded write keep
+    /// ([`Lower::write_placed`]).
+    kept_phis: HashSet<Value>,
     /// Every phi consulted, including guarded writes whose old value
     /// does not count as a live read and previously filled phi inputs.
     observed_phis: Set<Value>,
@@ -1269,6 +1277,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            kept_phis: HashSet::new(),
             observed_phis: Set::default(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -3046,13 +3055,21 @@ impl<'a> Lower<'a> {
                 let read = o.is_some_and(|o| self.read_phis.contains(&o));
                 let old = match o.map(|o| self.i32_of(o)) {
                     Some(Ok(o)) => o,
+                    // Not what a refused read across the halves left: the
+                    // lanes keeping it would have 0 for the console's value.
+                    Some(Err(why)) if halves_refusal(why) => {
+                        self.vals.insert(new, Val::Missing(why));
+                        return;
+                    }
                     // The validator refuses reads of undef.
                     _ => self.s.m.i32(0),
                 };
                 // What lanes keep is zero where it has no DXIL form (as
                 // above), so keeping a phi does not make it live.
                 if let Some(o) = o.filter(|_| !read) {
-                    self.read_phis.remove(&o);
+                    if self.read_phis.remove(&o) && self.halves {
+                        self.kept_phis.insert(o);
+                    }
                 }
                 self.s.m.select(self.cur, g, x, old)
             }

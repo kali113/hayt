@@ -380,7 +380,9 @@ impl Gen {
                 9 => Op::First { d: self.scalar(ctx), m: self.rng.mask() },
                 10 => Op::Mbcnt { d, m: self.rng.mask() },
                 11 => Op::ReadLane { d: self.scalar(ctx), a, lane: self.lane() },
-                12 => Op::WriteLane { d, s: self.rng.s(), lane: self.lane() },
+                // (In a branch the named lane's thread may not be: a halves'
+                // limit the translator documents, `lower::lane_slots`.)
+                12 if !ctx.divergent => Op::WriteLane { d, s: self.rng.s(), lane: self.lane() },
                 13 => Op::ReadFirst { d: self.scalar(ctx), a },
                 14..=16 if ctx.full => Op::Perm { d, a, p: self.perm() },
                 17 => Op::Reduce { f: [Alu::Add, Alu::Min, Alu::Max, Alu::Or, Alu::And, Alu::Xor][self.rng.n(6) as usize], d, a },
@@ -436,7 +438,9 @@ impl Gen {
                     let from = self.written.len();
                     let n = 1 + self.rng.n(6);
                     let then = self.block(inner, n);
-                    let other = if self.rng.one_in(2) {
+                    // (A scalar one arm wrote is not for the other: the
+                    // halves need not both have run it.)
+                    let other = if self.written.len() == from && self.rng.one_in(2) {
                         let n = 1 + self.rng.n(4);
                         self.block(inner, n)
                     } else {
@@ -554,6 +558,13 @@ fn found(n: u64) -> Option<Case> {
             op(Op::WriteLane { d: 9, s: 20, lane: Err(21) }),
             op(Op::ReadLane { d: 22, a: 10, lane: Err(20) }),
             op(Op::ReadLane { d: 23, a: 11, lane: Err(21) }),
+        ],
+        // A reduction in a branch, which halves refuse without their
+        // switches, then a write of its register by some lanes: the lanes
+        // keeping the reduction had 0.
+        1 => vec![
+            Stmt::If { c: Err(30), then: vec![op(Op::Reduce { f: Alu::Add, d: 12, a: 15 })], other: vec![], skip: true },
+            Stmt::If { c: Err(28), then: vec![op(Op::Select { d: 12, a: 15, b: 10, m: 32 })], other: vec![], skip: false },
         ],
         _ => return None,
     };
@@ -1397,6 +1408,15 @@ fn writes_halves_fuzz_cases() {
         println!("halves-fuzz: refused {n}: {why}");
     }
     std::fs::write(dir.join("list"), list).unwrap();
+}
+
+/// A value a refused read across the halves would leave is not 0 in the lanes
+/// that keep it past a later write: the program is refused.
+#[test]
+fn a_refused_read_across_the_halves_is_not_kept_as_zero() {
+    let case = case(FOUND + 1);
+    let why = translated(&words(&case, &[]), case.group, false).expect_err("refused");
+    assert!(why.contains("32-lane"), "{why}");
 }
 
 #[test]
