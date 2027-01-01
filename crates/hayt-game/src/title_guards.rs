@@ -27,31 +27,70 @@
 //! - Collisions: a pair whose object was removed meanwhile ([`collisions`]).
 //! - Legs: a ped whose physics bound is gone ([`legs`]).
 //! - Scripts: what they left behind at a session's end ([`scripts`]).
+//! - Races: a request emptied while it is worked on, a shader freed while a
+//!   frame draws with it, and a job's list that went on after its end
+//!   ([`races`]).
 //! - Record sets: one that would outgrow its 16-bit size ([`record_sets`]).
+//! - Frame pools: none asked for memory before it is made; this one is part of
+//!   the frame allocator's detour (`spin_fixes`), and needs `HAYT_SPIN_FIXES`.
+//! - Wheels: ground let go while the wheels are seen to ([`wheel_ground`]).
+//! - Junctions: one let go while a vehicle drives to it ([`junctions`]).
+//! - Wheel contacts: let go of once, by whichever thread is first
+//!   ([`wheel_contacts`]).
+//! - Children: one of an entity's that is gone ([`child_entities`]).
+//! - Models: the check of the handle that means none ([`model_check`]).
+//! - Element pool: a full one answers null ([`element_pool`]).
+//! - Kinds: an id none of the tables knows ([`kind_lookup`]).
+//! - Frame contexts: none free for a moment ([`frame_batch`]).
+//! - Breaking apart: an attachment whose bone is gone stays ([`skeleton_lookup`]).
+//! - Colliders: tables made anew before they name freed memory
+//!   ([`collider_tables`]).
+//! - Lamps: no two draw their shadows into one map ([`lamp_maps`]).
+//! - View corners: worked out in double precision ([`view_corners`]).
+//! - Paths: a link's region number is tested on both ways ([`path_regions`]).
+//! - Graphics reset: done only where it was made ready ([`reset_order`]).
+//! - Sound effects: clears on their way counted, and nothing filled or tuned
+//!   meanwhile ([`mixer_clears`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
 //! `HAYT_TITLE_GUARDS=0` leaves all of them out.
 
 mod asm;
+mod child_entities;
+mod collider_tables;
 mod collisions;
+mod element_pool;
 mod entities;
+mod frame_batch;
 mod jobs;
+mod junctions;
+mod kind_lookup;
+mod lamp_maps;
 mod legs;
 mod loading;
 mod menus;
+mod mixer_clears;
+mod model_check;
 mod objects;
+mod path_regions;
+mod races;
 mod record_sets;
 mod records;
 mod renderer;
+mod reset_order;
 mod saves;
 mod scripts;
+mod skeleton_lookup;
 mod sound;
 mod spawns;
 mod tasks;
 #[cfg(all(test, windows))]
 mod testing;
 mod vehicles;
+mod view_corners;
+mod wheel_contacts;
+mod wheel_ground;
 
 /// Code of the title: its offset in the image, and its bytes there.
 #[derive(Clone, Copy)]
@@ -241,7 +280,7 @@ fn to_say(count: u64) -> bool {
     count.is_power_of_two()
 }
 
-fn wanted(value: Option<&str>) -> bool {
+pub(crate) fn wanted(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
@@ -257,7 +296,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 19] = [
+    let guards: [(&str, Place); 37] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -277,6 +316,24 @@ pub unsafe fn install(base: usize, size: usize) {
         ("leg bounds", legs::place),
         ("script shutdown", scripts::place),
         ("record sets", record_sets::place),
+        ("emptied requests", races::place_requests),
+        ("shader in use", races::place_shader),
+        ("queue lists", races::place_queues),
+        ("wheel's ground", wheel_ground::place),
+        ("junction entrances", junctions::place),
+        ("wheel contacts", wheel_contacts::place),
+        ("child entities", child_entities::place),
+        ("model check", model_check::place),
+        ("element pool", element_pool::place),
+        ("unknown ids", kind_lookup::place),
+        ("frame contexts", frame_batch::place),
+        ("bone lookup", skeleton_lookup::place),
+        ("collider tables", collider_tables::place),
+        ("lamp maps", lamp_maps::place),
+        ("view corners", view_corners::place),
+        ("path regions", path_regions::place),
+        ("reset order", reset_order::place),
+        ("mixer clears", mixer_clears::place),
     ];
     let count = guards.len();
     let mut placed = 0;

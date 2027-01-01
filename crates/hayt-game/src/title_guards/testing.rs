@@ -1,6 +1,8 @@
 //! Memory laid out as the title's image, for the guards' tests: only the
 //! pages that are written exist.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
 };
@@ -9,6 +11,24 @@ use super::{Site, Title};
 
 /// Past every offset the guards name.
 const SIZE: usize = 0xB00_0000;
+/// Each image has addresses of its own, this far from the next: the guards
+/// allocate their stubs within 1 GiB of the code, and with the images of many
+/// tests side by side there is no free page within that reach.
+const APART: usize = 0x8000_0000;
+
+/// `SIZE` addresses with nothing of another test's near them.
+fn reserve() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0x20_0000_0000);
+    for _ in 0..1000 {
+        let at = NEXT.fetch_add(APART, Ordering::Relaxed);
+        // SAFETY: addresses kept for one test alone, or none.
+        let base = unsafe { VirtualAlloc(at as *const _, SIZE, MEM_RESERVE, PAGE_NOACCESS) };
+        if !base.is_null() {
+            return base as usize;
+        }
+    }
+    panic!("no addresses for an image");
+}
 
 /// Never freed: hooks that a test placed keep its addresses.
 pub(super) struct Image {
@@ -17,10 +37,7 @@ pub(super) struct Image {
 
 impl Image {
     pub(super) fn new(sites: &[&Site]) -> Self {
-        // SAFETY: addresses kept for this test alone.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
-        assert_ne!(base, 0);
-        let image = Self { base };
+        let image = Self { base: reserve() };
         for site in sites {
             image.write(site.at, site.bytes);
         }

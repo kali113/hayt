@@ -96,15 +96,7 @@ fn write_seh_log_raw(bytes: &[u8]) -> bool {
     if raw == 0 || bytes.is_empty() {
         return false;
     }
-    let held = (0..APPEND_TRIES).any(|_| {
-        let won = APPENDING
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
-        if !won {
-            std::thread::yield_now();
-        }
-        won
-    });
+    let held = take_appending();
     let mut written = 0u32;
     // SAFETY: `raw` is a live HANDLE owned by `SEH_LOG_FILE` for the process lifetime.
     let ok = unsafe {
@@ -188,20 +180,28 @@ fn append_to_log(text: &str) {
 /// Held while a record is appended. Wine appends at the size `fstat` gives
 /// and `pwrite`s there, so two threads appending at once can write over each
 /// other's records. A bounded spin stands in for a lock: a thread that
-/// faults while holding it delays a report but cannot stop it.
+/// faults while holding it delays a report but cannot stop it. The bound is a
+/// time: a count of tries ran out while other threads took their turns, and
+/// the record was then written over one of theirs.
 static APPENDING: AtomicBool = AtomicBool::new(false);
-const APPEND_TRIES: u32 = 1 << 16;
+const APPEND_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Takes [`APPENDING`], or answers false after [`APPEND_WAIT`].
+fn take_appending() -> bool {
+    let from = std::time::Instant::now();
+    loop {
+        if APPENDING.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+        if from.elapsed() >= APPEND_WAIT {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
 
 fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let held = (0..APPEND_TRIES).any(|_| {
-        let won = APPENDING
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
-        if !won {
-            std::thread::yield_now();
-        }
-        won
-    });
+    let held = take_appending();
     let appended = append_once(file, text);
     if held {
         APPENDING.store(false, Ordering::Release);

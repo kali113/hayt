@@ -794,64 +794,91 @@ pub fn speed_drop(base: usize) {
     }
 }
 
-/// Opt-in bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD=1`).
+/// Bounded append guard for the 47,500-entry instance array, on by default
+/// (`HAYT_INSTANCE_LIST_GUARD=0` leaves it out).
 pub fn install_instance_list_guard(base: usize, size_of_image: usize) {
-    if std::env::var_os("HAYT_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+    if instance_list_wanted(std::env::var("HAYT_INSTANCE_LIST_GUARD").ok().as_deref()) {
         instance_list::install(base, size_of_image);
     }
 }
 
+fn instance_list_wanted(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+#[test]
+fn only_a_zero_leaves_the_instance_list_guard_out() {
+    for on in [None, Some(""), Some("1")] {
+        assert!(instance_list_wanted(on), "{on:?}");
+    }
+    assert!(!instance_list_wanted(Some("0")));
+    assert!(!instance_list_wanted(Some(" 0 ")));
+}
+
 mod instance_list {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
     use hayt_game::hooks::InstanceList;
 
     const STRIDE: usize = 32;
-    const PERMITS: usize = 256;
     const CAPACITY: usize = 47_500;
+    /// The second list: the batches the visibility jobs add.
+    const BATCH: usize = 16;
+    const BATCHES: usize = 5_500;
 
     #[derive(Clone, Copy)]
     struct Layout {
         add: usize,
+        batch: usize,
         first: usize,
         end_at: usize,
-        last: usize,
+        /// Where the count of batches lies, and how many there can be.
+        batches_used: usize,
+        batches: usize,
+        settings_next_at: usize,
     }
 
     impl Layout {
         fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
-            let image_end = base.checked_add(size)?;
-            let add = base.checked_add(list.add.rva)?;
-            let first = base.checked_add(list.first)?;
-            let end_at = base.checked_add(list.end_at)?;
-            let span = end_at.checked_sub(first)?;
-            let capacity = span / STRIDE;
+            let inside = |rva: usize, len: usize| {
+                let at = base.checked_add(rva)?;
+                (rva.checked_add(len)? <= size).then_some(at)
+            };
+            let add = inside(list.add.rva, list.add.entry.len())?;
+            let batch = inside(list.batch.rva, list.batch.entry.len())?;
+            let first = inside(list.first, 0)?;
+            let end_at = inside(list.end_at, size_of::<usize>())?;
+            let batches = inside(list.batches, 0)?;
+            let batches_used = inside(list.batches_used, size_of::<u32>())?;
             if base == 0
-                || add.checked_add(list.add.entry.len())? > image_end
-                || end_at.checked_add(size_of::<usize>())? > image_end
                 || !first.is_multiple_of(align_of::<usize>())
                 || !end_at.is_multiple_of(align_of::<AtomicUsize>())
-                || !span.is_multiple_of(STRIDE)
-                || capacity != CAPACITY
-                || capacity <= PERMITS
+                || !batches_used.is_multiple_of(align_of::<AtomicU32>())
+                || end_at.checked_sub(first)? != CAPACITY * STRIDE
+                || batches_used.checked_sub(batches)? != BATCHES * BATCH
             {
                 return None;
             }
-            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
-            Some(Self { add, first, end_at, last })
+            let settings_next_at = list.settings_next_at;
+            Some(Self { add, batch, first, end_at, batches_used, batches: BATCHES, settings_next_at })
         }
 
-        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
-            let Self { first, last, end_at, .. } = self;
-            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
-                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
-                    Refusal::Capacity
-                } else {
-                    Refusal::Cursor
-                });
-            }
-            Ok(())
+        fn records(self) -> usize {
+            (self.end_at - self.first) / STRIDE
+        }
+
+        /// Records taken, by the list's next pointer.
+        fn records_used(self) -> Option<usize> {
+            // SAFETY: checked bounds and alignment.
+            let next = unsafe { AtomicUsize::from_ptr(self.end_at as *mut usize) }.load(Ordering::SeqCst);
+            let bytes = next.checked_sub(self.first)?;
+            (bytes.is_multiple_of(STRIDE) && next <= self.end_at).then_some(bytes / STRIDE)
+        }
+
+        fn batches_taken(self) -> usize {
+            // SAFETY: checked bounds and alignment.
+            unsafe { AtomicU32::from_ptr(self.batches_used as *mut u32) }.load(Ordering::SeqCst) as usize
         }
     }
 
@@ -859,46 +886,98 @@ mod instance_list {
     enum Refusal {
         Capacity,
         Cursor,
-        Permit,
     }
 
-    struct Permit<'a>(&'a AtomicUsize);
+    /// Places of a list that a call running now may take: counted before the
+    /// list is read and until the call is over, so no two calls are promised
+    /// the same, and none has to be held back.
+    struct Claim<'a> {
+        taken: &'a AtomicUsize,
+        places: usize,
+    }
 
-    impl<'a> Permit<'a> {
-        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
-            active
-                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-                    n.checked_add(1).filter(|&next| next <= PERMITS)
-                })
-                .map_err(|_| Refusal::Permit)?;
-            Ok(Self(active))
+    impl<'a> Claim<'a> {
+        /// Up to `wanted` of `most` places, of which `used` says how many are.
+        fn take(taken: &'a AtomicUsize, most: usize, wanted: usize, used: impl Fn() -> usize) -> Option<Self> {
+            let mut places = wanted;
+            while places != 0 {
+                let others = taken.fetch_add(places, Ordering::SeqCst);
+                let claim = Self { taken, places };
+                let room = most.saturating_sub(others.saturating_add(used()));
+                if room >= places {
+                    return Some(claim);
+                }
+                drop(claim);
+                places = room;
+            }
+            None
         }
     }
 
-    impl Drop for Permit<'_> {
+    impl Drop for Claim<'_> {
         fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Release);
+            self.taken.fetch_sub(self.places, Ordering::SeqCst);
         }
     }
 
     fn forward(
         layout: Layout,
-        active: &AtomicUsize,
-        cursor: impl FnOnce() -> usize,
+        records: &AtomicUsize,
         original: impl FnOnce(usize) -> usize,
         instance: usize,
     ) -> Result<usize, Refusal> {
-        let _permit = Permit::take(active)?;
-        layout.check_cursor(cursor())?;
+        let used = || layout.records_used();
+        if used().is_none() {
+            return Err(Refusal::Cursor);
+        }
+        let _claim = Claim::take(records, layout.records(), 1, || used().unwrap_or(layout.records()))
+            .ok_or(Refusal::Capacity)?;
         Ok(original(instance))
     }
 
+    /// One job's batch: cut to the room there is, and to nothing where there
+    /// is no place among the batches. Answers how many records were left out.
+    ///
+    /// # Safety
+    /// `job` and `batch` are the title's, as [`InstanceList::batch`] says.
+    unsafe fn forward_batch(
+        layout: Layout,
+        records: &AtomicUsize,
+        batches: &AtomicUsize,
+        job: *const usize,
+        batch: *mut u8,
+        original: impl FnOnce() -> usize,
+    ) -> (u32, usize) {
+        // SAFETY: by contract.
+        let (list, count) = unsafe {
+            let count = batch.add(4).cast::<u32>();
+            (*((*job + layout.settings_next_at) as *const usize), count)
+        };
+        // SAFETY: as above.
+        let found = unsafe { count.read() };
+        if list != layout.end_at || found == 0 {
+            return (0, original());
+        }
+        let place = Claim::take(batches, layout.batches, 1, || layout.batches_taken());
+        let room = place.as_ref().and_then(|_| {
+            let used = || layout.records_used().unwrap_or(layout.records());
+            Claim::take(records, layout.records(), found as usize, used)
+        });
+        let kept = room.as_ref().map_or(0, |claim| claim.places as u32);
+        if kept < found {
+            // SAFETY: the job's own count, which the title's function reads next.
+            unsafe { count.write(kept) };
+        }
+        (found - kept, original())
+    }
+
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL_BATCH: AtomicUsize = AtomicUsize::new(0);
     static LAYOUT: OnceLock<Layout> = OnceLock::new();
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static RECORDS_TAKEN: AtomicUsize = AtomicUsize::new(0);
+    static BATCHES_TAKEN: AtomicUsize = AtomicUsize::new(0);
     static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
     static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
-    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
 
     fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
         next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
@@ -907,13 +986,12 @@ mod instance_list {
         .is_ok()
     }
 
-    fn refused(reason: Refusal) -> usize {
+    fn refused(reason: Refusal, records: u64) {
         let count = match reason {
             Refusal::Capacity => &CAPACITY_DROPS,
             Refusal::Cursor => &CURSOR_DROPS,
-            Refusal::Permit => &PERMIT_DROPS,
         };
-        count.fetch_add(1, Ordering::Relaxed);
+        count.fetch_add(records, Ordering::Relaxed);
         static START: OnceLock<Instant> = OnceLock::new();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
@@ -921,11 +999,9 @@ mod instance_list {
                 ?reason,
                 capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
                 invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
-                permits = PERMIT_DROPS.load(Ordering::Relaxed),
                 "instance list: skipped an append"
             );
         }
-        0
     }
 
     extern "system" fn add(instance: usize) -> usize {
@@ -936,17 +1012,25 @@ mod instance_list {
         let Some(&layout) = LAYOUT.get() else { return 0 };
         // SAFETY: the loader published the displaced entry with this ABI.
         let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
-        forward(
-            layout,
-            &ACTIVE,
-            || {
-                // SAFETY: checked entry bytes, bounds and alignment.
-                unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
-            },
-            |arg| original(arg),
-            instance,
-        )
-        .unwrap_or_else(refused)
+        forward(layout, &RECORDS_TAKEN, |arg| original(arg), instance).unwrap_or_else(|why| {
+            refused(why, 1);
+            0
+        })
+    }
+
+    extern "system" fn add_batch(job: *const usize, batch: *mut u8) -> usize {
+        let trampoline = ORIGINAL_BATCH.load(Ordering::Acquire);
+        let (true, Some(&layout)) = (trampoline != 0, LAYOUT.get()) else { return 0 };
+        // SAFETY: the loader published the displaced entry with this ABI.
+        let original: extern "system" fn(*const usize, *mut u8) -> usize = unsafe { std::mem::transmute(trampoline) };
+        // SAFETY: the title's own arguments.
+        let (left, answer) = unsafe {
+            forward_batch(layout, &RECORDS_TAKEN, &BATCHES_TAKEN, job, batch, || original(job, batch))
+        };
+        if left != 0 {
+            refused(Refusal::Capacity, u64::from(left));
+        }
+        answer
     }
 
     pub(super) fn install(base: usize, size: usize) {
@@ -958,21 +1042,160 @@ mod instance_list {
             tracing::warn!("instance list: invalid image layout");
             return;
         };
-        // SAFETY: checked bounds inside the mapped image.
-        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
-        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
-            tracing::warn!("instance list: unexpected entry or already installed");
+        let places = [
+            (layout.add, list.add, add as *const () as usize, &ORIGINAL),
+            (layout.batch, list.batch, add_batch as *const () as usize, &ORIGINAL_BATCH),
+        ];
+        // Both or neither: they count the same room.
+        for (at, function, ..) in &places {
+            // SAFETY: checked bounds inside the mapped image.
+            let bytes = unsafe { std::slice::from_raw_parts(*at as *const u8, function.entry.len()) };
+            if bytes != function.entry {
+                tracing::warn!("instance list: unexpected entry");
+                return;
+            }
+        }
+        if LAYOUT.set(layout).is_err() {
+            tracing::warn!("instance list: already installed");
             return;
         }
-        // SAFETY: before title threads start; loader compares bytes again.
-        match unsafe {
-            hayt_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
-        } {
-            Ok(()) => {
-                println!("instance guard on (47,500-entry array; HAYT_INSTANCE_LIST_GUARD=1)");
-                tracing::info!("instance list: bounded append guard installed");
+        for (at, function, hook, original) in places {
+            // SAFETY: before title threads start; loader compares bytes again.
+            if let Err(e) =
+                unsafe { hayt_loader::detour(at, function.entry, function.rip_relative, hook, original) }
+            {
+                tracing::warn!("instance list: detour failed: {e}");
+                return;
             }
-            Err(e) => tracing::warn!("instance list: detour failed: {e}"),
+        }
+        println!("instance guard on (47,500-entry array and its 5,500 batches)");
+        tracing::info!("instance list: bounded append guards installed");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A list of `records` places with `used` of them taken, and `batches`
+        /// batch places with `noted` of them taken.
+        struct Made {
+            // The records are never written: only where the next one goes.
+            memory: Box<[usize; 2]>,
+            noted: Box<AtomicU32>,
+            layout: Layout,
+        }
+
+        fn made(records: usize, used: usize, batches: usize, noted: u32) -> Made {
+            let memory = Box::new([0usize; 2]);
+            let noted = Box::new(AtomicU32::new(noted));
+            let end_at = (&raw const memory[1]) as usize;
+            let first = end_at - records * STRIDE;
+            let layout = Layout {
+                add: 0,
+                batch: 0,
+                first,
+                end_at,
+                batches_used: noted.as_ptr() as usize,
+                batches,
+                settings_next_at: 8,
+            };
+            let made = Made { memory, noted, layout };
+            made.next().store(first + used * STRIDE, Ordering::SeqCst);
+            made
+        }
+
+        impl Made {
+            fn next(&self) -> &AtomicUsize {
+                // SAFETY: the word this made for it.
+                unsafe { AtomicUsize::from_ptr(self.layout.end_at as *mut usize) }
+            }
+
+            fn used(&self) -> usize {
+                let _kept = &self.memory;
+                (self.next().load(Ordering::SeqCst) - self.layout.first) / STRIDE
+            }
+
+            /// The title's batch function: takes the room and a place for the
+            /// batch, with no test of either.
+            fn titles(&self, batch: &[u32; 2]) -> usize {
+                if batch[1] != 0 {
+                    self.next().fetch_add(batch[1] as usize * STRIDE, Ordering::SeqCst);
+                    self.noted.fetch_add(1, Ordering::SeqCst);
+                }
+                0
+            }
+
+            /// One batch of `found` records through the guard, for the list of
+            /// `other` if not this one. Answers how many were left out.
+            fn add(&self, found: u32, other: usize) -> u32 {
+                let settings = [0usize, if other == 0 { self.layout.end_at } else { other }];
+                let job = settings.as_ptr() as usize;
+                let mut batch = [0u32, found];
+                let (records, batches) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let words = batch.as_mut_ptr();
+                // SAFETY: a job and a batch of the shape named.
+                let (left, _) = unsafe {
+                    forward_batch(self.layout, &records, &batches, &job, words.cast(), || self.titles(&*words.cast()))
+                };
+                assert_eq!((records.load(Ordering::SeqCst), batches.load(Ordering::SeqCst)), (0, 0));
+                left
+            }
+        }
+
+        #[test]
+        fn the_layout_is_the_two_lists_of_their_sizes() {
+            let list = hayt_game::hooks::hooks().instance_list.unwrap();
+            let layout = Layout::checked(0x1_4000_0000, 0x1000_0000, list).unwrap();
+            assert_eq!((layout.records(), layout.batches), (47_500, 5_500));
+            assert!(Layout::checked(0x1_4000_0000, list.end_at, list).is_none());
+            assert!(Layout::checked(0, 0x1000_0000, list).is_none());
+            let moved = InstanceList { batches_used: list.batches_used + 16, ..list };
+            assert!(Layout::checked(0x1_4000_0000, 0x1000_0000, moved).is_none());
+        }
+
+        #[test]
+        fn a_batch_is_cut_to_the_room_left() {
+            let list = made(400, 100, 3, 0);
+            assert_eq!((list.add(300, 0), list.used()), (0, 400));
+            let list = made(400, 390, 3, 0);
+            assert_eq!((list.add(320, 0), list.used(), list.noted.load(Ordering::SeqCst)), (310, 400, 1));
+            assert_eq!((list.add(320, 0), list.used(), list.noted.load(Ordering::SeqCst)), (320, 400, 1));
+            // No place among the batches: none of it.
+            let list = made(400, 0, 3, 3);
+            assert_eq!((list.add(20, 0), list.used(), list.noted.load(Ordering::SeqCst)), (20, 0, 3));
+            // Another list's job is left as it is, and so is an empty batch.
+            assert_eq!((list.add(500, 0x1234), list.used()), (0, 500));
+            assert_eq!(list.add(0, 0), 0);
+        }
+
+        #[test]
+        fn one_record_takes_the_last_place_and_no_more() {
+            let list = made(4, 3, 1, 0);
+            let records = AtomicUsize::new(0);
+            let take = |next: &AtomicUsize| {
+                next.fetch_add(STRIDE, Ordering::SeqCst);
+                7
+            };
+            assert_eq!(forward(list.layout, &records, |_| take(list.next()), 0), Ok(7));
+            assert_eq!(forward(list.layout, &records, |_| take(list.next()), 0), Err(Refusal::Capacity));
+            assert_eq!((list.used(), records.load(Ordering::SeqCst)), (4, 0));
+            list.next().store(list.layout.first + 1, Ordering::SeqCst);
+            assert_eq!(forward(list.layout, &records, |_| 7, 0), Err(Refusal::Cursor));
+        }
+
+        #[test]
+        fn calls_at_once_are_not_promised_the_same_places() {
+            let (taken, used) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        while let Some(claim) = Claim::take(&taken, 10_000, 7, || used.load(Ordering::SeqCst)) {
+                            assert!(used.fetch_add(claim.places, Ordering::SeqCst) + claim.places <= 10_000);
+                        }
+                    });
+                }
+            });
+            assert!(used.load(Ordering::SeqCst) <= 10_000 && used.load(Ordering::SeqCst) > 10_000 - 7 * 4);
         }
     }
 }

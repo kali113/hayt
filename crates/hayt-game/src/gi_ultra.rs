@@ -7,6 +7,10 @@
 //! The same table says at which quality levels reflections are traced at half the render size, by three switches:
 //! opaque surfaces, see-through ones, water. At the full size the title draws no water reflections at all, so the
 //! water keeps the half size at every level, also with full-resolution reflections and on Ultra.
+//!
+//! With half-size reflections brought up to the full size, the program that fills the pixels of glass and water that
+//! got no ray of their own this frame writes the neighbour's distance and black for its colour, which the next pass
+//! averages in: dark dots that jump about. It copies the colour too now (see NOTICE). Always on.
 
 pub(super) const TABLE: usize = 0x06b4_d760;
 const ROW: usize = 0x100;
@@ -39,6 +43,22 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
         let start = ROW + range;
         table.copy_within(start..start + 16, 3 * ROW + range);
     }
+    true
+}
+
+/// The fill program's copy of the switch for bringing half-size reflections up, which no other program reads:
+/// `movzx eax, byte [6B4DF58h]` ahead of the store into its constants.
+const FILL: usize = 0x0358_f388;
+const FILL_BLACK: [u8; 7] = [0x0F, 0xB6, 0x05, 0xC9, 0xEB, 0x5B, 0x03];
+/// `mov eax, 0`, which leaves the flags, and a two-byte `nop`.
+const FILL_COLOUR: [u8; 7] = [0xB8, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
+
+/// Has the fill copy the colour too, where `code` is the instruction this was written for.
+pub(super) fn copy_colour(code: &mut [u8]) -> bool {
+    if code != FILL_BLACK {
+        return false;
+    }
+    code.copy_from_slice(&FILL_COLOUR);
     true
 }
 
@@ -146,6 +166,16 @@ pub fn install(base: usize, size_of_image: usize, full_reflections: bool, grow_p
             tracing::warn!("gi_ultra: heap size table did not match expected layout; leaving Series X render-target heap unchanged");
         }
     }
+    if FILL + FILL_BLACK.len() <= size_of_image {
+        // SAFETY: verified within the mapped image; read into a scratch copy first.
+        let orig = unsafe { std::slice::from_raw_parts((base + FILL) as *const u8, FILL_BLACK.len()) }.to_vec();
+        let mut copy = orig.clone();
+        if copy_colour(&mut copy) && hayt_loader::patch_code(base as u64, FILL as u32, &orig, &copy) {
+            tracing::info!("gi_ultra: pixels of glass and water without a ray of their own take their neighbour's colour");
+        } else {
+            tracing::warn!("gi_ultra: the reflection fill is not the code expected; dark dots in glass stay");
+        }
+    }
     if TABLE + SIZE > size_of_image {
         return;
     }
@@ -191,6 +221,26 @@ mod tests {
             }
         }
         table
+    }
+
+    #[test]
+    fn the_fill_copies_the_colour_in_place_of_black() {
+        // What is read is the switch, and what takes its place sets the same register, whole, to 0.
+        let reads = i32::from_le_bytes(FILL_BLACK[3..].try_into().unwrap());
+        assert_eq!(FILL + FILL_BLACK.len() + reads as usize, 0x06b4_df58);
+        assert_eq!((FILL_COLOUR[0], &FILL_COLOUR[1..5], &FILL_COLOUR[5..]), (0xB8, &[0; 4][..], &[0x66, 0x90][..]));
+        let mut code = FILL_BLACK;
+        assert!(copy_colour(&mut code));
+        assert_eq!(code, FILL_COLOUR);
+        assert!(!copy_colour(&mut code), "once");
+        for at in 0..FILL_BLACK.len() {
+            let mut other = FILL_BLACK;
+            other[at] ^= 1;
+            let before = other;
+            assert!(!copy_colour(&mut other));
+            assert_eq!(other, before);
+        }
+        assert!(!copy_colour(&mut [0x0F, 0xB6, 0x05]));
     }
 
     #[test]

@@ -721,6 +721,99 @@ lower/cfg.rs and lower/valu.rs: lanes of a VGPR that hold scalars, carried per
 thread, adapted from Troy by fugegate (https://github.com/fugegate/troy,
 GPL-3.0-or-later), a fork of MacBox GDK, changed for Hayt (no switch).
 
+Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
+----------------------------------------------------------
+- crates/hayt-game/src/spin_fixes.rs: a frame pool asked for memory before the
+  title made it is waited for, adapted from Darner by trustno1-coder
+  (https://git.gtahub.st/TrustNo1/Darner, commit 94172d25), changed for Hayt:
+  in the allocator's detour, before any of the pool's words is read.
+- crates/hayt-game/src/title_guards/races.rs: guards of a request emptied while
+  it is worked on, a shader freed while a frame draws with it and a job's list
+  that went on after its end, adapted from Darner by trustno1-coder
+  (https://git.gtahub.st/TrustNo1/Darner, commits aa6a3bd0 and 7e3f2378),
+  changed for Hayt.
+- crates/hayt-game/src/title_guards/wheel_ground.rs: a wheel whose ground was
+  let go, adapted from Tequila by recompdev
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/junctions.rs: a junction let go while a
+  vehicle drives to it, adapted from Tequila by recompdev
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/wheel_contacts.rs: the object of what the
+  wheels touch is ended once, adapted from Tequila by recompdev
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt:
+  the pointer is taken by an exchange in place of a hook.
+- crates/hayt-game/src/title_guards/child_entities.rs: a child entity that is
+  gone is left out, adapted from larp-more-better v0.6.3 by UnknownSafe
+  (commit af6892c, GPL-3.0-or-later) by way of Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/model_check.rs: the check of the handle
+  that means no model, adapted from Kelvaroq-Resurrectum 0.4.0 and Suspect
+  Classic (GPL-3.0-or-later) by way of Tequila
+  (https://github.com/recompdev/tequila), changed for Hayt.
+- crates/hayt-game/src/title_guards/element_pool.rs: a full element pool
+  answers null, adapted from larp-more-better v0.6.3 by UnknownSafe
+  (GPL-3.0-or-later) by way of Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/kind_lookup.rs: an id of none of the
+  tables, adapted from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which has it
+  from earlier ports through Tequila (https://github.com/recompdev/tequila);
+  the fault was also guarded in Vodka Continued
+  (https://git.gtahub.st/ClemEsBot1/vodka-continued). All GPL-3.0-or-later,
+  changed for Hayt.
+- crates/hayt-game/src/title_guards/frame_batch.rs: a take of a frame's job
+  context waits for a free one, adapted from Vodka Continued
+  (https://git.gtahub.st/ClemEsBot1/vodka-continued, GPL-3.0-or-later; the
+  recovery by switchboy and BigBungus1234), changed for Hayt: a stub on the
+  test of the free list in place of an exception handler.
+- crates/hayt-game/src/title_guards/skeleton_lookup.rs: attachments moved as a
+  thing breaks in two, adapted from PengVIn (GPL-3.0-or-later; https://git.gtahub.st/joshdude/PengVIn),
+  changed for Hayt: the title's own lookup runs behind the tests.
+- crates/hayt-game/src/title_guards/collider_tables.rs: the tables of an
+  animation's colliders, adapted from PengVIn (GPL-3.0-or-later; https://git.gtahub.st/joshdude/PengVIn),
+  changed for Hayt.
+- crates/hayt-game/src/gi_ultra.rs: no dark dots in reflecting glass and
+  water, adapted from Vodka but my way by JonasGMorsch
+  (https://github.com/JonasGMorsch/Vodka-but-my-way, commit 39a6aa9d,
+  GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-loader/src/masked.rs: a match of a masked store's bytes inside
+  another instruction is left alone, adapted from Palmera by maxritter
+  (https://github.com/maxritter/palmera, GPL-3.0-or-later), changed for Hayt:
+  only a match inside a function of the image's table is tested.
+- crates/hayt-game/src/weather.rs: the weather watchdog no longer takes the
+  save's "cheat used" flag for "clock stopped", as found in larp-more-better
+  (https://github.com/larp-more-better/larp-more-better, issue 1130 and pull
+  request 1182, GPL-3.0-or-later).
+- crates/hayt-game/src/title_guards/lamp_maps.rs: two lamps no longer share a
+  shadow map, adapted from EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), changed for
+  Hayt: with more small lamps than maps the title's own place stays.
+- crates/hayt-game/src/title_guards/view_corners.rs: the corners of the view in
+  double precision, adapted from EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), which
+  names Mandy for the finding; changed for Hayt.
+- apps/hayt/src/hooks.rs: the second list that goes with the instance list,
+  the visibility jobs' batches, is bounded too and places are counted before
+  the list is read, adapted from Mandy
+  (https://git.getmandy.ch/Mandy/Mandy, commit 6757580b1, GPL-3.0-or-later),
+  changed for Hayt.
+- crates/hayt-game/src/title_guards/path_regions.rs: the untested region of a
+  path link, adapted from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/reset_order.rs: a graphics reset needs both
+  answers, adapted from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/mixer_clears.rs: the clears of a group of
+  sound effects are counted, adapted from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt: a
+  stub on the setting in place of rewritten title code.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

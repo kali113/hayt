@@ -6,11 +6,62 @@
 //! copies title memory whole: about 129 GB per frame once the world
 //! streams in. Knowing where the title uses these stores is the
 //! first step to patching them so tracking can come back on. The scan
-//! reads bytes, not decoded instructions, so a match inside another
-//! instruction's bytes is possible, though rare.
+//! matches bytes, and the matches are patched, so one that lies inside
+//! another instruction (in a number or an offset it carries) would damage
+//! that instruction. A match in a function the image's table names is kept
+//! only where decoding from the function's start arrives at it (see NOTICE);
+//! elsewhere there is nothing to decode from, and it is kept.
 
 use hayt_pe::ImageInfo;
-use hayt_pe::layout::section_flags;
+use hayt_pe::layout::{data_directory_offset, dir, read_u32, section_flags};
+use iced_x86::{Decoder, DecoderOptions, Instruction};
+
+/// The functions of the image's table (`.pdata`), as `(start, end)` RVAs by
+/// their starts.
+fn functions(info: &ImageInfo, bytes: &[u8]) -> Vec<(u32, u32)> {
+    let table = || {
+        let entry = data_directory_offset(bytes, dir::EXCEPTION)?;
+        let (rva, size) = (read_u32(bytes, entry)?, read_u32(bytes, entry + 4)?);
+        let at = info.rva_to_file_offset(rva)? as usize;
+        bytes.get(at..at.checked_add(size as usize)?)
+    };
+    let mut functions: Vec<(u32, u32)> = table()
+        .unwrap_or_default()
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .filter_map(|entry| Some((read_u32(entry, 0)?, read_u32(entry, 4)?)))
+        .filter(|&(start, end)| start < end)
+        .collect();
+    functions.sort_unstable();
+    functions
+}
+
+/// Whether an instruction may start at `rva`: false only where the function
+/// it lies in decodes to one that reaches across it. `code` is the section
+/// at `section`.
+fn may_start(code: &[u8], section: u32, functions: &[(u32, u32)], rva: u32) -> bool {
+    let before = functions.partition_point(|&(start, _)| start <= rva);
+    let Some(&(start, end)) = functions[..before].last() else {
+        return true;
+    };
+    if rva >= end || start < section {
+        return true;
+    }
+    let Some(code) = code.get((start - section) as usize..) else {
+        return true;
+    };
+    let mut decoder = Decoder::with_ip(64, code, u64::from(start), DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    while decoder.can_decode() && decoder.ip() < u64::from(rva) {
+        decoder.decode_out(&mut instruction);
+        // Data among the code: what follows it is read out of step.
+        if instruction.is_invalid() {
+            return true;
+        }
+    }
+    decoder.ip() == u64::from(rva)
+}
 
 /// One masked store found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +112,7 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
 /// Every masked store in the executable sections of `bytes` (the image
 /// file `info` was parsed from), by RVA.
 pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
+    let functions = functions(info, bytes);
     let mut found = Vec::new();
     for s in info
         .sections
@@ -77,6 +129,7 @@ pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
                 if let Some(rva) = u32::try_from(at)
                     .ok()
                     .and_then(|off| s.rva.checked_add(off))
+                    .filter(|&rva| may_start(code, s.rva, &functions, rva))
                 {
                     found.push(MaskedStore { rva, kind, wide });
                 }
@@ -148,6 +201,85 @@ mod tests {
             has_load_config: false,
             codeview: None,
         }
+    }
+
+    /// A PE32+ file with `code` at RVA 0x1000 and the function table
+    /// `functions` (start and end RVAs) at RVA 0x2000.
+    fn pe(code: &[u8], functions: &[(u32, u32)]) -> Vec<u8> {
+        let mut file = vec![0u8; 0x600];
+        let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, b"MZ");
+        put(0x3C, &0x80u32.to_le_bytes());
+        put(0x80, b"PE\0\0");
+        put(0x84, &0x8664u16.to_le_bytes()); // machine
+        put(0x86, &2u16.to_le_bytes()); // sections
+        put(0x94, &0xF0u16.to_le_bytes()); // optional header
+        put(0x96, &0x22u16.to_le_bytes()); // executable
+        let opt = 0x98;
+        put(opt, &0x20Bu16.to_le_bytes());
+        put(opt + 24, &0x1_4000_0000u64.to_le_bytes()); // image base
+        put(opt + 32, &0x1000u32.to_le_bytes()); // section alignment
+        put(opt + 36, &0x200u32.to_le_bytes()); // file alignment
+        put(opt + 56, &0x3000u32.to_le_bytes()); // image size
+        put(opt + 60, &0x200u32.to_le_bytes()); // headers
+        put(opt + 68, &2u16.to_le_bytes()); // subsystem
+        put(opt + 108, &16u32.to_le_bytes()); // directories
+        put(opt + 112 + 3 * 8, &0x2000u32.to_le_bytes());
+        put(opt + 112 + 3 * 8 + 4, &(functions.len() as u32 * 12).to_le_bytes());
+        for (n, (name, rva, at, flags)) in
+            [(b".text\0\0\0", 0x1000u32, 0x200u32, 0x6000_0020u32), (b".pdata\0\0", 0x2000, 0x400, 0x4000_0040)]
+                .into_iter()
+                .enumerate()
+        {
+            let header = opt + 0xF0 + n * 40;
+            put(header, name);
+            put(header + 8, &0x200u32.to_le_bytes());
+            put(header + 12, &rva.to_le_bytes());
+            put(header + 16, &0x200u32.to_le_bytes());
+            put(header + 20, &at.to_le_bytes());
+            put(header + 36, &flags.to_le_bytes());
+        }
+        put(0x200, code);
+        for (n, (start, end)) in functions.iter().enumerate() {
+            put(0x400 + n * 12, &start.to_le_bytes());
+            put(0x400 + n * 12 + 4, &end.to_le_bytes());
+        }
+        file
+    }
+
+    const STORE: [u8; 5] = [0xc4, 0xe2, 0x45, 0x8e, 0x30];
+
+    fn found_at(code: &[u8], functions: &[(u32, u32)]) -> Vec<u32> {
+        let file = pe(code, functions);
+        let info = ImageInfo::parse(&file).unwrap();
+        masked_stores(&info, &file).iter().map(|s| s.rva).collect()
+    }
+
+    #[test]
+    fn bytes_inside_another_instruction_are_not_a_store() {
+        // mov rax, imm64 holding a store's bytes; the store itself; ret.
+        let code = [&[0x48, 0xB8][..], &STORE, &[0, 0, 0], &STORE, &[0xC3]].concat();
+        let end = 0x1000 + code.len() as u32;
+        assert_eq!(found_at(&code, &[(0x1000, end)]), [0x100A]);
+        // The same inside a displacement: mov byte [rax+disp32], 45h..
+        let code = [&[0xC7, 0x80][..], &STORE, &[0, 0, 0], &[0xC3]].concat();
+        assert_eq!(found_at(&code, &[(0x1000, 0x1000 + code.len() as u32)]), [0u32; 0]);
+    }
+
+    #[test]
+    fn a_match_in_code_without_function_bounds_is_kept() {
+        let code = [&[0x48, 0xB8][..], &STORE, &[0, 0, 0], &STORE, &[0xC3]].concat();
+        // No table at all, and a table that names other code only.
+        for functions in [&[][..], &[(0x1100, 0x1180)], &[(0x1000, 0x1002)]] {
+            assert_eq!(found_at(&code, functions), [0x1002, 0x100A], "{functions:x?}");
+        }
+    }
+
+    #[test]
+    fn a_match_behind_bytes_that_decode_to_nothing_is_kept() {
+        // 06h is no instruction of 64-bit code: data in the function.
+        let code = [&[0x06, 0x48, 0xB8][..], &STORE, &[0xC3]].concat();
+        assert_eq!(found_at(&code, &[(0x1000, 0x1000 + code.len() as u32)]), [0x1003]);
     }
 
     #[test]
@@ -506,8 +638,7 @@ fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], 
 pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-        VirtualAlloc, VirtualProtect,
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
@@ -534,30 +665,16 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
     if stores.is_empty() {
         return 0;
     }
-    // Trampolines within reach of a rel32 jump: below the image first.
+    // Trampolines within reach of a rel32 jump from every site, below the
+    // image or above it: where Wine puts an image, nothing below it may be
+    // free to have.
     const SIZE: usize = 1 << 20;
-    let mut pool = std::ptr::null_mut();
-    for step in 1..2048u64 {
-        let Some(want) = base.checked_sub(step << 20) else {
-            break;
-        };
-        // SAFETY: a plain reservation at a hint; failure returns null.
-        pool = unsafe {
-            VirtualAlloc(
-                want as *const _,
-                SIZE,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
-        if !pool.is_null() {
-            break;
-        }
-    }
-    if pool.is_null() {
+    let sites_end = stores.iter().map(|(rva, _)| *rva as usize + 16).max().unwrap_or(0);
+    let Ok(pool) = crate::tls::near_image(base as usize, sites_end, SIZE) else {
         tracing::warn!("no memory near the image for masked store trampolines");
         return 0;
-    }
+    };
+    let pool = pool.cast::<core::ffi::c_void>();
     let mut used = 0usize;
     let mut patched = 0;
     for (rva, store) in &stores {

@@ -73,7 +73,6 @@ pub struct WeatherGlobals {
     pub script_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
-    pub clock_paused_flag: usize,
     pub clock: usize,
     pub frame_dt: usize,
     pub clock_time_scale: usize,
@@ -140,7 +139,7 @@ pub struct SettingsManager {
     pub hdr_paper_white: usize,
 }
 
-/// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD=1`).
+/// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD`).
 #[derive(Debug, Clone, Copy)]
 pub struct InstanceList {
     pub add: Function,
@@ -148,6 +147,17 @@ pub struct InstanceList {
     pub first: usize,
     /// RVA of the next-record pointer immediately after the array.
     pub end_at: usize,
+    /// `add(job, batch)`: appends the `u32` at `batch + 4` records that lie at
+    /// `batch + 10h` in one piece, up to 320, and notes the batch in a second
+    /// list. It does nothing with none. The job's first word is its settings.
+    pub batch: Function,
+    /// In a job's settings: the address of the next-record pointer of the list
+    /// the job adds to.
+    pub settings_next_at: usize,
+    /// RVA of the second list, of 16-byte places.
+    pub batches: usize,
+    /// RVA of its count (`u32`), right after its last place.
+    pub batches_used: usize,
 }
 
 /// The hooks in the title's code.
@@ -185,7 +195,7 @@ pub struct Hooks {
     pub aim_vignette: Option<AimVignette>,
     /// The title's frame settings manager (for `motion_blur`, `motion_blur_limit`, `motion_blur_scale`).
     pub settings: Option<SettingsManager>,
-    /// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD=1`).
+    /// Bounded append guard for the 47,500-entry instance array (`HAYT_INSTANCE_LIST_GUARD`).
     pub instance_list: Option<InstanceList>,
     /// Offset in the image of the texture streaming motion state (`+0x10` camera speed `f32`,
     /// `+0x30` speed threshold `f32`, used by `HAYT_NO_SPEED_DROP=1`).
@@ -352,7 +362,6 @@ const HOOKS: Hooks = Hooks {
             script_mutex: 0xAAD_44E0,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
-            clock_paused_flag: 0x7F0_28B3,
             clock: 0xAB5_CDC0,
             frame_dt: 0xABB_EF4C,
             clock_time_scale: 0xAB4_9E78,
@@ -426,6 +435,14 @@ const HOOKS: Hooks = Hooks {
         },
         first: 0x940_BFF0,
         end_at: 0x957_F170,
+        batch: Function {
+            rva: 0x4F2_AAD0,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        settings_next_at: 0x2_8578,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
     }),
     motion_state: Some(0x98D_7800),
 };
