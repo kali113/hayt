@@ -677,6 +677,11 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   pages are opened while no other read writes.
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- crates/hayt-hle/src/modules/xasync.rs (Monitors and
+  XTaskQueueUnregisterMonitor): unregistering a task queue monitor waits for a
+  call of it under way, and one unregistered is not called, adapted from MacBox
+  GDK's fork by ZhongDev (https://github.com/ZhongDev/macbox-gdk, commit
+  020164b), changed for Hayt.
 
 No game files
 -------------

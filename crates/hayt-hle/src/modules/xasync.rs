@@ -257,11 +257,21 @@ impl Pool {
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitors: Mutex<Monitors>,
+    /// A monitor's call ended.
+    monitor_returned: Condvar,
     terminated: Arc<AtomicBool>,
     /// Delayed callbacks still waiting out their delay, in submission
     /// order: terminating the queue cancels them with the queued ones.
     delayed: Mutex<BTreeMap<u64, Task>>,
+}
+
+#[derive(Default)]
+struct Monitors {
+    /// Token, context and callback.
+    registered: Vec<(u64, usize, usize)>,
+    /// Calls under way, by token and thread.
+    running: Vec<(u64, std::thread::ThreadId)>,
 }
 
 impl Queue {
@@ -269,6 +279,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            monitor_returned: Condvar::new(),
             terminated: Arc::new(AtomicBool::new(false)),
             delayed: Mutex::default(),
         })
@@ -334,12 +345,27 @@ impl Queue {
         if let Some(task) = immediate {
             task.run();
         }
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
-        for (_, context, callback) in monitors {
+        // Copied out: a monitor may unregister itself. One unregistered
+        // since is not called, and unregistering waits for one that is.
+        let monitors = lock(&self.monitors).registered.clone();
+        let me = std::thread::current().id();
+        for monitor in monitors {
+            let (token, context, callback) = monitor;
+            {
+                let mut monitors = lock(&self.monitors);
+                if !monitors.registered.contains(&monitor) {
+                    continue;
+                }
+                monitors.running.push((token, me));
+            }
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
+            let mut monitors = lock(&self.monitors);
+            if let Some(i) = monitors.running.iter().position(|&r| r == (token, me)) {
+                monitors.running.swap_remove(i);
+            }
+            self.monitor_returned.notify_all();
         }
     }
 }
@@ -513,15 +539,26 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    lock(&queue.monitors).registered.push((id, context as usize, callback as usize));
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
 }
 
+/// Returns once no call of the monitor is under way, so the title may free
+/// its context; at once from inside such a call, which cannot wait for itself.
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let me = std::thread::current().id();
+        let mut monitors = lock(&queue.monitors);
+        monitors.registered.retain(|m| m.0 != token);
+        if !monitors.running.contains(&(token, me)) {
+            drop(
+                queue
+                    .monitor_returned
+                    .wait_while(monitors, |m| m.running.iter().any(|r| r.0 == token)),
+            );
+        }
     }
 }
 
@@ -1352,6 +1389,111 @@ mod tests {
         assert_eq!(begin(&mut block, left), E_INVALIDARG);
         XAsyncComplete(&mut block, E_ABORT, 0);
         assert!(call(&mut block).is_none());
+    }
+
+    /// A callback that says it has started, then waits to be let go.
+    struct Held {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        returned: AtomicBool,
+    }
+
+    impl Held {
+        fn new() -> (Box<Held>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (entered, started) = std::sync::mpsc::channel();
+            let (go, release) = std::sync::mpsc::channel();
+            let release = Mutex::new(release);
+            (Box::new(Held { entered, release, returned: AtomicBool::new(false) }), started, go)
+        }
+
+        fn run(context: *mut c_void) {
+            // SAFETY: the test's `Held`, alive until its callbacks returned.
+            let held = unsafe { &*context.cast::<Held>() };
+            let _ = held.entered.send(());
+            let _ = lock(&held.release).recv_timeout(Duration::from_secs(5));
+            held.returned.store(true, Ordering::SeqCst);
+        }
+
+        fn context(&self) -> *mut c_void {
+            std::ptr::from_ref(self).cast_mut().cast()
+        }
+    }
+
+    extern "system" fn held_callback(context: *mut c_void, _: bool) {
+        Held::run(context);
+    }
+
+    extern "system" fn held_monitor(context: *mut c_void, _: *const Queue, _: u32) {
+        Held::run(context);
+    }
+
+    extern "system" fn counted_monitor(context: *mut c_void, _: *const Queue, _: u32) {
+        // SAFETY: the test's count.
+        unsafe { &*context.cast::<AtomicU32>() }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "system" fn nothing(_: *mut c_void, _: bool) {}
+
+    const SOON: Duration = Duration::from_millis(200);
+    const LONG: Duration = Duration::from_secs(5);
+
+    /// Unregistering waits for a call of the monitor on another thread, and
+    /// one whose turn had not come is not called any more: the title may free
+    /// either's context as soon as the call returns.
+    #[test]
+    fn an_unregistered_monitor_is_not_called() {
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let (held, entered, release) = Held::new();
+        let count = AtomicU32::new(0);
+        let (mut first, mut second) = (0, 0);
+        assert_eq!(XTaskQueueRegisterMonitor(q, held.context(), Some(held_monitor), &mut first), S_OK);
+        let counts = std::ptr::from_ref(&count).cast_mut().cast();
+        assert_eq!(XTaskQueueRegisterMonitor(q, counts, Some(counted_monitor), &mut second), S_OK);
+        let at = q as usize;
+        let submit = std::thread::spawn(move || {
+            let q = at as *const Queue;
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(nothing))
+        });
+        entered.recv_timeout(LONG).unwrap();
+        XTaskQueueUnregisterMonitor(q, second);
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            XTaskQueueUnregisterMonitor(at as *const Queue, first);
+            let _ = done.send(());
+        });
+        let early = returned.recv_timeout(SOON).is_ok();
+        release.send(()).unwrap();
+        assert!(!early, "returned under the monitor's call");
+        returned.recv_timeout(LONG).unwrap();
+        assert!(held.returned.load(Ordering::SeqCst));
+        assert_eq!(submit.join().unwrap(), S_OK);
+        assert_eq!(count.load(Ordering::SeqCst), 0, "called after it was unregistered");
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A monitor may unregister itself from inside its call.
+    #[test]
+    fn a_monitor_may_unregister_itself() {
+        extern "system" fn once(context: *mut c_void, queue: *const Queue, _: u32) {
+            // SAFETY: the test's token and count.
+            let (token, calls) = unsafe { &*context.cast::<(AtomicU64, AtomicU32)>() };
+            calls.fetch_add(1, Ordering::SeqCst);
+            XTaskQueueUnregisterMonitor(queue, token.load(Ordering::SeqCst));
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let seen = (AtomicU64::new(0), AtomicU32::new(0));
+        let context = std::ptr::from_ref(&seen).cast_mut().cast();
+        let mut token = 0;
+        assert_eq!(XTaskQueueRegisterMonitor(q, context, Some(once), &mut token), S_OK);
+        seen.0.store(token, Ordering::SeqCst);
+        for _ in 0..2 {
+            let hr = XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(nothing));
+            assert_eq!(hr, S_OK);
+        }
+        assert_eq!(seen.1.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]
