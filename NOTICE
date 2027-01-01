@@ -672,6 +672,8 @@ GPL-3.0-or-later), changed for Hayt:
 - crates/hayt-shader/src/emit/lower.rs (commit 2fe4935): a lane mask held as a
   number tests the high dword its uses read, and is refused where that is not
   known.
+- crates/hayt-shader/src/emit/lockstep.rs (commit f01b773): no group lockstep
+  for a region in a loop.
 
 The bound a conservative depth output declares to the GPU
 (crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by

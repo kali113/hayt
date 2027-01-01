@@ -626,3 +626,103 @@ mod gpu {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
+
+/// `s_mov_b32 s21, 0`; `s_add_u32 s21, s21, 1`.
+const S21_IS_0: u32 = sop1(21, 0x03, 128);
+const NEXT_S21: u32 = 0x8015_8115;
+/// `v_cmpx_gt_u32 exec, 64, v0`: console wave 0.
+const WAVE_0: [u32; 1] = [0x7DA8_00C0];
+
+/// A region over the lanes `inside` leaves in EXEC, meant for one console
+/// wave: a loop the wave leaves together, once no lane's thread id is above
+/// the round (`s20`), with that count of lanes, a read across the halves, in
+/// v1.
+fn one_wave_region(inside: &[u32]) -> Vec<u32> {
+    let mut w = vec![SAVE];
+    w.extend(inside);
+    w.extend([
+        execz(6),
+        S20_IS_0,
+        0x8014_8114,         // s_add_u32 s20, s20, 1
+        0x7D82_0014,         // v_cmp_lt_u32 vcc, s20, v0
+        sop1(12, 0x10, 106), // s_bcnt1_i32_b64 s12, vcc
+        0x7E02_020C,         // v_mov_b32 v1, s12
+        0xBF87_FFFB,         // s_cbranch_vccnz back to the add
+        RESTORE,
+    ]);
+    w
+}
+
+/// `body` between the usual start and a store of v1.
+fn around(body: &[u32]) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([V16_IS_32_TIMES_V0, V1_IS_0]);
+    w.extend(body);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`one_wave_region`] in an outer loop that `last` ends: its words from the
+/// count of the rounds in s21 to the branch back, whose offset is filled in.
+fn region_in_a_loop(last: &[u32]) -> Vec<u32> {
+    let mut w = vec![S21_IS_0];
+    w.extend(one_wave_region(&WAVE_0));
+    w.push(NEXT_S21);
+    w.extend(last);
+    let back = w.len() as u32 - 1;
+    *w.last_mut().unwrap() |= 0x1_0000 - back;
+    around(&w)
+}
+
+/// Whether `words` (one group of `threads`) gets the exact form in group
+/// lockstep, with the halves' settings on.
+fn in_lockstep(words: &[u32], threads: u32) -> bool {
+    let n = native(words, threads, 0);
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("an empty container");
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &n).expect("io::raise");
+    let input = super::EmitInput { c: &c, native: &n, p: &p, st: &st, io: &io, res: &res };
+    super::lockstep::exact(&input, cache_opts(), &mut Default::default()).is_some()
+}
+
+/// A region of group barriers runs once: every thread of the group must
+/// come to them equally often. In a loop round the region, threads leave
+/// after their own count of rounds, and the others would wait at barriers
+/// those never reach; so a region a path leads back to is refused, in a
+/// loop the group counts together too.
+#[test]
+fn a_region_in_a_loop_does_not_run_in_group_lockstep() {
+    let once = around(&one_wave_region(&WAVE_0));
+    assert!(in_lockstep(&once, 128), "the region once");
+    let loops: [(&str, &[u32], &str); 3] = [
+        (
+            "each lane's own rounds",
+            &[0x7DA2_0015, 0xBF89_0000],
+            "v_cmpx_lt_u32 exec, s21, v0",
+        ),
+        (
+            "each lane's own rounds, left by a skip over the way back",
+            &[0x7DA2_0015, execz(1), 0xBF82_0000],
+            "v_cmpx_lt_u32 exec, s21, v0",
+        ),
+        (
+            "two rounds",
+            &[0xBF0A_8215, 0xBF85_0000],
+            "s_cmp_lt_u32 s21, 2",
+        ),
+    ];
+    for (what, last, decides) in loops {
+        let words = region_in_a_loop(last);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = gfx10::decode(&code).expect("decode").iter().map(|i| i.text(true)).collect();
+        let at = text.iter().position(|t| t == decides).unwrap_or_else(|| panic!("{text:#?}"));
+        let start = text.iter().position(|t| t == "s_mov_b64 s[2:3], exec").expect("a start");
+        assert!(text[at + 1].starts_with("s_cbranch_"), "{text:#?}");
+        assert!(start < at, "{text:#?}");
+        assert!(!in_lockstep(&words, 128), "{what}");
+    }
+}
