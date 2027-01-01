@@ -117,7 +117,7 @@ ab/new-hm-picture:$t/picture-viewport.sh"
 # Then the Rust tests of every branch not inside those four (ab/everything first, to compare against), and the whole host
 # tests of ab/x3-combined. "crates" stands for the Rust tests, "all" for the whole host tests.
 lane1="$lane1
-$(printf 'ab/%s:crates\n' everything anti-lag arm-fast-paths bcpack-neon big-fades big-made-frames big-probe-loop far-shadow-cull)
+$(printf 'ab/%s:crates\n' everything everything-risky anti-lag arm-fast-paths bcpack-neon big-fades big-made-frames big-probe-loop far-shadow-cull)
 ab/anti-lag:tools/macos/tests/anti-lag.sh,$t/fg-drawable.sh
 ab/big-made-frames:$t/fg-sun.sh,$t/fg-settle.sh"
 lane2="$lane2
@@ -162,12 +162,16 @@ lane3="$lane3
 ab/drawable:tools/tests/drawable-ahead.sh,tools/tests/fg-presenter.sh
 ab/drawable:crates"
 if [ -n "$quick" ]; then
-    # The Rust tests that shared a temporary folder, and the texture check its old setup kept from running.
-    branches=
-    lane1=$(printf 'ab/%s:crates\n' idle-thread-rest more-mem-picture big-made-frames)
-    lane2=$(printf 'ab/%s:crates\n' more-zver-picture new-hm-shade big-probe-loop)
-    lane3="$(printf 'ab/%s:crates\n' no-pixel-format-view far-shadow-cull)
-ab/tex-plain:bare:$t/placed-atomic.sh"
+    # What the run of Jan 1 left: the branches an older Mast stopped in their setup, the translator, and the Rust tests
+    # of ab/everything-risky.
+    branches="ab/everything ab/everything-risky"
+    lane1="ab/everything-risky:crates
+pr/dpad-stick:all
+pr/drain-clamp:all"
+    lane2="pr/first-lane:all
+pr/read-retry:all"
+    lane3="ab/nv-frames:all
+ab/xn-native:translator"
 fi
 own=$(printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | sed 's/:.*//' | sort -u)
 # Toolchain and downloads first, one at a time, so that no build waits for another's.
@@ -295,7 +299,6 @@ else
     say "=== game part skipped: $skipped"
 fi
 
-if [ -z "$quick" ]; then
 # From here on, one thing at a time: the Mac is meant to be quiet.
 echo ">>> now the speed tests and any that failed, one at a time (low CPU is expected)"
 for branch in $branches; do
@@ -305,7 +308,7 @@ done
 
 kill "$sampler" 2>/dev/null
 printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch list; do
-    [ "$list" != crates ] || continue
+    case $list in crates | translator | bare:*) continue ;; esac
     [ "$list" != all ] || list=
     if [ -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/failed.txt" ] ||
         [ ! -s "$HOME/hayt-mac-batch/scout/wt/${branch#ab/}.out/env.sh" ]; then
@@ -318,8 +321,9 @@ printf '%s\n%s\n%s\n' "$lane1" "$lane2" "$lane3" | while IFS=: read -r branch li
         give_back
     fi
 done
-part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
-    sh "$HOME/hayt-mac-batch/scout/wt/everything/tools/macos/intersect-check.sh"
+if [ -z "$quick" ]; then
+    part intersect "intersector against ray query on this chip, speed and same answers (ab/everything)" \
+        sh "$HOME/hayt-mac-batch/scout/wt/everything/tools/macos/intersect-check.sh"
 fi
 
 say ""
