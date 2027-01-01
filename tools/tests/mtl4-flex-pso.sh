@@ -117,9 +117,18 @@ int main(void) {
             NSURL *url = [NSURL fileURLWithPath:tmpPath];
             BOOL saved = [ser serializeAsArchiveAndFlushToURL:url error:&err];
             assert(saved);
-            id<MTL4Archive> arc = [device newArchiveWithURL:url error:&err];
-            assert(arc != nil);
-            read_mtl4_archives_by_kind[ARCHIVE_KIND_RENDER] = @[arc];
+            // Shader validation compiles its binaries for itself, and Metal then refuses to load the archive it has just
+            // saved ("deployment target ... not compatible with current OS"), also that of a lone compute pipeline in a
+            // plain Metal program. The bridge keeps no archives under it (binary_archives_enabled).
+            int reloaded = 0;
+            if (getenv("MTL_SHADER_VALIDATION") && atoi(getenv("MTL_SHADER_VALIDATION"))) {
+                printf("mtl4-flex-pso: not checked under shader validation: reloading the flexible base from the saved archive\n");
+            } else {
+                id<MTL4Archive> arc = [device newArchiveWithURL:url error:&err];
+                assert(arc != nil);
+                read_mtl4_archives_by_kind[ARCHIVE_KIND_RENDER] = @[arc];
+                reloaded = 1;
+            }
             os_unfair_lock_lock(&mtl4_flex_lock);
             [mtl4_flex_bases removeAllObjects];
             os_unfair_lock_unlock(&mtl4_flex_lock);
@@ -227,10 +236,10 @@ int main(void) {
             assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
             assert(fb_err == nil);
 
-            printf("mtl4-flex-pso: PASS (base_hits=%llu spec_ok=%llu fallbacks=%llu, archive reload + GPU draws verified)\n",
+            printf("mtl4-flex-pso: PASS (base_hits=%llu spec_ok=%llu fallbacks=%llu, %sGPU draws verified)\n",
                 (unsigned long long)atomic_load(&mtl4_flex_base_hits),
                 (unsigned long long)atomic_load(&mtl4_flex_spec_ok),
-                (unsigned long long)atomic_load(&mtl4_flex_fallbacks));
+                (unsigned long long)atomic_load(&mtl4_flex_fallbacks), reloaded ? "archive reload + " : "");
             return 0;
         }
         printf("mtl4-flex-pso: SKIP (macOS < 26)\n");
