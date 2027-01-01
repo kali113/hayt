@@ -2030,17 +2030,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = if ty.ends_with("16") {
                     let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
                     if ty == "i16" {
-                        let k16 = self.s.m.i32(16);
-                        for x in [&mut a, &mut b] {
-                            let t = self.s.m.bin(c, Bin::Shl, *x, k16);
-                            *x = self.s.m.bin(c, Bin::AShr, t, k16);
-                        }
+                        // Signed halves as unsigned numbers with their sign
+                        // bit turned.
+                        let sign = self.s.m.i32(0x8000);
+                        a = self.s.m.bin(c, Bin::Xor, a, sign);
+                        b = self.s.m.bin(c, Bin::Xor, b, sign);
                     }
                     (a, b)
                 } else {
                     (self.src(inst, 0)?, self.src(inst, 1)?)
                 };
-                let signed = ty == "i32" || ty == "i16";
+                let signed = ty == "i32";
                 let p = match op {
                     "eq" => pred::EQ,
                     "ne" | "lg" => pred::NE,
