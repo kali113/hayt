@@ -689,6 +689,9 @@ Changed for Hayt on 1 January 2027:
   crates/hayt-gpu/src/metal/memory.rs: after a GPU error, memory the title
   gives back is still waited for (pull request 922, by kyrod). Changed for
   Hayt: no switch.
+- refit_layer in bridge/metal/bridge-init.h and tools/tests/window-look.sh: the
+  presenting thread waits 100 ms at most for the main thread's look at the
+  window's size (pull request 911, by anilmetin0). Changed for Hayt.
 
 No game files
 -------------

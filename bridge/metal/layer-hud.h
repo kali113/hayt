@@ -1128,7 +1128,8 @@ static float hud_compute_scale(float target_w)
         if (v >= 1 && v <= 6) user_mult = 0.5f + 0.25f * (float)v;
         else user_mult = 1.0f;
     }
-    float backing = hud_window_points.width > 0.0f ? (target_w / hud_window_points.width) : 2.0f;
+    const CGSize window = hud_window_points; // one copy: the main thread writes it
+    float backing = window.width > 0.0f ? (target_w / window.width) : 2.0f;
     float sc = backing * user_mult;
     if (sc < 1.0f) sc = 1.0f;
     if (sc > 3.0f) sc = 3.0f;

@@ -145,6 +145,7 @@ for test_script in \
     tools/tests/clamp-barrier.sh \
     tools/tests/indirect-compact.sh \
     tools/tests/indirect-budget.sh \
+    tools/tests/window-look.sh \
     tools/tests/drain-gpu-shared.sh \
     tools/tests/command-errors.sh \
     tools/tests/saves-folder.sh \
