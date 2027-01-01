@@ -679,6 +679,11 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   crates/hayt-gpu/src/metal/stream.rs: an indirect budget per command list in a
   command buffer that holds many. Found in Palmera
   (https://github.com/maxritter/palmera, GPL-3.0-or-later), written for Hayt.
+- bridge/metal/clamp-source.h, bridge-pipelines.h, the direct draws in
+  bridge-submit.h and mtl4-cmd-submit.h and tools/tests/empty-draws.sh: draws of
+  no whole primitive are not run, adapted from srt54558's macbox-gdk
+  (https://github.com/srt54558/macbox-gdk, commit ca0d773, by lukaskraic,
+  GPL-3.0-or-later), changed for Hayt.
 
 WinMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------------------------------

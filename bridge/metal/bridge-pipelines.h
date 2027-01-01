@@ -2033,6 +2033,22 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     return made;
 }
 
+// The vertices one primitive of Metal primitive type `p` takes. A draw of fewer makes nothing, as on D3D12, and one
+// with millions of instances is said to hang an Apple GPU (kIOGPUCommandBufferCallbackErrorHang, seen in macbox-gdk):
+// such direct draws are not submitted, and such indirect records run empty.
+static uint32_t draw_least(u64 p)
+{
+    return p == 1 || p == 2 ? 2 : p == 3 || p == 4 ? 3 : 1; // a line and its strip; a triangle and its strip
+}
+// A clamp job's `vertices` for the operands `c` of a K_INDIRECT: a geometry draw's vertices a group; of a plain or
+// indexed draw, `draw_least` above whether it draws rectangles.
+static uint32_t clamp_vertices(const u64 *c)
+{
+    if (c[0] >= 4) return (uint32_t)c[8];
+    if (c[0] > 1) return 0;
+    return draw_least(c[8]) << 4 | (c[0] == 0 && c[9]);
+}
+
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;

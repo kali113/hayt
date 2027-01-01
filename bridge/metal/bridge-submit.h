@@ -1620,7 +1620,7 @@ static NTSTATUS submit(void *p)
                                         .records = (uint32_t)c[4],
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
-                                        .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
+                                        .vertices = clamp_vertices(c),
                                         .budget = clamp_budget_word(&budgets, c[7], scratch, &scratch_used),
                                     };
                                     clamped_at[k] = out_off;
@@ -2110,6 +2110,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                if (o[2] < draw_least(o[0])) break;
                 FLUSH_RENDER_BARRIER();
                 if (fg_pass_desc) {
                     fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
@@ -2122,6 +2123,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                if (o[1] < draw_least(o[0])) break;
                 FLUSH_RENDER_BARRIER();
                 if (fg_pass_desc) {
                     fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
