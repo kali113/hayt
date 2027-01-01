@@ -41,6 +41,7 @@
 //! - Element pool: a full one answers null ([`element_pool`]).
 //! - Kinds: an id none of the tables knows ([`kind_lookup`]).
 //! - Frame contexts: none free for a moment ([`frame_batch`]).
+//! - Breaking apart: an attachment whose bone is gone stays ([`skeleton_lookup`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -66,6 +67,7 @@ mod records;
 mod renderer;
 mod saves;
 mod scripts;
+mod skeleton_lookup;
 mod sound;
 mod spawns;
 mod tasks;
@@ -279,7 +281,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 30] = [
+    let guards: [(&str, Place); 31] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -310,6 +312,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("element pool", element_pool::place),
         ("unknown ids", kind_lookup::place),
         ("frame contexts", frame_batch::place),
+        ("bone lookup", skeleton_lookup::place),
     ];
     let count = guards.len();
     let mut placed = 0;

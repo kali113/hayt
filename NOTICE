@@ -709,6 +709,9 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   (https://git.gtahub.st/ClemEsBot1/vodka-continued, GPL-3.0-or-later; the
   recovery by switchboy and BigBungus1234), changed for Hayt: a stub on the
   test of the free list in place of an exception handler.
+- crates/hayt-game/src/title_guards/skeleton_lookup.rs: attachments moved as a
+  thing breaks in two, adapted from PengVIn (GPL-3.0-or-later; https://git.gtahub.st/joshdude/PengVIn),
+  changed for Hayt: the title's own lookup runs behind the tests.
 
 No game files
 -------------
