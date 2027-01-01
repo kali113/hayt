@@ -973,6 +973,26 @@ console takes. Changed for Hayt on 1 January 2027:
 
 No game files
 -------------
+HybridMac credit, frame pacing of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+-------------------------------------------------------------------------------------------
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+Changed for Hayt on 1 January 2027:
+- bridge/metal/fg-pacing.h: on a screen without fixed steps a late row that all
+  but fills it begins anew (commit 958cef4; the case in tools/tests/fg-pacing.sh
+  written for Hayt).
+
+Silvex and WinMac credit, optical flow of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+--------------------------------------------------------------------------------------------------
+Adapted from Silvex (Copyright (C) 2026 Sidharth S, https://github.com/zidhuship/silvex), its pull
+request 22 by Texasforever48 (commit 7281744), which keeps this credit:
+Contains code from WinMac by sahib453 and the WinMac contributors
+https://github.com/sahib453/WinMac
+Changed for Hayt on 1 January 2027:
+- bridge/metal/fg-settle-source.h: the finest search's check for a block that
+  did not move is shared among the 64 threads of its group.
+- tools/tests/fg-still.m and fg-still.sh: adapted from its test, against the
+  search worked out on the processor.
+
 This repository contains no game executables, data, assets, benchmark DLLs,
 track files, or saves. You need your own legally obtained copy. Hayt is not
 affiliated with, endorsed by, or sponsored by any game developer, publisher,
