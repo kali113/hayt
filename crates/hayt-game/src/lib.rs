@@ -5,6 +5,9 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+#[path = "../../hayt-loader/src/order_probe.rs"]
+mod order_probe;
 pub mod cityhash;
 pub mod early_submit;
 pub mod gi_ultra;

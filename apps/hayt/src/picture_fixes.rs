@@ -133,11 +133,12 @@ pub(super) unsafe fn install(base: usize, size: usize) {
 
 /// Runs `title`; for the phone's look, the count it asked for goes back to what it was.
 fn eased<R>(at_once: &std::sync::atomic::AtomicU32, phone: bool, title: impl FnOnce() -> R) -> R {
-    use std::sync::atomic::Ordering::Relaxed;
-    let before = at_once.load(Relaxed);
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    // The title's count, which other threads of its read: ordered as its x86 code would be.
+    let before = at_once.load(Acquire);
     let result = title();
     if phone {
-        let _ = at_once.compare_exchange(ASKED, before, Relaxed, Relaxed);
+        let _ = at_once.compare_exchange(ASKED, before, AcqRel, Acquire);
     }
     result
 }
@@ -165,7 +166,7 @@ mod phone {
 
     fn look() -> i32 {
         // SAFETY: as in [`at_once`].
-        unsafe { ((BASE.load(Ordering::Relaxed) + LOOK) as *const i32).read_volatile() }
+        unsafe { AtomicI32::from_ptr(BASE.load(Ordering::Relaxed).wrapping_add(LOOK) as *mut i32) }.load(Ordering::Acquire)
     }
 
     extern "system" fn set(name: u32) -> u64 {
@@ -194,6 +195,20 @@ mod phone {
         unsafe {
             hayt_loader::detour(base + CLEAR.0, CLEAR.1, &[], clear as *const () as usize, &TITLE_CLEAR)?;
             hayt_loader::detour(base + SET.0, SET.1, &[], set as *const () as usize, &TITLE_SET)
+        }
+    }
+
+    /// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+    #[cfg(all(test, target_arch = "arm64ec"))]
+    mod order_tests {
+        use super::*;
+        use crate::order_probe::Shared;
+
+        #[test]
+        fn the_look_in_place_is_read_with_acquire() {
+            let shared = Shared::new(1);
+            BASE.store(shared.at.wrapping_sub(LOOK), Ordering::Release);
+            shared.assert_x86_order(1, || assert_eq!(look(), 0));
         }
     }
 }
@@ -317,5 +332,22 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_count_goes_back_in_x86_s_order() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let shared = Shared::new(1);
+        // SAFETY: committed memory of ours.
+        let count = unsafe { &*(shared.at as *const AtomicU32) };
+        shared.assert_x86_order(3, || eased(count, true, || count.store(ASKED, Ordering::SeqCst)));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 }

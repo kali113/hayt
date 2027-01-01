@@ -209,3 +209,18 @@ mod tests {
         assert!(unsafe { value_of(fence.as_ptr().cast(), std::ptr::null(), 0x77) }.is_none());
     }
 }
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn a_fence_s_value_is_read_with_acquire() {
+        let shared = Shared::new(1);
+        // SAFETY: committed memory of ours.
+        let value = unsafe { &*(shared.at as *const AtomicU64) };
+        shared.assert_x86_order(1, || assert_eq!(wait(value, 0, |_| {}), End::AtOnce));
+    }
+}

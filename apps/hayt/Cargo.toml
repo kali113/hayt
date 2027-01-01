@@ -43,5 +43,9 @@ diagnostics = [
     "hayt-shader/diagnostics",
 ]
 
+# The tests that look at which instructions touch the title's memory (`order_probe.rs`).
+[target.'cfg(all(windows, target_arch = "arm64ec"))'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

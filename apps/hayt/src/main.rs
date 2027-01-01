@@ -8,6 +8,9 @@
 // keeps the full lint.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+#[path = "../../../crates/hayt-loader/src/order_probe.rs"]
+mod order_probe;
 mod camera_turn;
 mod census;
 #[cfg_attr(not(windows), allow(dead_code))]
