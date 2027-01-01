@@ -181,15 +181,25 @@ fn generate(seed: u64) -> Case {
                 let cube = c.tex[t].kind == Kind::Cube;
                 // A cube's gradients need the derivative of its face maths.
                 let how = if cube && how == How::Gradient { How::Level } else { how };
-                // `_o` is translated for `image_sample_o` alone (and gathers).
-                // The drop of offsets described at the gather, here too.
-                let odd = c.tex[t].size.iter().take(c.tex[t].kind.spatial()).any(|&n| n < 8 && !n.is_power_of_two());
-                let offset = offset && how == How::Implicit && !cube && !(odd && matches!(MODES[mode], 2 | 3));
+                // The drop of offsets described at the gather, here too, on
+                // every level it may sample.
+                let odd = (0..c.tex[t].mips).any(|l| {
+                    c.tex[t].level(l).iter().take(c.tex[t].kind.spatial()).any(|&n| n < 8 && !n.is_power_of_two())
+                });
+                let offset = offset
+                    && matches!(how, How::Implicit | How::Lz | How::Level)
+                    && !cube
+                    && !(odd && matches!(MODES[mode], 2 | 3));
                 let a16 = a16 && how != How::Gradient && !offset;
                 let unorm = !cube && how != How::Gradient && !a16 && r.below(4) == 0;
                 Op::Sample { t, mode, how, offset, dmask, d16, a16, unorm }
             }
-            5 => Op::Compare { mode, func: r.below(6) as usize, offset: false },
+            5 => {
+                let odd = c.depth.size[..2].iter().any(|&n| n < 8 && !n.is_power_of_two());
+                // (The case's comparisons share the first one's sampler.)
+                let offset = offset && !odd;
+                Op::Compare { mode, func: r.below(6) as usize, offset }
+            }
             6 => {
                 // Apple's GPUs drop a texel offset where the address repeats or
                 // mirrors over a side under 8 texels that is no power of two
@@ -1224,5 +1234,19 @@ fn a_gather_with_offsets_from_a_register_lowers_to_air() {
     c.ops = vec![Op::Gather { mode: 0, channel: 0, offset: true }];
     if let Err(e) = build(&c) {
         panic!("{e}");
+    }
+}
+
+/// The offset forms of the level-zero, explicit-level and level-zero compare
+/// samples (`_lz_o`, `_l_o`, `_c_lz_o`).
+#[test]
+fn samples_with_offsets_lower_to_air() {
+    let mut c = generate(0);
+    let sample = |how| Op::Sample { t: 1, mode: 0, how, offset: true, dmask: 15, d16: false, a16: false, unorm: false };
+    for op in [sample(How::Lz), sample(How::Level), Op::Compare { mode: 0, func: 0, offset: true }] {
+        c.ops = vec![op];
+        if let Err(e) = build(&c) {
+            panic!("{:?}: {e}", c.ops);
+        }
     }
 }
