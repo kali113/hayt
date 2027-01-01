@@ -709,13 +709,6 @@ static NTSTATUS present(void *p)
             && !replay_request(a->frame) && !frame_levels_on();
         HaytFGPresent *job = nil;
         BOOL drop = NO;
-        // Frame generation off: the drawable is fetched ahead, or the frame goes into a picture of ours (drawable-ahead.h).
-        const BOOL fg_on = (mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled;
-        const BOOL ahead = use_mtl4 && !fg_on && da_wanted() && mtl4_drawable_ahead_available();
-        id<CAMetalDrawable> straight = nil;
-        da_frame = 0;
-        if (ahead) job = da_take(layer, hdr_present_format(), a->frame, before_fg != 0, &straight, &drop);
-        else da_leave();
         // Room for two made pictures: each gets its own time, so neither the spacing nor a display of variable rate is in the way.
         // They come from MetalFX's settle step (HAYT_METALFX_FG_FACTOR=3); AMD Redstone has its own (HAYT_FG_MULTIPLIER).
         BOOL thirds = use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !mfx_redstone_enabled && mtl4_fg_thirds_now();
@@ -736,16 +729,12 @@ static NTSTATUS present(void *p)
             job = fg_present_acquire_n(layer, hdr_present_format(), a->frame, want_fg, 2, YES,
                                        before_fg != 0, &drop, NULL);
             if (job) job->thirds = YES;
-        } else if (use_mtl4 && fg_on && (!spacing_enabled() || da_wanted()) && mtl4_fg_present_available()) {
-            // A spaced pair measures its own gap, so it takes a display of variable rate too.
-            const BOOL spaced = spacing_enabled();
-            job = fg_present_acquire_n(layer, hdr_present_format(), a->frame, want_fg, 1, spaced,
-                                       before_fg != 0, &drop, NULL);
-            if (job) job->spaced = spaced;
+        } else if (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available()) {
+            job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
         }
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
-        if (drop || (!job && !straight && !fg_present_stop(NO))) {
+        if (drop || (!job && !fg_present_stop(NO))) {
             if (rs_paced && drop) atomic_fetch_add_explicit(&rs_stat_slot_drop, 1, memory_order_relaxed);
             a->cpu_ns = now_ns() - start;
             al_drop(a->frame);
@@ -754,7 +743,7 @@ static NTSTATUS present(void *p)
         }
         id<CAMetalDrawable> drawable_interp = (!job && want_fg) ? [layer nextDrawable] : nil;
         u64 before_real = !job && before_fg && want_fg ? now_ns() : before_fg;
-        id<CAMetalDrawable> drawable = job ? nil : straight ?: [layer nextDrawable];
+        id<CAMetalDrawable> drawable = job ? nil : [layer nextDrawable];
         a->waited_ns = job ? 0 : now_ns() - asked;
         al_got(a->frame, asked, now_ns());           // window pictures, or a slot of the deferred presenter
         if (!job && (a->waited_ns > 100000000ULL || !drawable)) {
@@ -814,7 +803,6 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        if (job) a->waited_ns = (u64)(job->held_s * 1e9); // for a slot, in place of the window
         id<MTLTexture> target = job ? job->picture[FG_PRESENT_REAL] : drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
