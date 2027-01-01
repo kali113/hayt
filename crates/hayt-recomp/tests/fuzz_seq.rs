@@ -1655,3 +1655,22 @@ fn a_caller_sees_the_vector_register_a_vex_callee_wrote() {
         panic!("input {}: {}", b.input, b.what);
     }
 }
+
+/// Scalar `vfnmadd` is `c - a * b`, on the path for cores with `FPCR.AH` too.
+#[test]
+fn scalar_negated_multiply_add_subtracts_the_product() {
+    if !have_tools() {
+        return;
+    }
+    let op = |code| {
+        let i = Instruction::with3(code, Register::XMM2, Register::XMM13, Register::XMM11).unwrap();
+        Function { pure: false, body: vec![Node::Op(vec![normalise(&i).unwrap()])], tail: None }
+    };
+    let programs: Vec<Program> = [Code::VEX_Vfnmadd213sd_xmm_xmm_xmmm64, Code::VEX_Vfnmadd231ss_xmm_xmm_xmmm32]
+        .into_iter()
+        .map(|c| Program { funcs: vec![op(c)] })
+        .collect();
+    if let Err(b) = compare("fuzz_seq_fnmadd", &programs, 1) {
+        panic!("program {} input {}: {}", b.program, b.input, b.what);
+    }
+}
