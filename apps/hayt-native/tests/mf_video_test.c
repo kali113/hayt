@@ -164,6 +164,101 @@ static const uint16_t kVideoPath[] = {
     'v', 'i', 'd', 'e', 'o', '.', 'm', 'p', '4', 0
 };
 
+typedef HRESULT (__stdcall *FnSetSelection)(ComObj *self, DWORD idx, int selected);
+typedef HRESULT (__stdcall *FnSetU64)(ComObj *self, const GUID *key, uint64_t value);
+typedef HRESULT (__stdcall *FnSetUnknown)(ComObj *self, const GUID *key, ComObj *value);
+typedef HRESULT (__stdcall *FnFlush)(ComObj *self, DWORD idx);
+__declspec(dllimport) HRESULT __stdcall MFCreateAttributes(ComObj **attrs, DWORD initial);
+
+// MF_SOURCE_READER_ASYNC_CALLBACK {1E3DBEAC-BB43-4C35-B507-CD644464C965}
+static const GUID kMF_ASYNC_CALLBACK = {
+    0x1e3dbeac, 0xbb43, 0x4c35, {0xb5, 0x07, 0xcd, 0x64, 0x44, 0x64, 0xc9, 0x65}
+};
+
+static volatile int g_reads, g_flushed, g_eos, g_bad, g_refs = 1;
+static volatile LONGLONG g_last_ts = -1;
+static ULONG __stdcall src_add_ref(ComObj *self) { (void)self; return ++g_refs; }
+static ULONG __stdcall src_release(ComObj *self) { (void)self; return --g_refs; }
+static HRESULT __stdcall on_read_sample(
+    ComObj *self, HRESULT hr, DWORD stream, DWORD flags, LONGLONG ts, ComObj *sample) {
+    (void)self;
+    if (hr != S_OK || stream != 0) g_bad = 1;
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) g_eos = 1;
+    else if (!sample || ts <= g_last_ts) g_bad = 1;
+    else g_last_ts = ts;
+    g_reads++;
+    return S_OK;
+}
+static HRESULT __stdcall on_flush(ComObj *self, DWORD stream) {
+    (void)self; (void)stream;
+    g_flushed++;
+    return S_OK;
+}
+static HRESULT __stdcall on_event(ComObj *self, DWORD stream, ComObj *event) {
+    (void)self; (void)stream; (void)event;
+    return S_OK;
+}
+static void *g_src_vtbl[6] = {
+    (void *)cb_qi, (void *)src_add_ref, (void *)src_release,
+    (void *)on_read_sample, (void *)on_flush, (void *)on_event,
+};
+static int wait_for(volatile int *counter, int want) {
+    for (int i = 0; i < 5000 && *counter < want; i++) Sleep(1);
+    return *counter == want;
+}
+
+// Stream selection, type negotiation and the callback mode of the reader.
+static int reader_modes(ComObj *resolver) {
+    FnCreateObjectFromURL createFromUrl = (FnCreateObjectFromURL)resolver->vtbl[3];
+    ComObj *source = NULL, *reader = NULL;
+    DWORD type = 99, actual = 99, flags = 0;
+    LONGLONG ts = -1;
+    ComObj *sample = NULL;
+    if (createFromUrl(resolver, kVideoPath, 1, NULL, &type, &source) != S_OK) return 60;
+    if (MFCreateSourceReaderFromMediaSource(source, NULL, &reader) != S_OK) return 61;
+
+    // A deselected stream is not read, and neither is "any stream" with none selected.
+    FnReadSample read = (FnReadSample)reader->vtbl[9];
+    FnSetSelection select = (FnSetSelection)reader->vtbl[4];
+    if (select(reader, 0xFFFFFFFEu /*all*/, 0) != S_OK) return 62;
+    if (read(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, &flags, &ts, &sample)
+        != (HRESULT)0xC00D36B2 /*MF_E_INVALIDREQUEST*/) return 63;
+    if (read(reader, 0xFFFFFFFEu /*any*/, 0, &actual, &flags, &ts, &sample) != (HRESULT)0xC00D36B2) return 64;
+
+    // A frame size we would not deliver is refused.
+    ComObj *want = NULL;
+    if (MFCreateMediaType(&want) != S_OK) return 65;
+    ((FnSetGUID)want->vtbl[24])(want, &kMF_MT_MAJOR_TYPE, &kMFMediaType_Video);
+    ((FnSetU64)want->vtbl[22])(want, &kMF_MT_FRAME_SIZE, ((uint64_t)32 << 32) | 32);
+    if (((FnSetType)reader->vtbl[7])(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, want)
+        != (HRESULT)0xC00D36B4 /*MF_E_INVALIDMEDIATYPE*/) return 66;
+    ((FnRelease)want->vtbl[2])(want);
+    ((FnRelease)reader->vtbl[2])(reader);
+
+    // With a callback in the attributes, ReadSample returns at once and the samples arrive through it.
+    ComObj callback = { g_src_vtbl };
+    ComObj *attrs = NULL;
+    if (MFCreateAttributes(&attrs, 1) != S_OK) return 67;
+    if (((FnSetUnknown)attrs->vtbl[27])(attrs, &kMF_ASYNC_CALLBACK, &callback) != S_OK) return 68;
+    if (MFCreateSourceReaderFromMediaSource(source, attrs, &reader) != S_OK) return 69;
+    ((FnRelease)attrs->vtbl[2])(attrs);
+    read = (FnReadSample)reader->vtbl[9];
+    // The synchronous out parameters are not allowed in this mode.
+    if (read(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &actual, &flags, &ts, &sample)
+        != (HRESULT)0x80070057) return 70;
+    for (int i = 0; i < 6; i++) {
+        if (read(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) != S_OK) return 71;
+    }
+    if (!wait_for(&g_reads, 6) || g_bad || !g_eos) return 72;
+    if (((FnFlush)reader->vtbl[10])(reader, 0xFFFFFFFEu) != S_OK) return 73;
+    if (!wait_for(&g_flushed, 1)) return 74;
+    ((FnRelease)reader->vtbl[2])(reader);
+    ((FnRelease)source->vtbl[2])(source);
+    // The reader lets go of the callback.
+    for (int i = 0; i < 5000 && g_refs != 1; i++) Sleep(1);
+    return g_refs == 1 ? 0 : 75;
+}
+
 int main(void) {
     ComObj *resolver = NULL;
     if (MFCreateSourceResolver(&resolver) != S_OK || !resolver) return 1;
@@ -383,6 +478,9 @@ int main(void) {
     if (!wait_for_callback()) return 53;
     if (g_async_hr != S_OK && g_async_hr != (HRESULT)0xC00D36ED) return 54;
     if (g_async_source) ((FnRelease)g_async_source->vtbl[2])(g_async_source);
+
+    int modes = reader_modes(resolver);
+    if (modes) return modes;
 
     ((FnRelease)resolver->vtbl[2])(resolver);
     return 0;
