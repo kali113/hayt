@@ -131,7 +131,7 @@ struct LauncherTests {
         precondition(Settings.arm64Installed(root: repo, cache: arm64Cache))
         precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "fex",
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "fex",
             "FEX-only ARM64 Wine without CrossArch must default to fex"
         )
         try fm.createDirectory(
@@ -145,7 +145,7 @@ struct LauncherTests {
         }
         precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "crossarch",
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "crossarch",
             "ARM64 Wine with CrossArch staged must default to crossarch"
         )
 
@@ -164,15 +164,15 @@ struct LauncherTests {
         precondition(Settings.mastBridgesInstalled(root: repo))
 
         // 5c. Local target/mast enables external bridge support, and Mast-only FSR 4 bridge satisfies fsrInstalled
-        precondition(!Settings.mastSupportsExternalBridges(root: repo))
+        precondition(!Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
         let fakeMastHelper = repo.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast")
         try fm.createDirectory(at: fakeMastHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/sh\n".write(to: fakeMastHelper, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeMastHelper.path)
-        precondition(Settings.mastSupportsExternalBridges(root: repo))
-        precondition(Settings.mastReady(root: repo))
+        precondition(Settings.mastSupportsExternalBridges(root: repo, systemFrameworkRoots: []))
+        precondition(Settings.mastReady(root: repo, systemFrameworkRoots: []))
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false) == "mast",
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
             "Usable Mast must default to mast"
         )
 
