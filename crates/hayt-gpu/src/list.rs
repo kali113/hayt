@@ -565,7 +565,7 @@ fn new_list(
         #[cfg(windows)]
         ab: false.into(),
         #[cfg(windows)]
-        metal: metal::MetalSlot::new(),
+        metal: metal::MetalSlot::new(pipeline),
     });
     #[cfg(windows)]
     take_side(&list);
@@ -2670,6 +2670,9 @@ mod tests {
 
                 assert_eq!(create(pipeline, &mut list), S_OK);
                 assert_eq!(binds.load(Ordering::Relaxed), before + 1);
+                // The Metal recording too: a list may draw before any Reset or SetPipelineState.
+                #[cfg(windows)]
+                assert_eq!(metal::recorded_pipeline(list), pipeline as usize);
                 assert_eq!(release(list), 0);
                 assert_eq!(release(pipeline), 0);
             }

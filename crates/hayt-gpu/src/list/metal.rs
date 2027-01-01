@@ -977,9 +977,12 @@ pub(crate) struct MetalSlot {
 unsafe impl Sync for MetalSlot {}
 
 impl MetalSlot {
-    pub(crate) fn new() -> Self {
+    /// A list made with a pipeline records with it before any `Reset` or `SetPipelineState`.
+    pub(crate) fn new(pipeline: This) -> Self {
         Self {
-            recording: std::cell::UnsafeCell::new(None),
+            recording: std::cell::UnsafeCell::new(
+                (!pipeline.is_null()).then(|| Recording { pipeline: pipeline as usize, ..Default::default() }),
+            ),
             published: std::sync::Mutex::new(Vec::new()),
             recorded: std::sync::Mutex::new(None),
         }
@@ -1020,6 +1023,11 @@ impl MetalSlot {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+#[cfg(test)]
+pub(super) fn recorded_pipeline(this: This) -> usize {
+    with_state(this, |r| r.pipeline)
 }
 
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
@@ -7581,7 +7589,7 @@ mod tests {
 
     #[test]
     fn metal_slot_reset_record_close_segments_reuse() {
-        let slot = MetalSlot::new();
+        let slot = MetalSlot::new(std::ptr::null());
         assert!(slot.segments().is_empty());
 
         // First recording: open -> record -> close -> publish.
@@ -7638,7 +7646,7 @@ mod tests {
 
     #[test]
     fn metal_slot_concurrent_segments_reads_after_close() {
-        let slot = MetalSlot::new();
+        let slot = MetalSlot::new(std::ptr::null());
         let done = unsafe {
             slot.with_recording_mut(|r| {
                 r.current.stream.barrier();
