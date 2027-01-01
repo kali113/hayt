@@ -823,29 +823,36 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
     }
 }
 
+/// The host's `_open` and `_wopen` are variadic, and must be called as such:
+/// on ARM64EC a variadic function finds its stack arguments by registers that
+/// a fixed signature leaves as they are, and writes through them.
+type OpenNarrow = unsafe extern "C" fn(*const c_char, i32, ...) -> i32;
+type OpenWide = unsafe extern "C" fn(*const u16, i32, ...) -> i32;
+
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
-/// travels in the same register either way, so it is passed on as is.
+/// travels in the same register either way, so it is taken as a third
+/// argument and passed on.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-            p.as_ptr(),
-            flags,
-            mode,
-        ),
-        None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
-            path, flags, mode,
-        ),
+        Some(p) => {
+            let open = host!("ucrtbase.dll", "_wopen": OpenWide);
+            // SAFETY: the title's flags and mode, and our own wide path.
+            unsafe { open(p.as_ptr(), flags, mode) }
+        }
+        None => {
+            let open = host!("ucrtbase.dll", "_open": OpenNarrow);
+            // SAFETY: the title's arguments.
+            unsafe { open(path, flags, mode) }
+        }
     }
 }
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-        p.ptr(),
-        flags,
-        mode,
-    )
+    let open = host!("ucrtbase.dll", "_wopen": OpenWide);
+    // SAFETY: the title's flags and mode, and its path or our rewritten one.
+    unsafe { open(p.ptr(), flags, mode) }
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
@@ -1271,6 +1278,27 @@ mod tests {
         assert!(fd >= 0);
         host!("ucrtbase.dll", "_close": extern "C" fn(i32) -> i32)(fd);
         assert!(dir.path().join("low.bin").is_file());
+
+        // The mode reaches the variadic host function: a file made without
+        // `_S_IWRITE` is read-only. On a virtual drive, through `_wopen`, and
+        // on a host path, through `_open`.
+        const S_IREAD: i32 = 0x100;
+        const READONLY: u32 = 1;
+        let host_low = format!("{}\0", dir.path().join("host-low.bin").display());
+        for (name, path) in [("low-ro.bin", format!("{letter}:/low-ro.bin\0")), ("host-low.bin", host_low)] {
+            let fd = _open(path.as_ptr().cast(), O_WRONLY | O_CREAT, S_IREAD);
+            assert!(fd >= 0, "{name}");
+            host!("ucrtbase.dll", "_close": extern "C" fn(i32) -> i32)(fd);
+            assert_ne!(GetFileAttributesW(w(&format!("{letter}:/{name}")).as_ptr()) & READONLY, 0, "{name}");
+        }
+        let fd = _wopen(w(&format!("{letter}:/low-wide.bin")).as_ptr(), O_WRONLY | O_CREAT, S_IWRITE);
+        assert!(fd >= 0);
+        host!("ucrtbase.dll", "_close": extern "C" fn(i32) -> i32)(fd);
+        // The temporary folder cannot drop read-only files.
+        for name in ["low-ro.bin", "host-low.bin"] {
+            let path = w(&format!("{letter}:/{name}"));
+            SetFileAttributesW(path.as_ptr(), 0x80);
+        }
 
         // Other paths pass through untouched.
         let host_path = format!("{}\0", dir.path().join("plain.txt").display());
