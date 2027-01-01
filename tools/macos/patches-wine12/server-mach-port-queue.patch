@@ -1,0 +1,38 @@
+wineserver: a long queue on the Mach port that processes send their ports to.
+
+A starting process sends two Mach messages and only then the request that
+makes the server read them. The port holds five messages. With several
+processes starting at once the queue filled with their first messages, every
+one of them then waited to send its second, no request came, and the server
+never read: all of them, and every later program, hung for good. Seen with 30
+processes started together on an M5 Pro, about one run in ten with
+server-mach-messages-of-any-process.patch and always without it.
+
+Like Wine, this patch is under the LGPL 2.1 or later.
+
+diff --git a/server/mach.c b/server/mach.c
+index 0e349ab..cb7ba4b 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -93,6 +93,7 @@ extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, m
+ void init_tracing_mechanism(void)
+ {
+     mach_port_t bp;
++    mach_port_limits_t limits;
+ 
+     if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
+         fatal_error( "Can't find bootstrap port\n" );
+@@ -103,6 +104,13 @@ void init_tracing_mechanism(void)
+                                  server_mach_port,
+                                  MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
+             fatal_error( "Error inserting rights\n" );
++    /* A process sends two ports before the request that makes the server read them. The queue holds
++     * five messages: filled with the first port of five processes starting at once, each then waits to
++     * send its second, none sends its request, and the server never reads. */
++    limits.mpl_qlimit = MACH_PORT_QLIMIT_LARGE;
++    if (mach_port_set_attributes( mach_task_self(), server_mach_port, MACH_PORT_LIMITS_INFO,
++                                  (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT ) != KERN_SUCCESS)
++        fprintf( stderr, "wineserver: cannot lengthen the server port's queue\n" );
+     if (bootstrap_register2( bp, server_dir, server_mach_port, 0 ) != KERN_SUCCESS)
+         fatal_error( "Can't check in server_mach_port\n" );
+     mach_port_deallocate( mach_task_self(), bp );
