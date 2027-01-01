@@ -2247,7 +2247,18 @@ pub(super) fn lower_one_inst(
                                 };
                                 let a0 = ctx.val_of(*args.get(1)?)?;
                                 let fn_id = ctx.air.declare_fn(air_name, ctx.f32_ty, vec![ctx.f32_ty], 3);
-                                MappedVal::Val(ctx.air.emit(ab, ctx.f32_ty, AirOp::Call { func: fn_id, args: vec![a0] }))
+                                let r = ctx.air.emit(ab, ctx.f32_ty, AirOp::Call { func: fn_id, args: vec![a0] });
+                                if op != 22 {
+                                    MappedVal::Val(r)
+                                } else {
+                                    // Metal's fract of an infinity is 0; D3D's frc and the console's give NaN.
+                                    let abs_fn = ctx.air.declare_fn("air.fast_fabs.f32", ctx.f32_ty, vec![ctx.f32_ty], 3);
+                                    let size = ctx.air.emit(ab, ctx.f32_ty, AirOp::Call { func: abs_fn, args: vec![a0] });
+                                    let inf = ctx.air.c_f32(0x7f80_0000);
+                                    let is_inf = ctx.air.emit(ab, ctx.i1_ty, AirOp::Cmp { pred: 1, a: size, b: inf }); // FCMP_OEQ
+                                    let nan = ctx.air.c_f32(0x7fc0_0000);
+                                    MappedVal::Val(ctx.air.emit(ab, ctx.f32_ty, AirOp::Select { cond: is_inf, t: nan, f: r }))
+                                }
                             }
                             ("dx.op.unary.f16", op) => {
                                 let air_name = match op {
@@ -2271,7 +2282,18 @@ pub(super) fn lower_one_inst(
                                 };
                                 let a0 = ctx.val_of(*args.get(1)?)?;
                                 let fn_id = ctx.air.declare_fn(air_name, ctx.f16_ty, vec![ctx.f16_ty], 3);
-                                MappedVal::Val(ctx.air.emit(ab, ctx.f16_ty, AirOp::Call { func: fn_id, args: vec![a0] }))
+                                let r = ctx.air.emit(ab, ctx.f16_ty, AirOp::Call { func: fn_id, args: vec![a0] });
+                                if op != 22 {
+                                    MappedVal::Val(r)
+                                } else {
+                                    // Metal's fract of an infinity is 0; D3D's frc and the console's give NaN.
+                                    let abs_fn = ctx.air.declare_fn("air.fast_fabs.f16", ctx.f16_ty, vec![ctx.f16_ty], 3);
+                                    let size = ctx.air.emit(ab, ctx.f16_ty, AirOp::Call { func: abs_fn, args: vec![a0] });
+                                    let inf = ctx.air.c_f16(0x7c00);
+                                    let is_inf = ctx.air.emit(ab, ctx.i1_ty, AirOp::Cmp { pred: 1, a: size, b: inf }); // FCMP_OEQ
+                                    let nan = ctx.air.c_f16(0x7e00);
+                                    MappedVal::Val(ctx.air.emit(ab, ctx.f16_ty, AirOp::Select { cond: is_inf, t: nan, f: r }))
+                                }
                             }
                             ("dx.op.binary.f32", op) => {
                                 let air_name = match op {
@@ -2751,19 +2773,127 @@ mod tests {
             );
             assert!(txt.contains("air.is_null_texture_2d"));
             assert!(txt.contains("air.atomic.global.cmpxchg.weak.i32"));
-            // sampleLevel (62) uses explicit LOD: only the texture's Slot16+8 min-LOD clamp
-            // should be loaded (as direct float align 4), never the sampler's Slot16+8 MipLODBias.
+            // sampleLevel (62) adds the sampler's MipLODBias to its level: the texture's Slot16+8 min-LOD clamp
+            // and the sampler's Slot16+8 bias are both loaded.
             let lod_loads = txt.matches("load float, ptr addrspace(2)").count();
-            assert_eq!(lod_loads, 1, "expected only texture min-LOD float load at Slot16+8, got {lod_loads}:\n{txt}");
+            assert_eq!(lod_loads, 2, "expected the texture min-LOD and the sampler bias, got {lod_loads}:\n{txt}");
             assert!(
                 txt.contains("i64 33554432"),
                 "texture heap load should use split texture-half offset:\n{txt}"
             );
-            assert!(
-                txt.contains("air.fast_fmax.f32(float %") && !txt.contains("fadd float 0.000000e+00"),
-                "sampleLevel should pass explicit LOD directly to fmax(tex_min_lod, lod):\n{txt}"
-            );
         }
+    }
+
+    /// A pixel shader that writes `SV_Target` = (z, 0, 0, 1) of its raster
+    /// depth `z` and a depth output of `kind` (17 `SV_Depth`, 18
+    /// `SV_DepthLessEqual`, 19 `SV_DepthGreaterEqual`) = `z + offset`.
+    fn build_ps_depth(kind: u8, offset: f32) -> Vec<u8> {
+        use super::super::metallib::StageKind;
+        let mut m = DxModule::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let void_t = m.void();
+        let bb = m.new_block();
+        let li_ty = m.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let li_f = m.function("dx.op.loadInput.f32", li_ty, Some(Attr::ReadNone), false);
+        let so_ty = m.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+        let so_f = m.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+        let (c0, c1, c4, c5) = (m.i32(0), m.i32(1), m.i32(4), m.i32(5));
+        let (b0, b1, b2, b3) = (m.i8(0), m.i8(1), m.i8(2), m.i8(3));
+        let (zero, one) = (m.f32(0), m.f32(1.0f32.to_bits()));
+        let off = m.f32(offset.to_bits());
+        let iu = m.undef(i32t);
+        let z = m.call(bb, li_f, vec![c4, c0, c0, b2, iu]);
+        let depth = m.bin(bb, Bin::Add, z, off);
+        for (col, v) in [(b0, z), (b1, zero), (b2, zero), (b3, one)] {
+            let _ = m.call(bb, so_f, vec![c5, c0, c0, col, v]);
+        }
+        let _ = m.call(bb, so_f, vec![c5, c1, c0, b0, depth]);
+        m.terminate(bb, Term::Ret);
+        let sig = |name: &str, kind: u8, row: u32, cols: u8| crate::emit::container::SigElement {
+            name: name.to_owned(), index: 0, kind, comp: 9, interp: 2, row: Some(row), col: 0, cols,
+            usage: (1u8 << cols) - 1, half: false,
+        };
+        let inputs = [sig("SV_Position", 3, 0, 4)];
+        let outputs = [sig("SV_Target", 16, 0, 4), sig("SV_Depth", kind, 1, 1)];
+        let spec = GfxSpec { stage: StageKind::Fragment, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        let (bc, _) = lower_graphics_module(&m, &spec, &[]).expect("lower depth PS");
+        super::super::metallib::build_mtlb_for(&bc, "main", StageKind::Fragment)
+    }
+
+    /// SampleLevel(2) of heap texture 0 and SampleCmpLevelZero(0.25) of heap texture 1, both through static
+    /// sampler 0, to root UAV 0: the program `tools/tests/sample-lod.sh` runs on the GPU.
+    #[test]
+    #[ignore]
+    fn air_sample_lod_dump_fixture() {
+        let dir = std::path::PathBuf::from(std::env::var("HAYT_AIR_DUMP_DIR").expect("HAYT_AIR_DUMP_DIR unset"));
+        let mut m = DxModule::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = m.function("dx.op.createHandleFromBinding", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let mk_hp = m.function("dx.op.createHandleFromHeap", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+        let ann = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(res_f32, vec![i32t, handle_t, handle_t, f32t, f32t, f32t, f32t, i32t, i32t, i32t, f32t]);
+        let sl_f = m.function("dx.op.sampleLevel.f32", ty, Some(Attr::ReadOnly), false);
+        let lz_f = m.function("dx.op.sampleCmpLevelZero.f32", ty, Some(Attr::ReadOnly), false);
+        let ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let st_f = m.function("dx.op.rawBufferStore.i32", ty, Some(Attr::NoUnwind), false);
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let c4 = m.i32(4);
+        let c1_i8 = m.i8(1);
+        let c3_i8 = m.i8(3);
+        let f = m.bool(false);
+        let half = m.f32(0.5f32.to_bits());
+        let two = m.f32(2.0f32.to_bits());
+        let quarter = m.f32(0.25f32.to_bits());
+        let fu = m.undef(f32t);
+        let iu = m.undef(i32t);
+        let c62 = m.i32(62);
+        let c65 = m.i32(65);
+        let c140 = m.i32(140);
+        let c216 = m.i32(216);
+        let c217 = m.i32(217);
+        let c218 = m.i32(218);
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let smp_bind = m.aggregate(bind_t, &[c0, c0, c0, c3_i8]);
+        let h_uav = m.call(bb, mk_h, vec![c217, uav_bind, c0, f]);
+        let h_smp = m.call(bb, mk_h, vec![c217, smp_bind, c0, f]);
+        let p_tex = m.aggregate(props_t, &[c2, c0]);
+        let mut tex = [c0; 2];
+        for (k, idx) in [c0, c1].into_iter().enumerate() {
+            let raw = m.call(bb, mk_hp, vec![c218, idx, f, f]);
+            tex[k] = m.call(bb, ann, vec![c216, raw, p_tex]);
+        }
+        let a = m.call(bb, sl_f, vec![c62, tex[0], h_smp, half, half, fu, fu, iu, iu, iu, two]);
+        let b = m.call(bb, lz_f, vec![c65, tex[1], h_smp, half, half, fu, fu, iu, iu, iu, quarter]);
+        for (at, r) in [(c0, a), (c4, b)] {
+            let v = m.extract(bb, r, 0);
+            let v = m.cast(bb, Cast::Bitcast, v, i32t);
+            let _ = m.call(bb, st_f, vec![c140, h_uav, at, iu, v, iu, iu, iu, c1_i8, c4]);
+        }
+        m.terminate(bb, Term::Ret);
+        let slots = [
+            TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 },
+            TopAbSlot::StaticSamplersTable { byte_offset: 8 },
+        ];
+        let bc = lower_compute_module(&m, [1, 1, 1], &slots).expect("should lower");
+        let mtlb = super::super::metallib::build_mtlb(&bc, "main");
+        std::fs::write(dir.join("lod.hair"), super::super::metallib::wrap_hair("main", [1, 1, 1], &mtlb)).unwrap();
     }
 
     /// Writes direct-AIR `MTLB` v2.8 fixture metallibs to `HAYT_AIR_DUMP_DIR`
@@ -3244,6 +3374,20 @@ mod tests {
         std::fs::write(dir.join("gfx_vs.metallib"), super::super::metallib::build_mtlb_for(&vs_bc, "main", super::super::metallib::StageKind::Vertex)).unwrap();
         std::fs::write(dir.join("gfx_ps.metallib"), super::super::metallib::build_mtlb_for(&ps_bc, "main", super::super::metallib::StageKind::Fragment)).unwrap();
         std::fs::write(dir.join("gfx_ms.metallib"), super::super::metallib::build_mtlb_for(&ms_bc, "main", super::super::metallib::StageKind::Mesh)).unwrap();
+        // Conservative depth (`tools/tests/air-direct.sh`): each bound, the same
+        // program with an unbounded output, and the bound given the wrong way
+        // round (only timed).
+        for (name, kind, offset) in [
+            ("depth_le", 18, -0.2f32),
+            ("depth_ge", 19, 0.2),
+            ("depth_any_le", 17, -0.2),
+            ("depth_any_ge", 17, 0.2),
+            ("depth_swapped_le", 19, -0.2),
+            ("depth_swapped_ge", 18, 0.2),
+        ] {
+            std::fs::write(dir.join(format!("{name}.metallib")), build_ps_depth(kind, offset)).unwrap();
+        }
+
         let ps_ff_pad_bc = build_ps_ff_pad_module();
         std::fs::write(dir.join("gfx_ps_ff_pad.metallib"), super::super::metallib::build_mtlb_for(&ps_ff_pad_bc, "main", super::super::metallib::StageKind::Fragment)).unwrap();
 
@@ -3756,7 +3900,7 @@ mod tests {
             assert!(ll.contains("air.clip_distance"), "VS clip missing metadata:\n{ll}");
         }
 
-        // 2. PS with SV_Barycentrics + isHelperLane + SV_ClipDistance + waveGetLaneIndex + SV_DepthLessEqual.
+        // 2. PS with SV_Barycentrics + isHelperLane + SV_ClipDistance + waveGetLaneIndex + a bounded depth output.
         let mut ps = DxModule::default();
         let i32t = ps.int(32);
         let i8t = ps.int(8);
@@ -3794,14 +3938,18 @@ mod tests {
             mk_sig("SV_Barycentrics", 0, 28, 9, 3, 0, false),
             mk_sig("SV_ClipDistance", 0, 6, 9, 1, 2, false),
         ];
-        let ps_out = [mk_sig("SV_DepthLessEqual", 0, 19, 9, 1, 0, false)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
-        let (ps_bc, _) = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS ext");
-        if let Some(ll) = verify_and_dis("ps-ext", &ps_bc) {
-            assert!(ll.contains("air.barycentric_coord"), "PS missing barycentric_coord:\n{ll}");
-            assert!(ll.contains("air.simd_is_helper_thread"), "PS missing simd_is_helper_thread:\n{ll}");
-            assert!(ll.contains("air.thread_index_in_simdgroup"), "PS missing lane index:\n{ll}");
-            assert!(ll.contains("air.depth_qualifier") && ll.contains("air.less"), "PS missing depth_qualifier:\n{ll}");
+        // A bound the wrong way round lets the GPU reject pixels early that the
+        // program would pass (`tools/tests/air-direct.sh`).
+        for (semantic, kind, bound) in [("SV_DepthLessEqual", 18, "air.less"), ("SV_DepthGreaterEqual", 19, "air.greater")] {
+            let ps_out = [mk_sig(semantic, 0, kind, 9, 1, 0, false)];
+            let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+            let (ps_bc, _) = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS ext");
+            if let Some(ll) = verify_and_dis("ps-ext", &ps_bc) {
+                assert!(ll.contains("air.barycentric_coord"), "PS missing barycentric_coord:\n{ll}");
+                assert!(ll.contains("air.simd_is_helper_thread"), "PS missing simd_is_helper_thread:\n{ll}");
+                assert!(ll.contains("air.thread_index_in_simdgroup"), "PS missing lane index:\n{ll}");
+                assert!(ll.contains(&format!("!\"air.depth_qualifier\", !\"{bound}\"")), "{semantic} is not {bound}:\n{ll}");
+            }
         }
 
         // 3. 0-output void Fragment shader with discard.

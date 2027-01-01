@@ -864,8 +864,10 @@ impl Lower<'_> {
         Ok(group)
     }
 
-    /// `v_readfirstlane_b32` / `v_readlane_b32`'s result `first` of `own` in a
-    /// pixel shader: a helper lane takes its own value instead.
+    /// `v_readfirstlane_b32`'s result `first` of `own` in a pixel shader: a
+    /// helper lane takes its own value instead. (A lane read and a wave
+    /// reduction do so only once no covered lane is left,
+    /// [`Self::helper_takes_own`].)
     ///
     /// On the console, whole-quad mode puts helper lanes in EXEC, so a
     /// waterfall loop (read the first lane's value, run the lanes with that
@@ -888,19 +890,55 @@ impl Lower<'_> {
         self.s.m.select(c, helper, own, first)
     }
 
-    /// Pixel-shader helper-lane guard for full-wave idempotent reductions.
+    /// What a pixel shader's lane has of a lane read (`v_readlane_b32`) or of
+    /// a wave reduction that the same value twice does not change (a minimum,
+    /// a maximum, `and`, `or`), over the lanes in `on` (all that are here
+    /// without it): a helper lane takes its `own` value (what it adds to the
+    /// reduction: the identity outside `on`) once no covered lane is left in
+    /// `on`, else the host's answer `wave`.
     ///
-    /// Host wave ops exclude helper lanes, so "next distinct value" waterfalls
-    /// built on wave minimums/maximums/bitwise reductions never let a lone
-    /// helper lane match or observe the identity and spin to `LOOP_LIMIT`.
-    /// Giving helper lanes their own masked operand `own` lets them match and
-    /// exit on the first pass, matching [`Self::helper_reads_own`].
+    /// The "next distinct value" loops are built on these, and once only
+    /// helper lanes are left the host reads no lane for them: with its own
+    /// value such a lane leaves in its next round, where it otherwise ran to
+    /// `LOOP_LIMIT`. Before that it must not have a value of its own: on the
+    /// console the result is one scalar, and a helper lane that has another
+    /// one than its covered neighbours takes other branches and rounds than
+    /// they do, and their derivatives lack its half. Whether a covered lane is
+    /// left is an `or` over the wave, not a ballot, which is not exact inside
+    /// every branch.
+    pub(super) fn helper_takes_own(&mut self, own: V, wave: V, on: Option<V>) -> V {
+        if !self.s.pixel {
+            return wave;
+        }
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let helper = self
+            .s
+            .op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let (yes, zero, one) = (self.s.m.bool(true), self.s.m.i32(0), self.s.m.i32(1));
+        let mut covered = self.s.m.bin(c, Bin::Xor, helper, yes);
+        if let Some(on) = on {
+            covered = self.s.m.bin(c, Bin::And, covered, on);
+        }
+        let covered = self.s.m.select(c, covered, one, zero);
+        let or = self.s.m.i8(1);
+        self.s.flags |= flags::WAVE_OPS;
+        let left = self
+            .s
+            .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[covered, or]);
+        let none = self.s.m.cmp(c, pred::EQ, left, zero);
+        let alone = self.s.m.bin(c, Bin::And, helper, none);
+        self.s.m.select(c, alone, own, wave)
+    }
+
+    /// [`Self::helper_takes_own`] for the reductions it holds for: over the
+    /// whole wave, and unchanged by the same value twice.
     pub(super) fn helper_reads_own_reduce(
         &mut self,
         op: super::super::wave::Op,
         is_prefix: bool,
         own: V,
         result: V,
+        on: V,
     ) -> V {
         use super::super::wave::Op;
         let idempotent = matches!(
@@ -908,7 +946,7 @@ impl Lower<'_> {
             Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And
         );
         if !is_prefix && idempotent {
-            self.helper_reads_own(own, result)
+            self.helper_takes_own(own, result, Some(on))
         } else {
             result
         }

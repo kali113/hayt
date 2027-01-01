@@ -1151,6 +1151,8 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         halves_order: false,
         // Per program ([`host_shader_with_path`]).
         fenced_counts: false,
+        // Per program ([`host_shader_with_path`]).
+        meet_before: 0,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
@@ -1346,6 +1348,7 @@ pub(crate) fn host_shader_with_path(
     options.halves_order = crate::mac_switches::halves_order_for(container);
     // The counts of the far trees' groups, always in their programs (mac).
     options.fenced_counts = hayt_shader::emit::counts_far_trees(&hash16);
+    options.meet_before = hayt_shader::emit::far_trees_meeting(&hash16);
     // The depth pyramid build's taps as minimum gathers (`HAYT_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     if options.min_gather_samples {
@@ -1473,6 +1476,13 @@ pub(crate) fn host_shader_with_path(
                 (Ok(_), None) if program.starts_with("CS_RT") => tracing::info!(hash = %hash, program = %program, "ray queries: no walks of a ray-tracing structure found in this program; translated as before"),
                 (Ok(_), None) => {}
                 (Err(_), None) => tracing::info!(hash = %hash, program = %program, "ray queries: not used for this program: it did not translate"),
+            }
+        }
+        if options.meet_before != 0 {
+            let places = hayt_shader::emit::listed_meeting_places().unwrap_or(0);
+            if places == 0 && made.is_ok() {
+                let hash = blake3::hash(c).to_hex()[..16].to_owned();
+                tracing::warn!(hash = %hash, offset = options.meet_before, "the halves of this listed program meet nowhere: the listed offset is no instruction every thread runs");
             }
         }
         made.map_err(|e| e.to_string())

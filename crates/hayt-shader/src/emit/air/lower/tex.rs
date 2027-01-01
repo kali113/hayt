@@ -647,7 +647,7 @@ impl<'a> LowerCtx<'a> {
         };
         let sh = self.handle_of(*args.get(2)?)?;
         let bias_at = match opcode {
-            60 | 61 | 64 => Some(SMP_BIAS_AT),
+            60 | 61 | 62 | 64 | 65 => Some(SMP_BIAS_AT),
             63 => Some(SMP_GRAD_BIAS_AT),
             _ => None,
         };
@@ -708,8 +708,10 @@ impl<'a> LowerCtx<'a> {
                             self.air.emit(ab, self.f32_ty, AirOp::Call { func: fmax_fn, args: vec![dx_clamp, sum] })
                         }
                         62 => {
-                            // D3D12 SampleLevel uses explicit LOD without sampler MipLODBias.
-                            self.val_of(*args.get(10)?)?
+                            // D3D adds the sampler's MipLODBias to SampleLevel's level too (zero here when the
+                            // Metal sampler has it, which then adds it to level() itself).
+                            let level = self.val_of(*args.get(10)?)?;
+                            self.air.emit(ab, self.f32_ty, AirOp::Bin { op: BinOp::Add, a: smp_bias?, b: level, fast_math: self.fast_math })
                         }
                         _ => unreachable!(),
                     };
@@ -1032,7 +1034,8 @@ impl<'a> LowerCtx<'a> {
                 // sampleCmpLevelZero(65, tex, smp, c0..c3, o0..o2, cmpVal)
                 let cmp_val = self.val_of(*args.get(10)?)?;
                 let (is_lod_v, lod_or_bias, clamp) = if opcode == 65 {
-                    let l = self.air.emit(ab, self.f32_ty, AirOp::Call { func: fmax_fn, args: vec![tex_min_lod, zf] });
+                    // Level zero still takes the sampler's MipLODBias.
+                    let l = self.air.emit(ab, self.f32_ty, AirOp::Call { func: fmax_fn, args: vec![tex_min_lod, smp_bias?] });
                     (t_true, l, zf)
                 } else if is_frag {
                     let dx_clamp = self.opt_f32_or_zero(args.get(11))?;

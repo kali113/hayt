@@ -626,3 +626,214 @@ mod gpu {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
+
+/// `s_mov_b32 s21, 0`; `s_add_u32 s21, s21, 1`.
+const S21_IS_0: u32 = sop1(21, 0x03, 128);
+const NEXT_S21: u32 = 0x8015_8115;
+/// `v_cmpx_gt_u32 exec, 64, v0`: console wave 0.
+const WAVE_0: [u32; 1] = [0x7DA8_00C0];
+
+/// A region over the lanes `inside` leaves in EXEC, meant for one console
+/// wave: a loop the wave leaves together, once no lane's thread id is above
+/// the round (`s20`), with that count of lanes, a read across the halves, in
+/// v1.
+fn one_wave_region(inside: &[u32]) -> Vec<u32> {
+    let mut w = vec![SAVE];
+    w.extend(inside);
+    w.extend([
+        execz(6),
+        S20_IS_0,
+        0x8014_8114,         // s_add_u32 s20, s20, 1
+        0x7D82_0014,         // v_cmp_lt_u32 vcc, s20, v0
+        sop1(12, 0x10, 106), // s_bcnt1_i32_b64 s12, vcc
+        0x7E02_020C,         // v_mov_b32 v1, s12
+        0xBF87_FFFB,         // s_cbranch_vccnz back to the add
+        RESTORE,
+    ]);
+    w
+}
+
+/// `body` between the usual start and a store of v1.
+fn around(body: &[u32]) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([V16_IS_32_TIMES_V0, V1_IS_0]);
+    w.extend(body);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// [`one_wave_region`] in an outer loop that `last` ends: its words from the
+/// count of the rounds in s21 to the branch back, whose offset is filled in.
+fn region_in_a_loop(last: &[u32]) -> Vec<u32> {
+    let mut w = vec![S21_IS_0];
+    w.extend(one_wave_region(&WAVE_0));
+    w.push(NEXT_S21);
+    w.extend(last);
+    let back = w.len() as u32 - 1;
+    *w.last_mut().unwrap() |= 0x1_0000 - back;
+    around(&w)
+}
+
+/// Whether `words` (one group of `threads`) gets the exact form in group
+/// lockstep, with the halves' settings on.
+fn in_lockstep(words: &[u32], threads: u32) -> bool {
+    let n = native(words, threads, 0);
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("an empty container");
+    let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &n).expect("io::raise");
+    let input = super::EmitInput { c: &c, native: &n, p: &p, st: &st, io: &io, res: &res };
+    super::lockstep::exact(&input, cache_opts(), &mut Default::default()).is_some()
+}
+
+/// A region of group barriers runs once: every thread of the group must
+/// come to them equally often. In a loop round the region, threads leave
+/// after their own count of rounds, and the others would wait at barriers
+/// those never reach; so a region a path leads back to is refused, in a
+/// loop the group counts together too.
+#[test]
+fn a_region_in_a_loop_does_not_run_in_group_lockstep() {
+    let once = around(&one_wave_region(&WAVE_0));
+    assert!(in_lockstep(&once, 128), "the region once");
+    let loops: [(&str, &[u32], &str); 3] = [
+        (
+            "each lane's own rounds",
+            &[0x7DA2_0015, 0xBF89_0000],
+            "v_cmpx_lt_u32 exec, s21, v0",
+        ),
+        (
+            "each lane's own rounds, left by a skip over the way back",
+            &[0x7DA2_0015, execz(1), 0xBF82_0000],
+            "v_cmpx_lt_u32 exec, s21, v0",
+        ),
+        (
+            "two rounds",
+            &[0xBF0A_8215, 0xBF85_0000],
+            "s_cmp_lt_u32 s21, 2",
+        ),
+    ];
+    for (what, last, decides) in loops {
+        let words = region_in_a_loop(last);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = gfx10::decode(&code).expect("decode").iter().map(|i| i.text(true)).collect();
+        let at = text.iter().position(|t| t == decides).unwrap_or_else(|| panic!("{text:#?}"));
+        let start = text.iter().position(|t| t == "s_mov_b64 s[2:3], exec").expect("a start");
+        assert!(text[at + 1].starts_with("s_cbranch_"), "{text:#?}");
+        assert!(start < at, "{text:#?}");
+        assert!(!in_lockstep(&words, 128), "{what}");
+    }
+}
+
+/// A compare of a byte of the thread id (SDWA) holds in more console waves
+/// than the same compare of all of it: in a group of 320 threads the low
+/// byte is below 64 in waves 0 and 4, so such a region is no single wave's.
+#[test]
+fn a_byte_of_the_thread_id_does_not_name_the_console_wave() {
+    let text = |words: &[u32]| -> Vec<String> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        gfx10::decode(&code).expect("decode").iter().map(|i| i.text(true)).collect()
+    };
+    let whole: [(&[u32], &str); 2] = [
+        (&WAVE_0, "v_cmpx_gt_u32 exec, 64, v0"),
+        // v3 = v0 >> 6 first.
+        (&[0x2C06_0086, 0x7DA4_0680], "v_cmpx_eq_u32 exec, 0, v3"),
+    ];
+    for (inside, compare) in whole {
+        let words = around(&one_wave_region(inside));
+        assert!(text(&words).iter().any(|t| t == compare), "{:#?}", text(&words));
+        assert!(in_lockstep(&words, 320), "{compare}");
+    }
+    let bytes: [(&[u32], &str); 2] = [
+        (&[0x7DA8_00F9, 0x0086_00C0], "v_cmpx_gt_u32"),
+        (&[0x2C06_00F9, 0x0086_0686, 0x7DA4_0680], "v_lshrrev_b32"),
+    ];
+    for (inside, name) in bytes {
+        let words = around(&one_wave_region(inside));
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let selected = gfx10::decode(&code).expect("decode").iter().any(|i| {
+            i.name() == Some(name)
+                && matches!(i.fields(true), gfx10::Fields::Valu(v)
+                    if v.sdwa.is_some_and(|s| s.src_sel[1] == 0 && s.src_sel[0] == 6))
+        });
+        assert!(selected, "{:#?}", text(&words));
+        assert!(!in_lockstep(&words, 320), "{name} of a byte");
+    }
+}
+
+/// [`whole_wave_value_read_after`]'s `if` with `write` of v2 in every lane
+/// before v2 is stored.
+fn written_before_the_read(write: &[u32]) -> Vec<u32> {
+    let mut w = start();
+    w.extend([SAVE, INSIDE, execz(BODY.len() as u32 - 1)]);
+    w.extend(BODY);
+    w.extend(store(1, 0));
+    w.extend(write);
+    w.extend(store(2, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Where every lane writes v2 with something of its old value (a MAC's sum,
+/// a half of it, one lane of it), what the whole-wave code left is still
+/// read; a write of all of it ends that.
+#[test]
+fn a_write_that_keeps_some_of_the_old_value_leaves_it_read() {
+    for (what, write, walked) in [
+        ("v_mov_b32 v2, 0", &[0x7E04_0280][..], true),
+        ("v_fmac_f32 v2, v0, v0", &[0x5604_0100], false),
+        ("v_mac_f32 v2, v0, v0", &[0x3E04_0100], false),
+        ("v_mov_b32_sdwa v2, v0 (word 0, the rest kept)", &[0x7E04_02F9, 0x0004_1400], false),
+        ("v_writelane_b32 v2, s6, 0", &[0xD761_0002, 128 << 9 | 6], false),
+    ] {
+        let words = written_before_the_read(write);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = gfx10::decode(&code).expect("decode").iter().map(|i| i.text(true)).collect();
+        let name = what.split([' ', '(']).next().unwrap_or(what).trim_end_matches("_sdwa");
+        assert!(text.iter().any(|t| t.starts_with(name)), "{what}: {text:#?}");
+        let on = translated(&words, 64, true, false, walking(true));
+        assert_eq!(on.is_ok(), walked, "{what}: {:?}", on.err());
+    }
+}
+
+/// `v_readfirstlane_b32` of a multiply-accumulate of 1.0 by 1.0 whose
+/// accumulator is the lane's own thread id (the console's first lane gives
+/// every lane 1.0), where every lane runs the read or only those of thread
+/// ids other than 5.
+fn first_lane_of_an_accumulator(narrowed: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        V16_IS_32_TIMES_V0,
+        0x7E02_0D00, // v_cvt_f32_u32 v1, v0
+        0x7E10_02F2, // v_mov_b32 v8, 1.0
+        0x5602_1108, // v_fmac_f32 v1, v8, v8
+    ]);
+    if narrowed {
+        // v_cmpx_ne_u32 exec, 5, v0; s_cbranch_execz over the read
+        w.extend([SAVE, 0x7DAA_0085, execz(2)]);
+    }
+    w.extend([0x7E18_0501, 0x7E04_020C]); // v_readfirstlane_b32 s12, v1; v_mov_b32 v2, s12
+    if narrowed {
+        w.push(RESTORE);
+    }
+    w.extend(store(2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The strict rules for one value per console wave apply without the switch
+/// where they leave a program translated; where they would refuse it, the
+/// old ones do as before.
+#[test]
+fn the_strict_rules_apply_where_they_refuse_nothing() {
+    let halves = |narrowed, strict| {
+        let options = super::Options { host_wave32: true, halves_uniform_strict: strict, ..Default::default() };
+        emitted_wave64(&first_lane_of_an_accumulator(narrowed), 64, options).map(|s| s.dxil)
+    };
+    let every = halves(false, false).expect("translates");
+    assert!(every == halves(false, true).expect("handed over"), "the strict form");
+    assert!(halves(true, true).is_err(), "no hand-over reaches a narrowed read");
+    assert!(halves(true, false).is_ok(), "kept as before");
+}

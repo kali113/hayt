@@ -25,7 +25,8 @@
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
 //!   sampler description). Comparison sampling (added 2026-11-23): an
-//!   immediate sampler it uses has a comparison filter there (bit 0x80);
+//!   immediate sampler it uses has a comparison filter there (0x80 in
+//!   bits 7-8, in place of its own minimum or maximum);
 //!   a heap sampler it uses must be a comparison sampler on the host. One
 //!   of two immediate samplers chosen by uniform control flow takes two
 //!   entries; the sampling runs with both and the result is chosen.
@@ -308,6 +309,8 @@ mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
 #[cfg(test)]
+mod halves_wave_tests;
+#[cfg(test)]
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
@@ -366,7 +369,7 @@ pub use lower::reads_cube_array;
 #[cfg(test)]
 mod scalar_extra_tests;
 mod sampler;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod semantics_tests;
 mod shader;
 #[cfg(all(test, windows))]
@@ -1156,13 +1159,20 @@ pub struct Options {
     pub frame_seconds_at: Option<u32>,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
-    /// read is kept for) no longer takes three lane-dependent inputs as
-    /// such: `v_div_fmas`'s VCC (no operand names it), the inline sources
-    /// 251-254 (VCCZ, EXECZ, SCC, the LDS direct read) and attribute
-    /// operands, and the implicit vector reads of a MAC's accumulator and
-    /// `v_swap_b32`'s other side. More conservative only: a first-lane read
-    /// of such a value is handed over across the halves or refused instead
-    /// of kept. The shader cache keys on it. Mac.
+    /// read is kept for) does not take lane-dependent inputs as such:
+    /// `v_div_fmas`'s VCC (no operand names it), the inline sources 251-254
+    /// (VCCZ, EXECZ, SCC, the LDS direct read), attribute operands, the
+    /// destination's old value that a MAC, a `c` dot product, `v_swap_b32`,
+    /// a 16-bit write or an M0-relative move reads in every lane
+    /// (`lower::halves::reads_destination`), every dword of a scalar operand,
+    /// and constant or opaque lane masks whose lane bit differs. A
+    /// first-lane read of such a value is handed over across the halves.
+    ///
+    /// These rules are tried for every wave64 program in halves, on or off.
+    /// Off, a program they would refuse (the read is where no hand-over
+    /// reaches) is translated by the old ones instead, which keep the host
+    /// wave's first lane; on, it is refused. The shader cache keys on it.
+    /// Mac.
     pub halves_uniform_strict: bool,
     /// Outside halves too, a first-lane read (`v_readfirstlane_b32`) of a value that is the same in every lane
     /// of the console wave ([`lower::halves::lane_uniform`]'s rule) is the lane's own value, with no wave
@@ -1191,6 +1201,11 @@ pub struct Options {
     /// buffers: for the programs that count in buffers and then close a batch
     /// ([`counts_far_trees`]). The shader cache keys on it. Mac.
     pub fenced_counts: bool,
+    /// In a console wave the host runs as halves, the halves also meet, with
+    /// buffers fenced, ahead of the instruction at this byte offset of the
+    /// program, if every lane of the group runs it together; 0: nowhere
+    /// ([`far_trees_meeting`]). The shader cache keys on it. Mac.
+    pub meet_before: u32,
     /// The clean-up passes run over each translated module before it is
     /// written ([`clean`]: a set of its bits; 0, the default: none, the
     /// module as lowering made it). Every pass is exact: the program
@@ -1795,15 +1810,33 @@ pub fn code_table_loads() -> u32 {
 /// this comes from each was read for it: no lane alone adds anything between
 /// the meeting and that thread's write.
 pub fn counts_far_trees(hash: &str) -> bool {
-    const PROGRAMS: [&str; 6] = [
-        "1c4b3c0547e3e6fa",
-        "651c3e09492461e5",
-        "038bdace6570bb21",
-        "508bd37c5156bbe2",
-        "a80875c42562d595",
-        "67988243e32ad516",
+    far_trees_meeting(hash) != 0
+}
+
+/// In those six, the byte offset of the instruction the halves of a wave also
+/// meet ahead of ([`Options::meet_before`]); 0 for every other program. The
+/// group is one console wave: sixteen lanes a list read how many objects it
+/// holds and mark the places left behind them, then lanes 0 to 3 replace the
+/// four counts, with no wait between, the wave having read all four. The half
+/// that came later read the smaller count and marked objects.
+pub fn far_trees_meeting(hash: &str) -> u32 {
+    const PROGRAMS: [(&str, u32); 6] = [
+        ("1c4b3c0547e3e6fa", 0x51f8),
+        ("651c3e09492461e5", 0x29dc),
+        ("038bdace6570bb21", 0x20d4),
+        ("508bd37c5156bbe2", 0x20d4),
+        ("a80875c42562d595", 0x4af8),
+        ("67988243e32ad516", 0x4af0),
     ];
-    PROGRAMS.contains(&hash)
+    PROGRAMS.iter().find(|p| p.0 == hash).map_or(0, |p| p.1)
+}
+
+/// In the translation this thread made last of a program with
+/// [`Options::meet_before`], since the last call: how many places got the
+/// meeting. 0: the offset is no instruction every thread runs, and the list
+/// ([`far_trees_meeting`]) is wrong for this program. `None`: no such program.
+pub fn listed_meeting_places() -> Option<u32> {
+    lower::take_meeting_places()
 }
 
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
@@ -1975,7 +2008,7 @@ fn emit_pruned(
             set_halves_report("lockstep", &[]);
             return Ok(exact);
         }
-        let made = tried.lower(input, options);
+        let made = tried.strict_first(input, options);
         let reads = HALF_READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
         set_halves_report("form", &reads);
         return made;
@@ -1996,11 +2029,27 @@ struct Lowering {
     made: Result<HostShader, ShaderError>,
     /// What [`halves_order_sites`] gives after it.
     order: Option<[u32; 2]>,
+    /// What [`listed_meeting_places`] gives after it.
+    meeting: Option<u32>,
     /// What [`HALF_READS`] collected while lowering it.
     half_reads: Vec<&'static str>,
 }
 
 impl Tried {
+    /// [`Self::lower`] of a wave64 program in halves with the strict rules
+    /// for what is one value per console wave
+    /// ([`Options::halves_uniform_strict`]), and as `options` say where
+    /// those refuse it.
+    fn strict_first(&mut self, input: &EmitInput<'_>, options: Options) -> Result<HostShader, ShaderError> {
+        if input.native.wave64 && options.host_wave32 && !options.halves_uniform_strict {
+            let strict = self.lower(input, Options { halves_uniform_strict: true, ..options });
+            if strict.is_ok() {
+                return strict;
+            }
+        }
+        self.lower(input, options)
+    }
+
     /// [`emit_form`] of `input`, the same program in every call. One made
     /// before leaves nothing with [`lower::exchanges_wanted`]: under that,
     /// ask for new options.
@@ -2012,6 +2061,7 @@ impl Tried {
         if let Some(kept) = self.0.iter().find(|l| l.options == options) {
             // Restore side-channel state as if this lowering ran last.
             lower::set_halves_order(kept.order);
+            lower::set_meeting_places(kept.meeting);
             HALF_READS.with(|r| *r.borrow_mut() = kept.half_reads.clone());
             return kept.made.clone();
         }
@@ -2019,11 +2069,14 @@ impl Tried {
         let made = emit_form(input, options, None);
         let order = lower::take_halves_order();
         lower::set_halves_order(order);
+        let meeting = lower::take_meeting_places();
+        lower::set_meeting_places(meeting);
         let half_reads = HALF_READS.with(|r| r.borrow().clone());
         self.0.push(Lowering {
             options,
             made: made.clone(),
             order,
+            meeting,
             half_reads,
         });
         made
@@ -2227,6 +2280,7 @@ fn emit_form_with_fused(
             first_active: options.first_active,
             halves_order: options.halves_order,
             fenced_counts: options.fenced_counts,
+            meet_before: options.meet_before,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
@@ -2292,11 +2346,11 @@ fn emit_form_with_fused(
             .iter()
             .enumerate()
             .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    StaticSampler::comparing(w)
+                } else {
+                    StaticSampler::from_words(w)
                 }
-                s
             })
             .collect(),
         samplers: l.samplers,
@@ -2781,16 +2835,20 @@ mod tests {
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
     }
 
-    #[test]
-    fn immediate_sampler_slots_distinguish_comparison_uses() {
+    /// A pixel program that samples with the immediate sampler `sampler`, plainly and comparing.
+    fn sampled_plainly_and_comparing(sampler: [u32; 4]) -> HostShader {
         let words = [
             0xBE81_0380u32, // s_mov_b32 s1, 0
             0xF40C_0000,
             0xFA00_0000, // s_load_dwordx8 s[0:7], s[0:1], null
-            0xBE88_0380, // s_mov_b32 s8, 0
-            0xBE89_0380, // s_mov_b32 s9, 0
-            0xBE8A_0380, // s_mov_b32 s10, 0
-            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xBE88_03FF,
+            sampler[0], // s_mov_b32 s8, lit
+            0xBE89_03FF,
+            sampler[1], // s_mov_b32 s9, lit
+            0xBE8A_03FF,
+            sampler[2], // s_mov_b32 s10, lit
+            0xBE8B_03FF,
+            sampler[3], // s_mov_b32 s11, lit
             0x7E00_02F0, // v_mov_b32 v0, 0.5 (comparison reference)
             0x7E02_02F0, // v_mov_b32 v1, 0.5 (u)
             0x7E04_02F0, // v_mov_b32 v2, 0.5 (v)
@@ -2857,8 +2915,26 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    }
 
+    /// The filter's bits 7-8 are one of plain, comparison, minimum and maximum.
+    #[test]
+    fn a_comparing_use_replaces_the_samplers_reduction() {
+        let linear = 1 << 20 | 1 << 22 | 2 << 26;
+        let anisotropic = 2 << 20 | 2 << 22 | 2 << 26;
+        for (word, low) in [(0, 0), (linear, 0x15), (anisotropic, 0x55)] {
+            for (reduction, plain) in [(0, 0), (1, 0x100), (2, 0x180)] {
+                let out = sampled_plainly_and_comparing([reduction << 29, 0, word, 0]);
+                let filters: Vec<u32> = out.static_samplers.iter().map(|s| s.filter).collect();
+                assert_eq!(filters, [low | plain, low | 0x80], "reduction {reduction}, filters {word:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn immediate_sampler_slots_distinguish_comparison_uses() {
+        let out = sampled_plainly_and_comparing([0; 4]);
         let sampler = StaticSampler::from_words([0; 4]);
         let comparison = StaticSampler {
             filter: sampler.filter | 0x80,

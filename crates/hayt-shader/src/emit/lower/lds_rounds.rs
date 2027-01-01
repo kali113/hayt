@@ -285,6 +285,9 @@ impl ValuesCtx {
                 base_same.push(v);
             }
         }
+        if x.mac.uniform_strict {
+            base_same.extend(super::halves::unset_vgprs(x));
+        }
         let StageIo::Cs(cs) = &x.native.io else {
             return Self {
                 base_same,
@@ -433,7 +436,12 @@ fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
             let of_group = inst.reads.iter().filter(|r| !is_exec(r.0)).all(group);
             // A vector instruction also reads what it writes over (the old
             // value lanes outside EXEC keep); unguarded, every lane holding
-            // the result ran it, so only its operands count.
+            // the result ran it, so only its operands count. But for one
+            // whose result is made from that old value in every lane too
+            // (a MAC's accumulator, a `c` dot product's sum, a kept half:
+            // `halves::reads_destination`), which counts under
+            // `Mac::uniform_strict`.
+            let keeps_old = x.mac.uniform_strict && super::halves::reads_destination(name);
             let operands = |v: &crate::gfx10::Valu| {
                 let named = |r: Reg| {
                     v.src.iter().any(|o| match *o {
@@ -446,7 +454,9 @@ fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
                         _ => false,
                     })
                 };
-                let old = |r: Reg| inst.writes.iter().any(|w| w.0 == r) && !named(r);
+                let old = |r: Reg| {
+                    !keeps_old && inst.writes.iter().any(|w| w.0 == r) && !named(r)
+                };
                 inst.reads
                     .iter()
                     .filter(|r| !is_exec(r.0) && !old(r.0))
