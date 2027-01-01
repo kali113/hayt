@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -f "$work/test"; rmdir "$work"' EXIT
 {
-    printf '%s\n' '#import <Metal/Metal.h>' '#include <stdio.h>' '#include "bridge/metal/rgb9e5-source.h"'
+    printf '%s\n' '#import <Metal/Metal.h>' '#include <stdio.h>'
     sed -n '/^static const char \*WIRE_OVERLAY_SOURCE =$/,/";$/p; /^static const char \*WIRE_RESOLVE_SOURCE =$/,/";$/p' bridge/metal/wire-overlay.h
     cat <<'OBJC'
 int main(void)
@@ -27,5 +27,5 @@ int main(void)
     return 0;
 }
 OBJC
-} | clang -I. -fobjc-arc -framework Foundation -framework Metal -x objective-c - -o "$work/test"
+} | clang -fobjc-arc -framework Foundation -framework Metal -x objective-c - -o "$work/test"
 "$work/test"

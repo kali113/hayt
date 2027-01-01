@@ -1,5 +1,6 @@
 // The window's drawables fetched ahead (bridge/metal/drawable-ahead-show.h): its own code with a made-up layer, GPU and
 // display. No window, no Metal device and no title files, so a virtual Mac runs it too.
+#import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>

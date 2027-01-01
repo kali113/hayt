@@ -393,9 +393,6 @@ fork are GPL-3.0-or-later. See LICENSE.
   adapted from WinMac (https://github.com/sahib453/WinMac, commits 219b658,
   fc6433c, 0335108 and 1a8172e by sahib453 and Rasmusmart57,
   GPL-3.0-or-later), changed for Hayt.
-- bridge/metal/rgb9e5-source.h: packing RGB9E5 by the exponent's bits, after
-  the idea of WinMac pull request #164 by goodshepard
-  (https://github.com/sahib453/WinMac, GPL-3.0-or-later); written anew.
 - bridge/metal/ambient-source.h: loading the shade and distance a threadgroup
   needs into threadgroup memory once in `ambient_raise`, adapted from WinMac
   PR #829 by james1238 (https://github.com/sahib453/WinMac,

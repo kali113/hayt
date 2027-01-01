@@ -4319,6 +4319,10 @@ mod tests {
         let dir = tmp.path().join("perf traces");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("old.atrc"), "o").unwrap();
+        // Another test's child can hold the script open for a moment after it was written ("Text file busy").
+        while std::process::Command::new(&tool).output().is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let tool = tool.into_os_string();
         assert_eq!(collect_perf_trace(&tool, &dir, 2).unwrap(), [dir.join("new.atrc")]);
         assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "overview of t\n");

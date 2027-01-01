@@ -11,8 +11,6 @@
 // arguments (buffer 2). K_WIRE_RESOLVE then darkens the upscaled output by the coverage where the wire is
 // not behind the scene.
 
-#include "rgb9e5-source.h"
-
 #define WIRE_OVERLAY (1ull << 34)
 
 static const char *WIRE_OVERLAY_SOURCE =
@@ -176,8 +174,22 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float3 tm = mix(tv, min(tv, td), c);\n"
     "    return min(v, knee * tm / max(1.0f - tm, 1e-4f));\n"
     "}\n"
-    UNPACK_RGB9E5_SOURCE
-    PACK_RGB9E5_SOURCE
+    "static inline float3 unpack_rgb9e5(uint v) {\n"
+    "    float s = exp2(float(int(v >> 27u)) - 24.0f);\n"
+    "    return float3(float(v & 511u), float((v >> 9u) & 511u), float((v >> 18u) & 511u)) * s;\n"
+    "}\n"
+    "static inline uint pack_rgb9e5(float3 v) {\n"
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
+    "    float max_c = max(c.r, max(c.g, c.b));\n"
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
+    "    float denom = exp2(float(exp_shared - 24));\n"
+    "    int max_m = int(floor(max_c / denom + 0.5f));\n"
+    "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
+    "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
+    "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
+    "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
+    "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
+    "}\n"
     "kernel void wire_resolve(texture2d<half, access::read> cov [[texture(0)]],\n"
     "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
     "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
