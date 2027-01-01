@@ -3320,10 +3320,18 @@ fn refits_against_builds(m: &Metal, bits: u64) {
         entries[41][12] = 900 | 0xFF << 24;
         step("one came, one elsewhere with another bottom level, one masked out, one with another ID", &entries, true, &mut s, &mut kept);
         step("due after four refits", &entries, false, &mut s, &mut kept);
+        // Past 8 m an instance is new; a refit takes as many new ones as 16 % of the places
+        // (`HAYT_METAL_RT_TOP_NEW_PCT`), 40 of the 256 here.
+        let limit = rt::top_room_for_test(top).0 * 16 / 100;
+        assert_eq!(limit, 40);
         for e in entries.iter_mut().take(40) {
             e[7] = (f32::from_bits(e[7]) + 9.0).to_bits();
         }
-        step("forty moved nine metres", &entries, false, &mut s, &mut kept);
+        step("forty moved nine metres", &entries, true, &mut s, &mut kept);
+        for e in entries.iter_mut().skip(40).take(limit + 20) {
+            e[7] = (f32::from_bits(e[7]) + 100.0).to_bits();
+        }
+        step("more than the limit moved out of reach", &entries, false, &mut s, &mut kept);
         entries.extend((0..90u32).map(|i| entry((i % 16) as f32 + 0.2, (i / 16) as f32 + 0.4, 20.0, 1000 + i, squares)));
         step("more than there is room for", &entries, false, &mut s, &mut kept);
         let many = entries.clone();

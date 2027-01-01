@@ -5920,7 +5920,8 @@ pub(crate) mod tests {
         assert_eq!(backing_format(&r32_tl, pixel(&r32_tl)), mtl::R32_UINT);
         assert_ne!(usage_for(&r32_tl) & 0x20, 0, "R32_TYPELESS UAV");
         let r32_tl_depth = mk(39, UNORDERED | DEPTH_FLAG, 1);
-        assert_eq!(backing_format(&r32_tl_depth, pixel(&r32_tl_depth)), mtl::R32_FLOAT);
+        // A depth target's typeless family is Metal's depth format ([`pixel`]), and never re-backed.
+        assert_eq!(backing_format(&r32_tl_depth, pixel(&r32_tl_depth)), mtl::DEPTH32_FLOAT);
         assert_eq!(usage_for(&r32_tl_depth) & 0x20, 0, "R32_TYPELESS DEPTH UAV");
     }
 
