@@ -147,6 +147,17 @@ pub struct InstanceList {
     pub first: usize,
     /// RVA of the next-record pointer immediately after the array.
     pub end_at: usize,
+    /// `add(job, batch)`: appends the `u32` at `batch + 4` records that lie at
+    /// `batch + 10h` in one piece, up to 320, and notes the batch in a second
+    /// list. It does nothing with none. The job's first word is its settings.
+    pub batch: Function,
+    /// In a job's settings: the address of the next-record pointer of the list
+    /// the job adds to.
+    pub settings_next_at: usize,
+    /// RVA of the second list, of 16-byte places.
+    pub batches: usize,
+    /// RVA of its count (`u32`), right after its last place.
+    pub batches_used: usize,
 }
 
 /// The hooks in the title's code.
@@ -424,6 +435,14 @@ const HOOKS: Hooks = Hooks {
         },
         first: 0x940_BFF0,
         end_at: 0x957_F170,
+        batch: Function {
+            rva: 0x4F2_AAD0,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        settings_next_at: 0x2_8578,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
     }),
     motion_state: Some(0x98D_7800),
 };
