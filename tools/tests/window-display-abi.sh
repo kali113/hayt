@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     u64 abi = 0;
     assert(calls[1](&abi) == 0);
     assert(abi == HAYT_BRIDGE_ABI_VERSION);
-    assert(abi == 43u);
+    assert(abi == 44u);
 
     // 3. Entry 32 (window_display) op 1 (list displays) works pre-init without a device/layer.
     struct window_display_args list;
