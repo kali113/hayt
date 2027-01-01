@@ -1,6 +1,8 @@
 /* hayt-recomp runtime: the contract between lifted code and the host.
  * Guest pointers are host pointers. The image is mapped at `IMG` (host) with
  * relocations already applied, so guest address == IMG + rva. */
+#ifndef HAYT_RT_H /* closed at the end of rt_vec.h, which is appended to this file */
+#define HAYT_RT_H
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
