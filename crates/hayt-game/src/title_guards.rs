@@ -51,6 +51,10 @@
 //! - Graphics reset: done only where it was made ready ([`reset_order`]).
 //! - Sound effects: clears on their way counted, and nothing filled or tuned
 //!   meanwhile ([`mixer_clears`]).
+//! - Frame rate: what the title counts by frames, or rounds per frame, goes by
+//!   the time that passed when frames are shorter than its own 1/30 s: the
+//!   millisecond timers ([`timer_rest`]), ropes ([`rope_step`]), shallow water
+//!   ([`water_step`]) and the wait of a photo for its flash ([`photo_flash`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -74,11 +78,13 @@ mod mixer_clears;
 mod model_check;
 mod objects;
 mod path_regions;
+mod photo_flash;
 mod races;
 mod record_sets;
 mod records;
 mod renderer;
 mod reset_order;
+mod rope_step;
 mod saves;
 mod scripts;
 mod skeleton_lookup;
@@ -87,10 +93,17 @@ mod spawns;
 mod tasks;
 #[cfg(all(test, windows))]
 pub(crate) mod testing;
+mod timer_rest;
 mod vehicles;
 mod view_corners;
+mod water_step;
 mod wheel_contacts;
 mod wheel_ground;
+
+/// A frame shorter than this is one of a rate above the title's 30 a second,
+/// and only such a frame is changed. The room above 1/30 s is for a limited
+/// frame rate, whose frames are never quite even.
+const SHORT_FRAME: f32 = 1.0 / 31.0;
 
 /// Code of the title: its offset in the image, and its bytes there.
 #[derive(Clone, Copy)]
@@ -296,7 +309,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 37] = [
+    let guards: [(&str, Place); 41] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -334,6 +347,10 @@ pub unsafe fn install(base: usize, size: usize) {
         ("path regions", path_regions::place),
         ("reset order", reset_order::place),
         ("mixer clears", mixer_clears::place),
+        ("millisecond timers", timer_rest::place),
+        ("rope step", rope_step::place),
+        ("water step", water_step::place),
+        ("photo flash", photo_flash::place),
     ];
     let count = guards.len();
     let mut placed = 0;
