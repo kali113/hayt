@@ -1,32 +1,33 @@
 //! Memory laid out as the title's image, for the guards' tests: only the
 //! pages that are written exist.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
 };
 
 use super::{Site, Title};
 
 /// Past every offset the guards name.
 const SIZE: usize = 0xB00_0000;
-/// Left free behind an image, for the stubs the guards allocate near it: with
-/// the images of many tests side by side there is no such page within reach.
-const GAP: usize = 0x100_0000;
+/// Each image has addresses of its own, this far from the next: the guards
+/// allocate their stubs within 1 GiB of the code, and with the images of many
+/// tests side by side there is no free page within that reach.
+const APART: usize = 0x8000_0000;
 
-/// `SIZE` addresses with [`GAP`] free behind them.
+/// `SIZE` addresses with nothing of another test's near them.
 fn reserve() -> usize {
-    loop {
-        // SAFETY: addresses that are reserved, given back and reserved again.
-        unsafe {
-            let all = VirtualAlloc(std::ptr::null(), SIZE + GAP, MEM_RESERVE, PAGE_NOACCESS);
-            assert!(!all.is_null());
-            assert_ne!(VirtualFree(all, 0, MEM_RELEASE), 0);
-            // Another test's thread may have taken them in between.
-            if !VirtualAlloc(all, SIZE, MEM_RESERVE, PAGE_NOACCESS).is_null() {
-                return all as usize;
-            }
+    static NEXT: AtomicUsize = AtomicUsize::new(0x20_0000_0000);
+    for _ in 0..1000 {
+        let at = NEXT.fetch_add(APART, Ordering::Relaxed);
+        // SAFETY: addresses kept for one test alone, or none.
+        let base = unsafe { VirtualAlloc(at as *const _, SIZE, MEM_RESERVE, PAGE_NOACCESS) };
+        if !base.is_null() {
+            return base as usize;
         }
     }
+    panic!("no addresses for an image");
 }
 
 /// Never freed: hooks that a test placed keep its addresses.
