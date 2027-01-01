@@ -1,4 +1,4 @@
-// Per-render-pass tile size selection for Apple family 9 GPUs.
+// Per-render-pass tile size selection: a table surveyed on Apple family 9, and, for 16:9 pictures, one for families 7 and 8.
 // Output pixels are identical across 32x32, 16x16, and 32x16 tile dimensions.
 //
 // HAYT_METAL_TILE_KINDS=1: apply the table below (Metal 4 queue).
@@ -44,6 +44,25 @@ static const uint16_t tile_kinds[][7] = {
     {1536, 1536, 0, 1, 2, 0, 2}, {1728, 1080, 1, 1, 0, 0, 2}, {1728, 1080, 2, 0, 0, 0, 1},
 };
 
+// 16:9 pictures on Apple families 7 and 8 (M1, M2): the title's large passes with depth and 6, 1 or 3 color targets take 16x16
+// tiles, however many draws they hold. Adapted from earlier GPL-3.0-or-later projects (see NOTICE), which surveyed 1280x720,
+// 1120x630 and 896x504 on one M1 Max only. 1120x624 and 960x544 are what Hayt draws at 58 % and 50 % of 1920x1080; neither they
+// nor any size on family 8 were timed. Later families keep the table above alone.
+static const uint16_t tile_wide[][2] = { {1280, 720}, {1120, 624}, {960, 544} };
+
+// 2 (16x16) for such a pass, else 0. `o`: the pass's words.
+static uint32_t tile_wide_side(int family, const u64 *o)
+{
+    if (family != 1007 && family != 1008) return 0;
+    if (!o[40] || o[50] > 1) return 0;
+    int colors = 0;
+    for (int i = 0; i < 8; i++) colors += o[5 * i] != 0;
+    if (colors != 6 && colors != 1 && colors != 3) return 0;
+    for (size_t i = 0; i < sizeof(tile_wide) / sizeof(*tile_wide); i++)
+        if (tile_wide[i][0] == o[48] && tile_wide[i][1] == o[49]) return 2;
+    return 0;
+}
+
 static int tile_survey(void)
 {
     static int on;
@@ -85,10 +104,12 @@ static int tile_kinds_on(void)
     return on;
 }
 
-// Returns 0 if the pass is absent from the table, else tile code + 1 (2: 16x16, 3: 32x16).
+// Returns 0 if the pass is absent from both tables, else tile code + 1 (2: 16x16, 3: 32x16).
 static uint32_t tile_kinds_side(const u64 *o, const u64 *w, u64 from, u64 words)
 {
     if (!tile_kinds_on()) return 0;
+    const uint32_t wide = tile_wide_side(gpu_family, o);
+    if (wide) return wide;
     const uint32_t k = tile_kind(o, w, from, words), draws = k >> 7 & 31, inst = k >> 12;
     const u64 key[6] = { o[48], o[49], k >> 2 & 15, k >> 6 & 1, draws / 2, (u64)(inst >= 3) + (inst >= 11) };
     for (size_t i = 0; i < sizeof(tile_kinds) / sizeof(*tile_kinds); i++) {
