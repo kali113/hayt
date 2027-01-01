@@ -108,6 +108,7 @@ static BACKING: [u8; 2 * TEXTURE_ALIGNMENT] = [0; 2 * TEXTURE_ALIGNMENT];
 #[test]
 fn placed_uav_dispatch_writes_its_texture() {
     let Some(host) = crate::host::host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {

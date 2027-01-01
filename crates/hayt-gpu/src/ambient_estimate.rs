@@ -1373,6 +1373,7 @@ mod tests {
     #[test]
     fn the_passes_build() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         make(host).expect("the passes");
@@ -1638,6 +1639,7 @@ mod tests {
     #[test]
     fn the_passes_match_the_arithmetic() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let pass = make(host).expect("the passes");
@@ -1719,6 +1721,7 @@ mod tests {
     #[test]
     fn the_air_is_bounded_on_the_gpu() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let pass = make(host).expect("the passes");
@@ -1823,6 +1826,7 @@ mod tests {
     #[test]
     fn reflections_are_held_on_the_gpu() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let pass = make(host).expect("the passes");
@@ -1888,6 +1892,7 @@ mod tests {
     #[ignore = "a measurement: run by name"]
     fn the_passes_cost() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let pass = make(host).expect("the passes");

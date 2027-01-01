@@ -2459,7 +2459,8 @@ pub(crate) mod tests {
     #[test]
     fn a_released_view_heap_drops_its_page_table() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let desc = HeapDesc {
             kind: VIEWS_KIND,

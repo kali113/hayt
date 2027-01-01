@@ -748,7 +748,8 @@ mod tests {
         use crate::host::tests::{issued, replay};
         use windows::core::Interface;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

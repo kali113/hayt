@@ -2836,7 +2836,8 @@ mod tests {
     #[test]
     fn indirect_draws_cut_lists_for_hoisted_clamps() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let null = std::ptr::null();
         let (mut allocator, mut list) = (null, null);
@@ -2896,7 +2897,8 @@ mod tests {
     #[test]
     fn indirect_dispatches_cut_lists_for_hoisted_clamps() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let null = std::ptr::null();
         let (mut allocator, mut list) = (null, null);
@@ -2998,7 +3000,8 @@ void main(uint3 g : SV_GroupID) {
 }
 "#;
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let (write_root, write) =
             crate::compute::pipeline(WRITE, s!("write"), 0, &[Param::Constants { register: 0, count: 12 }, Param::Uav { register: 0 }]).unwrap();
@@ -3120,7 +3123,8 @@ void main(uint3 g : SV_GroupID) {
         use crate::batch::tests::{FRESH, RECORD_BUFFERS, Spec, alone, draws, laid_out, orders};
         use windows::core::Interface;
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let dispatch = |words: [u32; 3], source| Spec { kind: 2, stride: 12, records: 1, words: words.to_vec(), count: None, source, counter: 0 };
         // (Whether its clamp may be hoisted, the execution.)
@@ -3233,7 +3237,8 @@ void main(uint3 g : SV_GroupID) {
     #[test]
     fn a_copy_into_the_arguments_of_a_hoisted_draw_cuts_the_list() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
         let null = std::ptr::null();

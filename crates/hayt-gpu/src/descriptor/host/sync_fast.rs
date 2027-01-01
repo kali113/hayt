@@ -1562,6 +1562,7 @@ mod tests {
     #[test]
     fn heap_sync_fast_matches_default_across_views_overwrites_and_forget() {
         let Some(host_dev) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         crate::descriptor::slots::spin_in_tests();
@@ -1687,6 +1688,7 @@ mod tests {
     #[test]
     fn heap_sync_fast_drops_hits_released_before_their_pin_and_misses_after_a_lookup_change() {
         let Some(host_dev) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         crate::descriptor::slots::spin_in_tests();
@@ -1893,6 +1895,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn the_gpu_reads_the_same_through_fast_and_default_slots() {
         let Some(host_dev) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         crate::descriptor::slots::spin_in_tests();
@@ -2066,6 +2069,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn heap_sync_fast_matches_default_while_the_title_makes_and_releases_buffers() {
         let Some(host_dev) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         crate::descriptor::slots::spin_in_tests();
@@ -2155,6 +2159,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         const SUBMISSIONS: usize = 20;
 
         let Some(host_dev) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let _quiet = host_dev.quiet();

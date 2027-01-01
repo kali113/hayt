@@ -3895,7 +3895,7 @@ mod tests {
     fn a_longer_span_from_the_same_start_does_not_orphan_the_shorter_one() {
         let name = "a_longer_span_from_the_same_start_does_not_orphan_the_shorter_one";
         if super::super::metal().is_none() {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -3931,11 +3931,11 @@ mod tests {
     fn metal_physical_heap_remaps_slices_coalesces_virtual_spans_and_isolates_unmaps() {
         let name = "metal_physical_heap_remaps_slices_coalesces_virtual_spans_and_isolates_unmaps";
         let Some(m) = super::super::metal() else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         if !crate::watch::rosetta() {
-            println!("SKIPPED {name}: requires Rosetta mach_vm_remap");
+            crate::skipped!("SKIPPED {name}: requires Rosetta mach_vm_remap");
             return;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -4303,7 +4303,7 @@ mod tests {
     fn non_canonical_owned_span_does_not_poison_wrap_cache() {
         let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if canonical_spans_on() {
-            println!("SKIPPED non_canonical_owned_span_does_not_poison_wrap_cache: canonical spans enabled");
+            crate::skipped!("SKIPPED non_canonical_owned_span_does_not_poison_wrap_cache: canonical spans enabled");
             return;
         }
         const PAGE: usize = 64 << 10;

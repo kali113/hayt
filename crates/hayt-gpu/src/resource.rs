@@ -4251,7 +4251,8 @@ mod tests {
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
@@ -4524,7 +4525,8 @@ mod tests {
     fn a_texture_shaders_wrote_lands_tiled_in_title_memory() {
         use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         crate::texback::force(true);
         let null = std::ptr::null();
@@ -4635,7 +4637,7 @@ mod tests {
     #[test]
     fn a_metal_texture_shaders_wrote_lands_tiled_in_title_memory() {
         let Some(m) = crate::metal::metal() else {
-            eprintln!("SKIPPED a_metal_texture_shaders_wrote_lands_tiled_in_title_memory: no Metal bridge");
+            crate::skipped!("SKIPPED a_metal_texture_shaders_wrote_lands_tiled_in_title_memory: no Metal bridge");
             return;
         };
         crate::texback::force(true);
@@ -4882,6 +4884,10 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn committed_buffers_unwrap_metal_memory_on_drop() {
+        if crate::metal::metal().is_none() {
+            crate::skipped!("SKIPPED {}: no Metal bridge, nothing is wrapped to leak", crate::test_name());
+            return;
+        }
         let wrapped_bytes = || -> usize {
             crate::metal::memory::wrapped_by_kind()
                 .iter()

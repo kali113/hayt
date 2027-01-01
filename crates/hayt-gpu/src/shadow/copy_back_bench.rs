@@ -148,6 +148,7 @@ fn copy_back_spans_matches_default_across_marked_and_snapshot_cases() {
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let _quiet = host.quiet();
@@ -381,6 +382,7 @@ fn alias_inside_same_copy_and_across_copies_matches_whole_pages() {
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let _quiet = host.quiet();
@@ -560,6 +562,7 @@ fn one_view_per_page_guards_one_view_per_call_and_matches_whole_pages() {
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let _quiet = host.quiet();
@@ -648,6 +651,7 @@ fn concurrent_title_thread_writes_during_copy_back_are_never_lost() {
     let _timing = crate::frame::timing_tests();
 
     let Some(host) = host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let _quiet = host.quiet();
@@ -824,6 +828,7 @@ fn probe_title_writes_lost_between_a_copy_backs_read_and_its_reguard() {
     // Its title thread writes flat out: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let _quiet = host.quiet();
@@ -915,6 +920,7 @@ fn world_marked_and_snapshot_copy_back() {
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
     let Some(host) = host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let _quiet = host.quiet();

@@ -232,7 +232,8 @@ mod tests {
     fn a_range_is_reused_only_once_nothing_holds_its_texture() {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

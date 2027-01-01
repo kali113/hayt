@@ -2049,7 +2049,8 @@ pub(crate) mod tests {
         // mac: the dirty rows' path is behind `HAYT_DIRTY_ROWS`.
         ROWS_IN_TEST.set(true);
         let Some(_host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let page = crate::watch::PAGE;
         // 512x512 BC7 (format 98, 16 bytes/4x4 block = 128x128 block rows,

@@ -24,6 +24,24 @@
 #[cfg(target_os = "macos")]
 extern crate windows_macos as windows;
 
+/// A test that checks nothing here says so past the harness's capture, which shows a passing test's
+/// `println!` to nobody: it is skipped, not checked.
+#[cfg(test)]
+macro_rules! skipped {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{} (not checked)", format_args!($($arg)*));
+    }};
+}
+#[cfg(test)]
+pub(crate) use skipped;
+
+/// The running test's name.
+#[cfg(test)]
+pub(crate) fn test_name() -> String {
+    std::thread::current().name().unwrap_or("a test").to_owned()
+}
+
 // mac: `HAYT_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;

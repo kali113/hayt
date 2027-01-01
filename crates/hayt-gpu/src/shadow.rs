@@ -4825,7 +4825,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let Ok((root, pso)) = pipeline(
             SHADER,
@@ -5009,6 +5010,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn marked_writeback_copies_adjacent_pages_and_keeps_gaps_and_edges() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let base = crate::watch::tests::pool(4);
@@ -5052,6 +5054,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn lander_verify_compares_a_copy_that_starts_inside_its_page() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let base = crate::watch::tests::pool(2);
@@ -5091,6 +5094,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         use crate::copy_back_race::tests::{Here, SERIAL, counts, since};
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let n = 5;
@@ -5179,6 +5183,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         use crate::copy_back_race::tests::{Here, SERIAL, counts, since};
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let n = 4;
@@ -5269,6 +5274,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn a_long_list_of_marked_pages_goes_back_the_same_split() {
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let n = 2 * SPLIT_MIN_PAGES + 5;
@@ -5604,6 +5610,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     fn overlapping_windows_agree_through_title_memory() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(h) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         // Held as a submission holds it (as in the mark tests above): writing
@@ -5713,7 +5720,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn lookup_cache_invalidates_on_aliased_register_and_unregister() {
-        let Some(h) = host() else { return };
+        let Some(h) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let Some((buffer, data)) = h.shared_buffer(0x10000) else { return };
         // SAFETY: live host buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
