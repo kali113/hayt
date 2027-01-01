@@ -1183,7 +1183,7 @@ impl<'a> Lower<'a> {
             // must not go unseen.)
             if x.mac.meet_before != 0 {
                 let listed = if uav_order::applies(x) {
-                    barriers::at_offset(p, x.st, x.mac.meet_before as usize, lockstep)
+                    barriers::at_offset(p, x.st, x.mac.meet_before as usize, &split_barriers, lockstep)
                 } else {
                     Set::default()
                 };
