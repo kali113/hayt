@@ -67,7 +67,7 @@ pub(crate) fn created_by_builder(code: &[*const u8]) -> bool {
 
 /// Return addresses on the stack, ours first.
 fn callers() -> Vec<usize> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
         let mut frames = [std::ptr::null_mut(); 24];
@@ -85,7 +85,7 @@ fn callers() -> Vec<usize> {
             .map(|&f| f as usize)
             .collect()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     Vec::new()
 }
 
