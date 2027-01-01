@@ -3,11 +3,11 @@
 set -eu
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/test"; rmdir "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 {
-    # The bridge compiler pre-includes this generated header.
-    sed -n "/^cat > .*hayt-family.h.*'HEADER'$/,/^HEADER$/ {/^cat >/d; /^HEADER$/!p; }" tools/macos/build-metal-bridge.sh
-    sed -n '/^#import <AppKit\/AppKit.h>/,/^OBJC$/ { /^OBJC$/!p; }' tools/macos/build-metal-bridge.sh
+    # The bridge compiler pre-includes this header.
+    cat bridge/metal/hayt-family.h
+    cat bridge/metal/bridge.m
     cat <<'TEST'
 #include <assert.h>
 #define OP(kind, words) ((u64)(kind) | ((u64)(words) << 16))
@@ -201,8 +201,12 @@ int main(void)
     return 0;
 }
 TEST
-} | /usr/bin/clang -mmacosx-version-min=15.0 -fobjc-arc -iquote tools/metal/frame-replay -iquote bridge/metal -x objective-c - \
+} > "$tmp/t.m"
+# The bridge calls into AMD Redstone's half, which is Objective-C++.
+/usr/bin/clang++ -std=c++17 -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -Ibridge/metal -x objective-c++ \
+    -c bridge/metal/redstone-glue.h -o "$tmp/redstone.o"
+/usr/bin/clang -mmacosx-version-min=15.0 -fobjc-arc -Wno-deprecated-declarations -iquote . -iquote tools/metal/frame-replay -iquote bridge/metal "$tmp/t.m" \
     bridge/metal/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/test"
+    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface "$tmp/redstone.o" -lc++ -o "$tmp/test"
 "$tmp/test"
 echo "Frame projection pass checks passed"

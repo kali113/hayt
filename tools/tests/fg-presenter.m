@@ -256,6 +256,8 @@ static void test_state(PresenterTestLayer *layer)
     assert(!fg_present_acquire(layer, layer.pixelFormat, 0, YES, NO, &drop) && !drop);
     HaytFGPresent *three = fg_present_acquire_n(layer, layer.pixelFormat, 0, YES, 2, YES, NO, &drop, NULL);
     assert(three && !drop && three->picture[fg_present_made_slot(1)] && three->residency.allocationCount == three->capacity);
+    // Two made pictures and the real one: no fourth texture of the output's size is held for nothing.
+    assert(three->capacity == 3 && !three->picture[FG_PRESENT_MADE_2]);
     fg_present_producer_done(three);
     drain_slots();
     fg_present_stop(NO);
