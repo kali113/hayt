@@ -2498,9 +2498,6 @@ mod tests {
             };
             let (a, b) = (list(initial), list(null));
             let release = |o| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
-            // The initial PSO is only in the diagnostic state on this backend.
-            // Release it before any draws to catch reliance on its raw address.
-            assert_eq!(release(initial), 0);
             let mask = slot::<extern "system" fn(This, u64)>(a, 0x470);
             let draw = slot::<extern "system" fn(This, u32, u32, u32, u32)>(a, 12 * 8);
             let indexed = slot::<extern "system" fn(This, u32, u32, u32, i32, u32)>(a, 13 * 8);
@@ -2549,6 +2546,9 @@ mod tests {
             }
 
             assert_eq!(reset(a, allocator, null), S_OK);
+            // `a` recorded with the initial PSO until here. Release it before the draws that follow, to catch
+            // reliance on its raw address.
+            assert_eq!(release(initial), 0);
             draw(a, 3, 1, 0, 0);
             mask(a, HALF);
             draw(a, 3, 1, 0, 0); // A null initial PSO clears the previous hash.
