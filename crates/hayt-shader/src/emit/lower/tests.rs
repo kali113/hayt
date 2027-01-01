@@ -2808,3 +2808,30 @@ fn pixel_wave_sum_does_not_emit_helper_override() {
     assert_eq!(ps.lock_calls[0], 0, "PS wave sum must not emit isHelperLane.i1");
 }
 
+
+/// `buffer_atomic_sub` adds the negation of its operand, as the global form
+/// does, with and without the old value.
+#[test]
+fn a_buffer_atomic_subtraction_adds_the_negation() {
+    for (op, value) in [(0x32, 5), (0x33, 5u32.wrapping_neg())] {
+        for glc in [0, 1] {
+            let l = lower_valu(&[
+                0x7E02_0285, // v_mov_b32 v1, 5
+                0xE000_0000 | op << 18 | glc << 14,
+                0x8002_0100, // buffer_atomic_<add|sub> v1, off, s[8:11], 0
+                0x7E00_0301, // v_mov_b32 v0, v1
+            ])
+            .unwrap_or_else(|e| panic!("{op:#x}: {e}"));
+            assert_eq!(l.atomic_constants, [(Some(0), Some(value))], "{op:#x}, glc {glc}");
+        }
+    }
+}
+
+/// `v_cvt_pknorm_i16_f32` and `v_cvt_pknorm_u16_f32` translate.
+#[test]
+fn packed_norms_translate() {
+    for op in [0x368u32, 0x369] {
+        // v_cvt_pknorm_<i16|u16>_f32 v0, v1, v2
+        lower_valu(&[0xD400_0000 | op << 16, 0x0002_0501]).unwrap_or_else(|e| panic!("{op:#x}: {e}"));
+    }
+}

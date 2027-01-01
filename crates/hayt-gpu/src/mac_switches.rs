@@ -693,20 +693,18 @@ pub(crate) fn group_skip() -> bool {
     })
 }
 
-/// Whether the analysis of values one per console wave in halves leaves out three
-/// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
-/// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;
-/// `hayt_shader::emit::Options::halves_uniform_strict`): only with
-/// `HAYT_HALVES_UNIFORM_STRICT=1`. More conservative only: a first-lane
-/// read of such a value is handed over across the halves, or the program
-/// refused, where it was kept as the host wave's first lane before.
+/// Whether a program in halves is refused where a first-lane read of a
+/// lane-dependent value cannot be handed over
+/// (`hayt_shader::emit::Options::halves_uniform_strict`): only with
+/// `HAYT_HALVES_UNIFORM_STRICT=1`. Without it the same rules apply, and such
+/// a program keeps the host wave's first lane there instead.
 pub(crate) fn uniform_strict() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = setting(std::env::var("HAYT_HALVES_UNIFORM_STRICT").ok().as_deref(), false);
         if on {
             tracing::info!(
-                "HAYT_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes and implicit MAC/swap reads are not one value per console wave"
+                "HAYT_HALVES_UNIFORM_STRICT=1: in halves, a first-lane read of a lane-dependent value that cannot be handed over refuses the program"
             );
         }
         on

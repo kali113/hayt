@@ -351,6 +351,14 @@ Adapted code
   that project's additional term (GPL version 3, section 7 b):
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
+- crates/hayt-shader/src/emit/lower/uav_order.rs (`store_waits`: the halves of
+  a console wave meet at its lone waits for stores), the rule adapted from
+  Mandy by OreoFR and the Mandy authors (https://git.getmandy.ch/Mandy/Mandy,
+  commit 7260e99, GPL-3.0-or-later), written for Hayt.
+- crates/hayt-shader/src/emit/mod.rs (`far_trees_meeting`: where the halves of
+  a wave meet in six programs), the places adapted from the same commit of
+  Mandy by OreoFR and the Mandy authors
+  (https://git.getmandy.ch/Mandy/Mandy, GPL-3.0-or-later), written for Hayt.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
@@ -519,6 +527,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   WinMac (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
   mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that they run in NEON
   too.
+- crates/hayt-shader/src/emit/sampler.rs (`StaticSampler::comparing`): a
+  comparison takes the place of an immediate sampler's minimum or maximum,
+  adapted from pull request #381 by lukaskraic to srt54558's fork of MacBox GDK
+  (https://github.com/srt54558/macbox-gdk, GPL-3.0-or-later), which names the
+  same fix in vodka (GPL-3.0). The test through the translator is Hayt's own.
 
 Included third-party material
 -----------------------------
@@ -689,6 +702,43 @@ Changed for Hayt on 1 January 2027:
   crates/hayt-gpu/src/metal/memory.rs: after a GPU error, memory the title
   gives back is still waited for (pull request 922, by kyrod). Changed for
   Hayt: no switch.
+
+Shader translation fixes adapted from ZhongDev's fork of macbox-gdk
+(Copyright (C) 2026 Jason Zhong, https://github.com/ZhongDev/macbox-gdk,
+GPL-3.0-or-later), changed for Hayt:
+- crates/hayt-shader/src/resource.rs (commit cafd6c9): a global address's
+  offset follows a VGPR write only where every lane of the access ran it.
+- crates/hayt-shader/src/emit/lower.rs (commit 2fe4935): a lane mask held as a
+  number tests the high dword its uses read, and is refused where that is not
+  known.
+- crates/hayt-shader/src/emit/lockstep.rs (commit f01b773): no group lockstep
+  for a region in a loop.
+- crates/hayt-shader/src/emit/lockstep.rs (commit fc01a0a): a compare of part
+  of the thread id names no console wave.
+- crates/hayt-shader/src/emit/walk.rs (commit f4beea1): a write made of the old
+  destination is a read of it.
+- crates/hayt-shader/src/resource.rs (commit b19fe3a): a group id is no root
+  parameter past the user SGPRs.
+- crates/hayt-shader/src/emit/lower/halves.rs, lds_rounds.rs and valu16.rs
+  (commits fb7a176 and 4752a2f): more of what differs between lanes is no value
+  one per console wave.
+- crates/hayt-shader/src/emit/lower/exchange.rs and valu.rs (commit 4e22c24):
+  helper lanes take the host's answer while a covered lane is left.
+- crates/hayt-shader/src/emit/lower/buffer.rs (commit c7d6963):
+  buffer_atomic_sub translates.
+- crates/hayt-shader/src/emit/lower/valu.rs and valu16.rs: the packed f32
+  norms, which MetalVI (https://github.com/Aoody743/MetalVI,
+  GPL-3.0-or-later) showed were missing (bb7b1d5, a0d9ff6).
+
+The bound a conservative depth output declares to the GPU
+(crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by
+QilinFalcon (https://github.com/QilinFalcon/osx-box, GPL-3.0-or-later), used
+with the author's permission.
+
+crates/hayt-shader/src/emit/lower/lane_slots.rs, and its use in lower.rs,
+lower/cfg.rs and lower/valu.rs: lanes of a VGPR that hold scalars, carried per
+thread, adapted from Troy by fugegate (https://github.com/fugegate/troy,
+GPL-3.0-or-later), a fork of MacBox GDK, changed for Hayt (no switch).
 
 No game files
 -------------

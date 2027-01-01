@@ -89,6 +89,14 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// Decodes sampler words for an instruction that compares. Filter bits 7-8 hold one of plain, comparison,
+    /// minimum and maximum, so the comparison takes the place of the sampler's own reduction: bit 7 added to a
+    /// minimum (0x100) names a maximum (0x180), without a comparison.
+    pub fn comparing(w: [u32; 4]) -> Self {
+        let s = Self::from_words(w);
+        StaticSampler { filter: s.filter & !0x180 | 0x80, ..s }
+    }
 }
 
 #[cfg(test)]

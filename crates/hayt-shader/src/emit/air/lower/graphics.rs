@@ -1310,8 +1310,9 @@ impl<'a> LowerCtx<'a> {
                         ])));
                     } else {
                         let qual_s = match o.kind {
-                            18 => "air.greater",
-                            19 => "air.less",
+                            // SV_DepthLessEqual, SV_DepthGreaterEqual.
+                            18 => "air.less",
+                            19 => "air.greater",
                             _ => "air.any",
                         };
                         let s_d = self.air.md_str("air.depth");

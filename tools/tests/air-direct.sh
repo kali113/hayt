@@ -8,6 +8,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 HAYT_AIR_DUMP_DIR="$tmp" cargo test -p hayt-shader --locked --lib emit::air::lower::tests::air_direct_dump_fixture -- --ignored --exact >/dev/null
+HAYT_AIR_DUMP_DIR="$tmp" cargo test -p hayt-shader --locked --lib emit::mac_tests::helper_lane_dump_fixture -- --ignored --exact >/dev/null
 
 cat > "$tmp/check.swift" <<'SWIFT'
 import Foundation
@@ -165,7 +166,7 @@ wEnc.setComputePipelineState(wPso)
 wEnc.setBuffer(dummyHeap, offset: 0, index: 0)
 wEnc.setBuffer(dummyHeap, offset: 0, index: 1)
 wEnc.setBuffer(wTop, offset: 0, index: 2)
-wEnc.useResource(wOut, usage: .write)
+wEnc.useResource(wOut, usage: [.read, .write])  // compare-exchange reads it
 wEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                           threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 wEnc.endEncoding()
@@ -1595,6 +1596,158 @@ do {
     }
     print("air-direct: bounds_vec4_load PASS (16/16 bit-exact: valid, partial straddle, OOB, null)")
 }
+// 7. Conservative depth: overdrawn pixels and depth against the console's rule
+// (the test compares the depth the program writes, whatever bound it declares).
+let depthVS = """
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; };
+vertex V depth_vs(uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    // Layer `iid` of column `col` (8 columns) at depth 0.25 + ((3 iid + col) % 8) / 16.
+    uint col = vid / 6;
+    float w = 2.0 / 8.0, x0 = -1.0 + w * col;
+    float2 quad[6] = { float2(x0, -1), float2(x0 + w, -1), float2(x0, 1),
+                       float2(x0 + w, -1), float2(x0 + w, 1), float2(x0, 1) };
+    float z = 0.25 + float((3 * iid + col) % 8) / 16.0;
+    V o; o.pos = float4(quad[vid % 6], z, 1); return o;
+}
+"""
+let depthVSLib = try device.makeLibrary(source: depthVS, options: nil)
+let side = 64
+func depthTexture(_ f: MTLPixelFormat, _ w: Int) -> MTLTexture {
+    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: f, width: w, height: w, mipmapped: false)
+    d.usage = .renderTarget
+    d.storageMode = .private
+    return device.makeTexture(descriptor: d)!
+}
+func depthPipeline(_ name: String) throws -> MTLRenderPipelineState {
+    let data = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib"))
+    let lib = try device.makeLibrary(data: data.withUnsafeBytes { DispatchData(bytes: $0) })
+    let d = MTLRenderPipelineDescriptor()
+    d.vertexFunction = depthVSLib.makeFunction(name: "depth_vs")
+    d.fragmentFunction = lib.makeFunction(name: "main")
+    d.colorAttachments[0].pixelFormat = .rgba32Float
+    d.depthAttachmentPixelFormat = .depth32Float
+    return try device.makeRenderPipelineState(descriptor: d)
+}
+/// Draws `layers` instances over a depth buffer cleared to 0.5; the colours, the depths and the GPU time.
+func drawDepth(_ pso: MTLRenderPipelineState, _ compare: MTLCompareFunction, _ w: Int, _ layers: Int, _ passes: Int) -> ([Float], [Float], Double) {
+    let color = depthTexture(.rgba32Float, w), depth = depthTexture(.depth32Float, w)
+    let dsd = MTLDepthStencilDescriptor()
+    dsd.depthCompareFunction = compare
+    dsd.isDepthWriteEnabled = true
+    let cb = queue.makeCommandBuffer()!
+    for _ in 0..<passes {
+        let p = MTLRenderPassDescriptor()
+        p.colorAttachments[0].texture = color
+        p.colorAttachments[0].loadAction = .clear
+        p.colorAttachments[0].storeAction = .store
+        p.depthAttachment.texture = depth
+        p.depthAttachment.loadAction = .clear
+        p.depthAttachment.clearDepth = 0.5
+        p.depthAttachment.storeAction = .store
+        let e = cb.makeRenderCommandEncoder(descriptor: p)!
+        e.setRenderPipelineState(pso)
+        e.setDepthStencilState(device.makeDepthStencilState(descriptor: dsd))
+        e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 48, instanceCount: layers)
+        e.endEncoding()
+    }
+    let cbuf = device.makeBuffer(length: w * w * 16, options: .storageModeShared)!
+    let dbuf = device.makeBuffer(length: w * w * 4, options: .storageModeShared)!
+    let blit = cb.makeBlitCommandEncoder()!
+    for (t, b, stride) in [(color, cbuf, 16), (depth, dbuf, 4)] {
+        blit.copy(from: t, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: w, height: w, depth: 1), to: b, destinationOffset: 0,
+                  destinationBytesPerRow: w * stride, destinationBytesPerImage: w * w * stride)
+    }
+    blit.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed, "depth draw failed: \(String(describing: cb.error))")
+    let c = cbuf.contents().bindMemory(to: Float.self, capacity: w * w * 4)
+    let d = dbuf.contents().bindMemory(to: Float.self, capacity: w * w)
+    return (Array(UnsafeBufferPointer(start: c, count: w * w * 4)), Array(UnsafeBufferPointer(start: d, count: w * w)),
+            cb.gpuEndTime - cb.gpuStartTime)
+}
+let compares: [(String, MTLCompareFunction, (Float, Float) -> Bool)] = [
+    ("less", .less, { $0 < $1 }), ("lequal", .lessEqual, { $0 <= $1 }),
+    ("greater", .greater, { $0 > $1 }), ("gequal", .greaterEqual, { $0 >= $1 }),
+]
+var depthWrong: [String] = []
+for (name, offset) in [("depth_le", Float(-0.2)), ("depth_any_le", -0.2), ("depth_ge", 0.2), ("depth_any_ge", 0.2)] {
+    let pso = try depthPipeline(name)
+    for (cname, compare, passes) in compares {
+        let (c, d, _) = drawDepth(pso, compare, side, 8, 1)
+        var wrong = 0
+        for y in 0..<side {
+            for x in 0..<side {
+                let col = x / (side / 8)
+                var stored: Float = 0.5
+                var red: Float = 0
+                for layer in 0..<8 {
+                    let z = 0.25 + Float((3 * layer + col) % 8) / 16.0
+                    let out = z + offset
+                    if passes(out, stored) { stored = out; red = z }
+                }
+                let i = y * side + x
+                if abs(c[i * 4] - red) > 1e-5 || abs(d[i] - stored) > 1e-5 { wrong += 1 }
+            }
+        }
+        if wrong != 0 { depthWrong.append("\(name) \(cname): \(wrong)/\(side * side) pixels wrong") }
+    }
+}
+precondition(depthWrong.isEmpty, "conservative depth:\n" + depthWrong.joined(separator: "\n"))
+print("air-direct: conservative depth PASS (2 bounds and unbounded, less/lequal/greater/gequal, 8 overdrawn layers)")
+
+// 8. A lane read in a quad a triangle covers only partly: one pixel drawn, which
+// shows what its helper neighbour has of the read, a scalar on the console.
+for (fixture, want) in [("helper_lane_read", Float(2)), ("helper_lane_loop", 2)] {
+    let data = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(fixture).metallib"))
+    let lib = try device.makeLibrary(data: data.withUnsafeBytes { DispatchData(bytes: $0) })
+    let d = MTLRenderPipelineDescriptor()
+    d.vertexFunction = depthVSLib.makeFunction(name: "depth_vs")
+    d.fragmentFunction = lib.makeFunction(name: "main")
+    d.colorAttachments[0].pixelFormat = .rgba32Float
+    let pso = try device.makeRenderPipelineState(descriptor: d)
+    let color = depthTexture(.rgba32Float, 8)
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = color
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: -1, green: -1, blue: -1, alpha: -1)
+    pass.colorAttachments[0].storeAction = .store
+    let cb = queue.makeCommandBuffer()!
+    let e = cb.makeRenderCommandEncoder(descriptor: pass)!
+    e.setRenderPipelineState(pso)
+    // Pixel (2, 0) alone: its neighbour across, x = 3, is a helper.
+    e.setScissorRect(MTLScissorRect(x: 2, y: 0, width: 1, height: 1))
+    for b in 0..<3 { e.setFragmentBuffer(dummyHeap, offset: 0, index: b) }
+    e.drawPrimitives(type: .triangle, vertexStart: 12, vertexCount: 6, instanceCount: 1)
+    e.endEncoding()
+    let out = device.makeBuffer(length: 16, options: .storageModeShared)!
+    let blit = cb.makeBlitCommandEncoder()!
+    blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 2, y: 0, z: 0),
+              sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: out, destinationOffset: 0,
+              destinationBytesPerRow: 16, destinationBytesPerImage: 16)
+    blit.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed, "helper lane draw failed: \(String(describing: cb.error))")
+    let seen = out.contents().load(as: Float.self)
+    precondition(seen == want, "\(fixture): the neighbour of pixel x=2 has \(seen), not \(want)")
+    print("air-direct: \(fixture) PASS")
+}
+
+// `sh tools/tests/air-direct.sh time`: GPU time of 64 layers at 2048 x 2048.
+if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "time" {
+    for (bound, compare) in [("le", MTLCompareFunction.less), ("le", .greaterEqual), ("ge", .less), ("ge", .greaterEqual)] {
+        for name in ["depth_\(bound)", "depth_any_\(bound)", "depth_swapped_\(bound)"] {
+            let pso = try depthPipeline(name)
+            var times = (0..<7).map { _ in drawDepth(pso, compare, 2048, 64, 4).2 * 1000 }
+            times.sort()
+            print("air-direct: time \(name) compare=\(compare == .less ? "less" : "gequal") median \(String(format: "%.2f", times[3])) ms")
+        }
+    }
+}
 SWIFT
 
-MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}" swift "$tmp/check.swift" "$tmp"
+MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}" swift "$tmp/check.swift" "$tmp" "$@"

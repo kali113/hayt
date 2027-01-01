@@ -932,6 +932,17 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
                 int(self, r)
             }
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                // src0 into the low half, src1 into the high one.
+                let signed = name == "v_cvt_pknorm_i16_f32";
+                let (a, bb) = (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?);
+                let lo = self.cvt_norm_f32(a, signed);
+                let hi = self.cvt_norm_f32(bb, signed);
+                let sh = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
+                let r = self.s.m.bin(c, Bin::Or, lo, hi);
+                int(self, r)
+            }
             "v_pack_b32_f16" => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
                 // the sign bit) into the low and high half.
@@ -1079,6 +1090,19 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                // `lane_slots`: a lane that holds a scalar written to it.
+                if let (Some(Operand::Vector { reg, .. }), Some(&(_, r))) =
+                    (v.src.first().copied(), inst.writes.first())
+                {
+                    let src = inst.read(Reg::V(reg));
+                    let mut plain = |l: &mut Self| -> Result<V, Why> {
+                        l.cross_lane(false)?;
+                        Ok(l.read_lane(a, lane))
+                    };
+                    if let Some(x) = self.lane_slot_read(r, src, lane, &mut plain)? {
+                        return int(self, x);
+                    }
+                }
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -1106,7 +1130,15 @@ impl<'a> Lower<'a> {
                 }
                 let lane = self.own_half_lane(lane);
                 let r = self.read_lane(a, lane);
-                let r = self.helper_reads_own(a, r);
+                let r = if self.s.pixel {
+                    let on = self.exec_here(inst);
+                    // A lane outside EXEC has nothing of its own to say.
+                    let c = self.cur;
+                    let own = on.map_or(a, |on| self.s.m.select(c, on, a, r));
+                    self.helper_takes_own(own, r, on)
+                } else {
+                    r
+                };
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -1125,6 +1157,11 @@ impl<'a> Lower<'a> {
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
+                if let Some(k) = v.src.get(1).and_then(|&l| crate::resource::lane_of(l)) {
+                    let (w, from) = (inst.write(Reg::V(reg)), inst.read(Reg::V(reg)));
+                    let scalar = !matches!(v.src.first(), Some(Operand::Vector { .. }));
+                    self.lane_slot_write(w, from, k, scalar.then_some(a));
+                }
                 self.write_i(inst, r, None)
             }
             "v_permlanex16_b32" => {

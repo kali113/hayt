@@ -75,6 +75,7 @@ mod valu;
 mod valu16;
 mod image;
 mod interp;
+pub(crate) mod lane_slots;
 mod export;
 mod cfg;
 #[cfg(test)]
@@ -83,6 +84,7 @@ use interp::barycentric_signature;
 use smem::code_table_start;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
+pub(super) use halves::reads_destination;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
 pub(crate) use together::group_values;
@@ -95,7 +97,7 @@ pub(crate) use mac::take_uav_size_queries;
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use together::together_blocks;
-pub(crate) use uav_order::{set_halves_order, take_halves_order};
+pub(crate) use uav_order::{set_halves_order, set_meeting_places, take_halves_order, take_meeting_places};
 #[cfg(test)]
 use barriers::split_wave_barriers;
 use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
@@ -246,6 +248,9 @@ pub(crate) struct Lowered {
     /// ([`Module::constant_call_args`](super::bitcode::Module)).
     #[cfg(test)]
     pub stored_constants: Vec<Option<u32>>,
+    /// The operation and the value of each written 32-bit atomic, likewise.
+    #[cfg(test)]
+    pub atomic_constants: Vec<(Option<u32>, Option<u32>)>,
     /// Whether the module sets DXIL `ForceEarlyDepthStencil`.
     #[cfg(test)]
     pub early_depth_stencil: bool,
@@ -565,6 +570,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// A console wave64 program in host waves of 32 lanes (`halves`).
     halves: bool,
+    /// Lanes of VGPRs that hold scalars, carried per thread (`lane_slots`).
+    lane_slots: lane_slots::Slots,
     /// Why such a program cannot run in halves.
     halves_refused: Option<Why>,
     /// [`Lower::relabelled_flat`], once made.
@@ -1163,6 +1170,27 @@ impl<'a> Lower<'a> {
                 split_barriers.extend(barriers::before_lone_writes(p, x.st));
                 split_fenced = true;
             }
+            // Mac: and at a console wave's lone waits for its stores, which
+            // its lowering (a fence) does not make the other half keep.
+            if uav_order::applies(x) {
+                let waits = uav_order::store_waits(p, x.st, x.native, x.res, &split_barriers, lockstep);
+                split_fenced |= !waits.is_empty();
+                split_barriers.extend(waits);
+            }
+            // Mac: and where a listed program's code relies on the console
+            // wave having read what some of its lanes then replace.
+            // (How many places got it is told: an offset that is none
+            // must not go unseen.)
+            if x.mac.meet_before != 0 {
+                let listed = if uav_order::applies(x) {
+                    barriers::at_offset(p, x.st, x.mac.meet_before as usize, &split_barriers, lockstep)
+                } else {
+                    Set::default()
+                };
+                set_meeting_places(Some(listed.len() as u32));
+                split_fenced |= !listed.is_empty();
+                split_barriers.extend(listed);
+            }
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -1268,6 +1296,7 @@ impl<'a> Lower<'a> {
             entry_handles: Map::default(),
             join_handles: Map::default(),
             edges: Map::default(),
+            lane_slots: Default::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -1610,7 +1639,7 @@ impl<'a> Lower<'a> {
             r
         };
         let r = if float { self.as_int(r) } else { r };
-        Ok(self.helper_reads_own_reduce(op, prefix.is_some(), x, r))
+        Ok(self.helper_reads_own_reduce(op, prefix.is_some(), x, r, on))
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -1648,6 +1677,9 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, why));
         }
         self.find_sections();
+        if self.lane_slots_wanted() {
+            self.lane_slots = lane_slots::plan(p, &self.x.st.restored);
+        }
         self.inputs()?;
         // Mac (`Options::thread_counts`): EXEC on entry is the lanes a
         // dispatch counted in threads launches.
@@ -1684,6 +1716,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 self.vals.insert(phi.value, val);
+                self.lane_slot_phis(b, i, phi.value);
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
@@ -1872,6 +1905,11 @@ impl<'a> Lower<'a> {
             uses_lane_index: self.s.m.has_function("dx.op.waveGetLaneIndex"),
             #[cfg(test)]
             has_half_wave_mask: self.s.m.has_i32_const(!31),
+            #[cfg(test)]
+            atomic_constants: {
+                let of = |arg| self.s.m.constant_call_args("dx.op.atomicBinOp.i32", arg);
+                of(2).into_iter().zip(of(6)).collect()
+            },
             #[cfg(test)]
             stored_constants: self
                 .s
@@ -2845,6 +2883,8 @@ impl<'a> Lower<'a> {
             Atom::Opaque(v) if self.console_lanes => {
                 let hi = match self.pair_high(v) {
                     Some(h) => Some(self.get(h)?),
+                    // Lanes 32 to 63 would test the low dword.
+                    None if self.x.native.wave64 => return Err("an opaque lane mask"),
                     None => None,
                 };
                 let lo = self.get(v)?;
@@ -2917,10 +2957,16 @@ impl<'a> Lower<'a> {
     }
 
     /// The value of the high dword of the wave64 register pair whose low
-    /// dword holds `lo` (none in wave32).
+    /// dword holds `lo` (none in wave32, or where two uses pair it with
+    /// different ones).
     fn pair_high(&self, lo: Value) -> Option<Value> {
         if !self.x.native.wave64 {
             return None;
+        }
+        // The pair as its uses read it: another instruction may have
+        // written the high dword since.
+        if self.x.st.other.contains_key(&lo) {
+            return self.x.st.other_highs.get(&lo).copied();
         }
         let p = self.x.p;
         let pick = |reg: Reg| match reg {
@@ -2941,11 +2987,16 @@ impl<'a> Lower<'a> {
         }
         let inst = self.def_inst(lo)?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
-        // Mac (`exchange`): a pair written one dword at a time is the pair
-        // its uses read.
-        let paired = || self.x.st.other_highs.get(&lo).copied();
         inst.write(pick(reg)?)
-            .or_else(|| self.x.mac.exchange.then(paired).flatten())
+    }
+
+    /// Whether this lane is in EXEC at `inst`, of the block being lowered,
+    /// which runs whatever EXEC holds; `None` where every lane that gets there
+    /// is, or where that cannot be told.
+    fn exec_here(&mut self, inst: &Inst) -> Option<V> {
+        let b = self.cur_ir;
+        let i = self.x.p.blocks[b].insts.iter().position(|y| std::ptr::eq(y, inst))?;
+        self.guard(b, i).ok().flatten()
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {

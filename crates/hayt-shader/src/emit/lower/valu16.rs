@@ -2,6 +2,59 @@
 
 use super::*;
 
+const FLOAT2: &[&str] = &[
+    "v_add_f16",
+    "v_sub_f16",
+    "v_subrev_f16",
+    "v_mul_f16",
+    "v_max_f16",
+    "v_min_f16",
+];
+const FLOAT3: &[&str] = &[
+    "v_fma_f16",
+    "v_fmac_f16",
+    "v_max3_f16",
+    "v_min3_f16",
+    "v_med3_f16",
+];
+const FLOAT1: &[&str] = &[
+    "v_rcp_f16",
+    "v_sqrt_f16",
+    "v_rsq_f16",
+    "v_log_f16",
+    "v_exp_f16",
+    "v_fract_f16",
+    "v_trunc_f16",
+    "v_floor_f16",
+    "v_ceil_f16",
+    "v_rndne_f16",
+    "v_sin_f16",
+    "v_cos_f16",
+    "v_cvt_f16_u16",
+    "v_cvt_f16_i16",
+];
+const INT: &[&str] = &[
+    "v_add_nc_u16",
+    "v_sub_nc_u16",
+    "v_mul_lo_u16",
+    "v_lshlrev_b16",
+    "v_lshrrev_b16",
+    "v_ashrrev_i16",
+    "v_max_u16",
+    "v_max_i16",
+    "v_min_u16",
+    "v_min_i16",
+    "v_cvt_u16_f16",
+    "v_cvt_i16_f16",
+    "v_cvt_norm_i16_f16",
+    "v_cvt_norm_u16_f16",
+];
+/// Whether the operation writes one half of its VGPR and keeps the other
+/// ([`Lower::write_half`]).
+pub(super) fn writes_half(name: &str) -> bool {
+    name == "v_cvt_f16_f32" || [FLOAT1, FLOAT2, FLOAT3, INT].iter().any(|l| l.contains(&name))
+}
+
 impl<'a> Lower<'a> {
     /// Source `k` of a 16-bit operation in the low 16 bits (the rest 0):
     /// op_sel (or an SDWA word select) picks the high half; inline float
@@ -95,57 +148,7 @@ impl<'a> Lower<'a> {
     /// products are exact there and round once to f16 (f32 has the 2 x 11 +
     /// 2 bits that make double rounding harmless); `None` if `name` is none.
     pub(super) fn valu16(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Option<Result<(), Why>> {
-        const FLOAT2: &[&str] = &[
-            "v_add_f16",
-            "v_sub_f16",
-            "v_subrev_f16",
-            "v_mul_f16",
-            "v_max_f16",
-            "v_min_f16",
-        ];
-        const FLOAT3: &[&str] = &[
-            "v_fma_f16",
-            "v_fmac_f16",
-            "v_max3_f16",
-            "v_min3_f16",
-            "v_med3_f16",
-        ];
-        const FLOAT1: &[&str] = &[
-            "v_rcp_f16",
-            "v_sqrt_f16",
-            "v_rsq_f16",
-            "v_log_f16",
-            "v_exp_f16",
-            "v_fract_f16",
-            "v_trunc_f16",
-            "v_floor_f16",
-            "v_ceil_f16",
-            "v_rndne_f16",
-            "v_sin_f16",
-            "v_cos_f16",
-            "v_cvt_f16_u16",
-            "v_cvt_f16_i16",
-        ];
-        const INT: &[&str] = &[
-            "v_add_nc_u16",
-            "v_sub_nc_u16",
-            "v_mul_lo_u16",
-            "v_lshlrev_b16",
-            "v_lshrrev_b16",
-            "v_ashrrev_i16",
-            "v_max_u16",
-            "v_max_i16",
-            "v_min_u16",
-            "v_min_i16",
-            "v_cvt_u16_f16",
-            "v_cvt_i16_f16",
-            "v_cvt_norm_i16_f16",
-            "v_cvt_norm_u16_f16",
-        ];
-        let all = [FLOAT1, FLOAT2, FLOAT3, INT];
-        if !all.iter().any(|l| l.contains(&name))
-            && !matches!(name, "v_cvt_f16_f32" | "v_cvt_f32_f16")
-        {
+        if !writes_half(name) && name != "v_cvt_f32_f16" {
             return None;
         }
         Some(self.valu16_op(inst, name, guard, FLOAT1, FLOAT2, FLOAT3))
@@ -440,6 +443,67 @@ impl<'a> Lower<'a> {
         };
         let m16 = k(self, 0xFFFF);
         Ok(self.s.m.bin(c, Bin::And, r, m16))
+    }
+
+    /// [`Self::cvt_norm16`] of an f32 (`v_cvt_pknorm_i16_f32` and `_u16_`):
+    /// `x` times 32767 (signed) or 65535, rounded to nearest even once from
+    /// the exact product, in the low 16 bits; |x| >= 1 saturates, a negative
+    /// unsigned value and NaN give 0.
+    pub(super) fn cvt_norm_f32(&mut self, x: V, signed: bool) -> V {
+        let c = self.cur;
+        let (i32t, i64t) = (self.s.t.i32, self.s.m.int(64));
+        let bits = self.as_int(x);
+        let (k0, k1) = (self.s.m.i32(0), self.s.m.i32(1));
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let mag = self.s.m.bin(c, Bin::And, bits, mask);
+        let neg = self.s.m.cmp(c, pred::SLT, bits, k0);
+        // |x| < 1: x = man * 2^-s with man < 2^24 and s >= 24. A subnormal is
+        // far below half a step whatever its significand is taken to be.
+        let k23 = self.s.m.i32(23);
+        let exp = self.s.m.bin(c, Bin::LShr, mag, k23);
+        let (low23, one23) = (self.s.m.i32(0x7F_FFFF), self.s.m.i32(0x80_0000));
+        let man = self.s.m.bin(c, Bin::And, mag, low23);
+        let man = self.s.m.bin(c, Bin::Or, man, one23);
+        let k150 = self.s.m.i32(150);
+        let sh = self.s.m.bin(c, Bin::Sub, k150, exp);
+        let k63 = self.s.m.i32(63);
+        let far = self.s.m.cmp(c, pred::IUGT, sh, k63);
+        let sh = self.s.m.select(c, far, k63, sh);
+        let scale: u32 = if signed { 0x7FFF } else { 0xFFFF };
+        let ks = self.s.m.i32(scale);
+        let man = self.s.m.cast(c, Cast::ZExt, man, i64t);
+        let wide = self.s.m.cast(c, Cast::ZExt, ks, i64t);
+        let product = self.s.m.bin(c, Bin::Mul, man, wide);
+        let sh = self.s.m.cast(c, Cast::ZExt, sh, i64t);
+        let (z, one) = (self.s.m.int_const(i64t, 0), self.s.m.int_const(i64t, 1));
+        let q = self.s.m.bin(c, Bin::LShr, product, sh);
+        let unit = self.s.m.bin(c, Bin::Shl, one, sh);
+        let below = self.s.m.bin(c, Bin::Sub, unit, one);
+        let rem = self.s.m.bin(c, Bin::And, product, below);
+        let half = self.s.m.bin(c, Bin::LShr, unit, one);
+        let above = self.s.m.cmp(c, pred::IUGT, rem, half);
+        let tie = self.s.m.cmp(c, pred::EQ, rem, half);
+        let odd = self.s.m.bin(c, Bin::And, q, one);
+        let odd = self.s.m.cmp(c, pred::NE, odd, z);
+        let tie_up = self.s.m.bin(c, Bin::And, tie, odd);
+        let up = self.s.m.bin(c, Bin::Or, above, tie_up);
+        let q = self.s.m.cast(c, Cast::Trunc, q, i32t);
+        let up = self.s.m.select(c, up, k1, k0);
+        let r = self.s.m.bin(c, Bin::Add, q, up);
+        let big_from = self.s.m.i32(1.0f32.to_bits());
+        let big = self.s.m.cmp(c, pred::IUGE, mag, big_from);
+        let r = self.s.m.select(c, big, ks, r);
+        let r = if signed {
+            let n = self.s.m.bin(c, Bin::Sub, k0, r);
+            self.s.m.select(c, neg, n, r)
+        } else {
+            self.s.m.select(c, neg, k0, r)
+        };
+        let inf = self.s.m.i32(0x7F80_0000);
+        let nan = self.s.m.cmp(c, pred::IUGT, mag, inf);
+        let r = self.s.m.select(c, nan, k0, r);
+        let m16 = self.s.m.i32(0xFFFF);
+        self.s.m.bin(c, Bin::And, r, m16)
     }
 
     /// Half `high` of source `k` of a packed (VOP3P) operation, in the low

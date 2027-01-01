@@ -600,11 +600,21 @@ impl Vgprs {
     }
 }
 
+/// Whether the new value `inst` writes in a lane is made of the old one: a
+/// MAC's sum, a swap's other side, a move into a range of registers, a write
+/// of part of a register (SDWA, `op_sel`, d16) or of one lane.
+fn keeps_some_of_destination(inst: &ir::Inst) -> bool {
+    lower::reads_destination(inst.name())
+        || inst.name() == "v_writelane_b32"
+        || matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_some_and(|s| s.dst_sel < 6) || v.opsel != 0)
+}
+
 /// Whether no lane reads, from block `join` on, a VGPR of `written` before
 /// it writes it again itself (the module notes, "Whole-wave code"): what
 /// whole-wave code left there in a lane that went round the region before
 /// is never seen. A VGPR is read where an instruction names it as an
-/// operand ([`ir::walk::operand_vgprs`]); a lane writes it where an
+/// operand ([`ir::walk::operand_vgprs`]) or makes its new value of the old
+/// one ([`keeps_some_of_destination`]); a lane writes it where an
 /// instruction runs in every lane that reaches it (no guard). A guarded
 /// write keeps the old value in the lanes it skips, so it ends nothing.
 /// Over every edge of the program and of its per-lane form, so over every
@@ -625,9 +635,15 @@ fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) 
             ) {
                 continue;
             }
-            let Some(operands) = ir::walk::operand_vgprs(inst, p.wave64) else {
+            let Some(mut operands) = ir::walk::operand_vgprs(inst, p.wave64) else {
                 return false;
             };
+            if keeps_some_of_destination(inst) {
+                operands.extend(inst.writes.iter().filter_map(|w| match w.0 {
+                    Reg::V(v) => Some(v),
+                    _ => None,
+                }));
+            }
             let guard = st.guards[b][i].filter(|g| *g != Bool::TRUE);
             for v in operands {
                 if !ends[b].contains(v) && (guard.is_none() || by.get(&v) != guard.as_ref()) {

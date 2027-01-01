@@ -107,9 +107,10 @@ fn put(out: &mut Vec<u8>, data: &[u8]) {
 macro_rules! options {
     ($($flag:ident),+ $(,)?) => {
         fn write_options(out: &mut Vec<u8>, opts: Options) {
-            let Options { $($flag,)+ bvh_branch, join_reads, shader_clean, frame_seconds_at, reflection_limit } = opts;
+            let Options { $($flag,)+ bvh_branch, join_reads, shader_clean, meet_before, frame_seconds_at, reflection_limit } = opts;
             out.extend([$($flag as u8,)+ bvh_branch, join_reads]);
             out.extend(shader_clean.to_le_bytes());
+            out.extend(meet_before.to_le_bytes());
             for value in [frame_seconds_at, reflection_limit] {
                 out.push(value.is_some() as u8);
                 if let Some(n) = value { out.extend(n.to_le_bytes()); }
@@ -121,6 +122,7 @@ macro_rules! options {
                 bvh_branch: r.byte()?,
                 join_reads: r.byte()?,
                 shader_clean: r.word()?,
+                meet_before: r.word()?,
                 frame_seconds_at: r.optional()?,
                 reflection_limit: r.optional()?,
             })
