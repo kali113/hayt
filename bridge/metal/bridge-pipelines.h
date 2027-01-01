@@ -24,7 +24,8 @@ static unsigned release_one(u64 handle)
         // Texture views and typed buffer views inherit residency from their parent
         // resource and are never added to the residency set individually.
         int is_view = is_tex && (((id<MTLTexture>)object).parentTexture != nil || ((id<MTLTexture>)object).buffer != nil);
-        if (!from_heap && !is_view && (kind & IS_ALLOCATION)) {
+        // Under shader validation views are added to the set too (validating()), and leave it here.
+        if (((!from_heap && !is_view) || (is_view && validating())) && (kind & IS_ALLOCATION)) {
             unresident(object);
         }
         if ((kind & IS_HEAP) && ((id<MTLHeap>)object).type == MTLHeapTypePlacement) {

@@ -498,6 +498,24 @@ static int keep_ms(void)
     if (ms < 0) { const char *e = getenv("HAYT_METAL_RESIDENCY_KEEP"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
     return ms;
 }
+// Metal's shader validation counts a resource as resident only when it is in a set attached to the queue or command
+// buffer, or (for a texture view or typed buffer view of a heap texture or a buffer) is in that set itself; what it
+// does not count it reports as "not resident" and drops: reads give 0. A set that is only asked to be resident
+// (HAYT_METAL_RESIDENCY_DETACH) and a view covered by its heap are both read correctly by the GPU without validation.
+// So under MTL_SHADER_VALIDATION the set is attached and make_view's views are added to it, so that what validation
+// still reports is an allocation that is in no set.
+static int validating(void)
+{
+    static dispatch_once_t once;
+    static int on;
+    dispatch_once(&once, ^{
+        on = hayt_env_on("MTL_SHADER_VALIDATION");
+        if (on)
+            fprintf(stderr, "hayt_metal: MTL_SHADER_VALIDATION: residency set attached to the queue whatever "
+                            "HAYT_METAL_RESIDENCY_DETACH says, and texture views added to it\n");
+    });
+    return on;
+}
 // HAYT_METAL_RESIDENCY_DETACH=1: the set is not attached to the queue; it is asked to be resident after each of
 // its commits instead. The driver's prepare of a submission tries to free wired memory when what is wired plus what
 // the submission requires passes its limit (17.8 GiB on a 24 GB Mac), and with the set attached every submission
@@ -506,6 +524,7 @@ static int keep_ms(void)
 static int detach_on(void)
 {
     static int on = -1;
+    if (validating()) return 0;
     if (on < 0) {
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
         if (g_bridge_cfg_set) {
