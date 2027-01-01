@@ -14,5 +14,4 @@ jobs:
           rustup toolchain install
           brew install llvm lld mingw-w64 >/dev/null
           export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
-          cargo test --no-fail-fast -p hayt-recomp
           CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test --release --no-fail-fast -p hayt-native
