@@ -582,7 +582,7 @@ impl Asm {
         self.0.extend([0xBF8C_3F70, 0xBBFD_0000]); // s_waitcnt vmcnt(0); s_waitcnt_vscnt null, 0
     }
     pub(super) fn s_load(&mut self, op: u32, dst: u32, base: u32, offset: u32) {
-        self.0.extend([0xF400_0000 | op << 18 | dst << 6 | base / 2, NULL << 25 | offset]);
+        self.0.extend([0xF400_0000 | op << 18 | dst << 6 | (base / 2), NULL << 25 | offset]);
     }
 }
 

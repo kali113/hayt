@@ -269,6 +269,7 @@ fn packed(c: &Case, i: usize, lane: u32) -> Vec<u32> {
     }
 }
 
+#[allow(clippy::needless_range_loop)] // k runs over sizes and operands alike
 fn logical(c: &Case, i: usize, lane: u32) -> Vec<u32> {
     let mut r = Rng(c.seed ^ ((i as u64) << 32) ^ (u64::from(lane) << 48) ^ 0xabcd);
     let f = f32::to_bits;
