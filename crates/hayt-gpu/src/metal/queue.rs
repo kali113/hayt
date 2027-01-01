@@ -519,8 +519,6 @@ fn pending_fence_value(f: usize) -> u64 {
 }
 
 struct State {
-    /// The frame whose viewed textures were brought up to date.
-    refreshed: u64,
     held: Held<HeldSegment>,
 }
 
@@ -679,7 +677,7 @@ pub(crate) fn serial_for_token(token: u64) -> Option<u64> {
     map.iter().find(|&&(seq, _)| seq >= token).map(|&(_, serial)| serial)
 }
 
-static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
+static STATE: Mutex<State> = Mutex::new(State { held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
@@ -1665,17 +1663,18 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
 fn upload_viewed() {
+    static UPLOADS: crate::frame::FrameUploads = crate::frame::FrameUploads::new();
     let frame = crate::frame::current();
-    let full = {
-        let mut s = state();
-        if s.refreshed == frame {
-            false
-        } else {
-            s.refreshed = frame;
+    UPLOADS.run(frame, |full| {
+        if full {
             crate::frame::first_submission();
-            true
         }
-    };
+        queue_uploads(frame, full);
+    });
+}
+
+/// [`upload_viewed`]'s turn; `full`: the frame's first.
+fn queue_uploads(frame: u64, full: bool) {
     if !full
         && !super::texture::has_untried()
         && !crate::descriptor::metal::has_late()

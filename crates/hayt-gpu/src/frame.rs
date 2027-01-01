@@ -180,6 +180,29 @@ pub(crate) fn first_submission() {
 }
 const EARLY_LOG: u32 = 1800;
 
+/// Who brings the viewed textures up to date before a submission (`metal::queue`).
+#[cfg(any(windows, test))]
+pub(crate) struct FrameUploads {
+    /// The frame of the last full one.
+    refreshed: Mutex<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl FrameUploads {
+    pub(crate) const fn new() -> Self {
+        Self { refreshed: Mutex::new(u64::MAX) }
+    }
+
+    /// Runs `queue_uploads`, told whether this is the first submission of `frame`. One thread at a time, and the
+    /// others wait: the title submits from more than one thread, and what finds its textures taken by another thread
+    /// must not be queued ahead of their uploads.
+    pub(crate) fn run(&self, frame: u64, queue_uploads: impl FnOnce(bool)) {
+        let mut refreshed = self.refreshed.lock().unwrap_or_else(|e| e.into_inner());
+        let full = std::mem::replace(&mut *refreshed, frame) != frame;
+        queue_uploads(full);
+    }
+}
+
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
@@ -470,5 +493,34 @@ mod tests {
         assert!(second > first, "{second} after {first}");
         next_tick(VBLANK, Duration::ZERO);
         assert_eq!(last(VBLANK).load(Ordering::Relaxed), second);
+    }
+}
+
+#[cfg(test)]
+mod upload_order {
+    use super::*;
+
+    /// A submission that finds its frame's uploads taken by another thread must not be queued before them.
+    #[test]
+    fn a_second_submission_waits_until_the_first_ones_uploads_are_queued() {
+        let uploads = FrameUploads::new();
+        let queued = Mutex::new(Vec::new());
+        let push = |what| queued.lock().unwrap().push(what);
+        let (inside, told) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                uploads.run(1, |full| {
+                    assert!(full);
+                    inside.send(()).unwrap();
+                    // Recording them takes a while.
+                    std::thread::sleep(Duration::from_millis(200));
+                    push("uploads");
+                });
+            });
+            told.recv().unwrap();
+            uploads.run(1, |full| assert!(!full));
+            push("the second thread's lists");
+        });
+        assert_eq!(*queued.lock().unwrap(), ["uploads", "the second thread's lists"]);
     }
 }
