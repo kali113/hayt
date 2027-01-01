@@ -122,11 +122,14 @@ pub(super) unsafe fn place_room(title: Title) -> Result<(), String> {
 
 /// Memory for a record the pool had no place for: written by the caller and
 /// read by nobody. One for each thread, so no two write the same.
-#[repr(align(64))]
-struct Scratch(UnsafeCell<[u8; 64]>);
-const _: () = assert!(size_of::<Scratch>() >= RECORD);
+/// A record starts at a cache line of it. Found as it runs: Wine's ARM64EC
+/// threads give a thread's variables 16 bytes of alignment, whatever their
+/// type asks for.
+struct Scratch(UnsafeCell<[u8; 2 * LINE]>);
+const LINE: usize = 64;
+const _: () = assert!(LINE - 1 + RECORD <= size_of::<Scratch>());
 thread_local! {
-    static SCRATCH: Scratch = const { Scratch(UnsafeCell::new([0; 64])) };
+    static SCRATCH: Scratch = const { Scratch(UnsafeCell::new([0; 2 * LINE])) };
 }
 
 /// The pool is full: this thread's scratch record. The stub calls it.
@@ -136,7 +139,11 @@ extern "system" fn full() -> *mut u8 {
     if to_say(refused) {
         tracing::warn!("title guards: no place for {refused} draw records so far; those draws lack textures for a while");
     }
-    SCRATCH.with(|scratch| scratch.0.get().cast())
+    SCRATCH.with(|scratch| {
+        let start = scratch.0.get().cast::<u8>();
+        // SAFETY: less than a line into two.
+        unsafe { start.add(start.align_offset(LINE)) }
+    })
 }
 
 /// In place of [`TAKEN`]: the same, after [`full`] and the "none" record's
