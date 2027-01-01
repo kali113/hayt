@@ -96,10 +96,17 @@ enum Op {
     Compare { mode: usize, func: usize, offset: bool },
     Gather { mode: usize, channel: u32, offset: bool },
     Store { t: usize, dmask: u32, d16: bool },
+    /// `image_atomic_*` of the second stored texture, made 32-bit unsigned:
+    /// a texel per lane, or every lane on the first.
+    Atomic { code: u32, glc: bool, shared: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum How {
+    /// `image_sample` in a compute program: level 0.
+    Implicit,
+    /// `image_sample_b` there: the bias is the level.
+    Bias,
     Lz,
     Level,
     Gradient,
@@ -111,6 +118,8 @@ struct Case {
     /// The textures stores write: 2D, then 3D or 2D array.
     store: [Tex; 2],
     depth: Tex,
+    /// The second stored texture is an atomic one.
+    atomic: bool,
     ops: Vec<Op>,
     seed: u64,
 }
@@ -154,7 +163,8 @@ fn generate(seed: u64) -> Case {
     ];
     let size = [2 + r.below(20), 2 + r.below(20), 1];
     let depth = Tex { kind: Kind::D2, size, slices: 1, mips: 1 };
-    let mut c = Case { tex, store, depth, ops: Vec::new(), seed };
+    let atomic = r.below(2) == 0;
+    let mut c = Case { tex, store, depth, atomic, ops: Vec::new(), seed };
     let mut stored = [false; 2];
     for _ in 0..OPS {
         let t = r.below(6) as usize;
@@ -166,7 +176,7 @@ fn generate(seed: u64) -> Case {
             0 if c.tex[t].kind != Kind::Cube => Op::Load { t, mip: r.below(2) == 0, dmask, d16 },
             1 => Op::ResInfo { t, dmask },
             2..=4 => {
-                let how = r.pick(&[How::Lz, How::Level, How::Gradient]);
+                let how = r.pick(&[How::Implicit, How::Bias, How::Lz, How::Level, How::Gradient]);
                 let cube = c.tex[t].kind == Kind::Cube;
                 // A cube's gradients need the derivative of its face maths.
                 let how = if cube && how == How::Gradient { How::Level } else { how };
@@ -186,6 +196,11 @@ fn generate(seed: u64) -> Case {
                 let t = r.below(2) as usize;
                 if std::mem::replace(&mut stored[t], true) {
                     Op::ResInfo { t: 1, dmask }
+                } else if t == 1 && c.atomic {
+                    // swap, cmpswap, add, sub, smin, umin, smax, umax, and, or, xor
+                    let code = r.pick(&[0x0F, 0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A]);
+                    let shared = r.below(3) == 0 && code > 0x10;
+                    Op::Atomic { code, glc: r.below(2) == 0, shared }
                 } else {
                     Op::Store { t, dmask, d16 }
                 }
@@ -229,10 +244,10 @@ fn operands(c: &Case, i: usize, lane: u32) -> Vec<u32> {
         Op::Sample { t, how, offset: o, .. } => {
             let t = &c.tex[t];
             // Past the ends too: the level is clamped.
-            let beyond = how == How::Level && r.below(8) == 0;
+            let beyond = matches!(how, How::Level | How::Bias) && r.below(8) == 0;
             let past = r.pick(&[-2.0f32, 40.0]);
             let level = match how {
-                How::Lz => 0,
+                How::Lz | How::Implicit => 0,
                 _ if beyond && past < 0.0 => 0,
                 _ if beyond => t.mips - 1,
                 _ => r.below(t.mips),
@@ -242,6 +257,9 @@ fn operands(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             if o {
                 // (One offset for all lanes: the translation wants it constant.)
                 a.push(offset(&mut Rng(c.seed ^ i as u64)));
+            }
+            if how == How::Bias {
+                a.push(f(if beyond { past } else { level as f32 + r.pick(&[0.0, 0.25, -0.25]) }));
             }
             if how == How::Gradient {
                 // A footprint of exactly 2^level texels along one axis.
@@ -304,6 +322,26 @@ fn operands(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             }
             a
         }
+        Op::Atomic { shared, .. } => {
+            let t = &c.store[1];
+            let n = t.level(0);
+            let volume = n[0] * n[1] * if t.kind == Kind::D3 { n[2] } else { t.slices };
+            let at = if shared { 0 } else if lane < volume { lane } else { u32::MAX };
+            let mut a = vec![at % n[0], at / n[0] % n[1]];
+            if t.kind != Kind::D2 {
+                a.push(at / (n[0] * n[1]));
+            }
+            if at == u32::MAX {
+                a[0] = n[0] + lane;
+            }
+            a.resize(4, 0);
+            // The value, and what cmpswap compares with: half the time what
+            // is there.
+            let edge = |r: &mut Rng| if r.below(3) == 0 { r.pick(&[0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff]) } else { r.next() };
+            a.push(edge(&mut r));
+            a.push(if r.below(2) == 0 && at != u32::MAX { initial(c, at) } else { edge(&mut r) });
+            a
+        }
         Op::Store { t, dmask, d16 } => {
             let t = &c.store[t];
             let n = t.level(0);
@@ -329,6 +367,34 @@ fn operands(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             }
             a
         }
+    }
+}
+
+/// What the atomic texture holds at texel `at` (in x, then y, then z or slice).
+fn initial(c: &Case, at: u32) -> u32 {
+    let mut r = Rng(c.seed ^ u64::from(at) << 20 ^ 0x77);
+    if r.below(3) == 0 { r.pick(&[0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff]) } else { r.next() }
+}
+
+fn atomic(code: u32, old: u32, v: u32, compare: u32) -> u32 {
+    match code {
+        0x0F => v,
+        0x10 => {
+            if old == compare {
+                v
+            } else {
+                old
+            }
+        }
+        0x11 => old.wrapping_add(v),
+        0x12 => old.wrapping_sub(v),
+        0x14 => (old as i32).min(v as i32) as u32,
+        0x15 => old.min(v),
+        0x16 => (old as i32).max(v as i32) as u32,
+        0x17 => old.max(v),
+        0x18 => old & v,
+        0x19 => old | v,
+        _ => old ^ v,
     }
 }
 
@@ -437,6 +503,10 @@ fn expected(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             let off = if offset { offsets_of(a[0]) } else { [0; 3] };
             let n = t.kind.spatial();
             let mut level = 0.0f32;
+            if how == How::Bias {
+                level = fl(k);
+                k += 1;
+            }
             if how == How::Gradient {
                 let mut longest = 0.0f32;
                 for d in 0..2 {
@@ -507,6 +577,20 @@ fn expected(c: &Case, i: usize, lane: u32) -> Vec<u32> {
                 .collect()
         }
         Op::Store { .. } => Vec::new(),
+        // With glc the old value (a texel outside the view: 0); without, the
+        // register keeps what was sent. A shared texel's order is not defined.
+        Op::Atomic { code, glc, shared } => {
+            let n = c.store[1].level(0);
+            let volume = n[0] * n[1] * if c.store[1].kind == Kind::D3 { n[2] } else { c.store[1].slices };
+            if !glc {
+                vec![a[4]]
+            } else if shared || lane >= volume {
+                let _ = code;
+                Vec::new()
+            } else {
+                vec![initial(c, lane)]
+            }
+        }
     }
 }
 
@@ -570,6 +654,8 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
                 load_desc(&mut a, TEX_SLOT + t as u8, 8, rsrc);
                 load_desc(&mut a, SMP_SLOT + NAMES[mode] as u8, 4, smp);
                 let code = match how {
+                    How::Implicit => 0x20,
+                    How::Bias => 0x25,
                     How::Lz => 0x27,
                     How::Level => 0x24,
                     How::Gradient => 0x22,
@@ -593,6 +679,16 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
                 load_desc(&mut a, SMP_SLOT + NAMES[mode] as u8, 4, smp);
                 mimg(&mut a, if offset { 0x57 } else { 0x47 }, 1, 1 << channel, 8, 4, true, false);
             }
+            Op::Atomic { code, glc, .. } => {
+                load_desc(&mut a, STORE_SLOT + 1, 8, rsrc);
+                // Data: the value, then what to compare with.
+                for k in 0..2 {
+                    a.v_mov(4 + k, 256 + 12 + k, 0);
+                }
+                a.0.push(0xF000_0000 | code << 18 | u32::from(glc) << 13 | if code == 0x10 { 3 } else { 1 } << 8 | c.store[1].kind.dim() << 3);
+                a.0.push((rsrc / 4) << 16 | 4 << 8 | 8);
+                a.wait();
+            }
             Op::Store { t, dmask, d16 } => {
                 load_desc(&mut a, STORE_SLOT + t as u8, 8, rsrc);
                 // Address in v8.., data in v12...
@@ -609,14 +705,17 @@ fn push(v: &mut Vec<u8>, words: &[u32]) {
     v.extend(words.iter().flat_map(|w| w.to_le_bytes()));
 }
 
-fn texture_record(file: &mut Vec<u8>, slot: u8, t: &Tex, ti: usize, store: bool, is_depth: bool) {
-    let (ty, format, bytes) = match (t.kind, is_depth) {
+fn texture_record(file: &mut Vec<u8>, slot: u8, t: &Tex, ti: usize, store: bool, is_depth: bool, atomic: Option<&Case>) {
+    let (mut ty, mut format, mut bytes) = match (t.kind, is_depth) {
         (_, true) => (2, 252, 4),
         (Kind::D1 | Kind::D2, _) => (2, 125, 16),
         (Kind::A1 | Kind::A2, _) => (3, 125, 16),
         (Kind::D3, _) => (7, 125, 16),
         (Kind::Cube, _) => (5, 125, 16),
     };
+    if atomic.is_some() {
+        (ty, format, bytes) = (ty, 53, 4); // R32Uint
+    }
     let depth_count = if t.kind == Kind::D3 { t.size[2] } else { 1 };
     push(file, &[u32::from(slot) + 1, ty, format, t.size[0], t.size[1], depth_count, t.slices, t.mips, bytes, u32::from(store)]);
     for s in 0..t.slices {
@@ -626,7 +725,10 @@ fn texture_record(file: &mut Vec<u8>, slot: u8, t: &Tex, ti: usize, store: bool,
             for z in 0..deep {
                 for y in 0..n[1] {
                     for x in 0..n[0] {
-                        if is_depth {
+                        if let Some(c) = atomic {
+                            let third = if t.kind == Kind::D3 { z } else { s };
+                            push(file, &[initial(c, x + n[0] * (y + n[1] * third))]);
+                        } else if is_depth {
                             push(file, &[depth(x, y, l).to_bits()]);
                         } else if store {
                             push(file, &[POISON; 4]);
@@ -732,12 +834,12 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
         push(&mut file, words);
     }
     for (t, tex) in c.tex.iter().enumerate() {
-        texture_record(&mut file, TEX_SLOT + t as u8, tex, t, false, false);
+        texture_record(&mut file, TEX_SLOT + t as u8, tex, t, false, false, None);
     }
     for (t, tex) in c.store.iter().enumerate() {
-        texture_record(&mut file, STORE_SLOT + t as u8, tex, t, true, false);
+        texture_record(&mut file, STORE_SLOT + t as u8, tex, t, true, false, (t == 1 && c.atomic).then_some(c));
     }
-    texture_record(&mut file, DEPTH_SLOT, &c.depth, 0, false, true);
+    texture_record(&mut file, DEPTH_SLOT, &c.depth, 0, false, true, None);
     for (k, mode) in MODES.iter().enumerate() {
         push(&mut file, &[u32::from(SMP_SLOT) + 1 + k as u32, 0, 1, *mode, 0]);
     }
@@ -783,7 +885,22 @@ fn differences(c: &Case, got: &[u8]) -> Vec<String> {
     for (t, tex) in c.store.iter().enumerate() {
         let n = tex.level(0);
         let deep = if tex.kind == Kind::D3 { n[2] } else { tex.slices };
-        let mut want = vec![POISON; (n[0] * n[1] * deep * 4) as usize];
+        let atomic_here = t == 1 && c.atomic;
+        let mut want = if atomic_here {
+            (0..n[0] * n[1] * deep).map(|at| initial(c, at)).collect()
+        } else {
+            vec![POISON; (n[0] * n[1] * deep * 4) as usize]
+        };
+        if atomic_here && let Some(i) = c.ops.iter().position(|o| matches!(*o, Op::Atomic { .. })) {
+            let Op::Atomic { code, shared, .. } = c.ops[i] else { unreachable!() };
+            for lane in 0..LANES {
+                let at = if shared { 0 } else { lane };
+                if at < n[0] * n[1] * deep {
+                    let a = operands(c, i, lane);
+                    want[at as usize] = atomic(code, want[at as usize], a[4], a[5]);
+                }
+            }
+        }
         if let Some(i) = c.ops.iter().position(|o| matches!(*o, Op::Store { t: s, .. } if s == t)) {
             let Op::Store { dmask, d16, .. } = c.ops[i] else { unreachable!() };
             for lane in 0..LANES.min(n[0] * n[1] * deep) {
@@ -921,7 +1038,7 @@ int main(int argc, char **argv) {
                 NSMutableData *out = [NSMutableData data];
                 [out appendBytes:bufs[0].contents length:bufs[0].length];
                 for (id<MTLTexture> t in written) {
-                    uint32_t texel = 16;
+                    uint32_t texel = t.pixelFormat == MTLPixelFormatR32Uint ? 4 : 16;
                     size_t row = t.width * texel, image = row * t.height;
                     for (NSUInteger s = 0; s < t.arrayLength; s++) {
                         id<MTLBuffer> b = [d newBufferWithLength:image * t.depth options:MTLResourceStorageModeShared];
