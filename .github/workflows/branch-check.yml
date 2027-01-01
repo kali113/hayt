@@ -1,0 +1,27 @@
+name: branch check
+on:
+  push:
+    branches: [ci/disk-cache]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install && rustup target add x86_64-pc-windows-gnullvm
+      - run: cargo xtask policy
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - run: cargo clippy --workspace --exclude hayt-gpu -- -D clippy::correctness
+      - run: cargo test --workspace --exclude hayt-gpu --locked
+      - run: cargo check --workspace --target x86_64-pc-windows-gnullvm
+        env:
+          AR_x86_64_pc_windows_gnullvm: x86_64-w64-mingw32-ar
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: sh tools/tests/run-host.sh
