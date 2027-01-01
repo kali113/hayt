@@ -559,7 +559,10 @@ pub fn compute_summaries(
             let mut written_here = RegSet::EMPTY;
             for ur in info.used_registers() {
                 let r = ur.register();
-                if r.is_xmm() || r.is_ymm() {
+                // A VEX write zeroes the bits above, and iced then names the ZMM register: those count like the others,
+                // or a caller never learns that the callee changed the register.
+                let wide = r.is_ymm() || r.is_zmm();
+                if r.is_xmm() || wide {
                     touches_vec = true;
                     let idx = r.number();
                     if idx >= 16 {
@@ -570,18 +573,18 @@ pub fn compute_summaries(
                     match ur.access() {
                         OpAccess::Read | OpAccess::CondRead => {
                             if (entry_killed.x & bit) == 0 { reads.x |= bit; }
-                            if r.is_ymm() && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
+                            if wide && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
                         }
                         OpAccess::Write | OpAccess::CondWrite => {
                             writes.x |= bit;
                             written_here.x |= bit;
-                            if is_vex || r.is_ymm() { writes.xh |= bit; written_here.xh |= bit; }
+                            if is_vex || wide { writes.xh |= bit; written_here.xh |= bit; }
                         }
                         OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
                             if (entry_killed.x & bit) == 0 { reads.x |= bit; }
                             writes.x |= bit;
-                            if r.is_ymm() && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
-                            if is_vex || r.is_ymm() { writes.xh |= bit; }
+                            if wide && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
+                            if is_vex || wide { writes.xh |= bit; }
                         }
                         _ => {}
                     }

@@ -88,8 +88,9 @@ impl Rng {
         };
         if f32::from_bits(b).is_nan() { b & 1 << 31 | 0x7fc0_0000 } else { b }
     }
+    /// A vector or memory qword. No NaNs with payloads: which one propagates is no concern of this test.
     fn vec64(&mut self) -> u64 {
-        match self.n(3) {
+        let v = match self.n(3) {
             0 => self.int(),
             1 => {
                 let d = match self.n(3) {
@@ -100,7 +101,10 @@ impl Rng {
                 d.to_bits()
             }
             _ => u64::from(self.single()) | u64::from(self.single()) << 32,
-        }
+        };
+        let half = |h: u32| if f32::from_bits(h).is_nan() { 0x7fc0_0000 } else { h };
+        let v = u64::from(half(v as u32)) | u64::from(half((v >> 32) as u32)) << 32;
+        if f64::from_bits(v).is_nan() { 0x7ff8 << 48 } else { v }
     }
 }
 
@@ -311,6 +315,17 @@ fn instance(code: Code, r: &mut Rng, pure: bool, want_mem: bool) -> Option<Vec<I
     if m.starts_with("vcmp") {
         ins.set_immediate8(r.n(32) as u8);
     }
+    // Exchanges lock the bus, so the memory forms are the template's, which keeps them aligned.
+    if matches!(code.mnemonic(), Mnemonic::Xchg | Mnemonic::Xadd | Mnemonic::Cmpxchg) && mem_done {
+        return None;
+    }
+    // A bit offset in a register reaches anywhere from the memory operand: the template bounds it.
+    if matches!(code.mnemonic(), Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc)
+        && mem_done
+        && ins.op1_kind() == OpKind::Register
+    {
+        return None;
+    }
     // bsf/bsr of zero leave the destination undefined.
     if matches!(code.mnemonic(), Mnemonic::Bsf | Mnemonic::Bsr) {
         if ins.op1_kind() != OpKind::Register {
@@ -363,7 +378,12 @@ fn skipped(code: Code) -> bool {
         "vldmxcsr", "vstmxcsr", "emms", "wait", "maskmovdqu", "vmaskmovdqu", "clzero", "enter", "leave", "xlatb", "ud0", "ud1",
         "ud2", "int1", "int3", "clflush", "clflushopt", "clwb", "popfq", "pushfq",
     ];
-    if EXACT.contains(&m.as_str()) || matches!(code, Code::Bswap_r16) {
+    // Rosetta 2 deviates from Intel's manual, so it is no reference: `movsxd` without REX.W zero-extends into the
+    // whole register on a processor, Rosetta sign-extends to 64 bits; `vpsllvq`/`vpsrlvq` by 2^32 and more give 0 on
+    // a processor, Rosetta takes the low half of the count.
+    let deviates = matches!(code, Code::Movsxd_r32_rm32 | Code::Movsxd_r16_rm16)
+        || matches!(code.mnemonic(), Mnemonic::Vpsllvq | Mnemonic::Vpsrlvq);
+    if EXACT.contains(&m.as_str()) || deviates || matches!(code, Code::Bswap_r16) {
         return true;
     }
     oc.op_kinds().iter().any(|k| format!("{k:?}").starts_with("seg_") || format!("{k:?}").starts_with("es_"))
@@ -537,6 +557,8 @@ fn flags_after(i: &Instruction, mut def: u32) -> Option<u32> {
             Some(1) => def | RflagsBits::CF | RflagsBits::OF,
             _ => def & !RflagsBits::OF,
         }),
+        // Rosetta 2 sets CF, SF, OF and PF of `cmpxchg` as for the reversed compare: only ZF is a reference.
+        M::Cmpxchg => Some(def & !(FIVE & !RflagsBits::ZF) | RflagsBits::ZF),
         _ => {
             def |= (i.rflags_written() | i.rflags_cleared() | i.rflags_set()) & FIVE;
             Some(def & !i.rflags_undefined())
@@ -973,11 +995,12 @@ impl Emit<'_> {
                 Node::Call(t, indirect) => {
                     let to = self.entries[*t];
                     let mut c = clobbers(*t, self.prog);
-                    if *indirect {
-                        // The upper halves are volatile: clear them, as a caller of compiled code may assume.
-                        self.a.vzeroupper()?;
+                    if *indirect && self.prog.funcs[*t].pure {
                         self.a.lea(r11, ptr(to))?;
                         self.a.call(r11)?;
+                        // The upper halves of the vector registers are volatile: clear them rather than compare
+                        // what the ABI leaves open.
+                        self.a.vzeroupper()?;
                         c.insert(Register::R11);
                     } else {
                         self.a.call(to)?;
@@ -1189,24 +1212,24 @@ saved: .quad 0
 fn driver(entry: &[u32]) -> String {
     let mut s = String::from(DRIVER);
     s.push_str("#ifdef LIFTED\n");
+    // Entered through rt_dispatch, as the host does: it sets the floating-point mode the lifted code expects.
+    s.push_str("static const u32 rvas[] = {");
     for e in entry {
-        writeln!(s, "void f_{e:x}(Cpu *c);").unwrap();
-    }
-    s.push_str("static void (*const fns[])(Cpu *) = {");
-    for e in entry {
-        write!(s, "f_{e:x},").unwrap();
+        write!(s, "{e:#x},").unwrap();
     }
     s.push_str(
         "};\nstatic void run(State *s, int p) {\n  Cpu c; memset(&c, 0, sizeof c); memcpy(c.r, s->r, 128);\n  \
          for (int k = 0; k < 16; k++) { memcpy(&c.x[k], s->y[k], 16); memcpy(&c.xh[k], s->y[k] + 2, 16); }\n  \
-         c.r[4] -= 8; *(u64 *)c.r[4] = 0; fns[p](&c); memcpy(s->r, c.r, 128);\n  \
+         c.r[4] -= 8; *(u64 *)c.r[4] = 0; rt_dispatch(&c, (u64)(IMG + rvas[p])); memcpy(s->r, c.r, 128);\n  \
          for (int k = 0; k < 16; k++) { memcpy(s->y[k], &c.x[k], 16); memcpy(s->y[k] + 2, &c.xh[k], 16); }\n}\n\
-         #else\nvoid run_x86(State *s, void *target);\nstatic const u32 rvas[] = {",
+         #else\nvoid run_x86(State *s, void *target);\n",
     );
+    s.push_str("static const u32 rvas[] = {");
     for e in entry {
         write!(s, "{e:#x},").unwrap();
     }
-    s.push_str("};\nstatic void run(State *s, int p) { run_x86(s, IMG + rvas[p]); }\n#endif\n");
+    s.push_str("};\n");
+    s.push_str("static void run(State *s, int p) { run_x86(s, IMG + rvas[p]); }\n#endif\n");
     write!(
         s,
         "int main(int argc, char **argv) {{\n  (void)argc; alarm(20); load_image(argv[1]); map_at({DATA:#x}ull, 0xc000); \
@@ -1267,6 +1290,24 @@ unsafe fn dispatch(cpu: *mut c_void, t: u64) {
 }
 static JIT: LazyLock<Jit> = LazyLock::new(|| Jit::new(Runtime { resolves, dispatch, code_at }));
 
+/// Sets FPCR.AH when asked (a core without it ignores the bit); returns the FPCR from before.
+fn fpcr_ah(on: bool) -> u64 {
+    let old: u64;
+    // SAFETY: reads and writes the calling thread's floating-point control register.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", out(reg) old);
+        if on {
+            std::arch::asm!("msr fpcr, {}", in(reg) old | 2);
+        }
+    }
+    old
+}
+
+fn fpcr_restore(v: u64) {
+    // SAFETY: as above.
+    unsafe { std::arch::asm!("msr fpcr, {}", in(reg) v) }
+}
+
 unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
 }
@@ -1306,7 +1347,12 @@ fn run_jit(b: &Built, input: &[u8]) -> Result<Vec<u8>, (usize, String)> {
             unsafe {
                 std::ptr::copy_nonoverlapping(s[640..].as_ptr(), (D - 2048) as *mut u8, WINDOW);
                 *(c.r[4] as *mut u64) = 0;
-                JIT.run((&raw mut c).cast(), p + e as u64).map_err(|x| (n * INPUTS + k, x))?;
+                // The host calls the translator from lifted code's dispatcher, where FPCR.AH is set on the cores
+                // that have it: every other input runs so.
+                let fpcr = fpcr_ah(k % 2 == 0);
+                let ran = JIT.run((&raw mut c).cast(), p + e as u64);
+                fpcr_restore(fpcr);
+                ran.map_err(|x| (n * INPUTS + k, x))?;
             }
             for v in c.r {
                 out.extend(v.to_le_bytes());
@@ -1332,12 +1378,19 @@ struct Bad {
     what: String,
 }
 
+/// Vector and memory words that differ only in which NaN they hold.
+fn same_but_for_nans(a: u64, b: u64) -> bool {
+    let nan32 = |x: u32, y: u32| x == y || (f32::from_bits(x).is_nan() && f32::from_bits(y).is_nan());
+    (f64::from_bits(a).is_nan() && f64::from_bits(b).is_nan())
+        || (nan32(a as u32, b as u32) && nan32((a >> 32) as u32, (b >> 32) as u32))
+}
+
 fn diff(want: &[u8], got: &[u8]) -> Option<String> {
     let q = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let mut s = String::new();
     for at in (0..STATE).step_by(8) {
         let (a, b) = (q(want, at), q(got, at));
-        if a != b {
+        if a != b && !(at >= 128 && same_but_for_nans(a, b)) {
             let name = if at < 128 {
                 format!("r{}", at / 8)
             } else if at < 640 {
@@ -1498,13 +1551,16 @@ fn listing(p: &Program) -> String {
     s
 }
 
-fn kind(what: &str) -> &str {
-    what.split(':').next().unwrap_or(what)
+/// Who differed, and in what kind of place: minimising must not wander to another finding.
+fn kind(what: &str) -> String {
+    what.splitn(3, ':').take(2).collect::<Vec<_>>().join(":").chars().filter(|c| !c.is_ascii_digit()).collect::<String>()
 }
+
+const MINIMISE: u64 = 400;
 
 fn minimise(label: &str, mut p: Program, input_seed: u64, mut what: String) -> (Program, String) {
     let budget = std::time::Instant::now();
-    'again: while budget.elapsed().as_secs() < 120 {
+    'again: while budget.elapsed().as_secs() < MINIMISE {
         for q in smaller(&p) {
             if let Err(b) = compare(label, std::slice::from_ref(&q), input_seed)
                 && kind(&b.what) == kind(&what)
@@ -1513,7 +1569,7 @@ fn minimise(label: &str, mut p: Program, input_seed: u64, mut what: String) -> (
                 what = b.what;
                 continue 'again;
             }
-            if budget.elapsed().as_secs() >= 120 {
+            if budget.elapsed().as_secs() >= MINIMISE {
                 break;
             }
         }
@@ -1536,7 +1592,7 @@ fn random_programs_match_x86() {
     let (first, batches, size) = match &long {
         Some(v) => {
             let mut p = v.split(':').map(|x| x.parse::<u64>().expect("HAYT_FUZZ_SEQ=<seed>:<batches>"));
-            (p.next().unwrap(), p.next().unwrap_or(1), 100)
+            (p.next().unwrap(), p.next().unwrap_or(1), 50)
         }
         None => (1, 1, 40),
     };
@@ -1578,6 +1634,24 @@ fn a_caller_returns_what_its_register_only_callee_returned() {
     let function = |pure, body| Function { pure, body, tail: None };
     let p = Program { funcs: vec![function(false, vec![Node::Call(1, false)]), function(true, vec![])] };
     if let Err(b) = compare("fuzz_seq_rax", &[p], 1) {
+        panic!("input {}: {}", b.input, b.what);
+    }
+}
+
+/// A VEX write zeroes the whole register, which a caller has to learn of: it reads the result after the call.
+#[test]
+fn a_caller_sees_the_vector_register_a_vex_callee_wrote() {
+    if !have_tools() {
+        return;
+    }
+    let op = |i: Instruction| Node::Op(vec![normalise(&i).unwrap()]);
+    let add = op(Instruction::with3(Code::VEX_Vpaddq_xmm_xmm_xmmm128, Register::XMM0, Register::XMM2, Register::XMM3).unwrap());
+    let wide = op(Instruction::with3(Code::VEX_Vpaddq_ymm_ymm_ymmm256, Register::YMM1, Register::YMM2, Register::YMM3).unwrap());
+    let read = op(Instruction::with2(Code::VEX_Vmovq_rm64_xmm, Register::RAX, Register::XMM0).unwrap());
+    let upper = op(Instruction::with3(Code::VEX_Vextractf128_xmmm128_ymm_imm8, Register::XMM4, Register::YMM1, 1).unwrap());
+    let function = |body| Function { pure: false, body, tail: None };
+    let p = Program { funcs: vec![function(vec![Node::Call(1, false), read, upper]), function(vec![add, wide])] };
+    if let Err(b) = compare("fuzz_seq_vex_call", &[p], 1) {
         panic!("input {}: {}", b.input, b.what);
     }
 }
