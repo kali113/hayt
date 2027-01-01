@@ -94,6 +94,11 @@ enum Op {
     Atomic { op: Atomic, glc: bool, shared: bool, imm: u32, value: u32, compare: u32, hit: bool },
     /// `s_buffer_load_dword*` of the constant buffer.
     Scalar { count: u32, offset: u32 },
+    /// `buffer_load_format_*` through a typed view (`d16` or not), of the
+    /// read-only one or the writable one.
+    Typed { writable: bool, count: u32, d16: bool, index: At },
+    /// `buffer_store_format_(d16_)xyzw`, an element per lane.
+    TypedStore { d16: bool, values: [u32; 4] },
 }
 
 /// Bytes of the writable buffer each writing instruction has to itself.
@@ -107,8 +112,86 @@ struct Case {
     records: u32,
     constants: u32,
     bounds: bool,
+    /// The typed views' formats (indices into [`TYPED`]): read-only, writable.
+    views: [usize; 2],
     ops: Vec<Op>,
     seed: u64,
+}
+
+/// A typed view's format: Metal's number, bytes per element, channels, bits
+/// per channel and kind (as [`format_of`]'s).
+const TYPED: [(u32, u32, u32, u32, u32); 18] = [
+    (125, 16, 4, 32, 6),
+    (123, 16, 4, 32, 4),
+    (124, 16, 4, 32, 5),
+    (115, 8, 4, 16, 6),
+    (113, 8, 4, 16, 4),
+    (114, 8, 4, 16, 5),
+    (70, 4, 4, 8, 0),
+    (73, 4, 4, 8, 4),
+    (74, 4, 4, 8, 5),
+    (55, 4, 1, 32, 6),
+    (53, 4, 1, 32, 4),
+    (54, 4, 1, 32, 5),
+    (65, 4, 2, 16, 6),
+    (63, 4, 2, 16, 4),
+    (25, 2, 1, 16, 6),
+    (23, 2, 1, 16, 4),
+    (10, 1, 1, 8, 0),
+    (13, 1, 1, 8, 4),
+];
+/// Elements of the read-only typed view; of the writable one, per instruction.
+const ELEMENTS: u32 = 300;
+
+/// The channels a typed load gives of element bytes `e` of format `f`.
+fn typed_element(f: usize, e: &[u8]) -> [u32; 4] {
+    let (_, _, channels, bits, kind) = TYPED[f];
+    let mut out = [0, 0, 0, if matches!(kind, 4 | 5) { 1 } else { 1f32.to_bits() }];
+    for k in 0..channels {
+        let at = (k * bits / 8) as usize;
+        let mut b = [0u8; 4];
+        b[..bits as usize / 8].copy_from_slice(&e[at..at + bits as usize / 8]);
+        let v = u32::from_le_bytes(b);
+        out[k as usize] = match kind {
+            0 => (v as f32 / ((1u32 << bits) - 1) as f32).to_bits(),
+            5 => (((v << (32 - bits)) as i32) >> (32 - bits)) as u32,
+            6 if bits == 16 => small_float(v, 16),
+            _ => v,
+        };
+    }
+    out
+}
+
+/// What a store of lane `lane` sends for format `f`: values the format holds
+/// exactly, as 32 bits each.
+fn stored_values(f: usize, values: [u32; 4], lane: u32) -> [u32; 4] {
+    let (_, _, _, bits, kind) = TYPED[f];
+    values.map(|v| {
+        let v = v.wrapping_add(lane.wrapping_mul(0x0101_0101));
+        match kind {
+            0 => ((v & 0xff) as f32 / 255.0).to_bits(),
+            4 if bits < 32 => v & ((1 << bits) - 1),
+            5 if bits < 32 => (((v << (32 - bits)) as i32) >> (32 - bits)) as u32,
+            // A quarter of a small integer: a half holds it.
+            6 => (((v % 4001) as i32 - 2000) as f32 * 0.25).to_bits(),
+            _ => v,
+        }
+    })
+}
+
+/// The element a store of `sent` leaves.
+fn typed_bytes(f: usize, sent: [u32; 4]) -> Vec<u8> {
+    let (_, _, channels, bits, kind) = TYPED[f];
+    (0..channels as usize)
+        .flat_map(|k| {
+            let v = match kind {
+                0 => (f32::from_bits(sent[k]) * ((1u32 << bits) - 1) as f32).round_ties_even() as u32,
+                6 if bits == 16 => halves(f32::from_bits(sent[k]))[0],
+                _ => sent[k],
+            };
+            v.to_le_bytes()[..bits as usize / 8].to_vec()
+        })
+        .collect()
 }
 
 fn format_of(n: u32) -> (&'static [u32], u32) {
@@ -246,6 +329,8 @@ struct Memory {
     structured: Vec<u8>,
     constants: Vec<u8>,
     writable: Vec<u8>,
+    typed: Vec<u8>,
+    typed_writable: Vec<u8>,
 }
 
 fn word(b: &[u8], at: u32) -> u32 {
@@ -264,6 +349,8 @@ fn memory(c: &Case) -> Memory {
         structured: fill(c.stride * c.records + GUARD),
         constants: fill(c.constants + GUARD),
         writable: fill(writable),
+        typed: fill(ELEMENTS * TYPED[c.views[0]].1),
+        typed_writable: fill(OPS as u32 * ELEMENTS * TYPED[c.views[1]].1),
     }
 }
 
@@ -286,7 +373,8 @@ fn dwords(data: &[u8], view: u32, at: u64, count: u32, bounds: bool) -> Vec<Want
 
 /// Runs `c` on the CPU: what each dword of the output and of the writable
 /// buffer must be.
-fn reference(c: &Case, m: &Memory) -> (Vec<Want>, Vec<Want>) {
+fn reference(c: &Case, m: &Memory) -> (Vec<Want>, Vec<Want>, Vec<u8>) {
+    let mut typed_writable = m.typed_writable.clone();
     let mut out = vec![Want::Is(POISON); (LANES * LANE_OUT / 4) as usize];
     let mut writable: Vec<Want> = (0..m.writable.len() / 4).map(|i| Want::Is(word(&m.writable, 4 * i as u32))).collect();
     for (i, op) in c.ops.iter().enumerate() {
@@ -378,6 +466,44 @@ fn reference(c: &Case, m: &Memory) -> (Vec<Want>, Vec<Want>) {
                     let back = if !glc { Want::Is(v) } else if shared { Want::Any } else { Want::Is(old) };
                     put(0, back);
                 }
+                Op::Typed { writable: uav, count, d16, index } => {
+                    let f = c.views[usize::from(uav)];
+                    let size = TYPED[f].1;
+                    let (data, first) = if uav {
+                        (&m.typed_writable, i as u32 * ELEMENTS)
+                    } else {
+                        (&m.typed, 0)
+                    };
+                    let at = ((first + index.of(lane)) * size) as usize;
+                    let v = typed_element(f, &data[at..at + size as usize]);
+                    let float = !matches!(TYPED[f].4, 4 | 5);
+                    if !d16 {
+                        for k in 0..count {
+                            let x = v[k as usize];
+                            put(k, if float { float_want(x) } else { Want::Is(x) });
+                        }
+                    } else {
+                        for (k, pair) in v[..count as usize].chunks(2).enumerate() {
+                            let half = |x: u32| if float { halves(f32::from_bits(x)) } else { [x & 0xffff; 2] };
+                            let hi = pair.get(1).map_or([0; 2], |&x| half(x));
+                            put(k as u32, Want::Halves(half(pair[0]), hi));
+                        }
+                    }
+                }
+                Op::TypedStore { d16, values } => {
+                    let f = c.views[1];
+                    let size = TYPED[f].1;
+                    let mut sent = stored_values(f, values, lane);
+                    // 16 bits of an integer, extended as the view's kind says.
+                    if d16 && TYPED[f].4 == 4 {
+                        sent = sent.map(|v| v & 0xffff);
+                    } else if d16 && TYPED[f].4 == 5 {
+                        sent = sent.map(|v| v as u16 as i16 as i32 as u32);
+                    }
+                    let element = typed_bytes(f, sent);
+                    let at = ((i as u32 * ELEMENTS + lane) * size) as usize;
+                    typed_writable[at..at + element.len()].copy_from_slice(&element);
+                }
                 Op::Scalar { count, offset } => {
                     for (k, w) in dwords(&m.constants, c.constants, u64::from(offset), count, c.bounds).into_iter().enumerate() {
                         put(k as u32, w);
@@ -386,7 +512,7 @@ fn reference(c: &Case, m: &Memory) -> (Vec<Want>, Vec<Want>) {
             }
         }
     }
-    (out, writable)
+    (out, writable, typed_writable)
 }
 
 pub(super) const LIT: u32 = 0xff;
@@ -447,20 +573,22 @@ impl Asm {
 }
 
 /// Descriptors: output, raw input, structured input, writable, constants.
-const RESOURCES: usize = 5;
-const DESC: [u32; RESOURCES] = [20, 24, 28, 32, 36];
+const RESOURCES: usize = 8;
+const DESC: [u32; RESOURCES] = [20, 24, 28, 32, 36, 52, 56, 60];
 const OUT: u32 = DESC[0];
 const RAW: u32 = DESC[1];
 const STRUCTURED: u32 = DESC[2];
 const WRITABLE: u32 = DESC[3];
 const CONSTANTS: u32 = DESC[4];
+const TYPED_DESC: [u32; 2] = [DESC[5], DESC[6]];
+const SENT: u32 = DESC[7];
 
 fn assemble(c: &Case, initial: &Memory) -> Vec<u32> {
     let mut a = Asm::default();
     for (k, &d) in DESC.iter().enumerate() {
-        a.0.push(0xBE80_0300 | (8 + 2 * k as u32) << 16 | k as u32); // s_mov_b32 s[8+2k], s[k]
-        a.0.push(0xBE80_0380 | (9 + 2 * k as u32) << 16); // s_mov_b32 s[9+2k], 0
-        a.s_load(2, d, 8 + 2 * k as u32, 0);
+        a.0.push(0xBE80_0300 | 40 << 16 | k as u32); // s_mov_b32 s40, s[k]
+        a.0.push(0xBE80_0380 | 41 << 16); // s_mov_b32 s41, 0
+        a.s_load(2, d, 40, 0);
     }
     a.0.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
     for (i, op) in c.ops.iter().enumerate() {
@@ -479,8 +607,8 @@ fn assemble(c: &Case, initial: &Memory) -> Vec<u32> {
                 let so = match soffset {
                     0..=64 => 128 + soffset,
                     _ => {
-                        a.s_const(40, soffset);
-                        40
+                        a.s_const(42, soffset);
+                        42
                     }
                 };
                 a.mubuf(op, 4, 8, RAW, so, imm, true, false, false);
@@ -549,6 +677,22 @@ fn assemble(c: &Case, initial: &Memory) -> Vec<u32> {
                 a.mubuf(code, 4, 8, WRITABLE, 128, imm, true, false, glc);
                 store_out(&mut a, 1);
             }
+            Op::Typed { writable, count, d16, index } => {
+                let first = if writable { i as u32 * ELEMENTS } else { 0 };
+                a.lane(8, index);
+                a.vop2(0x25, 8, LIT, first, 8);
+                let op = count - 1 + 0x80 * u32::from(d16);
+                a.mubuf(op, 4, 8, TYPED_DESC[usize::from(writable)], 128, 0, false, true, false);
+                store_out(&mut a, if d16 { count.div_ceil(2) } else { count });
+            }
+            Op::TypedStore { d16, .. } => {
+                a.lane_plus(8, 1, i as u32 * ELEMENTS);
+                // The data, each lane's own, from the input the case holds for
+                // this instruction.
+                a.lane_plus(9, 16, i as u32 * LANES * 16);
+                a.mubuf(0x0E, 4, 9, SENT, 128, 0, true, false, false);
+                a.mubuf(0x07 + 0x80 * u32::from(d16), 4, 8, TYPED_DESC[1], 128, 0, false, true, false);
+            }
             Op::Scalar { count, offset } => {
                 let op = match count {
                     1 => 8,
@@ -575,7 +719,8 @@ fn generate(seed: u64) -> Case {
     let stride = r.pick(&[4, 8, 12, 16, 20, 32, 48, 64]);
     let records = 70 + r.below(40);
     let constants = 16 * (1 + r.below(30));
-    let mut c = Case { raw, stride, records, constants, bounds, ops: Vec::new(), seed };
+    let views = [r.below(TYPED.len() as u32) as usize, r.below(TYPED.len() as u32) as usize];
+    let mut c = Case { raw, stride, records, constants, bounds, views, ops: Vec::new(), seed };
     for _ in 0..OPS {
         let op = random_op(&mut r, &c);
         c.ops.push(op);
@@ -585,7 +730,13 @@ fn generate(seed: u64) -> Case {
 
 fn random_op(r: &mut Rng, c: &Case) -> Op {
     let count = 1 + r.below(4);
-    match r.below(8) {
+    match r.below(10) {
+        8 => {
+            let writable = r.below(2) == 0;
+            let index = At { mul: r.below(9), mask: 255 };
+            Op::Typed { writable, count, d16: r.below(3) == 0, index }
+        }
+        9 => Op::TypedStore { d16: r.below(3) == 0, values: [r.edge(), r.edge(), r.edge(), r.edge()] },
         0 => {
             let at = At { mul: 4 * r.below(40), mask: 0x1fc | r.pick(&[0, 0x600]) };
             let any = r.below(200);
@@ -699,6 +850,9 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
             range(ResourceType::Srv, 2, c.stride),
             range(ResourceType::Uav, 3, 0),
             range(ResourceType::Cbv, 4, 0),
+            range(ResourceType::Srv, 5, 0),
+            range(ResourceType::Uav, 6, 0),
+            range(ResourceType::Srv, 7, 0),
         ],
         io: StageIo::Cs(ComputeIo { rsrc2: (RESOURCES as u32) << 1, threads: [LANES, 1, 1] }),
         code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -731,7 +885,8 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
     let hair = super::air::extract_hair_part(&lowered.dxil).ok_or("no AIR")?;
     let head = |k: usize| u32::from_le_bytes(hair[k..k + 4].try_into().unwrap()) as usize;
     let metallib = &hair[16 + head(4) + head(8)..];
-    if !lowered.root_cbvs.is_empty() || !lowered.root_srvs.is_empty() || !lowered.root_uavs.is_empty() || lowered.memory {
+    let strides = lowered.root_srvs == [super::VIEW_STRIDES];
+    if !lowered.root_cbvs.is_empty() || !(strides || lowered.root_srvs.is_empty()) || !lowered.root_uavs.is_empty() || lowered.memory {
         return Err(format!("unexpected root views {:?} {:?}", lowered.root_srvs, lowered.root_uavs));
     }
     // Slot k's descriptor is heap entry k + 1.
@@ -741,19 +896,49 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
     }
     let out = vec![POISON; (LANES * LANE_OUT / 4) as usize];
     let out: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut sent = vec![0u8; OPS * LANES as usize * 16];
+    for (i, op) in c.ops.iter().enumerate() {
+        if let Op::TypedStore { d16, values } = *op {
+            for lane in 0..LANES {
+                let v = stored_values(c.views[1], values, lane);
+                let words = if d16 {
+                    let float = !matches!(TYPED[c.views[1]].4, 4 | 5);
+                    let h = v.map(|x| if float { halves(f32::from_bits(x))[0] } else { x & 0xffff });
+                    [h[0] | h[1] << 16, h[2] | h[3] << 16, 0, 0]
+                } else {
+                    v
+                };
+                let at = (i * LANES as usize + lane as usize) * 16;
+                sent[at..at + 16].copy_from_slice(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+            }
+        }
+    }
     let buffers: [(u32, &[u8]); RESOURCES] = [
         (LANES * LANE_OUT, &out),
         (c.raw, &m.raw),
         (c.stride * c.records, &m.structured),
         (m.writable.len() as u32, &m.writable),
         (c.constants, &m.constants),
+        (m.typed.len() as u32, &m.typed),
+        (m.typed_writable.len() as u32, &m.typed_writable),
+        (sent.len() as u32, &sent),
     ];
     let mut file = Vec::new();
-    for v in [0x5a5a_0001u32, metallib.len() as u32, 64, RESOURCES as u32, 1] {
+    // The view-stride table's address goes after the user data, in 8s.
+    let strides_at = if strides { (RESOURCES.next_multiple_of(4) * 4) as u32 } else { 0 };
+    let mut table = [0u32; 16];
+    for (slot, f) in [(5, c.views[0]), (6, c.views[1])] {
+        let (_, size, _, _, kind) = TYPED[f];
+        table[slot + 1] = size
+            | if matches!(kind, 4 | 5) { super::VIEW_INTEGER } else { 0 }
+            | if kind == 5 { super::VIEW_SIGNED } else { 0 };
+    }
+    for v in [0x5a5a_0001u32, metallib.len() as u32, 64, RESOURCES as u32, 1, strides_at, TYPED[c.views[0]].0, TYPED[c.views[1]].0] {
         file.extend(v.to_le_bytes());
     }
     file.extend_from_slice(metallib);
     file.extend(top.iter().flat_map(|w| w.to_le_bytes()));
+    file.extend(table.iter().flat_map(|w| w.to_le_bytes()));
     for (k, (view, data)) in buffers.into_iter().enumerate() {
         for v in [k as u32 + 1, view, data.len() as u32] {
             file.extend(v.to_le_bytes());
@@ -766,7 +951,7 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
 /// Where the output of case `c` differs from the reference.
 fn differences(c: &Case, got: &[u8]) -> Vec<String> {
     let m = memory(c);
-    let (out, writable) = reference(c, &m);
+    let (out, writable, typed_writable) = reference(c, &m);
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     for (i, w) in out.iter().enumerate() {
@@ -778,13 +963,26 @@ fn differences(c: &Case, got: &[u8]) -> Vec<String> {
             }
         }
     }
-    let at = got.len() - c.constants as usize - GUARD as usize - m.writable.len();
+    // The buffers follow each other in the order of their slots.
+    let at = (LANES * LANE_OUT) as usize + m.raw.len() + m.structured.len();
     for (i, w) in writable.iter().enumerate() {
         let g = word(got, (at + 4 * i) as u32);
         let op = 4 * i as u32 / REGION;
         if !w.takes(g) && seen.insert(1000 + op) {
             found.push(format!("written by op {op} {:?} byte {}: got {g:#010x}, want {w:x?}", c.ops.get(op as usize), 4 * i as u32 % REGION));
         }
+    }
+    let typed_at = at + m.writable.len() + m.constants.len() + m.typed.len();
+    let got_typed = &got[typed_at..typed_at + typed_writable.len()];
+    if let Some(k) = (0..typed_writable.len()).find(|&k| got_typed[k] != typed_writable[k]) {
+        let op = k as u32 / (ELEMENTS * TYPED[c.views[1]].1);
+        found.push(format!(
+            "typed view written by op {op} {:?} (format {:?}) byte {k}: got {:#04x}, want {:#04x}",
+            c.ops.get(op as usize),
+            TYPED[c.views[1]],
+            got_typed[k],
+            typed_writable[k]
+        ));
     }
     found
 }
@@ -809,7 +1007,7 @@ int main(int argc, char **argv) {
             @autoreleasepool {
                 NSData *f = [NSData dataWithContentsOfFile:@(argv[k])];
                 const uint8_t *p = f.bytes;
-                uint32_t h[5];
+                uint32_t h[8];
                 memcpy(h, p, sizeof h);
                 p += sizeof h;
                 NSError *e = nil;
@@ -819,10 +1017,17 @@ int main(int argc, char **argv) {
                 id<MTLFunction> fn = [lib newFunctionWithName:@"main"];
                 id<MTLComputePipelineState> pso = fn ? [d newComputePipelineStateWithFunction:fn error:&e] : nil;
                 if (!pso) { printf("FAIL pipeline %s %s\n", argv[k], e.localizedDescription.UTF8String ?: "no function"); continue; }
-                id<MTLBuffer> top = [d newBufferWithLength:h[2] + 16 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> top = [d newBufferWithLength:h[2] + 64 options:MTLResourceStorageModeShared];
                 memcpy(top.contents, p, h[2]);
                 p += h[2];
-                id<MTLBuffer> heap = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> strides = [d newBufferWithBytes:p length:64 options:MTLResourceStorageModeShared];
+                p += 64;
+                if (h[5]) {
+                    uint64_t at = strides.gpuAddress;
+                    memcpy((uint8_t *)top.contents + h[5], &at, 8);
+                }
+                id<MTLBuffer> heap = [d newBufferWithLength:(32 << 20) + 4096 options:MTLResourceStorageModeShared];
+                NSMutableArray<id<MTLTexture>> *views = [NSMutableArray array];
                 NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray array];
                 for (uint32_t i = 0; i < h[3]; i++) {
                     uint32_t m[3];
@@ -833,6 +1038,24 @@ int main(int argc, char **argv) {
                     uint64_t entry[2] = { b.gpuAddress, m[1] };
                     memcpy((uint8_t *)heap.contents + 16 * m[0], entry, sizeof entry);
                     [bufs addObject:b];
+                    if (i == 5 || i == 6) {
+                        MTLPixelFormat format = (MTLPixelFormat)h[i + 1];
+                        MTLTextureUsage usage = i == 6 ? MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+                        uint32_t texel;
+                        switch ((int)format) {
+                            case 125: case 123: case 124: texel = 16; break;
+                            case 115: case 113: case 114: texel = 8; break;
+                            case 25: case 23: texel = 2; break;
+                            case 10: case 13: texel = 1; break;
+                            default: texel = 4;
+                        }
+                        MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:m[1] / texel
+                                                                   resourceOptions:MTLResourceStorageModeShared usage:usage];
+                        id<MTLTexture> t = [b newTextureWithDescriptor:td offset:0 bytesPerRow:m[1] / texel * texel];
+                        MTLResourceID rid = t.gpuResourceID;
+                        memcpy((uint8_t *)heap.contents + (32 << 20) + 16 * m[0], &rid, 8);
+                        [views addObject:t];
+                    }
                 }
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -841,6 +1064,8 @@ int main(int argc, char **argv) {
                 [ce setBuffer:heap offset:0 atIndex:1];
                 [ce setBuffer:top offset:0 atIndex:2];
                 for (id<MTLBuffer> b in bufs) [ce useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                for (id<MTLTexture> t in views) [ce useResource:t usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                [ce useResource:strides usage:MTLResourceUsageRead];
                 [ce dispatchThreadgroups:MTLSizeMake(h[4], 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 [ce endEncoding];
                 [cb commit];
