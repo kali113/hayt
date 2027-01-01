@@ -489,7 +489,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 indirect++;
                 u64 bytes = clamp_bytes(w + i + 1, direct_ind_c, scan_drained);
                 if (takes_drain(w + i + 1)) scan_drained = 0;
-                scratch_bytes += bytes;
+                scratch_bytes += bytes ? bytes + 16 : 0; // and a budget word if its list is a new one
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
                 else has_indirect_draws = 1;
             } else if (k == K_DRAIN) {
@@ -517,6 +517,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         static int m4_scratch_slot = 0;
         id<MTLBuffer> scratch = nil;
         u64 scratch_used = 16;
+        struct clamp_budget budgets = { 0 };
         u64 *clamped_at = NULL;
         int scratch_used_slot = -1;
         if (indirect > 0) {
@@ -551,7 +552,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                                   options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
                     if (scratch) make_resident_transient(scratch);
                 }
-                if (scratch) memset(scratch.contents, 0, (size_t)(scratch_bytes < scratch.length ? scratch_bytes : scratch.length));
+                if (scratch) {
+                    clamp_cuts_note(scratch);
+                    memset(scratch.contents, 0, (size_t)(scratch_bytes < scratch.length ? scratch_bytes : scratch.length));
+                }
             }
         }
 
@@ -1872,7 +1876,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .budget = clamp_budget_word(&budgets, co[7], scratch, &scratch_used),
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -2339,7 +2343,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : c[0] == 0 ? c[9] : 0),
-                                        ._pad = 0,
+                                        .budget = clamp_budget_word(&budgets, c[7], scratch, &scratch_used),
                                     };
                                     clamped_at[k] = out_off;
                                 }
@@ -3258,7 +3262,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (profile_cpu) atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
-                u64 mode = o[0];
+                u64 mode = o[0] & 0xffffffffull;
                 if (mode == FG_SUN_KEEP) { // the title's mask of the sun's shadow, for the made frames (fg-sun.h)
                     __unsafe_unretained id<MTLTexture> mask = o[1] ? OBJ(o[1]) : nil;
                     if (!mfx_fg_enabled) break;
@@ -3282,7 +3286,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     { (uint32_t)o[5], (uint32_t)(o[5] >> 32), (uint32_t)o[6], (uint32_t)(o[6] >> 32) },
                     (uint32_t)o[2], (uint32_t)(o[2] >> 32),
                     (uint32_t)o[3], (uint32_t)(o[3] >> 32),
-                    (uint32_t)o[4], (uint32_t)(o[3] >> 32)
+                    (uint32_t)o[4], mode ? (uint32_t)(o[0] >> 32) : (uint32_t)(o[3] >> 32) // textures: a 3D one's first slice
                 };
                 if (mode == 0) {
                     if (!ca.w) break;

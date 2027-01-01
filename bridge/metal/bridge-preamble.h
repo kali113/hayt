@@ -158,7 +158,7 @@ static _Atomic u64 *completion_word;
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs, gap_late_ns;
-static _Atomic u64 scratch_skips, scratch_saved;
+static _Atomic u64 scratch_skips, scratch_saved, clamp_cut;
 // Barriers the title asked for inside compute encoders: sent / left out (HAYT_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // Direct-AIR argument-buffer binds skipped because the pipeline does not declare them.
