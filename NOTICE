@@ -726,6 +726,11 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   written for Hayt.
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/winemac-display-change-no-wait.patch (LGPL-2.1-or-later, as
+  Wine): from the WinMac fork for M1 and M2
+  (https://github.com/MarvinCdr/WinMac_M1_M2, commit 5f429bcf by bgrishin).
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------
