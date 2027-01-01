@@ -1496,6 +1496,7 @@ pub fn analyze_session(
     if fg_is_redstone
         && !ane_active
         && resolved.host.gpu_family >= 9
+        && !(resolved.host.gpu_family >= 10 && resolved.host.macos_major >= 27)
         && log_summary.active_gameplay_windows >= 3
         && let Some(fps) = log_summary.gameplay_fps_median
         && let Some(gpu_ms) = log_summary.gameplay_gpu_ms_median

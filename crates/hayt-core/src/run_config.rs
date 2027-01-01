@@ -2360,6 +2360,11 @@ pub fn redstone_math_for_host(gpu_family: u32) -> u64 {
     }
 }
 
+/// Whether Redstone's networks run in the graphics chip's own neural accelerators: Apple 10 and newer, from macOS 27.
+fn redstone_in_accelerators(h: &HostCaps) -> bool {
+    h.gpu_family >= 10 && h.macos_major >= 27
+}
+
 /// Resolve a complete run configuration following the strict linear precedence order.
 pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     let mut entries: BTreeMap<String, ResolvedEntry> = BTreeMap::new();
@@ -2537,9 +2542,12 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
-        // Redstone's two networks go to the Neural Engine (out of process). Dropped again further down without
-        // Redstone frame generation.
-        set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy("apple10-redstone-neural"));
+        // Redstone's two networks run in the graphics chip's neural accelerators (bridge/metal/redstone-net.h, the way
+        // "m5"). Its kernels need macOS 27; before that they go to the Neural Engine (out of process), dropped again
+        // further down without Redstone frame generation. Measured on one Apple 10 chip (M5 Pro) only.
+        if h.macos_major < 27 {
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy("apple10-redstone-neural"));
+        }
         // Ray structures are built beside the drawing that follows them (bridge/metal/rt-lane.h). Not measured by us.
         if h.gpu_family == 10 && h.macos_major >= 26 {
             set(&mut entries, "HAYT_MTL4_RT_LANE", "1", ValueSource::HardwarePolicy("apple10-rt-lane"));
@@ -2691,7 +2699,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             if h.fanless {
                 set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
                 set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
-                set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+                if !redstone_in_accelerators(h) {
+                    set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+                }
             }
         } else if h.fanless {
             let (rays, crowd, traffic, draw, rule) = if h.gpu_family >= 10 {
@@ -2708,7 +2718,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             set(&mut entries, "HAYT_DRAW_SCALE", draw, ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
-            set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+            if !redstone_in_accelerators(h) {
+                set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+            }
         } else if (matches!(h.chip_tier, ChipTier::Max | ChipTier::Ultra) && h.ram_gb >= 32)
             || (h.chip_tier == ChipTier::Pro && h.gpu_family >= 10 && h.ram_gb >= 36)
             || (h.chip_tier == ChipTier::Unknown && h.ram_gb >= 36)
@@ -6081,7 +6093,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_gets_neural_redstone_and_the_rt_lane() {
+    fn m5_redstone_networks_and_the_rt_lane() {
         let resolve_for = |gpu_family, macos_major, fg: &str| {
             let host = HostCaps { gpu_family, ram_gb: 64, macos_major, redstone_installed: true, ..HostCaps::default() };
             let env = BTreeMap::from([("HAYT_METALFX_FG".to_owned(), fg.to_owned())]);
@@ -6089,10 +6101,27 @@ mod tests {
         };
         let m5 = resolve_for(10, 26, "redstone");
         assert_eq!(m5.get("HAYT_REDSTONE_NEURAL"), "3");
+        // From macOS 27 the graphics chip's neural accelerators take them.
+        assert_eq!(resolve_for(10, 27, "redstone").get("HAYT_REDSTONE_NEURAL"), "0");
+        assert_eq!(resolve_for(11, 27, "redstone").get("HAYT_REDSTONE_NEURAL"), "0");
         assert_eq!(m5.get("HAYT_MTL4_RT_LANE"), "1");
         assert_eq!(resolve_for(10, 26, "1").get("HAYT_REDSTONE_NEURAL"), "0");
         assert_eq!(resolve_for(10, 15, "redstone").get("HAYT_MTL4_RT_LANE"), "");
         assert_eq!(resolve_for(9, 26, "redstone").get("HAYT_MTL4_RT_LANE"), "");
+    }
+
+    #[test]
+    fn fanless_m5_keeps_redstone_on_the_graphics_chip() {
+        let resolve_for = |gpu_family, macos_major, ram_gb| {
+            let host = HostCaps { gpu_family, ram_gb, macos_major, fanless: true, redstone_installed: true, ..HostCaps::default() };
+            let env = BTreeMap::from([("HAYT_METALFX_FG".to_owned(), "redstone".to_owned())]);
+            resolve(&ResolveInput { host, explicit_env: env, profile_name: Some("default".to_owned()), ..Default::default() })
+        };
+        for ram in [16, 24] {
+            assert_eq!(resolve_for(10, 27, ram).get("HAYT_REDSTONE_NEURAL"), "0");
+            assert_eq!(resolve_for(10, 26, ram).get("HAYT_REDSTONE_NEURAL"), "3");
+            assert_eq!(resolve_for(9, 27, ram).get("HAYT_REDSTONE_NEURAL"), "3");
+        }
     }
 
     #[test]
@@ -6511,7 +6540,7 @@ mod tests {
         assert_eq!(m5_air.get("HAYT_UPSCALER_MODE"), "performance");
         assert_eq!(m5_air.get("HAYT_FRAME_RATE"), "20");
         assert_eq!(m5_air.get("HAYT_FRAME_BUDGET"), "");
-        assert_eq!(m5_air.get("HAYT_REDSTONE_NEURAL"), "3");
+        assert_eq!(m5_air.get("HAYT_REDSTONE_NEURAL"), "0");
         assert_eq!(m5_air.get("HAYT_METALFX_FG"), "redstone");
         assert!(
             m5_air.manifest_line().contains(" up=fsr4/performance "),
@@ -6533,7 +6562,7 @@ mod tests {
             assert_eq!(r.get("HAYT_UPSCALER_MODE"), "performance", "ram={ram_gb}");
             assert_eq!(r.get("HAYT_FRAME_RATE"), "20", "ram={ram_gb}");
             assert_eq!(r.get("HAYT_METALFX_FG"), "redstone", "ram={ram_gb}");
-            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "3", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "0", "ram={ram_gb}");
             assert!(r.diagnostics.is_empty(), "ram={ram_gb} diagnostics: {:?}", r.diagnostics);
         }
 
