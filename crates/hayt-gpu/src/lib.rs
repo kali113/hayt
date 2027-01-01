@@ -104,6 +104,9 @@ mod exposure_rate;
 pub mod external;
 pub mod fence;
 pub mod fence_sleep;
+// mac: how long giving title memory back waits for the GPU; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod gpu_wait;
 // mac: plain std, so its tests run everywhere.
 #[cfg(windows)]
 mod heap_worker;
