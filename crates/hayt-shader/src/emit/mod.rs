@@ -25,7 +25,8 @@
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
 //!   sampler description). Comparison sampling (added 2026-11-23): an
-//!   immediate sampler it uses has a comparison filter there (bit 0x80);
+//!   immediate sampler it uses has a comparison filter there (0x80 in
+//!   bits 7-8, in place of its own minimum or maximum);
 //!   a heap sampler it uses must be a comparison sampler on the host. One
 //!   of two immediate samplers chosen by uniform control flow takes two
 //!   entries; the sampling runs with both and the result is chosen.
@@ -2327,11 +2328,11 @@ fn emit_form_with_fused(
             .iter()
             .enumerate()
             .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    StaticSampler::comparing(w)
+                } else {
+                    StaticSampler::from_words(w)
                 }
-                s
             })
             .collect(),
         samplers: l.samplers,
@@ -2816,16 +2817,20 @@ mod tests {
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
     }
 
-    #[test]
-    fn immediate_sampler_slots_distinguish_comparison_uses() {
+    /// A pixel program that samples with the immediate sampler `sampler`, plainly and comparing.
+    fn sampled_plainly_and_comparing(sampler: [u32; 4]) -> HostShader {
         let words = [
             0xBE81_0380u32, // s_mov_b32 s1, 0
             0xF40C_0000,
             0xFA00_0000, // s_load_dwordx8 s[0:7], s[0:1], null
-            0xBE88_0380, // s_mov_b32 s8, 0
-            0xBE89_0380, // s_mov_b32 s9, 0
-            0xBE8A_0380, // s_mov_b32 s10, 0
-            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xBE88_03FF,
+            sampler[0], // s_mov_b32 s8, lit
+            0xBE89_03FF,
+            sampler[1], // s_mov_b32 s9, lit
+            0xBE8A_03FF,
+            sampler[2], // s_mov_b32 s10, lit
+            0xBE8B_03FF,
+            sampler[3], // s_mov_b32 s11, lit
             0x7E00_02F0, // v_mov_b32 v0, 0.5 (comparison reference)
             0x7E02_02F0, // v_mov_b32 v1, 0.5 (u)
             0x7E04_02F0, // v_mov_b32 v2, 0.5 (v)
@@ -2892,8 +2897,26 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    }
 
+    /// The filter's bits 7-8 are one of plain, comparison, minimum and maximum.
+    #[test]
+    fn a_comparing_use_replaces_the_samplers_reduction() {
+        let linear = 1 << 20 | 1 << 22 | 2 << 26;
+        let anisotropic = 2 << 20 | 2 << 22 | 2 << 26;
+        for (word, low) in [(0, 0), (linear, 0x15), (anisotropic, 0x55)] {
+            for (reduction, plain) in [(0, 0), (1, 0x100), (2, 0x180)] {
+                let out = sampled_plainly_and_comparing([reduction << 29, 0, word, 0]);
+                let filters: Vec<u32> = out.static_samplers.iter().map(|s| s.filter).collect();
+                assert_eq!(filters, [low | plain, low | 0x80], "reduction {reduction}, filters {word:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn immediate_sampler_slots_distinguish_comparison_uses() {
+        let out = sampled_plainly_and_comparing([0; 4]);
         let sampler = StaticSampler::from_words([0; 4]);
         let comparison = StaticSampler {
             filter: sampler.filter | 0x80,
