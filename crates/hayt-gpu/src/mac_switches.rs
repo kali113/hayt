@@ -726,13 +726,6 @@ pub(crate) fn uniform_first() -> bool {
     })
 }
 
-/// `HAYT_FIRST_ACTIVE_LANE=1`: a first-lane read where a 32-lane compute program narrowed EXEC without a
-/// branch reads the first active lane, as the console does (`hayt_shader::emit::Options::first_active`).
-pub(crate) fn first_active() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| setting(std::env::var("HAYT_FIRST_ACTIVE_LANE").ok().as_deref(), false))
-}
-
 /// Whether the halves' walk also opens regions holding whole-wave code, and
 /// a first-lane read under a narrowed EXEC is handed over across the halves
 /// (`hayt_shader::emit::Options::halves_whole_wave`):

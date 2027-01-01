@@ -1262,7 +1262,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_NO_LOOP_DISCARD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_MEET_TOGETHER", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FIRST_LANE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
-    SettingSpec { key: "HAYT_FIRST_ACTIVE_LANE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_TYPED_FUSE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_JOIN_READS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CHARACTER_GRAPH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -4083,7 +4082,6 @@ mod tests {
                             "HAYT_NO_LOOP_DISCARD",
                             "HAYT_MEET_TOGETHER",
                             "HAYT_FIRST_LANE",
-                            "HAYT_FIRST_ACTIVE_LANE",
                             "HAYT_TYPED_FUSE",
                         ] {
                             assert_eq!(resolved.get(key), "1", "expected {key}=1 by default");

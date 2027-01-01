@@ -1289,10 +1289,6 @@ impl<'a> Lower<'a> {
                 {
                     return int(self, a);
                 }
-                // Mac (`first_active`): EXEC narrowed without a branch.
-                if let Some(r) = self.first_active_lane(inst, a) {
-                    return int(self, r);
-                }
                 // shortcut: without console lanes, the first lane of the host
                 // wave (whose waves are the driver's choice): the console's
                 // where the value is the same in every lane, what the compiler
