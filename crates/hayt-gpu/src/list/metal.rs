@@ -2477,6 +2477,8 @@ impl Recording {
         if layers == u32::MAX || layers == 0 {
             layers = 1;
         }
+        // A pass's load action clears the render area, the smallest target's: a clear of a larger target
+        // keeps a pass of its own, below.
         let mut colors = Vec::with_capacity(color_meta.len());
         let mut color_track: Vec<Option<(Handle, u16, u16)>> = Vec::with_capacity(color_meta.len());
         let mut formats = [0u64; 8];
@@ -2497,6 +2499,7 @@ impl Recording {
                             && c.a.slice == orig_slice
                             && c.slice_count == slice_count
                             && slice_count == layers
+                            && c.size == size
                     }) {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
@@ -2535,6 +2538,7 @@ impl Recording {
                     && c.a.level == a.level
                     && c.a.slice == orig_slice
                     && c.slice_count == layers
+                    && c.size == size
             }) {
                 let c = self.pending_clears.remove(pos);
                 if c.flags & 1 != 0 {
@@ -7438,6 +7442,103 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    /// A new list and its allocator, on the Metal bridge or not.
+    fn new_test_list(pipeline: This) -> (This, This) {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, create_allocator, create_list};
+        let null: This = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(create_list(null, 0, 0, allocator, pipeline, &LIST_IIDS[0], &mut list), 0);
+        (allocator, list)
+    }
+
+    fn release_test_list((allocator, list): (This, This)) {
+        super::super::list_release(list);
+        super::super::allocator_release(allocator);
+    }
+
+    /// Closes what `list` recorded and runs it.
+    fn run_test_list(m: &crate::metal::Metal, list: This) {
+        with_state(list, |r| {
+            r.close();
+            for segment in &r.done {
+                let serial = m.submit_words(segment.stream.words(), 0).expect("the stream decodes");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            }
+        });
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    }
+
+    /// The 32-bit texels of a slice of mip 0 (or a depth slice of a 3D texture), top row first.
+    fn read_texels(m: &crate::metal::Metal, t: &MetalTexture, slice: u32) -> Vec<u32> {
+        let (w, h) = (u64::from(t.width), u64::from(t.height));
+        let bpr = (w * 4).next_multiple_of(256);
+        let out = m.new_buffer((bpr * h).next_multiple_of(65536) as usize).expect("readback");
+        let three = t.kind == crate::metal::texture::kind::THREE;
+        let mut s = Stream::default();
+        s.download(
+            t.handle,
+            0,
+            if three { 0 } else { slice },
+            [0, 0, if three { slice } else { 0 }],
+            [t.width, t.height, 1],
+            out.handle,
+            0,
+            bpr,
+            bpr * h,
+        );
+        let serial = m.submit(&mut s).expect("submit the download");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        let mut texels = Vec::with_capacity((w * h) as usize);
+        for row in 0..h {
+            // SAFETY: the GPU is done; the row is inside the buffer.
+            texels.extend_from_slice(unsafe { std::slice::from_raw_parts((out.cpu + (row * bpr) as usize) as *const u32, w as usize) });
+        }
+        m.release(out.handle);
+        texels
+    }
+
+    /// A clear of a whole target reaches all of it also when the next pass is smaller, its other target
+    /// being smaller: a pass's load action clears only what the pass covers.
+    #[test]
+    fn a_clear_before_a_smaller_pass_clears_all_of_its_target() {
+        let name = "a_clear_before_a_smaller_pass_clears_all_of_its_target";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let null = std::ptr::null();
+        for (colour_side, depth_side) in [(512u32, 64u32), (64, 512), (64, 64)] {
+            // DXGI R8G8B8A8_TYPELESS and R32G8X24_TYPELESS: of textures that may be read in another
+            // format, a pass's load action clears the render area alone.
+            let colour = crate::resource::test_texture_flagged(u64::from(colour_side), colour_side, 27, 1, 1);
+            let depth = crate::resource::test_texture_flagged(u64::from(depth_side), depth_side, 19, 1, 2);
+            let slots = [[0u64; 16]; 2];
+            let [rtv, dsv] = [0, 1].map(|i| slots[i].as_ptr() as u64);
+            // R8G8B8A8_UNORM and D32_FLOAT_S8X24_UINT views of 2D textures.
+            crate::descriptor::create_rtv(null, colour, &[28, 4, 0, 0, 0, 0], rtv);
+            crate::descriptor::create_dsv(null, depth, &[20, 3, 0, 0, 0, 0], dsv);
+            let list = new_test_list(null);
+            clear_rtv(list.1, rtv, &[1.0, 0.0, 0.0, 1.0], 0, null.cast());
+            clear_dsv(list.1, dsv, 3, 0.75, 0x5a, 0, null.cast());
+            with_state(list.1, |r| {
+                r.colors = vec![crate::descriptor::rtv_record(rtv)];
+                r.depth = crate::descriptor::dsv_record(dsv);
+                assert!(r.pass(false, &mut None), "a pass on both targets");
+                r.end_pass();
+                assert!(r.pending_clears.is_empty());
+            });
+            run_test_list(m, list.1);
+            let colour = crate::metal::texture::texture(colour).expect("colour target");
+            let red = read_texels(m, &colour, 0).iter().position(|&t| t != 0xff00_00ff);
+            assert_eq!(red, None, "colour of {colour_side} beside depth of {depth_side}: the first texel not cleared");
+            let depth = crate::metal::texture::texture(depth).expect("depth target");
+            let far = read_texels(m, &depth, 0).iter().position(|&t| t != 0.75f32.to_bits());
+            assert_eq!(far, None, "depth of {depth_side} beside colour of {colour_side}: the first texel not cleared");
+            release_test_list(list);
+        }
     }
 
     #[test]

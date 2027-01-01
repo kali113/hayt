@@ -664,6 +664,12 @@ Changed for Hayt on 1 January 2027:
   commit 2cf6f9d8, by Coderunner07): generated frames are cleaned at every render
   size. Changed for Hayt: from 37% of the output on a side.
 
+Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
+--------------------------------------------------------------
+- crates/hayt-gpu/src/list/metal.rs: a clear does not join a pass smaller than
+  its target, adapted from macbox-gdk by Jason Zhong
+  (https://github.com/ZhongDev/macbox-gdk, commit 5b98388), changed for Hayt.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,
