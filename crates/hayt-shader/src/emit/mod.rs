@@ -341,6 +341,8 @@ pub use air::FusedGeom;
 pub use rect::{CONSERVATIVE_MARGIN, Culled, conservative_gs, only_flat_inputs, rectangle_gs, right_angle};
 #[cfg(all(test, target_os = "macos"))]
 mod memory_fuzz_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod image_fuzz_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]

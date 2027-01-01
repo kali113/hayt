@@ -1233,9 +1233,22 @@ impl<'a> LowerCtx<'a> {
         let tex = self.resolve_tex_ptr(th, tex_ty)?;
         let t_true = self.air.c_i1(true);
         let c0 = self.air.c_i32(0);
-        let ox = self.opt_const_i32_offset(args.get(7))?;
-        let oy = self.opt_const_i32_offset(args.get(8))?;
-        let off = self.air.c_v2i32(ox, oy);
+        // A gather's offsets may be the program's own (`image_gather4_o` takes
+        // them from a register), as Metal's may be.
+        let constant = |x: Option<&DxV>| x.is_none_or(|&x| self.is_undef(x) || self.const_u32(x).is_some());
+        let off = if constant(args.get(7)) && constant(args.get(8)) {
+            let ox = self.opt_const_i32_offset(args.get(7))?;
+            let oy = self.opt_const_i32_offset(args.get(8))?;
+            self.air.c_v2i32(ox, oy)
+        } else {
+            let mut off = self.air.c_undef(self.v2i32_ty);
+            for (k, at) in [(0, 7), (1, 8)] {
+                let elt = self.val_of(*args.get(at)?)?;
+                let idx = self.air.c_i32(k);
+                off = self.air.emit(ab, self.v2i32_ty, AirOp::InsertElement { vec: off, elt, idx });
+            }
+            off
+        };
         let comp = self.val_of(*args.get(9)?)?;
         let u = self.val_of(*args.get(3)?)?;
         let v = self.val_of(*args.get(4)?)?;
