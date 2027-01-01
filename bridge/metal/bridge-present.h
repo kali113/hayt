@@ -697,7 +697,7 @@ static NTSTATUS present(void *p)
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
-        if (a->refit | atomic_exchange(&refit_now, 0)) fit_layer();
+        if (a->refit | atomic_exchange(&refit_now, 0)) refit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && a->texture

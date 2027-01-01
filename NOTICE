@@ -909,6 +909,35 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim),
   written anew.
 
+Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
+--------------------------------------------------------------
+- crates/hayt-gpu/src/list/metal.rs: a clear does not join a pass smaller than
+  its target, adapted from macbox-gdk by Jason Zhong
+  (https://github.com/ZhongDev/macbox-gdk, commit 5b98388), changed for Hayt.
+- crates/hayt-gpu/src/list.rs and list/metal.rs: a list made with a pipeline
+  records with it; float clears of D16 unordered views store UNORM values; and
+  clears of 3D unordered views stay in their slices (also the bridge's clear
+  kernels). Found in VIctory-SebMac
+  (https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac, commits 7674f40,
+  1ea94f2 and e3cc9af), written for Hayt.
+- bridge/metal/clamp-source.h, the clamp jobs in bridge/metal and
+  crates/hayt-gpu/src/metal/stream.rs: an indirect budget per command list in a
+  command buffer that holds many. Found in Palmera
+  (https://github.com/maxritter/palmera, GPL-3.0-or-later), written for Hayt.
+
+WinMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+---------------------------------------------------------------------------------
+Contains code from WinMac by sahib453 and the WinMac contributors
+https://github.com/sahib453/WinMac
+Changed for Hayt on 1 January 2027:
+- crates/hayt-gpu/src/gpu_wait.rs and its use in
+  crates/hayt-gpu/src/metal/memory.rs: after a GPU error, memory the title
+  gives back is still waited for (pull request 922, by kyrod). Changed for
+  Hayt: no switch.
+- refit_layer in bridge/metal/bridge-init.h and tools/tests/window-look.sh: the
+  presenting thread waits 100 ms at most for the main thread's look at the
+  window's size (pull request 911, by anilmetin0). Changed for Hayt.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

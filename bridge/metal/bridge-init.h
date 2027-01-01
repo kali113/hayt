@@ -249,7 +249,7 @@ static CGFloat window_scale(void)
 #include "fg-presenter.h"
 static void disp_presenter_surface_main(void);
 
-static CGSize hud_window_points;
+static _Atomic CGSize hud_window_points; // written on the main thread, read by the presenting one
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
@@ -312,6 +312,29 @@ static CGSize fit_layer(void)
         size = fit_layer_main();
     });
     return size;
+}
+
+// The look at the window's size while the title presents waits 100 ms for the main thread at most. With no end to the
+// wait a title can stand still for good (seen in WinMac after a return to its full-screen window: the presenting thread
+// was in this look). One look at a time is asked for; a late one is done when the main thread gets to it.
+static void refit_layer(void)
+{
+    if (NSThread.isMainThread) {
+        fit_layer_main();
+        return;
+    }
+    static _Atomic int asked;
+    if (atomic_exchange(&asked, 1)) return;
+    dispatch_semaphore_t fitted = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        fit_layer_main();
+        atomic_store(&asked, 0);
+        dispatch_semaphore_signal(fitted);
+    });
+    static _Atomic int said;
+    if (dispatch_semaphore_wait(fitted, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))
+        && atomic_fetch_add(&said, 1) < 10)
+        fprintf(stderr, "hayt_metal: the main thread did not look at the window's size within 100 ms; going on without it\n");
 }
 
 // Mouse look through AppKit (`HAYT_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and

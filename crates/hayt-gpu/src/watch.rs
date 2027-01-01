@@ -3764,7 +3764,7 @@ pub(crate) mod tests {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
         // SAFETY: static NUL-terminated module name; read-only PEB lookup.
         let loaded = unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() };
-        assert_eq!(crossarch(), native_arm64_wine() && loaded);
+        assert_eq!(hayt_core::platform::crossarch(), hayt_core::platform::native_arm64_wine() && loaded);
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),

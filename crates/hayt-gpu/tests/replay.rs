@@ -23,7 +23,7 @@ fn a_frame_recorded_through_the_host_layer_is_replayed() {
         std::env::set_var("HAYT_RECORD", dir.path());
         std::env::set_var("HAYT_RECORD_AT", "w5");
     }
-    let Some(made) = testing::run(14, 4) else {
+    let Some(made) = replay_testing::run(14, 4) else {
         eprintln!("skipped: no host GPU");
         return;
     };
