@@ -1957,9 +1957,9 @@ impl<'a> Lower<'a> {
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA
                     // and WARP do not; olt and ogt agree on all three.
-                    let lt = self.s.m.cmp(c, pred::OLT, a, b);
-                    let gt = self.s.m.cmp(c, pred::OGT, a, b);
-                    self.s.m.bin(c, Bin::Or, lt, gt)
+                    let ord = self.s.m.cmp(c, pred::ORD, a, b);
+                    let eq = self.s.m.cmp(c, pred::OEQ, a, b);
+                    self.s.m.bin(c, Bin::Xor, ord, eq)
                 } else if op == "f" || op == "tru" {
                     self.s.m.bool(op == "tru")
                 } else {
