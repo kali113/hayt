@@ -133,3 +133,34 @@ fn threads_never_share_a_block() {
     assert_eq!(all.len(), 4000);
     assert!(all.windows(2).all(|two| two[0] + 0x30 <= two[1]));
 }
+
+#[test]
+fn a_pool_asked_before_it_is_made_is_waited_for() {
+    // As the set-up leaves them before it ran, and as the title finds them:
+    // nothing fits, and the title ends there.
+    let state = AtomicU64::new(0);
+    assert_eq!(take(&state, 0x100, true, 0, 0x10), None);
+    assert_eq!(take(&state, 0x100, false, 0, 0x10), None);
+    // Another thread sets up: the states first, then the base, then the buffer.
+    let (base, buffer) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (long, short) = (Duration::from_secs(10), Duration::from_secs(5));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            state.store(0x1000 << 32, Ordering::Release);
+            base.store(0x7000_0000, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(20));
+            buffer.store(0x6000_0000, Ordering::Release);
+        });
+        assert!(await_pool(&base, &buffer, long, short));
+    });
+    assert_eq!(buffer.load(Ordering::Relaxed), 0x6000_0000);
+    assert_eq!(take(&state, 0x100, true, 0, 0x10), Some(0xF00));
+    // A pool that is made is not waited for, whatever else is so.
+    assert!(!await_pool(&base, &AtomicU64::new(0), long, long));
+    // One never made is given up after the time told.
+    let never = AtomicU64::new(0);
+    let from = Instant::now();
+    assert!(await_pool(&never, &never, Duration::from_millis(30), long));
+    assert!(from.elapsed() >= Duration::from_millis(30) && from.elapsed() < long);
+}

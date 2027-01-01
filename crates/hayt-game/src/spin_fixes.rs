@@ -15,11 +15,17 @@
 //!    exchange the title uses. What it does not cover, or cannot place, goes
 //!    to the title's allocator as it was.
 //!
+//! The detour also waits, with `HAYT_TITLE_GUARDS` on, where a thread asks for
+//! memory of a frame pool before the title's set-up has made it: the title ends
+//! there with "no room". Adapted from earlier GPL-3.0-or-later projects (see
+//! NOTICE).
+//!
 //! The first two are written over the title's own bytes at the same length:
 //! no stub, no other register touched. Each of the three is compared byte for
 //! byte before anything is written, and goes in or is left out on its own.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// The spin phase, from its `test ebp, ebp` to the slow wait.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -100,6 +106,39 @@ fn lea_target(at: usize, lea: &[u8; 7]) -> usize {
     (at + 7).wrapping_add_signed(i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]) as isize)
 }
 
+/// Whether to wait for a pool that is not made yet (`HAYT_TITLE_GUARDS`).
+static AWAIT_POOLS: AtomicBool = AtomicBool::new(false);
+/// The title's pools.
+const HEAPS: usize = 6;
+/// How long to wait for the set-up, and then for the last word it writes.
+const SETUP_WAIT: Duration = Duration::from_secs(10);
+const LAST_WORD_WAIT: Duration = Duration::from_secs(1);
+
+/// The set-up writes every pool's state word first, then pool by pool its
+/// base and, after it, its buffer. A pool with no base is not made: wait for
+/// both, before any of its words is used. Whether it had to wait.
+fn await_pool(base: &AtomicU64, buffer: &AtomicU64, most: Duration, then: Duration) -> bool {
+    let written = |word: &AtomicU64, most: Duration| {
+        let from = Instant::now();
+        loop {
+            if word.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+            if from.elapsed() >= most {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    if base.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    if written(base, most) {
+        written(buffer, then);
+    }
+    true
+}
+
 /// The least common multiple of a class's alignment and the caller's, for the
 /// pairs the title's table and callers make; `None` leaves it to the title.
 fn common_alignment(class: u64, caller: u64) -> Option<u64> {
@@ -164,6 +203,15 @@ type FrameAlloc = unsafe extern "system" fn(u64, u64, u64, u64, u64) -> u64;
 unsafe extern "system" fn frame_alloc(size: u64, from_top: u64, class: u64, align: u64, heap: u64) -> u64 {
     let [classes, biases, bases, buffers, states] = TABLES.each_ref().map(|t| t.load(Ordering::Relaxed));
     let at = heap as u32 as usize;
+    if at < HEAPS && AWAIT_POOLS.load(Ordering::Relaxed) {
+        // SAFETY: the title's own tables, at a pool it has.
+        let (base, buffer) = unsafe {
+            (AtomicU64::from_ptr((bases + at * 8) as *mut u64), AtomicU64::from_ptr((buffers + at * 0x18) as *mut u64))
+        };
+        if await_pool(base, buffer, SETUP_WAIT, LAST_WORD_WAIT) {
+            tracing::info!("title guards: a thread asked frame pool {at} for memory before the title made it, and waited");
+        }
+    }
     // SAFETY: the title's own tables, set before the detour was placed, read
     // at the class and heap it passes, as its allocator reads them.
     let (class_align, delta, base, state) = unsafe {
@@ -207,6 +255,8 @@ pub unsafe fn install(base: usize) {
     }
     let lock = hayt_loader::patch_code(base as u64, LOCK_SPIN, &LOCK_SPIN_OLD, &LOCK_SPIN_NEW);
     let pop = hayt_loader::patch_code(base as u64, JOB_POP, &JOB_POP_OLD, &JOB_POP_NEW);
+    let guards = std::env::var("HAYT_TITLE_GUARDS").ok();
+    AWAIT_POOLS.store(crate::title_guards::wanted(guards.as_deref()), Ordering::Relaxed);
     // SAFETY: the caller's promise.
     let alloc = unsafe { replace_frame_alloc(base) };
     let line = |on: bool| if on { "on" } else { "left out (other bytes)" };

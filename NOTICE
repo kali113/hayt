@@ -664,6 +664,13 @@ Changed for Hayt on 1 January 2027:
   commit 2cf6f9d8, by Coderunner07): generated frames are cleaned at every render
   size. Changed for Hayt: from 37% of the output on a side.
 
+Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
+----------------------------------------------------------
+- crates/hayt-game/src/spin_fixes.rs: a frame pool asked for memory before the
+  title made it is waited for, adapted from Darner by trustno1-coder
+  (https://git.gtahub.st/TrustNo1/Darner, commit 94172d25), changed for Hayt:
+  in the allocator's detour, before any of the pool's words is read.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

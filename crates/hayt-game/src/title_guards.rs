@@ -28,6 +28,8 @@
 //! - Legs: a ped whose physics bound is gone ([`legs`]).
 //! - Scripts: what they left behind at a session's end ([`scripts`]).
 //! - Record sets: one that would outgrow its 16-bit size ([`record_sets`]).
+//! - Frame pools: none asked for memory before it is made; this one is part of
+//!   the frame allocator's detour (`spin_fixes`), and needs `HAYT_SPIN_FIXES`.
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -241,7 +243,7 @@ fn to_say(count: u64) -> bool {
     count.is_power_of_two()
 }
 
-fn wanted(value: Option<&str>) -> bool {
+pub(crate) fn wanted(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false" | "no"))
 }
 
