@@ -27,6 +27,9 @@
 //! - Collisions: a pair whose object was removed meanwhile ([`collisions`]).
 //! - Legs: a ped whose physics bound is gone ([`legs`]).
 //! - Scripts: what they left behind at a session's end ([`scripts`]).
+//! - Races: a request emptied while it is worked on, a shader freed while a
+//!   frame draws with it, and a job's list that went on after its end
+//!   ([`races`]).
 //! - Record sets: one that would outgrow its 16-bit size ([`record_sets`]).
 //! - Frame pools: none asked for memory before it is made; this one is part of
 //!   the frame allocator's detour (`spin_fixes`), and needs `HAYT_SPIN_FIXES`.
@@ -43,6 +46,7 @@ mod legs;
 mod loading;
 mod menus;
 mod objects;
+mod races;
 mod record_sets;
 mod records;
 mod renderer;
@@ -259,7 +263,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 19] = [
+    let guards: [(&str, Place); 22] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -279,6 +283,9 @@ pub unsafe fn install(base: usize, size: usize) {
         ("leg bounds", legs::place),
         ("script shutdown", scripts::place),
         ("record sets", record_sets::place),
+        ("emptied requests", races::place_requests),
+        ("shader in use", races::place_shader),
+        ("queue lists", races::place_queues),
     ];
     let count = guards.len();
     let mut placed = 0;

@@ -670,6 +670,11 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   title made it is waited for, adapted from Darner by trustno1-coder
   (https://git.gtahub.st/TrustNo1/Darner, commit 94172d25), changed for Hayt:
   in the allocator's detour, before any of the pool's words is read.
+- crates/hayt-game/src/title_guards/races.rs: guards of a request emptied while
+  it is worked on, a shader freed while a frame draws with it and a job's list
+  that went on after its end, adapted from Darner by trustno1-coder
+  (https://git.gtahub.st/TrustNo1/Darner, commits aa6a3bd0 and 7e3f2378),
+  changed for Hayt.
 
 No game files
 -------------
