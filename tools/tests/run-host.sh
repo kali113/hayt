@@ -160,6 +160,7 @@ for test_script in \
     tools/tests/ambient-hold-cache.sh \
     tools/tests/ambient-far.sh \
     tools/tests/tile-kinds.sh \
+    tools/tests/tile-race.sh \
     tools/tests/lamp-grid.sh \
     tools/tests/slow-note.sh \
     tools/tests/step-marks.sh \

@@ -533,6 +533,13 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/srt54558/macbox-gdk, GPL-3.0-or-later), which names the
   same fix in vodka (GPL-3.0). The test through the translator is Hayt's own.
 
+- tools/tests/tile-race.sh: the triangles and the pattern of the tiles each
+  pass draws into are adapted from tools/tilerace/tilerace.m of xnative
+  (https://github.com/everycardcollected/xnative, commit 0dec430, by the
+  xnative authors, GPL-3.0-or-later), which showed that small tiles lose parts
+  of compressed targets on an M5 Pro. Changed for Hayt on 1 January 2027: the
+  passes go through Hayt's Metal bridge and its own tile table.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
