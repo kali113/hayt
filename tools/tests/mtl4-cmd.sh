@@ -509,8 +509,9 @@ int main(void) {
             assert(atomic_load(&mtl4_comp_head) == 122);
 
             // Silent stall probe + fatal queue replacement + stuck ring-slot refresh.
+            // It needs a real Metal 4 queue: a device without Metal 4 (hosted CI Macs) has none, and no probe runs.
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-            if (dev) {
+            if (dev && [dev supportsFamily:MTLGPUFamilyMetal4]) {
                 device = dev;
                 event = [dev newSharedEvent];
                 mtl4_xev = [dev newSharedEvent];
