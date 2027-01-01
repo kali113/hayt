@@ -158,9 +158,9 @@ static int wait_for_callback(void) {
     return g_async_invoked;
 }
 
-// UTF-16LE literal helper for /tmp/hayt_test_video.mp4
+// UTF-16LE name of the test video, in the folder the program runs from
 static const uint16_t kVideoPath[] = {
-    '/', 't', 'm', 'p', '/', 'h', 'a', 'y', 't', '_', 't', 'e', 's', 't', '_',
+    'h', 'a', 'y', 't', '_', 't', 'e', 's', 't', '_',
     'v', 'i', 'd', 'e', 'o', '.', 'm', 'p', '4', 0
 };
 

@@ -44,8 +44,7 @@ unsafe extern "C" fn rtl_capture_context(cpu: *mut Cpu) {
             (ctx.add(0xf8) as *mut u64).write_unaligned(ret_ip);
         }
     }
-    // Pop guest return address.
-    c.r[reg::RSP] = c.r[reg::RSP].wrapping_add(8);
+    // The runtime pops the return address after a raw handler.
 }
 
 #[repr(C)]

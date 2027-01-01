@@ -35,3 +35,9 @@ cc = "1"
 
 [lints]
 workspace = true
+
+# Builds our own x86-64 test programs and runs them under `hayt-native`; prints what it could not run.
+[[test]]
+name = "pe_programs"
+path = "tests/pe_programs.rs"
+harness = false
