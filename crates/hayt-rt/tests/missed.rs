@@ -66,7 +66,8 @@ fn build_dll(root: &Path, dir: &Path) {
 
 fn build_dylib(dir: &Path) {
     run(Command::new("clang")
-        .args(["-arch", "arm64", "-O2", "-ffp-contract=off", "-Wno-unused", "-dynamiclib", "-I"])
+        .args(hayt_recomp::native_cflags())
+        .args(["-Wno-unused", "-dynamiclib", "-I"])
         .arg(dir)
         .args([dir.join("unit.c"), dir.join("rt_host.c")])
         .arg("-o")

@@ -125,15 +125,7 @@ fn build() -> (Vec<u8>, PathBuf) {
     std::fs::write(dir.join("rt.h"), hayt_recomp::lift::RT_HEADER).unwrap();
     std::fs::write(dir.join("rt_host.c"), hayt_recomp::RT_HOST_C).unwrap();
     run(Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-O2",
-            "-ffp-contract=off",
-            "-Wno-unused",
-            "-dynamiclib",
-            "-I",
-        ])
+        .args(hayt_recomp::native_cflags()).args(["-Wno-unused", "-dynamiclib", "-I"])
         .arg(&dir)
         .arg(dir.join("unit.c"))
         .arg(dir.join("rt_host.c"))

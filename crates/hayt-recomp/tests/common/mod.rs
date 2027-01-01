@@ -67,15 +67,7 @@ pub fn run_both(dir: &Path, driver: &str, unit: &str, args: &[&str]) -> (String,
         .arg("-o")
         .arg(dir.join("drv_x86")));
     run(Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-O2",
-            "-ffp-contract=off",
-            "-Wno-unused",
-            "-DLIFTED",
-            "-I",
-        ])
+        .args(hayt_recomp::native_cflags()).args(["-Wno-unused", "-DLIFTED", "-I"])
         .arg(dir)
         .arg(&drv)
         .arg(&unit_c)

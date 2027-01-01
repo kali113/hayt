@@ -185,7 +185,8 @@ fn translated(label: &str, cases: Vec<Case>) {
     let (x86, _) = run_both(&dir, "driver.c", "unit.c", &["image.bin"]);
     let lib = dir.join("rt.dylib");
     let built = std::process::Command::new("clang")
-        .args(["-arch", "arm64", "-O2", "-shared", "-DRT_MULTI", "-Wno-unused", "-I"])
+        .args(hayt_recomp::native_cflags())
+        .args(["-shared", "-DRT_MULTI", "-Wno-unused", "-I"])
         .arg(&dir)
         .arg(dir.join("rt_host.c"))
         .arg("-o")
@@ -335,7 +336,8 @@ fn the_title_s_mode_stops_at_the_host() {
         std::fs::write(dir.join(name), text).unwrap();
     }
     let built = std::process::Command::new("clang")
-        .args(["-arch", "arm64", "-O2", "-DRT_MULTI", "-Wno-unused", "-I"])
+        .args(hayt_recomp::native_cflags())
+        .args(["-DRT_MULTI", "-Wno-unused", "-I"])
         .arg(&dir)
         .arg(dir.join("host.c"))
         .arg(dir.join("rt_host.c"))

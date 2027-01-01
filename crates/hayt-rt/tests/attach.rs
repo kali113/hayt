@@ -58,15 +58,8 @@ fn unit_without_id(name: &str) -> PathBuf {
     let out = dir.join("libold.dylib");
     common::run(
         Command::new("clang")
-            .args([
-                "-arch",
-                "arm64",
-                "-O1",
-                "-Wno-unused",
-                "-dynamiclib",
-                "-Wl,-undefined,dynamic_lookup",
-                "-I",
-            ])
+            .args(hayt_recomp::native_cflags())
+            .args(["-Wno-unused", "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-I"])
             .arg(&dir)
             .arg(dir.join("unit_old.c"))
             .arg(dir.join("rt_unit.c"))

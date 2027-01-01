@@ -27,9 +27,6 @@ use iced_x86::{
     Register, RepPrefixKind, RflagsBits,
 };
 
-/// What `hayt-native` gives clang for translated code.
-const CFLAGS: &[&str] = &["-arch", "arm64", "-O2", "-ffp-contract=off", "-DRT_TSO", "-DRT_NEON_HELPERS", "-w"];
-
 const BASE: u64 = 0x1_4000_0000;
 const DATA: u64 = 0x1000_0000_0000;
 const STACK: u64 = 0x2000_0000_0000;
@@ -1310,7 +1307,13 @@ unsafe fn dispatch(cpu: *mut c_void, t: u64) {
         panic!("{e}");
     }
 }
-static JIT: LazyLock<Jit> = LazyLock::new(|| Jit::new(Runtime { resolves, dispatch, code_at }));
+static JIT: LazyLock<Jit> = LazyLock::new(|| Jit::new(Runtime { resolves, dispatch, code_at, ldmxcsr, stmxcsr }));
+
+/// The generator leaves the mode alone (`diff_mxcsr.rs` covers it).
+unsafe extern "C" fn ldmxcsr(_: u32) {}
+unsafe extern "C" fn stmxcsr() -> u32 {
+    0x1f80
+}
 
 /// Sets FPCR.AH when asked (a core without it ignores the bit); returns the FPCR from before.
 fn fpcr_ah(on: bool) -> u64 {
@@ -1445,8 +1448,8 @@ fn compare(label: &str, progs: &[Program], input_seed: u64) -> Result<(), Bad> {
     run(Command::new("clang").current_dir(&dir).args(["-arch", "x86_64", "-O1", "-w", "driver.c", "tramp.s", "-o", "drv_x86"]));
     run(Command::new("clang")
         .current_dir(&dir)
-        .args(CFLAGS)
-        .args(["-DLIFTED", "driver.c", "unit.c", "rt_host.c", "-o", "drv_arm"]));
+        .args(hayt_recomp::native_cflags())
+        .args(["-w", "-DLIFTED", "driver.c", "unit.c", "rt_host.c", "-o", "drv_arm"]));
     let size = progs.len() * INPUTS * STATE;
     let exec = |name: &str| {
         let out = Command::new(dir.join(name)).args(["image.bin", "input.bin"]).current_dir(&dir).output().unwrap();

@@ -81,8 +81,10 @@ fn run_batch(label: &str, forms: &[Form]) -> (Vec<Mismatch>, Vec<String>) {
         run(c.arg("-o").arg(dir.join(out)));
     };
     cc(&["-arch", "x86_64", "-O1"], "drv_x86", &["driver.c"]);
+    let mut flags = hayt_recomp::native_cflags();
+    flags.extend(["-Wno-unused", "-DLIFTED"]);
     cc(
-        &["-arch", "arm64", "-O2", "-ffp-contract=off", "-Wno-unused", "-DLIFTED"],
+        &flags,
         "drv_arm",
         &["driver.c", "unit.c", "rt_host.c"],
     );

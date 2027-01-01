@@ -17,8 +17,6 @@ use common::*;
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
-const CFLAGS: &[&str] = &["-arch", "arm64", "-O2", "-ffp-contract=off", "-DRT_TSO", "-DRT_NEON_HELPERS", "-w", "-pthread"];
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     Load(usize),
@@ -318,7 +316,7 @@ fn run_programs(label: &str, programs: &[Program], iterations: u64) -> Vec<Strin
     driver.push_str("};\n");
     driver.push_str(MAIN);
     std::fs::write(dir.join("litmus.c"), driver).unwrap();
-    run(Command::new("clang").current_dir(&dir).args(CFLAGS).args(["-DLIFTED", "litmus.c", "unit.c", "rt_host.c", "-o", "litmus"]));
+    run(Command::new("clang").current_dir(&dir).args(hayt_recomp::native_cflags()).args(["-w", "-pthread", "-DLIFTED", "litmus.c", "unit.c", "rt_host.c", "-o", "litmus"]));
     let out = run(Command::new(dir.join("litmus")).arg("image.bin").arg(iterations.to_string()).current_dir(&dir));
     let models: Vec<_> = programs.iter().map(allowed).collect();
     let mut bad = vec![None; programs.len()];

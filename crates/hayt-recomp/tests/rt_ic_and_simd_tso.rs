@@ -171,7 +171,8 @@ int main(void) {
 "#;
     std::fs::write(dir.join("test_ic.c"), harness).unwrap();
     run(Command::new("clang")
-        .args(["-arch", "arm64", "-O2", "-I"])
+        .args(hayt_recomp::native_cflags())
+        .args(["-w", "-I"])
         .arg(&dir)
         .arg(dir.join("test_ic.c"))
         .arg("-o")

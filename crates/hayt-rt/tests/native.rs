@@ -118,15 +118,7 @@ fn lifted_title_code_runs_natively_with_imports_callbacks_gs_and_cpuid() {
     std::fs::write(dir.join("rt.h"), hayt_recomp::lift::RT_HEADER).unwrap();
     std::fs::write(dir.join("rt_host.c"), hayt_recomp::RT_HOST_C).unwrap();
     run(Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-O2",
-            "-ffp-contract=off",
-            "-Wno-unused",
-            "-dynamiclib",
-            "-I",
-        ])
+        .args(hayt_recomp::native_cflags()).args(["-Wno-unused", "-dynamiclib", "-I"])
         .arg(&dir)
         .arg(dir.join("unit.c"))
         .arg(dir.join("rt_host.c"))

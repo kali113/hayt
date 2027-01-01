@@ -270,15 +270,7 @@ pub fn run_arm_only(label: &str, cases: Vec<Case>) -> Vec<Line> {
     let (dir, _) = prepare(label, &cases, 0);
     write_runtime(&dir);
     run(Command::new("clang")
-        .args([
-            "-arch",
-            "arm64",
-            "-O2",
-            "-ffp-contract=off",
-            "-Wno-unused",
-            "-DLIFTED",
-            "-I",
-        ])
+        .args(hayt_recomp::native_cflags()).args(["-Wno-unused", "-DLIFTED", "-I"])
         .arg(&dir)
         .arg(dir.join("driver.c"))
         .arg(dir.join("unit.c"))
