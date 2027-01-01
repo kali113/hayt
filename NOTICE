@@ -675,6 +675,9 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   that went on after its end, adapted from Darner by trustno1-coder
   (https://git.gtahub.st/TrustNo1/Darner, commits aa6a3bd0 and 7e3f2378),
   changed for Hayt.
+- crates/hayt-game/src/title_guards/wheel_ground.rs: a wheel whose ground was
+  let go, adapted from Tequila by recompdev
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
 
 No game files
 -------------

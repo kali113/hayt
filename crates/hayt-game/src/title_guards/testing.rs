@@ -2,13 +2,32 @@
 //! pages that are written exist.
 
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
 };
 
 use super::{Site, Title};
 
 /// Past every offset the guards name.
 const SIZE: usize = 0xB00_0000;
+/// Left free behind an image, for the stubs the guards allocate near it: with
+/// the images of many tests side by side there is no such page within reach.
+const GAP: usize = 0x100_0000;
+
+/// `SIZE` addresses with [`GAP`] free behind them.
+fn reserve() -> usize {
+    loop {
+        // SAFETY: addresses that are reserved, given back and reserved again.
+        unsafe {
+            let all = VirtualAlloc(std::ptr::null(), SIZE + GAP, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!all.is_null());
+            assert_ne!(VirtualFree(all, 0, MEM_RELEASE), 0);
+            // Another test's thread may have taken them in between.
+            if !VirtualAlloc(all, SIZE, MEM_RESERVE, PAGE_NOACCESS).is_null() {
+                return all as usize;
+            }
+        }
+    }
+}
 
 /// Never freed: hooks that a test placed keep its addresses.
 pub(super) struct Image {
@@ -17,10 +36,7 @@ pub(super) struct Image {
 
 impl Image {
     pub(super) fn new(sites: &[&Site]) -> Self {
-        // SAFETY: addresses kept for this test alone.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
-        assert_ne!(base, 0);
-        let image = Self { base };
+        let image = Self { base: reserve() };
         for site in sites {
             image.write(site.at, site.bytes);
         }

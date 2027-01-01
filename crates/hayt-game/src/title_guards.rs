@@ -33,6 +33,7 @@
 //! - Record sets: one that would outgrow its 16-bit size ([`record_sets`]).
 //! - Frame pools: none asked for memory before it is made; this one is part of
 //!   the frame allocator's detour (`spin_fixes`), and needs `HAYT_SPIN_FIXES`.
+//! - Wheels: ground let go while the wheels are seen to ([`wheel_ground`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -58,6 +59,7 @@ mod tasks;
 #[cfg(all(test, windows))]
 mod testing;
 mod vehicles;
+mod wheel_ground;
 
 /// Code of the title: its offset in the image, and its bytes there.
 #[derive(Clone, Copy)]
@@ -263,7 +265,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 22] = [
+    let guards: [(&str, Place); 23] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -286,6 +288,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("emptied requests", races::place_requests),
         ("shader in use", races::place_shader),
         ("queue lists", races::place_queues),
+        ("wheel's ground", wheel_ground::place),
     ];
     let count = guards.len();
     let mut placed = 0;
