@@ -787,7 +787,12 @@ mod tests {
         let handle = worker.as_raw_handle().cast();
         assert_eq!(SuspendThread(handle), 0);
         let before = COUNT.load(Ordering::Relaxed);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // On a busy Mac the thread can take a while to get a processor; a
+        // suspended one never would.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while COUNT.load(Ordering::Relaxed) <= before && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(COUNT.load(Ordering::Relaxed) > before, "it kept running");
         STOP.store(true, Ordering::Relaxed);
         worker.join().unwrap();

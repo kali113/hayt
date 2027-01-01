@@ -583,7 +583,7 @@ extern "system" fn CoCreateInstance(
         // SAFETY: the host stored an owned IMMDeviceEnumerator.
         let native = unsafe { IMMDeviceEnumerator::from_raw(*out) };
         let mute = std::env::var("HAYT_SILENT_AUDIO").as_deref() == Ok("1");
-        let routed = route(native, mute, super::steady::on());
+        let routed = route(native, mute, true);
         // SAFETY: as above.
         unsafe { *out = routed.into_raw() };
     }
@@ -689,9 +689,29 @@ mod tests {
         }
     }
 
+    /// The runtime's hooks, as far as this crate's tests need them: the
+    /// host's own export, found by name. `hayt-hle` registers the real ones
+    /// at startup; this crate's test program has none unless a test does.
+    fn register_test_hooks() {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        fn host_function(dll: &str, name: &str) -> Option<usize> {
+            let (dll, name) = (std::ffi::CString::new(dll).ok()?, std::ffi::CString::new(name).ok()?);
+            // SAFETY: NUL-terminated names of a system library and its export.
+            unsafe { GetProcAddress(LoadLibraryA(dll.as_ptr().cast()), name.as_ptr().cast()).map(|f| f as usize) }
+        }
+        crate::register_hooks(crate::AudioHooks {
+            mark_audio_thread: || {},
+            sleep_direct_on: || false,
+            sleep_direct_sleep: |ms| std::thread::sleep(std::time::Duration::from_millis(ms.into())),
+            report_allocator_refusal: |_| {},
+            host_function,
+        });
+    }
+
     #[test]
     fn the_hosts_enumerator_always_has_a_render_endpoint() {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        register_test_hooks();
         let mut out = std::ptr::null_mut();
         // SAFETY: COM calls with valid arguments.
         unsafe {

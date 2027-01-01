@@ -567,6 +567,34 @@ impl Context {
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
+
+    /// Hands the used-up input `current` back to the title. The title may
+    /// fill it again the moment its valid bit is clear, long before the next
+    /// frame is decoded, so the read position and the current input move on
+    /// first: an input that waits is then read before the one filled after it.
+    fn hand_back(self, current: u32) {
+        self.set_field(2, 0, 26, 0);
+        self.return_input(current, self.get(0));
+    }
+
+    /// Gives back `current`; `seen` is the last look at word 0. The title can
+    /// post the other input even between that look and the clear.
+    fn return_input(self, current: u32, mut seen: u32) {
+        let other = 1 - current;
+        // SAFETY: same aligned context word as in `get`.
+        let valid = unsafe { AtomicU32::from_ptr(self.0) };
+        while seen & (1 << (20 + other)) == 0 {
+            // Release the used input only if it is still alone.
+            match valid.compare_exchange(seen, seen & !(1 << (20 + current)), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => seen = now,
+            }
+        }
+        // The waiting input stays valid until it is consumed. Select it
+        // before the title can refill the one just finished.
+        self.set_field(4, 31, 1, other);
+        self.set_field(0, 20 + current, 1, 0);
+    }
 }
 
 impl Xma {
@@ -960,7 +988,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let Some(frame) = frame else {
         // This input is used up (or its mapping was freed).
-        context.set_field(0, 20 + current, 1, 0);
+        context.hand_back(current);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
@@ -1019,9 +1047,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        context.hand_back(current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
 }
 
@@ -1505,6 +1534,85 @@ mod tests {
             }
         }
         data
+    }
+
+    /// The title fills a used-up input again while the ring is full, so
+    /// before the decoder looks at the inputs once more: the piece that was
+    /// already waiting in the other one is still played first.
+    #[test]
+    fn xma_an_input_filled_again_waits_behind_the_one_already_there() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut apu, 0x1000, 0x800, 1), S_OK);
+        // One input: three frames, at bits 32, 63 and 94. The other: one
+        // frame and padding, so one decoded frame tells which was read.
+        let mut packets = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        packets[..xma::PACKET_BYTES].copy_from_slice(&silent_stream()[..xma::PACKET_BYTES]);
+        packets[xma::PACKET_BYTES..][..4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        packets[xma::PACKET_BYTES + 4..][..4].copy_from_slice(&silent_stream()[4..8]);
+        // SAFETY: the live 4 KiB block holds both packets.
+        unsafe { std::ptr::copy_nonoverlapping(packets.as_ptr(), input.cast(), packets.len()) };
+        for (first, second) in [(0, 1), (1, 0)] {
+            let mut words = [0u32; 16];
+            let context = Context(words.as_mut_ptr());
+            context.set(0, 1 | 1 << 20 | 1 << 21);
+            context.set(1, 1 | 3 << 27);
+            context.set(4, first << 31);
+            context.set(5 + first as usize, apu);
+            context.set(5 + second as usize, apu + xma::PACKET_BYTES as u32);
+            let mut voice = Voice {
+                decoder: None,
+                pcm: VecDeque::new(),
+                skip: 0,
+                ended: false,
+                trace: Trace {
+                    since: Instant::now(),
+                    produced: 0,
+                    taken: 0,
+                    takes: 0,
+                    partial_takes: 0,
+                    frames: 0,
+                    bad_frames: 0,
+                    peak: 0,
+                    ended_ms: None,
+                },
+            };
+            for at in [63, 94, 0] {
+                assert!(decode(context, &mut voice));
+                assert_eq!(context.field(2, 0, 26), at);
+            }
+            assert_eq!(context.field(0, 20, 2), 1 << second, "only the waiting input is left");
+            assert_eq!(context.field(4, 31, 1), second, "and it is the current one");
+
+            context.set_field(0, 20 + first, 1, 1);
+            assert!(decode(context, &mut voice));
+            assert_eq!(context.field(0, 20, 2), 1 << first, "the waiting input was read first");
+            assert_eq!(context.field(4, 31, 1), first);
+            assert!(decode(context, &mut voice));
+            assert_eq!(context.field(2, 0, 26), 63, "then the one filled after it");
+            assert_eq!((voice.trace.frames, voice.trace.bad_frames), (5, 0));
+        }
+        ApuFree(input);
+    }
+
+    #[test]
+    fn xma_input_posted_between_the_last_load_and_clear_goes_first() {
+        for current in [0, 1] {
+            let mut words = [0u32; 16];
+            let context = Context(words.as_mut_ptr());
+            let other = 1 - current;
+            context.set(4, current << 31 | 94);
+            context.set(0, 1 << (20 + current));
+            let seen = context.get(0);
+            // The title posts the waiting input after the decoder's load,
+            // then reuses the returned one.
+            context.set_field(0, 20 + other, 1, 1);
+            context.return_input(current, seen);
+            assert_eq!(context.field(0, 20, 2), 1 << other);
+            context.set_field(0, 20 + current, 1, 1);
+            assert_eq!(context.field(0, 20, 2), 3);
+            assert_eq!(context.get(4), other << 31 | 94);
+        }
     }
 
     #[test]

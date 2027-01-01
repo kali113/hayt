@@ -2495,6 +2495,20 @@ mod tests {
 
     #[test]
     fn heap_blocks_and_physical_pages_are_counted_back_down() {
+        // The counters are the process's, and other tests allocate and free
+        // beside this one: it runs alone, in a process of its own.
+        const ALONE: &str = "HAYT_TEST_COUNTERS_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "modules::xmem::tests::heap_blocks_and_physical_pages_are_counted_back_down";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
         let (res0, heap0, phys0) = own::counters();
 
         let blk = XMemAllocDefault(4096, 0);

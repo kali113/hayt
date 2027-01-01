@@ -32,8 +32,17 @@ fi
     echo "ARM64EC SDK not found at $SDK_DIR: run tools/macos/fetch-arm64ec-sdk.sh first" >&2
     exit 1
 }
+# memcpy, memmove and memcmp of our own (bridge/arm64ec/mem.c), in place of the C
+# runtime's. Built anew when the source is newer; links can run at once.
+made="$ROOT/target/arm64ec-rt"
+if [ ! -f "$made/arm64ec-mem.o" ] || [ "$ROOT/bridge/arm64ec/mem.c" -nt "$made/arm64ec-mem.o" ]; then
+    mkdir -p "$made"
+    "$ROOT/tools/macos/arm64ec-cc.sh" -O2 -fno-builtin -Wno-gnu-statement-expression \
+        -c "$ROOT/bridge/arm64ec/mem.c" -o "$made/arm64ec-mem.$$.o"
+    mv -f "$made/arm64ec-mem.$$.o" "$made/arm64ec-mem.o"
+fi
 exec "$LLD_LINK" \
     "/libpath:$SDK_DIR/crt/lib/arm64ec" \
     "/libpath:$SDK_DIR/sdk/lib/ucrt/arm64" \
     "/libpath:$SDK_DIR/sdk/lib/um/arm64" \
-    "$@"
+    "$@" "$made/arm64ec-mem.o"

@@ -814,6 +814,101 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   GPL-3.0-or-later), changed for Hayt: a
   stub on the setting in place of rewritten title code.
 
+Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
+----------------------------------------------------------------------------
+- crates/hayt-audio/src/audio.rs (hand_back, return_input and their tests): a
+  used-up XMA input is handed back after the waiting one has become current,
+  adapted from larp (https://git.larpcity.xyz/larpcity/larp, commits 3d150012
+  and c1b31908 by gamingwithhomie), changed for Hayt.
+- crates/hayt-hle/src/modules/dstorage.rs (write_past_protection): a storage
+  read into read-only memory is written past its protection and one into
+  memory that is not committed fails, after WinMac commit 038a3423 and PR #918.
+  Changed for Hayt: the destination is probed without a memory query, and the
+  pages are opened while no other read writes.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- crates/hayt-hle/src/modules/xasync.rs (Monitors and
+  XTaskQueueUnregisterMonitor): unregistering a task queue monitor waits for a
+  call of it under way, and one unregistered is not called, adapted from MacBox
+  GDK's fork by ZhongDev (https://github.com/ZhongDev/macbox-gdk, commit
+  020164b), changed for Hayt.
+- crates/hayt-hle/src/modules/xasync.rs (Owner and XTaskQueueTerminate): the
+  termination callback comes after the queue's callbacks under way, and wait
+  blocks until then, after MacBox GDK's fork by ZhongDev
+  (https://github.com/ZhongDev/macbox-gdk, commit dc6a794), written for Hayt.
+- crates/hayt-hle/src/modules/xasync.rs (XAsyncCancel and pending_with): a
+  cancel leaves ending the call to its provider, adapted from MacBox GDK's fork
+  by ZhongDev (https://github.com/ZhongDev/macbox-gdk, commit c8a5abe),
+  changed for Hayt.
+- crates/hayt-hle/src/modules/xasync.rs (Timer): one thread waits out every
+  delayed callback's delay, adapted from MacBox GDK's fork by ZhongDev
+  (https://github.com/ZhongDev/macbox-gdk, commit fb7c95e), changed for Hayt.
+- crates/hayt-input/src/gameinput_mac.rs (LatchedTrigger and its tests): a
+  trigger let go and pulled again between two readings shows both, adapted from
+  the WinMac fork for M1 and M2 (https://github.com/MarvinCdr/WinMac_M1_M2,
+  commit b87e84f3 by MarvinCdr), changed for Hayt.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- crates/hayt-ultrawide/src/patches.rs (ui_cave and ui_cave_tests): a UI
+  matrix is scaled in both directions or not at all, from WinMac PR #931 by
+  yegormi, changed for Hayt.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- crates/hayt-audio/src/audio/steady.rs (MAX_PERIOD, period, shorten and
+  their tests): an output period over 768 frames is set back before the title
+  gets it, from WinMac PR #940 by Entropy.Xu, changed for Hayt: always on.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- crates/hayt-formats/src/xma.rs (signed_vectors and dequantize): signed
+  vectors decoded in one lookup and dequantised in place, adapted from Vodka
+  Continued (https://git.gtahub.st/ClemEsBot1/vodka-continued, commit 4f5fde4b
+  by Sinkleberg), changed for Hayt.
+- bridge/arm64ec/mem.c (linked in by tools/macos/arm64ec-lld-link.sh) and
+  tools/tests/arm64ec-mem.sh with its C files: NEON memcpy, memmove and memcmp
+  for the ARM64EC programs, adapted from AeroFrame (Copyright (C) 2026
+  AeroFrame contributors, https://github.com/JuanMediaBuyer/AeroFrame, Public
+  Beta 0.1.0), changed for Hayt: memset is left to the C runtime.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- crates/hayt-hle/src/modules/files.rs (Capped, GetDiskFreeSpaceExW and
+  GetDiskFreeSpaceW): the title waits at most 250 ms to hear how much space is
+  free, after WinMac PR #908 by caspersimon, which caps it inside Wine;
+  written for Hayt.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/winemac-display-change-no-wait.patch (LGPL-2.1-or-later, as
+  Wine): from the WinMac fork for M1 and M2
+  (https://github.com/MarvinCdr/WinMac_M1_M2, commit 5f429bcf by bgrishin).
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/wine-ntdll-macos-longjmp-keeps-masks.patch and
+  tools/tests/wine-longjmp-masks.sh: from WinMac PR #883 by iMonZ.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/ntdll-try-leaves-signal-mask.patch (the setjmp
+  side): from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim),
+  by way of AeroFrame (Copyright (C) 2026 AeroFrame contributors,
+  https://github.com/JuanMediaBuyer/AeroFrame).
+  Both patches are LGPL-2.1-or-later, as Wine.
+- tools/macos/patches-wine12/server-mach-messages-of-any-process.patch (two commits of
+  upstream Wine newer than 12.0-rc1) and dnsapi-own-name-without-mdns.patch
+  (LGPL-2.1-or-later, as Wine): in the form of AeroFrame (Copyright (C) 2026 AeroFrame contributors,
+  https://github.com/JuanMediaBuyer/AeroFrame).
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/winemac-fullscreen-mask-offset.patch (LGPL-2.1-or-later,
+  as Wine): from WinMac (commit b4a19733 by Denis).
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/wineserver-wake-up-uaf.patch (LGPL-2.1-or-later, as Wine):
+  from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim).
+- tools/macos/patches-wine12/coreaudio-zz-sleep.patch (LGPL-2.1-or-later, as Wine) and
+  tools/tests/wine-audio-timer.sh: after Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim),
+  written anew.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

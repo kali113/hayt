@@ -1,0 +1,38 @@
+ntdll: a caught fault in Unix code leaves the other threads' signal masks alone (the setjmp side).
+
+Wine's Unix __TRY is a setjmp, and the way back from a fault a longjmp. On
+macOS these two save and put back the signal mask, with sigprocmask, which
+there sets the mask of every thread of the process. A thread that is waiting
+for its answer from the server holds SIGUSR1 back; let in by another thread's
+fault, it takes the answer the thread was waiting for, which then waits for
+ever. _setjmp does not touch the mask. The jump back is the other patch's,
+wine-ntdll-macos-longjmp-keeps-masks.patch.
+
+From Florida Driving Sim's ntdll-unix-try-no-sigmask.patch by
+RobinWithoutBatman. Like Wine, under the LGPL 2.1 or later.
+
+diff --git a/include/wine/unixlib.h b/include/wine/unixlib.h
+--- a/include/wine/unixlib.h
++++ b/include/wine/unixlib.h
+@@ -53,6 +53,12 @@
+ #include <setjmp.h>
+ 
+ NTSYSAPI void ntdll_set_exception_jmp_buf( jmp_buf jmp );
++
++#ifdef __APPLE__
++# define __wine_unix_setjmp(buf) _setjmp(buf)
++#else
++# define __wine_unix_setjmp(buf) setjmp(buf)
++#endif
+ 
+ #define __TRY \
+     do { jmp_buf __jmp; \
+@@ -66,7 +72,7 @@
+              ntdll_set_exception_jmp_buf( NULL ); \
+              break; \
+          } else { \
+-             if (setjmp( __jmp )) { \
++             if (__wine_unix_setjmp( __jmp )) { \
+                  do {
+ 
+ #define __ENDTRY \

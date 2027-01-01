@@ -98,7 +98,7 @@ open Hayt.app
   - Add launcher (`tools/tests/Launcher.swift`), report (`tools/tests/BenchmarkReportTests.swift`), and `diagnose.rs` unit tests verifying the gating matrix, zero leak when off, and accurate rollback detection.
 - **Build commands:**
   - Host CLI: `cargo build --release -p hayt-cli`
-  - Guest runtime (ARM64EC for ARM64 Wine / `x86_64` for Mast): `cargo build --release -p hayt --target arm64ec-pc-windows-msvc` or `--target x86_64-pc-windows-gnullvm`
+  - Guest runtime (ARM64EC for ARM64 Wine / `x86_64` for Mast): `cargo build --release -p hayt-runtime --target arm64ec-pc-windows-msvc` or `--target x86_64-pc-windows-gnullvm` (the program is `hayt-rt.exe`)
   - Metal bridge & Mast helper: `tools/macos/build-metal-bridge.sh` and `tools/macos/build-mast-native.sh` (automatically match the installed Mast framework's `TeamIdentifier` when signing Mast bridge libraries; `hayt-cli` also re-signs stale ad-hoc Mast bridges automatically on launch)
   - Launcher app: `bash "./Build Launcher.command"`
 - **4-tier verification (matching CI):**

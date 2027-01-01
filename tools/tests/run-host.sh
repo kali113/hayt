@@ -195,7 +195,10 @@ for test_script in \
     tools/tests/sampler-lod-bias.sh \
     tools/tests/sample-lod.sh \
     tools/tests/semantics-metal.sh \
-    tools/tests/as-heap.sh
+    tools/tests/as-heap.sh \
+    tools/tests/arm64ec-mem.sh \
+    tools/tests/wine-longjmp-masks.sh \
+    tools/tests/wine-audio-timer.sh
 do
     step "$test_script"
     sh "$test_script"
