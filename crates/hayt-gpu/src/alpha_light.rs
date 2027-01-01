@@ -248,6 +248,7 @@ mod tests {
     #[test]
     fn alpha_light_pass_builds() {
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         super::make(host).expect("the alpha light pass");

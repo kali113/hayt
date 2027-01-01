@@ -3287,7 +3287,7 @@ mod tests {
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let p = crate::watch::tests::pool(1);
         let len = 4 * 12;
         let first: [u32; 12] = [
@@ -3841,7 +3841,8 @@ mod tests {
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
         let Some(host) = host() else {
-            return; // no host GPU
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let Some(heap) = HostHeap::new(false, 4) else {
             return;
@@ -4235,6 +4236,7 @@ mod tests {
         // environment (`HAYT_PLACED_AT_ONCE`).
         let _rule = crate::mac_switches::tests::PlacedHere::new(crate::mac_switches::PlacedAtOnce::Off);
         let Some(host) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let Some(heap) = HostHeap::new(false, 32) else {
@@ -4317,7 +4319,7 @@ mod tests {
     /// Wine's D3DMetal aborts while creating these typed UAVs. The production
     /// path must leave a null descriptor, no kept resource and no write mark.
     fn three_channel_uav_falls_back_under_wine(format: DXGI_FORMAT) {
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let Some(heap) = HostHeap::new(false, 4) else { return };
         let p = crate::watch::tests::pool(1);
         crate::shadow::register(p, p as u64, 64);

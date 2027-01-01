@@ -3628,6 +3628,7 @@ void main() {
             return;
         }
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let p = crate::watch::tests::pool(1);
@@ -3672,6 +3673,7 @@ void main() {
             return;
         }
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let p = crate::watch::tests::pool(1);
@@ -3717,6 +3719,7 @@ void main() {
             return;
         }
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let p = crate::watch::tests::pool(2);
@@ -3791,6 +3794,7 @@ void main() {
             return;
         }
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let p = crate::watch::tests::pool(1);
@@ -3839,6 +3843,7 @@ void main() {
             return;
         }
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let p = crate::watch::tests::pool(2);
@@ -3911,7 +3916,8 @@ void main() {
     #[test]
     fn a_copy_keeps_its_order_with_an_earlier_lists_dispatch_when_the_piece_is_split() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let src = buffer(4096);
         let at = crate::resource::buffer_bytes(src).unwrap().0 as u64 + 0x100;
@@ -3929,7 +3935,8 @@ void main() {
     fn a_copy_into_aliased_memory_keeps_its_order_when_the_piece_is_split() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let page = crate::watch::PAGE;
         // SAFETY: a fresh allocation of our own.
@@ -4173,7 +4180,7 @@ uint ps() : SV_Target { return 1; }
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let (src, dst) = (buffer(4 * 12), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
@@ -4248,7 +4255,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let (src, dst) = (buffer(48), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
@@ -4398,7 +4405,7 @@ void main() { dst.Store4(0, asuint(src[1])); }
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let (src, dst) = (buffer(48), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
@@ -4495,7 +4502,7 @@ void main() { dst.Store4(0, asuint(src[1])); }
         if !crate::under_wine() {
             return;
         }
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let (src, dst) = (buffer(48), buffer(256));
         let (src_bytes, dst_bytes) = (
             crate::resource::buffer_bytes(src).unwrap().0,
@@ -4575,7 +4582,8 @@ void main() { dst.Store4(0, asuint(src[0])); }
     #[test]
     fn root_views_reach_their_copy_and_read_zeros_past_it() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         const MIB: u64 = 1 << 20;
         let (src, dst) = (buffer(4 * MIB), buffer(256));
@@ -4738,7 +4746,8 @@ void main() { dst.Store4(0, asuint(src[0])); }
     /// `DuringSubmission` rewrites after that sync, before deferred work.
     fn check_table_slot_rewrite(mode: Rewrite) {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let (a, b, out) = (buffer(256), buffer(256), buffer(256));
         let (a_bytes, _) = crate::resource::buffer_bytes(a).unwrap();
@@ -4944,7 +4953,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn a_texture_written_in_one_format_reads_in_another_through_a_placed_view() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(4);
         let read = compile_cs(READ, READS);
@@ -5016,6 +5026,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn a_packed_target_is_sampled_through_its_placed_view() {
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let slots = Slots::new(2);
@@ -5107,7 +5118,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_texture_is_uploaded_once_per_submission_and_only_when_written() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5154,7 +5166,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
         // mac: the dirty rows' path is behind `HAYT_DIRTY_ROWS`.
         crate::texture::ROWS_IN_TEST.set(true);
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5222,7 +5235,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_list_run_after_a_host_write_keeps_the_host_texels() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5272,7 +5286,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_texture_given_up_is_made_again_with_its_bytes_and_recorded_lists_keep_it() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5313,7 +5328,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_recorded_list_keeps_its_dynamic_texture_descriptor() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let address = crate::watch::tests::pool(1) as u64;
         let object = texture_at_address(address, &texture_words(64, 64, 42, 0x100, 4));
@@ -5404,7 +5420,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn textures_uploaded_together_each_read_their_own_bytes() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5445,7 +5462,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_texture_owning_its_pages_is_uploaded_on_any_write() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5483,7 +5501,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_write_into_one_mip_uploads_that_mip_alone() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let read = compile_cs(READ, READS);
@@ -5530,7 +5549,8 @@ void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = float4(1, 0, 1, 1); 
     #[test]
     fn a_depth_texture_written_through_unordered_views_reads_as_depth() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(4);
         let address = title_memory(1 << 22);
@@ -5695,6 +5715,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         use hayt_shader::{Container, io, ir, resource, structure};
 
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let _ = host.log_messages();
@@ -5888,7 +5909,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn unordered_1d_and_3d_textures_keep_their_writes() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(2);
         let (out, data) = host.shared_buffer(64 * 64 * 16).unwrap();
@@ -5954,7 +5976,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn a_texture_copied_to_a_buffer_reaches_title_memory() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(1);
         let address = title_memory(1 << 22);
@@ -5988,7 +6011,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn structured_views_off_their_buffers_elements_get_their_own_copy() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let src = buffer(1 << 16);
         let (bytes, _) = crate::resource::buffer_bytes(src).unwrap();
@@ -6049,7 +6073,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn placed_unordered_textures_write_and_read_back_through_placed_views() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let slots = Slots::new(4);
         let _ = host.log_messages();
@@ -6160,7 +6185,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     #[test]
     fn explicit_and_placed_rgba8_textures_at_one_address_share_compute_writes() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let null = std::ptr::null();
         let heap_desc: [u32; 8] = [0, 16, 1, 0, 0, 0, 0, 0];
@@ -6327,7 +6353,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn set_targets_caches_keys_and_clears_on_host_state_lost() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let Ok(list) = host.new_list() else { return };
         let mut state = State::default();
         state.set_targets(&list, &[], 0);

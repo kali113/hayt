@@ -117,6 +117,7 @@ fn texel_per_thread_container() -> Vec<u8> {
 #[test]
 fn a_builder_dispatch_counted_in_threads_runs_only_those_threads() {
     let Some(host) = crate::host::host() else {
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
         return;
     };
     let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {

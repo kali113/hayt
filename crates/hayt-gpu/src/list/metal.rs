@@ -6489,7 +6489,7 @@ mod tests {
     fn barrier_groups_bring_a_depth_texture_up_to_date() {
         use crate::metal::texture::TWIN;
         if crate::metal::metal().is_none() {
-            println!("SKIPPED barrier_groups_bring_a_depth_texture_up_to_date: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED barrier_groups_bring_a_depth_texture_up_to_date: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         }
         let depth = test_texture(16, 16, 55, 1); // DXGI_FORMAT_D16_UNORM
@@ -6669,7 +6669,7 @@ mod tests {
     fn texture_copies_run_on_the_gpu_between_textures_and_title_memory() {
         let name = "texture_copies_run_on_the_gpu_between_textures_and_title_memory";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         };
         const RGBA8_UNORM: u32 = 28;
@@ -6730,7 +6730,7 @@ mod tests {
         use hayt_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
         let name = "root_views_read_through_the_heap_find_their_wraps";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         };
         let layout = RootLayout {
@@ -6742,7 +6742,7 @@ mod tests {
         let pipeline = match m.compute_pipeline(&container) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return;
             }
             Err(e) => panic!("pipeline: {e}"),
@@ -6792,7 +6792,7 @@ mod tests {
     #[test]
     fn skipped_probe_activation_clears_only_the_direction_range() {
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED skipped_probe_activation_clears_only_the_direction_range: no Metal bridge");
+            crate::skipped!("SKIPPED skipped_probe_activation_clears_only_the_direction_range: no Metal bridge");
             return;
         };
         let buffer = test_buffer(1 << 16);
@@ -6823,7 +6823,7 @@ mod tests {
     fn depth_twin_sync_and_clear_uav_work_on_metal() {
         let name = "depth_twin_sync_and_clear_uav_work_on_metal";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         };
         let test_depth = |dxgi: u32, check_stencil: bool| {

@@ -1800,7 +1800,8 @@ mod tests {
     #[test]
     fn with_flights_the_one_left_is_finished_before_the_next_runs() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         // (Before the guard: written by what the guard's drop finishes.)
         let word = Box::new(AtomicU64::new(0));
@@ -1853,7 +1854,8 @@ mod tests {
     #[test]
     fn with_flights_a_step_on_the_lists_own_memory_does_not_wait() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let word = Box::new(AtomicU64::new(0));
         let flights = Flights::on();
@@ -1903,7 +1905,8 @@ mod tests {
     #[test]
     fn with_flights_a_step_of_ours_waits_for_the_one_left() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let flights = Flights::on();
         settle(By::Signal);
@@ -1935,7 +1938,8 @@ mod tests {
     fn with_flights_a_give_beside_a_running_one_is_counted_by_its_class() {
         use super::flights::two::{Class, total};
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         // (Before the guard: written by what the guard's drop finishes.)
         let word = Box::new(AtomicU64::new(0));
@@ -1992,7 +1996,8 @@ mod tests {
     #[test]
     fn with_flights_an_upload_from_memory_the_one_left_writes_waits() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let flights = Flights::on();
         flights::FORCED_ALIAS.store(true, Relaxed);
@@ -2131,7 +2136,8 @@ mod tests {
     #[test]
     fn with_flights_a_clean_copy_the_one_left_lands_in_is_read_after_it() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         a_clean_copy_is_read_after_the_landing(host, None);
         a_clean_copy_is_read_after_the_landing(host, Some(Rule::E2c));
@@ -2210,7 +2216,8 @@ mod tests {
     #[test]
     fn with_flights_writes_a_declaration_in_aliased_memory_does_not_wait() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let flights = Flights::on();
         flights::FORCED_ALIAS.store(true, Relaxed);
@@ -2421,7 +2428,8 @@ mod tests {
     #[test]
     fn with_flights_uploads_a_texture_the_one_left_writes_is_brought_up_after_it() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         for rule in [Rule::E2b, Rule::E2c] {
             the_one_left_writes_a_texture(host, rule);
@@ -2519,7 +2527,8 @@ mod tests {
     #[test]
     fn with_flights_uploads_a_texture_shown_where_the_one_left_lands_is_brought_up_after_it() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         for rule in [Rule::E2b, Rule::E2c] {
             the_one_left_lands_at_another_address(host, rule);
@@ -2593,7 +2602,8 @@ mod tests {
     #[test]
     fn with_flights_uploads2_a_texture_the_landing_writes_unchanged_is_brought_up_through_its_marks() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         if !crate::watch::fault_tracking() {
             eprintln!("skipped: needs HAYT_FAULT_TRACKING=1");
@@ -2653,7 +2663,8 @@ mod tests {
     #[test]
     fn a_submission_left_is_finished_by_what_waits_for_it() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let word = Box::new(AtomicU64::new(0));
         let _exclusive = Exclusive::enter(true, false, false);
@@ -2696,7 +2707,8 @@ mod tests {
     #[test]
     fn a_split_piece_prepares_its_second_part_when_the_first_has_run() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(false, false, false);
         let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
@@ -2756,7 +2768,8 @@ mod tests {
     #[test]
     fn lander_tells_the_title_after_its_results_are_in_title_memory() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let title = vec![0u8; 8192];
         let (word, word2) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
@@ -2793,7 +2806,8 @@ mod tests {
     #[test]
     fn lander_a_title_copy_into_what_a_landing_writes_waits_for_it() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let mut x = vec![0u8; 4096];
         let y = vec![9u8; 1024];
@@ -2822,7 +2836,8 @@ mod tests {
     #[test]
     fn lander_leaves_the_same_title_memory_as_the_plain_finish() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let run = |mode: u8| {
             let a = vec![0u8; 4096];
@@ -2874,7 +2889,8 @@ mod tests {
     #[test]
     fn relay_three_in_the_air_land_in_send_order_and_tell_after_the_ones_before() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let (a, b, c) = (vec![0u8; 4096], vec![0u8; 4096], vec![0u8; 4096]);
         let (word2, word3) = (Box::new(AtomicU64::new(0)), Box::new(AtomicU64::new(0)));
@@ -2913,7 +2929,8 @@ mod tests {
     #[test]
     fn relay_title_copies_and_the_cap_wait_for_the_flights_concerned() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         use crate::host::lander::{Why, waits};
         let mut x = vec![0u8; 4096];
@@ -2967,7 +2984,8 @@ mod tests {
     #[test]
     fn relay_read_ahead_does_not_settle_and_counts_bytes_a_landing_changed() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         use crate::host::lander::{Why, waits};
         use crate::host::relay::{AHEAD_FORCED, ahead_counts, ahead_reset};
@@ -3029,7 +3047,8 @@ mod tests {
     #[test]
     fn relay_leaves_the_same_title_memory_as_the_lander_and_the_plain_finish() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let run = |mode: u8| {
             let a = vec![0u8; 4096];
@@ -3275,7 +3294,8 @@ mod tests {
     #[test]
     fn relay_a_value_wait_met_by_a_pending_write_goes_behind_its_flight() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         use crate::host::lander::{Why, waits};
         use crate::host::relay;
@@ -3359,7 +3379,8 @@ mod tests {
         use crate::host::lander::{Why, waits};
         use crate::watch::PAGE;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(true, false, false);
         let (p, q) = (crate::watch::tests::pool(2), crate::watch::tests::pool(2));
@@ -3438,7 +3459,8 @@ mod tests {
         use crate::host::relay::marks;
         use crate::watch::PAGE;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(true, false, false);
         let p = crate::watch::tests::pool(2);
@@ -3674,7 +3696,8 @@ mod tests {
         use crate::host::lander::{Why, waits};
         use crate::watch::PAGE;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(true, false, false);
         let Some((buffer, data)) = host.shared_buffer((4 * PAGE) as u64) else {
@@ -3761,7 +3784,8 @@ mod tests {
         use crate::host::relay::declare_all;
         use crate::watch::PAGE;
         let Some(_host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(true, false, false);
         let p = crate::watch::tests::pool(2);
@@ -3871,7 +3895,8 @@ mod tests {
     fn relay_a_split_piece_waits_for_the_part_before_it() {
         use crate::host::lander::{Why, waits};
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(true, false, false);
         let _split = crate::mac_switches::tests::ForcedCopyOrder::on();
@@ -3928,7 +3953,8 @@ mod tests {
         use crate::host::lander::{Why, waits};
         use crate::host::relay::gpu_copies;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         if !crate::watch::rosetta() {
             eprintln!("skipped: needs Rosetta (the aliasing)");
@@ -4024,7 +4050,8 @@ mod tests {
         use crate::host::lander::{Why, waits};
         use crate::host::relay::uploads;
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let _exclusive = Exclusive::enter(true, false, false);
         crate::host::lander::FORCED.store(4, Relaxed);
@@ -4772,7 +4799,8 @@ mod tests {
         use crate::host::relay::{self, Plan};
         let _exclusive = Exclusive::enter(true, false, false);
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         crate::host::lander::FORCED.store(1, Relaxed);
         FORCED_DUE.store(1, Relaxed);

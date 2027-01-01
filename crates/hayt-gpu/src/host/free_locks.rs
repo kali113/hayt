@@ -158,7 +158,8 @@ mod tests {
     #[test]
     fn a_lock_an_ended_shader_left_taken_is_freed_after_the_give_ups() {
         let Some(host) = host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         // (The test lock first, as a submission takes them: not while a
         // test of `unwaited` has the submissions to itself.)

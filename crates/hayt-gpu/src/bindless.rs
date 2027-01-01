@@ -2486,7 +2486,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     fn rounds(src: This, dst: This, tex: This, write: impl Fn(u32, u8)) {
         let _serial = crate::heap_worker::serial();
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let null = std::ptr::null();
         // A shader-visible view heap of 8 slots, in memory of its own.
@@ -2550,6 +2551,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         // environment (`HAYT_PLACED_AT_ONCE`).
         let _rule = crate::mac_switches::tests::PlacedHere::new(crate::mac_switches::PlacedAtOnce::Off);
         let Some(host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let _worker = crate::heap_worker::EnableForTest::new();

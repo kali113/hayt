@@ -116,7 +116,8 @@ pub(super) fn random(seed: u64) -> impl FnMut() -> u64 {
 #[test]
 fn slots_made_by_several_threads_show_what_one_thread_makes() {
     let Some(host) = host() else {
-        return; // no host GPU here
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+        return;
     };
     const SLOTS: u32 = 4096;
     // As the split form runs: a held lock is tried again before a sleep.
@@ -205,7 +206,8 @@ fn slots_made_by_several_threads_show_what_one_thread_makes() {
 #[test]
 fn a_pass_made_on_several_threads_shows_what_the_pass_alone_makes() {
     let Some(host) = host() else {
-        return; // no host GPU here
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+        return;
     };
     const SLOTS: u32 = 8192;
     // As the split form runs: a held lock is tried again before a sleep.
@@ -273,7 +275,8 @@ fn a_pass_made_on_several_threads_shows_what_the_pass_alone_makes() {
 #[test]
 fn how_long_the_host_takes_to_make_and_to_copy_views() {
     let Some(host) = host() else {
-        return; // no host GPU here
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+        return;
     };
     const N: u32 = 16_384;
     const MOST: u32 = 4;

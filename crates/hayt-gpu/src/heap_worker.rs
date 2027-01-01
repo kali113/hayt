@@ -812,6 +812,7 @@ mod tests {
     #[test]
     fn worker_staging_leases_isolated_from_recycle() {
         let Some(_host) = crate::host::host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let chunk = take_worker_chunk().expect("worker chunk");

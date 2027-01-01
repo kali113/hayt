@@ -433,7 +433,7 @@ mod tests {
     }
 
     fn check_presented_pixels((w, h): (u32, u32), (image_w, image_h): (u32, u32)) {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let compositor = Compositor::new(&host.device).unwrap();
         let left = (w - image_w) / 2;
@@ -493,7 +493,8 @@ mod tests {
     #[test]
     fn the_overlay_is_blended_over_the_picture() {
         let Some(host) = crate::host::host() else {
-            return; // no host GPU here
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+            return;
         };
         let device = &host.device;
         let compositor = Compositor::new(device).expect("the pass compiles");

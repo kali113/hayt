@@ -14,7 +14,7 @@ use super::*;
 #[test]
 fn a_windows_folder_is_named_to_the_library_by_its_host_path() {
     let Some(path) = super::unix_path(std::path::Path::new(r"C:\windows")) else {
-        println!("SKIPPED a_windows_folder_is_named_to_the_library_by_its_host_path: not under Wine");
+        crate::skipped!("SKIPPED a_windows_folder_is_named_to_the_library_by_its_host_path: not under Wine");
         return;
     };
     assert!(path.starts_with('/') && path.ends_with("/drive_c/windows"), "{path}");
@@ -23,7 +23,7 @@ fn a_windows_folder_is_named_to_the_library_by_its_host_path() {
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
     if m.is_none() {
-        println!("SKIPPED {test}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+        crate::skipped!("SKIPPED {test}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
     }
     m
 }
@@ -217,7 +217,7 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     let pipeline = match m.compute_pipeline(container) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -317,7 +317,7 @@ fn check_triangle(name: &str, mesh: bool, fragment: &[u8], want: [u8; 4]) {
     let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -485,7 +485,7 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -547,7 +547,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position]) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -628,7 +628,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -719,7 +719,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     let pipeline = match m.compute_pipeline(&container) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -801,7 +801,7 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     let pipeline = match m.compute_pipeline(&container) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -853,7 +853,7 @@ fn producer_and_counter(m: &Metal, name: &str) -> Option<(ComputePipeline, Compu
         match m.compute_pipeline(&container) {
             Ok(p) => made.push(p),
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return None;
             }
             Err(e) => panic!("pipeline: {e}"),
@@ -1027,7 +1027,7 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -1473,7 +1473,7 @@ fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
     use crate::object::{HRESULT, S_OK, This, slot};
     let Some(_m) = bridge("a_cpu_signal_runs_work_held_behind_its_fence_at_once") else { return };
     if !crate::metal::queue::held_poll() {
-        println!("SKIPPED a_cpu_signal_runs_work_held_behind_its_fence_at_once: HAYT_METAL_HELD_POLL is off");
+        crate::skipped!("SKIPPED a_cpu_signal_runs_work_held_behind_its_fence_at_once: HAYT_METAL_HELD_POLL is off");
         return;
     }
     let memory = Memory::new(1 << 16);
@@ -1494,7 +1494,7 @@ fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
 fn work_held_behind_a_title_store_runs_soon_with_no_call() {
     let Some(_m) = bridge("work_held_behind_a_title_store_runs_soon_with_no_call") else { return };
     if !crate::metal::queue::held_poll() {
-        println!("SKIPPED work_held_behind_a_title_store_runs_soon_with_no_call: HAYT_METAL_HELD_POLL is off");
+        crate::skipped!("SKIPPED work_held_behind_a_title_store_runs_soon_with_no_call: HAYT_METAL_HELD_POLL is off");
         return;
     }
     let memory = Memory::new(1 << 16);
@@ -2806,7 +2806,7 @@ fn a_build_whose_title_memory_is_gone_at_submission_is_built_empty() {
     let name = "a_build_whose_title_memory_is_gone_at_submission_is_built_empty";
     let Some(m) = bridge(name) else { return };
     let Some((scratch, scratch_gpu)) = pages::scratch() else {
-        println!("SKIPPED {name}: no scratch buffer");
+        crate::skipped!("SKIPPED {name}: no scratch buffer");
         return;
     };
     let memory = Memory::new(1 << 20);
@@ -2994,7 +2994,7 @@ fn a_program_bound_as_a_replacement_reads_its_views_through_the_lists() {
     let pipeline = match m.compute_pipeline(&container) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -3380,7 +3380,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     let pipeline = match m.compute_pipeline(&container) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -3536,7 +3536,7 @@ fn words_through_a_float_handle(name: &str, format: u64, words_in: &[u32; 64]) -
     let pipeline = match m.compute_pipeline(&container) {
         Ok(p) => p,
         Err(e) if e.contains("HAYT_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
+            crate::skipped!("SKIPPED {name}: {e}");
             return None;
         }
         Err(e) => panic!("pipeline: {e}"),
@@ -3617,13 +3617,13 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
     // Tests run in the crate's folder.
     let dir = std::path::Path::new("../../target/shader-replace");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        println!("SKIPPED {name}: no target/shader-replace (a build with HAYT_HELPER_DXC compiles it)");
+        crate::skipped!("SKIPPED {name}: no target/shader-replace (a build with HAYT_HELPER_DXC compiles it)");
         return;
     };
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "dxil")).collect();
     paths.sort();
     if paths.is_empty() {
-        println!("SKIPPED {name}: target/shader-replace holds no compiled replacement (HAYT_SHADERS_DIR gives their sources)");
+        crate::skipped!("SKIPPED {name}: target/shader-replace holds no compiled replacement (HAYT_SHADERS_DIR gives their sources)");
         return;
     }
     let started = Instant::now();
@@ -3643,7 +3643,7 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
         match m.compute_pipeline(&container) {
             Ok(p) => m.release(p.handle),
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return;
             }
             Err(e) => panic!("{}: {e}", path.display()),
@@ -3805,7 +3805,7 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
         let pipe = match m.compute_pipeline(payload) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return None;
             }
             Err(e) => panic!("pipeline failed (group_skip={halves_group_skip}): {e}"),

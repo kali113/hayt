@@ -146,7 +146,7 @@ fn bridge(name: &str) -> Option<MutexGuard<'static, ()>> {
     static ONE: Mutex<()> = Mutex::new(());
     let there = crate::metal::metal().is_some() && crate::metal::on();
     if !there {
-        println!("SKIPPED {name}: no Metal bridge (HAYT_GPU=metal, HAYT_METAL_DLL, WINEDLLPATH)");
+        crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_GPU=metal, HAYT_METAL_DLL, WINEDLLPATH)");
     }
     there.then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()))
 }

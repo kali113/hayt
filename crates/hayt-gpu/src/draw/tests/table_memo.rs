@@ -30,7 +30,7 @@ fn counted() -> [u64; 9] {
 /// the switch on, it is skipped and adds nothing.
 #[test]
 fn remembered_entries_are_skipped_and_verify_without_mismatches() {
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
     let Ok(list) = host.new_list() else { return };
     let _generation = Generation::hold(1);
     let p = crate::watch::tests::pool(1);
@@ -87,7 +87,7 @@ fn remembered_entries_are_skipped_and_verify_without_mismatches() {
 /// forget it.
 #[test]
 fn a_remembered_entry_misses_when_what_it_depends_on_changes() {
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else { crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name()); return; };
     let Ok(list) = host.new_list() else { return };
     let _generation = Generation::hold(1);
     let p = crate::watch::tests::pool(1);

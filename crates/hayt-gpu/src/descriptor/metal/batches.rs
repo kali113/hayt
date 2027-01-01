@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn metal_ranges_update_and_clear_only_selected_slots() {
         let Some(heap) = MetalHeap::new(true, 8192) else {
-            println!("SKIPPED: no Metal bridge");
+            crate::skipped!("SKIPPED: no Metal bridge");
             return;
         };
         let record = sampler();

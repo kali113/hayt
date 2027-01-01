@@ -1169,7 +1169,7 @@ mod tests {
     #[test]
     fn view_marks_mark_nothing_and_view_writes_start_zeroed() {
         let Some(marks) = unmarked(3) else {
-            println!("SKIPPED view_marks_mark_nothing_and_view_writes_start_zeroed: no Metal bridge");
+            crate::skipped!("SKIPPED view_marks_mark_nothing_and_view_writes_start_zeroed: no Metal bridge");
             return;
         };
         // SAFETY: the first three slots' 8 bytes each.

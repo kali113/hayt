@@ -1331,6 +1331,7 @@ mod tests {
             return;
         }
         let Some(h) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let len = 4 * PAGE;
@@ -1506,6 +1507,7 @@ mod tests {
             return;
         }
         let Some(h) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let len = 2 * PAGE;
@@ -1542,6 +1544,7 @@ mod tests {
             return;
         }
         let Some(h) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let len = 2 * PAGE;
@@ -1620,6 +1623,7 @@ mod tests {
             return;
         }
         let Some(h) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         static GUARD_AT: AtomicUsize = AtomicUsize::new(0);
@@ -1681,6 +1685,7 @@ mod tests {
             return;
         }
         let Some(h) = host() else {
+            crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
             return;
         };
         let len = PAGE;

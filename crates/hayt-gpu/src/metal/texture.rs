@@ -5644,7 +5644,7 @@ pub(crate) mod tests {
     fn textures_taken_together_upload_what_each_alone_would() {
         let name = "textures_taken_together_upload_what_each_alone_would";
         let Some(m) = super::super::metal() else {
-            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         };
         const RGBA8_UNORM: u32 = 28;
@@ -5717,7 +5717,7 @@ pub(crate) mod tests {
     fn bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails() {
         let name = "bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails";
         let Some(m) = super::super::metal() else {
-            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         };
         // BC7_UNORM (98), BC1_UNORM (71), BC3_UNORM (77) including non-power-of-two and 1x1/2x2 mips.
@@ -5765,7 +5765,7 @@ pub(crate) mod tests {
     fn a_texture_in_a_final_range_has_no_tracker_and_is_taken_once_per_generation() {
         let name = "a_texture_in_a_final_range_has_no_tracker_and_is_taken_once_per_generation";
         let Some(m) = super::super::metal() else {
-            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            crate::skipped!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
             return;
         };
         let _turn = crate::finals::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());

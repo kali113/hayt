@@ -10,7 +10,8 @@ use super::*;
 #[ignore = "times widened bookkeeping at barriers on host lists"]
 fn barriers_over_a_long_widened_history() {
     let Some(host) = host() else {
-        return; // no host GPU here
+        crate::skipped!("SKIPPED {}: no D3D12 host device", crate::test_name());
+        return;
     };
     let new = |start: u64, len: u64| {
         let (buffer, data) = host.shared_buffer(len).unwrap();

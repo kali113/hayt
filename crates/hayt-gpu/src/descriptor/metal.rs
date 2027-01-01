@@ -6987,7 +6987,7 @@ mod tests {
     #[test]
     fn scratch_handles_multiple_stripes_and_alternating_batch_sizes() {
         let Some(h) = MetalHeap::new(false, 260) else {
-            println!("SKIPPED scratch_handles_multiple_stripes_and_alternating_batch_sizes: no Metal bridge");
+            crate::skipped!("SKIPPED scratch_handles_multiple_stripes_and_alternating_batch_sizes: no Metal bridge");
             return;
         };
         // SAFETY: allocate a fresh range to back the constant views.
@@ -7182,7 +7182,7 @@ mod tests {
 
     #[test]
     fn chunk_seen_two_way_retains_wraps_in_same_set() {
-        let Some(heap) = MetalHeap::new(false, 256) else { return };
+        let Some(heap) = MetalHeap::new(false, 256) else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
         let base_of = |w: u64| (((w ^ (w >> 17)) as usize) & 15) << 1;
         let w1 = 10u64;
         let target = base_of(w1);
@@ -7206,7 +7206,7 @@ mod tests {
 
     #[test]
     fn stripe_typed_refcount_shares_arc_and_releases_on_zero() {
-        let Some(heap) = MetalHeap::new(false, 16) else { return };
+        let Some(heap) = MetalHeap::new(false, 16) else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
         let tv = Arc::new(TypedView { handle: 0, resource_id: 77, last_used: AtomicU64::new(0) });
         let weak = Arc::downgrade(&tv);
         let mut stripe = StripeState::default();
@@ -7306,7 +7306,7 @@ mod tests {
     fn partly_wrapped_view_waits(name: &str, make: fn(u64, &mut SlotMeta) -> Entry) {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         if crate::metal::metal().is_none() {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         }
         // SAFETY: a fresh allocation of ours.
@@ -7337,7 +7337,7 @@ mod tests {
     #[test]
     fn a_wrap_after_the_miss_check_still_refreshes_the_slot() {
         let Some(h) = MetalHeap::new(false, 1) else {
-            println!("SKIPPED a_wrap_after_the_miss_check_still_refreshes_the_slot: no Metal bridge");
+            crate::skipped!("SKIPPED a_wrap_after_the_miss_check_still_refreshes_the_slot: no Metal bridge");
             return;
         };
         // SAFETY: a fresh page of ours.
@@ -7374,7 +7374,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let name = "a_view_cut_by_a_gap_further_on_waits_on_the_gap";
         let Some(h) = MetalHeap::new(false, 8) else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         // SAFETY: a fresh allocation of ours.
@@ -7455,13 +7455,13 @@ mod tests {
     fn small_shadow_typed_views_pack_into_one_slab() {
         let name = "small_shadow_typed_views_pack_into_one_slab";
         if crate::metal::metal().is_none() {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         }
         // SAFETY: before any shadow asks for the switch in this process.
         unsafe { std::env::set_var("HAYT_METAL_SHADOW_SLABS", "1") };
         if !slabs_on() {
-            println!("SKIPPED {name}: the switch was read before this test set it");
+            crate::skipped!("SKIPPED {name}: the switch was read before this test set it");
             return;
         }
         const RGBA32_UINT: u64 = 123; // MTLPixelFormatRGBA32Uint
@@ -7532,7 +7532,7 @@ mod tests {
     fn shown_shadows_are_refreshed_and_idle_ones_let_go() {
         let name = "shown_shadows_are_refreshed_and_idle_ones_let_go";
         if crate::metal::metal().is_none() {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         }
         const RGBA32_UINT: u64 = 123; // MTLPixelFormatRGBA32Uint
@@ -7609,11 +7609,11 @@ mod tests {
     fn heap_slots_hold_the_shadows_they_show() {
         let name = "heap_slots_hold_the_shadows_they_show";
         if crate::metal::metal().is_none() {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         }
         let Some(heap) = MetalHeap::new(false, 16) else {
-            println!("SKIPPED {name}: no heap");
+            crate::skipped!("SKIPPED {name}: no heap");
             return;
         };
         let new = || Arc::new(ShadowUse { slots: std::sync::atomic::AtomicU32::new(0), idle_since: AtomicU64::new(0), made: 0 });
@@ -7661,7 +7661,7 @@ mod tests {
         use hayt_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
         let name = "typed_buffer_views_read_and_write_in_their_format";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let layout = RootLayout {
@@ -7673,7 +7673,7 @@ mod tests {
         let pipeline = match m.compute_pipeline(&container) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return;
             }
             Err(e) => panic!("pipeline: {e}"),
@@ -7737,7 +7737,7 @@ mod tests {
     #[test]
     fn a_placed_buffer_view_is_the_range_of_its_memory() {
         if crate::metal::metal().is_none() {
-            println!("SKIPPED a_placed_buffer_view_is_the_range_of_its_memory: no Metal bridge");
+            crate::skipped!("SKIPPED a_placed_buffer_view_is_the_range_of_its_memory: no Metal bridge");
             return;
         }
         // SAFETY: a fresh allocation of ours.
@@ -7776,7 +7776,7 @@ mod tests {
         use hayt_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
         let name = "accesses_past_a_views_end_read_zero_and_do_not_fault";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let layout = RootLayout {
@@ -7788,7 +7788,7 @@ mod tests {
         let pipeline = match m.compute_pipeline(&container) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return;
             }
             Err(e) => panic!("pipeline: {e}"),
@@ -7842,7 +7842,7 @@ mod tests {
     #[test]
     fn null_views_name_a_texture_of_their_type_and_kind() {
         if crate::metal::metal().is_none() {
-            println!("SKIPPED null_views_name_a_texture_of_their_type_and_kind: no Metal bridge");
+            crate::skipped!("SKIPPED null_views_name_a_texture_of_their_type_and_kind: no Metal bridge");
             return;
         }
         // A null 2D R32_UINT SRV, a 3D RGBA16F one, a cube, a 2D array UAV.
@@ -7878,7 +7878,7 @@ mod tests {
         use hayt_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
         let name = "writes_past_a_views_end_do_not_fault";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let layout = RootLayout {
@@ -7890,7 +7890,7 @@ mod tests {
         let pipeline = match m.compute_pipeline(&container) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return;
             }
             Err(e) => panic!("pipeline: {e}"),
@@ -7952,7 +7952,7 @@ mod tests {
         use hayt_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
         let name = "typed_views_read_in_another_kind_do_not_hang";
         let Some(m) = crate::metal::metal() else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let layout = RootLayout {
@@ -7964,7 +7964,7 @@ mod tests {
         let pipeline = match m.compute_pipeline(&container) {
             Ok(p) => p,
             Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
+                crate::skipped!("SKIPPED {name}: {e}");
                 return;
             }
             Err(e) => panic!("pipeline: {e}"),
@@ -8015,7 +8015,7 @@ mod tests {
     #[test]
     fn slots_made_from_a_wrap_are_null_once_it_goes() {
         let Some(h) = MetalHeap::new(false, 8) else {
-            println!("SKIPPED slots_made_from_a_wrap_are_null_once_it_goes: no Metal bridge");
+            crate::skipped!("SKIPPED slots_made_from_a_wrap_are_null_once_it_goes: no Metal bridge");
             return;
         };
         // SAFETY: a fresh allocation of ours.
@@ -8047,7 +8047,7 @@ mod tests {
         // Simulates `Heap::metal()` calling `scan()` on a freshly created twin
         // before moving it into a `OnceLock`.
         if crate::metal::metal().is_none() {
-            println!("SKIPPED slots_noted_before_moving_a_twin_are_still_forgotten_when_its_wrap_goes: no Metal bridge");
+            crate::skipped!("SKIPPED slots_noted_before_moving_a_twin_are_still_forgotten_when_its_wrap_goes: no Metal bridge");
             return;
         }
         let cell: std::sync::OnceLock<Arc<MetalHeap>> = std::sync::OnceLock::new();
@@ -8082,7 +8082,7 @@ mod tests {
     #[test]
     fn unwritten_slots_name_a_null_texture_or_sampler_not_id_0() {
         let Some(views) = MetalHeap::new(false, 16) else {
-            println!("SKIPPED unwritten_slots_name_a_null_texture_or_sampler_not_id_0: no Metal bridge");
+            crate::skipped!("SKIPPED unwritten_slots_name_a_null_texture_or_sampler_not_id_0: no Metal bridge");
             return;
         };
         let samplers = MetalHeap::new(true, 16).expect("a sampler heap twin");
@@ -8099,7 +8099,7 @@ mod tests {
     fn a_view_heap_twin_covers_every_index_shaders_may_take() {
         use hayt_shader::emit::{HEAP_SAMPLERS, HEAP_VIEWS, NULL_BUFFER_VIEW, TEX_HEAP_BYTE_OFFSET};
         let Some(h) = MetalHeap::new(false, 8) else {
-            println!("SKIPPED a_view_heap_twin_covers_every_index_shaders_may_take: no Metal bridge");
+            crate::skipped!("SKIPPED a_view_heap_twin_covers_every_index_shaders_may_take: no Metal bridge");
             return;
         };
         assert!(h.bytes >= TEX_HEAP_BYTE_OFFSET as usize + HEAP_VIEWS as usize * size_of::<Slot16>(), "{} bytes", h.bytes);
@@ -8154,7 +8154,7 @@ mod tests {
     #[test]
     fn sampler_bias_stays_with_each_entry_across_threads() {
         if crate::metal::metal().is_none() {
-            println!("SKIPPED sampler bias: no Metal bridge");
+            crate::skipped!("SKIPPED sampler bias: no Metal bridge");
             return;
         }
         let mut words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, 13.0f32.to_bits()];
@@ -8220,7 +8220,7 @@ mod tests {
     fn late_entries_are_written_by_the_gpu_and_hold_later_ones_back() {
         let name = "late_entries_are_written_by_the_gpu_and_hold_later_ones_back";
         let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let entry = |v: u64| Entry { gpu: v, view: v + 1, metadata: v + 2 };
@@ -8256,7 +8256,7 @@ mod tests {
     fn a_heap_that_goes_drops_its_late_entries() {
         let name = "a_heap_that_goes_drops_its_late_entries";
         let Some(h) = MetalHeap::new(false, 8) else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let at = Arc::as_ptr(&h) as usize;
@@ -8279,7 +8279,7 @@ mod tests {
     fn deferred_forget_routes_remirror_through_gpu_k_copy_until_finished() {
         let name = "deferred_forget_routes_remirror_through_gpu_k_copy_until_finished";
         let (Some(m), Some(heap)) = (crate::metal::metal(), MetalHeap::new(false, 16)) else {
-            println!("SKIPPED {name}: no Metal bridge");
+            crate::skipped!("SKIPPED {name}: no Metal bridge");
             return;
         };
         let slot_a = 6u32;
@@ -8441,8 +8441,8 @@ mod tests {
 
     #[test]
     fn rtas_late_update_does_not_clobber_recycled_slot() {
-        let Some(m) = crate::metal::metal() else { return };
-        let Some(heap) = MetalHeap::new(false, 16) else { return };
+        let Some(m) = crate::metal::metal() else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
+        let Some(heap) = MetalHeap::new(false, 16) else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
         let slot = 3u32;
         let rtas_entry = Entry { gpu: 0xDEAD_0000, view: 0, metadata: 0 };
         let tex_entry = Entry { gpu: 0x1111_2222, view: 0x3333_4444, metadata: 0x5555_6666 };
@@ -8472,7 +8472,7 @@ mod tests {
 
     #[test]
     fn rtas_zero_va_with_empty_header_is_not_tracked() {
-        let Some(heap) = MetalHeap::new(false, 16) else { return };
+        let Some(heap) = MetalHeap::new(false, 16) else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
         let slot = 4u32;
         let ep0 = heap.structure_epoch();
         heap.set_structure_slot(slot, Some((0, 0xABCD_0000)));
@@ -8488,8 +8488,8 @@ mod tests {
 
     #[test]
     fn rtas_va_headers_fast_path_skips_epoch_bump_and_caches_refresh() {
-        let Some(heap) = MetalHeap::new(false, 16) else { return };
-        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return };
+        let Some(heap) = MetalHeap::new(false, 16) else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
+        let Some(empty_gpu) = crate::metal::rt::empty_header() else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
         let va = 0x3_0000_0000u64;
 
         heap.set_structure_slot(1, Some((va, 0)));
@@ -8688,7 +8688,7 @@ mod tests {
 
     #[test]
     fn attached_bits_track_depth_and_texback_transitions() {
-        let Some(heap) = MetalHeap::new(false, 128) else { return };
+        let Some(heap) = MetalHeap::new(false, 128) else { crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name()); return; };
         let idx = 42usize;
         let w = idx >> 6;
         let bit = 1u64 << (idx & 63);

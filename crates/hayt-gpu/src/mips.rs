@@ -2339,7 +2339,7 @@ mod tests {
         // A Mac stages through the GPU's own memory: nothing is detiled without the bridge.
         #[cfg(target_os = "macos")]
         if crate::metal::metal().is_none() {
-            println!("SKIPPED native_detiling_keeps_cpu_data_without_a_gpu_upload: no Metal bridge, nothing checked");
+            crate::skipped!("SKIPPED native_detiling_keeps_cpu_data_without_a_gpu_upload: no Metal bridge, nothing checked");
             return;
         }
         assert_eq!(d.done, [(0, 0)]);
