@@ -1023,3 +1023,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+Timers at high frame rates, changes of 1 January 2027 (GPL-3.0-or-later)
+------------------------------------------------------------------------
+- crates/hayt-game/src/title_guards/timer_rest.rs, rope_step.rs,
+  water_step.rs and photo_flash.rs: the millisecond count of a frame, the
+  step of the ropes, the step of the shallow water and the photo behind its
+  flash, adapted from EngineHook by SavageCore and its contributors
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later; the timers
+  commit 5c4adf8e by Gotischer), which names Mandy (GPL-3.0) for finding the
+  timers and the photo flash. Changed for Hayt: nothing changes in frames of
+  1/31 s and longer; the stubs are x86 bytes, so that they run on ARM64EC too;
+  the ropes' shares are scaled in proportion to the step.
