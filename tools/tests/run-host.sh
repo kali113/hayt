@@ -188,6 +188,7 @@ for test_script in \
     tools/tests/redstone-camera.sh \
     tools/tests/redstone-hud.sh \
     tools/tests/sampler-lod-bias.sh \
+    tools/tests/sample-lod.sh \
     tools/tests/semantics-metal.sh \
     tools/tests/as-heap.sh
 do
