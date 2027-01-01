@@ -655,6 +655,14 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
     pair(q, al, cb, at, numbers, done, (Pair){ twin, pic[2], bare, depth[0], motion[0], NO, NO }, out[0], out[1]);
     for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
     // Nothing is kept: 200 calls more leave the GPU's memory as it was.
+    // The shader validation layer takes 2 MiB of its own once, at about the hundredth command buffer of many dispatches
+    // (1 kernel, 60 dispatches a buffer, 5000 buffers: +2048 KiB at buffer 98 and never again; without the layer 0). Only
+    // there, 200 calls go first; what keeps something a call still shows in the 200 that are counted.
+    const char *validated = getenv("MTL_SHADER_VALIDATION");
+    if (validated && strcmp(validated, "0")) {
+        fprintf(stderr, "fg-settle: NOT CHECKED under MTL_SHADER_VALIDATION: GPU memory taken once in the first 200 pairs (the layer takes its own there)\n");
+        for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out[0], out[1]); }
+    }
     const NSUInteger held = device.currentAllocatedSize;
     for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out[0], out[1]); }
     printf("fg-settle: 200 pairs: %lld KiB more\n", ((long long)device.currentAllocatedSize - (long long)held) / 1024);
