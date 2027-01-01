@@ -1369,7 +1369,7 @@ static BOOL present_mtl4_body_impl(
                         if (use_paced_row) {
                             int rs_mult_req = redstone_multiplier();
                             int bt_st = (rs_mult_req >= 3) ? redstone_times_ready(rs_net_fmt, out_w, out_h) : 0;
-                            rs_mult_eff = (rs_mult_req >= 3 && bt_st == 1) ? rs_mult_req : 2;
+                            rs_mult_eff = (rs_mult_req >= 3 && bt_st == 1) ? fg_present_factor(job, rs_mult_req) : 2;
                             hud_note_rs_multiplier(rs_mult_eff);
                             double least_s = 0.0, fine_s = 0.0;
                             fg_present_surface_rates(&least_s, &fine_s);
