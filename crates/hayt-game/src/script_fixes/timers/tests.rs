@@ -381,3 +381,31 @@ fn the_stubs_end_in_a_jump_to_where_they_are_told() {
         assert_eq!(stub[stub.len() - 8..], (next as u64).to_le_bytes());
     }
 }
+
+/// No other group writes a byte of an instruction the clock reads its constant
+/// from, and no two groups write the same byte.
+#[test]
+fn no_row_of_one_group_touches_an_instruction_of_another() {
+    let mut spans: Vec<(u32, u32, u32, u32, usize)> = Vec::new();
+    for (group, rows) in super::super::GROUPS.into_iter().enumerate() {
+        for row in rows {
+            spans.push((row.program, row.code_len, row.at, row.at + row.from.len() as u32, group));
+        }
+    }
+    let clock = super::super::GROUPS.len();
+    for row in rows::ROWS {
+        for &(at, form, _) in row.edits {
+            spans.push((row.program, row.code_len, at, at + 2 + form.operand_len() as u32, clock));
+        }
+    }
+    spans.sort_unstable();
+    for (i, a) in spans.iter().enumerate() {
+        for b in spans[i + 1..].iter().take_while(|b| (b.0, b.1) == (a.0, a.1) && b.2 < a.3) {
+            assert_eq!(a.4, b.4, "{:#010x}: groups {} and {} at {:#x}", a.0, a.4, b.4, b.2);
+        }
+    }
+    // A program of two lengths would be two versions of it: none is.
+    for two in spans.windows(2) {
+        assert!(two[0].0 != two[1].0 || two[0].1 == two[1].1, "{:#010x}: two lengths", two[0].0);
+    }
+}
