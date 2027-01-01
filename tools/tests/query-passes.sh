@@ -1,5 +1,6 @@
 #!/bin/sh
-# Occlusion queries around render passes the bridge may make one of, and an index queried twice.
+# Occlusion queries around render passes the bridge may make one of, around a barrier that splits
+# a pass, and an index queried twice.
 # Each result is the count of the last begin and end for its index, as D3D12 has it. Through the
 # bridge's command stream, on both queues.
 set -eu
@@ -28,7 +29,7 @@ typedef unsigned long long u64;
 HDR
     sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p' \
         "$ROOT"/bridge/metal/bridge-*.h "$ROOT/bridge/metal/heap-pools.h"
-    sed -nE 's/^    (K_PASS|K_END_PASS|K_RENDER_PIPELINE|K_VIEWPORTS|K_SCISSORS|K_DRAW|K_QUERY_BEGIN|K_QUERY_END) = ([0-9]+),.*/enum { \1 = \2 };/p' \
+    sed -nE 's/^    (K_BARRIER|K_PASS|K_END_PASS|K_RENDER_PIPELINE|K_VIEWPORTS|K_SCISSORS|K_DRAW|K_QUERY_BEGIN|K_QUERY_END) = ([0-9]+),.*/enum { \1 = \2 };/p' \
         "$ROOT/bridge/metal/bridge-pipelines.h"
     cat <<'OBJC'
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "query-passes: line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -88,10 +89,11 @@ int main(int argc, char **argv) {
         heap = h.handle;
         u64 *count = (u64 *)(uintptr_t)h.cpu;
 
-        static const char *const what[4] = { "the second of two passes", "an index in two passes", "an index twice in one pass", "the first of two passes" };
-        const u64 want[4] = { W * W, 16 * 16, 16 * 16, W * W };
-        unsigned wrong[4] = { 0 };
-        u64 got[4] = { 0 };
+        static const char *const what[6] = { "the second of two passes", "an index in two passes", "an index twice in one pass", "the first of two passes",
+                                            "a query across a barrier", "a query after a barrier" };
+        const u64 want[6] = { W * W, 16 * 16, 16 * 16, W * W, 2 * W * W, W * W };
+        unsigned wrong[6] = { 0 };
+        u64 got[6] = { 0 };
         for (int r = 0; r < ROUNDS; r++) {
             memset(count, 0xee, 256);
             words = 0;
@@ -103,18 +105,28 @@ int main(int argc, char **argv) {
             pass(1); draw(2, W); draw(2, 16); put(K_END_PASS, NULL, 0);
             pass(1); draw(3, W); put(K_END_PASS, NULL, 0);
             pass(0); draw(-1, W); put(K_END_PASS, NULL, 0);
+            // A barrier between draws of a pass: it is split in two there.
+            pass(1); put(K_SCISSORS, (u64[]){ 1, 0, (u64)W | (u64)W << 32 }, 3);
+            put(K_QUERY_BEGIN, (u64[]){ heap, 4 }, 2);
+            put(K_DRAW, (u64[]){ 3, 0, 3, 1, 0 }, 5);
+            put(K_BARRIER, (u64[]){ 8 | 128 | 256 }, 1);
+            put(K_DRAW, (u64[]){ 3, 0, 3, 1, 0 }, 5);
+            put(K_QUERY_END, (u64[]){ heap, 4 }, 2);
+            put(K_END_PASS, NULL, 0);
+            pass(1); draw(-1, W); put(K_BARRIER, (u64[]){ 8 | 128 | 256 }, 1); draw(5, W); put(K_END_PASS, NULL, 0);
             struct submit_args a = { .stream = (u64)(uintptr_t)stream, .words = words };
             CHECK(!calls[7](&a) && a.ok);
             struct wait_args w = { .serial = a.serial, .timeout_ms = 20000 };
             CHECK(!calls[8](&w) && w.done >= a.serial);
-            for (int i = 0; i < 4; i++) if (count[i] != want[i]) { wrong[i]++; got[i] = count[i]; }
+            for (int i = 0; i < 6; i++) if (count[i] != want[i]) { wrong[i]++; got[i] = count[i]; }
         }
         CHECK(!atomic_load(&errors));
         int failed = 0;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 6; i++)
             if (wrong[i]) { failed = 1; printf("query-passes: %s: wrong in %u of %d rounds (%llx, not %llu)\n", what[i], wrong[i], ROUNDS, got[i], want[i]); }
         puts(failed ? "query-passes: FAIL" : "query-passes: PASS");
-        return failed;
+        // The Metal 3 queue's command buffers hold no references: the objects stay until the process ends.
+        exit(failed);
     }
 }
 OBJC
