@@ -57,7 +57,7 @@ extern "C" fn w32_get_last_error() -> u32 {
     LAST_ERROR.with(Cell::get)
 }
 
-static UNHANDLED_FILTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNHANDLED_FILTER: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn w32_set_unhandled_exception_filter(f: u64) -> u64 {
     UNHANDLED_FILTER.swap(f, Ordering::Relaxed)

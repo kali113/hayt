@@ -9,8 +9,11 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use std::cell::RefCell;
+use std::ffi::CStr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hayt_rt::{Binding, Cpu, Import, reg};
 
@@ -75,6 +78,19 @@ fn ctx_u64(ctx: &Context, offset: usize) -> u64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&ctx[offset..offset + 8]);
     u64::from_le_bytes(bytes)
+}
+
+/// A function with no unwind data is a leaf: it has no frame, and its return address is on top of the stack.
+fn leave_leaf(ctx: &mut Context) -> bool {
+    let (pc, rsp) = (ctx_u64(ctx, CTX_RIP), ctx_u64(ctx, CTX_RSP));
+    if hayt_rt::image_containing(pc).is_none() {
+        return false;
+    }
+    // SAFETY: the stack of the frame being walked.
+    let ret = unsafe { read_u64(rsp) };
+    ctx[CTX_RIP..CTX_RIP + 8].copy_from_slice(&ret.to_le_bytes());
+    ctx[CTX_RSP..CTX_RSP + 8].copy_from_slice(&rsp.wrapping_add(8).to_le_bytes());
+    true
 }
 
 /// The frame to go on with when a walk reaches the bottom of a callback: the one whose catch block is running.
@@ -337,7 +353,7 @@ extern "C" fn rtl_unwind_ex(
         let mut base = 0u64;
         let rf = lookup_rf(pc, &mut base);
         if rf.is_null() {
-            if frame_below_callback(&mut walk, &mut below) {
+            if leave_leaf(&mut walk) || frame_below_callback(&mut walk, &mut below) {
                 continue;
             }
             break;
@@ -454,22 +470,68 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
             rec.exception_information[i] = unsafe { args_ptr.add(i).read_unaligned() };
         }
     }
-    let mut ctx = [0u8; 1232];
-    for i in 0..16 {
-        unsafe { write_ctx_gpr(ctx.as_mut_ptr(), i, c.r[i]) };
-        ctx[CTX_XMM0 + i * 16..CTX_XMM0 + i * 16 + 16].copy_from_slice(&c.x[i]);
-    }
+    let mut ctx = context_of(c);
     unsafe {
         (ctx.as_mut_ptr().add(CTX_RSP) as *mut u64).write_unaligned(rsp.wrapping_add(8));
         (ctx.as_mut_ptr().add(CTX_RIP) as *mut u64).write_unaligned(ret_ip);
     }
 
+    // SAFETY: `ctx` describes the guest call being served.
+    if dispatch(&mut rec, ctx) {
+        // The runtime pops the return address after a raw handler.
+        return;
+    }
+    eprintln!("hayt-native: unhandled guest exception {code:#010x} at {ret_ip:#x}");
+    std::process::abort();
+}
+
+static VECTORED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static NEXT_VECTORED: AtomicU64 = AtomicU64::new(1);
+
+extern "C" fn add_vectored_exception_handler(first: u32, handler: u64) -> u64 {
+    if handler == 0 {
+        return 0;
+    }
+    let id = NEXT_VECTORED.fetch_add(1, Ordering::Relaxed);
+    let mut list = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = if first != 0 { 0 } else { list.len() };
+    list.insert(at, (id, handler));
+    id
+}
+
+extern "C" fn remove_vectored_exception_handler(id: u64) -> u32 {
+    let mut list = VECTORED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = list.len();
+    list.retain(|h| h.0 != id);
+    u32::from(list.len() != before)
+}
+
+/// What `KiUserExceptionDispatcher` does: the vectored handlers, the frames' language handlers, then the
+/// unhandled-exception filter. `true` if one of them continues execution; an `__except` or a `catch` that takes
+/// the exception does not return here.
+fn dispatch(rec: &mut ExceptionRecord, mut ctx: Context) -> bool {
+    // `EXCEPTION_POINTERS`; a handler may change the context it continues with.
+    let mut continued = ctx;
+    let pointers = [(&raw mut *rec) as u64, continued.as_mut_ptr() as u64];
+    let filter = |f: u64| hayt_rt::call_guest(f, &[pointers.as_ptr() as u64], 0).0 as i32;
     // A later raise at or above this depth replaces what an earlier one left.
     let depth = ctx_u64(&ctx, CTX_RSP);
     RAISED.with_borrow_mut(|raised| {
         raised.retain(|f| ctx_u64(f, CTX_RSP) != depth);
         raised.push(ctx);
     });
+    let done = |continued: &Context| {
+        RAISED.with_borrow_mut(Vec::pop);
+        CONTINUE.set(Some(*continued));
+        true
+    };
+
+    let vectored: Vec<u64> = VECTORED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|h| h.1).collect();
+    for handler in vectored {
+        if filter(handler) < 0 {
+            return done(&continued);
+        }
+    }
 
     let mut below = 0;
     for _ in 0..4096 {
@@ -477,7 +539,7 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
         let mut base = 0u64;
         let rf = lookup_rf(pc, &mut base);
         if rf.is_null() {
-            if frame_below_callback(&mut ctx, &mut below) {
+            if leave_leaf(&mut ctx) || frame_below_callback(&mut ctx, &mut below) {
                 continue;
             }
             break;
@@ -511,19 +573,115 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
             };
             let (disp, _) = hayt_rt::call_guest(
                 handler,
-                &[(&raw mut rec) as u64, est, ctx.as_mut_ptr() as u64, (&raw mut dc) as u64],
+                &[(&raw mut *rec) as u64, est, continued.as_mut_ptr() as u64, (&raw mut dc) as u64],
                 0,
             );
             if disp as i32 == 0 {
-                // ExceptionContinueExecution: the runtime pops the return address after a raw handler.
-                RAISED.with_borrow_mut(|raised| raised.pop());
-                return;
+                // ExceptionContinueExecution
+                return done(&continued);
             }
         }
         ctx = next_ctx;
     }
-    eprintln!("hayt-native: unhandled guest exception {code:#010x} at {ret_ip:#x}");
+    let unhandled = crate::win32_core::UNHANDLED_FILTER.load(Ordering::Relaxed);
+    if unhandled != 0 && filter(unhandled) < 0 {
+        return done(&continued);
+    }
+    false
+}
+
+std::thread_local! {
+    /// The context a handler continued with, for a fault to resume at.
+    static CONTINUE: std::cell::Cell<Option<Context>> = const { std::cell::Cell::new(None) };
+}
+
+/// The function the faulting host instruction was lifted from, when the Cpu's `rip` is not in it: only functions
+/// with landing pads record where they fault. Lifted functions are named after their RVA (`f_1000`, `fb_1000`).
+fn faulting_at(host_pc: u64, marked: u64) -> u64 {
+    #[repr(C)]
+    struct Symbol {
+        file: *const c_char,
+        base: usize,
+        name: *const c_char,
+        address: usize,
+    }
+    unsafe extern "C" {
+        fn dladdr(address: *const c_void, info: *mut Symbol) -> i32;
+    }
+    let mut symbol = Symbol { file: core::ptr::null(), base: 0, name: core::ptr::null(), address: 0 };
+    // SAFETY: a valid out pointer.
+    if unsafe { dladdr(host_pc as *const c_void, &mut symbol) } == 0 || symbol.name.is_null() {
+        return marked;
+    }
+    // SAFETY: a name of the loaded dylib.
+    let name = unsafe { CStr::from_ptr(symbol.name) }.to_string_lossy();
+    let rva = name.strip_prefix("f_").or_else(|| name.strip_prefix("fb_"));
+    let Some(Ok(rva)) = rva.map(|r| u32::from_str_radix(r, 16)) else {
+        return marked;
+    };
+    let mut base = 0u64;
+    let rf = lookup_rf(marked, &mut base);
+    // SAFETY: an entry of a mapped image's function table.
+    if !rf.is_null() && unsafe { (*rf).begin_addr } == rva { marked } else { hayt_rt::image_base() as u64 + u64::from(rva) }
+}
+
+/// A fault in lifted code becomes the exception Windows raises for it.
+unsafe extern "C" fn on_fault(f: *const hayt_rt::Fault) {
+    const SIGILL: u32 = 4;
+    const SIGTRAP: u32 = 5;
+    const SIGFPE: u32 = 8;
+    // SAFETY: the runtime's record and the Cpu it names.
+    let (f, cpu) = unsafe { (&*f, &*(*f).run) };
+    let rip = faulting_at(f.pc, cpu.rip);
+    let code = match f.signo {
+        SIGFPE if f.code == 2 => 0xC000_0095, // INT_OVERFLOW
+        SIGFPE => 0xC000_0094,                // INT_DIVIDE_BY_ZERO
+        SIGILL => 0xC000_001D,                // ILLEGAL_INSTRUCTION
+        SIGTRAP => 0x8000_0003,               // BREAKPOINT
+        _ => 0xC000_0005,                     // ACCESS_VIOLATION
+    };
+    let mut rec = ExceptionRecord {
+        exception_code: code,
+        exception_flags: 0,
+        exception_record: core::ptr::null_mut(),
+        exception_address: rip,
+        number_parameters: 0,
+        _pad: 0,
+        exception_information: [0; 15],
+    };
+    if code == 0xC000_0005 {
+        rec.number_parameters = 2;
+        rec.exception_information[0] = u64::from(f.esr >> 6 & 1); // write, not read
+        rec.exception_information[1] = f.addr;
+    }
+    let mut ctx = context_of(cpu);
+    ctx[CTX_RIP..CTX_RIP + 8].copy_from_slice(&rip.to_le_bytes());
+    if dispatch(&mut rec, ctx) {
+        let Some(ctx) = CONTINUE.take() else { std::process::abort() };
+        let gprs: [u64; 16] = core::array::from_fn(|i| ctx_u64(&ctx, CTX_RAX + i * 8));
+        let mut xmm = [[0u8; 16]; 16];
+        for (i, slot) in xmm.iter_mut().enumerate() {
+            slot.copy_from_slice(&ctx[CTX_XMM0 + i * 16..CTX_XMM0 + i * 16 + 16]);
+        }
+        // SAFETY: a function with landing pads has every faultable instruction as a resume point.
+        unsafe { hayt_rt::resume(&gprs, &xmm, ctx_u64(&ctx, CTX_RIP), 0) };
+    }
+    eprintln!("hayt-native: unhandled guest exception {code:#010x} at {rip:#x} (address {:#x})", f.addr);
     std::process::abort();
+}
+
+/// Sends faults in lifted code to the program's handlers. Needs a loaded host.
+pub fn install_faults() {
+    hayt_rt::install_fault_hook(on_fault);
+}
+
+fn context_of(c: &Cpu) -> Context {
+    let mut ctx = [0u8; 1232];
+    for i in 0..16 {
+        ctx[CTX_RAX + i * 8..CTX_RAX + i * 8 + 8].copy_from_slice(&c.r[i].to_le_bytes());
+        ctx[CTX_XMM0 + i * 16..CTX_XMM0 + i * 16 + 16].copy_from_slice(&c.x[i]);
+    }
+    ctx
 }
 
 const EXCEPTION_CONTINUE_EXECUTION: i32 = 0;
@@ -606,6 +764,8 @@ pub fn imports() -> Vec<Import> {
         Import { name: "RtlVirtualUnwind", binding: Binding::Typed(rtl_virtual_unwind as *const c_void, "iiiiiiii>i") },
         Import { name: "RtlUnwind", binding: Binding::Typed(rtl_unwind as *const c_void, "iiii>v") },
         Import { name: "RtlUnwindEx", binding: Binding::Typed(rtl_unwind_ex as *const c_void, "iiiiii>v") },
+        Import { name: "AddVectoredExceptionHandler", binding: Binding::Typed(add_vectored_exception_handler as *const c_void, "ii>i") },
+        Import { name: "RemoveVectoredExceptionHandler", binding: Binding::Typed(remove_vectored_exception_handler as *const c_void, "i>w") },
         Import { name: "RaiseException", binding: Binding::Raw(win32_raise_exception) },
         Import { name: "__C_specific_handler", binding: Binding::Typed(c_specific_handler as *const c_void, "iiii>w") },
     ]

@@ -801,6 +801,7 @@ fn cmd_run(
     win32_core::mount_title_drives(title_dir, temp);
     host.init_thread();
     host.set_fallback(missing_import_trap_extern);
+    win64_eh::install_faults();
     host.init_dlls();
 
     let (rax, _rdx) = if let Some(name) = export {

@@ -57,6 +57,7 @@ const CASES: &[Case] = &[
     Case { name: "cxx_eh_fh3_hard", source: "msvc_cxx_eh_hard_test.cpp", kind: Kind::Msvc },
     Case { name: "seh_host", source: "msvc_seh_test.c", kind: Kind::MsvcHost },
     Case { name: "seh_runtime_dll", source: "msvc_seh_test.c", kind: Kind::Msvc },
+    Case { name: "faults", source: "msvc_fault_test.c", kind: Kind::MsvcHost },
     Case { name: "cxx_eh_fh4", source: "msvc_fh4_test.S", kind: Kind::Msvc },
 ];
 
@@ -251,7 +252,11 @@ fn build_msvc(case: &Case, sources: &Path, dir: &Path, exe: &Path, run: &mut Com
     let mut libs = Vec::new();
     for (dll, exports) in [
         ("vcruntime140", "_CxxThrowException\n__CxxFrameHandler3\n__C_specific_handler\n"),
-        ("kernel32", "RaiseException\nExitProcess\n"),
+        (
+            "kernel32",
+            "RaiseException\nExitProcess\nAddVectoredExceptionHandler\nRemoveVectoredExceptionHandler\n\
+             VirtualAlloc\nVirtualProtect\n",
+        ),
         ("vcruntime140_1", "__CxxFrameHandler4\n"),
     ] {
         let def = dir.join(format!("{dll}.def"));
@@ -269,7 +274,7 @@ fn build_msvc(case: &Case, sources: &Path, dir: &Path, exe: &Path, run: &mut Com
     if cpp {
         compile.args(["-O1", "-fno-builtin", "-ffreestanding", "-fexceptions", "-fcxx-exceptions"]);
     } else if case.source.ends_with(".c") {
-        compile.args(["-O1", "-fno-builtin", "-ffreestanding", "-fms-extensions", "-fms-compatibility"]);
+        compile.args(["-O1", "-fno-builtin", "-ffreestanding", "-fms-extensions", "-fms-compatibility", "-fasync-exceptions"]);
     }
     compile.arg(sources.join(case.source)).arg("-o").arg(&object);
     tool(compile)?;
