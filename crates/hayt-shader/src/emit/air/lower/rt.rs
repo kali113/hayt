@@ -643,9 +643,9 @@ impl<'a> LowerCtx<'a> {
         let origin = self.mk_v3f32_rt(run_ab, ox, oy, oz);
         let dir = self.mk_v3f32_rt(run_ab, dx, dy, dz);
         // As `intersector<instancing, triangle_data>` compiles (arguments
-        // read off Apple's compiler). Non-opaque triangles are culled unless
-        // every one is forced opaque: a query that commits no candidate
-        // never hits one.
+        // read off Apple's compiler). Only a walk that forces every triangle
+        // opaque comes here (`lower::bvh`): `opacity_cull_mode::non_opaque`
+        // culls nothing without an intersection function table.
         let cull_triangle = if flags & 0x20 != 0 { 1 } else if flags & 0x10 != 0 { 2 } else { 0 };
         let cull_geometry = if flags & 0x100 != 0 { 1 } else if flags & 0x200 != 0 { 2 } else { 0 };
         let forced = i32::from(flags & 0x01 != 0);

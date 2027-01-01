@@ -338,15 +338,18 @@ impl Lower<'_> {
                 Cull::Front => CULL_FRONT,
             };
         // A walk taken whole reads nothing of a candidate: one call of the
-        // intersector answers it. Not with flags known only at run time,
-        // forced non-opaque, or where the instance's transform is read (the
+        // intersector answers it. Only one that takes every triangle as
+        // opaque: with no intersection function table the intersector takes
+        // non-opaque triangles as hits whatever `opacity_cull_mode` says
+        // (measured on Apple family 10), where a query only hands them out.
+        // Not with flags known only at run time, or where the instance's transform is read (the
         // intersector's result has none without another tag). A walk that
         // ends at its first hit goes too: over 9 runs of a synthetic scene
         // on Apple family 10 (M5 Pro, the only chip measured) its median
         // was 1.68 ms against the query's 1.77, faster in 7.
         let whole = crate::emit::queries::current().is_some_and(|p| p.intersect)
             && q.query.flags.is_none()
-            && !matches!(q.query.opaque, Opaque::ForceNon)
+            && matches!(q.query.opaque, Opaque::Force)
             && !q.query.fields.iter().chain(&q.query.behind).any(|f| matches!(f.1, crate::ir::sites::Field::InstanceTransform(_)));
         let flags = flags | if whole { crate::emit::queries::WHOLE_WALK } else { 0 };
         let flags = self.s.m.i32(flags);

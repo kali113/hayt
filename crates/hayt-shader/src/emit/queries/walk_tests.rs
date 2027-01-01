@@ -313,3 +313,31 @@ fn whole_walks_take_the_intersector() {
         assert_eq!((has(b"air.intersect."), has(b"intersection_query")), (whole, !whole));
     }
 }
+
+/// [`WALK`] with the opacity test of the console's walk: a node's bit and the
+/// instance's made one number and compared with 1, so a non-opaque triangle is
+/// passed over.
+fn opaque_only() -> Vec<u32> {
+    let mut words = WALK.to_vec();
+    let at = words.iter().position(|&w| w == 0x7D84_1A80).unwrap();
+    // v_and_or_b32 v39, v11, 1, 0; v_cmp_eq_u32 vcc, 1, v39
+    words.splice(at..at, [0xD771_0027, 0x0201_030B, 0x7D84_4E81]);
+    *words.iter_mut().find(|w| **w == 0xBF89_FFE2).unwrap() -= 3;
+    words
+}
+
+/// Metal's intersector passes no non-opaque triangle over: without an
+/// intersection function table `opacity_cull_mode::non_opaque` takes them as
+/// hits (measured on Apple family 10; `air_direct_dump_fixture` and
+/// `tools/tests/air-direct.sh`). A walk that leaves them out stays a query.
+#[test]
+fn a_walk_that_leaves_out_non_opaque_triangles_stays_a_query() {
+    let native = native(&opaque_only());
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let (_, queries) = take_all(&p).unwrap();
+    assert!(matches!(queries[..], [ref q] if q.opaque == crate::ir::sites::Opaque::Only), "not the walk meant");
+    let sh = translated(&opaque_only(), Options { ray_queries: true, ray_own_lanes: true, air_direct: true, ..Options::default() });
+    let air = emit::air::extract_hair_part(&sh.dxil).unwrap();
+    let has = |s: &[u8]| air.windows(s.len()).any(|w| w == s);
+    assert_eq!((has(b"air.intersect."), has(b"intersection_query")), (false, true));
+}
