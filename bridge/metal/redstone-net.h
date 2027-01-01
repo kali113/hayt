@@ -4,6 +4,7 @@
 // file reads it, checks it and puts the steps into a command buffer. Not a header for others: redstone-glue.h, the short test
 // (bridge/redstone/smoke.sh) and the test without a graphics chip (tools/tests/redstone-net.sh) include it, each as Objective-C++.
 #pragma once
+#include "env-switch.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -97,7 +98,6 @@ inline std::string text(const char *form, ...)
 }
 inline void say(char *why, size_t n, const std::string &what) { if (why && n) snprintf(why, n, "%s", what.c_str()); }
 inline std::string string_of(NSError *error) { return error.localizedDescription.UTF8String ?: "no reason given"; }
-inline bool turned_off(const char *name) { const char *e = getenv(name); return e && !strcmp(e, "0"); }
 
 // Reads JSON without trusting it. The first thing wrong is kept, and what is read after it is empty.
 struct Reader {
@@ -618,7 +618,7 @@ inline bool prepare(RSNet &net, const Folder &folder, id<MTLComputePipelineState
     s.minFilter = s.magFilter = MTLSamplerMinMagFilterNearest;
     net.samplers[0] = [device newSamplerStateWithDescriptor:s];
     // Colors are read between the pixels: closer to the real picture than the nearest one, and it costs nothing.
-    if (!turned_off("HAYT_REDSTONE_LINEAR")) s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
+    if (hayt_env_unless_off("HAYT_REDSTONE_LINEAR")) s.minFilter = s.magFilter = MTLSamplerMinMagFilterLinear;
     net.samplers[1] = [device newSamplerStateWithDescriptor:s];
     id<MTLBuffer> zero = [device newBufferWithLength:most options:MTLResourceStorageModePrivate];
     id<MTLBuffer> flags = [device newBufferWithLength:32 * sizeof(uint32_t) options:MTLResourceStorageModeShared];

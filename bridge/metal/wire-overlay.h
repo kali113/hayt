@@ -10,6 +10,7 @@
 // have it; where the pipeline is refused with it, it is made without. Its arguments are the fragment root
 // arguments (buffer 2). K_WIRE_RESOLVE then darkens the upscaled output by the coverage where the wire is
 // not behind the scene.
+#include "env-switch.h"
 
 #define WIRE_OVERLAY (1ull << 34)
 
@@ -273,8 +274,7 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
     // of the 4 depth pixels around that are in front of it, not in full by any one of them, which left gaps there.
     static int edge = -1;
     if (edge < 0) {
-        const char *e = getenv("HAYT_WIRE_OVERLAY_EDGE");
-        edge = e && e[0] && strcmp(e, "0");
+        edge = hayt_env_on("HAYT_WIRE_OVERLAY_EDGE");
     }
     wp.edge = edge ? 1.0f : 0.0f;
     return wp;

@@ -1,5 +1,6 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-resources.h); included in order by bridge.m.
 #pragma once
+#include "env-switch.h"
 #include "tex-census.h"
 #include "heap-pools.h"
 
@@ -447,7 +448,7 @@ static void ct_note(int i, u64 ns)
 static int call_log_on(void)
 {
     static int on = -1;
-    if (on < 0) on = commit_lines_on() && getenv("HAYT_METAL_COMMIT_LOG") != NULL;
+    if (on < 0) on = commit_lines_on() && hayt_env_on("HAYT_METAL_COMMIT_LOG");
     return on;
 }
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { int lg = call_log_on(); if (!ct_on() && !lg && !(i == 5 && pace_on())) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); \

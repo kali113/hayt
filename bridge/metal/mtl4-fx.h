@@ -4,6 +4,7 @@
 // Included by tools/macos/build-metal-bridge.sh between mtl4-cmd-state.h and
 // mtl4-cmd-submit.h. All macOS 26+ APIs are guarded by HAYT_HAVE_MTL4FX and
 // @available(macOS 26.0, *) so both x86_64 and arm64 compile cleanly at 15.0.
+#include "env-switch.h"
 
 #if HAYT_HAVE_MTL4 && __has_include(<MetalFX/MTL4FXTemporalScaler.h>) && __has_include(<MetalFX/MTL4FXFrameInterpolator.h>)
 #define HAYT_HAVE_MTL4FX 1
@@ -88,8 +89,7 @@ static int present_when_done(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_MTL4_PRESENT_WHEN_DONE");
-            on = e && strcmp(e, "1") == 0;
+            on = hayt_env_is_1("HAYT_MTL4_PRESENT_WHEN_DONE");
         }
         if (on) fprintf(stderr, "hayt_metal: presents wait for their frame before they go to the GPU (HAYT_MTL4_PRESENT_WHEN_DONE)\n");
     }
@@ -194,8 +194,7 @@ static int mtl4_fx_enabled(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_MTL4_FX");
-            on = (e && !strcmp(e, "0")) ? 0 : 1;
+            on = hayt_env_unless_off("HAYT_MTL4_FX");
         }
     }
     return on && mtl4_fx_is_ready;
@@ -251,8 +250,7 @@ static void mtl4_fx_init(void)
     } else
 #endif
     {
-        const char *e = getenv("HAYT_MTL4_FX");
-        if (e && !strcmp(e, "0")) return;
+        if (!hayt_env_unless_off("HAYT_MTL4_FX")) return;
     }
     if (@available(macOS 26.0, *)) {
         NSError *err = nil;
@@ -536,8 +534,7 @@ static int mtl4_fg_link_scaler_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METALFX_FG_LINK_SCALER");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_METALFX_FG_LINK_SCALER")) ? 1 : 0;
     }
     return v;
 }
@@ -546,8 +543,7 @@ static int mtl4_fg_internal_prev_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METALFX_FG_INTERNAL_PREV");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_METALFX_FG_INTERNAL_PREV")) ? 1 : 0;
     }
     return v;
 }
@@ -2806,8 +2802,7 @@ static BOOL present_mtl4_body_impl(
                 int mult_cfg = redstone_multiplier();
                 static int stats_on = -1;
                 if (stats_on < 0) {
-                    const char *e = getenv("HAYT_METAL_STATS");
-                    stats_on = e && strcmp(e, "0") != 0;
+                    stats_on = hayt_env_on("HAYT_METAL_STATS");
                 }
                 if (stats_on) {
                     u64 sk_drop = atomic_exchange_explicit(&rs_stat_slot_drop, 0, memory_order_relaxed);

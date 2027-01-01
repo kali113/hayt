@@ -7,6 +7,7 @@ trap 'rm -f "$work/check"; rmdir "$work"' EXIT
     cat <<'OBJC'
 #import <QuartzCore/QuartzCore.h>
 #include <assert.h>
+#include "env-switch.h"
 
 @interface TestLayer : NSObject
 @property(nonatomic, strong) id<CAMetalDrawable> first;
@@ -54,7 +55,7 @@ OBJC
 }
 OBJC
 } | /usr/bin/clang -arch arm64 -fobjc-arc -framework Foundation -framework QuartzCore \
-    -x objective-c - -o "$work/check"
+    -Ibridge/metal -x objective-c - -o "$work/check"
 unset HAYT_METALFX_FG_FALLBACK
 "$work/check" 0
 HAYT_METALFX_FG_FALLBACK=0 "$work/check" 0

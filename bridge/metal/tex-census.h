@@ -2,6 +2,7 @@
 // the groups holding the most bytes and the groups that grew most since the last line. `say_memory`'s "by kind" line
 // has the heaps' sums; this one says what is in them, so a pool that only grows can be traced to what it holds.
 // A texture is counted when the bridge makes it and uncounted when Metal frees it (a note object tied to it).
+#include "env-switch.h"
 #define TEX_CENSUS_MAX 4096
 struct tex_census_group { uint32_t w, h, depth, layers, levels, format, usage, pooled; long long count, bytes, made, last; };
 static struct tex_census_group tex_census[TEX_CENSUS_MAX];
@@ -27,8 +28,7 @@ static int tex_census_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METAL_MEMLOG");
-        v = e && e[0] && strcmp(e, "0") != 0;
+        v = hayt_env_on("HAYT_METAL_MEMLOG");
     }
     return v;
 }

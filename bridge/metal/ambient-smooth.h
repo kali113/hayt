@@ -1,4 +1,5 @@
 #pragma once
+#include "env-switch.h"
 
 // `HAYT_METAL_AMBIENT_SMOOTH=1` (off unless set; Metal 4 path): the shade of the estimated light is worked out in a pass of
 // its own and smoothed over 5x5 points of the same surface before it is used. The noise that turns its 12 samples is
@@ -12,8 +13,7 @@ static u64 ambient_small_w, ambient_small_h, ambient_small_fmt, ambient_small_us
 static void ambient_smooth_make(MTLCompileOptions *co)
 {
     NSError *e = nil;
-    const char *smooth = getenv("HAYT_METAL_AMBIENT_SMOOTH");
-    if (!smooth || strcmp(smooth, "1")) return;
+    if (!hayt_env_is_1("HAYT_METAL_AMBIENT_SMOOTH")) return;
     NSDictionary *before = co.preprocessorMacros;
     for (int c = 0; c < 2; c++) {
         NSMutableDictionary *macros = [before mutableCopy];

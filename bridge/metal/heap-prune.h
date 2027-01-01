@@ -1,6 +1,7 @@
 // The bridge's heap pools' memory policy: empty heaps given back, the budget and the governor's target, and
 // how many empty heaps each pool keeps. Included by tools/macos/build-metal-bridge.sh where these stood.
 // Bytes of empty heaps given back since the start (the governor's line, entry 20).
+#include "env-switch.h"
 static _Atomic u64 pruned_bytes;
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
 {
@@ -58,7 +59,7 @@ static void keep_heaps(NSUInteger out[3])
 static void prune_empty_tex_heaps(void)
 {
     static _Atomic u64 last_say;
-    if (tex_census_on()) {
+    if (hayt_env_on("HAYT_METAL_MEMLOG")) {
         u64 n = now_ns(), l = atomic_load(&last_say);
         if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); tex_census_say(); }
     }

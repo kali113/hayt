@@ -10,6 +10,7 @@
 // 64-bit word, released by the release entry. Both halves share one address
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
+#include "env-switch.h"
 #import <AppKit/AppKit.h>
 #include "dualsense.h"
 #import <Metal/Metal.h>
@@ -202,7 +203,7 @@ static double tl_now(void)
 static int tl_on(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("HAYT_METAL_TIMELINE") != NULL;
+    if (on < 0) on = hayt_env_on("HAYT_METAL_TIMELINE");
     return on;
 }
 static void tl_dump(void)
@@ -335,7 +336,7 @@ static int ct_on(void)
 {
     static dispatch_once_t once;
     static int on;
-    dispatch_once(&once, ^{ on = getenv("HAYT_METAL_CPU_TIMES") != NULL; });
+    dispatch_once(&once, ^{ on = hayt_env_on("HAYT_METAL_CPU_TIMES"); });
     return on;
 }
 
@@ -434,7 +435,7 @@ static void al_sleep(double seconds)
 static int res_queue_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("HAYT_METAL_RESIDENCY_QUEUE"); on = e && strcmp(e, "1") == 0; }
+    if (on < 0) { on = hayt_env_is_1("HAYT_METAL_RESIDENCY_QUEUE"); }
     return on;
 }
 // HAYT_METAL_HITCH_MS set: what the commit that follows a drain takes in (allocations added, their bytes,
@@ -476,8 +477,7 @@ static int detach_on(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_METAL_RESIDENCY_DETACH");
-            on = e && strcmp(e, "0") != 0;
+            on = hayt_env_on("HAYT_METAL_RESIDENCY_DETACH");
         }
     }
     return on;
@@ -519,7 +519,7 @@ static void commit_took(u64 began, const char *where)
     u64 ns = now_ns() - began;
     // HAYT_METAL_COMMIT_LOG=1: every commit, in a short form (ms, added, their KiB, removed, in the set, s or b).
     static int all = -1;
-    if (all < 0) all = getenv("HAYT_METAL_COMMIT_LOG") != NULL;
+    if (all < 0) all = hayt_env_on("HAYT_METAL_COMMIT_LOG");
     if (all)
         fprintf(stderr, "hayt_metal: rc %.2f %lu %llu %lu %lu %c %d %.1f %.1f %d %.2f\n", ns / 1e6, drained_adds, drained_bytes >> 10, drained_removes,
                 (unsigned long)residency.allocationCount, where[0], began_inflight, began_since_commit / 1e6, began_since_done / 1e6,
@@ -541,7 +541,7 @@ static int native_lod_bias_on(void)
     if (v < 0) {
         if (@available(macOS 26.0, *)) {
             const char *e = getenv("HAYT_METAL_NATIVE_LOD_BIAS");
-            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1009 ? 1 : 0);
+            v = (e && e[0]) ? hayt_env_on("HAYT_METAL_NATIVE_LOD_BIAS") : (gpu_family >= 1009 ? 1 : 0);
         } else {
             v = 0;
         }

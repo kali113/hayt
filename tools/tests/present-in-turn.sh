@@ -10,6 +10,7 @@ trap 'rm -rf "$TMP"' EXIT
     cat <<'OBJC'
 #import <Metal/Metal.h>
 #include <assert.h>
+#include "env-switch.h"
 #include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,7 +54,7 @@ int main(void)
 }
 OBJC
 } > "$TMP/test.m"
-/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Werror -x objective-c "$TMP/test.m" \
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Werror -I"$(dirname "$0")/../../bridge/metal" -x objective-c "$TMP/test.m" \
     -framework Foundation -framework Metal -o "$TMP/test"
 "$TMP/test"
 HAYT_MTL4_PRESENT_WHEN_DONE=1 "$TMP/test"

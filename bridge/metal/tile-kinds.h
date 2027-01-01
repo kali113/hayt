@@ -4,6 +4,7 @@
 // HAYT_METAL_TILE_KINDS=1: apply the table below (Metal 4 queue).
 // HAYT_METAL_TILE_SURVEY=1: time every render pass across all three tile sizes
 // (requires HAYT_METAL_GPU_TIMES=1) and log periodic summaries every 30 s.
+#include "env-switch.h"
 
 // Columns: width, height, color targets, depth, floor(bit_len(draws)/2),
 // instance bucket (0: <4, 1: <1024, 2: >=1024), tile code (1: 16x16, 2: 32x16).
@@ -48,7 +49,7 @@ static int tile_survey(void)
 {
     static int on;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ const char *e = getenv("HAYT_METAL_TILE_SURVEY"); on = e && !strcmp(e, "1"); });
+    dispatch_once(&once, ^{ on = hayt_env_is_1("HAYT_METAL_TILE_SURVEY"); });
     return on;
 }
 
@@ -77,8 +78,7 @@ static int tile_kinds_on(void)
     static int on;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *e = getenv("HAYT_METAL_TILE_KINDS");
-        on = e && !strcmp(e, "1");
+        on = hayt_env_is_1("HAYT_METAL_TILE_KINDS");
         if (on) fprintf(stderr, "hayt_metal: HAYT_METAL_TILE_KINDS=1: tile sizes for %zu render pass classes\n",
                         sizeof(tile_kinds) / sizeof(*tile_kinds));
     });

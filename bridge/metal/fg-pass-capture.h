@@ -6,6 +6,7 @@
 // Shared by both the Metal 3 (`build-metal-bridge.sh`) and Metal 4 (`mtl4-cmd-submit.h` /
 // `mtl4-fx.h`) paths. Distinct from `HAYT_METALFX_FG_FALLBACK`, which controls
 // drawable-shortage fallback in `present()`.
+#include "env-switch.h"
 
 static char fg_color_writes_key, fg_depth_compare_key;
 
@@ -35,8 +36,7 @@ static int fg_pass_capture_enabled(void)
     static dispatch_once_t once;
     static int enabled = 0;
     dispatch_once(&once, ^{
-        const char *e = getenv("HAYT_METALFX_FG_PASS_CAPTURE");
-        enabled = (e && !strcmp(e, "1")) ? 1 : 0;
+        enabled = (hayt_env_is_1("HAYT_METALFX_FG_PASS_CAPTURE")) ? 1 : 0;
     });
     return enabled;
 }
@@ -60,8 +60,7 @@ static int fg_pass_preserve_motion(void)
     static dispatch_once_t once;
     static int preserve = 0;
     dispatch_once(&once, ^{
-        const char *pm = getenv("HAYT_METALFX_FG_PRESERVE");
-        preserve = (pm && !strcmp(pm, "1")) ? 1 : 0;
+        preserve = (hayt_env_is_1("HAYT_METALFX_FG_PRESERVE")) ? 1 : 0;
     });
     return preserve;
 }

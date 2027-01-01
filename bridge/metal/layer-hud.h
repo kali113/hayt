@@ -2,6 +2,7 @@
 // (make_present_pipeline), moved out of tools/macos/build-metal-bridge.sh to keep that file under the repository's
 // 512 KiB limit.
 // Included once, at the same place, inside the bridge source.
+#include "env-switch.h"
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
@@ -35,15 +36,13 @@ static NTSTATUS make_layer(void *p)
                 hayt_on_main_thread(^{
                     layer.device = device;
                     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-                    const char *cs = getenv("HAYT_METAL_COLORSPACE");
-                    if (!(cs && strcmp(cs, "0") == 0)) {
+                    if (hayt_env_unless_off("HAYT_METAL_COLORSPACE")) {
                         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
                         layer.colorspace = srgb;
                         CGColorSpaceRelease(srgb);
                     }
                     if (hdr) hdr_tag_layer(layer);
-                    const char *ds = getenv("HAYT_METAL_DISPLAY_SYNC");
-                    if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                    if (!hayt_env_unless_off("HAYT_METAL_DISPLAY_SYNC")) layer.displaySyncEnabled = NO;
                     install_mouse_monitor_main();
                     install_hud_key_monitor_main();
                     NSWindow *mw = disp_window_for_layer_main();
@@ -86,8 +85,7 @@ static NTSTATUS make_layer(void *p)
                 // The title writes sRGB-encoded colour. A layer with no colour space (the default, and Wine's
                 // view sets none) is not colour matched, so a wide-gamut (Display P3) screen shows it
                 // over-saturated. `HAYT_METAL_COLORSPACE=0` leaves the layer unmatched, as before.
-                const char *cs = getenv("HAYT_METAL_COLORSPACE");
-                if (!(cs && strcmp(cs, "0") == 0)) {
+                if (hayt_env_unless_off("HAYT_METAL_COLORSPACE")) {
                     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
                     layer.colorspace = srgb;
                     CGColorSpaceRelease(srgb);
@@ -96,8 +94,7 @@ static NTSTATUS make_layer(void *p)
                 if (hdr) hdr_tag_layer(layer);
                 // `HAYT_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
-                const char *ds = getenv("HAYT_METAL_DISPLAY_SYNC");
-                if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                if (!hayt_env_unless_off("HAYT_METAL_DISPLAY_SYNC")) layer.displaySyncEnabled = NO;
                 NSView *metal = (__bridge NSView *)metal_view;
                 if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
 #if defined(__aarch64__)
@@ -301,8 +298,7 @@ static NSString *const PRESENT_SOURCE = @
 // What the environment asks for; F9 or the F10 settings menu changes `fps_overlay_on` while the title runs.
 static int fps_overlay_env(void)
 {
-    const char *e = getenv("HAYT_METAL_FPS_OVERLAY");
-    return (!e || strcmp(e, "0") != 0) ? 1 : 0;
+    return hayt_env_unless_off("HAYT_METAL_FPS_OVERLAY");
 }
 static _Atomic int fps_overlay_on = -1;
 static int fps_overlay_enabled(void)
@@ -1102,8 +1098,7 @@ static void hud_fill_upscaler(struct hud_state *st, u64 now, int present_scaled)
 static const char *hud_runtime_label(void)
 {
     if (g_mast_host) return "MAST";
-    const char *mast = getenv("HAYT_MAST");
-    if (mast && strcmp(mast, "1") == 0) return "MAST";
+    if (hayt_env_is_1("HAYT_MAST")) return "MAST";
     const char *tr = getenv("HAYT_ARM64_TRANSLATOR");
     if (tr && *tr) {
         if (strcasecmp(tr, "fex") == 0 || strcasecmp(tr, "arm64-fex") == 0) return "FEX";
@@ -1410,17 +1405,15 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     }
     // Reject inconsistent intermediate colors in the existing presentation
     // pass, before drawing the HUD. Only the guard reads both rendered frames.
-    const char *guard = getenv("HAYT_METALFX_FG_GUARD");
     // Their thresholds are for SDR colours; frames made by interpolation are shown unguarded with HDR10 output.
-    if (guard && !strcmp(guard, "1") && hdr)
+    if (hayt_env_is_1("HAYT_METALFX_FG_GUARD") && hdr)
         fprintf(stderr, "hayt_metal: HAYT_HDR: FG colour and motion edge guards are off with HDR10 output\n");
-    else if (guard && !strcmp(guard, "1")) {
+    else if (hayt_env_is_1("HAYT_METALFX_FG_GUARD")) {
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
         fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
         fg_guard_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-        const char *edge = getenv("HAYT_METALFX_FG_EDGE");
-        if (edge && !strcmp(edge, "1")) {
+        if (hayt_env_is_1("HAYT_METALFX_FG_EDGE")) {
             d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
             fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
             d.fragmentFunction = [library newFunctionWithName:@"fg_edge_split_fragment"];

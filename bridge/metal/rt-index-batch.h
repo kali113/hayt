@@ -3,6 +3,7 @@
 // 32-bit, or packed format-53) commands writing disjoint ranges of the same
 // destination buffer into one compute dispatch, keeping one threadgroup per
 // geometry and supporting 64-bit source offsets inside canonical buffers.
+#include "env-switch.h"
 #ifndef HAYT_RT_INDEX_BATCH_H
 #define HAYT_RT_INDEX_BATCH_H
 #include <stdint.h>
@@ -188,7 +189,7 @@ static int rt_index_enabled(void)
     dispatch_once(&once, ^{
         const char *v = getenv("HAYT_METAL_RT_INDEX_BATCH");
         enabled = rt_index_batch_requested(v) && device.hasUnifiedMemory && device.supportsRaytracing &&
-            !getenv("HAYT_METAL_CAPTURE") && !getenv("MTL_CAPTURE_ENABLED");
+            !hayt_env_on("HAYT_METAL_CAPTURE") && !getenv("MTL_CAPTURE_ENABLED");
     });
     return enabled;
 }

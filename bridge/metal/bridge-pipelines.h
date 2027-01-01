@@ -1,5 +1,6 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-pipelines.h); included in order by bridge.m.
 #pragma once
+#include "env-switch.h"
 #include "shadow-blur.h"
 #include "direct-textures.h"
 #include "release-kind.h"
@@ -513,14 +514,14 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("HAYT_METAL_CONCURRENT_PIPES");
-        const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
-                             a->threads_z == 1 ? getenv("HAYT_SHADOW_26") : NULL;
-        BOOL blur = shadow && !strcmp(shadow, "1");
-        if (blur || conc_list || getenv("HAYT_METAL_GPU_TIMES")) {
+        BOOL shadow_26 = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
+                             a->threads_z == 1;
+        BOOL blur = shadow_26 && hayt_env_is_1("HAYT_SHADOW_26");
+        if (blur || conc_list || hayt_env_on("HAYT_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             if (blur) shadowPrepare(device, a->handle, h);
-            if (getenv("HAYT_METAL_GPU_TIMES"))
+            if (hayt_env_on("HAYT_METAL_GPU_TIMES"))
                 fprintf(stderr, "hayt_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
@@ -1925,17 +1926,12 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         // from the title's images stays in the running mean and lights nothing.
         MTLCompileOptions *co = [MTLCompileOptions new];
         co.mathMode = MTLMathModeSafe;
-        const char *recip = getenv("HAYT_METAL_AMBIENT_RECIP");
-        const char *shade = getenv("HAYT_METAL_AMBIENT_SHADE");
-        BOOL useRecip = recip && !strcmp(recip, "1");
-        BOOL useShade = shade && !strcmp(shade, "1");
-        const char *unroll = getenv("HAYT_METAL_AMBIENT_UNROLL");
-        BOOL useUnroll = unroll && !strcmp(unroll, "1");
-        const char *ao = getenv("HAYT_METAL_AMBIENT_UNROLL_AO");
-        ambient_unroll_ao = ao && !strcmp(ao, "1");
+        BOOL useRecip = hayt_env_is_1("HAYT_METAL_AMBIENT_RECIP");
+        BOOL useShade = hayt_env_is_1("HAYT_METAL_AMBIENT_SHADE");
+        BOOL useUnroll = hayt_env_is_1("HAYT_METAL_AMBIENT_UNROLL");
+        ambient_unroll_ao = hayt_env_is_1("HAYT_METAL_AMBIENT_UNROLL_AO");
         // On unless 0: blocks of cells far from a point count whole in the gather (far_block in ambient-source.h).
-        const char *blocks = getenv("HAYT_METAL_AMBIENT_FAR");
-        BOOL useFar = !blocks || strcmp(blocks, "0");
+        BOOL useFar = hayt_env_unless_off("HAYT_METAL_AMBIENT_FAR");
         co.preprocessorMacros = @{@"AMBIENT_FAR": @(useFar ? 1 : 0),
                                   @"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
@@ -1958,18 +1954,16 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             if (!made[i]) fprintf(stderr, "hayt_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
         ambient_smooth_make(co);
-        const char *large = getenv("HAYT_METAL_AMBIENT_LARGE_GROUPS");
-        if (large && !strcmp(large, "1") && made[4]) {
+        if (hayt_env_is_1("HAYT_METAL_AMBIENT_LARGE_GROUPS") && made[4]) {
             ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
             fprintf(stderr, "hayt_metal: ambient shading groups %s (pipeline limit %lu)\n",
                     ambient_large_groups ? "32x32" : "8x8", (unsigned long)made[4].maxTotalThreadsPerThreadgroup);
         }
-        const char *reuse = getenv("HAYT_METAL_AMBIENT_DEPTH_CACHE");
-        if (reuse && !strcmp(reuse, "1") && made[3] && made[4]) {
+        if (hayt_env_is_1("HAYT_METAL_AMBIENT_DEPTH_CACHE") && made[3] && made[4]) {
             NSMutableDictionary *macros = [co.preprocessorMacros mutableCopy];
             macros[@"AMBIENT_DEPTH_CACHE"] = @1;
             const char *occlusion = getenv("HAYT_METAL_AMBIENT_OCCLUSION_UNROLL");
-            BOOL unrollOcclusion = occlusion ? !strcmp(occlusion, "1") : [device.name isEqualToString:@"Apple M2 Pro"];
+            BOOL unrollOcclusion = occlusion ? hayt_env_is_1("HAYT_METAL_AMBIENT_OCCLUSION_UNROLL") : [device.name isEqualToString:@"Apple M2 Pro"];
             macros[@"AMBIENT_OCCLUSION_UNROLL"] = @(useShade && unrollOcclusion && !ambient_unroll_ao);
             co.preprocessorMacros = macros;
             id<MTLLibrary> cached = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
@@ -1982,8 +1976,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
                 cached_hold = hold ? [device newComputePipelineStateWithFunction:hold error:&e] : nil;
                 cached_hold_f = hold_f ? [device newComputePipelineStateWithFunction:hold_f error:&e] : nil;
-                const char *wide = getenv("HAYT_METAL_AMBIENT_CACHED_GROUPS");
-                if (cached_raise && wide && !strcmp(wide, "1")) {
+                if (cached_raise && hayt_env_is_1("HAYT_METAL_AMBIENT_CACHED_GROUPS")) {
                     MTLSize limit = device.maxThreadsPerThreadgroup;
                     BOOL supported = limit.width >= 16 && limit.height >= 48 && cached_raise.maxTotalThreadsPerThreadgroup >= 768;
                     cached_raise_threads = supported ? MTLSizeMake(16, 48, 1) : MTLSizeMake(8, 8, 1);
@@ -2012,9 +2005,8 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
         // counts to at most 1 left at no groups at all: the sand next to the camera drew black. (0, y, z) stays empty.
         MTLCompileOptions *co = nil;
         const char *n00 = getenv("HAYT_METAL_MESH_N00");
-        const char *fast = getenv("HAYT_METAL_SINGLE_CLAMP");
         NSMutableDictionary *macros = [NSMutableDictionary dictionary];
-        if (fast && !strcmp(fast, "1")) macros[@"FAST_SINGLE_RECORD"] = @1;
+        if (hayt_env_is_1("HAYT_METAL_SINGLE_CLAMP")) macros[@"FAST_SINGLE_RECORD"] = @1;
         if (n00 && atoi(n00)) {
             macros[@"MESH_N00"] = @1;
             fprintf(stderr, "hayt_metal: mesh records (n, 0, 0) run as (n, 1, 1) (HAYT_METAL_MESH_N00)\n");
@@ -2111,7 +2103,7 @@ static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageF
 static int error_encoders(void)
 {
     static int on = -1;
-    if (on < 0) { const char *v = getenv("HAYT_METAL_ERROR_ENCODERS"); on = v && v[0] && strcmp(v, "0") != 0; }
+    if (on < 0) { on = hayt_env_on("HAYT_METAL_ERROR_ENCODERS"); }
     return on;
 }
 static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSString *, NSString *> *notes)
@@ -2322,8 +2314,7 @@ static int rt_overlap_on(void)
     static int enabled;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *v = getenv("HAYT_METAL_RT_OVERLAP");
-        enabled = !v || strcmp(v, "0") != 0;
+        enabled = hayt_env_unless_off("HAYT_METAL_RT_OVERLAP");
     });
     return enabled;
 }
@@ -2774,8 +2765,7 @@ static int bindings_enabled(void)
     static dispatch_once_t once;
     static int enabled;
     dispatch_once(&once, ^{
-        const char *setting = getenv("HAYT_BIND_REUSE");
-        enabled = setting && !strcmp(setting, "1");
+        enabled = hayt_env_is_1("HAYT_BIND_REUSE");
     });
     return enabled;
 }

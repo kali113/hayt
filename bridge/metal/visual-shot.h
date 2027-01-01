@@ -2,6 +2,7 @@
 // Compiled into target/metal-*-visual via build-visual-bridge.py.
 // Completely inactive (zero overhead) unless both HAYT_VISUAL_SHOT_DIR and
 // HAYT_VISUAL_SHOT_TRIGGER are set to absolute paths.
+#include "env-switch.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -190,8 +191,7 @@ static int visual_shot_fg_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_VISUAL_SHOT_FG");
-        on = (e && !strcmp(e, "1")) ? 1 : 0;
+        on = (hayt_env_is_1("HAYT_VISUAL_SHOT_FG")) ? 1 : 0;
     }
     return on;
 }

@@ -4,6 +4,7 @@
 // Included by bridge/metal/mtl4-cmd-state.h inside `#if HAYT_HAVE_MTL4`.
 // All macOS 26+ APIs are guarded by API_AVAILABLE(macos(26.0)) so macOS 15.0
 // dual-arch builds compile cleanly with -Werror=unguarded-availability-new.
+#include "env-switch.h"
 
 #include <pthread.h>
 
@@ -123,8 +124,7 @@ static int mtl4_queue_recovery_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_MTL4_QUEUE_RECOVERY");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
+        on = hayt_env_unless_off("HAYT_MTL4_QUEUE_RECOVERY");
     }
     return on;
 }

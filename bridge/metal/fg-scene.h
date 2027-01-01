@@ -6,6 +6,7 @@
 // HAYT_METALFX_FG_SCENE=0 goes without it: the HUD's place is learnt then (wmHudSeen). The passes are known by their
 // order, formats and sizes in each frame; without them it is the same.
 #pragma once
+#include "env-switch.h"
 #include "fg-scene-state.h"
 
 static NSString *const FG_SCENE_SOURCE =
@@ -30,8 +31,7 @@ static BOOL fg_scene_on(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_METALFX_FG_SCENE");
-            on = !e || strcmp(e, "0") != 0;
+            on = hayt_env_unless_off("HAYT_METALFX_FG_SCENE");
         }
     }
     BOOL want_scene = mfx_redstone_enabled

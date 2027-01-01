@@ -1,6 +1,7 @@
 // Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // One DualSense, read through GameController on the main queue. No Apple objects
 // on Wine threads. A slow device write cannot hold up a game input read.
+#include "env-switch.h"
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
 #import <CoreHaptics/CoreHaptics.h>
@@ -1107,23 +1108,18 @@ uint32_t wm_dualsense_call(void *args)
     }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *log = getenv("HAYT_DUALSENSE_TRACE");
-        trace = log && !strcmp(log, "1");
+        trace = hayt_env_is_1("HAYT_DUALSENSE_TRACE");
         brake_retry = brake_retry_enabled(getenv("HAYT_DUALSENSE_EARLY_BRAKE"),
                                           getenv("HAYT_DUALSENSE_BRAKE_RETRY"));
         if (trace && brake_retry) fprintf(stderr, "hayt_metal: DualSense L2 brake retry enabled\n");
-        const char *pulses = getenv("HAYT_DUALSENSE_PULSES");
-        wanted.pulses = keep_pulses = pulses && !strcmp(pulses, "1");
-        wanted.light = getenv("HAYT_DUALSENSE_LIGHT") ? 2 : 0;
+        wanted.pulses = keep_pulses = hayt_env_is_1("HAYT_DUALSENSE_PULSES");
+        wanted.light = hayt_env_on("HAYT_DUALSENSE_LIGHT") ? 2 : 0;
         tuning_changed = true;
-        const char *routing = getenv("HAYT_DUALSENSE_SPLIT");
-        wanted.split = prefer_split = routing && !strcmp(routing, "1");
-        const char *env = getenv("HAYT_DUALSENSE_SWIPES");
-        wanted.touchpad = env && !strcmp(env, "1") ? 2 : 0;
+        wanted.split = prefer_split = hayt_env_is_1("HAYT_DUALSENSE_SPLIT");
+        wanted.touchpad = hayt_env_is_1("HAYT_DUALSENSE_SWIPES") ? 2 : 0;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (stopped) return;
-            const char *volume = getenv("HAYT_DUALSENSE_USB_VOLUME");
-            usb_adjust_volume = volume && !strcmp(volume, "1");
+            usb_adjust_volume = hayt_env_is_1("HAYT_DUALSENSE_USB_VOLUME");
             stream.detail = usb_detail(getenv("HAYT_DUALSENSE_USB_DETAIL"));
             NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
             sleep_token = [center addObserverForName:NSWorkspaceWillSleepNotification object:nil

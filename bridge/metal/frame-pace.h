@@ -1,3 +1,4 @@
+#include "env-switch.h"
 typedef struct {
     _Atomic u64 count, total, longest;
 } PaceCosts;
@@ -10,8 +11,7 @@ static int pace_on(void)
     static dispatch_once_t once;
     static int enabled;
     dispatch_once(&once, ^{
-        const char *value = getenv("HAYT_PACE_32");
-        enabled = value && !strcmp(value,"1");
+        enabled = hayt_env_is_1("HAYT_PACE_32");
     });
     return enabled;
 }

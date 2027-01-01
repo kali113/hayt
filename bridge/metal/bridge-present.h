@@ -1,5 +1,6 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-present.h); included in order by bridge.m.
 #pragma once
+#include "env-switch.h"
 static NTSTATUS panel(void *p)
 {
     struct panel_args *a = p;
@@ -359,8 +360,7 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 // Set 0 to restore the original stretch-to-fill presentation.
 static BOOL picture_fit_enabled(void)
 {
-    const char *value = getenv("HAYT_METAL_ASPECT_16_9");
-    return !value || strcmp(value, "0") != 0;
+    return hayt_env_unless_off("HAYT_METAL_ASPECT_16_9");
 }
 
 // Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
@@ -645,8 +645,7 @@ static void discord_rpc_stop(void)
 
 static void discord_rpc_start(void)
 {
-    const char *v = getenv("HAYT_DISCORD_RPC");
-    if (!v || strcmp(v, "1") != 0) return;
+    if (!hayt_env_is_1("HAYT_DISCORD_RPC")) return;
     if (atomic_exchange(&discord_rpc_running, 1)) return;
     atomic_store(&discord_rpc_stop_flag, 0);
     if (pthread_create(&discord_rpc_tid, NULL, discord_rpc_loop, NULL) != 0) {
@@ -664,8 +663,7 @@ static BOOL fg_drawable_fallback(void)
     static dispatch_once_t once;
     static BOOL enabled;
     dispatch_once(&once, ^{
-        const char *value = getenv("HAYT_METALFX_FG_FALLBACK");
-        enabled = value && !strcmp(value, "1");
+        enabled = hayt_env_is_1("HAYT_METALFX_FG_FALLBACK");
     });
     return enabled;
 }
@@ -751,8 +749,7 @@ static NTSTATUS present(void *p)
             static int slow_stats_on;
             static _Atomic u64 slow_draw_logs;
             dispatch_once(&slow_stats_once, ^{
-                const char *s = getenv("HAYT_METAL_STATS");
-                slow_stats_on = s && strcmp(s, "0") != 0;
+                slow_stats_on = hayt_env_on("HAYT_METAL_STATS");
             });
             if (slow_stats_on && atomic_fetch_add(&slow_draw_logs, 1) < 8) {
                 __block unsigned long occ = 0;
@@ -1763,7 +1760,7 @@ static NTSTATUS wrap(void *p)
         // whose views read nothing from then on. Lift again and retry, up to WRAP_RETRIES times, while a lift changes
         // something.
         static int retry_on = -1;
-        if (retry_on < 0) { const char *e = getenv("HAYT_METAL_WRAP_RETRY"); retry_on = e && atoi(e); }
+        if (retry_on < 0) { retry_on = hayt_env_on("HAYT_METAL_WRAP_RETRY"); }
         for (int k = 1; retry_on && !b && k <= WRAP_RETRIES; k++) {
             int lifted = lift_readonly(a->va, a->len);
             b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
