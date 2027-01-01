@@ -51,6 +51,17 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- crates/hayt-recomp, crates/hayt-rt, crates/hayt-platform and
+  crates/hayt-native-loader: the ahead-of-time x86-64 to ARM64 translator, its
+  run time, the macOS platform layer and the native image loader began as the
+  crates of the same kind in BareMetalVI by the BareMetalVI authors
+  (https://github.com/BareMetalVI/BareMetalVI, GPL-3.0-or-later), renamed and
+  changed for Hayt; several files of the translator are still the same.
+- crates/hayt-recomp/src/rt_host.c, lift/bits.rs and the run-time translator
+  (the title's MXCSR per thread): the design and the mapping of rounding,
+  flush-to-zero and denormals-are-zero to FPCR after native-victory-macos by
+  shitisix (https://github.com/shitisix/native-victory-macos,
+  GPL-3.0-or-later), written for Hayt.
 
 Included third-party material
 -----------------------------
