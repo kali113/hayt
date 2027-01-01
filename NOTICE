@@ -670,6 +670,11 @@ GPL-3.0-or-later), changed for Hayt:
 - crates/hayt-shader/src/resource.rs (commit cafd6c9): a global address's
   offset follows a VGPR write only where every lane of the access ran it.
 
+The bound a conservative depth output declares to the GPU
+(crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by
+QilinFalcon (https://github.com/QilinFalcon/osx-box, GPL-3.0-or-later), used
+with the author's permission.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,
