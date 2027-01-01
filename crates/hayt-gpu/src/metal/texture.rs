@@ -948,7 +948,7 @@ pub(crate) fn evict_unused(frame: u64, part: Option<u64>) {
         let [tidy, look, go] = SWEEP_US.each_ref().map(|us| us.swap(0, Ordering::Relaxed) as f64 / 1000.0);
         tracing::info!(frame, spread = part.is_some(), tidy_ms = tidy, look_ms = look, let_go_ms = go, unused = cands.len(), "texture sweep: the longest of each step in one frame");
     }
-    if std::env::var_os("HAYT_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
+    if std::env::var_os("HAYT_METAL_MEMLOG").is_some_and(|v| !v.is_empty() && v != "0") && frame.is_multiple_of(60) {
         tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
         if view_levels() {
             tracing::info!(

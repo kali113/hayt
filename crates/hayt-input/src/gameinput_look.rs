@@ -280,6 +280,12 @@ impl Turn {
             *self = Turn { map, ..Turn::default() };
         }
         let (gain, moves) = if map { (MAP_GAIN, MAP) } else { (gain(sens, at), if at.armed() { AIM } else { CAMERA }) };
+        // No speed at all (`sensitivity = 0`): the stick rests, and nothing waits for a speed that could pay it out.
+        // Dividing by it below would leave 0/0 behind.
+        if gain.iter().any(|g| *g == 0.0) {
+            *self = Turn { map, ..Turn::default() };
+            return (0.0, 0.0);
+        }
         self.turn(now, motion, frame, gain, &moves)
     }
 
@@ -612,6 +618,25 @@ mod tests {
         let stops = title.now;
         title.goes([0.0; 2], 2.0);
         assert!(title.out - stops <= 310_000 && title.turned[0] > 9.0, "{}, {}", title.out - stops, title.turned[0]);
+    }
+
+    /// `sensitivity = 0` in `controls.ini` asks for no camera at all, not for 0/0: the stick rests, and once the speed
+    /// is back the camera turns again while the hand is still moving.
+    #[test]
+    fn no_speed_at_all_leaves_nothing_behind() {
+        for sens in [0.0, -0.0] {
+            for drives in [Drives::Camera, Drives::Map] {
+                let at = At { drives, speed: sens, ..At::default() };
+                let mut turn = Turn::default();
+                for n in 1..50 {
+                    assert_eq!(turn.step(n * 8_000, [5.0, 3.0], 33_000, 1.0, At { drives: Drives::Camera, ..at }), (0.0, 0.0));
+                }
+                assert!(turn.open.iter().chain(&turn.has).chain(&turn.seen.1).all(|v| v.is_finite()), "{:?}", (turn.open, turn.has, turn.seen));
+                let back = At { speed: 1.0, drives: Drives::Camera, ..at };
+                let moved = (50..60).map(|n| turn.step(n * 8_000, [5.0, 3.0], 33_000, 1.0, back)).last().unwrap();
+                assert!(moved.0 > 0.0, "{sens}: {moved:?}");
+            }
+        }
     }
 
     /// How near the camera is, from what the title tells its upscaler.

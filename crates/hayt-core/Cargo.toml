@@ -20,6 +20,7 @@ tracing-subscriber.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
+hayt-metal-proto = { path = "../hayt-metal-proto" }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]

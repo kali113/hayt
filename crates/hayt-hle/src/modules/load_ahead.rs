@@ -276,8 +276,14 @@ impl Plan {
             if !self.room(unit.len(), cap, &free) {
                 return;
             }
-            if self.claim(unit) && read(unit.file, unit.at, unit.end) {
+            if !self.claim(unit) {
+                continue;
+            }
+            if read(unit.file, unit.at, unit.end) {
                 self.pulled.fetch_add(unit.len(), Ordering::Relaxed);
+            } else if unit.state.compare_exchange(PULLED, USED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                // Nothing came into the cache; unless the title has asked meanwhile, the room is free again.
+                self.ahead.fetch_sub(unit.len(), Ordering::AcqRel);
             }
         }
     }
@@ -455,6 +461,33 @@ mod tests {
 
     fn piece(file: u32, at: u64, len: u32) -> Piece {
         Piece { file, len, at }
+    }
+
+    /// An old list, or a short or failing drive: a read that fails brought nothing into the file cache and takes no
+    /// room, or the readers would wait at the cap for reads the title will never ask for.
+    #[test]
+    fn a_failed_read_takes_no_room() {
+        let pieces: Vec<Piece> = (0..8).map(|n| Piece { file: 0, len: 10, at: n * (LARGEST + GAP) }).collect();
+        let plan = std::sync::Arc::new(Plan::new(&pieces));
+        assert_eq!(plan.units.len(), 8);
+        let (done, finished) = std::sync::mpsc::channel();
+        let reader = std::sync::Arc::clone(&plan);
+        std::thread::spawn(move || {
+            let mut tried = 0;
+            reader.pull(20, || None, |_, at, _| {
+                tried += 1;
+                at >= 6 * (LARGEST + GAP)
+            });
+            let _ = done.send(tried);
+        });
+        let tried = finished.recv_timeout(std::time::Duration::from_secs(10));
+        plan.over.store(true, Ordering::Release);
+        assert_eq!(tried.expect("the reader waits for room it will never get"), 8);
+        assert_eq!(plan.ahead.load(Ordering::Acquire), 20);
+        assert_eq!(plan.pulled.load(Ordering::Relaxed), 20);
+        // The title asking for a failed place afterwards frees nothing twice.
+        plan.asked(0, 0);
+        assert_eq!((plan.ahead.load(Ordering::Acquire), plan.useful.load(Ordering::Relaxed)), (20, 0));
     }
 
     #[test]

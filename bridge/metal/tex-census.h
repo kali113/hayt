@@ -1,4 +1,4 @@
-// The private textures alive now, by shape (HAYT_METAL_MEMLOG, which the launch scripts set): a line a minute with
+// The private textures alive now, by shape (HAYT_METAL_MEMLOG=1): a line a minute with
 // the groups holding the most bytes and the groups that grew most since the last line. `say_memory`'s "by kind" line
 // has the heaps' sums; this one says what is in them, so a pool that only grows can be traced to what it holds.
 // A texture is counted when the bridge makes it and uncounted when Metal frees it (a note object tied to it).
@@ -22,10 +22,14 @@ static os_unfair_lock tex_census_lock = OS_UNFAIR_LOCK_INIT;
 }
 @end
 
+// `HAYT_METAL_MEMLOG`: on unless unset, empty or 0 (the run resolver exports every default, so a launch has "0").
 static int tex_census_on(void)
 {
     static int v = -1;
-    if (v < 0) v = getenv("HAYT_METAL_MEMLOG") != NULL;
+    if (v < 0) {
+        const char *e = getenv("HAYT_METAL_MEMLOG");
+        v = e && e[0] && strcmp(e, "0") != 0;
+    }
     return v;
 }
 
