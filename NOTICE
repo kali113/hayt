@@ -685,6 +685,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   wheels touch is ended once, adapted from Tequila by recompdev
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt:
   the pointer is taken by an exchange in place of a hook.
+- crates/hayt-game/src/title_guards/child_entities.rs: a child entity that is
+  gone is left out, adapted from larp-more-better v0.6.3 by UnknownSafe
+  (commit af6892c, GPL-3.0-or-later) by way of Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
 
 No game files
 -------------

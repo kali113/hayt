@@ -36,12 +36,14 @@
 //! - Wheels: ground let go while the wheels are seen to ([`wheel_ground`]).
 //! - Junctions: one let go while a vehicle drives to it ([`junctions`]).
 //! - Wheel contacts: let go of once, by whichever thread is first\n//!   ([`wheel_contacts`]).
+//! - Children: one of an entity's that is gone ([`child_entities`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
 //! `HAYT_TITLE_GUARDS=0` leaves all of them out.
 
 mod asm;
+mod child_entities;
 mod collisions;
 mod entities;
 mod jobs;
@@ -269,7 +271,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 25] = [
+    let guards: [(&str, Place); 26] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -295,6 +297,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("wheel's ground", wheel_ground::place),
         ("junction entrances", junctions::place),
         ("wheel contacts", wheel_contacts::place),
+        ("child entities", child_entities::place),
     ];
     let count = guards.len();
     let mut placed = 0;
