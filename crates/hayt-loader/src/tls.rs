@@ -307,24 +307,17 @@ pub(crate) fn near_image(base: usize, size: usize, bytes: usize) -> Result<*mut 
         bail!("image too large for TLS thunks within rel32 reach");
     }
     let above = (base + size).next_multiple_of(GRANULE);
-    for k in 0..(1usize << 14) {
-        for hint in [
-            base.checked_sub(bytes.next_multiple_of(GRANULE) + k * GRANULE),
-            Some(above + k * GRANULE),
-        ] {
-            let Some(hint) = hint else { continue };
-            // SAFETY: a fresh allocation at a free address, or null.
-            let p = unsafe {
-                VirtualAlloc(
-                    hint as *const c_void,
-                    bytes,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                )
-            };
-            if !p.is_null() {
-                return Ok(p.cast());
-            }
+    // All of below first. FEX, with its disk cache and multiblock translation
+    // (as a launch has them), follows a direct jump to a higher address and
+    // then reads all the memory from the jump up to there: a page above the
+    // image with nothing mapped in between ends the translator.
+    const STEPS: usize = 1 << 14;
+    let below = (0..STEPS).filter_map(|k| base.checked_sub(bytes.next_multiple_of(GRANULE) + k * GRANULE));
+    for hint in below.chain((0..STEPS).map(|k| above + k * GRANULE)) {
+        // SAFETY: a fresh allocation at a free address, or null.
+        let p = unsafe { VirtualAlloc(hint as *const c_void, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        if !p.is_null() {
+            return Ok(p.cast());
         }
     }
     bail!("no free page near the image for TLS thunks")
@@ -333,6 +326,24 @@ pub(crate) fn near_image(base: usize, size: usize, bytes: usize) -> Result<*mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_near_an_image_lies_below_it_while_there_is_room() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // Taken right below what stands for the image, free from it on.
+        // SAFETY: addresses of our own, given back and the lower half reserved.
+        let taken = unsafe {
+            let both = VirtualAlloc(std::ptr::null(), 0x2_0000, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!both.is_null());
+            VirtualFree(both, 0, MEM_RELEASE);
+            VirtualAlloc(both, 0x1_0000, MEM_RESERVE, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(taken, 0);
+        let image = taken + 0x1_0000;
+        let page = near_image(image, 0, 0x1000).unwrap() as usize;
+        assert!(page < taken, "{page:#x} for an image at {image:#x}");
+        assert!(image - page < 1 << 30);
+    }
 
     /// Reads the thread's TLS array pointer the way title code does.
     fn tls_array() -> usize {
