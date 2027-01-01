@@ -274,6 +274,9 @@ pub(crate) struct Mac {
     /// The halves meet before a lone lane writes group memory, and their
     /// meetings fence buffers (`emit::Options::fenced_counts`).
     pub fenced_counts: bool,
+    /// The halves meet ahead of the instruction at this byte offset
+    /// (`emit::Options::meet_before`).
+    pub meet_before: u32,
     /// Exact shortcuts in the float lowering where an operand is known: a
     /// minimum or maximum without the signed-zero fix-up (and the flush)
     /// that cannot change it, a legacy multiply without the zero tests

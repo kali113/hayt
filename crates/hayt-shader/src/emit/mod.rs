@@ -308,6 +308,8 @@ mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
 #[cfg(test)]
+mod halves_wave_tests;
+#[cfg(test)]
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
@@ -1194,6 +1196,11 @@ pub struct Options {
     /// buffers: for the programs that count in buffers and then close a batch
     /// ([`counts_far_trees`]). The shader cache keys on it. Mac.
     pub fenced_counts: bool,
+    /// In a console wave the host runs as halves, the halves also meet, with
+    /// buffers fenced, ahead of the instruction at this byte offset of the
+    /// program, if every lane of the group runs it together; 0: nowhere
+    /// ([`far_trees_meeting`]). The shader cache keys on it. Mac.
+    pub meet_before: u32,
     /// The clean-up passes run over each translated module before it is
     /// written ([`clean`]: a set of its bits; 0, the default: none, the
     /// module as lowering made it). Every pass is exact: the program
@@ -1798,15 +1805,25 @@ pub fn code_table_loads() -> u32 {
 /// this comes from each was read for it: no lane alone adds anything between
 /// the meeting and that thread's write.
 pub fn counts_far_trees(hash: &str) -> bool {
-    const PROGRAMS: [&str; 6] = [
-        "1c4b3c0547e3e6fa",
-        "651c3e09492461e5",
-        "038bdace6570bb21",
-        "508bd37c5156bbe2",
-        "a80875c42562d595",
-        "67988243e32ad516",
+    far_trees_meeting(hash) != 0
+}
+
+/// In those six, the byte offset of the instruction the halves of a wave also
+/// meet ahead of ([`Options::meet_before`]); 0 for every other program. The
+/// group is one console wave: sixteen lanes a list read how many objects it
+/// holds and mark the places left behind them, then lanes 0 to 3 replace the
+/// four counts, with no wait between, the wave having read all four. The half
+/// that came later read the smaller count and marked objects.
+pub fn far_trees_meeting(hash: &str) -> u32 {
+    const PROGRAMS: [(&str, u32); 6] = [
+        ("1c4b3c0547e3e6fa", 0x51f8),
+        ("651c3e09492461e5", 0x29dc),
+        ("038bdace6570bb21", 0x20d4),
+        ("508bd37c5156bbe2", 0x20d4),
+        ("a80875c42562d595", 0x4af8),
+        ("67988243e32ad516", 0x4af0),
     ];
-    PROGRAMS.contains(&hash)
+    PROGRAMS.iter().find(|p| p.0 == hash).map_or(0, |p| p.1)
 }
 
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
@@ -2244,6 +2261,7 @@ fn emit_form_with_fused(
             first_active: options.first_active,
             halves_order: options.halves_order,
             fenced_counts: options.fenced_counts,
+            meet_before: options.meet_before,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,

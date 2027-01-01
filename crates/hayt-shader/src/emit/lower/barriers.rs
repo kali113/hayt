@@ -163,6 +163,23 @@ pub(crate) fn before_lone_writes(p: &Program, st: &Structured) -> Set<(usize, us
     order.iter().filter(lone).filter_map(met).collect()
 }
 
+/// The instructions at byte offset `at` that every lane of the group runs
+/// together ([`in_step`]), as (block, instruction): where a listed program's
+/// halves meet (`emit::Options::meet_before`).
+pub(crate) fn at_offset(
+    p: &Program,
+    st: &Structured,
+    at: usize,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Set<(usize, usize)> {
+    let step = in_step_with(p, st, lockstep);
+    let here = |b: usize| p.blocks[b].insts.iter().position(|i| i.machine.offset == at);
+    (0..p.blocks.len())
+        .filter(|&b| step[b])
+        .filter_map(|b| Some((b, here(b)?)))
+        .collect()
+}
+
 /// Per block, whether every lane of the group runs it together, the same
 /// number of times, however the host splits the group into waves, so that a
 /// group barrier can go there: outside the region of every branch whose

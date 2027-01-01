@@ -166,7 +166,7 @@ wEnc.setComputePipelineState(wPso)
 wEnc.setBuffer(dummyHeap, offset: 0, index: 0)
 wEnc.setBuffer(dummyHeap, offset: 0, index: 1)
 wEnc.setBuffer(wTop, offset: 0, index: 2)
-wEnc.useResource(wOut, usage: .write)
+wEnc.useResource(wOut, usage: [.read, .write])  // compare-exchange reads it
 wEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                           threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 wEnc.endEncoding()

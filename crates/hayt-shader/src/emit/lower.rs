@@ -1170,6 +1170,20 @@ impl<'a> Lower<'a> {
                 split_barriers.extend(barriers::before_lone_writes(p, x.st));
                 split_fenced = true;
             }
+            // Mac: and at a console wave's lone waits for its stores, which
+            // its lowering (a fence) does not make the other half keep.
+            if uav_order::applies(x) {
+                let waits = uav_order::store_waits(p, x.st, x.native, x.res, &split_barriers, lockstep);
+                split_fenced |= !waits.is_empty();
+                split_barriers.extend(waits);
+            }
+            // Mac: and where a listed program's code relies on the console
+            // wave having read what some of its lanes then replace.
+            if x.mac.meet_before != 0 && uav_order::applies(x) {
+                let listed = barriers::at_offset(p, x.st, x.mac.meet_before as usize, lockstep);
+                split_fenced |= !listed.is_empty();
+                split_barriers.extend(listed);
+            }
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
