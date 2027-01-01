@@ -519,6 +519,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   WinMac (https://github.com/sahib453/WinMac, commits 67a2021c and b32e6f3f by
   mattvicemusic, GPL-3.0-or-later), rewritten for Hayt so that they run in NEON
   too.
+- crates/hayt-shader/src/emit/sampler.rs (`StaticSampler::comparing`): a
+  comparison takes the place of an immediate sampler's minimum or maximum,
+  adapted from pull request #381 by lukaskraic to srt54558's fork of MacBox GDK
+  (https://github.com/srt54558/macbox-gdk, GPL-3.0-or-later), which names the
+  same fix in vodka (GPL-3.0). The test through the translator is Hayt's own.
 
 Included third-party material
 -----------------------------
