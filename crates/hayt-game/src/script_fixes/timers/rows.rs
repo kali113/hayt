@@ -1,0 +1,56 @@
+//! Where the scripts load a constant that counts frames: program, code length,
+//! and for each instruction its place, its form and how the constant follows the
+//! frame time. Found by an earlier GPL-3.0-or-later project (see NOTICE).
+
+use super::Form::{Byte, Field, Word};
+use super::Rule::{Count, Mark, Power, Share, Span, Step};
+use super::TimeRow;
+
+#[rustfmt::skip]
+pub(super) const ROWS: &[TimeRow] = &[
+    TimeRow { program: 0x05dfeea1, code_len: 258253, edits: &[(0x6f65, Word, Share), (0x6fe8, Word, Share), (0x221a8, Word, Share), (0x221cc, Word, Share)] },
+    TimeRow { program: 0x0b496285, code_len: 269558, edits: &[(0x33d6a, Word, Share), (0x33d80, Word, Share)] },
+    TimeRow { program: 0x0d200fdc, code_len: 178128, edits: &[(0x1695e, Word, Step)] },
+    TimeRow { program: 0x0fd9b621, code_len: 36207, edits: &[(0x5859, Word, Step), (0x5b88, Word, Step)] },
+    TimeRow { program: 0x17ca1d94, code_len: 3071533, edits: &[(0x1b3113, Byte, Count), (0x2504bb, Byte, Count)] },
+    TimeRow { program: 0x1ad09e00, code_len: 484431, edits: &[(0x5b4d, Word, Step)] },
+    TimeRow { program: 0x1b8bd131, code_len: 717556, edits: &[(0x6b525, Word, Step), (0x6b533, Word, Step)] },
+    TimeRow { program: 0x1cce7d2b, code_len: 103431, edits: &[(0x8ee8, Word, Step), (0x9027, Word, Step)] },
+    TimeRow { program: 0x21193d88, code_len: 356153, edits: &[(0x4bba3, Byte, Count), (0x4bbb9, Byte, Count)] },
+    TimeRow { program: 0x22b017c9, code_len: 221046, edits: &[(0x2037f, Word, Share)] },
+    TimeRow { program: 0x232799fc, code_len: 105385, edits: &[(0x5d6, Word, Share), (0x60a, Word, Share)] },
+    TimeRow { program: 0x238addf2, code_len: 49113, edits: &[(0x8e55, Byte, Mark)] },
+    TimeRow { program: 0x359b4f78, code_len: 406401, edits: &[(0x4310e, Byte, Count), (0x61f34, Byte, Count), (0x61f91, Byte, Count)] },
+    TimeRow { program: 0x4dfbab10, code_len: 30918, edits: &[(0x2731, Byte, Count)] },
+    TimeRow { program: 0x557d0eb1, code_len: 189832, edits: &[(0x13bd8, Word, Share)] },
+    TimeRow { program: 0x584fb364, code_len: 64442, edits: &[(0x7b69, Word, Step)] },
+    TimeRow { program: 0x6c653e50, code_len: 803698, edits: &[(0x9e0e1, Byte, Count), (0x9e0f7, Byte, Count)] },
+    TimeRow { program: 0x704bf457, code_len: 48297, edits: &[(0xa46d, Byte, Mark), (0xa478, Byte, Mark), (0xa483, Word, Mark), (0xa582, Word, Count)] },
+    TimeRow { program: 0x73e0c081, code_len: 2206759, edits: &[(0x64f4d, Word, Share), (0x650d2, Word, Share), (0x709a8, Word, Share), (0x910e0, Word, Share)] },
+    TimeRow { program: 0x774bf99e, code_len: 109459, edits: &[(0x277d, Word, Share), (0x2800, Word, Share)] },
+    TimeRow { program: 0x7937ee84, code_len: 809342, edits: &[(0x2f473, Word, Share), (0x3032a, Word, Share), (0x304ba, Word, Share)] },
+    TimeRow { program: 0x8035bc3a, code_len: 384823, edits: &[(0x13eb7, Word, Step)] },
+    TimeRow { program: 0x80b5a349, code_len: 139013, edits: &[(0x1f287, Word, Share)] },
+    TimeRow { program: 0x91247c37, code_len: 424291, edits: &[(0x742d, Word, Step), (0x7433, Word, Step)] },
+    TimeRow { program: 0x974213cc, code_len: 669879, edits: &[(0x3e5, Word, Step), (0x491, Word, Step), (0x53d, Word, Step), (0x5e9, Word, Step), (0x695, Word, Step), (0x73e, Word, Step)] },
+    TimeRow { program: 0x9edaab12, code_len: 2350285, edits: &[(0x91227, Word, Share), (0x91439, Word, Share), (0x193a8a, Word, Share), (0x1efa2e, Word, Share)] },
+    TimeRow { program: 0xa21d5243, code_len: 502927, edits: &[(0x64441, Byte, Count), (0x64457, Byte, Count)] },
+    TimeRow { program: 0xa65f57a9, code_len: 246778, edits: &[(0x2a1ef, Word, Share), (0x2a207, Word, Share), (0x2a22c, Word, Share)] },
+    TimeRow { program: 0xab0000a4, code_len: 48617, edits: &[(0x92ec, Byte, Count), (0x9300, Byte, Count)] },
+    TimeRow { program: 0xae520239, code_len: 96175, edits: &[(0x155c0, Byte, Mark)] },
+    TimeRow { program: 0xb4a14a2f, code_len: 339698, edits: &[(0x8678, Word, Share), (0x8730, Word, Share), (0x874a, Word, Share), (0xca7a, Word, Share), (0x341a9, Word, Share)] },
+    TimeRow { program: 0xb5ddd565, code_len: 348978, edits: &[(0x21c74, Word, Step)] },
+    TimeRow { program: 0xb63fe7d7, code_len: 163298, edits: &[(0x13b0d, Field, Step), (0x13b37, Field, Step), (0x1b218, Field, Share)] },
+    TimeRow { program: 0xc734c960, code_len: 808312, edits: &[(0x36a93, Word, Step), (0x36a99, Word, Step), (0x39400, Word, Step)] },
+    TimeRow { program: 0xc7f64ce1, code_len: 90460, edits: &[(0x11314, Word, Count)] },
+    TimeRow { program: 0xc8a2cac4, code_len: 691246, edits: &[(0x8bcc9, Byte, Count), (0x8bcdf, Byte, Count)] },
+    TimeRow { program: 0xca7a0f25, code_len: 16344, edits: &[(0xc51, Word, Share), (0xcb4, Word, Share)] },
+    TimeRow { program: 0xcf4876ea, code_len: 449215, edits: &[(0x2b936, Word, Power), (0x3cb32, Byte, Count)] },
+    TimeRow { program: 0xd5eff4b9, code_len: 41548, edits: &[(0x3e49, Word, Share), (0x3f50, Word, Share)] },
+    TimeRow { program: 0xd8ead8ed, code_len: 122538, edits: &[(0x96ba, Word, Power), (0x974b, Word, Power), (0x983e, Word, Power), (0xf519, Word, Step)] },
+    TimeRow { program: 0xd8fde5e2, code_len: 390094, edits: &[(0x1965f, Word, Share), (0x31417, Word, Share), (0x314b1, Word, Share), (0x3152b, Word, Share), (0x4daa3, Word, Share)] },
+    TimeRow { program: 0xe991e78d, code_len: 444732, edits: &[(0x18711, Word, Span), (0x1fe51, Word, Share), (0x44386, Word, Share), (0x50207, Word, Share), (0x50389, Word, Share)] },
+    TimeRow { program: 0xee3186af, code_len: 490414, edits: &[(0x20804, Byte, Count)] },
+    TimeRow { program: 0xfb6941c8, code_len: 254879, edits: &[(0x10765, Word, Share), (0x107e8, Word, Share)] },
+    TimeRow { program: 0xfedf9406, code_len: 231593, edits: &[(0x3b2e, Word, Share), (0x3bd1, Word, Step), (0x3c38, Word, Step), (0x3ed8, Word, Step), (0x3f3c, Word, Step), (0x3f62, Word, Step), (0x3f88, Word, Step), (0x3fe6, Word, Share), (0x2eeb2, Word, Share), (0x2eecb, Word, Share), (0x34634, Word, Share), (0x356b7, Word, Share)] },
+];
