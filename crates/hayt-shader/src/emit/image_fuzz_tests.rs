@@ -91,7 +91,7 @@ enum Op {
     Load { t: usize, mip: bool, dmask: u32, d16: bool, a16: bool },
     ResInfo { t: usize, dmask: u32 },
     /// `image_sample_lz`, `_l` (`lod`), `_d`, each maybe `_o`.
-    Sample { t: usize, mode: usize, how: How, offset: bool, dmask: u32, d16: bool, a16: bool },
+    Sample { t: usize, mode: usize, how: How, offset: bool, dmask: u32, d16: bool, a16: bool, unorm: bool },
     /// `image_sample_c_lz` of the depth texture.
     Compare { mode: usize, func: usize, offset: bool },
     Gather { mode: usize, channel: u32, offset: bool },
@@ -181,7 +181,13 @@ fn generate(seed: u64) -> Case {
                 let cube = c.tex[t].kind == Kind::Cube;
                 // A cube's gradients need the derivative of its face maths.
                 let how = if cube && how == How::Gradient { How::Level } else { how };
-                Op::Sample { t, mode, how, offset: false, dmask, d16, a16: a16 && how != How::Gradient }
+                // `_o` is translated for `image_sample_o` alone (and gathers).
+                // The drop of offsets described at the gather, here too.
+                let odd = c.tex[t].size.iter().take(c.tex[t].kind.spatial()).any(|&n| n < 8 && !n.is_power_of_two());
+                let offset = offset && how == How::Implicit && !cube && !(odd && matches!(MODES[mode], 2 | 3));
+                let a16 = a16 && how != How::Gradient && !offset;
+                let unorm = !cube && how != How::Gradient && !a16 && r.below(4) == 0;
+                Op::Sample { t, mode, how, offset, dmask, d16, a16, unorm }
             }
             5 => Op::Compare { mode, func: r.below(6) as usize, offset: false },
             6 => {
@@ -332,8 +338,11 @@ fn logical(c: &Case, i: usize, lane: u32) -> Vec<u32> {
                 }
                 a.push(f(face as f32));
             } else {
+                let unorm = matches!(c.ops[i], Op::Sample { unorm: true, .. });
                 for k in 0..t.kind.spatial() {
-                    a.push(f(texels(&mut r, size[k]) / size[k] as f32));
+                    // Texel coordinates count texels of level 0.
+                    let x = texels(&mut r, size[k]) / size[k] as f32;
+                    a.push(f(if unorm { x * t.size[k] as f32 } else { x }));
                 }
                 if t.kind.arrayed() {
                     let s = r.below(t.slices + 3) as f32 - 1.0;
@@ -547,7 +556,7 @@ fn expected(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             };
             pick(v, dmask, false)
         }
-        Op::Sample { t: ti, mode, how, offset, dmask, d16, .. } => {
+        Op::Sample { t: ti, mode, how, offset, dmask, d16, unorm, .. } => {
             let t = &c.tex[ti];
             let mut k = usize::from(offset);
             let off = if offset { offsets_of(a[0]) } else { [0; 3] };
@@ -578,7 +587,7 @@ fn expected(c: &Case, i: usize, lane: u32) -> Vec<u32> {
                 let y = (((tc - 1.0) * size[1] as f32).floor() as u32).min(size[1] - 1);
                 Some(texel(ti, x, y, face, l))
             } else {
-                let coords: Vec<f32> = (0..n).map(|j| fl(k + j)).collect();
+                let coords: Vec<f32> = (0..n).map(|j| if unorm { fl(k + j) / t.size[j] as f32 } else { fl(k + j) }).collect();
                 k += n;
                 let mut slice = 0;
                 if t.kind.arrayed() {
@@ -700,7 +709,7 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
                 load_desc(&mut a, TEX_SLOT + t as u8, 8, rsrc);
                 mimg(&mut a, 0x0E, c.tex[t].kind.dim(), dmask, 8, 4, false, false, false);
             }
-            Op::Sample { t, mode, how, offset, dmask, d16, a16 } => {
+            Op::Sample { t, mode, how, offset, dmask, d16, a16, unorm } => {
                 load_desc(&mut a, TEX_SLOT + t as u8, 8, rsrc);
                 load_desc(&mut a, SMP_SLOT + NAMES[mode] as u8, 4, smp);
                 let code = match how {
@@ -715,6 +724,11 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
                     a.v_const(8, operands(c, i, 0)[0]);
                 }
                 mimg(&mut a, code, c.tex[t].kind.dim(), dmask, 8, 4, true, d16, a16);
+                if unorm {
+                    // The UNORM bit of the instruction's first dword.
+                    let at = a.0.len() - 4;
+                    a.0[at] |= 1 << 12;
+                }
             }
             Op::Compare { offset, .. } => {
                 load_desc(&mut a, DEPTH_SLOT, 8, rsrc);
