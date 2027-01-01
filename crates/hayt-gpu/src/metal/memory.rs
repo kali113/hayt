@@ -4883,7 +4883,8 @@ mod tests {
                 pin(base + 1);
                 note_miss();
             });
-            assert!(!pins.had_miss, "ignoring_misses must restore false");
+            // SAFETY: the sink `collecting_into` set for this thread; `pins` itself is borrowed by it.
+            assert!(!SINK.with(|s| unsafe { (*s.get()).had_miss }), "ignoring_misses must restore false");
             note_miss();
             ignoring_misses(|| {
                 pin(base + 2);

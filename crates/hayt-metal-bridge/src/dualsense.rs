@@ -197,6 +197,11 @@ pub struct Sample {
 const _: () = assert!(size_of::<Sample>() == 112);
 
 impl Sample {
+    /// The request as the bridge answered it (6 stays on a setting it refused).
+    pub fn op(&self) -> u64 {
+        self.op
+    }
+
     /// Only valid on a foreground vehicle query. Token zero means expired.
     pub fn vehicle_id(&self) -> Option<u32> {
         self.motors[0].checked_sub(1)?.try_into().ok()
