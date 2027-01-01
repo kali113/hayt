@@ -38,6 +38,7 @@
 //! - Wheel contacts: let go of once, by whichever thread is first\n//!   ([`wheel_contacts`]).
 //! - Children: one of an entity's that is gone ([`child_entities`]).
 //! - Models: the check of the handle that means none ([`model_check`]).
+//! - Element pool: a full one answers null ([`element_pool`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -46,6 +47,7 @@
 mod asm;
 mod child_entities;
 mod collisions;
+mod element_pool;
 mod entities;
 mod jobs;
 mod junctions;
@@ -273,7 +275,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 27] = [
+    let guards: [(&str, Place); 28] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -301,6 +303,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("wheel contacts", wheel_contacts::place),
         ("child entities", child_entities::place),
         ("model check", model_check::place),
+        ("element pool", element_pool::place),
     ];
     let count = guards.len();
     let mut placed = 0;
