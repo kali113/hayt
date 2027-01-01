@@ -364,7 +364,7 @@ pub use lower::reads_cube_array;
 #[cfg(test)]
 mod scalar_extra_tests;
 mod sampler;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod semantics_tests;
 mod shader;
 #[cfg(all(test, windows))]
