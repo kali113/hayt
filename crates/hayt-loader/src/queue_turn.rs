@@ -224,3 +224,18 @@ mod tests {
         assert_eq!(WAIT.0 + WAIT.1.len(), WAY_OUT.0);
     }
 }
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn a_turn_is_taken_with_acquire_and_release() {
+        let shared = Shared::new(1);
+        // SAFETY: committed memory of ours.
+        let counter = unsafe { &*(shared.at as *const AtomicU16) };
+        shared.assert_x86_order(1, || assert_eq!(take_turn(counter, 0, 1), 0));
+    }
+}

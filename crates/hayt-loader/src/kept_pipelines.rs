@@ -17,7 +17,7 @@
 //! (no env switch in this A/B branch).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::detour::{DetourError, detour};
 
@@ -105,8 +105,12 @@ impl Tables {
     /// # Safety
     /// The tables are mapped.
     unsafe fn there(&self) -> bool {
-        // SAFETY: by contract.
-        unsafe { read::<u32>(self.size) != 0 && read::<usize>(self.table) != 0 }
+        // SAFETY: by contract; both are aligned. Other threads of the title's make and drop the table, and its x86
+        // loads are acquires. What is read further on is reached through a pointer just loaded, which orders it.
+        unsafe {
+            AtomicU32::from_ptr(self.size as *mut u32).load(Ordering::Acquire) != 0
+                && AtomicUsize::from_ptr(self.table as *mut usize).load(Ordering::Acquire) != 0
+        }
     }
 
     /// What the lookup would hash for `desc`; `None` for a descriptor that is the title's to look up.
@@ -351,3 +355,20 @@ pub unsafe fn install(base: usize, size: usize) {
 
 #[cfg(test)]
 mod tests;
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_table_is_looked_for_with_acquire() {
+        let shared = Shared::new(1);
+        // SAFETY: committed memory of ours.
+        unsafe { ((shared.at as *mut u32).write(1), ((shared.at + 8) as *mut usize).write(1)) };
+        let tables = Tables { size: shared.at, table: shared.at + 8, blend: (0, 0), depth: (0, 0), raster: (0, 0), no_depth: 0 };
+        // SAFETY: both words are there.
+        shared.assert_x86_order(2, || assert!(unsafe { tables.there() }));
+    }
+}

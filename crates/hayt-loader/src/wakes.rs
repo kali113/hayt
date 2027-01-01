@@ -263,3 +263,23 @@ mod tests {
         }
     }
 }
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_flags_and_queues_of_running_threads_are_read_with_acquire() {
+        // The workers' flags in the first block, the four queues in the next two.
+        let shared = Shared::new(3);
+        let (workers, queues) = (shared.at, shared.at + 0x1_0000);
+        // SAFETY: committed memory of ours.
+        unsafe { ((workers + WORKER_AWAKE) as *mut u32).write(1) };
+        // The pool's own numbers are written once, before a worker runs.
+        let head: [usize; 8] = [workers, queues, 8 << 32, 3, 1, 0, 0, 0];
+        // SAFETY: laid out as the title's.
+        shared.assert_x86_order(8 + 4 * 2, || assert_eq!(unsafe { needless(head.as_ptr() as usize, 4) }, Some(true)));
+    }
+}
