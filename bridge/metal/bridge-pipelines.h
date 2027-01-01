@@ -2005,6 +2005,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     return pass < 8 ? made[pass] : nil;
 }
 
+// `clamp_draws` of the same library, for the batches `single_draws` takes; nil where the device cannot run it.
+static id<MTLComputePipelineState> clamp_draws_made;
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
@@ -2030,6 +2032,10 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "hayt_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        f = [l newFunctionWithName:@"clamp_draws"];
+        clamp_draws_made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (clamp_draws_made && (clamp_draws_made.threadExecutionWidth > 32 || clamp_draws_made.maxTotalThreadsPerThreadgroup < 64))
+            clamp_draws_made = nil;
     });
     return made;
 }
@@ -2112,16 +2118,26 @@ static inline u64 clamp_bytes(const u64 *o, int mode, int drained)
     return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
 }
 
+// Whether every job is a draw of one uncounted record (`clamp_draws`).
+static int single_draws(const struct clamp_job *j, u64 n)
+{
+    for (u64 i = 0; i < n; i++)
+        if (j[i].records != 1 || j[i].counted || j[i].kind == 2 || j[i].kind == 3) return 0;
+    return 1;
+}
+
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
 {
     id<MTLComputePipelineState> p = clamp_batch_pipeline();
     if (!p || !scratch || !n_jobs) return;
-    [compute setComputePipelineState:p];
+    const int one = clamp_draws_made && single_draws((const struct clamp_job *)((const uint8_t *)scratch.contents + jobs_off), n_jobs);
+    [compute setComputePipelineState:one ? clamp_draws_made : p];
     [compute setBuffer:scratch offset:jobs_off atIndex:0];
     [compute setBuffer:scratch offset:0 atIndex:1];
     [compute setBuffer:scratch offset:0 atIndex:2];
-    [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    if (one) [compute dispatchThreads:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    else [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 // Lean draw metadata read by fused mesh stages at buffer 5 (16 bytes).

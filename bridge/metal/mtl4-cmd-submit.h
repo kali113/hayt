@@ -47,12 +47,13 @@ static void mtl4_dispatch_clamp_batch(
     id<MTLComputePipelineState> p = clamp_batch_pipeline();
     if (!p || !scratch || !n_jobs) return;
     uint64_t base = scratch.gpuAddress;
-    [ce4 setComputePipelineState:p];
+    const int one = clamp_draws_made && single_draws((const struct clamp_job *)((const uint8_t *)scratch.contents + jobs_off), n_jobs);
+    [ce4 setComputePipelineState:one ? clamp_draws_made : p];
     [at_c setAddress:base + jobs_off atIndex:0];
     [at_c setAddress:base atIndex:1];
     [at_c setAddress:base atIndex:2];
-    [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)n_jobs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    if (one) [ce4 dispatchThreads:MTLSizeMake((NSUInteger)n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    else [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 #include "pass-scan.h"

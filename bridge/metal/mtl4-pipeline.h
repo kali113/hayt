@@ -814,6 +814,23 @@ static int mtl4_flex_pso_on(void)
     return v;
 }
 
+// Opens `n` shards side by side, as a warm cache holds hundreds. Place i of the result is what `open` made of i, or
+// NSNull where it made nothing: the caller goes through them in order, and opens such a one again alone, so that a
+// failure that came of the others leaves no good shard removed.
+static NSArray *open_shards(int n, id (^open)(int i, NSError **err))
+{
+    NSMutableArray *made = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
+    for (int i = 0; i < n; i++) [made addObject:[NSNull null]];
+    dispatch_apply((size_t)n, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            NSError *e = nil;
+            id a = open((int)i, &e);
+            if (a) @synchronized (made) { made[i] = a; }
+        }
+    });
+    return made;
+}
+
 static void init_cache(const char *given, BOOL archive_write)
 {
     gpu_family = mtl4_gpu_family(device);
@@ -938,10 +955,15 @@ static void init_cache(const char *given, BOOL archive_write)
                         qsort(found_shards[kind], (size_t)found_n[kind], sizeof(struct archive_shard_entry), cmp_shard_size_desc);
                     }
                     NSMutableArray *loaded4 = [NSMutableArray new];
+                    const struct archive_shard_entry *shards4 = found_shards[kind];
+                    id (^open4)(int, NSError **) = ^id(int i, NSError **e) {
+                        return [device newArchiveWithURL:[NSURL fileURLWithPath:archive_shard_path(kind, shards4[i].idx)] error:e];
+                    };
+                    NSArray *opened4 = open_shards(found_n[kind], open4);
                     for (int i = 0; i < found_n[kind]; i++) {
                         NSString *p = archive_shard_path(kind, found_shards[kind][i].idx);
                         err = nil;
-                        id<MTL4Archive> a = [device newArchiveWithURL:[NSURL fileURLWithPath:p] error:&err];
+                        id<MTL4Archive> a = opened4[(NSUInteger)i] != [NSNull null] ? opened4[(NSUInteger)i] : open4(i, &err);
                         if (a) {
                             [loaded4 addObject:a];
                             atomic_fetch_add(&archive_shards_loaded, 1);
@@ -1005,13 +1027,20 @@ static void init_cache(const char *given, BOOL archive_write)
         NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
         int last_valid_idx = -1;
         u64 last_valid_size = 0;
-        for (int i = 0; open_archives && i < found_n[kind]; i++) {
+        const struct archive_shard_entry *shards = found_shards[kind];
+        id (^open3)(int, NSError **) = ^id(int i, NSError **e) {
+            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+            bd.url = [NSURL fileURLWithPath:archive_shard_path(kind, shards[i].idx)];
+            return [device newBinaryArchiveWithDescriptor:bd error:e];
+        };
+        // (None is opened where archives are off: both loops run over `opening` shards.)
+        const int opening = open_archives ? found_n[kind] : 0;
+        NSArray *opened = open_shards(opening, open3);
+        for (int i = 0; i < opening; i++) {
             int sidx = found_shards[kind][i].idx;
             NSString *p = archive_shard_path(kind, sidx);
-            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-            bd.url = [NSURL fileURLWithPath:p];
             err = nil;
-            id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+            id<MTLBinaryArchive> a = opened[(NSUInteger)i] != [NSNull null] ? opened[(NSUInteger)i] : open3(i, &err);
             if (a) {
                 [loaded addObject:a];
                 atomic_fetch_add(&archive_shards_loaded, 1);
