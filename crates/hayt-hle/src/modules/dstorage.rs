@@ -2302,11 +2302,13 @@ fn into_destination_inner(
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
     // it is one the title has not filled yet. The title writes a request's
     // page list after enqueueing it, and a queue half full is submitted on
-    // its own, so a read can start first. Read the list again for a few
-    // milliseconds before failing: the title never looks at a request's
-    // result, so a failed one is a model or texture left unwritten.
+    // its own, so a read can start first. Read the list again for a while
+    // before failing: the title never looks at a request's result, so a
+    // failed one is a model or texture left unwritten, and its thread may be
+    // kept off a busy Mac's processors for longer than a few milliseconds.
     let mut rereads = 0;
-    while pages.contains(&0) && rereads < LATE_LIST_TRIES {
+    let waiting = std::time::Instant::now();
+    while pages.contains(&0) && waiting.elapsed() < LATE_LIST_WAIT {
         rereads += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = list();
@@ -2421,8 +2423,8 @@ fn source_name(request: &Request) -> &str {
 /// Queues that submitted themselves, half full (diagnostics).
 static AUTO_SUBMITS: AtomicU32 = AtomicU32::new(0);
 
-/// Milliseconds a page list naming page 0 is read again for.
-const LATE_LIST_TRIES: u32 = 8;
+/// How long a page list naming page 0 is read again for, a millisecond apart.
+const LATE_LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 /// Page lists filled after their request started (written late).
 static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
@@ -3421,8 +3423,16 @@ mod tests {
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE - 40), 100) };
         assert_eq!(seen, plain);
     }
+    /// Soon after, and as late as a title thread kept off the processors on a
+    /// busy Mac might be.
     #[test]
     fn a_page_list_filled_after_its_request_starts() {
+        for delay in [2, 30] {
+            list_filled_after(Duration::from_millis(delay));
+        }
+    }
+
+    fn list_filled_after(delay: Duration) {
         use crate::modules::xmem;
         let (mut given, mut page) = (1usize, [0usize; 1]);
         assert_eq!(
@@ -3454,7 +3464,7 @@ mod tests {
         );
         let number = page[0];
         let filler = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(delay);
             // SAFETY: the leaked list, alive for the whole test.
             unsafe { std::ptr::write_volatile(at as *mut usize, number) };
         });
