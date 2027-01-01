@@ -576,8 +576,10 @@ mod tests {
         let at = held.as_ptr() as u64;
         assert!(!free_span(at & !(PAGE - 1), PAGE), "a live allocation");
         assert!(!never_allocated(Missed::Page(0)), "the null page");
-        // An address just below 2^47, which nothing maps.
-        let far = (1u64 << 47) - 2 * REGION;
+        // Far above what the title or the heap allocates. Not just below 2^47: Wine
+        // commits memory of its own there for an ARM64EC process (`VirtualQuery` says
+        // `MEM_COMMIT` at 0x7fff_e000_0000).
+        let far = 1u64 << 46;
         assert!(free_span(far, REGION));
         assert!(never_allocated(Missed::Region(far)));
         assert!(never_allocated(Missed::Page(far + 3 * PAGE)));

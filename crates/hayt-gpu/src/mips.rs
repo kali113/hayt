@@ -2384,9 +2384,16 @@ mod tests {
         let hosted = Hosted::for_handle(&shape).unwrap();
         let bytes = vec![0x5a; shape.layout().size as usize];
         let d = detile(&shape, &hosted, (0, 1), 0, &bytes, true, None, DETILED_BYTES, false);
+        // A Mac stages through the GPU's own memory: nothing is detiled without the bridge.
+        #[cfg(target_os = "macos")]
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED native_detiling_keeps_cpu_data_without_a_gpu_upload: no Metal bridge, nothing checked");
+            return;
+        }
         assert_eq!(d.done, [(0, 0)]);
         assert_eq!(d.cpu, [(0, vec![0x5a; 64 * 64 * 8])]);
-        assert!(d.upload.is_none());
+        // The Mac has a GPU to upload to; elsewhere off Windows there is none.
+        assert_eq!(d.upload.is_some(), cfg!(target_os = "macos"));
     }
 
     #[test]

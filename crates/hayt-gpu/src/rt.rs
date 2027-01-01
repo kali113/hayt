@@ -78,6 +78,19 @@ pub(crate) static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNT
 /// Adds `n` to count `what`.
 pub(crate) fn count(what: usize, n: u64) {
     C[what].fetch_add(n, Ordering::Relaxed);
+    #[cfg(test)]
+    HERE.with(|c| c[what].set(c[what].get() + n));
+}
+
+#[cfg(test)]
+thread_local! {
+    static HERE: [std::cell::Cell<u64>; COUNTERS] = const { [const { std::cell::Cell::new(0) }; COUNTERS] };
+}
+
+/// What this thread alone has counted, for a test: others build beside it.
+#[cfg(test)]
+pub(crate) fn counts_here() -> [u64; COUNTERS] {
+    HERE.with(|c| std::array::from_fn(|i| c[i].get()))
 }
 
 /// The counts now.
