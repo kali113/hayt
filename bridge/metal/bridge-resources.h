@@ -246,6 +246,7 @@ static NTSTATUS make_view(void *p)
                                                      slices:NSMakeRange(a->slice, a->slices)
                                                     swizzle:s];
         if (!v) return 0;
+        if (validating()) make_resident(v); // see validating()
         a->resource_id = v.gpuResourceID._impl;
         a->handle = hand_out(v);
         a->ok = 1;
@@ -280,6 +281,7 @@ static NTSTATUS make_buffer_view(void *p)
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
         }
         if (!t) return 0;
+        if (validating()) make_resident(t); // see validating()
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;

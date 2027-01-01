@@ -2,6 +2,12 @@
 //! (HAYT_METAL_DLL, WINEDLLPATH, HAYT_MSC_LIB; the Wine test runner sets
 //! them when the bridge is built). Without it each test prints SKIPPED and
 //! passes.
+//!
+//! Under MTL_SHADER_VALIDATION=1 the bridge attaches the residency set to the
+//! queue and adds texture views to it (`validating()` in bridge-preamble.h):
+//! validation counts neither a detached set nor a view covered by its heap, so
+//! a pass there says nothing about HAYT_METAL_RESIDENCY_DETACH, which rests on
+//! `requestResidency` alone.
 
 use std::time::{Duration, Instant};
 
