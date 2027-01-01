@@ -37,4 +37,9 @@ grep -F 'overflow 3 textures' "$tmp/report"
 for kind in most grew; do
     grep -F "census $kind: every shape past the table's 4095: alive 3 (+3), 8.0 MiB, made 5" "$tmp/report"
 done
+# The run resolver exports every default, so a launch has HAYT_METAL_MEMLOG=0: off, and "" too.
+for off in 0 ''; do
+    HAYT_METAL_MEMLOG="$off" "$tmp/check" 2>"$tmp/report"
+    if grep -q 'texture census' "$tmp/report"; then echo "tex-census: reports with HAYT_METAL_MEMLOG='$off'"; exit 1; fi
+done
 echo 'tex-census: passed'
