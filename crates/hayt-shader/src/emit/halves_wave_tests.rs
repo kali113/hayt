@@ -134,6 +134,25 @@ pub(super) fn half_replaces_what_half_reads(turns: u32, between: u32) -> (Vec<u3
     (w, at)
 }
 
+/// [`half_replaces_what_half_reads`] behind a branch on VCC that no lane takes,
+/// on a value every lane loaded: the console wave takes it as one, which
+/// nothing says of the halves. Gives where the meeting goes too.
+fn behind_a_branch_on_vcc(turns: u32) -> (Vec<u32>, u32) {
+    let (mut w, at) = half_replaces_what_half_reads(turns, S_NOP);
+    let begin = start().len();
+    let mut head = vec![
+        v_mov(2, 13),                          // v_mov_b32 v2, s13
+        vop2(0x25, 2, k(16), 2),               // v_add_nc_u32 v2, 16, v2: a dword nothing writes
+    ];
+    head.extend(buffer_dword(false, 9, 2));
+    head.push(cmp(0xc2, k(7), 9));             // v_cmp_eq_u32 vcc, 7, v9
+    head.push(0xBF87_0000 | (w.len() - begin - 1) as u32); // s_cbranch_vccnz to the end
+    // (The meeting goes behind the `s_nop`, which `ir` drops.)
+    let at = (at + 4 * head.len() + 4) as u32;
+    w.splice(begin..begin, head);
+    (w, at)
+}
+
 pub(super) fn native(words: &[u32]) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
@@ -228,6 +247,8 @@ fn writes_halves_wave_metallibs() {
         ("replace", half_replaces_what_half_reads(LATE, S_NOP).0, Mac::default()),
         ("replace-listed", half_replaces_what_half_reads(LATE, S_NOP).0, listed()),
         ("replace-barrier", half_replaces_what_half_reads(LATE, S_BARRIER).0, Mac::default()),
+        ("replace-branch", behind_a_branch_on_vcc(LATE).0, Mac::default()),
+        ("replace-branch-listed", behind_a_branch_on_vcc(LATE).0, Mac { meet_before: behind_a_branch_on_vcc(LATE).1, ..Default::default() }),
         // For timing: nothing held back, so that a meeting's own cost shows.
         ("time-wait-none", half_reads_half(1, S_NOP), Mac::default()),
         ("time-wait", half_reads_half(1, STORES_DONE), Mac::default()),
@@ -271,14 +292,36 @@ fn a_lone_wait_for_stores_is_where_the_halves_meet() {
 }
 
 /// A listed program's halves meet ahead of the instruction at its offset, as
-/// at a barrier there; no other offset and no other program gets one.
+/// at a barrier there. An offset that is no instruction every thread runs (one
+/// `ir` drops, the middle of one, or one behind a skip) places nothing, and
+/// the translation says so.
 #[test]
-fn a_listed_program_meets_where_it_is_listed_to() {
+fn a_listed_program_meets_where_it_is_listed_to_or_says_not() {
     let words = half_replaces_what_half_reads(LATE, S_NOP).0;
-    let barriers = |mac| lowered(&words, mac).expect("lowered").split_barriers;
-    assert_eq!(barriers(Mac::default()), 0);
-    assert_eq!(barriers(listed()), 1);
-    assert_eq!(barriers(Mac { meet_before: 2, ..Default::default() }), 0);
+    let barriers = |words: &[u32], meet_before| {
+        let _ = lower::take_meeting_places();
+        let mac = Mac { meet_before, ..Default::default() };
+        let n = lowered(words, mac).expect("lowered").split_barriers;
+        (n, lower::take_meeting_places())
+    };
+    let at = listed().meet_before;
+    assert_eq!(barriers(&words, 0), (0, None));
+    assert_eq!(barriers(&words, at), (1, Some(1)));
+    assert_eq!(barriers(&words, at - 4), (0, Some(0)), "the s_nop");
+    assert_eq!(barriers(&words, at + 2), (0, Some(0)), "inside an instruction");
+    let mut skipped = start();
+    skipped.extend([
+        cmp(0xc4, k(32), 0), // v_cmp_gt_u32 vcc, 32, v0
+        sop1(0x24, 16, 106), // s_and_saveexec_b64 s[16:17], vcc
+        0xBF88_0001,         // s_cbranch_execz over
+    ]);
+    let inside = 4 * skipped.len() as u32;
+    skipped.extend([v_mov(6, k(7)), sop1(0x04, 126, 16)]); // over: s_mov_b64 exec, s[16:17]
+    skipped.extend(buffer_dword(true, 6, 1));
+    skipped.push(S_ENDPGM);
+    assert_eq!(barriers(&skipped, inside), (0, Some(0)), "behind a skip");
+    let (behind, at) = behind_a_branch_on_vcc(LATE);
+    assert_eq!(barriers(&behind, at), (1, Some(1)), "behind a branch on VCC");
     assert_eq!(super::far_trees_meeting("1c4b3c0547e3e6fa"), 0x51f8);
     assert_eq!(super::far_trees_meeting("0000000000000000"), 0);
 }

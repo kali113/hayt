@@ -1478,6 +1478,13 @@ pub(crate) fn host_shader_with_path(
                 (Err(_), None) => tracing::info!(hash = %hash, program = %program, "ray queries: not used for this program: it did not translate"),
             }
         }
+        if options.meet_before != 0 {
+            let places = hayt_shader::emit::listed_meeting_places().unwrap_or(0);
+            if places == 0 && made.is_ok() {
+                let hash = blake3::hash(c).to_hex()[..16].to_owned();
+                tracing::warn!(hash = %hash, offset = options.meet_before, "the halves of this listed program meet nowhere: the listed offset is no instruction every thread runs");
+            }
+        }
         made.map_err(|e| e.to_string())
     };
     let translate = |c: &[u8]| guarded(blake3::hash(c), || unguarded(c));

@@ -95,7 +95,7 @@ pub(crate) use mac::take_uav_size_queries;
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use together::together_blocks;
-pub(crate) use uav_order::{set_halves_order, take_halves_order};
+pub(crate) use uav_order::{set_halves_order, set_meeting_places, take_halves_order, take_meeting_places};
 #[cfg(test)]
 use barriers::split_wave_barriers;
 use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
@@ -1172,8 +1172,15 @@ impl<'a> Lower<'a> {
             }
             // Mac: and where a listed program's code relies on the console
             // wave having read what some of its lanes then replace.
-            if x.mac.meet_before != 0 && uav_order::applies(x) {
-                let listed = barriers::at_offset(p, x.st, x.mac.meet_before as usize, lockstep);
+            // (How many places got it is told: an offset that is none
+            // must not go unseen.)
+            if x.mac.meet_before != 0 {
+                let listed = if uav_order::applies(x) {
+                    barriers::at_offset(p, x.st, x.mac.meet_before as usize, lockstep)
+                } else {
+                    Set::default()
+                };
+                set_meeting_places(Some(listed.len() as u32));
                 split_fenced |= !listed.is_empty();
                 split_barriers.extend(listed);
             }
