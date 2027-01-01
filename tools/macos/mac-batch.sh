@@ -246,7 +246,10 @@ lane() {
                 cd "$1" || exit 1
                 PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
                 rc=0
-                cargo test -q --no-fail-fast -p hayt-recomp -p hayt-native || rc=1
+                cargo test -q --no-fail-fast -p hayt-recomp || rc=1
+                # The host in release, as it is run: without optimisation its tests do not link on a Mac.
+                CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+                    cargo test -q --release --no-fail-fast -p hayt-native || rc=1
                 if [ -x /opt/homebrew/opt/llvm/bin/llvm-dlltool ] && [ -x /opt/homebrew/opt/lld/bin/ld.lld ] &&
                     [ -d /opt/homebrew/opt/mingw-w64 ]; then
                     cargo test -q -p hayt-rt --test missed || rc=1
