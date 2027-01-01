@@ -932,6 +932,17 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
                 int(self, r)
             }
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                // src0 into the low half, src1 into the high one.
+                let signed = name == "v_cvt_pknorm_i16_f32";
+                let (a, bb) = (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?);
+                let lo = self.cvt_norm_f32(a, signed);
+                let hi = self.cvt_norm_f32(bb, signed);
+                let sh = self.s.m.i32(16);
+                let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
+                let r = self.s.m.bin(c, Bin::Or, lo, hi);
+                int(self, r)
+            }
             "v_pack_b32_f16" => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
                 // the sign bit) into the low and high half.

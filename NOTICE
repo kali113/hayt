@@ -687,6 +687,9 @@ GPL-3.0-or-later), changed for Hayt:
   helper lanes take the host's answer while a covered lane is left.
 - crates/hayt-shader/src/emit/lower/buffer.rs (commit c7d6963):
   buffer_atomic_sub translates.
+- crates/hayt-shader/src/emit/lower/valu.rs and valu16.rs: the packed f32
+  norms, which MetalVI (https://github.com/Aoody743/MetalVI,
+  GPL-3.0-or-later) showed were missing (bb7b1d5, a0d9ff6).
 
 The bound a conservative depth output declares to the GPU
 (crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by

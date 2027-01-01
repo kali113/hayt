@@ -2826,3 +2826,12 @@ fn a_buffer_atomic_subtraction_adds_the_negation() {
         }
     }
 }
+
+/// `v_cvt_pknorm_i16_f32` and `v_cvt_pknorm_u16_f32` translate.
+#[test]
+fn packed_norms_translate() {
+    for op in [0x368u32, 0x369] {
+        // v_cvt_pknorm_<i16|u16>_f32 v0, v1, v2
+        lower_valu(&[0xD400_0000 | op << 16, 0x0002_0501]).unwrap_or_else(|e| panic!("{op:#x}: {e}"));
+    }
+}

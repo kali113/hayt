@@ -445,6 +445,67 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, r, m16))
     }
 
+    /// [`Self::cvt_norm16`] of an f32 (`v_cvt_pknorm_i16_f32` and `_u16_`):
+    /// `x` times 32767 (signed) or 65535, rounded to nearest even once from
+    /// the exact product, in the low 16 bits; |x| >= 1 saturates, a negative
+    /// unsigned value and NaN give 0.
+    pub(super) fn cvt_norm_f32(&mut self, x: V, signed: bool) -> V {
+        let c = self.cur;
+        let (i32t, i64t) = (self.s.t.i32, self.s.m.int(64));
+        let bits = self.as_int(x);
+        let (k0, k1) = (self.s.m.i32(0), self.s.m.i32(1));
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let mag = self.s.m.bin(c, Bin::And, bits, mask);
+        let neg = self.s.m.cmp(c, pred::SLT, bits, k0);
+        // |x| < 1: x = man * 2^-s with man < 2^24 and s >= 24. A subnormal is
+        // far below half a step whatever its significand is taken to be.
+        let k23 = self.s.m.i32(23);
+        let exp = self.s.m.bin(c, Bin::LShr, mag, k23);
+        let (low23, one23) = (self.s.m.i32(0x7F_FFFF), self.s.m.i32(0x80_0000));
+        let man = self.s.m.bin(c, Bin::And, mag, low23);
+        let man = self.s.m.bin(c, Bin::Or, man, one23);
+        let k150 = self.s.m.i32(150);
+        let sh = self.s.m.bin(c, Bin::Sub, k150, exp);
+        let k63 = self.s.m.i32(63);
+        let far = self.s.m.cmp(c, pred::IUGT, sh, k63);
+        let sh = self.s.m.select(c, far, k63, sh);
+        let scale: u32 = if signed { 0x7FFF } else { 0xFFFF };
+        let ks = self.s.m.i32(scale);
+        let man = self.s.m.cast(c, Cast::ZExt, man, i64t);
+        let wide = self.s.m.cast(c, Cast::ZExt, ks, i64t);
+        let product = self.s.m.bin(c, Bin::Mul, man, wide);
+        let sh = self.s.m.cast(c, Cast::ZExt, sh, i64t);
+        let (z, one) = (self.s.m.int_const(i64t, 0), self.s.m.int_const(i64t, 1));
+        let q = self.s.m.bin(c, Bin::LShr, product, sh);
+        let unit = self.s.m.bin(c, Bin::Shl, one, sh);
+        let below = self.s.m.bin(c, Bin::Sub, unit, one);
+        let rem = self.s.m.bin(c, Bin::And, product, below);
+        let half = self.s.m.bin(c, Bin::LShr, unit, one);
+        let above = self.s.m.cmp(c, pred::IUGT, rem, half);
+        let tie = self.s.m.cmp(c, pred::EQ, rem, half);
+        let odd = self.s.m.bin(c, Bin::And, q, one);
+        let odd = self.s.m.cmp(c, pred::NE, odd, z);
+        let tie_up = self.s.m.bin(c, Bin::And, tie, odd);
+        let up = self.s.m.bin(c, Bin::Or, above, tie_up);
+        let q = self.s.m.cast(c, Cast::Trunc, q, i32t);
+        let up = self.s.m.select(c, up, k1, k0);
+        let r = self.s.m.bin(c, Bin::Add, q, up);
+        let big_from = self.s.m.i32(1.0f32.to_bits());
+        let big = self.s.m.cmp(c, pred::IUGE, mag, big_from);
+        let r = self.s.m.select(c, big, ks, r);
+        let r = if signed {
+            let n = self.s.m.bin(c, Bin::Sub, k0, r);
+            self.s.m.select(c, neg, n, r)
+        } else {
+            self.s.m.select(c, neg, k0, r)
+        };
+        let inf = self.s.m.i32(0x7F80_0000);
+        let nan = self.s.m.cmp(c, pred::IUGT, mag, inf);
+        let r = self.s.m.select(c, nan, k0, r);
+        let m16 = self.s.m.i32(0xFFFF);
+        self.s.m.bin(c, Bin::And, r, m16)
+    }
+
     /// Half `high` of source `k` of a packed (VOP3P) operation, in the low
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
