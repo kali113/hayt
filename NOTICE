@@ -675,6 +675,10 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   kernels). Found in VIctory-SebMac
   (https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac, commits 7674f40,
   1ea94f2 and e3cc9af), written for Hayt.
+- bridge/metal/clamp-source.h, the clamp jobs in bridge/metal and
+  crates/hayt-gpu/src/metal/stream.rs: an indirect budget per command list in a
+  command buffer that holds many. Found in Palmera
+  (https://github.com/maxritter/palmera, GPL-3.0-or-later), written for Hayt.
 
 No game files
 -------------

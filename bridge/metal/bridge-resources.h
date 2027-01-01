@@ -438,8 +438,9 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (%.1f%%, gaps>1ms %llu ms/%llu) in %llu CBs",
                   _gbusy, _gidle, _gpct,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
-    snprintf(line + n, sizeof line - n, " (before commit %llu ms) | indirect scratch skipped %llu submits, %llu KiB avoided",
-             atomic_exchange(&gap_late_ns, 0) / 1000000, atomic_exchange(&scratch_skips, 0), atomic_exchange(&scratch_saved, 0) / 1024);
+    snprintf(line + n, sizeof line - n, " (before commit %llu ms) | indirect scratch skipped %llu submits, %llu KiB avoided | indirect records cut %llu",
+             atomic_exchange(&gap_late_ns, 0) / 1000000, atomic_exchange(&scratch_skips, 0), atomic_exchange(&scratch_saved, 0) / 1024,
+             atomic_exchange(&clamp_cut, 0));
     fprintf(stderr, "%s\n", line);
 }
 // HAYT_METAL_COMMIT_LOG=1 (with HAYT_METAL_HITCH_MS): a line for each call of 5 ms or more but the wait for a

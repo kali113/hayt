@@ -3,7 +3,9 @@
 // index counts to 2^24, instances to 2^26 vertex instances, groups to
 // 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
 // dispatches one-dimensional, and a budget of 2^27 vertex instances or
-// threads per command buffer past which records run empty. Records past
+// threads per command list past which records run empty (a command buffer
+// holds many lists: each job names its list's budget word, and word 1 of
+// the scratch counts the records cut). Records past
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
@@ -41,12 +43,14 @@ static const char *CLAMP_SOURCE =
     "struct ClampJob {\n"
     "    ulong in_gpu;\n"
     "    ulong count_gpu;\n"
-    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, budget;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
     "                        uint lane [[thread_index_in_threadgroup]]) {\n"
     "    ClampJob r = jobs[tg];\n"
+    "    device atomic_uint *cuts = budget + 1;\n"
+    "    budget += r.budget;\n"
     "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
     "    device const uint *count = (device const uint *)r.count_gpu;\n"
     "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
@@ -67,6 +71,7 @@ static const char *CLAMP_SOURCE =
     "            if (cost <= (1u << 27) - min(used, 1u << 27)) {\n"
     "                atomic_fetch_add_explicit(budget, cost, memory_order_relaxed);\n"
     "            } else {\n"
+    "                atomic_fetch_add_explicit(cuts, 1, memory_order_relaxed);\n"
     "                dest[0] = 0;\n"
     "                if (r.kind >= 4) { dest[5] = 0; dest[6] = 0; dest[7] = 0; }\n"
     "            }\n"
@@ -95,6 +100,7 @@ static const char *CLAMP_SOURCE =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (costs[lane] == 0xffffffffu) {\n"
+    "            atomic_fetch_add_explicit(cuts, 1, memory_order_relaxed);\n"
     "            d[0] = 0;\n"
     "            if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
     "        }\n"

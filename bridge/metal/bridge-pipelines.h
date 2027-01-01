@@ -2036,9 +2036,32 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
-    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, budget;
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
+
+// Each command list has a budget of its own in a command buffer that holds many (clamp-source.h). A list's indirect
+// commands carry its number in the high half of their `widest` operand; the first list's budget word is the
+// scratch's first, and each change of list takes 16 fresh bytes of the scratch (the sizing pass allows for one a
+// command). Word 1 counts the records cut.
+struct clamp_budget { u64 list; uint32_t word, seen; };
+static uint32_t clamp_budget_word(struct clamp_budget *b, u64 widest, id<MTLBuffer> scratch, u64 *scratch_used)
+{
+    const u64 list = widest >> 32;
+    if (b->seen && list != b->list) {
+        memset((uint8_t *)scratch.contents + *scratch_used, 0, 16);
+        b->word = (uint32_t)(*scratch_used / 4);
+        *scratch_used += 16;
+    }
+    b->list = list;
+    b->seen = 1;
+    return b->word;
+}
+// (The GPU has finished with a buffer taken again.)
+static void clamp_cuts_note(id<MTLBuffer> scratch)
+{
+    atomic_fetch_add(&clamp_cut, ((const uint32_t *)scratch.contents)[1]);
+}
 
 // Keep the sizing pass and the encoder on the same direct path. The input
 // starts at the first operand after the K_INDIRECT header.
