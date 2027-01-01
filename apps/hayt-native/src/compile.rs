@@ -583,6 +583,35 @@ impl Build<'_> {
     }
 }
 
+/// What a finished translation was made from and left in its output folder: a hash of `inputs`, then the name,
+/// size and time of every file with one of the `extensions`. While it reads the same, there is nothing to do.
+pub fn stamp(inputs: &[&[u8]], dir: &Path, extensions: &[&str]) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for input in inputs {
+        add(&mut h, input);
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| extensions.iter().any(|x| e == *x)) {
+            let meta = entry.metadata()?;
+            let at = meta
+                .modified()?
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default();
+            files.push(format!(
+                "{} {} {}\n",
+                entry.file_name().to_string_lossy(),
+                meta.len(),
+                at.as_nanos()
+            ));
+        }
+    }
+    files.sort();
+    Ok(format!("{}\n{}", h.finalize().to_hex(), files.concat()))
+}
+
 /// Whether `text` is a translated file as the lifter starts one: the image base, then `rt.h`.
 fn starts_with_the_runtime_header(text: &[u8]) -> bool {
     let mut lines = text.split(|&b| b == b'\n');
@@ -783,6 +812,24 @@ mod tests {
         };
         let pch = build.precompile().expect("rt.h precompiles");
         assert_eq!(object(None), object(Some(&pch)));
+    }
+
+    #[test]
+    fn a_stamp_changes_with_the_inputs_and_the_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.c"), "int a;").unwrap();
+        std::fs::write(dir.path().join("guest.dylib"), "x").unwrap();
+        let of = |inputs: &[&[u8]]| stamp(inputs, dir.path(), &["c", "dylib"]).unwrap();
+        let first = of(&[b"title", b"translator"]);
+        assert_eq!(first, of(&[b"title", b"translator"]));
+        assert_ne!(first, of(&[b"title", b"another translator"]));
+        // Not a file that the translation leaves, so not part of it.
+        std::fs::write(dir.path().join("rt.h.pch"), "y").unwrap();
+        assert_eq!(first, of(&[b"title", b"translator"]));
+        std::fs::write(dir.path().join("a.c"), "int b = 1;").unwrap();
+        assert_ne!(first, of(&[b"title", b"translator"]));
+        std::fs::remove_file(dir.path().join("guest.dylib")).unwrap();
+        assert!(!of(&[b"title", b"translator"]).contains("guest.dylib"));
     }
 
     /// Slow, so it is run by hand or in CI: `cargo test -p hayt-native -- --ignored`.

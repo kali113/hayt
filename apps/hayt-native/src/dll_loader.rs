@@ -61,6 +61,9 @@ impl DllExportIndex {
     }
 }
 
+#[cfg(target_os = "macos")]
+const CLANG: &str = "/usr/bin/clang";
+
 /// Compiles translated sources with [`hayt_recomp::native_cflags`], objects kept between runs.
 #[cfg(target_os = "macos")]
 pub fn compile(
@@ -75,7 +78,7 @@ pub fn compile(
     let mut ldflags = vec!["-arch", "arm64", "-shared"];
     ldflags.extend_from_slice(extra_ldflags);
     crate::compile::Build {
-        clang: Path::new("/usr/bin/clang"),
+        clang: Path::new(CLANG),
         cflags: &cflags,
         ldflags: &ldflags,
         include_dir: work,
@@ -94,6 +97,35 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
         .with_context(|| format!("creating output dir {}", out_dir.display()))?;
     let bytes = std::fs::read(dll_path)
         .with_context(|| format!("reading DLL {}", dll_path.display()))?;
+    // Lifting alone takes long enough to be worth skipping when the title, this translator, clang and its flags, and
+    // what the last run left here are all as they were.
+    let translator = std::env::current_exe()
+        .and_then(std::fs::read)
+        .context("reading this translator")?;
+    let clang = std::process::Command::new(CLANG)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running {CLANG} --version"))?
+        .stdout;
+    let flags = hayt_recomp::native_cflags().join(" ");
+    let inputs = [&bytes[..], &translator, &clang, flags.as_bytes()];
+    let dylib = out_dir.join("guest.dylib");
+    let record = out_dir.join("translated");
+    let now = || crate::compile::stamp(&inputs, out_dir, &["c", "h", "dylib"]);
+    if let Ok(text) = std::fs::read_to_string(&record)
+        && let Some((counts, stamp)) = text.split_once('\n')
+        && dylib.is_file()
+        && stamp == now()?
+        && let [n_funcs, n_lifted, n_stubs, n_units] = counts
+            .split(' ')
+            .filter_map(|n| n.parse().ok())
+            .collect::<Vec<usize>>()[..]
+    {
+        eprintln!("hayt-native: nothing changed since the last translation into {}", out_dir.display());
+        return Ok((n_funcs, n_lifted, n_stubs, n_units, dylib));
+    }
+    // A stopped run must not leave a record of the one before.
+    let _ = std::fs::remove_file(&record);
     let img = hayt_recomp::Image::parse(&bytes)
         .with_context(|| format!("parsing DLL {}", dll_path.display()))?;
     let (n_funcs, n_lifted, stubs, n_units) =
@@ -108,7 +140,6 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
         }
     }
     c_files.sort();
-    let dylib = out_dir.join("guest.dylib");
     compile(out_dir, &c_files, &dylib, &[], &[]).with_context(|| {
         format!(
             "compiling lifted DLL {} ({n_lifted}/{n_funcs} lifted, {} stubs, {n_units} units)",
@@ -116,6 +147,8 @@ pub fn lift_dll(dll_path: &Path, out_dir: &Path) -> Result<(usize, usize, usize,
             stubs.len()
         )
     })?;
+    std::fs::write(&record, format!("{n_funcs} {n_lifted} {} {n_units}\n{}", stubs.len(), now()?))
+        .with_context(|| format!("writing {}", record.display()))?;
     Ok((n_funcs, n_lifted, stubs.len(), n_units, dylib))
 }
 
