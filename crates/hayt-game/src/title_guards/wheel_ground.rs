@@ -6,7 +6,9 @@
 
 #[cfg(any(windows, test))]
 use super::asm::{Code, IF_ZERO, Label};
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `vmovaps [r14+rdi+2450h], xmm6`: the speed set to zero.
 const ZEROED: Site = Site { at: 0x2C_76E2, bytes: &[0xC4, 0xC1, 0x78, 0x29, 0xB4, 0x3E, 0x50, 0x24, 0x00, 0x00] };

@@ -6,7 +6,9 @@
 
 #[cfg(any(windows, test))]
 use super::asm::{Code, IF_ZERO, Label};
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// One read of `[rax+8Ch]`, rax the entrance, and where to go without it.
 struct Read {

@@ -3,7 +3,9 @@
 //! that answers null, which its callers test for; the stop is made a jump to
 //! it. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `xor edi, edi; jmp` to the end, then the `int3` and the `xor edi, edi`
 /// behind it.

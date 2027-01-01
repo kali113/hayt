@@ -3,7 +3,9 @@
 //! gone, with its memory cleared, has none, and the title faults. Such a child
 //! is left out. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `mov rax, [r15]; call [rax+28h]`: the state passed on.
 const PASS_ON: Site = Site { at: 0xDA_B0EE, bytes: &[0x49, 0x8B, 0x07, 0xFF, 0x50, 0x28] };

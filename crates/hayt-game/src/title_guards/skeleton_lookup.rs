@@ -7,7 +7,9 @@
 
 #[cfg(any(windows, test))]
 use super::asm::{Code, IF_NOT_BELOW, IF_ZERO, Label};
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `mov rax, [rsp+68h]; mov [rsp+78h], rcx`, with both things looked up.
 const THINGS: Site = Site { at: 0x131_A8B8, bytes: &[0x48, 0x8B, 0x44, 0x24, 0x68, 0x48, 0x89, 0x4C, 0x24, 0x78] };

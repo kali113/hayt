@@ -8,7 +8,9 @@
 
 #[cfg(any(windows, test))]
 use super::asm::{Code, IF_NOT_ZERO, IF_ZERO, Label};
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `mov ebx, [rcx+78h]; mov r14, [rcx+80h]; mov rsi, r8; mov rdi, rdx`: the
 /// reading of the table of colliders.

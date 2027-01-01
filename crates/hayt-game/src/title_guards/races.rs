@@ -16,7 +16,9 @@
 
 #[cfg(any(windows, test))]
 use super::asm::{Code, IF_ZERO, Label};
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `mov rax, [rdi+10h]`: what the request holds, read for the last time.
 const HELD: Site = Site { at: 0x1EC_8C2F, bytes: &[0x48, 0x8B, 0x47, 0x10] };

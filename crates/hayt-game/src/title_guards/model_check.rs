@@ -3,7 +3,9 @@
 //! with "not loaded" now. Adapted from earlier GPL-3.0-or-later projects (see
 //! NOTICE).
 
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `and eax, 0FFFFFFFh; cmp eax, 0FFFFFFFh; je` to the branch for no model.
 const TEST: Site =

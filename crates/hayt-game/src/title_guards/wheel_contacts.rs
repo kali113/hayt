@@ -7,7 +7,9 @@
 
 #[cfg(any(windows, test))]
 use super::asm::Code;
-use super::{Site, Title};
+use super::Site;
+#[cfg(windows)]
+use super::Title;
 
 /// `mov rax, [rcx+0C0h]`.
 const READ: Site = Site { at: 0x518_D317, bytes: &[0x48, 0x8B, 0x81, 0xC0, 0x00, 0x00, 0x00] };
