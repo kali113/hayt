@@ -135,13 +135,18 @@ static inline void occ_attach_scratch(struct occ_state *st, id pass_desc, NSMuta
 static inline void occ_record_end(struct occ_state *st, int for_split)
 {
     if (!st->active) return;
-    if (st->count < OCC_BATCH_MAX && st->cur_heap) {
-        struct occ_rec *r = &st->recs[st->count++];
-        r->heap_addr = st->cur_heap.gpuAddress;
-        r->slot = st->cur_slot;
-        r->index = st->cur_idx;
-        r->accum = st->cur_accum;
-        r->pad = 0;
+    if (st->cur_heap) {
+        // The accumulate kernel takes a batch's records side by side, so one result is one record: a query begun
+        // and ended again (in a pass, or in passes made one) takes the earlier one's place, as the last one counts.
+        const uint64_t heap = st->cur_heap.gpuAddress;
+        uint32_t at = st->count;
+        if (!st->cur_accum)
+            for (uint32_t i = 0; i < st->count; i++)
+                if (st->recs[i].index == st->cur_idx && st->recs[i].heap_addr == heap) { at = i; break; }
+        if (at < OCC_BATCH_MAX) {
+            st->recs[at] = (struct occ_rec){ .heap_addr = heap, .slot = st->cur_slot, .index = st->cur_idx, .accum = st->cur_accum };
+            if (at == st->count) st->count++;
+        }
     }
     if (for_split) {
         st->pending_resume = 1;
