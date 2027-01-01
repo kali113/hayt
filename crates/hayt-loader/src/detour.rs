@@ -163,12 +163,20 @@ pub unsafe fn detour(
     Ok(())
 }
 
+/// Whether a jump or call with a 32-bit displacement may name a hook of ours.
+/// Not on ARM64EC: the hook is ARM64 code among the x64 code of the title.
+/// FEX, translating several blocks at a time (`FEX_MULTIBLOCK=1`, as a launch
+/// has it), follows a relative branch and reads the code there as x64. Only an
+/// indirect branch is looked up in the map of which code is ARM64.
+const DIRECT: bool = !cfg!(target_arch = "arm64ec");
+
 /// The 32-bit displacement that takes a five-byte jump or call at `target`
-/// to `hook`: to the hook itself where it is in reach, else to a relay
-/// (`jmp [rip+0]; <hook>`) in a page of ours near `target`.
+/// to `hook`: to the hook itself where it is in reach and may be named
+/// ([`DIRECT`]), else to a relay (`jmp [rip+0]; <hook>`) in a page of ours
+/// near `target`.
 fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     let aim = |to: usize| i32::try_from(to as i64 - (target + 5) as i64).ok();
-    if let Some(jump) = aim(hook) {
+    if DIRECT && let Some(jump) = aim(hook) {
         return Ok(jump);
     }
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -475,6 +483,17 @@ mod tests {
         let target = function(5);
         // SAFETY: the five bytes are the whole `mov`, and nothing runs them now.
         unsafe { replace(target, &[0xB8, 5, 0, 0, 0], nine as *const () as usize) }.unwrap();
+        assert_eq!(call(target), 9);
+    }
+
+    #[test]
+    fn a_call_site_near_the_hook_reaches_it() {
+        // sub rsp, 28h; call itself; add rsp, 28h; ret
+        let code = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        let target = place_stub(call as *const () as usize, &code).unwrap();
+        // SAFETY: mapped code of ours that nothing runs now; the hook takes
+        // and answers what the call does.
+        unsafe { call_site(target + 4, &[0xE8, 0, 0, 0, 0], nine as *const () as usize) }.unwrap();
         assert_eq!(call(target), 9);
     }
 
