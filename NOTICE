@@ -699,6 +699,11 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   commit b87e84f3 by MarvinCdr), changed for Hayt.
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- crates/hayt-ultrawide/src/patches.rs (ui_cave and ui_cave_tests): a UI
+  matrix is scaled in both directions or not at all, from WinMac PR #931 by
+  yegormi, changed for Hayt.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------
