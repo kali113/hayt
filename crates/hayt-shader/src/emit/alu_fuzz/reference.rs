@@ -1343,6 +1343,11 @@ impl Wave {
             }
         }
         let (mut x, mut t) = self.lane(i.src[k], ty, from);
+        // The free payload of an f32's NaN as the low dword of a double that
+        // is a number: bits of its value.
+        if t == NAN && ty == Ty::F64 && !f64::from_bits(x).is_nan() {
+            t = OPEN;
+        }
         if let Some(s) = i.sdwa {
             let (shift, bits) = sdwa_field(s.src_sel[k]);
             if bits < 32 {

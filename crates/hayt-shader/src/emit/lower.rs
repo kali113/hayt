@@ -75,6 +75,7 @@ mod valu;
 mod valu16;
 mod image;
 mod interp;
+mod lane_handover;
 pub(crate) mod lane_slots;
 mod export;
 mod cfg;
@@ -572,6 +573,8 @@ struct Lower<'a> {
     halves: bool,
     /// Lanes of VGPRs that hold scalars, carried per thread (`lane_slots`).
     lane_slots: lane_slots::Slots,
+    /// Lane writes some lanes go round (`lane_handover`).
+    lane_handover: lane_handover::State,
     /// Why such a program cannot run in halves.
     halves_refused: Option<Why>,
     /// [`Lower::relabelled_flat`], once made.
@@ -1296,6 +1299,7 @@ impl<'a> Lower<'a> {
             entry_handles: Map::default(),
             join_handles: Map::default(),
             edges: Map::default(),
+            lane_handover: Default::default(),
             lane_slots: Default::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1680,6 +1684,13 @@ impl<'a> Lower<'a> {
         if self.lane_slots_wanted() {
             self.lane_slots = lane_slots::plan(p, &self.x.st.restored);
         }
+        let kept = self.kept;
+        let regions: &[lane_handover::Region] = if self.console_lanes {
+            let found = kept.lane_regions.get_or_init(|| self.lane_regions());
+            found.as_ref().map_err(|&at| unsupported(at, lane_handover::MISSED))?
+        } else {
+            &[]
+        };
         self.inputs()?;
         // Mac (`Options::thread_counts`): EXEC on entry is the lanes a
         // dispatch counted in threads launches.
@@ -1718,6 +1729,7 @@ impl<'a> Lower<'a> {
                 self.vals.insert(phi.value, val);
                 self.lane_slot_phis(b, i, phi.value);
             }
+            self.enter_lane_regions(b, regions);
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -1756,6 +1768,7 @@ impl<'a> Lower<'a> {
             self.level = self.cur;
             self.exit(b)?;
         }
+        self.fill_lane_handover(regions);
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data: Vec<_> = self.user_reads.values().copied().collect();

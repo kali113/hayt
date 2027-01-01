@@ -1595,7 +1595,9 @@ impl<'a> Lanes<'a> {
                         self.scc_lane.insert(scc, m);
                     }
                 }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
+                // `s_cmp_eq/lg` of two masks: "no lane differs" per lane.
+                // Against data it is one answer for the wave: a lane's own
+                // bit of the data says nothing of the others'.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
@@ -1604,8 +1606,10 @@ impl<'a> Lanes<'a> {
                         .strip_suffix(width)
                         .is_some_and(|r| r == "eq_u" || r == "lg_u")
                     && let [a, c] = &src[..]
-                    && let (Some((a, _)), Some((c, _))) =
+                    && let (Some((a, mask_a)), Some((c, mask_c))) =
                         (self.operand(inst, a), self.operand(inst, c))
+                    && (mask_a || matches!(a, Bool::FALSE | Bool::TRUE))
+                    && (mask_c || matches!(c, Bool::FALSE | Bool::TRUE))
                 {
                     let ne = self.b.xor(a, c);
                     let m = if rest.starts_with("eq") {

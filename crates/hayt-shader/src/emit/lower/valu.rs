@@ -1169,6 +1169,7 @@ impl<'a> Lower<'a> {
                     let (w, from) = (inst.write(Reg::V(reg)), inst.read(Reg::V(reg)));
                     let scalar = !matches!(v.src.first(), Some(Operand::Vector { .. }));
                     self.lane_slot_write(w, from, k, scalar.then_some(a));
+                    self.keep_lane_write((reg, k), a);
                 }
                 self.write_i(inst, r, None)
             }

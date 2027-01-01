@@ -183,6 +183,7 @@ pub(super) struct Kept {
     // lockstep plan stay fixed even as retries mark more phis missing.
     pub(super) definitions: std::cell::OnceCell<(Map<Value, Site>, Map<Value, Site>)>,
     pub(super) steps: std::cell::OnceCell<Vec<bool>>,
+    pub(super) lane_regions: std::cell::OnceCell<Result<Vec<lane_handover::Region>, usize>>,
     pub(super) uniform: std::cell::OnceCell<HashSet<Value>>,
     pub(super) order: std::cell::OnceCell<Option<uav_order::Order>>,
     pub(super) resource_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,

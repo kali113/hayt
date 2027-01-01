@@ -12,8 +12,8 @@
 //! ```
 //!
 //! `plain` translates with no clean-up passes and no fast forms. With
-//! `HAYT_ALU_FUZZ_SHOW=1` a failing program is printed as the translator
-//! disassembles it. `MTL_SHADER_VALIDATION=1` reaches the runner.
+//! `HAYT_ALU_FUZZ_SHOW=1` a failing program is also printed whole, before it
+//! is cut down. `MTL_SHADER_VALIDATION=1` reaches the runner.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -1759,6 +1759,9 @@ fn alu_fuzz() {
                         failures.push((case.seed, d));
                         continue;
                     }
+                    if std::env::var_os("HAYT_ALU_FUZZ_SHOW").is_some() {
+                        eprintln!("seed {}, whole: {d}\n{}", case.seed, case.text());
+                    }
                     let small = fuzz.minimise(case.clone());
                     let d = fuzz.bad(&small).unwrap_or(d);
                     let text = small.text();
@@ -2066,4 +2069,59 @@ fn a_packed_f16_multiply_add_rounds_once() {
     for plain in [false, true] {
         hand_as("fma16", plain, true, vec![("fma16", false, 32, body.clone())]);
     }
+}
+
+/// `s_cmp_eq/lg_u64` of EXEC or VCC and a data pair is one answer for the
+/// wave, not each lane's own bit of the two.
+#[test]
+fn a_compare_of_a_lane_mask_and_data_is_one_answer_for_the_wave() {
+    use Src::{Inline, S};
+    let set = |x| vec![make("v_mov_b32", 6, &[Inline(x)], "b>b")];
+    let mut shapes = Vec::new();
+    for name in ["s_cmp_lg_u64", "s_cmp_eq_u64"] {
+        for src in [[S(12), S(EXEC_LO)], [S(EXEC_LO), S(12)], [S(14), S(VCC_LO)], [S(EXEC_LO), Inline(133)]] {
+            let cmp = make_inst(name, 0, &src, "qq>b");
+            shapes.push((name, true, 64, vec![Node::Uniform { cmp, then: set(129), other: set(130) }]));
+        }
+        // The same numbers: equal.
+        let copy = make("s_mov_b64", 12, &[S(EXEC_LO)], "q>q");
+        let halves = make("s_add_u32", 12, &[S(12), Inline(128)], "bb>b");
+        let cmp = make_inst(name, 0, &[S(12), S(EXEC_LO)], "qq>b");
+        shapes.push((name, true, 64, vec![copy, halves, Node::Uniform { cmp, then: set(129), other: set(130) }]));
+    }
+    hand("m6", shapes);
+}
+
+/// `v_writelane_b32` writes its lane whatever EXEC is: also one that went
+/// round the branch the write is in.
+#[test]
+fn a_lane_write_in_a_branch_reaches_the_lanes_outside_it() {
+    use Src::{Inline, S, V};
+    let write = |v, s, k: u8| make("v_writelane_b32", v, &[s, Inline(128 + k)], "bb>b");
+    let mov = |v, x: u8| make("v_mov_b32", v, &[Inline(128 + x)], "b>b");
+    let below = |n: u8| make_inst("v_cmp_gt_u32", 0, &[Inline(128 + n), V(0)], "bb>b");
+    let when = |n, then, other: Option<Vec<Node>>| Node::If { cmp: below(n), save: 24, then, other };
+    let inner = |n, then| Node::If { cmp: below(n), save: 26, then, other: None };
+    let mut shapes: Vec<(&str, bool, u32, Vec<Node>)> = vec![];
+    for (wave64, threads) in [(false, 32), (false, 64), (false, 16), (true, 32), (true, 64), (true, 128)] {
+        let last = if threads == 16 { 15 } else { 31 };
+        let far = if wave64 && threads > 32 { 45 } else { last };
+        shapes.extend([
+            ("outside", wave64, threads, vec![when(2, vec![write(5, S(14), last)], None)]),
+            ("the other half", wave64, threads, vec![when(2, vec![write(5, S(14), far), write(6, Inline(137), far)], None)]),
+            ("inside", wave64, threads, vec![when(20, vec![write(5, S(14), 3)], None)]),
+            ("nobody runs it", wave64, threads, vec![when(0, vec![write(5, S(14), 3)], None)]),
+            ("then over it", wave64, threads, vec![when(2, vec![write(5, S(14), last), mov(5, 9)], None)]),
+            ("the else writes it", wave64, threads, vec![when(2, vec![write(5, S(14), last)], Some(vec![mov(5, 9)]))]),
+            ("in the else", wave64, threads, vec![when(2, vec![mov(5, 9)], Some(vec![write(5, S(14), 1)]))]),
+            ("nested", wave64, threads, vec![when(9, vec![inner(2, vec![write(5, S(14), last)])], None)]),
+            ("nested, kept", wave64, threads, vec![when(9, vec![inner(2, vec![write(5, S(14), 7)]), mov(5, 9)], None)]),
+            ("the later one", wave64, threads, vec![when(9, vec![write(5, S(14), last), inner(2, vec![write(5, S(15), last)])], None)]),
+            ("read in a lane", wave64, threads, vec![
+                when(2, vec![write(5, S(14), last)], None),
+                make("v_readlane_b32", 16, &[V(5), Inline(128 + last)], "bb>b"),
+            ]),
+        ]);
+    }
+    hand("m5", shapes);
 }

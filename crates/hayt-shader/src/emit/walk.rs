@@ -603,7 +603,7 @@ impl Vgprs {
 /// Whether the new value `inst` writes in a lane is made of the old one: a
 /// MAC's sum, a swap's other side, a move into a range of registers, a write
 /// of part of a register (SDWA, `op_sel`, d16) or of one lane.
-fn keeps_some_of_destination(inst: &ir::Inst) -> bool {
+pub(super) fn keeps_some_of_destination(inst: &ir::Inst) -> bool {
     lower::reads_destination(inst.name())
         || inst.name() == "v_writelane_b32"
         || matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_some_and(|s| s.dst_sel < 6) || v.opsel != 0)
