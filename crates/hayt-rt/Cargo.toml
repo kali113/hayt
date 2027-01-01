@@ -19,7 +19,6 @@ hayt-platform.workspace = true
 workspace = true
 
 [dev-dependencies]
-hayt-core.workspace = true
 hayt-hle.workspace = true
-hayt-loader.workspace = true
+hayt-native-loader.workspace = true
 hayt-platform.workspace = true

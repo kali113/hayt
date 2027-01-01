@@ -5,10 +5,9 @@
 
 mod common;
 
-use hayt_hle::{HleResolver, HostPolicy, arm64, runtime};
-use hayt_loader::UnimplementedPolicy;
-use hayt_loader::native::NativeImage;
-use hayt_loader::native::dll::{WithTitleDlls, map_title_dll};
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::dll::{WithTitleDlls, map_title_dll};
+use hayt_native_loader::{NativeImage, call_win64};
 
 #[test]
 fn images_call_each_other_by_import_pointer_and_getprocaddress() {
@@ -35,23 +34,19 @@ fn images_call_each_other_by_import_pointer_and_getprocaddress() {
         // SAFETY: each image stays mapped for the process.
         unsafe { hayt_rt::attach_unit(unit, image.base() as *mut u8, image.len()).expect("attach") };
     }
-    for (name, image) in [("pa.dll", &main), ("pb.dll", b), ("pc.dll", c)] {
-        runtime::set_image_path(image.base(), &dir.join(name));
-    }
-    runtime::set_main_image(main.base());
 
-    let hle = HleResolver::new(HostPolicy::default());
-    let resolver = WithTitleDlls { inner: &hle };
+    let served = Host::default();
+    let resolver = WithTitleDlls { inner: &served };
     for image in [&main, b, c] {
-        let report = arm64::bind_imports(image, &resolver, UnimplementedPolicy::Trap).expect("bind");
+        let report = host::bind_imports(image, &resolver, Unserved::Refuse);
         assert!(report.missing.is_empty(), "{:?}", report.missing);
     }
     // The exe's imports of pb.dll are pb's own lifted functions, not thunks.
     assert!(report_title_imports(&main) > 0);
-    arm64::install();
+    host::install();
 
     // SAFETY (for every call): exports of the exe with the arguments they take.
-    let call = |name: &str, x: u64| unsafe { arm64::call_win64(main.export(name).unwrap(), &[x]) };
+    let call = |name: &str, x: u64| unsafe { call_win64(main.export(name).unwrap(), &[x]) };
     // exe -> pb by import table.
     assert_eq!(call("probe_import", 5), 15);
     // exe -> pb -> (pointer) exe -> pb: pb_apply calls back into the exe, which calls pb again.

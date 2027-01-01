@@ -533,9 +533,8 @@ name = "hayt-rt"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "hayt-core",
  "hayt-hle",
- "hayt-loader",
+ "hayt-native-loader",
  "hayt-pe",
  "hayt-platform",
  "hayt-recomp",

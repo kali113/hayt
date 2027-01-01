@@ -8,10 +8,9 @@
 
 mod common;
 
-use hayt_hle::{HleResolver, HostPolicy, arm64, runtime};
-use hayt_loader::UnimplementedPolicy;
-use hayt_loader::native::NativeImage;
-use hayt_loader::native::dll::{WithTitleDlls, map_title_dll};
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::dll::{WithTitleDlls, map_title_dll};
+use hayt_native_loader::{NativeImage, call_win64};
 
 #[test]
 fn cxx_throw_catch_rethrow_and_destructors_across_lifted_images() {
@@ -44,25 +43,24 @@ fn cxx_throw_catch_rethrow_and_destructors_across_lifted_images() {
         // SAFETY: each image stays mapped for the process.
         unsafe { hayt_rt::attach_unit(unit, image.base() as *mut u8, image.len()).expect("attach") };
     }
-    runtime::set_main_image(main.base());
-    let hle = HleResolver::new(HostPolicy::default());
-    let resolver = WithTitleDlls { inner: &hle };
+    let served = Host::default();
+    let resolver = WithTitleDlls { inner: &served };
     for image in [&main, v, b] {
-        let report = arm64::bind_imports(image, &resolver, UnimplementedPolicy::Trap).expect("bind");
+        let report = host::bind_imports(image, &resolver, Unserved::Refuse);
         assert!(report.missing.is_empty(), "{:?}", report.missing);
     }
-    arm64::install();
+    host::install();
 
     // SAFETY (for every call): exports of the exe with the arguments they take.
-    let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(main.export(name).unwrap(), args) } as u32 as i32;
+    let call = |name: &str, args: &[u64]| unsafe { call_win64(main.export(name).unwrap(), args) } as u32 as i32;
     let log_of = |name: &str, args: &[u64]| -> (i32, Vec<i32>) {
         let (reset, get) = (v.export("vc_log_reset").unwrap(), v.export("vc_log_get").unwrap());
         // SAFETY: the stand-in runtime's exports.
         unsafe {
-            arm64::call_win64(reset, &[]);
+            call_win64(reset, &[]);
             let r = call(name, args);
             let mut out = [0i32; 64];
-            let n = arm64::call_win64(get, &[out.as_mut_ptr() as u64]) as usize;
+            let n = call_win64(get, &[out.as_mut_ptr() as u64]) as usize;
             (r, out[..n].to_vec())
         }
     };

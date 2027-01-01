@@ -7,8 +7,8 @@ mod common;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use hayt_hle::arm64;
-use hayt_loader::native::NativeImage;
+use common::host;
+use hayt_native_loader::{NativeImage, call_win64};
 use hayt_rt::{Binding, Cpu, Lifted};
 
 static LIFTED: OnceLock<Lifted> = OnceLock::new();
@@ -66,12 +66,12 @@ fn a_host_function_stands_in_for_a_lifted_one_and_leaves_its_callers_stack_alone
     unsafe {
         hayt_rt::attach_unit(&unit, image.base() as *mut u8, image.len()).expect("attach")
     };
-    arm64::install();
+    host::install();
 
     // x * 3, and the sixteen numbers from x on that lie on the stack during the call.
     let expected = |x: u64| 3 * x + 16 * x + 120;
     // SAFETY: an export with the arguments it takes.
-    let got = unsafe { arm64::call_win64(address("live"), &[address("carrier") as u64, 5]) };
+    let got = unsafe { call_win64(address("live"), &[address("carrier") as u64, 5]) };
     assert_eq!(got, expected(5));
     assert_eq!(NESTED.load(Ordering::Relaxed), expected(1000));
     assert_eq!(CALLS.load(Ordering::Relaxed), 2);

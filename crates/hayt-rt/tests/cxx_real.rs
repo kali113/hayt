@@ -6,14 +6,13 @@
 
 mod common;
 
-use hayt_hle::{HleResolver, HostPolicy, arm64, runtime};
-use hayt_loader::UnimplementedPolicy;
-use hayt_loader::native::NativeImage;
-use hayt_loader::native::dll::{WithTitleDlls, map_title_dll};
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::dll::{WithTitleDlls, map_title_dll};
+use hayt_native_loader::{NativeImage, call_win64};
 
 #[test]
 fn real_vcruntime140_throws_and_catches() {
-    let Some(real) = hayt_core::switches::REAL_VCRT.var_os() else {
+    let Some(real) = std::env::var_os("HAYT_REAL_VCRT") else {
         eprintln!("skipped: HAYT_REAL_VCRT names the title's vcruntime140.dll");
         return;
     };
@@ -36,28 +35,27 @@ fn real_vcruntime140_throws_and_catches() {
         // SAFETY: each image stays mapped for the process.
         unsafe { hayt_rt::attach_unit(unit, image.base() as *mut u8, image.len()).expect("attach") };
     }
-    runtime::set_main_image(main.base());
     eprintln!("bases: exe {:#x} vcruntime {:#x} log {:#x}", main.base(), r.base(), l.base());
-    let hle = HleResolver::new(HostPolicy::default());
-    let resolver = WithTitleDlls { inner: &hle };
+    let served = Host::default();
+    let resolver = WithTitleDlls { inner: &served };
     for image in [&main, r, l] {
-        let report = arm64::bind_imports(image, &resolver, UnimplementedPolicy::Trap).expect("bind");
+        let report = host::bind_imports(image, &resolver, Unserved::Refuse);
         assert!(report.missing.is_empty(), "{:?}", report.missing);
     }
-    arm64::install();
+    host::install();
     // The runtime's DllMain sets up its per-thread data (FlsAlloc) before anything throws.
     // SAFETY: bound images.
-    assert!(unsafe { hayt_loader::native::attach_dll(r, 1, 1) });
+    assert!(unsafe { hayt_native_loader::attach_dll(r, 1, 1) });
 
     // SAFETY (for every call): exports of the test images with the arguments they take.
-    let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(main.export(name).unwrap(), args) } as u32 as i32;
+    let call = |name: &str, args: &[u64]| unsafe { call_win64(main.export(name).unwrap(), args) } as u32 as i32;
     let log_of = |name: &str, args: &[u64]| -> (i32, Vec<i32>) {
         let (reset, get) = (l.export("vc_log_reset").unwrap(), l.export("vc_log_get").unwrap());
         unsafe {
-            arm64::call_win64(reset, &[]);
+            call_win64(reset, &[]);
             let r = call(name, args);
             let mut out = [0i32; 64];
-            let n = arm64::call_win64(get, &[out.as_mut_ptr() as u64]) as usize;
+            let n = call_win64(get, &[out.as_mut_ptr() as u64]) as usize;
             (r, out[..n].to_vec())
         }
     };
