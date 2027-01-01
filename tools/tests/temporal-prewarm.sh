@@ -2,10 +2,13 @@
 set -eu
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
-trap 'rm -f "$work/test" && rmdir "$work"' EXIT
+trap 'rm -f "$work/test" "$work/redstone.o" && rmdir "$work"' EXIT
+# The bridge's Objective-C++ part, as the bridge build makes it.
+/usr/bin/clang++ -arch arm64 -std=c++17 -fobjc-arc -mmacosx-version-min=15.0 -Ibridge/metal \
+    -x objective-c++ -c bridge/metal/redstone-glue.h -o "$work/redstone.o"
 {
-    sed -n "/^cat > .*hayt-family.h.*'HEADER'$/,/^HEADER$/ {/^cat >/d; /^HEADER$/!p; }" tools/macos/build-metal-bridge.sh
-    sed -n '/^#import <AppKit\/AppKit.h>/,/^OBJC$/ { /^OBJC$/!p; }' tools/macos/build-metal-bridge.sh
+    # The whole bridge, as the bridge build compiles it: the checks call its static functions.
+    echo '#include "bridge/metal/bridge.m"'
     cat <<'TEST'
 #include <assert.h>
 int main(void)
@@ -39,8 +42,8 @@ int main(void)
     return 0;
 }
 TEST
-} | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc -x objective-c - \
+} | /usr/bin/clang -include bridge/metal/hayt-family.h -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -Wno-unused-function -I. -x objective-c - \
     -iquote tools/metal/frame-replay -iquote bridge/metal \
-    bridge/metal/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
+    bridge/metal/dualsense.m -x none "$work/redstone.o" -lc++ -framework CoreText -framework IOSurface -framework CoreAudio -framework GameController -framework CoreHaptics \
     -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$work/test"
 "$work/test"

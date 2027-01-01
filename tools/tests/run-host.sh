@@ -123,6 +123,8 @@ for test_script in \
     tools/tests/fg-thirds.sh \
     tools/tests/fg-size.sh \
     tools/tests/fg-fast-gate.sh \
+    tools/tests/fg-projection.sh \
+    tools/tests/temporal-prewarm.sh \
     tools/tests/archive-batch.sh \
     tools/tests/placed-atomic.sh \
     tools/tests/matmul-dispatch.sh \
