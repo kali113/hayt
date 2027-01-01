@@ -2198,20 +2198,51 @@ mod own {
         cfg!(test) || enabled()
     }
 
-    static RESERVATIONS: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
-    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
-    static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
-    static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
-    static CACHED: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
     const CACHE_TTL: Duration = Duration::from_secs(1);
+
+    /// What is counted. One for the process; in the crate's tests one for each test's thread, as they
+    /// run side by side and would read each other's allocations.
+    struct Counted {
+        reservations: Mutex<BTreeMap<usize, (usize, u64)>>,
+        next_gen: AtomicU64,
+        heap: AtomicUsize,
+        physical: AtomicUsize,
+        cached: Mutex<Option<(Instant, usize)>>,
+    }
+
+    impl Counted {
+        const fn new() -> Self {
+            Counted {
+                reservations: Mutex::new(BTreeMap::new()),
+                next_gen: AtomicU64::new(1),
+                heap: AtomicUsize::new(0),
+                physical: AtomicUsize::new(0),
+                cached: Mutex::new(None),
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    fn counted() -> &'static Counted {
+        static ALL: Counted = Counted::new();
+        &ALL
+    }
+
+    #[cfg(test)]
+    fn counted() -> &'static Counted {
+        thread_local! {
+            static MINE: &'static Counted = Box::leak(Box::new(Counted::new()));
+        }
+        MINE.with(|c| *c)
+    }
 
     pub(super) fn reserved(base: usize, size: usize) {
         if !tracking() || base == 0 || size == 0 {
             return;
         }
         let aligned = size.next_multiple_of(4096);
-        let epoch = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
-        let mut map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = counted().next_gen.fetch_add(1, Ordering::Relaxed);
+        let mut map = counted().reservations.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(base, (aligned, epoch));
     }
 
@@ -2219,7 +2250,7 @@ mod own {
         if !tracking() || base == 0 {
             return;
         }
-        let mut map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = counted().reservations.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&base);
     }
 
@@ -2227,14 +2258,14 @@ mod own {
         if !tracking() || bytes == 0 {
             return;
         }
-        HEAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        counted().heap.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(super) fn heap_sub(bytes: usize) {
         if !tracking() || bytes == 0 {
             return;
         }
-        let _ = HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = counted().heap.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some(cur.saturating_sub(bytes))
         });
     }
@@ -2243,14 +2274,14 @@ mod own {
         if !tracking() || bytes == 0 {
             return;
         }
-        PHYSICAL_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        counted().physical.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(super) fn physical_sub(bytes: usize) {
         if !tracking() || bytes == 0 {
             return;
         }
-        let _ = PHYSICAL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = counted().physical.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some(cur.saturating_sub(bytes))
         });
     }
@@ -2280,7 +2311,7 @@ mod own {
 
     fn committed_private_all() -> usize {
         let snapshot: Vec<(usize, usize)> = {
-            let map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = counted().reservations.lock().unwrap_or_else(|e| e.into_inner());
             map.iter().map(|(&b, &(s, _))| (b, s)).collect()
         };
         let mut total = 0usize;
@@ -2312,7 +2343,7 @@ mod own {
 
     pub(super) fn title_used() -> usize {
         let private = {
-            let guard = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = counted().cached.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((at, bytes)) = *guard
                 && at.elapsed() < CACHE_TTL
             {
@@ -2320,32 +2351,32 @@ mod own {
             } else {
                 drop(guard);
                 let bytes = committed_private_all();
-                let mut guard = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = counted().cached.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some((Instant::now(), bytes));
                 bytes
             }
         };
         private
-            .saturating_add(HEAP_BYTES.load(Ordering::Relaxed))
-            .saturating_add(PHYSICAL_BYTES.load(Ordering::Relaxed))
+            .saturating_add(counted().heap.load(Ordering::Relaxed))
+            .saturating_add(counted().physical.load(Ordering::Relaxed))
     }
 
     #[cfg(test)]
     pub(super) fn title_used_fresh() -> usize {
         let bytes = committed_private_all();
-        *CACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), bytes));
+        *counted().cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), bytes));
         bytes
-            .saturating_add(HEAP_BYTES.load(Ordering::Relaxed))
-            .saturating_add(PHYSICAL_BYTES.load(Ordering::Relaxed))
+            .saturating_add(counted().heap.load(Ordering::Relaxed))
+            .saturating_add(counted().physical.load(Ordering::Relaxed))
     }
 
     #[cfg(test)]
     pub(super) fn counters() -> (usize, usize, usize) {
-        let res = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let res = counted().reservations.lock().unwrap_or_else(|e| e.into_inner()).len();
         (
             res,
-            HEAP_BYTES.load(Ordering::Relaxed),
-            PHYSICAL_BYTES.load(Ordering::Relaxed),
+            counted().heap.load(Ordering::Relaxed),
+            counted().physical.load(Ordering::Relaxed),
         )
     }
 }
