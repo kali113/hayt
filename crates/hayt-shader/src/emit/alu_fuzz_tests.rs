@@ -559,7 +559,9 @@ impl Gen<'_> {
         } else if !ty.float() && self.r.one_in(2) {
             // (An integer constant read as a float is a denormal or a NaN.)
             Src::Inline(193 + self.r.below(16) as u8)
-        } else if ty == Ty::B64 || ty == Ty::I64 {
+        } else if !ty.float() {
+            // (What a float constant is to an integer operation differs by
+            // its size: not asked here.)
             Src::Inline(128 + self.r.below(65) as u8)
         } else {
             Src::Inline(240 + self.r.below(9) as u8)
@@ -1902,4 +1904,28 @@ fn a_16_bit_conversion_keeps_the_high_half() {
         shapes.push(("v_cvt_f16_u16", true, 64, body));
     }
     hand("half", shapes);
+}
+
+/// Metal's compiler narrows a sign-extended half to 16 bits in a signed
+/// compare, a bit count and a leading-zero count.
+#[test]
+fn sign_extended_halves_keep_their_high_bits() {
+    use Src::{Inline, Lit, S, V};
+    let mut shapes = Vec::new();
+    for (name, other) in [("v_cmp_lt_i16", Inline(194)), ("v_cmp_le_i16", Lit(0xFFFE)), ("v_cmp_gt_i16", S(20))] {
+        let mut i = make_inst(name, 0, &[V(1), other], "ss>b");
+        (i.enc, i.sdst) = (Enc::Vop3, 12);
+        shapes.push((name, true, 64, vec![Node::Inst(i)]));
+    }
+    // `ashr x, 16`, then the counts.
+    for (name, count) in [
+        ("s_bcnt1_i32_b32", make("s_bcnt1_i32_b32", 14, &[S(22)], "b>b")),
+        ("s_flbit_i32_b32", make("s_flbit_i32_b32", 14, &[S(22)], "b>b")),
+        ("v_bcnt_u32_b32", make("v_bcnt_u32_b32", 3, &[S(22), Inline(128)], "bb>b")),
+        ("v_ffbh_u32", make("v_ffbh_u32", 3, &[S(22)], "b>b")),
+    ] {
+        let extended = make("s_ashr_i32", 22, &[S(18), Inline(144)], "bb>b");
+        shapes.push((name, true, 64, vec![extended, count]));
+    }
+    hand("halves", shapes);
 }

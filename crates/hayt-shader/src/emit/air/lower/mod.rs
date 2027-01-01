@@ -2360,6 +2360,11 @@ pub(super) fn lower_one_inst(
                             }
                             ("dx.op.unaryBits.i32", 31) => {
                                 let a0 = ctx.val_of(*args.get(1)?)?;
+                                // Metal's compiler counts the bits of `ashr x, 16` as
+                                // of its low half alone (Apple GPU family 10, macOS 27);
+                                // the reversed word has the same count and is right.
+                                let rev = ctx.air.declare_fn("air.reverse_bits.i32", ctx.i32_ty, vec![ctx.i32_ty], 3);
+                                let a0 = ctx.air.emit(ab, ctx.i32_ty, AirOp::Call { func: rev, args: vec![a0] });
                                 let fn_id = ctx.air.declare_fn("air.popcount.i32", ctx.i32_ty, vec![ctx.i32_ty], 3);
                                 MappedVal::Val(ctx.air.emit(ab, ctx.i32_ty, AirOp::Call { func: fn_id, args: vec![a0] }))
                             }
@@ -2379,9 +2384,13 @@ pub(super) fn lower_one_inst(
                                 let c0 = ctx.air.c_i32(0);
                                 let cm1 = ctx.air.c_i32(-1);
                                 let is_zero = ctx.air.emit(ab, ctx.i1_ty, AirOp::Cmp { pred: 32, a: a0, b: c0 });
-                                let fn_id = ctx.air.declare_fn("air.clz.i32", ctx.i32_ty, vec![ctx.i32_ty, ctx.i1_ty], 3);
+                                // The leading zeros as the reversed word's trailing ones (see
+                                // the bit count above).
+                                let rev = ctx.air.declare_fn("air.reverse_bits.i32", ctx.i32_ty, vec![ctx.i32_ty], 3);
+                                let r = ctx.air.emit(ab, ctx.i32_ty, AirOp::Call { func: rev, args: vec![a0] });
+                                let fn_id = ctx.air.declare_fn("air.ctz.i32", ctx.i32_ty, vec![ctx.i32_ty, ctx.i1_ty], 3);
                                 let f = ctx.air.c_i1(false);
-                                let clz = ctx.air.emit(ab, ctx.i32_ty, AirOp::Call { func: fn_id, args: vec![a0, f] });
+                                let clz = ctx.air.emit(ab, ctx.i32_ty, AirOp::Call { func: fn_id, args: vec![r, f] });
                                 MappedVal::Val(ctx.air.emit(ab, ctx.i32_ty, AirOp::Select { cond: is_zero, t: cm1, f: clz }))
                             }
                             ("dx.op.unaryBits.i32", 34) => {
