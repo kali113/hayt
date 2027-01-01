@@ -110,8 +110,11 @@ int main(int argc, char **argv)
         id<MTLDepthStencilState> keep = [dev newDepthStencilStateWithDescriptor:dd];
         dd.depthWriteEnabled = YES;
         id<MTLDepthStencilState> write = [dev newDepthStencilStateWithDescriptor:dd];
-        const u64 p_red = (u64)(uintptr_t)(__bridge void *)red, p_dark = (u64)(uintptr_t)(__bridge void *)dark;
-        const u64 d_keep = (u64)(uintptr_t)(__bridge void *)keep, d_write = (u64)(uintptr_t)(__bridge void *)write;
+        // Handles hold their object (here to the end of the process), as the bridge's own do. The Metal 3 path's command
+        // buffers retain nothing, and a wait returns once the GPU is done, which can be before the buffer has completed:
+        // an object ARC releases at the end of main would then fail API validation.
+        const u64 p_red = (u64)(uintptr_t)(__bridge_retained void *)red, p_dark = (u64)(uintptr_t)(__bridge_retained void *)dark;
+        const u64 d_keep = (u64)(uintptr_t)(__bridge_retained void *)keep, d_write = (u64)(uintptr_t)(__bridge_retained void *)write;
 
         struct new_buffer_args out = { .len = 65536 };
         struct texture_args color = { .type = 2, .format = 70, .width = WIDE, .height = HIGH, .depth = 1, .layers = 1, .levels = 1, .samples = 1, .usage = 5, .storage = 2 };
