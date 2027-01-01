@@ -2910,7 +2910,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         allow_unknown.extend(parse_allow_unknown(raw));
     }
 
-    for (k, v) in &input.explicit_env {
+    // The bridge's own name for HAYT_METAL_RESIDENCY_PART (its messages and tests say it); the registered name wins.
+    let mut explicit_env = input.explicit_env.clone();
+    if let Some(v) = explicit_env.remove("HAYT_METAL_RESIDENCY_PARTITION") {
+        explicit_env.entry("HAYT_METAL_RESIDENCY_PART".to_owned()).or_insert(v);
+    }
+
+    for (k, v) in &explicit_env {
         if !known_keys.contains(k.as_str()) {
             if allow_unknown.contains(k) {
                 set(&mut entries, k, v, ValueSource::ExplicitEnv);

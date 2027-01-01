@@ -1,6 +1,7 @@
 #pragma once
-// Opt-in multi-MTLResidencySet partitioning (HAYT_METAL_RESIDENCY_PARTITION=1).
-// When off (default), uses a single residency set (res_buckets[0], aliased by `residency`)
+// Multi-MTLResidencySet partitioning (HAYT_METAL_RESIDENCY_PARTITION). A run has it on (the resolved config's
+// HAYT_METAL_RESIDENCY_PART, default 1); a bridge given no config has it off unless the variable is 1.
+// When off, uses a single residency set (res_buckets[0], aliased by `residency`)
 // with behavior identical to the legacy single-set path.
 // When on, partitions allocations across 3 independent sets with independent locks:
 //   0: static    (MTLHeap pools and permanent internal rings; rarely commits after warm-up)
