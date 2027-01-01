@@ -11,6 +11,12 @@
 //! counted by cause and skipped. The library is saved as it grows: an
 //! interrupted pre-build keeps its work, and the next one finds those
 //! pipelines there.
+//!
+//! On Metal a mesh record of six colour targets is made a second time with the
+//! first of them alone ([`Prebuild::first_target_only`]): earlier projects
+//! saw the title make some of those in play, and no record lists them. How much
+//! that saves in play, and costs in time and disk here, is not measured on any
+//! Apple family.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -86,6 +92,8 @@ const FIRST_GRAPHICS_STAGES: &[HwStage] = &[HwStage::Vs, HwStage::Ms];
 enum Job {
     Graphics(usize),
     Compute(usize),
+    /// A graphics record drawing into its first target alone ([`Prebuild::first_target_only`]).
+    FirstTarget(usize),
 }
 
 /// `HAYT_PREBUILD_COMPUTE_ONLY=1`: opt-in mode that restricts prebuild to
@@ -112,7 +120,7 @@ fn job_lpt_weight(
 ) -> (usize, bool) {
     match job {
         Job::Compute(i) => (compute[i].stage.program.len(), false),
-        Job::Graphics(i) => (
+        Job::Graphics(i) | Job::FirstTarget(i) => (
             graphics[i]
                 .stages
                 .iter()
@@ -291,7 +299,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     // A job's pipeline, or why it has none.
     let prepare = |job: Job| -> Result<Prebuild, String> {
         let g = match job {
-            Job::Graphics(i) => &graphics[i],
+            Job::Graphics(i) | Job::FirstTarget(i) => &graphics[i],
             Job::Compute(i) => {
                 let record = &compute[i];
                 if let Some((cs, _)) = container(record.stage.program, Some(record.shader_hash), &[HwStage::Cs]) {
@@ -328,7 +336,14 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         let stream = pipelines::stream(g, &named, &first, mesh, pixel.as_deref()).map_err(unnamed_state)?;
         // SAFETY: the stream points at `first`, `pixel` and its own input
         // elements, all alive here.
-        Ok(unsafe { Prebuild::graphics(stream.bytes()) })
+        let made = unsafe { Prebuild::graphics(stream.bytes()) };
+        match job {
+            Job::FirstTarget(_) => made
+                .first_target_only()
+                .map(|(only, _)| only)
+                .ok_or_else(|| "no pipeline of the first target".to_owned()),
+            _ => Ok(made),
+        }
     };
 
     // A job's shaders as a run names them (diagnostics).
@@ -339,7 +354,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         };
         let names = match job {
             Job::Compute(i) => vec![label("compute", compute[i].stage.program, Some(compute[i].shader_hash), &[HwStage::Cs])],
-            Job::Graphics(i) => {
+            Job::Graphics(i) | Job::FirstTarget(i) => {
                 let g = &graphics[i];
                 let [ps, vs, gs, ..] = g.stages;
                 let first = vs
@@ -396,12 +411,28 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     let selected = Mutex::new(HashSet::new());
     let listed = AtomicUsize::new(0);
+    // Pipelines of a first target alone, which no record of the pack stands for: many records give the same one.
+    let first_targets = Mutex::new(HashSet::new());
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
         Ok(p) => {
             let key = p.key();
+            // Metal alone: only there are both cull modes one pipeline.
+            if metal
+                && let Job::Graphics(i) = job
+                && let Some((_, keys)) = p.first_target_only()
+            {
+                let early = keys.iter().any(|key| pipeline::wanted_early(key));
+                if (early || !recent) && lock(&first_targets).insert(keys[1].clone()) {
+                    if pipeline::prebuilt_for_kind(&keys[1], false) {
+                        listed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        lock(&todo).push((!early, Job::FirstTarget(i)));
+                    }
+                }
+            }
             let early = pipeline::wanted_early(&key);
             if recent && !early {
                 return;
@@ -424,6 +455,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         }
     });
     let listed = listed.into_inner();
+    let first_targets = first_targets.into_inner().map_or(0, |keys| keys.len());
     if let Some(file) = keys_only {
         std::fs::write(file, lock(&lines).join("\n"))?;
         return Ok(());
@@ -488,7 +520,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
         let shards_loaded = pipeline::metal_archive_shards_loaded();
         let done = resolved.into_inner() + listed;
-        let total = if recent { todo.len() + listed } else { jobs.len() };
+        let total = if recent { todo.len() + listed } else { jobs.len() + first_targets };
         let skipped_n = total.saturating_sub(done);
         if listed > 0 {
             println!(

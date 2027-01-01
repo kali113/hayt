@@ -117,6 +117,10 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 - `libcrossarchitecture.so` → `target/wine-arm64/lib/wine/aarch64-unix/libcrossarchitecture.so`
 - `libcrossarchitecture.dll` → `target/wine-arm64/lib/wine/aarch64-windows/libcrossarchitecture.dll`
 
+### A start that hangs the GPU
+
+If the Metal bridge gives up on the GPU (`halting submissions` in the log) in the first five minutes of a run under ARM64 Wine, the picture stands still for good. `hayt run` then waits ten seconds, ends the title with `wineserver -k` and starts it again, at most twice (`apps/hayt-cli/src/boot_restart.rs`, all Apple families). The log of the hung start is kept as `last-session.hung-1.log` beside the new one. A title that still draws, or that only stands still, is never ended. Not done with Mast, for benchmark runs (`--benchmark`), or without a log (`--no-report`).
+
 ### Environment variables
 
 | Variable | Default / Effect |
@@ -130,7 +134,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINE_SIGNED_LOADER` | Path to a pre-signed/notarized ARM64 `wine.app` (or `.zip` containing `wine.app`) used by `./setup.sh --wine` and `build-wine-arm64.sh` without requiring a local Apple Developer account |
 | `HAYT_ARM64_LOADER_FETCH=0` | Do not download the signed `wine.app` loader in `./setup.sh --wine` (`HAYT_ARM64_LOADER_URL` names another release archive that holds the same loader) |
 | `HAYT_AUTO_PROVISION=1` | Let `./setup.sh --wine` create a provisioning profile with `xcodebuild -allowProvisioningUpdates` when no loader or profile is found; it registers an App ID and this Mac on your paid team (`WINE_TEAM_ID` and `WINE_BUNDLE_ID` choose the team and App ID used by `provision-arm64-loader.sh`). Off unless set |
-| `HAYT_SLEEP_DIRECT` | `audio` under `HAYT_WINE_ARM64=1` (managed in `crates/hayt-core/src/run_config.rs`): only the title's audio threads sleep without Wine's yield. With `1` on ARM64 Wine the title's mixer fell behind and the sound stuttered (Apple family 10, M5 Pro) |
+| `HAYT_SLEEP_DIRECT` | `audio` under `HAYT_WINE_ARM64=1` (managed in `crates/hayt-core/src/run_config.rs`): only the title's audio threads sleep without Wine's yield, and any other thread that spins on `Sleep(0)` rests 200 µs between its looks after the first 16 in a row (all Apple families; the effect on heat and frame time is not measured). With `1` on ARM64 Wine the title's mixer fell behind and the sound stuttered (Apple family 10, M5 Pro) |
 | `HAYT_AUDIO_CUSHION_MS` | `20` under `HAYT_WINE_ARM64=1` (managed in `crates/hayt-core/src/run_config.rs`): a 20 ms reserve in front of CoreAudio for the title's output stream. `0` turns it off |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |

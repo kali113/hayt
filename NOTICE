@@ -616,6 +616,23 @@ names PengVIn (Panzanella/PengVIn) as the source of its version:
 - crates/hayt-hle/src/modules/load_ahead.rs (HAYT_LOAD_AHEAD): the places the last
   load read are read ahead at the next start.
 
+NeonVi, Silvex and WinMac credit, changes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+------------------------------------------------------------------------------------------------------
+Adapted from NeonVi (Copyright (C) 2026 dpubuiltz, https://github.com/dpubuiltz/NeonVi, commit c0df407),
+which is built on Silvex (Copyright (C) 2026 Sidharth S, https://github.com/zidhuship/silvex), and:
+Contains code from WinMac by sahib453 and the WinMac contributors
+https://github.com/sahib453/WinMac
+Changed for Hayt on 1 January 2027:
+- first_target_only in crates/hayt-gpu/src/pipeline.rs, keep_first_target in
+  crates/hayt-gpu/src/pipeline/host.rs and their use in apps/hayt/src/prebuild.rs:
+  pipelines that draw into the first of six targets alone, made ahead of play.
+- spin and in_a_row in crates/hayt-hle/src/modules/sleep_direct.rs: a thread
+  that spins on Sleep(0) rests between its looks.
+- bridge/metal/step-marks.h, its use in mtl4-cmd-state.h, mtl4-cmd-submit.h and
+  mtl4-fx.h and tools/tests/step-marks.sh: the steps of a lost submission.
+- apps/hayt-cli/src/boot_restart.rs: a title whose GPU work stopped for good
+  while it starts is started again.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

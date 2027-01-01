@@ -1909,6 +1909,21 @@ impl Prebuild {
         pipeline_key(&self.shaders, self.graphics.as_deref())
     }
 
+    /// This mesh pipeline drawing into the first of its six colour targets alone, as the title makes some of them
+    /// in play though the pack lists only the one with six, and what a run lists it by: with the pack's cull mode,
+    /// or with back faces culled. Metal sets the cull mode while it draws, so both are one Metal pipeline, and the
+    /// one given has the second key. `None` for every other pipeline. All Apple families.
+    /// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+    pub fn first_target_only(mut self) -> Option<(Prebuild, [String; 2])> {
+        if !self.shaders.iter().any(|s| s.stage == "mesh") || !self.graphics.as_deref_mut()?.keep_first_target() {
+            return None;
+        }
+        let listed = self.key();
+        self.graphics.as_deref_mut()?.rasterizer.CullMode.0 = 3;
+        let back = self.key();
+        Some((self, [listed, back]))
+    }
+
     /// Its shaders and state as a diagnostics build logs them.
     pub fn describe(&self) -> String {
         let state = self.graphics.as_ref().map(|g| g.describe()).unwrap_or_default();

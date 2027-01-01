@@ -159,6 +159,7 @@ for test_script in \
     tools/tests/tile-kinds.sh \
     tools/tests/lamp-grid.sh \
     tools/tests/slow-note.sh \
+    tools/tests/step-marks.sh \
     tools/tests/dualsense-sticks.sh \
     tools/tests/wire-overlay-programs.sh \
     tools/tests/cpu-tier.sh \

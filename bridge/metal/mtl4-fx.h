@@ -2135,6 +2135,7 @@ static BOOL present_mtl4_body_impl(
                                     } else {
                                         mtl4_note_fault_gen("present_fg", frame_id, fg_qgen, fb.error);
                                     }
+                                    step_marks_say(fg_gth, fg_gtr_copy, fg_gtr_copy ? 1 : 0, "made frame", frame_id, fb.error);
                                 } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9);
                                     if (pace_id) fprintf(stderr, "pace32 interp frame=%llu projected=%d gpu_ns=%llu\n", pace_id, pace_projected, cb_ns);

@@ -10,6 +10,8 @@
 //! - `hayt bench`: clean-room `scenario.jsonl` benchmark runner, scorer, visual comparator, flicker check, and A/B harness
 //! - `hayt test`: run Tier 1/2/3 regression test suites
 
+mod boot_restart;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -841,13 +843,53 @@ fn default_last_session_log_path() -> Option<PathBuf> {
     last_session_log_path_from(|k| std::env::var_os(k))
 }
 
+/// The log a run went to, and whether the user named it.
+type CapturedLog = Option<(PathBuf, bool)>;
+
+/// [`run_child_once`], and again after a start whose GPU work stopped for good ([`boot_restart`]), where `restart` says how.
+/// Each start has the log to itself; that of one that was ended is kept beside it.
 fn run_child_with_session_log(
     cmd: &mut Command,
     manifest_line: &str,
     explicit_log: Option<&Path>,
     capture_rolling: bool,
+    restart: Option<&boot_restart::BootRestart>,
     context_label: &str,
-) -> Result<(std::process::ExitStatus, Option<(PathBuf, bool)>)> {
+) -> Result<(std::process::ExitStatus, CapturedLog)> {
+    for n in 0.. {
+        let restart = restart.filter(|_| n < boot_restart::MOST);
+        let (status, captured) =
+            run_child_once(cmd, manifest_line, explicit_log, capture_rolling, restart, context_label)?;
+        if let Some(status) = status {
+            return Ok((status, captured));
+        }
+        if let Some((log, _)) = &captured {
+            let kept = boot_restart::hung_log(log, n + 1);
+            if std::fs::rename(log, &kept).is_ok() {
+                eprintln!("hayt: the log of that start is {}", kept.display());
+            }
+        }
+        eprintln!("hayt: starting the title again ({} of {})", n + 1, boot_restart::MOST);
+    }
+    unreachable!("the last start is not watched")
+}
+
+/// Runs the title once. No status: `restart` ended it.
+fn run_child_once(
+    cmd: &mut Command,
+    manifest_line: &str,
+    explicit_log: Option<&Path>,
+    capture_rolling: bool,
+    restart: Option<&boot_restart::BootRestart>,
+    context_label: &str,
+) -> Result<(Option<std::process::ExitStatus>, CapturedLog)> {
+    let wait = |child: &mut std::process::Child, log: &Path| {
+        match restart {
+            Some(restart) => restart.wait(child, log),
+            None => child.wait().map(Some),
+        }
+        .with_context(|| context_label.to_owned())
+    };
     if let Some(log_path) = explicit_log {
         if let Some(parent) = log_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -857,7 +899,8 @@ fn run_child_with_session_log(
         let _ = file.flush();
         let err_file = file.try_clone()?;
         cmd.stdout(file).stderr(err_file);
-        let status = cmd.status().with_context(|| context_label.to_owned())?;
+        let mut child = cmd.spawn().with_context(|| context_label.to_owned())?;
+        let status = wait(&mut child, log_path)?;
         return Ok((status, Some((log_path.to_path_buf(), true))));
     }
 
@@ -923,7 +966,7 @@ fn run_child_with_session_log(
             err_done.store(true, Ordering::Release);
         }
 
-        let status = child.wait().with_context(|| context_label.to_owned())?;
+        let status = wait(&mut child, &rolling_path)?;
         // Drain final buffered bytes briefly without blocking on lingering background wineserver.
         for _ in 0..15 {
             if out_done.load(Ordering::Acquire) && err_done.load(Ordering::Acquire) {
@@ -938,7 +981,7 @@ fn run_child_with_session_log(
     }
 
     let status = cmd.status().with_context(|| context_label.to_owned())?;
-    Ok((status, None))
+    Ok((Some(status), None))
 }
 
 fn print_metalwatch_summary(repo_root: &Path, log_path: &Path, explicit_log: bool) {
@@ -3950,6 +3993,7 @@ fn main() -> Result<ExitCode> {
                     &manifest_line,
                     log.as_deref(),
                     capture_rolling,
+                    None,
                     "launching Mast",
                 )?;
                 if let Some(ref sf) = active_snap_file {
@@ -4104,11 +4148,16 @@ fn main() -> Result<ExitCode> {
                     cmd.env("HAYT_CONTROLS_FILE", format!("{wine_saves}\\controls.ini"));
                 }
             }
+            // A benchmark counts one start.
+            let restart = (!benchmark && !std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("BENCHMARK_")))
+                .then(|| boot_restart::BootRestart::new(&wine_bin, &prefix))
+                .flatten();
             let (status, captured) = run_child_with_session_log(
                 &mut cmd,
                 &manifest_line,
                 log.as_deref(),
                 capture_rolling,
+                restart.as_ref(),
                 "launching ARM64 Wine",
             )?;
             if let Some(ref sf) = active_snap_file {
