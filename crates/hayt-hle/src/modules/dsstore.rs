@@ -1,13 +1,13 @@
-//! Persistent on-disk DirectStorage decode store (`HAYT_DSTORAGE_STORE=1`,
-//! off by default).
+//! Persistent on-disk DirectStorage decode store (on; `HAYT_DSTORAGE_STORE=0`
+//! turns it off, `=16`, `=32` or `=64` set its size in GiB, 8 unless set).
 //!
 //! Caches decoded BCPack (including zlib+BCPack) and plain-ZLIB file-backed
 //! payloads in `<cache_dir>/dstorage-store/` (`data.bin` + `index.bin`) so
 //! repeat runs skip Rosetta 2 CPU decompression. Uses a 16-shard `RwLock`
 //! in-memory index, BLAKE3 keys, CRC32 payload verification, batched background
-//! writes (`WRITE_BATCH_MAX = 32` or `16 MiB`), and per-kind byte caps (default
-//! 4 GiB each, configurable via `HAYT_DSTORAGE_STORE_BCPACK_MB` and
-//! `HAYT_DSTORAGE_STORE_ZLIB_MB`).
+//! writes (`WRITE_BATCH_MAX = 32` or `16 MiB`), and per-kind byte caps (half the
+//! size each; `HAYT_DSTORAGE_STORE_BCPACK_MB` and `HAYT_DSTORAGE_STORE_ZLIB_MB`
+//! set one apart). Nothing more is written while the drive has under 20 GiB free.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -22,12 +22,15 @@ use std::thread;
 use super::dscache::FileId;
 
 const SHARDS: usize = 16;
-const INDEX_MAGIC: &[u8; 8] = b"WMDS0001";
+/// 0002: the checksum is BLAKE3's first four bytes (0001: a byte-at-a-time CRC-32).
+const INDEX_MAGIC: &[u8; 8] = b"WMDS0002";
 const RECORD_BYTES: usize = 56;
 const WRITE_QUEUE_CAP: usize = 128;
 const WRITE_BATCH_MAX: usize = 32;
 const WRITE_BATCH_BYTES: usize = 16 << 20;
 const DEFAULT_CAP_MB: u64 = 4096;
+/// Free space on the cache's drive under which nothing more is written.
+const KEEP_FREE_BYTES: u64 = 20 << 30;
 const MIN_CAP_MB: u64 = 64;
 const MAX_CAP_MB: u64 = 32768;
 
@@ -52,13 +55,13 @@ impl Kind {
 struct Entry {
     offset: u64,
     len: u32,
-    crc32: u32,
+    check: u32,
 }
 
 struct WriteJob {
     key: [u8; 32],
     kind: Kind,
-    crc32: u32,
+    check: u32,
     payload: Vec<u8>,
 }
 
@@ -145,7 +148,7 @@ impl Store {
                     key.copy_from_slice(&chunk[0..32]);
                     let offset = u64::from_le_bytes(chunk[32..40].try_into().unwrap());
                     let len = u32::from_le_bytes(chunk[40..44].try_into().unwrap());
-                    let crc32 = u32::from_le_bytes(chunk[44..48].try_into().unwrap());
+                    let check = u32::from_le_bytes(chunk[44..48].try_into().unwrap());
                     let Some(kind) = Kind::from_u8(chunk[48]) else {
                         continue;
                     };
@@ -156,7 +159,7 @@ impl Store {
                     let inserted = shards[shard]
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, Entry { offset, len, crc32 })
+                        .insert(key, Entry { offset, len, check })
                         .is_none();
                     if inserted {
                         match kind {
@@ -196,10 +199,11 @@ impl Store {
         let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAP);
         let worker_shared = shared.clone();
         let initial_offset = data_writer.metadata()?.len();
+        let dir = dir.to_path_buf();
         let _ = thread::Builder::new()
             .name("hayt-dsstore".into())
             .spawn(move || {
-                writer_loop(rx, worker_shared, data_writer, index_file, initial_offset);
+                writer_loop(rx, worker_shared, data_writer, index_file, initial_offset, &dir);
             });
 
         Ok(Self { shared, tx })
@@ -229,7 +233,7 @@ impl Store {
             self.shared.misses.fetch_add(1, Relaxed);
             return None;
         }
-        if crc32(&out[..len]) != entry.crc32 {
+        if checksum(&out[..len]) != entry.check {
             self.shared.corrupt.fetch_add(1, Relaxed);
             self.shared.shards[shard]
                 .write()
@@ -259,7 +263,7 @@ impl Store {
         let job = WriteJob {
             key,
             kind,
-            crc32: crc32(payload),
+            check: checksum(payload),
             payload: payload.to_vec(),
         };
         let _ = self.tx.try_send(job);
@@ -272,6 +276,7 @@ fn writer_loop(
     mut data_file: File,
     mut index_file: File,
     mut data_offset: u64,
+    dir: &Path,
 ) {
     let mut batch: Vec<WriteJob> = Vec::with_capacity(WRITE_BATCH_MAX);
     let mut index_buf: Vec<u8> = Vec::with_capacity(WRITE_BATCH_MAX * RECORD_BYTES);
@@ -291,6 +296,10 @@ fn writer_loop(
                 Err(_) => break,
             }
         }
+        if free_bytes(dir) < KEEP_FREE_BYTES {
+            batch.clear();
+            continue;
+        }
         index_buf.clear();
         let mut published: Vec<([u8; 32], Kind, Entry)> = Vec::with_capacity(batch.len());
         let mut io_failed = false;
@@ -309,7 +318,7 @@ fn writer_loop(
             rec[0..32].copy_from_slice(&job.key);
             rec[32..40].copy_from_slice(&offset.to_le_bytes());
             rec[40..44].copy_from_slice(&(job.payload.len() as u32).to_le_bytes());
-            rec[44..48].copy_from_slice(&job.crc32.to_le_bytes());
+            rec[44..48].copy_from_slice(&job.check.to_le_bytes());
             rec[48] = job.kind as u8;
             index_buf.extend_from_slice(&rec);
             published.push((
@@ -318,7 +327,7 @@ fn writer_loop(
                 Entry {
                     offset,
                     len: job.payload.len() as u32,
-                    crc32: job.crc32,
+                    check: job.check,
                 },
             ));
         }
@@ -373,28 +382,50 @@ fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result
     Ok(())
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, slot) in t.iter_mut().enumerate() {
-            let mut c = i as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-            *slot = c;
+/// A payload's checksum. BLAKE3 uses the processor's vector instructions, so
+/// checking a hit costs far less than decoding the payload again.
+fn checksum(bytes: &[u8]) -> u32 {
+    let [a, b, c, d, ..] = *blake3::hash(bytes).as_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+/// Bytes free on the drive that holds `dir`; all there is where it cannot be asked.
+fn free_bytes(dir: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: a zero-terminated path and one live out value; the others are not asked for.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return free;
         }
-        t
-    });
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        c = table[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
     }
-    !c
+    let _ = dir;
+    u64::MAX
+}
+
+/// The cap of each kind in MiB for `HAYT_DSTORAGE_STORE`'s value: half of that
+/// many GiB; `None`, the store is off.
+fn cap_of(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim) {
+        Some("0" | "off" | "false") => None,
+        Some(v) => Some(
+            v.parse::<u64>()
+                .ok()
+                .filter(|gib| *gib >= 2)
+                .map_or(DEFAULT_CAP_MB, |gib| gib.saturating_mul(512)),
+        ),
+        None => Some(DEFAULT_CAP_MB),
+    }
 }
 
 pub(crate) fn make_key(
@@ -415,11 +446,11 @@ pub(crate) fn make_key(
     *h.finalize().as_bytes()
 }
 
-fn parse_cap(var: &str) -> u64 {
+fn parse_cap(var: &str, default: u64) -> u64 {
     std::env::var(var)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_MB)
+        .unwrap_or(default)
         .clamp(MIN_CAP_MB, MAX_CAP_MB)
         << 20
 }
@@ -431,11 +462,14 @@ fn store_dir() -> Option<PathBuf> {
         .ok()
 }
 
-/// `HAYT_DSTORAGE_STORE=1` (off by default): persistent on-disk decode store
-/// for BCPack and plain-ZLIB DirectStorage payloads.
+/// On unless `HAYT_DSTORAGE_STORE=0`. Tests ask for it (`=1`), so that a test
+/// run does not fill the player's cache.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HAYT_DSTORAGE_STORE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let value = std::env::var("HAYT_DSTORAGE_STORE").ok();
+        if cfg!(test) { value.as_deref() == Some("1") } else { cap_of(value.as_deref()).is_some() }
+    })
 }
 
 pub(crate) fn global() -> Option<&'static Store> {
@@ -446,15 +480,16 @@ pub(crate) fn global() -> Option<&'static Store> {
     STORE
         .get_or_init(|| {
             let dir = store_dir()?;
-            let bcpack_cap = parse_cap("HAYT_DSTORAGE_STORE_BCPACK_MB");
-            let zlib_cap = parse_cap("HAYT_DSTORAGE_STORE_ZLIB_MB");
+            let each = cap_of(std::env::var("HAYT_DSTORAGE_STORE").ok().as_deref())?;
+            let bcpack_cap = parse_cap("HAYT_DSTORAGE_STORE_BCPACK_MB", each);
+            let zlib_cap = parse_cap("HAYT_DSTORAGE_STORE_ZLIB_MB", each);
             match Store::open(&dir, bcpack_cap, zlib_cap) {
                 Ok(store) => {
                     tracing::info!(
                         dir = %dir.display(),
                         bcpack_mb = bcpack_cap >> 20,
                         zlib_mb = zlib_cap >> 20,
-                        "HAYT_DSTORAGE_STORE=1: persistent DirectStorage decode store enabled"
+                        "persistent DirectStorage decode store on (HAYT_DSTORAGE_STORE)"
                     );
                     Some(store)
                 }
@@ -471,6 +506,16 @@ pub(crate) fn global() -> Option<&'static Store> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_size_setting() {
+        assert_eq!(cap_of(None), Some(4096));
+        assert_eq!(cap_of(Some("1")), Some(4096));
+        assert_eq!(cap_of(Some("16")), Some(8192));
+        assert_eq!(cap_of(Some("64")), Some(32768));
+        assert_eq!(cap_of(Some("0")), None);
+        assert_eq!(cap_of(Some("off")), None);
+    }
 
     fn wait_for_key(store: &Store, key: &[u8; 32], out: &mut [u8]) -> Option<usize> {
         let deadline = Instant::now() + Duration::from_secs(2);

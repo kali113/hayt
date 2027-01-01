@@ -390,6 +390,8 @@ let advancedMemoryOptions = [
     Option("METAL_TEX_MIP_DROP", "Texture levels to skip", "0|1|2|3", "Higher values save memory and soften textures."),
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|"), "Optional hard ceiling on Metal GPU memory. Leave Default to let Hayt size caches automatically for your Mac’s RAM."),
     Option("METAL_GOVERNOR", "Release unused textures", "1:On|0:Off", "Reclaims texture memory when approaching the GPU budget. Enabled automatically on ≤24 GB Macs."),
+    Option("DSTORAGE_STORE", "Disk cache for textures and models", "16:16 GB|32:32 GB|64:64 GB|0:Off",
+           "Keeps unpacked textures and models on the drive, so later runs unpack them less. 8 GB unless set; nothing is added while under 20 GB are free."),
     Option("METAL_NO_APP_NAP", "Prevent App Nap", "1:On|0:Off", "Prevents macOS from throttling background game threads when the window loses focus.")
 ]
 let advancedDiagnostics = [
