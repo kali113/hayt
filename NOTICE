@@ -714,6 +714,17 @@ lower/cfg.rs and lower/valu.rs: lanes of a VGPR that hold scalars, carried per
 thread, adapted from Troy by fugegate (https://github.com/fugegate/troy,
 GPL-3.0-or-later), a fork of MacBox GDK, changed for Hayt (no switch).
 
+Florida Driving Sim and PengVIn credit, point sampling, changes of 1 January 2027 (GPL-3.0-or-later)
+---------------------------------------------------------------------------------------------------
+Florida Driving Sim by RobinWithoutBatman and contributors
+(https://codeberg.org/RobinWithoutBatman/florida-driving-sim), used with the
+author's permission, which names PengVIn (Panzanella/PengVIn) as the source:
+the finding that a point sample on Metal can take the texel before the one the
+console takes. Changed for Hayt on 1 January 2027:
+- crates/hayt-shader/src/emit/lower/image.rs (`nudge_point`): a rule of Hayt's
+  own for every program with a rounding point sampler in its code, and no patch
+  of any one program.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

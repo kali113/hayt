@@ -112,6 +112,7 @@ for test_script in \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
     tools/tests/fg-pacing.sh \
+    tools/tests/point-sample.sh \
     tools/tests/redstone-times.sh \
     tools/tests/mtl4-cmd.sh \
     tools/tests/fg-settle.sh \
