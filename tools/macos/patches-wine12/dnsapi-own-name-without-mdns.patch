@@ -1,0 +1,52 @@
+dnsapi: a Mac's own .local name from its interfaces, not by multicast DNS, which waits for ever without the Local Network permission.
+
+--- a/dlls/dnsapi/libresolv.c
++++ b/dlls/dnsapi/libresolv.c
+@@ -43,6 +43,10 @@
+ #endif
+ #ifdef HAVE_NETDB_H
+ # include <netdb.h>
++#endif
++#ifdef __APPLE__
++# include <ifaddrs.h>
++# include <net/if.h>
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -338,7 +342,36 @@
+     memset( params->ip6, 0, sizeof(*params->ip6) );
+ 
+     if (gethostname( params->name, DNS_MAX_NAME_LENGTH )) return map_h_errno( h_errno );
++
++#ifdef __APPLE__
++    /* A Mac's own name ends in .local, which the system answers by multicast DNS. For an app that may not use the
++     * local network, or has not been asked yet, that answer never comes and every start of a prefix waits for it. The
++     * interfaces have the addresses. */
++    if (strlen( params->name ) > 6 && !strcmp( params->name + strlen( params->name ) - 6, ".local" ))
++    {
++        struct ifaddrs *all, *ifa;
+ 
++        strcpy( params->cname, params->name );
++        if (getifaddrs( &all )) return ERROR_SUCCESS;
++        for (ifa = all; ifa; ifa = ifa->ifa_next)
++        {
++            if (!ifa->ifa_addr || !(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) continue;
++            if (ifa->ifa_addr->sa_family == AF_INET && !*params->ip4)
++            {
++                ip4 = (struct sockaddr_in *)ifa->ifa_addr;
++                *params->ip4 = ip4->sin_addr.s_addr;
++            }
++            else if (ifa->ifa_addr->sa_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED( (struct in6_addr *)params->ip6 ))
++            {
++                ip6 = (struct sockaddr_in6 *)ifa->ifa_addr;
++                memcpy( params->ip6, ip6->sin6_addr.s6_addr, sizeof(*params->ip6) );
++            }
++        }
++        freeifaddrs( all );
++        return ERROR_SUCCESS;
++    }
++#endif
++
+     if (!getaddrinfo( params->name, NULL, &hints, &result ))
+     {
+         if (result->ai_canonname) strcpy( params->cname, result->ai_canonname );
