@@ -332,6 +332,10 @@ impl Asm {
     pub fn frintn(&mut self, dbl: bool, d: u32, n: u32) {
         self.op(0x1e24_4000 | (dbl as u32) << 22 | n << 5 | d);
     }
+    /// Round to an integral value in FPCR's rounding mode.
+    pub fn frinti(&mut self, dbl: bool, d: u32, n: u32) {
+        self.op(0x1e27_c000 | (dbl as u32) << 22 | n << 5 | d);
+    }
     pub fn fcmp(&mut self, dbl: bool, n: u32, m: u32) {
         self.op(0x1e20_2000 | (dbl as u32) << 22 | m << 16 | n << 5);
     }

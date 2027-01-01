@@ -248,7 +248,13 @@ impl Emitter {
 
     /// Four floats to integers; what does not fit is the most negative one.
     fn round_to_int(&mut self, truncate: bool, x: u32) {
-        self.a.v2(if truncate { misc2(1, 0, 2, 0x1b) } else { misc2(1, 0, 0, 0x1a) }, 1, x);
+        if truncate {
+            self.a.v2(misc2(1, 0, 2, 0x1b), 1, x);
+        } else {
+            // Rounded in the thread's mode (`frinti`), then cut.
+            self.a.v2(misc2(1, 1, 2, 0x19), 1, x);
+            self.a.v2(misc2(1, 0, 2, 0x1b), 1, 1);
+        }
         self.splat(4, 0x4f00_0000);
         self.a.v_bits(0x6ea0_e400, 4, 4, x);
         self.splat(5, 1 << 31);
@@ -262,7 +268,7 @@ impl Emitter {
         if truncate {
             a.v_mov(6, x);
         } else {
-            a.v2(misc2(1, 0, 1, 0x18), 6, x);
+            a.v2(misc2(1, 1, 3, 0x19), 6, x);
         }
         a.v2(misc2(1, 0, 3, 0x1b), 1, 6);
         a.v2(misc2(0, 0, 2, 0x14), 1, 1);
@@ -544,8 +550,9 @@ impl Emitter {
             })?,
             "roundps" | "roundpd" | "roundss" | "roundsd" => {
                 let sz = u32::from(dbl);
-                // Bit 2 is "as MXCSR says", which is to nearest: nothing here changes it.
-                let op = match if imm & 4 != 0 { 0 } else { imm & 3 } {
+                // Bit 2 is "as MXCSR says": the thread's FPCR (`frinti`).
+                let op = match if imm & 4 != 0 { 4 } else { imm & 3 } {
+                    4 => misc2(1, 1, 2 + sz, 0x19),
                     0 => misc2(1, 0, sz, 0x18),
                     1 => misc2(1, 0, sz, 0x19),
                     2 => misc2(1, 0, 2 + sz, 0x18),
@@ -617,18 +624,20 @@ impl Emitter {
                 let wide = i.op1_register().is_ymm();
                 let (lo, hi) = (self.half(i, 1, 0, 0, false)?, if wide { self.half(i, 1, 1, 2, false)? } else { 0 });
                 // Down, up and towards zero, in the host's order of modes.
-                let mode = if imm & 4 != 0 { 0 } else { [0, 2, 1, 3][imm as usize & 3] };
-                if mode != 0 {
+                // The immediate's own mode replaces the thread's (bit 2: the thread's).
+                let named = (imm & 4 == 0).then(|| [0, 2, 1, 3][imm as usize & 3]);
+                if let Some(mode) = named {
                     self.a.op(0xd53b_4400 | 4);
-                    self.a.imm(5, mode << 22);
-                    self.a.rrr(ORR, true, 5, 5, 4);
+                    self.a.mov(true, 5, 4);
+                    self.a.imm(TMP, mode);
+                    self.a.bfi(true, 5, TMP, 22, 2);
                     self.a.op(0xd51b_4400 | 5);
                 }
                 self.a.v2(misc2(0, 0, 0, 0x16), 1, lo);
                 if wide {
                     self.a.v2(misc2(1, 0, 0, 0x16), 1, hi);
                 }
-                if mode != 0 {
+                if named.is_some() {
                     self.a.op(0xd51b_4400 | 4);
                 }
                 if to_mem {

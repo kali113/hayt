@@ -16,6 +16,19 @@
 int rt_has_afp;
 #ifdef __aarch64__
 static __thread unsigned rt_afp_depth;
+/* ---- The guest's MXCSR ----
+ * Its flush-to-zero, denormals-are-zero and rounding control live in this thread's FPCR while guest code runs, and
+ * are taken out around everything else: the host's own float code (Rust, Metal, the C library behind an import)
+ * is built for IEEE round-to-nearest with denormals, and a title's mode would change its results.
+ *
+ * FTZ is FPCR.FZ and DAZ is FPCR.FIZ. Without FPCR.AH, FZ also flushes the inputs, so flush-to-zero without
+ * denormals-are-zero needs AH for as long as it is set (the one case where the guest's mode holds AH; otherwise AH
+ * is the `_afp` clones' alone). Without FEAT_AFP (Apple 7, M1) there is FZ only: either switch flushes inputs and
+ * results. The sticky exception flags are not kept. */
+#define RT_FP_AH 2ull
+#define RT_FP_MODE (1ull | 3ull << 22 | 1ull << 24) /* FIZ, RMode, FZ */
+static __thread u32 rt_mxcsr = 0x1f80;
+static __thread u64 rt_fp_mode; /* the FPCR bits `rt_mxcsr` asks for, RT_FP_AH included when it needs it */
 static inline u64 rt_fpcr_get(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
 static inline void rt_fpcr_set(u64 v) { __asm__ volatile("msr fpcr, %0" :: "r"(v) : "memory"); }
 static inline u64 rt_afp_enter(void) {
@@ -28,17 +41,50 @@ static inline u64 rt_afp_enter(void) {
 static inline void rt_afp_leave(u64 prev) {
   if (__builtin_expect(!rt_has_afp, 0)) return;
   if (--rt_afp_depth > 0) return;
-  if (!(prev & 2ull)) rt_fpcr_set(rt_fpcr_get() & ~2ull);
+  if (!((prev | rt_fp_mode) & RT_FP_AH)) rt_fpcr_set(rt_fpcr_get() & ~2ull);
 }
+/* Leaving guest code for the host: the host's float environment. */
 static inline u64 rt_afp_suspend(void) {
-  if (__builtin_expect(!rt_has_afp || rt_afp_depth == 0, 1)) return 0;
+  if (__builtin_expect(!rt_fp_mode && (!rt_has_afp || rt_afp_depth == 0), 1)) return 0;
   u64 prev = rt_fpcr_get();
-  if (prev & 2ull) rt_fpcr_set(prev & ~2ull);
+  u64 host = prev & ~(RT_FP_MODE | RT_FP_AH);
+  if (host != prev) rt_fpcr_set(host);
   return prev;
 }
+/* Back in guest code: its mode, and AH where a clone or the mode had it. */
 static inline void rt_afp_resume(u64 prev) {
-  if (__builtin_expect(prev & 2ull, 0)) rt_fpcr_set(rt_fpcr_get() | 2ull);
+  u64 want = rt_fp_mode | (rt_afp_depth > 0 ? prev & RT_FP_AH : 0);
+  if (__builtin_expect(want != 0, 0)) rt_fpcr_set((rt_fpcr_get() & ~(RT_FP_MODE | RT_FP_AH)) | want);
 }
+/* Guest code about to run from host code: the guest's mode over whatever is set. */
+static inline void rt_fp_guest(void) {
+  u64 want = rt_fp_mode | (rt_has_afp && rt_afp_depth > 0 ? RT_FP_AH : 0);
+  if (__builtin_expect(want != 0, 0)) rt_fpcr_set((rt_fpcr_get() & ~(RT_FP_MODE | RT_FP_AH)) | want);
+}
+/* A call from the host into guest code, and back: the host gets its own mode back. */
+static inline u64 rt_fp_enter_guest(void) {
+  if (__builtin_expect(!rt_fp_mode, 1)) return 0;
+  u64 prev = rt_fpcr_get();
+  rt_fp_guest();
+  return prev | 1ull << 63;
+}
+static inline void rt_fp_leave_guest(u64 prev) {
+  /* The callee may have set a mode where there was none: then the caller's bits are the default ones. */
+  u64 host = prev ? prev & (RT_FP_MODE | RT_FP_AH) : 0;
+  if (__builtin_expect(prev || rt_fp_mode, 0)) rt_fpcr_set((rt_fpcr_get() & ~(RT_FP_MODE | RT_FP_AH)) | host);
+}
+void rt_ldmxcsr(u32 v) {
+  u64 rc = (v >> 13) & 3; /* x86: nearest, down, up, zero. FPCR: nearest, up, down, zero */
+  u64 mode = (rc == 1 ? 2ull : rc == 2 ? 1ull : rc) << 22;
+  int ftz = v >> 15 & 1, daz = v >> 6 & 1;
+  if (rt_has_afp) mode |= (u64)ftz << 24 | (u64)daz | (ftz && !daz ? RT_FP_AH : 0);
+  else mode |= (u64)(ftz | daz) << 24;
+  rt_mxcsr = v;
+  rt_fp_mode = mode;
+  u64 ah = rt_has_afp && rt_afp_depth > 0 ? RT_FP_AH : 0;
+  rt_fpcr_set((rt_fpcr_get() & ~(RT_FP_MODE | RT_FP_AH)) | mode | ah);
+}
+u32 rt_stmxcsr(void) { return rt_mxcsr; }
 __attribute__((constructor))
 static void rt_afp_detect(void) {
   int has = 0;
@@ -60,6 +106,11 @@ static inline u64 rt_afp_enter(void) { return 0; }
 static inline void rt_afp_leave(u64 prev) { (void)prev; }
 static inline u64 rt_afp_suspend(void) { return 0; }
 static inline void rt_afp_resume(u64 prev) { (void)prev; }
+static inline void rt_fp_guest(void) {}
+static inline u64 rt_fp_enter_guest(void) { return 0; }
+static inline void rt_fp_leave_guest(u64 prev) { (void)prev; }
+void rt_ldmxcsr(u32 v) { (void)v; }
+u32 rt_stmxcsr(void) { return 0x1f80; }
 #endif
 
 #ifndef RT_MULTI
@@ -272,6 +323,7 @@ void rt_unresolved(Cpu *c, u64 t) {
             (unsigned long long)(in ? t - (u64)in->base : t));
   }
   if (!fallback) { fprintf(stderr, "rt: no fallback installed\n"); abort(); }
+  rt_fp_guest(); /* the fallback may be the run-time translator running title code */
   fallback(c, t);
   rt_afp_resume(afp_prev);
 }
@@ -377,11 +429,10 @@ int rt_resolves(u64 t) {
 
 void rt_dispatch_from_fallback(Cpu *c, u64 t) {
   /* rt_unresolved suspended AFP for the fallback; lifted code counts on it. */
-#ifdef __aarch64__
-  if (rt_has_afp && rt_afp_depth > 0) rt_fpcr_set(rt_fpcr_get() | 2ull);
-#endif
+  rt_fp_guest();
   rt_dispatch(c, t);
   (void)rt_afp_suspend();
+  rt_fp_guest();
 }
 
 /* ---- guest threads and callbacks ---- */
@@ -440,7 +491,9 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
   RtCb cb = { rt_cb_top, sp, saved };
   rt_cb_top = &cb;
   rt_cur = 0; rt_run = &c; /* the callee is the new innermost frame; an import it calls sets rt_cur itself */
+  u64 host_fp = rt_fp_enter_guest();
   rt_dispatch(&c, target);
+  rt_fp_leave_guest(host_fp);
   rt_cur = saved; rt_run = saved_run;
   rt_cb_top = cb.prev;
   if (xmm0) *xmm0 = c.x[0].q[0];
@@ -454,7 +507,9 @@ u64 rt_resume_guest(u64 target, const u64 *gprs) {
   for (u32 i = 0; i < 16; i++) c.r[i] = gprs[i];
   Cpu *saved = rt_cur, *saved_run = rt_run;
   rt_cur = 0; rt_run = &c;
+  u64 host_fp = rt_fp_enter_guest();
   rt_dispatch(&c, target);
+  rt_fp_leave_guest(host_fp);
   rt_cur = saved; rt_run = saved_run;
   return c.r[0];
 }
@@ -537,9 +592,7 @@ void rt_resume(const u64 *gpr, const X128 *xmm, u64 rip, u64 ret) {
   memcpy(c->x, xmm, sizeof c->x);
   rt_frames = fr; rt_cur = fr->cur; rt_cur_imp = (const RtImport *)fr->cur_imp; rt_run = c; rt_cb_top = (RtCb *)fr->cb;
   rt_resume_va = rip; rt_resume_ret_va = ret; rt_resume_call = is_function_start(rip);
-#ifdef __aarch64__
-  if (rt_has_afp && rt_afp_depth > 0) rt_fpcr_set(rt_fpcr_get() | 2ull);
-#endif
+  rt_fp_guest();
   longjmp(fr->jb, 1);
 }
 

@@ -28,6 +28,9 @@ pub struct Runtime {
     pub dispatch: unsafe fn(*mut c_void, u64),
     /// The executable memory holding an address: its start and length. It never changes or goes away.
     pub code_at: fn(u64) -> Option<(u64, usize)>,
+    /// The runtime's `rt_ldmxcsr` and `rt_stmxcsr`, on the calling thread.
+    pub ldmxcsr: unsafe extern "C" fn(u32),
+    pub stmxcsr: unsafe extern "C" fn() -> u32,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +95,18 @@ impl Jit {
                     }
                     ip = ctx.target;
                     flags_known |= !e.passes_flags;
+                }
+                exit::LDMXCSR => {
+                    // SAFETY: the instruction's operand, in guest memory; addresses are the host's.
+                    unsafe { (self.rt.ldmxcsr)((ctx.target as *const u32).read_unaligned()) };
+                    ip = ctx.next;
+                    flags_known = true;
+                }
+                exit::STMXCSR => {
+                    // SAFETY: as above.
+                    unsafe { (ctx.target as *mut u32).write_unaligned((self.rt.stmxcsr)()) };
+                    ip = ctx.next;
+                    flags_known = true;
                 }
                 kind => return Err(self.describe(kind, ctx.target)),
             }

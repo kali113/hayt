@@ -6,7 +6,7 @@
 //! It covers what compilers make of a title: integer code with locked and string instructions and BMI, SSE to AVX2, FMA,
 //! F16C, AES. An instruction outside it ends the run with its text when it is reached, never before and never
 //! silently. What it does not do:
-//! - no x87, no MXCSR changes, no direction flag, no gathers, no SSE4.2 string compares, no AVX-512;
+//! - no x87, no direction flag, no gathers, no SSE4.2 string compares, no AVX-512;
 //! - a locked instruction across a 16-byte line stops too: arm64 cannot do one in one piece;
 //! - a fault inside translated code is not turned into a title exception, and a function with its own handler cannot
 //!   catch what its callees raise (the runtime has no frame for it);
@@ -52,6 +52,10 @@ pub mod exit {
     pub const DIVIDE: u64 = 4;
     /// The locked instruction at `target` crosses a 16-byte line.
     pub const SPLIT_LOCK: u64 = 5;
+    /// `ldmxcsr` from the address `target`, then on at `next`.
+    pub const LDMXCSR: u64 = 6;
+    /// `stmxcsr` to the address `target`, then on at `next`.
+    pub const STMXCSR: u64 = 7;
 }
 
 /// What a region reads its state from and leaves its exit in.
@@ -717,6 +721,14 @@ impl Emitter {
             M::Crc32 => self.crc32(i)?,
             M::Bsf | M::Bsr | M::Tzcnt | M::Lzcnt | M::Popcnt => self.bit_scan(i, flags)?,
             M::Bt | M::Bts | M::Btr | M::Btc => self.bit_test(i, flags)?,
+            M::Ldmxcsr | M::Vldmxcsr | M::Stmxcsr | M::Vstmxcsr => {
+                // The runtime's: the thread's mode is one with what the lifted code sets.
+                self.address(i, true)?;
+                self.a.mov(true, 4, ADDR);
+                self.a.imm(5, i.next_ip());
+                let load = matches!(i.mnemonic(), M::Ldmxcsr | M::Vldmxcsr);
+                self.leave(if load { exit::LDMXCSR } else { exit::STMXCSR });
+            }
             M::Call => {
                 self.branch_target(i)?;
                 self.a.imm(5, i.next_ip());
@@ -1335,8 +1347,8 @@ impl Emitter {
                 let mut x = self.vread(i, 1, low)?;
                 let a = &mut self.a;
                 if matches!(i.mnemonic(), M::Cvtss2si | M::Cvtsd2si | M::Vcvtss2si | M::Vcvtsd2si) {
-                    // To nearest first: what is left to cut off is nothing.
-                    a.frintn(dbl, 2, x);
+                    // Rounded as the thread's mode says first: what is left to cut off is nothing.
+                    a.frinti(dbl, 2, x);
                     x = 2;
                 }
                 // Too large and NaN give the most negative number; arm64 already gives that for too small.

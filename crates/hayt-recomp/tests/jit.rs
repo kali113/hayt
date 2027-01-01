@@ -311,7 +311,13 @@ mod host {
         // SAFETY: what the runtime's fallback does.
         unsafe { JIT.run(cpu, t) }.unwrap();
     }
-    pub static JIT: LazyLock<Jit> = LazyLock::new(|| Jit::new(Runtime { resolves, dispatch, code_at }));
+    pub static JIT: LazyLock<Jit> = LazyLock::new(|| Jit::new(Runtime { resolves, dispatch, code_at, ldmxcsr, stmxcsr }));
+
+    /// No snippet here sets the mode (`diff_mxcsr.rs` does, with the runtime's own).
+    unsafe extern "C" fn ldmxcsr(_: u32) {}
+    unsafe extern "C" fn stmxcsr() -> u32 {
+        0x1f80
+    }
 
     pub fn load(blob: &[u8]) -> u64 {
         let p = super::map(blob, 3) as u64;
@@ -508,7 +514,6 @@ mod stops {
             |a| a.vpcmpistri(xmm0, xmm1, 0),
             |a| a.mov(rax, qword_ptr(rcx).fs()),
             |a| a.fld1(),
-            |a| a.ldmxcsr(dword_ptr(rdx)),
             |a| a.int3(),
             |a| a.ud2(),
         ] {

@@ -165,6 +165,8 @@ fn parse_sig(sig: &str) -> Result<(u8, u16, u16, u8, u16, u16)> {
 /// Entry points of the runtime inside the dylib.
 #[derive(Clone, Copy)]
 struct Rt {
+    ldmxcsr: unsafe extern "C" fn(u32),
+    stmxcsr: unsafe extern "C" fn() -> u32,
     call_guest: CallGuest,
     resume_guest: Option<unsafe extern "C" fn(u64, *const u64) -> u64>,
     thread_init: ThreadInit,
@@ -256,7 +258,10 @@ pub unsafe fn run_missed(cpu: *mut Cpu, target: u64) -> Option<Result<(), String
     }
     static JIT: OnceLock<jit::run::Jit> = OnceLock::new();
     code_at(target)?;
-    let jit = JIT.get_or_init(|| jit::run::Jit::new(jit::run::Runtime { resolves, dispatch, code_at }));
+    let (ldmxcsr, stmxcsr) = RT.get().map(|rt| (rt.ldmxcsr, rt.stmxcsr))?;
+    let jit = JIT.get_or_init(|| {
+        jit::run::Jit::new(jit::run::Runtime { resolves, dispatch, code_at, ldmxcsr, stmxcsr })
+    });
     // SAFETY: forwarded.
     Some(unsafe { jit.run(cpu.cast(), target) })
 }
@@ -410,6 +415,8 @@ pub fn open(dylib: &Path) -> Result<()> {
     // SAFETY: see above.
     let rt = unsafe {
         Rt {
+            ldmxcsr: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32)>(sym("rt_ldmxcsr")?),
+            stmxcsr: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> u32>(sym("rt_stmxcsr")?),
             call_guest: std::mem::transmute::<*mut c_void, CallGuest>(sym("rt_call_guest")?),
             resume_guest: sym("rt_resume_guest")
                 .ok()

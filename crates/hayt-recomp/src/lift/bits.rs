@@ -18,6 +18,37 @@ impl L<'_> {
         Ok((format!("u{b}"), b))
     }
 
+    /// The C compiler takes the floating-point mode for fixed, and moves arithmetic across the call that changes
+    /// it. An `asm` that may change every variable the function's FP instructions read, on both sides of the call,
+    /// keeps each operation on the side it was written on.
+    fn pin_fp_inputs(&self) -> String {
+        let (mut x, mut xh, mut g) = (0u16, 0u16, 0u16);
+        for i in self.f.ins {
+            let from_gpr = matches!(i.mnemonic(), M::Cvtsi2ss | M::Cvtsi2sd | M::Vcvtsi2ss | M::Vcvtsi2sd);
+            for op in 0..i.op_count() {
+                if i.op_kind(op) != OpKind::Register {
+                    continue;
+                }
+                let r = i.op_register(op);
+                if (r.is_xmm() || r.is_ymm()) && r.number() < 16 {
+                    x |= 1 << r.number();
+                    if r.is_ymm() {
+                        xh |= 1 << r.number();
+                    }
+                } else if from_gpr && r.is_gpr() {
+                    g |= 1 << r.full_register().number();
+                }
+            }
+        }
+        let mut out = String::new();
+        for (name, set, place) in [("x", x, "m"), ("xh", xh, "m"), ("r", g, "r")] {
+            for k in (0..16).filter(|k| set & (1 << k) != 0) {
+                out.push_str(&format!("__asm__ volatile(\"\" : \"+{place}\"({name}{k})); "));
+            }
+        }
+        out
+    }
+
     /// `lock`-prefixed read-modify-write on memory, `xchg`, `xadd` and `cmpxchg`.
     fn atomic(&mut self, i: &Instruction) -> R<bool> {
         let m = i.mnemonic();
@@ -328,9 +359,13 @@ impl L<'_> {
             M::Rdtsc => self.emit("{ u64 v = rt_rdtsc(); r0 = (u32)v; r2 = v >> 32; }"),
             M::Vstmxcsr | M::Stmxcsr => {
                 let a = self.addr(i)?;
-                self.emit(&format!("st32({a}, 0x1f80);"));
+                self.emit(&format!("st32({a}, rt_stmxcsr());"));
             }
-            M::Vldmxcsr | M::Ldmxcsr => {}
+            M::Vldmxcsr | M::Ldmxcsr => {
+                let a = self.addr(i)?;
+                let pin = self.pin_fp_inputs();
+                self.emit(&format!("{pin}rt_ldmxcsr(ld32({a})); {pin}"));
+            }
             M::Div | M::Idiv if Self::bits0(i)? <= 16 => {
                 let bits = Self::bits0(i)?;
                 let ip = i.ip();

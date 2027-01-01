@@ -46,6 +46,9 @@ int rt_resolves(u64 target);
 void rt_dispatch_from_fallback(Cpu *c, u64 target);
 /* Runtime-detected FEAT_AFP (FPCR.AH): 1 on cores where hardware handles x86 NaN and min/max semantics directly. */
 extern int rt_has_afp;
+/* The guest's MXCSR, per thread: `ldmxcsr` puts its FTZ, DAZ and rounding control into FPCR (rt_host.c). */
+void rt_ldmxcsr(u32 v);
+u32 rt_stmxcsr(void);
 
 /* Maps the table over an image already placed at `img` (size bytes): builds the lookup hash. */
 void rt_init(u8 *img, u64 size);

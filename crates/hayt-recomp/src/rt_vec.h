@@ -66,8 +66,10 @@ static inline X128 h_vrsqrtps(X128 a) { X128 r; LP(4) r.d[k] = rsqrt_bits(a.d[k]
 static inline X128 h_vrcpss(X128 a, X128 b) { a.d[0] = rcp_bits(b.d[0]); return a; }
 static inline X128 h_vrsqrtss(X128 a, X128 b) { a.d[0] = rsqrt_bits(b.d[0]); return a; }
 
+/* Bit 2 of the rounding immediate: as MXCSR says, which is the thread's FPCR (rt_ldmxcsr); `rint` follows it. */
 static inline double rnd_d(double x, int m) {
-  switch ((m & 4) ? 0 : (m & 3)) {
+  if (m & 4) return __builtin_rint(x);
+  switch (m & 3) {
   case 0: return __builtin_roundeven(x);
   case 1: return __builtin_floor(x);
   case 2: return __builtin_ceil(x);
@@ -75,7 +77,8 @@ static inline double rnd_d(double x, int m) {
   }
 }
 static inline float rnd_f(float x, int m) {
-  switch ((m & 4) ? 0 : (m & 3)) {
+  if (m & 4) return __builtin_rintf(x);
+  switch (m & 3) {
   case 0: return __builtin_roundevenf(x);
   case 1: return __builtin_floorf(x);
   case 2: return __builtin_ceilf(x);
@@ -270,8 +273,8 @@ static inline u32 mskpd(X128 a) { return (u32)(a.q[0] >> 63) | (u32)(a.q[1] >> 6
 static inline u32 mskb(X128 a) { u32 m = 0; LP(16) m |= (u32)(a.b[k] >> 7) << k; return m; }
 
 /* Conversions. */
-static inline s32 cvt32(double v) { v = __builtin_roundeven(v); return (v != v || v >= 2147483648.0 || v < -2147483648.0) ? INT32_MIN : (s32)v; }
-static inline s64 cvt64(double v) { v = __builtin_roundeven(v); return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
+static inline s32 cvt32(double v) { v = __builtin_rint(v); return (v != v || v >= 2147483648.0 || v < -2147483648.0) ? INT32_MIN : (s32)v; }
+static inline s64 cvt64(double v) { v = __builtin_rint(v); return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
 static inline X128 h_vcvtdq2ps(X128 a) { X128 r; LP(4) r.f[k] = (float)a.sd[k]; return r; }
 static inline X128 h_vcvttps2dq(X128 a) { X128 r; LP(4) r.sd[k] = cvtt32((double)a.f[k]); return r; }
 static inline X128 h_vcvtps2dq(X128 a) { X128 r; LP(4) r.sd[k] = cvt32((double)a.f[k]); return r; }
@@ -283,19 +286,41 @@ static inline X128 h_vcvtpd2dq(X128 a) { X128 r = xz(); LP(2) r.sd[k] = cvt32(a.
 static inline X128 h_vcvtps2pd(X128 a, int off) { X128 r; LP(2) r.g[k] = (double)a.f[off + k]; return r; }
 static inline X128 h_vcvtdq2pd(X128 a, int off) { X128 r; LP(2) r.g[k] = (double)a.sd[off + k]; return r; }
 static inline X128 h_vcvtph2ps(X128 a, int off) { X128 r; LP(4) { u16 h = a.w[off + k]; _Float16 t; memcpy(&t, &h, 2); r.f[k] = (float)t; } return r; }
-/* float -> half bits. mode: 0 nearest-even, 1 down, 2 up, 3 toward zero. */
+/* The thread's FPCR, which holds the title's MXCSR modes (rt_ldmxcsr): its rounding control in x86's order
+ * (nearest, down, up, zero), and whether denormal operands read as zero (FIZ, or FZ). */
+static inline u64 fp_control(void) {
+#ifdef __aarch64__
+  u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v;
+#else
+  return 0;
+#endif
+}
+static inline int fp_rc(void) { int r = fp_control() >> 22 & 3; return r == 1 ? 2 : r == 2 ? 1 : r; }
+static inline int fp_daz(void) { u64 v = fp_control(); return (v & 1) || ((v >> 24 & 1) && !(v & 2)); }
+
+/* float -> half bits. mode: 0 nearest-even, 1 down, 2 up, 3 toward zero. On the bits: the thread's rounding mode is the
+ * title's (rt_ldmxcsr), and an immediate may name another. x86 flushes a denormal input under DAZ, never the result. */
 static inline u16 f2h(float f, int mode) {
-  _Float16 t = (_Float16)f; u16 h; memcpy(&h, &t, 2);
-  if (mode == 0 || f != f || f - f != 0) return h; /* nearest-even, NaN, infinity */
-  float hf = (float)t;
-  if (hf == f) return h;
-  int up = mode == 2 || (mode == 3 && f < 0), down = mode == 1 || (mode == 3 && f > 0);
-  if (up && hf < f) h = (h & 0x8000) ? (h == 0x8000 ? 0x0001 : h - 1) : h + 1;
-  else if (down && hf > f) h = (h & 0x8000) ? h + 1 : (h == 0 ? 0x8001 : h - 1);
-  return h;
+  u32 b; memcpy(&b, &f, 4);
+  u32 sign = b >> 16 & 0x8000, m = b & 0x7fffff;
+  int e = b >> 23 & 0xff;
+  if (f != f) { _Float16 t = (_Float16)f; u16 h; memcpy(&h, &t, 2); return h; } /* as the host converts a NaN */
+  if (e == 255) return (u16)(sign | 0x7c00);
+  if (e == 0 && (!m || fp_daz())) return (u16)sign;
+  int he = (e ? e : 1) - 112; /* the half's exponent */
+  u32 full = e ? m | 0x800000 : m;
+  int away = mode == 1 ? sign != 0 : mode == 2 ? sign == 0 : 0; /* directed rounding away from zero */
+  if (he >= 31) return (u16)(sign | (mode == 0 || away ? 0x7c00 : 0x7bff));
+  int sh = he >= 1 ? 13 : 14 - he;
+  if (sh > 25) sh = 25;
+  u32 h = full >> sh, rem = full & ((1u << sh) - 1), half = 1u << (sh - 1);
+  if (he >= 1) h += (u32)(he - 1) << 10; /* `full >> 13` holds the leading one */
+  if (mode == 0 ? rem > half || (rem == half && (h & 1)) : away && rem) h++;
+  return (u16)(sign | h);
 }
 /* Narrowing to half: four floats to the low four halves (upper zero). */
-static inline X128 RT_NH(h_vcvtps2ph)(X128 a, int imm) { X128 r = xz(); int mode = (imm & 4) ? 0 : (imm & 3); LP(4) r.w[k] = f2h(a.f[k], mode); return r; }
+static inline int ph_mode(int imm) { return (imm & 4) ? fp_rc() : imm & 3; }
+static inline X128 RT_NH(h_vcvtps2ph)(X128 a, int imm) { X128 r = xz(); int mode = ph_mode(imm); LP(4) r.w[k] = f2h(a.f[k], mode); return r; }
 
 static inline X128 h_bcb(X128 s) { X128 r; LP(16) r.b[k] = s.b[0]; return r; }
 static inline X128 h_bcw(X128 s) { X128 r; LP(8) r.w[k] = s.w[0]; return r; }
@@ -671,10 +696,10 @@ RT_NHI X128 h_vpackssdw(X128 a, X128 b) {
   int16x8_t r = vcombine_s16(vqmovn_s32(vreinterpretq_s32_u32(nh_x2u(a))), vqmovn_s32(vreinterpretq_s32_u32(nh_x2u(b))));
   X128 x; memcpy(&x, &r, 16); return x;
 }
-/* cvtps2ph in the current rounding mode (imm bit 2) or nearest-even: fcvtn rounds as the scalar fcvt does. */
+/* cvtps2ph: fcvtn rounds as the thread's mode says, so it serves where that is the rounding asked for. */
 RT_NHS X128 nh_vcvtps2ph_slow(X128 a, int imm) { return h_vcvtps2ph_scalar(a, imm); }
 RT_NHI X128 h_vcvtps2ph(X128 a, int imm) {
-  if (((imm & 4) ? 0 : (imm & 3)) != 0) return nh_vcvtps2ph_slow(a, imm);
+  if (ph_mode(imm) != fp_rc() || (fp_control() & (1ull | 1ull << 24))) return nh_vcvtps2ph_slow(a, imm);
   float16x4_t h = vcvt_f16_f32(nh_x2f(a));
   X128 r = xz(); memcpy(&r, &h, 8); return r;
 }
