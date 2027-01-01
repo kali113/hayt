@@ -71,8 +71,8 @@ static int test_m3(id<MTLCommandQueue> q, id<MTLRenderPipelineState> rpso, id<MT
     [ce setBuffer:occ.scratch offset:0 atIndex:0];
     [ce setBytes:occ.recs length:n * sizeof(struct occ_rec) atIndex:1];
     [ce setBytes:&n length:sizeof(n) atIndex:2];
-    [ce useResource:heapA usage:MTLResourceUsageWrite];
-    [ce useResource:heapB usage:MTLResourceUsageWrite];
+    [ce useResource:heapA usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    [ce useResource:heapB usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     [ce endEncoding];
     occ.count = 0;
@@ -101,7 +101,7 @@ static int test_m3(id<MTLCommandQueue> q, id<MTLRenderPipelineState> rpso, id<MT
     [ce setBuffer:occ.scratch offset:0 atIndex:0];
     [ce setBytes:occ.recs length:n * sizeof(struct occ_rec) atIndex:1];
     [ce setBytes:&n length:sizeof(n) atIndex:2];
-    [ce useResource:heapB usage:MTLResourceUsageWrite];
+    [ce useResource:heapB usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     uint32_t rng[2] = { 0, 2 };
     [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
