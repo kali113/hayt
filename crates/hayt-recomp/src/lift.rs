@@ -3354,8 +3354,9 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         for k in 0..n {
             let out = if is_call[k] {
                 if is_fast_call_site[k].is_some() {
-                    // Only r0 is overwritten directly in the caller's locals; all other dirty regs stay dirty.
-                    dirty_in[k].union(writes[k]).diff(RegSet { g: 1, x: 0, xh: 0 })
+                    // Only r0 is assigned, to the caller's local: it joins the dirty regs, so that a caller which
+                    // returns without reading it still returns the callee's rax.
+                    dirty_in[k].union(writes[k]).union(RegSet { g: 1, x: 0, xh: 0 })
                 } else {
                     let sp = spill_pre_for(k, dirty_in[k]);
                     dirty_in[k].union(writes[k]).diff(sp).diff(call_summary[k].mod_regs)
