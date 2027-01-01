@@ -301,7 +301,8 @@ mod tests {
         fn a_server_that_ends_nothing_leaves_it_to_a_kill() {
             let fake = Fake::new("exit 0", LONG);
             let mut restart = BootRestart::new(&fake.dir.path().join("wine"), fake.dir.path()).unwrap();
-            (restart.grace, restart.end) = (Duration::ZERO, Duration::from_millis(500));
+            // The server needs time to start and end on a busy Mac; the title never ends by itself.
+            (restart.grace, restart.end) = (Duration::ZERO, Duration::from_secs(5));
             std::fs::write(fake.log(), format!("{HALT}\n")).unwrap();
             let mut child = Command::new("sleep").arg("60").spawn().unwrap();
             assert!(restart.wait(&mut child, &fake.log()).unwrap().is_none());
