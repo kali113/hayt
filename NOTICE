@@ -691,6 +691,11 @@ The bound a conservative depth output declares to the GPU
 QilinFalcon (https://github.com/QilinFalcon/osx-box, GPL-3.0-or-later), used
 with the author's permission.
 
+crates/hayt-shader/src/emit/lower/lane_slots.rs, and its use in lower.rs,
+lower/cfg.rs and lower/valu.rs: lanes of a VGPR that hold scalars, carried per
+thread, adapted from Troy by fugegate (https://github.com/fugegate/troy,
+GPL-3.0-or-later), a fork of MacBox GDK, changed for Hayt (no switch).
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

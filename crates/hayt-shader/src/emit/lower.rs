@@ -75,6 +75,7 @@ mod valu;
 mod valu16;
 mod image;
 mod interp;
+pub(crate) mod lane_slots;
 mod export;
 mod cfg;
 #[cfg(test)]
@@ -566,6 +567,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// A console wave64 program in host waves of 32 lanes (`halves`).
     halves: bool,
+    /// Lanes of VGPRs that hold scalars, carried per thread (`lane_slots`).
+    lane_slots: lane_slots::Slots,
     /// Why such a program cannot run in halves.
     halves_refused: Option<Why>,
     /// [`Lower::relabelled_flat`], once made.
@@ -1269,6 +1272,7 @@ impl<'a> Lower<'a> {
             entry_handles: Map::default(),
             join_handles: Map::default(),
             edges: Map::default(),
+            lane_slots: Default::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -1649,6 +1653,9 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, why));
         }
         self.find_sections();
+        if self.lane_slots_wanted() {
+            self.lane_slots = lane_slots::plan(p, &self.x.st.restored);
+        }
         self.inputs()?;
         // Mac (`Options::thread_counts`): EXEC on entry is the lanes a
         // dispatch counted in threads launches.
@@ -1685,6 +1692,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 self.vals.insert(phi.value, val);
+                self.lane_slot_phis(b, i, phi.value);
             }
             let mut i = 0;
             self.mode16 = self.round16[b];

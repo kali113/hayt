@@ -1079,6 +1079,19 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                // `lane_slots`: a lane that holds a scalar written to it.
+                if let (Some(Operand::Vector { reg, .. }), Some(&(_, r))) =
+                    (v.src.first().copied(), inst.writes.first())
+                {
+                    let src = inst.read(Reg::V(reg));
+                    let mut plain = |l: &mut Self| -> Result<V, Why> {
+                        l.cross_lane(false)?;
+                        Ok(l.read_lane(a, lane))
+                    };
+                    if let Some(x) = self.lane_slot_read(r, src, lane, &mut plain)? {
+                        return int(self, x);
+                    }
+                }
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -1133,6 +1146,11 @@ impl<'a> Lower<'a> {
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
+                if let Some(k) = v.src.get(1).and_then(|&l| crate::resource::lane_of(l)) {
+                    let (w, from) = (inst.write(Reg::V(reg)), inst.read(Reg::V(reg)));
+                    let scalar = !matches!(v.src.first(), Some(Operand::Vector { .. }));
+                    self.lane_slot_write(w, from, k, scalar.then_some(a));
+                }
                 self.write_i(inst, r, None)
             }
             "v_permlanex16_b32" => {

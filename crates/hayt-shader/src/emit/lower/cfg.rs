@@ -844,6 +844,7 @@ impl<'a> Lower<'a> {
 
     pub(super) fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
+        self.fill_lane_slot_phis();
         let live = self.live_edges();
         let mut missing = Vec::new();
         'phis: for (v, b, i) in std::mem::take(&mut self.data_phis) {
