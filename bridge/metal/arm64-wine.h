@@ -73,7 +73,14 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         const void *s_rarg_ptr[4]; memcpy(s_rarg_ptr, cur_rarg_ptr, sizeof(s_rarg_ptr)); \
         struct saved_vb s_vb[25]; memcpy(s_vb, cur_vb, sizeof(s_vb)); \
         int s_rect_expanded = rect_expanded_next; \
+        /* A query going on is counted in two parts, one in each encoder. */ \
+        if (occ.active) { \
+            [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; \
+            occ_record_end(&occ, 1); \
+        } \
         END_RENDER \
+        OCC_ACCUMULATE(); \
+        END_COMPUTE \
         int more_split = pass_has_inpass_barrier(w, a->words, nxt); \
         MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor]; \
         static const MTLStoreAction s_stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare}; \
@@ -110,6 +117,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         rpass.renderTargetHeight = so[49]; \
         rpass.defaultRasterSampleCount = so[50] ? so[50] : 1; \
         if (so[51] > 1) rpass.renderTargetArrayLength = so[51]; \
+        if (occ.pending_resume || occ_pass_has_queries(w, nxt, a->words)) occ_attach_scratch(&occ, rpass, &occ_retain); \
         render = [commands renderCommandEncoderWithDescriptor:rpass]; \
         ENC_LABEL(render, 'R') \
         if (!render) { ok = 0; break; } \
@@ -176,6 +184,13 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
                 [render setVertexBuffer:s_vb[vi].buf offset:s_vb[vi].off attributeStride:s_vb[vi].stride atIndex:6 + vi]; \
             else \
                 [render setVertexBuffer:s_vb[vi].buf offset:s_vb[vi].off atIndex:6 + vi]; \
+        } \
+        if (occ.pending_resume) { \
+            uint32_t rslot = 0; \
+            occ.pending_resume = 0; \
+            if (occ_begin(&occ, occ.resume_heap, occ.resume_idx, 1, &rslot)) \
+                [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)rslot * 8]; \
+            occ.resume_heap = nil; \
         } \
     } \
 } while (0)

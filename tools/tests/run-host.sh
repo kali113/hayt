@@ -160,6 +160,7 @@ for test_script in \
     tools/tests/ambient-far.sh \
     tools/tests/tile-kinds.sh \
     tools/tests/tile-race.sh \
+    tools/tests/pass-race.sh \
     tools/tests/lamp-grid.sh \
     tools/tests/slow-note.sh \
     tools/tests/step-marks.sh \
@@ -167,6 +168,7 @@ for test_script in \
     tools/tests/wire-overlay-programs.sh \
     tools/tests/cpu-tier.sh \
     tools/tests/metal-occlusion.sh \
+    tools/tests/query-passes.sh \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \
     tools/tests/barrier-chains.sh \
