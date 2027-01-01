@@ -12,12 +12,15 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
@@ -464,19 +467,122 @@ pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
+/// The longest the title waits for the host to say how much space is free.
+const FREE_SPACE_PATIENCE: Duration = Duration::from_millis(250);
+/// What it is told is free, and the volume's size, while the host has never
+/// answered: plenty, as a write to a full disk reports its own error.
+const UNKNOWN_FREE: u64 = 100 << 30;
+const UNKNOWN_TOTAL: u64 = 1 << 40;
+
+/// One volume's question: Wine asks macOS with purgeable space counted in,
+/// which can take a system service over a minute.
+struct Asked<T> {
+    /// The last answer, or the host's error.
+    last: Option<Result<T, u32>>,
+    asking: bool,
+    answers: u64,
+}
+
+/// Host queries by volume that the caller waits for only so long. One is open
+/// per volume at a time, and its answer is kept for those who stop waiting.
+struct Capped<T> {
+    asked: Mutex<BTreeMap<Vec<u16>, Asked<T>>>,
+    answered: Condvar,
+}
+
+impl<T: Copy + Send + 'static> Capped<T> {
+    const fn new() -> Capped<T> {
+        Capped {
+            asked: Mutex::new(BTreeMap::new()),
+            answered: Condvar::new(),
+        }
+    }
+
+    /// What `query` says within `patience`, else what it said last; `None`
+    /// while it never has.
+    fn ask(
+        &'static self,
+        key: &[u16],
+        patience: Duration,
+        query: impl FnOnce() -> Result<T, u32> + Send + 'static,
+    ) -> Option<Result<T, u32>> {
+        let mut asked = super::lock(&self.asked);
+        let volume = asked.entry(key.to_vec()).or_insert(Asked { last: None, asking: false, answers: 0 });
+        let before = volume.answers;
+        if !volume.asking {
+            volume.asking = true;
+            let key = key.to_vec();
+            std::thread::spawn(move || {
+                let answer = query();
+                if let Some(volume) = super::lock(&self.asked).get_mut(&key) {
+                    volume.last = Some(answer);
+                    volume.asking = false;
+                    volume.answers += 1;
+                }
+                self.answered.notify_all();
+            });
+        }
+        let (asked, _) = self
+            .answered
+            .wait_timeout_while(asked, patience, |a| a.get(key).is_some_and(|v| v.answers == before))
+            .unwrap_or_else(|e| e.into_inner());
+        asked.get(key).and_then(|v| v.last)
+    }
+}
+
+/// The path a query goes to the host with, as its own copy, and its key.
+fn owned(path: &Wide) -> (Option<Vec<u16>>, Vec<u16>) {
+    let pointer = path.ptr();
+    if pointer.is_null() {
+        return (None, Vec::new());
+    }
+    // SAFETY: a NUL-terminated path, the title's or our rewritten one.
+    let copy = unsafe {
+        let len = (0..).take_while(|&i| *pointer.add(i) != 0).count();
+        std::slice::from_raw_parts(pointer, len + 1).to_vec()
+    };
+    (Some(copy.clone()), copy)
+}
+
+/// A host query's outcome: its answer, or the thread's last error.
+fn outcome<T>(ok: i32, answer: T) -> Result<T, u32> {
+    // SAFETY: plain call.
+    if ok != 0 { Ok(answer) } else { Err(unsafe { GetLastError() }) }
+}
+
 pub extern "system" fn GetDiskFreeSpaceExW(
     path: *const u16,
     available: *mut u64,
     total: *mut u64,
     free: *mut u64,
 ) -> i32 {
-    let p = wide(path);
-    host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
-        p.ptr(),
-        available,
-        total,
-        free,
-    )
+    static SPACE: Capped<[u64; 3]> = Capped::new();
+    let (copy, key) = owned(&wide(path));
+    let answer = SPACE.ask(&key, FREE_SPACE_PATIENCE, move || {
+        let root = copy.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        let mut out = [0u64; 3];
+        let [a, t, f] = out.each_mut();
+        let ok = host!("kernel32.dll", "GetDiskFreeSpaceExW": extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32)(
+            root, a, t, f,
+        );
+        outcome(ok, out)
+    });
+    match answer.unwrap_or(Ok([UNKNOWN_FREE, UNKNOWN_TOTAL, UNKNOWN_FREE])) {
+        Ok(values) => {
+            for (to, value) in [available, total, free].into_iter().zip(values) {
+                if !to.is_null() {
+                    // SAFETY: the title's out pointer, checked non-null.
+                    unsafe { to.write(value) };
+                }
+            }
+            1
+        }
+        Err(error) => {
+            // SAFETY: plain call.
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
 }
 
 /// Wants a volume root: a virtual drive answers for the host volume its
@@ -488,6 +594,7 @@ pub extern "system" fn GetDiskFreeSpaceW(
     free_clusters: *mut u32,
     clusters: *mut u32,
 ) -> i32 {
+    static SPACE: Capped<[u32; 4]> = Capped::new();
     let mut p = wide(root);
     if let Some(host) = &mut p.1
         && let [letter, colon, sep, ..] = host[..]
@@ -496,13 +603,34 @@ pub extern "system" fn GetDiskFreeSpaceW(
     {
         *host = vec![letter, colon, sep, 0];
     }
-    host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
-        p.ptr(),
-        sectors_per_cluster,
-        bytes_per_sector,
-        free_clusters,
-        clusters,
-    )
+    let (copy, key) = owned(&p);
+    let answer = SPACE.ask(&key, FREE_SPACE_PATIENCE, move || {
+        let root = copy.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        let mut out = [0u32; 4];
+        let [a, b, c, d] = out.each_mut();
+        let ok = host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
+            root, a, b, c, d,
+        );
+        outcome(ok, out)
+    });
+    let unknown = [8, 512, (UNKNOWN_FREE / 4096) as u32, (UNKNOWN_TOTAL / 4096) as u32];
+    match answer.unwrap_or(Ok(unknown)) {
+        Ok(values) => {
+            let outs = [sectors_per_cluster, bytes_per_sector, free_clusters, clusters];
+            for (to, value) in outs.into_iter().zip(values) {
+                if !to.is_null() {
+                    // SAFETY: the title's out pointer, checked non-null.
+                    unsafe { to.write(value) };
+                }
+            }
+            1
+        }
+        Err(error) => {
+            // SAFETY: plain call.
+            unsafe { SetLastError(error) };
+            0
+        }
+    }
 }
 
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
@@ -883,6 +1011,55 @@ mod tests {
         let pak = w(r"C:\game\data.pak");
         assert!(!skipped_loose_file(&pak[..pak.len() - 1]));
         assert!(!skipped_movie(&pak[..pak.len() - 1]));
+    }
+
+    /// A host that takes over a minute to say how much space is free holds
+    /// the title only a moment; its answer, once there, serves the next ask.
+    #[test]
+    fn a_slow_free_space_query_is_not_waited_out() {
+        use std::time::Instant;
+        static SPACE: Capped<u64> = Capped::new();
+        let (go, slow) = std::sync::mpsc::channel::<()>();
+        let (finished, done) = std::sync::mpsc::channel();
+        let patience = Duration::from_millis(100);
+        let started = Instant::now();
+        let never = SPACE.ask(&[1, 0], patience, move || {
+            let _ = slow.recv_timeout(Duration::from_secs(20));
+            let _ = finished.send(());
+            Ok(7)
+        });
+        assert_eq!(never, None, "no answer yet");
+        assert!(started.elapsed() >= patience && started.elapsed() < Duration::from_secs(5));
+        // Still open: no second question, and nothing to answer with yet.
+        assert_eq!(SPACE.ask(&[1, 0], patience, || unreachable!("one question at a time")), None);
+        // Another volume is asked on its own.
+        assert_eq!(SPACE.ask(&[2, 0], patience, || Err(5)), Some(Err(5)));
+        go.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while super::super::lock(&SPACE.asked)[&vec![1, 0]].asking {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        // The next question stays unanswered: the last answer stands.
+        let (_keep, slow) = std::sync::mpsc::channel::<()>();
+        let stale = SPACE.ask(&[1, 0], patience, move || {
+            let _ = slow.recv_timeout(Duration::from_secs(1));
+            Ok(8)
+        });
+        assert_eq!(stale, Some(Ok(7)));
+    }
+
+    /// The real query still answers through the title's pointers.
+    #[test]
+    fn free_space_of_the_current_drive() {
+        let (mut available, mut total) = (0, 0);
+        assert_ne!(GetDiskFreeSpaceExW(std::ptr::null(), &mut available, &mut total, std::ptr::null_mut()), 0);
+        assert!(total >= available && total > 0);
+        let (mut sectors, mut bytes, mut clusters) = (0, 0, 0);
+        let none = std::ptr::null_mut();
+        assert_ne!(GetDiskFreeSpaceW(std::ptr::null(), &mut sectors, &mut bytes, none, &mut clusters), 0);
+        assert!(sectors > 0 && bytes > 0 && clusters > 0);
     }
 
     #[test]

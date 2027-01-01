@@ -720,6 +720,12 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   Beta 0.1.0), changed for Hayt: memset is left to the C runtime.
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- crates/hayt-hle/src/modules/files.rs (Capped, GetDiskFreeSpaceExW and
+  GetDiskFreeSpaceW): the title waits at most 250 ms to hear how much space is
+  free, after WinMac PR #908 by caspersimon, which caps it inside Wine;
+  written for Hayt.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------
