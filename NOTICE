@@ -727,6 +727,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   save's "cheat used" flag for "clock stopped", as found in larp-more-better
   (https://github.com/larp-more-better/larp-more-better, issue 1130 and pull
   request 1182, GPL-3.0-or-later).
+- crates/hayt-game/src/title_guards/lamp_maps.rs: two lamps no longer share a
+  shadow map, adapted from EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), changed for
+  Hayt: with more small lamps than maps the title's own place stays.
 
 No game files
 -------------

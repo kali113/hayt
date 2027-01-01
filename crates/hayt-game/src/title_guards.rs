@@ -43,6 +43,7 @@
 //! - Frame contexts: none free for a moment ([`frame_batch`]).
 //! - Breaking apart: an attachment whose bone is gone stays ([`skeleton_lookup`]).
 //! - Colliders: tables made anew before they name freed memory\n//!   ([`collider_tables`]).
+//! - Lamps: no two draw their shadows into one map ([`lamp_maps`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -58,6 +59,7 @@ mod frame_batch;
 mod jobs;
 mod junctions;
 mod kind_lookup;
+mod lamp_maps;
 mod legs;
 mod loading;
 mod menus;
@@ -283,7 +285,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 32] = [
+    let guards: [(&str, Place); 33] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -316,6 +318,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("frame contexts", frame_batch::place),
         ("bone lookup", skeleton_lookup::place),
         ("collider tables", collider_tables::place),
+        ("lamp maps", lamp_maps::place),
     ];
     let count = guards.len();
     let mut placed = 0;
