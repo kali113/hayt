@@ -107,6 +107,30 @@ pub(super) fn half_reads_half(between: u32) -> Vec<u32> {
     w
 }
 
+/// Thread `t` reads dword `t / 16` of its group, which nothing has written;
+/// then threads 0 to 3 put 7 in those four, as the console's wave does once
+/// all its lanes have read; and each stores what it read, 64 dwords on. Gives
+/// the byte offset of the instruction where `between` stands too.
+pub(super) fn half_replaces_what_half_reads(between: u32) -> (Vec<u32>, usize) {
+    let mut w = start();
+    w.push(vop2(0x16, 2, k(4), 0)); // v_lshrrev_b32 v2, 4, v0
+    w.push(vop2(0x1a, 2, k(2), 2)); // v_lshlrev_b32 v2, 2, v2
+    w.push(vop2(0x25, 2, 13, 2)); // v_add_nc_u32 v2, s13, v2
+    w.extend(delay(true));
+    w.extend(buffer_dword(false, 5, 2));
+    let at = 4 * w.len();
+    w.push(between);
+    w.push(vop2(0x25, 7, 13, 1)); // v_add_nc_u32 v7, s13, v1
+    w.push(v_mov(6, k(7))); // v_mov_b32 v6, 7
+    w.push(cmp(0xd4, k(4), 0)); // v_cmpx_gt_u32 exec, 4, v0
+    w.extend(buffer_dword(true, 6, 7));
+    w.push(sop1(0x04, 126, 193)); // s_mov_b64 exec, -1
+    w.extend([vop2(0x25, 7, 255, 7), 256]); // v_add_nc_u32 v7, 256, v7
+    w.extend(buffer_dword(true, 5, 7));
+    w.push(S_ENDPGM);
+    (w, at)
+}
+
 pub(super) fn native(words: &[u32]) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
@@ -180,6 +204,14 @@ fn metallib(container: &[u8]) -> Vec<u8> {
     hair[at..].to_vec()
 }
 
+/// [`half_replaces_what_half_reads`] as a program listed to meet behind its
+/// load (`emit::Options::meet_before`).
+fn listed() -> Mac {
+    // (The instruction behind the `s_nop`, which `ir` drops.)
+    let at = half_replaces_what_half_reads(S_NOP).1 as u32 + 4;
+    Mac { meet_before: at, ..Default::default() }
+}
+
 #[test]
 #[ignore = "writes the metallibs tools/tests/halves-wave.sh runs"]
 fn writes_halves_wave_metallibs() {
@@ -190,6 +222,9 @@ fn writes_halves_wave_metallibs() {
         ("wait-none", half_reads_half(S_NOP), Mac::default()),
         ("wait", half_reads_half(STORES_DONE), Mac::default()),
         ("wait-barrier", half_reads_half(S_BARRIER), Mac::default()),
+        ("replace", half_replaces_what_half_reads(S_NOP).0, Mac::default()),
+        ("replace-listed", half_replaces_what_half_reads(S_NOP).0, listed()),
+        ("replace-barrier", half_replaces_what_half_reads(S_BARRIER).0, Mac::default()),
     ];
     for (name, words, mac) in programs {
         match lowered(&words, mac) {
@@ -225,4 +260,17 @@ fn a_lone_wait_for_stores_is_where_the_halves_meet() {
     unstored.extend(buffer_dword(true, 5, 1));
     unstored.push(S_ENDPGM);
     assert_eq!(barriers(&unstored), 0);
+}
+
+/// A listed program's halves meet ahead of the instruction at its offset, as
+/// at a barrier there; no other offset and no other program gets one.
+#[test]
+fn a_listed_program_meets_where_it_is_listed_to() {
+    let words = half_replaces_what_half_reads(S_NOP).0;
+    let barriers = |mac| lowered(&words, mac).expect("lowered").split_barriers;
+    assert_eq!(barriers(Mac::default()), 0);
+    assert_eq!(barriers(listed()), 1);
+    assert_eq!(barriers(Mac { meet_before: 2, ..Default::default() }), 0);
+    assert_eq!(super::far_trees_meeting("1c4b3c0547e3e6fa"), 0x51f8);
+    assert_eq!(super::far_trees_meeting("0000000000000000"), 0);
 }

@@ -23,15 +23,20 @@ guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple7
 let dir = CommandLine.arguments[1]
 let groups = 512, runs = 16
 let queue = device.makeCommandQueue()!
+let untouched: UInt32 = 0xA5A5_A5A5
 
 // What the console leaves in dword `n` of group `g`'s 128.
 func console(_ name: String, _ g: UInt32, _ n: UInt32) -> UInt32 {
     let x = { (t: UInt32) in 1000 * g + t }
-    return n < 64 ? x(n) : x(n - 64) + x((n - 64) ^ 32)
+    if name.hasPrefix("wait") {
+        return n < 64 ? x(n) : x(n - 64) + x((n - 64) ^ 32)
+    }
+    // "replace": 7 in the four dwords, and every lane read them before that.
+    return n < 4 ? 7 : untouched
 }
 
 var failed = false
-for name in ["wait-none", "wait", "wait-barrier"] {
+for name in ["wait-none", "wait", "wait-barrier", "replace", "replace-listed", "replace-barrier"] {
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib")) else {
         print("halves-wave: \(name): not translated")
         failed = true
@@ -71,8 +76,8 @@ for name in ["wait-none", "wait", "wait-barrier"] {
         wrong.append(count)
     }
     print("halves-wave: \(name): wrong dwords a run, of \(groups * 128): \(wrong)")
-    // The program without its wait or barrier races by itself; how often is the GPU's affair.
-    if name != "wait-none" && wrong.contains(where: { $0 != 0 }) { failed = true }
+    // The programs without their wait or barrier race by themselves; how often is the GPU's affair.
+    if name != "wait-none" && name != "replace" && wrong.contains(where: { $0 != 0 }) { failed = true }
 }
 exit(failed ? 1 : 0)
 SWIFT

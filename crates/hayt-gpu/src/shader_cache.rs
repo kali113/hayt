@@ -1151,6 +1151,8 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         halves_order: false,
         // Per program ([`host_shader_with_path`]).
         fenced_counts: false,
+        // Per program ([`host_shader_with_path`]).
+        meet_before: 0,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
@@ -1346,6 +1348,7 @@ pub(crate) fn host_shader_with_path(
     options.halves_order = crate::mac_switches::halves_order_for(container);
     // The counts of the far trees' groups, always in their programs (mac).
     options.fenced_counts = hayt_shader::emit::counts_far_trees(&hash16);
+    options.meet_before = hayt_shader::emit::far_trees_meeting(&hash16);
     // The depth pyramid build's taps as minimum gathers (`HAYT_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
     if options.min_gather_samples {

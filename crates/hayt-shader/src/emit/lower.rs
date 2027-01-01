@@ -1170,6 +1170,13 @@ impl<'a> Lower<'a> {
                 split_fenced |= !waits.is_empty();
                 split_barriers.extend(waits);
             }
+            // Mac: and where a listed program's code relies on the console
+            // wave having read what some of its lanes then replace.
+            if x.mac.meet_before != 0 && uav_order::applies(x) {
+                let listed = barriers::at_offset(p, x.st, x.mac.meet_before as usize, lockstep);
+                split_fenced |= !listed.is_empty();
+                split_barriers.extend(listed);
+            }
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {

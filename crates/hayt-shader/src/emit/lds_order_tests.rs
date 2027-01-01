@@ -54,6 +54,7 @@ const ORDER: Mac = Mac {
     first_active: false,
     halves_order: false,
     fenced_counts: false,
+    meet_before: 0,
     fast_math: false,
     fast_first: false,
     exec_half_ballot: false,

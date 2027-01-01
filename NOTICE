@@ -355,6 +355,10 @@ Adapted code
   a console wave meet at its lone waits for stores), the rule adapted from
   Mandy by OreoFR and the Mandy authors (https://git.getmandy.ch/Mandy/Mandy,
   commit 7260e99, GPL-3.0-or-later), written for Hayt.
+- crates/hayt-shader/src/emit/mod.rs (`far_trees_meeting`: where the halves of
+  a wave meet in six programs), the places adapted from the same commit of
+  Mandy by OreoFR and the Mandy authors
+  (https://git.getmandy.ch/Mandy/Mandy, GPL-3.0-or-later), written for Hayt.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------
