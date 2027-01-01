@@ -6632,10 +6632,13 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             None => (0, 4, 0, 0, 1, 0),
         };
         let pc = if dxgi == 0 { 0 } else { crate::resource::pc_format(dxgi) };
+        // A float clear of a D16 texture's R16_UNORM view: the twin plane it clears is R16_UINT.
+        let mut unorm16 = false;
         let (dst_tex, view_format, int_kind) = if format::has_depth(t.format) || format::has_stencil(t.format) {
             let Some(twin) = t.depth_twin() else { return };
             let Some(pt) = twin.planes.get(plane) else { return };
             r.use_depth_twin(&t, crate::metal::texture::TWIN, true);
+            unorm16 = float && plane == 0 && twin.is_u16 && (pc == 0 || format::pixel(pc) == format::mtl::R16_UNORM);
             let vf = if plane == 1 {
                 format::mtl::R8_UINT
             } else if twin.is_u16 {
@@ -6692,7 +6695,10 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(false) => 1,
             Some(true) => 2,
         };
-        let clear_vals = if !float && int_kind.is_none() {
+        let clear_vals = if unorm16 {
+            // `as` saturates and takes NaN to 0, as D3D's float to UNORM conversion does.
+            [(f32::from_bits(vals[0]).clamp(0.0, 1.0) * 65535.0 + 0.5) as u32, 0, 0, 0]
+        } else if !float && int_kind.is_none() {
             uav_uint_clear_words(view_format, vals)
         } else if let Some(small) = dst_tex.small_format() {
             crate::metal::wide_small::clear_words(small, vals)
@@ -7545,6 +7551,32 @@ mod tests {
             let depth = crate::metal::texture::texture(depth).expect("depth target");
             let far = read_texels(m, &depth, 0).iter().position(|&t| t != 0.75f32.to_bits());
             assert_eq!(far, None, "depth of {depth_side} beside colour of {colour_side}: the first texel not cleared");
+            release_test_list(list);
+        }
+    }
+
+    /// A float clear of a D16 texture's R16_UNORM unordered view stores the value as UNORM, not the
+    /// float's low bits.
+    #[test]
+    fn a_float_clear_of_a_d16_unordered_view_normalizes() {
+        let name = "a_float_clear_of_a_d16_unordered_view_normalizes";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (HAYT_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let null = std::ptr::null();
+        // DXGI D16_UNORM, and R16_UNORM for its view (dimension 4: 2D).
+        let map = test_texture(16, 16, 55, 1);
+        let slot = [0u64; 16];
+        let uav = slot.as_ptr() as u64;
+        crate::descriptor::create_uav(null, map, null, &[56, 4, 0, 0, 0, 0, 0, 0, 0, 0], uav);
+        let t = crate::metal::texture::texture(map).expect("depth texture");
+        for (value, want) in [(0.5f32, 0x8000u32), (1.0, 0xffff), (0.0, 0), (2.0, 0xffff), (-1.0, 0)] {
+            let list = new_test_list(null);
+            clear_unordered(list.1, uav, &[value.to_bits(); 4], true, 0, null.cast());
+            run_test_list(m, list.1);
+            let plane = &t.depth_twin().expect("twin").planes[0];
+            assert_eq!(read_texels(m, plane, 0)[0] & 0xffff, want, "a clear to {value}");
             release_test_list(list);
         }
     }
