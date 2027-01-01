@@ -1294,7 +1294,12 @@ impl Wave {
         let m = [1.0, 2.0, 4.0, 0.5][usize::from(i.omod)];
         match i.dty {
             Ty::F64 => (f64::from_bits(r) * m).to_bits(),
-            _ => fo(f32::from_bits(r as u32) * m as f32),
+            // "Output modifiers are not IEEE compatible: -0 is flushed to
+            // +0" (RDNA2 ISA, 6.2.2).
+            _ => match f32::from_bits(r as u32) * m as f32 {
+                x if x == 0.0 || x.is_subnormal() => 0,
+                x => fo(x),
+            },
         }
     }
 

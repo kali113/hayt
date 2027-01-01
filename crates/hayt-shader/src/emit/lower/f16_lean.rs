@@ -80,6 +80,15 @@ impl Lower<'_> {
     /// inexact`. A nonzero exact result is at least 2^-48 (a multiple of the
     /// smallest half's square), so it never steps into an f32 denormal.
     pub(super) fn fma_f16_odd(&mut self, a: V, b: V, addend: V, clamp: bool) -> V {
+        let sum = self.fma_odd_sum(a, b, addend);
+        // Saturation only moves the sum to an endpoint, which rounds to itself.
+        let sum = if clamp { self.unary(7, sum) } else { sum };
+        self.narrow16_rne(sum)
+    }
+
+    /// `a * b + addend` of three halves as f32, rounded to odd: one later
+    /// rounding to f16, in either mode, gives the fused result.
+    pub(super) fn fma_odd_sum(&mut self, a: V, b: V, addend: V) -> V {
         let c = self.cur;
         let m = &mut self.s.m;
         let product = m.bin(c, Bin::Mul, a, b);
@@ -110,9 +119,6 @@ impl Lower<'_> {
         let toward_zero = m.bin(c, Bin::And, differ, inexact);
         let truncated = m.bin(c, Bin::Sub, bits, toward_zero);
         let odd = m.bin(c, Bin::Or, truncated, inexact);
-        let sum = self.as_float(odd);
-        // Saturation only moves the sum to an endpoint, which rounds to itself.
-        let sum = if clamp { self.unary(7, sum) } else { sum };
-        self.narrow16_rne(sum)
+        self.as_float(odd)
     }
 }
