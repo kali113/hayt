@@ -3,18 +3,22 @@
 //! `fixtures/jit_x86.txt` holds a hash of every snippet's results. On an x86-64 host this file runs the snippets
 //! themselves and checks the fixture; on an arm64 host it runs their translation and checks that against the fixture,
 //! so neither needs the other (or Rosetta). Every run leaves its full results in the test's temporary folder:
-//! comparing the two files finds the input that differs, and `jit_x86.txt` beside them is a new fixture.
+//! comparing the two files (per input: a, b and the output, as 64-bit words; the snippets are in `names.txt`) finds the
+//! input that differs, and `x86.txt` beside them is a new fixture.
 #![cfg(unix)]
 
 mod common;
 
 use std::ffi::c_void;
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 use common::bits_cases::*;
 use common::cases::{fp_cases, int_cases};
 use common::difftest::*;
-use iced_x86::IcedError;
+use common::forms::*;
+use common::legacy_cases::*;
+use common::vex_cases::*;
+use iced_x86::{Code, Decoder, DecoderOptions, IcedError, Mnemonic};
 use iced_x86::code_asm::*;
 
 type Asm<'a> = &'a mut CodeAssembler;
@@ -232,6 +236,20 @@ fn map(bytes: &[u8], prot: i32) -> *mut u8 {
 
 #[cfg(target_arch = "x86_64")]
 mod host {
+    /// The fixtures are an Intel processor's: AMD's `rcpps` and `rsqrtps` tables differ.
+    pub fn can_judge() -> bool {
+        // SAFETY: every x86-64 processor has leaf 0.
+        #[allow(unused_unsafe)]
+        let v = unsafe { std::arch::x86_64::__cpuid(0) };
+        (v.ebx, v.edx, v.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e)
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("movbe")
+            && is_x86_feature_detected!("vaes")
+            && is_x86_feature_detected!("vpclmulqdq")
+    }
     pub fn load(blob: &[u8]) -> u64 {
         super::map(blob, 7) as u64
     }
@@ -266,6 +284,9 @@ mod host {
     const _: () = assert!(size_of::<Cpu>() == hayt_recomp::jit::CPU_SIZE);
 
     static CODE: RwLock<Vec<(u64, usize)>> = RwLock::new(vec![]);
+    pub fn can_judge() -> bool {
+        true
+    }
     thread_local! {
         /// The address the dispatcher "has lifted code for", and how often it was called.
         pub static LIFTED: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
@@ -366,9 +387,59 @@ impl Rng {
     }
 }
 
-/// Aligned as an SSE memory operand has to be.
-#[repr(align(16))]
-struct Out([u64; 32]);
+/// Aligned as an SSE or AVX memory operand has to be.
+#[repr(align(32))]
+struct Out([u64; 256]);
+
+/// Runs each group of snippets on so many inputs and compares a hash of its results with `fixture` (see the top of the file).
+/// A snippet's group is its `class` if `by_class`, else itself. `WORDS` is how much of the output counts.
+fn check<const WORDS: usize>(label: &str, cases: &[Case], inputs: usize, by_class: bool, fixture: &str) {
+    if !host::can_judge() {
+        eprintln!("skipped: the fixtures need an Intel processor with AVX2, FMA and VAES");
+        return;
+    }
+    let (blob, spans) = assemble(cases);
+    let base = host::load(&blob);
+    let mut hashes: std::collections::BTreeMap<String, u64> = Default::default();
+    let dir = common::workdir(label);
+    let mut full = std::io::BufWriter::new(std::fs::File::create(dir.join(format!("{}.bin", std::env::consts::ARCH))).unwrap());
+    for (c, &(at, _)) in cases.iter().zip(&spans) {
+        if c.kind == Kind::Helper {
+            continue;
+        }
+        let mut rng = Rng(0x243f_6a88_85a3_08d3);
+        let hash = hashes.entry(if by_class { c.class.into() } else { c.name.clone() }).or_insert(0xcbf2_9ce4_8422_2325);
+        for _ in 0..inputs {
+            let mut input = || match c.kind {
+                Kind::Int | Kind::Wide => rng.int(),
+                Kind::Fl | Kind::WideFl => rng.single() | rng.single() << 32,
+                _ => rng.double(),
+            };
+            let (a, mut b) = (input(), input());
+            if rng.next().is_multiple_of(6) {
+                b = a;
+            }
+            let mut out = Out([0; 256]);
+            let p = out.0.as_mut_ptr().cast();
+            if c.kind == Kind::Fp { host::fp(base + u64::from(at), a, b, p) } else { host::int(base + u64::from(at), a, b, p) }
+            for w in [a, b].iter().chain(&out.0[..WORDS]) {
+                full.write_all(&w.to_le_bytes()).unwrap();
+                *hash = (*hash ^ w).wrapping_mul(0x100_0000_01b3);
+                *hash ^= *hash >> 29;
+            }
+        }
+    }
+    full.flush().unwrap();
+    let names: Vec<&str> = cases.iter().filter(|c| c.kind != Kind::Helper).map(|c| c.name.as_str()).collect();
+    std::fs::write(dir.join("names.txt"), names.join("\n")).unwrap();
+    let hashes: Vec<String> = hashes.iter().map(|(n, h)| format!("{n} {h:016x}")).collect();
+    std::fs::write(dir.join("x86.txt"), hashes.join("\n") + "\n").unwrap();
+    let known: std::collections::HashSet<&str> = fixture.lines().collect();
+    let wrong: Vec<_> = hashes.iter().filter(|l| !known.contains(l.as_str())).collect();
+    assert!(wrong.is_empty(), "{} differ from x86 (all results: {}): {wrong:?}", wrong.len(), dir.display());
+    assert_eq!(hashes.len(), known.len());
+    eprintln!("{} snippets x {inputs} inputs matched", cases.len());
+}
 
 #[test]
 fn translated_instruction_classes_match_x86() {
@@ -376,49 +447,34 @@ fn translated_instruction_classes_match_x86() {
     int_cases(&mut cases);
     fp_cases(&mut cases);
     more_cases(&mut cases);
-    for add in [lock_cases, bt_cases, bmi_cases, misc_cases] {
+    for add in [
+        lock_cases, bt_cases, bmi_cases, misc_cases, legacy_cases, aes_cases, arith_cases, imm_cases, move_cases, lane_cases,
+        shift_cases, flag_cases, convert_cases, fma_cases,
+    ] {
         add(&mut cases);
     }
-    let (blob, spans) = assemble(&cases);
-    let base = host::load(&blob);
-    let (mut hashes, mut full) = (String::new(), String::new());
-    for (c, &(at, _)) in cases.iter().zip(&spans) {
-        if c.kind == Kind::Helper {
-            continue;
-        }
-        let mut rng = Rng(0x243f_6a88_85a3_08d3);
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for _ in 0..300 {
-            let mut input = || match c.kind {
-                Kind::Int => rng.int(),
-                Kind::Fl => rng.single() | rng.single() << 32,
-                _ => rng.double(),
-            };
-            let (a, mut b) = (input(), input());
-            if rng.next().is_multiple_of(6) {
-                b = a;
+    check::<32>("jit", &cases, 300, false, include_str!("fixtures/jit_x86.txt"));
+}
+
+/// Every form of every instruction the translator has (registers, immediates, the same register twice, aligned and
+/// misaligned memory), with all registers, the flags and a block of memory set before and compared after.
+#[test]
+fn every_translated_form_matches_x86() {
+    let mut cases = vec![];
+    for code in Code::values() {
+        for (k, (_, _, ins)) in forms_of(code).into_iter().enumerate() {
+            let Some(bytes) = encode(&ins) else { continue };
+            let i = Decoder::new(64, &bytes, DecoderOptions::NONE).decode();
+            // The result of `lea` is an address of this process.
+            if !hayt_recomp::jit::supports(&i) || i.mnemonic() == Mnemonic::Lea {
+                continue;
             }
-            let mut out = Out([0; 32]);
-            let p = out.0.as_mut_ptr().cast();
-            if c.kind == Kind::Fp { host::fp(base + u64::from(at), a, b, p) } else { host::int(base + u64::from(at), a, b, p) }
-            write!(full, "{} {a:x} {b:x}", c.name).unwrap();
-            for w in out.0 {
-                write!(full, " {w:x}").unwrap();
-                hash = (hash ^ w).wrapping_mul(0x100_0000_01b3);
-                hash ^= hash >> 29;
-            }
-            full.push('\n');
+            let class: &'static str = Box::leak(format!("{code:?}").into_boxed_str());
+            let kind = kind_of(&format!("{:?}", code.mnemonic()).to_lowercase());
+            cases.push(case(class, format!("{code:?}_{k}"), kind, snippet(bytes, defined_flags(&i))));
         }
-        writeln!(hashes, "{} {hash:016x}", c.name).unwrap();
     }
-    let dir = common::workdir("jit");
-    std::fs::write(dir.join(format!("{}.txt", std::env::consts::ARCH)), full).unwrap();
-    std::fs::write(dir.join("jit_x86.txt"), &hashes).unwrap();
-    let fixture = include_str!("fixtures/jit_x86.txt");
-    let wrong: Vec<_> = hashes.lines().filter(|l| !fixture.lines().any(|f| f == *l)).collect();
-    assert!(wrong.is_empty(), "{} snippets differ from x86 (all results: {}): {wrong:?}", wrong.len(), dir.display());
-    assert_eq!(hashes.lines().count(), fixture.lines().count());
-    eprintln!("{} snippets x 300 inputs matched", hashes.lines().count());
+    check::<128>("jit_forms", &cases, 30, true, include_str!("fixtures/jit_forms_x86.txt"));
 }
 
 #[cfg(target_arch = "aarch64")]

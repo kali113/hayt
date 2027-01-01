@@ -3,10 +3,10 @@
 //! into arm64 words; `run::Jit` maps and runs them, and goes back to the runtime's dispatcher for everything that
 //! is lifted code or an import.
 //!
-//! It covers a subset (integer and scalar code, SSE moves, bitwise and packed arithmetic, and the 128-bit VEX forms
-//! of the same). An instruction outside it ends the run with its text when it is reached, never before and never
+//! It covers what compilers make of a title: integer code with locked and string instructions and BMI, SSE to AVX2, FMA,
+//! F16C, AES. An instruction outside it ends the run with its text when it is reached, never before and never
 //! silently. What it does not do:
-//! - no 256-bit vectors, no x87, no MXCSR changes, no direction flag;
+//! - no x87, no MXCSR changes, no direction flag, no gathers, no SSE4.2 string compares, no AVX-512;
 //! - a locked instruction across a 16-byte line stops too: arm64 cannot do one in one piece;
 //! - a fault inside translated code is not turned into a title exception, and a function with its own handler cannot
 //!   catch what its callees raise (the runtime has no frame for it);
@@ -19,6 +19,7 @@
 
 mod a64;
 mod int;
+mod vec;
 #[cfg(all(target_arch = "aarch64", unix))]
 pub mod run;
 
@@ -74,7 +75,8 @@ pub struct Region {
     pub passes_flags: bool,
 }
 
-const MAX_INSNS: usize = 1500;
+/// A conditional branch reaches 262144 words, and the longest translation of one instruction is under 250.
+const MAX_INSNS: usize = 1000;
 const TRACKED: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
 // Host registers: x0 Ctx, x1 Cpu, x2 NZCV, x3 parity byte, x4..x9 and x17 scratch, x16 the address of the memory
@@ -106,6 +108,11 @@ pub fn decode(code: &[u8], base: u64, ip: u64) -> Option<Instruction> {
     (!i.is_invalid()).then_some(i)
 }
 
+/// Whether the translator has the instruction (a branch or a call counts as had).
+pub fn supports(i: &Instruction) -> bool {
+    Emitter::default().instruction(i, true).is_ok()
+}
+
 /// Translates what direct branches reach from `entry`. `code` is the executable memory at `base`; a branch out of it,
 /// or to an address `resolves` says the dispatcher knows, leaves the region.
 pub fn translate(code: &[u8], base: u64, entry: u64, resolves: &dyn Fn(u64) -> bool) -> Region {
@@ -128,7 +135,7 @@ pub fn translate(code: &[u8], base: u64, entry: u64, resolves: &dyn Fn(u64) -> b
     }
     let live = liveness(&insns, TRACKED);
     let direct = liveness(&insns, 0);
-    let mut e = Emitter { a: Asm::default(), at: HashMap::new(), jumps: vec![], stops: vec![], leaves: vec![], split: vec![] };
+    let mut e = Emitter::default();
     e.prologue();
     if insns.is_empty() {
         e.stop(exit::UNSUPPORTED, entry);
@@ -221,6 +228,7 @@ fn is_shift(i: &Instruction) -> bool {
     matches!(i.mnemonic(), Shl | Sal | Shr | Sar | Rol | Ror | Shld | Shrd)
 }
 
+#[derive(Default)]
 struct Emitter {
     a: Asm,
     /// Guest instruction to its first word.
@@ -592,7 +600,7 @@ impl Emitter {
             return self.locked(i, flags);
         }
         match i.mnemonic() {
-            M::Nop | M::Endbr64 | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw | M::Pause => {}
+            M::Nop | M::Endbr64 | M::Endbr32 | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchw | M::Pause => {}
             M::Mfence | M::Lfence | M::Sfence => self.a.dmb_ish(),
             M::Add | M::Sub | M::Adc | M::Sbb | M::Cmp | M::And | M::Or | M::Xor | M::Test => self.alu(i, flags)?,
             M::Inc | M::Dec | M::Neg | M::Not => self.unary(i, flags)?,
@@ -1224,8 +1232,12 @@ impl Emitter {
 
     // ---- SSE, and VEX with 128-bit registers ----
 
+    /// The scalar ones; [`Emitter::packed`] has the rest.
     fn vector(&mut self, i: &Instruction, flags: bool) -> R {
         use Mnemonic as M;
+        if self.packed(i, flags)? {
+            return Ok(());
+        }
         let vex = i.encoding() == EncodingKind::VEX;
         for n in 0..i.op_count() {
             if i.op_kind(n) == OpKind::Register && !i.op_register(n).is_xmm() && !i.op_register(n).is_gpr() {
@@ -1238,22 +1250,12 @@ impl Emitter {
         let (s1, s2) = if i.op_count() == 3 { (1, 2) } else { (0, 1) };
         let dbl = matches!(
             i.mnemonic(),
-            M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd | M::Sqrtsd | M::Addpd | M::Subpd | M::Mulpd | M::Divpd
-                | M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd | M::Vminsd | M::Vmaxsd | M::Vsqrtsd | M::Vaddpd | M::Vsubpd | M::Vmulpd
-                | M::Vdivpd | M::Ucomisd | M::Comisd | M::Vucomisd | M::Vcomisd | M::Movsd | M::Vmovsd | M::Movq | M::Vmovq
-                | M::Cvttsd2si | M::Vcvttsd2si | M::Cvtsi2sd | M::Vcvtsi2sd
+            M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd | M::Sqrtsd | M::Vaddsd | M::Vsubsd | M::Vmulsd | M::Vdivsd
+                | M::Vminsd | M::Vmaxsd | M::Vsqrtsd | M::Ucomisd | M::Comisd | M::Vucomisd | M::Vcomisd | M::Movsd | M::Vmovsd | M::Movq
+                | M::Vmovq | M::Cvttsd2si | M::Vcvttsd2si | M::Cvtsd2si | M::Vcvtsd2si | M::Cvtsi2sd | M::Vcvtsi2sd
         );
         let low = if dbl { 8 } else { 4 };
         match i.mnemonic() {
-            M::Movaps | M::Movups | M::Movapd | M::Movupd | M::Movdqa | M::Movdqu | M::Vmovaps | M::Vmovups | M::Vmovapd | M::Vmovupd
-            | M::Vmovdqa | M::Vmovdqu => {
-                let s = self.vread(i, 1, 16)?;
-                if to_mem {
-                    self.vstore(i, s, 16)?;
-                } else {
-                    self.a.v_mov(xmm(i.op0_register())?, s);
-                }
-            }
             M::Movss | M::Movsd | M::Vmovss | M::Vmovsd => {
                 if to_mem {
                     let s = self.vread(i, 1, low)?;
@@ -1286,30 +1288,14 @@ impl Emitter {
                     }
                 }
             }
-            M::Pxor | M::Xorps | M::Xorpd | M::Pand | M::Andps | M::Andpd | M::Pandn | M::Andnps | M::Andnpd | M::Por | M::Orps | M::Orpd
-            | M::Vpxor | M::Vxorps | M::Vxorpd | M::Vpand | M::Vandps | M::Vandpd | M::Vpandn | M::Vandnps | M::Vandnpd | M::Vpor | M::Vorps
-            | M::Vorpd => {
-                let (x, y) = (self.vread(i, s1, 16)?, self.vread(i, s2, 16)?);
-                let d = xmm(i.op0_register())?;
-                match i.mnemonic() {
-                    M::Pxor | M::Xorps | M::Xorpd | M::Vpxor | M::Vxorps | M::Vxorpd => self.a.v_bits(V_EOR, d, x, y),
-                    M::Pand | M::Andps | M::Andpd | M::Vpand | M::Vandps | M::Vandpd => self.a.v_bits(V_AND, d, x, y),
-                    M::Por | M::Orps | M::Orpd | M::Vpor | M::Vorps | M::Vorpd => self.a.v_bits(V_ORR, d, x, y),
-                    _ => self.a.v_bits(V_BIC, d, y, x), // the first operand is the inverted one
-                }
-            }
             M::Addss | M::Addsd | M::Vaddss | M::Vaddsd => self.scalar(i, Fp::Add, dbl, s1, s2)?,
             M::Subss | M::Subsd | M::Vsubss | M::Vsubsd => self.scalar(i, Fp::Sub, dbl, s1, s2)?,
             M::Mulss | M::Mulsd | M::Vmulss | M::Vmulsd => self.scalar(i, Fp::Mul, dbl, s1, s2)?,
             M::Divss | M::Divsd | M::Vdivss | M::Vdivsd => self.scalar(i, Fp::Div, dbl, s1, s2)?,
-            M::Addps | M::Addpd | M::Vaddps | M::Vaddpd => self.packed(i, Fp::Add, dbl, s1, s2)?,
-            M::Subps | M::Subpd | M::Vsubps | M::Vsubpd => self.packed(i, Fp::Sub, dbl, s1, s2)?,
-            M::Mulps | M::Mulpd | M::Vmulps | M::Vmulpd => self.packed(i, Fp::Mul, dbl, s1, s2)?,
-            M::Divps | M::Divpd | M::Vdivps | M::Vdivpd => self.packed(i, Fp::Div, dbl, s1, s2)?,
             M::Sqrtss | M::Sqrtsd | M::Vsqrtss | M::Vsqrtsd => {
                 let y = self.vread(i, s2, low)?;
                 self.a.fsqrt(dbl, 1, y);
-                self.nan_low(dbl, y, y);
+                self.nan_low(dbl, &[y]);
                 self.merge_low(i, dbl, s1)?;
             }
             M::Minss | M::Minsd | M::Maxss | M::Maxsd | M::Vminss | M::Vminsd | M::Vmaxss | M::Vmaxsd => {
@@ -1344,10 +1330,15 @@ impl Emitter {
                 self.a.scvtf(size == 8, dbl, 1, y);
                 self.merge_low(i, dbl, s1)?;
             }
-            M::Cvttss2si | M::Cvttsd2si | M::Vcvttss2si | M::Vcvttsd2si => {
+            M::Cvttss2si | M::Cvttsd2si | M::Vcvttss2si | M::Vcvttsd2si | M::Cvtss2si | M::Cvtsd2si | M::Vcvtss2si | M::Vcvtsd2si => {
                 let sf = self.size(i, 0)? == 8;
-                let x = self.vread(i, 1, low)?;
+                let mut x = self.vread(i, 1, low)?;
                 let a = &mut self.a;
+                if matches!(i.mnemonic(), M::Cvtss2si | M::Cvtsd2si | M::Vcvtss2si | M::Vcvtsd2si) {
+                    // To nearest first: what is left to cut off is nothing.
+                    a.frintn(dbl, 2, x);
+                    x = 2;
+                }
                 // Too large and NaN give the most negative number; arm64 already gives that for too small.
                 let limit = match (sf, dbl) {
                     (true, true) => 0x43e0_0000_0000_0000,
@@ -1375,10 +1366,17 @@ impl Emitter {
             }
             _ => return Err(No),
         }
-        if vex && to_xmm {
-            self.a.stp(ZR, ZR, CPU, CPU_XH + 16 * i.op0_register().number() as u32);
+        // The comparisons name an xmm register first and only read it.
+        if vex && to_xmm && written(i) == 0 {
+            self.clear_high(i.op0_register().number() as u32);
         }
         Ok(())
+    }
+
+    /// Clears the high half of ymm `r` (its offset is out of reach of a pair store for ymm8 and up).
+    fn clear_high(&mut self, r: u32) {
+        self.a.add_imm(TMP, CPU, CPU_XH as i32);
+        self.a.stp(ZR, ZR, TMP, 16 * r);
     }
 
     /// Operand 0 = v1's low lane over operand `s1`'s other lanes.
@@ -1395,43 +1393,40 @@ impl Emitter {
         let low = if dbl { 8 } else { 4 };
         let (x, y) = (self.vread(i, s1, low)?, self.vread(i, s2, low)?);
         self.a.f3(op, dbl, 1, x, y);
-        self.nan_low(dbl, x, y);
+        self.nan_low(dbl, &[x, y]);
         self.merge_low(i, dbl, s1)
     }
 
-    fn nan_low(&mut self, dbl: bool, x: u32, y: u32) {
+    fn nan_low(&mut self, dbl: bool, from: &[u32]) {
         self.a.fcmp(dbl, 1, 1);
         let fine = self.a.b_cond(cc::VC);
-        self.nans(dbl, x, y);
+        self.nans(dbl, from);
         self.a.land(fine);
     }
 
-    fn packed(&mut self, i: &Instruction, op: Fp, dbl: bool, s1: u32, s2: u32) -> R {
-        let (x, y) = (self.vread(i, s1, 16)?, self.vread(i, s2, 16)?);
-        self.a.v3(op, dbl, 1, x, y);
-        self.nans(dbl, x, y);
-        self.a.v_mov(xmm(i.op0_register())?, 1);
-        Ok(())
-    }
-
-    /// Replaces the NaN lanes of v1 (a result of x and y) by x86's choice: the first operand if it is a NaN, made
-    /// quiet, else the second, else the negative default NaN. arm64 prefers a signalling one, and its default is
-    /// positive.
-    fn nans(&mut self, dbl: bool, x: u32, y: u32) {
+    /// Replaces the NaN lanes of v1, a result of the operands `from`, by x86's choice: the first operand that is a
+    /// NaN, made quiet, else the negative default NaN. arm64 prefers a signalling one, and its default is positive.
+    /// Uses v4 to v7.
+    fn nans(&mut self, dbl: bool, from: &[u32]) {
         let a = &mut self.a;
+        a.v_fcmeq(dbl, 6, 1, 1);
+        a.v2(0x6eb1_a800, 6, 6); // the smallest 32-bit lane
+        a.fmov_to_gpr(false, TMP, 6);
+        let fine = a.cbnz(false, TMP);
         let (quiet, default) = if dbl { (1u64 << 51, 0xfff8 << 48) } else { (1u64 << 22, 0xffc0_0000) };
         a.imm(TMP, quiet);
         a.v_dup(dbl, 4, TMP);
         a.imm(TMP, default);
         a.v_dup(dbl, 5, TMP);
-        a.v_fcmeq(dbl, 6, y, y);
-        a.v_bits(V_ORR, 7, y, 4);
-        a.v_bits(V_BSL, 6, 5, 7);
-        a.v_fcmeq(dbl, 5, x, x);
-        a.v_bits(V_ORR, 7, x, 4);
-        a.v_bits(V_BSL, 5, 6, 7);
+        for &x in from.iter().rev() {
+            a.v_fcmeq(dbl, 6, x, x);
+            a.v_bits(V_ORR, 7, x, 4);
+            a.v_bits(V_BSL, 6, 5, 7);
+            a.v_mov(5, 6);
+        }
         a.v_fcmeq(dbl, 6, 1, 1);
         a.v_bits(V_BSL, 6, 1, 5);
         a.v_mov(1, 6);
+        a.land(fine);
     }
 }

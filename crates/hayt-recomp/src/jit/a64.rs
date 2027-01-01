@@ -55,6 +55,27 @@ pub const V_EOR: u32 = 0x6e20_1c00;
 /// `BSL d, n, m`: where d has ones take n, else m.
 pub const V_BSL: u32 = 0x6e60_1c00;
 
+/// Vector instructions with three registers of equal lanes: `u` is the unsigned (or other) form, lanes are
+/// `1 << log2` bytes.
+pub const fn same3(u: u32, log2: u32, opcode: u32) -> u32 {
+    0x4e20_0400 | u << 29 | log2 << 22 | opcode << 11
+}
+/// The same whose result lanes are twice as wide as the sources', from their low halves or their `high` ones.
+pub const fn long3(high: u32, u: u32, log2: u32, opcode: u32) -> u32 {
+    0x0e20_0000 | high << 30 | u << 29 | log2 << 22 | opcode << 12
+}
+/// Vector instructions with two registers; `high` is the form that writes the upper half when it narrows.
+pub const fn misc2(high: u32, u: u32, log2: u32, opcode: u32) -> u32 {
+    0x0e20_0800 | high << 30 | u << 29 | log2 << 22 | opcode << 12
+}
+/// Interleaving and picking even or odd lanes.
+pub const fn zip(log2: u32, high: bool) -> u32 {
+    0x4e00_3800 | log2 << 22 | (high as u32) << 14
+}
+pub const fn uzp(log2: u32, odd: bool) -> u32 {
+    0x4e00_1800 | log2 << 22 | (odd as u32) << 14
+}
+
 #[derive(Default)]
 pub struct Asm {
     pub w: Vec<u32>,
@@ -224,9 +245,11 @@ impl Asm {
         self.op(op | (off >> log2) << 10 | n << 5 | t);
     }
     pub fn ldp(&mut self, t: u32, t2: u32, n: u32, off: u32) {
+        debug_assert!(off < 512);
         self.op(0xa940_0000 | (off / 8) << 15 | t2 << 10 | n << 5 | t);
     }
     pub fn stp(&mut self, t: u32, t2: u32, n: u32, off: u32) {
+        debug_assert!(off < 512);
         self.op(0xa900_0000 | (off / 8) << 15 | t2 << 10 | n << 5 | t);
     }
     pub fn ldp_q(&mut self, t: u32, t2: u32, n: u32, off: u32) {
@@ -306,6 +329,9 @@ impl Asm {
     pub fn fsqrt(&mut self, dbl: bool, d: u32, n: u32) {
         self.op(0x1e21_c000 | (dbl as u32) << 22 | n << 5 | d);
     }
+    pub fn frintn(&mut self, dbl: bool, d: u32, n: u32) {
+        self.op(0x1e24_4000 | (dbl as u32) << 22 | n << 5 | d);
+    }
     pub fn fcmp(&mut self, dbl: bool, n: u32, m: u32) {
         self.op(0x1e20_2000 | (dbl as u32) << 22 | m << 16 | n << 5);
     }
@@ -339,9 +365,46 @@ impl Asm {
     pub fn v_dup(&mut self, dbl: bool, d: u32, n: u32) {
         self.op(if dbl { 0x4e08_0c00 } else { 0x4e04_0c00 } | n << 5 | d);
     }
-    /// Every lane = the general register `s`.
+    /// `d = v` in every 64-bit lane pair: the low and the high half, through x`tmp`.
+    pub fn v_const(&mut self, d: u32, lo: u64, hi: u64, tmp: u32) {
+        self.imm(tmp, lo);
+        if lo == hi {
+            self.v_dup(true, d, tmp);
+        } else {
+            self.fmov_from_gpr(true, d, tmp);
+            self.imm(tmp, hi);
+            self.op(0x4e18_1c00 | tmp << 5 | d);
+        }
+    }
+    /// `d = op n` for a two-operand vector instruction.
+    pub fn v2(&mut self, op: u32, d: u32, n: u32) {
+        self.op(op | n << 5 | d);
+    }
+    /// Lane `at` (of `1 << log2` bytes) of `n` in a general register, zero-extended, and back.
+    pub fn umov(&mut self, log2: u32, d: u32, n: u32, at: u32) {
+        self.op(0x0e00_3c00 | u32::from(log2 == 3) << 30 | (at << 1 | 1) << log2 << 16 | n << 5 | d);
+    }
+    pub fn v_ins(&mut self, log2: u32, d: u32, at: u32, s: u32) {
+        self.op(0x4e00_1c00 | (at << 1 | 1) << log2 << 16 | s << 5 | d);
+    }
+    /// Every lane = the general register `s`, or lane 0 of `n`.
     pub fn v_dup_gpr(&mut self, log2: u32, d: u32, s: u32) {
         self.op(0x4e00_0c00 | 1 << log2 << 16 | s << 5 | d);
+    }
+    pub fn v_dup_low(&mut self, log2: u32, d: u32, n: u32) {
+        self.op(0x4e00_0400 | 1 << log2 << 16 | n << 5 | d);
+    }
+    /// Lanes shifted by a constant: left by `0..bits`, right by `1..=bits`.
+    pub fn v_shl(&mut self, log2: u32, d: u32, n: u32, by: u32) {
+        self.op(0x4f00_5400 | ((8 << log2) + by) << 16 | n << 5 | d);
+    }
+    pub fn v_shr(&mut self, signed: bool, log2: u32, d: u32, n: u32, by: u32) {
+        let op = if signed { 0x4f00_0400 } else { 0x6f00_0400 };
+        self.op(op | ((16 << log2) - by) << 16 | n << 5 | d);
+    }
+    /// The low half's lanes of `1 << log2` bytes, twice as wide.
+    pub fn v_widen(&mut self, signed: bool, log2: u32, d: u32, n: u32) {
+        self.op(if signed { 0x0f00_a400 } else { 0x2f00_a400 } | (8 << log2) << 16 | n << 5 | d);
     }
     /// The population count of the low 8 bytes of `n`, in `d`.
     pub fn v_popcnt(&mut self, d: u32, n: u32) {
