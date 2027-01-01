@@ -903,6 +903,11 @@ All switches below are shader-cache-neutral (no retranslation required).
   (supported build only; each site byte-checked independently). `0` turns them
   off. Earlier GPU-bound M4 Max runs showed occasional skipped frames in one
   pass; not measured again.
+- **`HAYT_SCRIPT_FIXES`** *(default on)*: Mends faults of the title's own
+  scripts (missions, minigames, timers) by changing a few bytes of a script
+  program as the title loads it (supported build only; a program whose bytes
+  differ is left as it is and named once in the log). `0` turns all of them
+  off, for a comparison.
 - **`HAYT_LIGHTING_SPLIT`** *(default on)*: Records the
   lighting phase in up to four parts on separate threads, with
   `HAYT_LIGHTING_BOOST` and the `HAYT_SUBRENDER_LPT` job order (both on too).

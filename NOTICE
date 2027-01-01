@@ -808,6 +808,11 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   double precision, adapted from EngineHook by SavageCore
   (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), which
   names Mandy for the finding; changed for Hayt.
+- crates/hayt-game/src/script_fixes/mod.rs: script faults mended by changing a
+  few bytes of a program as the title loads it, adapted from EngineHook by
+  SavageCore (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later),
+  changed for Hayt: tiny signatures in place of its hashed rows; the program's
+  layout and the loading call are as it found them.
 - apps/hayt/src/hooks.rs: the second list that goes with the instance list,
   the visibility jobs' batches, is bounded too and places are counted before
   the list is read, adapted from Mandy

@@ -28,6 +28,7 @@ pub mod prompts;
 pub mod profile;
 #[cfg(windows)]
 pub mod rain;
+pub mod script_fixes;
 pub mod sgd5;
 pub mod shaderpack;
 pub mod spin_fixes;

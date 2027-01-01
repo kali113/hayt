@@ -86,7 +86,7 @@ mod sound;
 mod spawns;
 mod tasks;
 #[cfg(all(test, windows))]
-mod testing;
+pub(crate) mod testing;
 mod vehicles;
 mod view_corners;
 mod wheel_contacts;
@@ -94,7 +94,7 @@ mod wheel_ground;
 
 /// Code of the title: its offset in the image, and its bytes there.
 #[derive(Clone, Copy)]
-struct Site {
+pub(crate) struct Site {
     at: usize,
     bytes: &'static [u8],
 }
@@ -130,14 +130,14 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Where the title is mapped.
 #[derive(Clone, Copy)]
-struct Title {
-    base: usize,
-    size: usize,
+pub(crate) struct Title {
+    pub(crate) base: usize,
+    pub(crate) size: usize,
 }
 
 impl Title {
     /// The address of `len` bytes at offset `at`, if the image has them.
-    fn address(self, at: usize, len: usize) -> Result<usize, String> {
+    pub(crate) fn address(self, at: usize, len: usize) -> Result<usize, String> {
         match at.checked_add(len) {
             Some(end) if end <= self.size => Ok(self.base + at),
             _ => Err(format!("title+{at:#x} is past the image")),
