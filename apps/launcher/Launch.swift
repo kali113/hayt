@@ -1006,14 +1006,21 @@ struct Settings: Codable {
         return true
     }
 
+    /// Where this Mac may hold its own `mast.framework`. Tests pass their own list instead,
+    /// so that what happens to be installed does not decide their result.
+    static var systemMastFrameworkRoots: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "/Applications/Mast.app/Contents/Frameworks/mast.framework",
+            home + "/Applications/Mast.app/Contents/Frameworks/mast.framework",
+            "/Library/Frameworks/mast.framework",
+        ]
+    }
+
     /// Whether Mast Framework (`mast.framework`) is installed on this Mac or under `target/mast`.
-    static func mastInstalled(root: URL) -> Bool {
+    static func mastInstalled(root: URL, systemFrameworkRoots: [String] = systemMastFrameworkRoots) -> Bool {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "/Applications/Mast.app/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast",
-            home + "/Applications/Mast.app/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast",
-            "/Library/Frameworks/mast.framework/Versions/Current/Helpers/mast",
+        let candidates = systemFrameworkRoots.map { $0 + "/Versions/Current/Helpers/mast" } + [
             root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path,
         ]
         return candidates.contains { fm.isExecutableFile(atPath: $0) }
@@ -1051,18 +1058,12 @@ struct Settings: Codable {
 
     /// Whether Mast's host helper allows loading third-party bridges (either a locally signed
     /// `target/mast/mast.framework` or upstream `com.apple.security.cs.disable-library-validation`).
-    static func mastSupportsExternalBridges(root: URL) -> Bool {
+    static func mastSupportsExternalBridges(root: URL, systemFrameworkRoots: [String] = systemMastFrameworkRoots) -> Bool {
         let fm = FileManager.default
         if fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path)
             || fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Helpers/mast").path) {
             return true
         }
-        let home = fm.homeDirectoryForCurrentUser.path
-        let frameworkRoots = [
-            "/Applications/Mast.app/Contents/Frameworks/mast.framework",
-            home + "/Applications/Mast.app/Contents/Frameworks/mast.framework",
-            "/Library/Frameworks/mast.framework",
-        ]
         let helperRels = [
             "Versions/Current/Helpers/mast-host-own-game.app",
             "Versions/Current/Helpers/mast-host-own.app",
@@ -1077,7 +1078,7 @@ struct Settings: Codable {
             "Helpers/mast-host-game.app",
             "Helpers/mast-host.app",
         ]
-        for fw in frameworkRoots {
+        for fw in systemFrameworkRoots {
             for rel in helperRels {
                 let helper = fw + "/" + rel
                 guard fm.fileExists(atPath: helper) else { continue }
@@ -1157,8 +1158,9 @@ sys.exit(1)
         return p.terminationStatus == 0
     }
 
-    static func preferredDefaultTranslator(root: URL, cache: URL = arm64Cache, hasDevSigning: Bool? = nil) -> String {
-        if mastSupportsExternalBridges(root: root) || (hasDevSigning ?? hasLocalCrossArchSigning()) {
+    static func preferredDefaultTranslator(root: URL, cache: URL = arm64Cache, hasDevSigning: Bool? = nil,
+                                           systemMastRoots: [String] = systemMastFrameworkRoots) -> String {
+        if mastSupportsExternalBridges(root: root, systemFrameworkRoots: systemMastRoots) || (hasDevSigning ?? hasLocalCrossArchSigning()) {
             return "mast"
         }
         if arm64WineDir(root: root, cache: cache) != nil && !arm64CrossArchInstalled(root: root, cache: cache) {
@@ -1177,8 +1179,10 @@ sys.exit(1)
     }
 
     /// Whether Mast Framework and both of Hayt's Mast bridges are installed and ready.
-    static func mastReady(root: URL) -> Bool {
-        mastInstalled(root: root) && mastSupportsExternalBridges(root: root) && mastBridgesInstalled(root: root)
+    static func mastReady(root: URL, systemFrameworkRoots: [String] = systemMastFrameworkRoots) -> Bool {
+        mastInstalled(root: root, systemFrameworkRoots: systemFrameworkRoots)
+            && mastSupportsExternalBridges(root: root, systemFrameworkRoots: systemFrameworkRoots)
+            && mastBridgesInstalled(root: root)
     }
 
     /// Whether Apple CrossArchitecture.framework is staged into the installed Native ARM64 Wine prefix.
