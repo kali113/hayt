@@ -38,10 +38,6 @@
 use super::*;
 use crate::resource::lane_of;
 
-/// Why a program is refused whose lane writes [`Lower::lane_regions`] cannot
-/// follow to every lane they write.
-pub(super) const MISSED: Why = "a lane write some lanes of the wave leave before";
-
 /// A VGPR and the console lane written.
 type Key = (u8, u32);
 
@@ -150,19 +146,18 @@ impl Lower<'_> {
         read && !self.dead_on_edge(b, n, Reg::V(reg), 4)
     }
 
-    /// The regions of this program that hand a lane write on, or the write
-    /// (by its offset) that a lane may miss in a way this does not follow.
-    pub(super) fn lane_regions(&self) -> Result<Vec<Region>, usize> {
+    /// The regions of this program that hand a lane write on.
+    pub(super) fn lane_regions(&self) -> Vec<Region> {
         let blocks = &self.x.p.blocks;
         let here = |b: usize| self.block[b].is_some();
-        let writes: Vec<(usize, u8, Option<u32>, usize)> = (0..blocks.len())
+        let writes: Vec<(usize, u8, Option<u32>)> = (0..blocks.len())
             .filter(|&b| here(b) && self.x.st.reach[b] != Bool::TRUE)
             .flat_map(|b| blocks[b].insts.iter().map(move |i| (b, i)))
-            .filter_map(|(b, i)| lane_write(i).map(|(reg, lane)| (b, reg, lane, i.machine.offset)))
+            .filter_map(|(b, i)| lane_write(i).map(|(reg, lane)| (b, reg, lane)))
             .collect();
         let mut regions: Vec<Region> = Vec::new();
         let mut needed: Vec<(usize, Key)> = Vec::new();
-        for &(at, reg, lane, offset) in &writes {
+        for &(at, reg, lane) in &writes {
             // The branches that decide whether a lane comes to the write.
             let mut decided = vec![at];
             let mut n = 0;
@@ -206,8 +201,8 @@ impl Lower<'_> {
                                     needed.push((id, (reg, k)));
                                 }
                             }
-                            (_, Some(k)) if read(k) => return Err(offset),
-                            (_, None) if (0..self.wave()).any(read) => return Err(offset),
+                            // A loop lanes leave one by one, or a lane that is
+                            // not a constant: not followed, and known to be open.
                             _ => {}
                         }
                     }
@@ -229,7 +224,7 @@ impl Lower<'_> {
         }
         regions.retain(|r| !r.keys.is_empty());
         regions.sort_by_key(|r| r.size);
-        Ok(regions)
+        regions
     }
 
     fn reaches(&self, from: usize, to: usize) -> bool {

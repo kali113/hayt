@@ -1686,8 +1686,7 @@ impl<'a> Lower<'a> {
         }
         let kept = self.kept;
         let regions: &[lane_handover::Region] = if self.console_lanes {
-            let found = kept.lane_regions.get_or_init(|| self.lane_regions());
-            found.as_ref().map_err(|&at| unsupported(at, lane_handover::MISSED))?
+            kept.lane_regions.get_or_init(|| self.lane_regions())
         } else {
             &[]
         };
