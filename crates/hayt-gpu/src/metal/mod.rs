@@ -152,8 +152,8 @@ impl Metal {
         self.native_lod_bias
     }
 
-    /// Whether the native bias does not reach gradient samples (Apple 10 and
-    /// later), so their shaders add it from the sampler's entry.
+    /// Whether the native bias does not reach gradient samples (the bridge
+    /// asks the GPU), so their shaders add it from the sampler's entry.
     pub(crate) fn grad_ignores_native_bias(&self) -> bool {
         self.grad_ignores_native_bias
     }

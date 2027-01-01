@@ -2,6 +2,63 @@
 #pragma once
 #include "mast-bridge.h"
 #include "cpu-tier.h"
+// Does a native MTLSamplerDescriptor.lodBias reach explicit-gradient samples? Asked of the GPU, once: it is not a
+// fixed property of a GPU family (dropped on one Apple 10 by report, applied on one Apple 10, M5 Pro, macOS 27.3.1,
+// as measured). A level-1 gradient with bias +1 reads level 2 if the bias is applied. 1: applied, 0: dropped, -1: no answer.
+static int grad_takes_native_bias(void)
+{
+    static int answer = -2;
+    if (answer != -2) return answer;
+    answer = -1;
+#if HAYT_HAVE_MTL4
+    if (@available(macOS 26.0, *)) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:4 height:4 mipmapped:YES];
+        id<MTLTexture> t = [device newTextureWithDescriptor:td];
+        const uint8_t value[3] = { 128, 0, 255 };
+        for (NSUInteger level = 0; t && level < 3; level++) {
+            uint8_t texels[16];
+            memset(texels, value[level], sizeof texels);
+            [t replaceRegion:MTLRegionMake2D(0, 0, 4 >> level, 4 >> level) mipmapLevel:level withBytes:texels bytesPerRow:4 >> level];
+        }
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.mipFilter = MTLSamplerMipFilterNearest;
+        sd.lodBias = 1.0f;
+        id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:sd];
+        // The Metal version the translated shaders declare.
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_2;
+        NSError *error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "kernel void probe(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]]) {\n"
+             "  *out = t.sample(s, float2(0.5), gradient2d(float2(0.5, 0), float2(0, 0.5))).x;\n"
+             "}\n" options:options error:&error];
+        id<MTLFunction> f = [lib newFunctionWithName:@"probe"];
+        id<MTLComputePipelineState> pipeline = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+        id<MTLBuffer> out = [device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared];
+        if (t && s && pipeline && out) {
+            *(float *)out.contents = -1.0f;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pipeline];
+            [e setTexture:t atIndex:0];
+            [e setSamplerState:s atIndex:0];
+            [e setBuffer:out offset:0 atIndex:0];
+            [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            float got = *(float *)out.contents;
+            if (cb.status == MTLCommandBufferStatusCompleted) answer = got == 1.0f ? 1 : got == 0.0f ? 0 : -1;
+        }
+        if (answer < 0)
+            fprintf(stderr, "hayt_metal: no answer on whether gradient samples take the sampler's LOD bias (%s); "
+                            "the shaders add every bias\n", error ? error.localizedDescription.UTF8String : "probe failed");
+    }
+#endif
+    return answer;
+}
+
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -101,12 +158,15 @@ static NTSTATUS init(void *p)
         size_t tlen = sizeof(translated);
         if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
             hflags |= 2ull;
-        if (native_lod_bias_on())
+        // Bit 3: the sampler's own bias does not reach gradient samples, so the shader adds it. Measured here.
+        int grad_bias = native_lod_bias_on() ? grad_takes_native_bias() : -1;
+        if (native_lod_bias_on() && grad_bias < 0)
+            native_lod_bias_unproven = 1;
+        if (native_lod_bias_on()) {
             hflags |= 4ull;
-        // Bit 3: the sampler's own bias does not reach gradient samples, so the shader adds it. Seen elsewhere on one
-        // Apple 10 (M5 Pro) with -0.75; not measured by us. Apple 9 (M3, M4) is unknown and keeps what it had.
-        if (native_lod_bias_on() && gpu_family != 1009)
-            hflags |= 8ull;
+            if (grad_bias == 0)
+                hflags |= 8ull;
+        }
         a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;

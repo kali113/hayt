@@ -531,6 +531,9 @@ static void commit_took(u64 began, const char *where)
 }
 #include "residency-sets.h"
 
+// Set when init's probe of gradient samples fails: the shader then adds every bias, right on any GPU.
+static int native_lod_bias_unproven;
+
 static int native_lod_bias_on(void)
 {
 #if HAYT_HAVE_MTL4
@@ -543,7 +546,7 @@ static int native_lod_bias_on(void)
             v = 0;
         }
     }
-    return v;
+    return v && !native_lod_bias_unproven;
 #else
     return 0;
 #endif
