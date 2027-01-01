@@ -688,6 +688,12 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   and metal/stream.rs) and tools/tests/rect-indirect.sh: every record of an
   indirect rectangle list is expanded, adapted from srt54558's macbox-gdk
   (commit 05f29e0, by lukaskraic, GPL-3.0-or-later), changed for Hayt.
+- `rt_side_break` in bridge/metal/bridge-pipelines.h and its use on the Metal 3
+  routes, and tools/tests/rt-side.sh: the limit on ray structures built side by
+  side there too, and four on 16 GB, adapted from Florida Driving Sim by
+  RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim, commit d4a2ce1,
+  GPL-3.0-or-later), written for Hayt.
 
 WinMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------------------------------

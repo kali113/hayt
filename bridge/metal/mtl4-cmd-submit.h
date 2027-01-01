@@ -407,6 +407,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         // range); a pass takes the barrier only when it reads one of those buffers or writes over one of those ranges.
         const void *m3rt_w_obj[16]; u64 m3rt_w_lo[16], m3rt_w_hi[16]; int m3rt_w_n = 0;
         u64 m3rt_used = 0;
+        int m3rt_fresh = 0; // fresh bottom-level builds in the run's open structure encoder
         int m3rt_fenced = 0;
         // A submission's runs, the commands in them and the CPU time encoding them (a line when it is long).
         u64 m3rt_sub_runs = 0, m3rt_sub_cmds = 0, m3rt_sub_ns = 0, m3rt_t0 = 0, m3rt_sub_said = 0;
@@ -1174,6 +1175,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (rt_scratch_used + m3rt_used + rt_need > rt_scratch.length) { M4_RT_M3_ENC_END(); m3rt_used = 0; }
                     rt_at = rt_scratch_used + m3rt_used;
                     m3rt_used += rt_need;
+                }
+                // (`rt_side_break`: the builds of one encoder run side by side.)
+                if (kind == K_BUILD_BOTTOM) {
+                    if (m3rt_kind != 1) m3rt_fresh = 0;
+                    if (rt_side_break(&m3rt_fresh, !(o[1] & 0x100), rt_side())) M4_RT_M3_ENC_END();
                 }
                 if (want && m3rt_kind != want) {
                     M4_RT_M3_ENC_END();
@@ -3352,10 +3358,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (acc_dst[i] == o[0] || acc_src[i] == o[0] || (rt_at < acc_se[i] && acc_sb[i] < rt_at + rt_need)) { acc_haz = 1; break; }
                     }
                 }
-                // No more than eight bottom levels are built from nothing side by side: an M3 Max never got done with
-                // an order that built 256 at once, where the world is loaded. Refits are not counted.
+                // (`rt_side_break`: how many bottom levels may be built from nothing side by side.)
                 const int is_new = !(o[1] & 0x100);
-                if (acc_haz || acc_n >= 256 || (is_new && fresh >= 8)) {
+                int side = fresh; // the fresh builds since the last barrier
+                if (rt_side_break(&side, is_new, rt_side()) || acc_haz || acc_n >= 256) {
                     [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];

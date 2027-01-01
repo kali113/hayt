@@ -124,6 +124,7 @@ static NTSTATUS submit(void *p)
         id<MTLAccelerationStructureCommandEncoder> accel = nil;
         int acc_has_blas = 0;
         int acc_has_tlas = 0;
+        int acc_fresh = 0; // fresh bottom-level builds in the open encoder (`rt_side_break`)
         u64 acc_dst[256];
         int acc_n = 0;
         id<MTLBuffer> rt_scratch = nil;
@@ -2501,6 +2502,8 @@ static NTSTATUS submit(void *p)
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
                 if (accel && (acc_has_tlas || ACC_WROTE(o[0]))) { END_ACCEL ACC_RESET(); }
+                if (!accel) acc_fresh = 0;
+                if (rt_side_break(&acc_fresh, !(o[1] & 0x100), rt_side())) { END_ACCEL }
                 RT_SCRATCH(o[2])
                 GT_ACCEL_KIND((o[1] & 0x100) ? GT_ACCEL + 1 : GT_ACCEL)
                 if (gt_cur) gt_cur->calls++;

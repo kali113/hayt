@@ -2199,6 +2199,24 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSS
 // a whole vertex range out of it, or whatever indices lie in it. Such a geometry, and one whose buffer is shorter than
 // what the build reads, is built with no triangle (it keeps its place, and so its index) and counted.
 #define RT_GEOMETRY_WORDS 13
+// No more than eight bottom levels are built from nothing side by side, four on a Mac with 16 GB or less: an M3 Max
+// never got done with an order that built 256 at once, where the world is loaded, and more than eight hang the
+// builder (also seen in Florida Driving Sim). Refits are not counted. `rt_side_break`: whether a barrier (or the end
+// of a Metal 3 structure encoder) comes before this build, `fresh` counting the fresh builds since the last one.
+static int rt_side_limit(u64 memory) { return memory <= (16ull << 30) ? 4 : 8; }
+static int rt_side_break(int *fresh, int is_new, int limit)
+{
+    if (!is_new) return 0;
+    const int full = *fresh >= limit;
+    *fresh = full ? 1 : *fresh + 1;
+    return full;
+}
+static int rt_side(void)
+{
+    static int limit;
+    if (!limit) limit = rt_side_limit(NSProcessInfo.processInfo.physicalMemory);
+    return limit;
+}
 static _Atomic u64 rt_emptied;
 static MTLPrimitiveAccelerationStructureDescriptor *rt_bottom(const u64 *g, u64 n, u64 usage, u64 unmapped)
 {
