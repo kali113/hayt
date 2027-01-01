@@ -389,6 +389,8 @@ fn skipped(code: Code) -> bool {
         "vrcpss", "vrsqrtps", "vrsqrtss", "nop", "pause", "lahf", "sahf", "std", "cli", "sti", "xgetbv", "ldmxcsr", "stmxcsr",
         "vldmxcsr", "vstmxcsr", "emms", "wait", "maskmovdqu", "vmaskmovdqu", "clzero", "enter", "leave", "xlatb", "ud0", "ud1",
         "ud2", "int1", "int3", "clflush", "clflushopt", "clwb", "popfq", "pushfq",
+        // Which NaN comes out of a dot product is the processor's choice.
+        "dpps", "dppd", "vdpps", "vdppd",
     ];
     // Rosetta 2 deviates from Intel's manual, so it is no reference: `movsxd` without REX.W zero-extends into the
     // whole register on a processor, Rosetta sign-extends to 64 bits; `vpsllvq`/`vpsrlvq` by 2^32 and more give 0 on
