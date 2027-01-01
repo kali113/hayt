@@ -61,3 +61,61 @@ fn only_the_paths_the_chip_takes_are_compiled_and_they_match_x86() {
     let run_in = |bin: &str| run(Command::new(dir.join(bin)).arg("image.bin").current_dir(&dir));
     assert_eq!(run_in("drv_x86"), run_in("drv_arm"));
 }
+
+/// What was built for a chip with FEAT_AFP must not start on one without. The chip's answer is faked here, and both the
+/// runtime and an image built as a dylib of its own must stop before anything runs.
+#[test]
+fn code_built_for_feat_afp_stops_on_a_chip_without_it() {
+    if !have_tools() || !hayt_recomp::native_cflags().contains(&"-DRT_HOST_AFP") {
+        eprintln!("skipped: needs clang and FEAT_AFP");
+        return;
+    }
+    let dir = workdir("host_afp_refused");
+    write_runtime(&dir);
+    std::fs::write(dir.join("rt_unit.c"), hayt_recomp::RT_UNIT_C).unwrap();
+    // Answers "no such feature" in place of the chip; `sysctlbyname` is renamed to it in the file under test only.
+    std::fs::write(
+        dir.join("fake.c"),
+        "#include <stddef.h>\n\
+         int no_afp(const char *n, void *o, size_t *l, void *i, size_t s) { *(int *)o = 0; return 0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.c"),
+        "#include <stdio.h>\n#include \"rt.h\"\n\
+         #ifdef UNIT\nconst RtEntry rt_table[1]; const unsigned rt_table_n = 0;\n\
+         #endif\n\
+         int main(void) { puts(\"ran\"); return 0; }\n",
+    )
+    .unwrap();
+    let flags = hayt_recomp::native_cflags();
+    for (under_test, unit) in [("rt_host.c", false), ("rt_unit.c", true)] {
+        let build = |fake: bool| {
+            let object = dir.join("under_test.o");
+            let mut cmd = Command::new("clang");
+            cmd.args(&flags).args(["-c", "-I"]).arg(&dir).arg(dir.join(under_test)).arg("-o").arg(&object);
+            // The runtime alone, without an image of its own.
+            if !unit {
+                cmd.arg("-DRT_MULTI");
+            }
+            if fake {
+                cmd.arg("-Dsysctlbyname=no_afp");
+            }
+            run(&mut cmd);
+            let exe = dir.join("program");
+            let mut cmd = Command::new("clang");
+            cmd.args(&flags).arg("-I").arg(&dir).arg(dir.join("main.c")).arg(dir.join("fake.c")).arg(&object);
+            if unit {
+                cmd.arg("-DUNIT");
+            }
+            run(cmd.arg("-o").arg(&exe));
+            Command::new(&exe).output().unwrap()
+        };
+        let here = build(false);
+        assert!(here.status.success(), "{under_test} on this chip: {here:?}");
+        let there = build(true);
+        let said = String::from_utf8_lossy(&there.stderr);
+        assert!(!there.status.success() && there.stdout.is_empty(), "{under_test} ran: {there:?}");
+        assert!(said.contains("FEAT_AFP"), "{under_test}: {said}");
+    }
+}
