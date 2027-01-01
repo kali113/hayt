@@ -2261,10 +2261,22 @@ fn into_destination_inner(
         // fault into the GPU side's guard; open them first. Private mip
         // transient buffers are unwatched, so `skip_watch` avoids the guard.
         let _writing = (!skip_watch).then(|| hayt_gpu::kernel_will_write(request.destination as usize, len));
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        // A write into memory the title only reads, or never committed,
+        // would fault on this worker, and nothing resumes it: look first.
+        {
+            let _shared = PROTECTION.read().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: probes the bytes about to be written, which nothing
+            // else writes until completion.
+            if unsafe { IsBadWritePtr(request.destination, len) } == 0 {
+                // SAFETY: the title's destination holds `destination_size`
+                // bytes, at least `len`, just found writable.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+                return fill(out).map(drop);
+            }
+        }
+        let mut data = vec![0; len];
+        let n = fill(&mut data)?;
+        return write_past_protection(request.destination.cast(), &data[..n]);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -2326,6 +2338,75 @@ fn into_destination_inner(
         "dstorage: a destination's physical pages could not be written; its request fails"
     );
     Err(E_INVALIDARG)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    /// Wine writes each page's first byte back to itself under an exception
+    /// handler: no system call, and no memory lock unless one faults.
+    fn IsBadWritePtr(at: *const c_void, len: usize) -> i32;
+}
+
+/// Held shared while a destination found writable is written, and alone
+/// while pages are opened: another read's pages never close under a write.
+static PROTECTION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Copies `data` to `at`, some page of which is not writable. The console's
+/// DMA writes past CPU protection: read-only pages are opened for the copy
+/// and closed again. Memory that is not committed fails the request.
+fn write_past_protection(at: *mut u8, data: &[u8]) -> Result<(), HRESULT> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    };
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let _alone = PROTECTION.write().unwrap_or_else(|e| e.into_inner());
+    let (mut cursor, end) = (at as usize, at as usize + data.len());
+    let mut closed = Vec::new();
+    let mut committed = true;
+    while cursor < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(cursor as *const c_void, &mut info, size_of_val(&info)) };
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if n == 0 || info.State != MEM_COMMIT || next <= cursor {
+            committed = false;
+            break;
+        }
+        let writable = info.Protect & PAGE_GUARD == 0
+            && matches!(info.Protect & 0xff, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+        if !writable {
+            let mut old = 0;
+            // SAFETY: committed title memory, its protection put back below.
+            if unsafe { VirtualProtect(cursor as *const c_void, next - cursor, PAGE_READWRITE, &mut old) } == 0 {
+                committed = false;
+                break;
+            }
+            closed.push((cursor, next - cursor, old));
+        }
+        cursor = next;
+    }
+    if committed {
+        // SAFETY: every page of the range is committed and writable.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
+    }
+    for (from, len, protect) in closed {
+        let mut old = 0;
+        // SAFETY: the pages opened above.
+        unsafe { VirtualProtect(from as *const c_void, len, protect, &mut old) };
+    }
+    if seen <= 8 || seen.is_power_of_two() {
+        tracing::warn!(
+            at = ?at,
+            len = data.len(),
+            seen,
+            committed,
+            "dstorage: a destination is not writable memory: written past its protection, or failed if not committed"
+        );
+    }
+    if committed { Ok(()) } else { Err(E_INVALIDARG) }
 }
 
 /// The file a request reads, as the title named it, or "memory".
@@ -3245,6 +3326,57 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    /// A destination the title only reads is written all the same, as the
+    /// console's DMA does, and keeps its protection; one it never committed
+    /// fails its request. Neither ends the worker.
+    #[test]
+    fn a_read_only_or_missing_destination_does_not_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: fresh allocations of this test's, freed below.
+        let (closed, missing) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE),
+                VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_NOACCESS),
+            )
+        };
+        assert!(!closed.is_null() && !missing.is_null());
+        let mut old = 0;
+        // SAFETY: the second page of the block above.
+        assert_ne!(
+            unsafe { VirtualProtect(closed.cast::<u8>().add(0x1000).cast(), 0x1000, PAGE_READONLY, &mut old) },
+            0
+        );
+        let plain = pattern(0x2800);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (queue, array) = (new_queue(1), status_array(3));
+        let memory = |options, to: *mut c_void, from: &[u8]| {
+            request(options | MEMORY_SOURCE, to, plain.len(), from.as_ptr().cast(), 0, from.len())
+        };
+        for (i, r) in [memory(0, closed, &plain), memory(ZLIB, closed, &packed), memory(ZLIB, missing, &packed)]
+            .iter()
+            .enumerate()
+        {
+            enqueue(queue, r);
+            enqueue_status(queue, array, i as u32);
+            void(queue, 0x30);
+            assert_eq!(wait(array, i as u32), if i < 2 { S_OK } else { E_INVALIDARG });
+        }
+        // SAFETY: committed, and read access was never taken away.
+        assert_eq!(unsafe { std::slice::from_raw_parts(closed.cast::<u8>(), plain.len()) }, plain);
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer; then this test's allocations freed.
+        unsafe {
+            VirtualQuery(closed.cast::<u8>().add(0x1000).cast(), &mut info, size_of_val(&info));
+            VirtualFree(closed, 0, MEM_RELEASE);
+            VirtualFree(missing, 0, MEM_RELEASE);
+        }
+        assert_eq!(info.Protect, PAGE_READONLY);
     }
 
     #[test]

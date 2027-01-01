@@ -670,6 +670,13 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   used-up XMA input is handed back after the waiting one has become current,
   adapted from larp (https://git.larpcity.xyz/larpcity/larp, commits 3d150012
   and c1b31908 by gamingwithhomie), changed for Hayt.
+- crates/hayt-hle/src/modules/dstorage.rs (write_past_protection): a storage
+  read into read-only memory is written past its protection and one into
+  memory that is not committed fails, after WinMac commit 038a3423 and PR #918.
+  Changed for Hayt: the destination is probed without a memory query, and the
+  pages are opened while no other read writes.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------
