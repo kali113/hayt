@@ -38,7 +38,6 @@ int main(int argc, char **argv) {
             struct { uint64_t frame; uint64_t waited_ns; } args = {0}, *a = &args;
             uint64_t asked = 10, before_fg = 0;
             id job = nil;
-            id<CAMetalDrawable> straight = nil;
 OBJC
     sed -n '/id<CAMetalDrawable> drawable_interp = (!job && want_fg)/,/^        if (!job && !drawable) {$/ {
         /^        if (!job && (a->waited_ns > 100000000ULL || !drawable)) {$/,/^        }$/d

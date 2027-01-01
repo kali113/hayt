@@ -121,9 +121,6 @@ static BOOL mtl4_fg_present_available(void)
     return mtl4_fx_is_ready && (mfx_fg_mtl4_ok || mfx_redstone_enabled) && !present_when_done();
 }
 
-// The drawable fetched ahead with frame generation off (drawable-ahead-show.h).
-static BOOL mtl4_drawable_ahead_available(void) { return mtl4_fx_is_ready && !present_when_done(); }
-
 // Presenting thread only: whether the settle step made the last frame's picture or pictures.
 static BOOL fg_settled_last;
 // HAYT_METALFX_FG_FACTOR=3: whether this frame has room for two made pictures. MetalFX makes the middle one only, so both
@@ -2532,19 +2529,13 @@ static BOOL present_mtl4_body_impl(
             }
             dispatch_semaphore_signal(isem);
         }];
-        if ((!job || job->spaced) && !disp_bail_hold && spacing_enabled()) {
+        if (!job && !disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
             int vrr_high = spacing_display_vrr_high_hz();
             spacing_slow = spacing_load_active(&fg_spacing_load, was_slow && !disp_reset_fg, vrr_high);
             if (spacing_slow) {
                 spacing_note_active(vrr_high);
-                if (job) { // The worker gives the times once it has the pair's drawables.
-                    void (^shown_at)(double, BOOL) = nil;
-                    disp_half_dt = spacing_open(frame_id, fg_ema_dt, disp_reset_fg || !was_slow, &shown_at);
-                    job->shown_at = shown_at;
-                } else {
-                    disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
-                }
+                disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
                 fg_pace_dt = disp_half_dt;
             } else if (was_slow) {
                 os_unfair_lock_lock(&spacing_lock);
@@ -2743,7 +2734,6 @@ static BOOL present_mtl4_body_impl(
     u64 al_r = 0;
     AL_PART_M4(al_r, ropts);
     __block u64 real_commit_ns = now_ns();
-    const u64 straight_nr = da_frame;
     al_sends(frame_id, 1);
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         al_pair_over('p', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
@@ -2763,7 +2753,6 @@ static BOOL present_mtl4_body_impl(
             job->gpu_ready_s = fb.GPUEndTime;
         }
         if (job) fg_present_composed(job, FG_PRESENT_REAL, fb.error == nil);
-        if (straight_nr) da_straight_over(straight_nr, fb.error == nil);
         dispatch_semaphore_signal(rsem);
     }];
 
@@ -2779,16 +2768,13 @@ static BOOL present_mtl4_body_impl(
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
         hg_picture(to, drawable);
         hg_hand(to, cb_r4, ropts);
-        if (straight_nr) hg_show_by(to, drawable, ^{ da_show(straight_nr, drawable); }, mtl4_disp_ev, disp_done);
-        else hg_show(to, drawable, fg_paced_real ? (double)fg_pace_dt : 0, 0, mtl4_disp_ev, disp_done);
+        hg_show(to, drawable, fg_paced_real ? (double)fg_pace_dt : 0, 0, mtl4_disp_ev, disp_done);
         mtl4_capture_scope_frame_boundary();
     };
     if (drawable) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
-    if (straight_nr) [drawable addPresentedHandler:^(__unused id<MTLDrawable> d) { da_was_shown(straight_nr); }];
     if (drawable_interp) [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
     if (job) {
         dispatch_group_enter(job->users);
-        job->handed = YES;
         hg_hand(dq4, cb_r4, ropts);
         if (ane_real_first) {
             if (fg_wait_val > 0 && mtl4_fg_ev) hg_wait(dq4, mtl4_fg_ev, fg_wait_val);
@@ -2798,11 +2784,9 @@ static BOOL present_mtl4_body_impl(
         // Output slot reuse is separately protected through the last copy.
         hg_tell(dq4, mtl4_disp_ev, disp_done);
         mtl4_capture_scope_frame_boundary();
-        if (!job->ahead) dispatch_group_enter(job->users);
+        dispatch_group_enter(job->users);
         double hold = fg_paced_real ? fg_pace_dt : 0;
-        if (job->ahead) {
-            // da_worker copies it when the GPU is done with it and there is a drawable.
-        } else if (disp_use_row && rs_row_attempted) {
+        if (disp_use_row && rs_row_attempted) {
             int row_n = made_submitted ? made_count_eff : 0;
             double at0 = disp_made_at[0], at1 = disp_made_at[1], at2 = disp_made_at[2];
             double last0 = disp_made_last[0], last1 = disp_made_last[1], last2 = disp_made_last[2];
@@ -2920,7 +2904,6 @@ static BOOL present_mtl4_body(
 
 static int mtl4_fx_enabled(void) { return 0; }
 static BOOL mtl4_fg_present_available(void) { return NO; }
-static BOOL mtl4_drawable_ahead_available(void) { return NO; }
 static BOOL mtl4_fg_thirds_now(void) { return NO; }
 static BOOL fg_risk_wanted(void) { return YES; }
 static void mtl4_fx_init(void) {}
