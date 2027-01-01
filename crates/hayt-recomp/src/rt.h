@@ -42,10 +42,12 @@ void rt_trap(const char *why);
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
-/* For a fallback that runs guest code itself: whether rt_dispatch knows the address (lifted code or an import), and
- * rt_dispatch for a call that code makes. */
+/* For a fallback that runs guest code itself: whether rt_dispatch knows the address (lifted code or an import),
+ * rt_dispatch for a call that code makes, and the guest's floating-point mode, which that code needs: the fallback
+ * is entered in the host's, puts the guest's on (1) before it runs such code and takes it off (0) after. */
 int rt_resolves(u64 target);
 void rt_dispatch_from_fallback(Cpu *c, u64 target);
+void rt_guest_mode(int on);
 /* Runtime-detected FEAT_AFP (FPCR.AH): 1 on cores where hardware handles x86 NaN and min/max semantics directly. */
 extern int rt_has_afp;
 /* The guest's MXCSR, per thread: `ldmxcsr` puts its FTZ, DAZ and rounding control into FPCR (rt_host.c). */

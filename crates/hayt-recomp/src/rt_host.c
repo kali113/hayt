@@ -62,17 +62,18 @@ static inline void rt_fp_guest(void) {
   u64 want = rt_fp_mode | (rt_has_afp && rt_afp_depth > 0 ? RT_FP_AH : 0);
   if (__builtin_expect(want != 0, 0)) rt_fpcr_set((rt_fpcr_get() & ~(RT_FP_MODE | RT_FP_AH)) | want);
 }
-/* A call from the host into guest code, and back: the host gets its own mode back. */
-static inline u64 rt_fp_enter_guest(void) {
-  if (__builtin_expect(!rt_fp_mode, 1)) return 0;
-  u64 prev = rt_fpcr_get();
+/* A call from the host into guest code, and back. Made from an import it comes at a depth where rt_afp_enter leaves
+ * FPCR as it is, so AH goes on here. The host gets back its own mode, and the depth it called at: an exception that
+ * leaves the guest code by longjmp skips the rt_afp_leave of every dispatch in between. */
+typedef struct { u64 fpcr; unsigned depth; } RtHostFp;
+static inline RtHostFp rt_fp_enter_guest(void) {
+  RtHostFp host = { rt_fpcr_get(), rt_afp_depth };
   rt_fp_guest();
-  return prev | 1ull << 63;
+  return host;
 }
-static inline void rt_fp_leave_guest(u64 prev) {
-  /* The callee may have set a mode where there was none: then the caller's bits are the default ones. */
-  u64 host = prev ? prev & (RT_FP_MODE | RT_FP_AH) : 0;
-  if (__builtin_expect(prev || rt_fp_mode, 0)) rt_fpcr_set((rt_fpcr_get() & ~(RT_FP_MODE | RT_FP_AH)) | host);
+static inline void rt_fp_leave_guest(RtHostFp host) {
+  rt_afp_depth = host.depth;
+  if (rt_fpcr_get() != host.fpcr) rt_fpcr_set(host.fpcr);
 }
 void rt_ldmxcsr(u32 v) {
   u64 rc = (v >> 13) & 3; /* x86: nearest, down, up, zero. FPCR: nearest, up, down, zero */
@@ -111,8 +112,9 @@ static inline void rt_afp_leave(u64 prev) { (void)prev; }
 static inline u64 rt_afp_suspend(void) { return 0; }
 static inline void rt_afp_resume(u64 prev) { (void)prev; }
 static inline void rt_fp_guest(void) {}
-static inline u64 rt_fp_enter_guest(void) { return 0; }
-static inline void rt_fp_leave_guest(u64 prev) { (void)prev; }
+typedef int RtHostFp;
+static inline RtHostFp rt_fp_enter_guest(void) { return 0; }
+static inline void rt_fp_leave_guest(RtHostFp host) { (void)host; }
 void rt_ldmxcsr(u32 v) { (void)v; }
 u32 rt_stmxcsr(void) { return 0x1f80; }
 #endif
@@ -327,7 +329,6 @@ void rt_unresolved(Cpu *c, u64 t) {
             (unsigned long long)(in ? t - (u64)in->base : t));
   }
   if (!fallback) { fprintf(stderr, "rt: no fallback installed\n"); abort(); }
-  rt_fp_guest(); /* the fallback may be the run-time translator running title code */
   fallback(c, t);
   rt_afp_resume(afp_prev);
 }
@@ -439,6 +440,13 @@ void rt_dispatch_from_fallback(Cpu *c, u64 t) {
   rt_fp_guest();
 }
 
+/* The fallback itself is the host's (a COM method it calls, its own log), so only the title code it runs is in the
+ * guest's mode. */
+void rt_guest_mode(int on) {
+  if (on) rt_fp_guest();
+  else (void)rt_afp_suspend();
+}
+
 /* ---- guest threads and callbacks ---- */
 
 void rt_thread_init(u8 *gs, u8 *lo, u8 *hi) { tl_gs = gs; tl_lo = lo; tl_hi = hi; }
@@ -495,7 +503,7 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
   RtCb cb = { rt_cb_top, sp, saved };
   rt_cb_top = &cb;
   rt_cur = 0; rt_run = &c; /* the callee is the new innermost frame; an import it calls sets rt_cur itself */
-  u64 host_fp = rt_fp_enter_guest();
+  RtHostFp host_fp = rt_fp_enter_guest();
   rt_dispatch(&c, target);
   rt_fp_leave_guest(host_fp);
   rt_cur = saved; rt_run = saved_run;
@@ -511,7 +519,7 @@ u64 rt_resume_guest(u64 target, const u64 *gprs) {
   for (u32 i = 0; i < 16; i++) c.r[i] = gprs[i];
   Cpu *saved = rt_cur, *saved_run = rt_run;
   rt_cur = 0; rt_run = &c;
-  u64 host_fp = rt_fp_enter_guest();
+  RtHostFp host_fp = rt_fp_enter_guest();
   rt_dispatch(&c, target);
   rt_fp_leave_guest(host_fp);
   rt_cur = saved; rt_run = saved_run;

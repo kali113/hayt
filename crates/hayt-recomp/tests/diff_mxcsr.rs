@@ -204,8 +204,8 @@ fn translated(label: &str, cases: Vec<Case>) {
         let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
         let got = host::call(code + u64::from(rva[t[2]]), hex(t[0]), hex(t[1]));
         let want: Vec<u64> = t[3..35].iter().map(|s| hex(s)).collect();
-        // The translator runs without FPCR.AH (`rt_unresolved`), where FZ judges a result tiny before
-        // rounding and x86 after: with both switches, and only there, it may give zero where x86 rounds
+        // The translator runs without FPCR.AH here (in the runtime `rt_guest_mode` sets it), where FZ judges a
+        // result tiny before rounding and x86 after: with both switches, and only there, it may give zero where x86 rounds
         // up to the smallest normal.
         let both = u32::from_str_radix(t[2].rsplit('_').next().unwrap(), 16).unwrap() & (FTZ | DAZ) == FTZ | DAZ;
         let same = got.iter().zip(&want).all(|(&g, &w)| {
@@ -323,7 +323,9 @@ fn denormals_are_zero_alone_matches_x86() {
 }
 
 /// The host's float code must not run in the title's mode, and title code must: the boundaries of the
-/// runtime (a call from the host, an import, the fallback that runs title code) with `FPCR` read at each.
+/// runtime with `FPCR` read at each. They are a call from the host, an import and what it calls back, an
+/// exception that leaves a callback, and the fallback, which calls the host's COM methods and runs title code.
+/// FPCR.AH counts as well: with it set, AVFoundation's own decoder writes outside its picture.
 #[test]
 fn the_title_s_mode_stops_at_the_host() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mxcsr_host");
@@ -353,33 +355,96 @@ fn the_title_s_mode_stops_at_the_host() {
 const BOUNDARIES: &str = r#"
 #include "rt.h"
 #include <stdio.h>
-/* FIZ, RMode, FZ. */
-static u64 mode(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v & (1ull | 3ull << 22 | 1ull << 24); }
-static void set(u64 v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
-#define TITLE (1ull | 3ull << 22 | 1ull << 24) /* MXCSR 0xffc0: FTZ, DAZ, toward zero */
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s (fpcr %llx)\\n", __LINE__, #x, mode()); failed = 1; } } while (0)
+#include <string.h>
+#include <pthread.h>
+#define AH 2ull
+/* FIZ, AH, RMode, FZ. */
+static u64 mode(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v & (1ull | AH | 3ull << 22 | 1ull << 24); }
+#define TITLE (1ull | 3ull << 22 | 1ull << 24 | (rt_has_afp ? AH : 0)) /* MXCSR 0xffc0: FTZ, DAZ, toward zero */
+#define DEFAULT (rt_has_afp ? AH : 0) /* MXCSR 0x1f80 */
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s (fpcr %llx)\n", __LINE__, #x, mode()); failed = 1; } } while (0)
+enum { HOST_METHOD = 0x1000, SETS_MODE = 0x2000, KEEPS_MODE = 0x3000, CALLS_BACK = 0x4000, CALLED_BACK = 0x5000, CATCHES = 0x6000, THROWS = 0x7000 };
 static int failed;
-static u64 import_addr;
-static void host_function(void) { CHECK(mode() == 0); CHECK(rt_stmxcsr() == 0xffc0); }
-/* Stands for title code the host runs: it sets the mode, calls an import and goes on. */
+static u64 want = ~0ull; /* the mode title code has to find */
+static u64 host_function, calls_back, catches, throws;
+static void plain(void) { CHECK(mode() == 0); }
+/* A lifted function of an image of its own. */
+static u8 image[32], *image_base;
+static int lifted_ran;
+static void lifted(Cpu *c) { CHECK(mode() == want); lifted_ran++; c->r[4] += 8; }
+static const RtEntry table[] = { { 0x10, lifted, 0 } };
+static const unsigned table_n = 1;
+static void calling_back(void) {
+  CHECK(mode() == 0);
+  rt_call_guest(CALLED_BACK, 0, 0, 0, 0);
+  CHECK(mode() == 0);
+  rt_call_guest((u64)image + 0x10, 0, 0, 0, 0);
+  CHECK(mode() == 0);
+}
+static void calling_back_a_thrower(void) { CHECK(mode() == 0); rt_call_guest(THROWS, 0, 0, 0, 0); CHECK(!"the exception passes"); }
+static u64 caught_at;
+static void throwing(Cpu *c) {
+  X128 x[16]; u64 r[16];
+  CHECK(mode() == 0);
+  memcpy(r, c->r, sizeof r); memcpy(x, c->x, sizeof x);
+  r[4] = caught_at;
+  rt_resume(r, x, 0, 0);
+}
+/* Stands for title code the host runs. */
 static void title_code(Cpu *c, u64 target) {
-  if (target == 0x1000) { rt_ldmxcsr(0xffc0); CHECK(mode() == TITLE); }
-  CHECK(mode() == TITLE);
-  rt_dispatch_from_fallback(c, import_addr);
-  CHECK(mode() == TITLE);
+  if (target == SETS_MODE) { rt_ldmxcsr(0xffc0); want = TITLE; }
+  CHECK(mode() == want);
+  if (target == CALLS_BACK) rt_dispatch_from_fallback(c, calls_back);
+  else if (target == THROWS) rt_dispatch_from_fallback(c, throws);
+  else if (target == CATCHES) {
+    RtFrame fr;
+    u64 rsp = c->r[4];
+    rt_frame_enter(&fr, c);
+    caught_at = rsp - 8;
+    if (!_setjmp(fr.jb)) rt_dispatch_from_fallback(c, catches);
+    rt_frame_leave(&fr);
+    c->r[4] = rsp;
+  } else if (target != CALLED_BACK) rt_dispatch_from_fallback(c, host_function);
+  CHECK(mode() == want);
   c->r[4] += 8;
 }
-static void *other_thread(void *p) { CHECK(rt_stmxcsr() == 0x1f80); CHECK(mode() == 0); return p; }
-#include <pthread.h>
-int main(void) {
-  RtImport imp = { .name = "host_function", .fn = (void *)host_function, .ret = RT_RET_VOID };
-  import_addr = rt_import_bind(&imp);
-  rt_set_fallback(title_code);
-  rt_call_guest(0x1000, 0, 0, 0, 0);
-  CHECK(mode() == 0); /* back in the host */
-  CHECK(rt_stmxcsr() == 0xffc0); /* the guest thread keeps what it set */
-  rt_call_guest(0x2000, 0, 0, 0, 0); /* and runs in it again */
+static void fallback(Cpu *c, u64 target) {
   CHECK(mode() == 0);
+  if (target == HOST_METHOD) { c->r[4] += 8; return; }
+  rt_guest_mode(1);
+  title_code(c, target);
+  rt_guest_mode(0);
+  CHECK(mode() == 0);
+}
+static void from_host(u64 target) { rt_call_guest(target, 0, 0, 0, 0); CHECK(mode() == 0); }
+static void all(void) {
+  from_host(HOST_METHOD);
+  from_host(KEEPS_MODE);
+  from_host(CALLS_BACK);
+  from_host((u64)image + 0x10);
+  from_host(CATCHES);
+  from_host(KEEPS_MODE);
+}
+static void *other_thread(void *p) { CHECK(rt_stmxcsr() == 0x1f80); CHECK(mode() == 0); return p; }
+static u64 bind(const char *name, void *fn, RtFn raw) {
+  RtImport imp = { .name = name, .fn = fn, .raw = raw, .ret = RT_RET_VOID };
+  return rt_import_bind(&imp);
+}
+int main(void) {
+  host_function = bind("host_function", (void *)plain, 0);
+  calls_back = bind("calls_back", (void *)calling_back, 0);
+  catches = bind("catches", (void *)calling_back_a_thrower, 0);
+  throws = bind("throws", 0, throwing);
+  RtUnit unit = { .tab = table, .n = &table_n, .img = &image_base };
+  rt_image_add(image, sizeof image, &unit);
+  rt_set_fallback(fallback);
+  want = DEFAULT;
+  all();
+  from_host(SETS_MODE);
+  CHECK(rt_stmxcsr() == 0xffc0); /* the guest thread keeps what it set */
+  all(); /* and runs in it again */
+  CHECK(rt_stmxcsr() == 0xffc0);
+  CHECK(lifted_ran == 4);
   pthread_t t; pthread_create(&t, 0, other_thread, 0); pthread_join(t, 0);
   return failed;
 }

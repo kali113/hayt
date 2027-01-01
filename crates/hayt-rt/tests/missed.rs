@@ -33,16 +33,29 @@ extern "C" fn host_puts(_: u64) -> i32 {
     1
 }
 
+/// The bits of this thread's FPCR the runtime switches: FIZ, AH, the rounding mode and FZ.
+fn float_mode() -> u64 {
+    let v: u64;
+    // SAFETY: reads the calling thread's floating-point control register.
+    unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) v) };
+    v & (3 | 3 << 22 | 1 << 24)
+}
+
 static MISSED: AtomicU64 = AtomicU64::new(0);
 unsafe extern "C" fn fallback(c: *mut Cpu, target: u64) {
     MISSED.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(float_mode(), 0, "the fallback is host code");
     // SAFETY: forwarded from the runtime.
     unsafe { hayt_rt::run_missed(c, target) }
         .expect("an address outside the title's code")
         .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(float_mode(), 0, "back from the title's code");
 }
 
-/// Builds the two fixtures into one DLL.
+/// Sets the title's MXCSR.
+const MODE_C: &str = "__declspec(dllexport) void t_mode(unsigned v) { __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(v)); }\n";
+
+/// Builds the two fixtures and [`MODE_C`] into one DLL.
 fn build_dll(root: &Path, dir: &Path) {
     let fixtures = root.join("crates/hayt-recomp/tests/fixtures");
     run(Command::new("/opt/homebrew/opt/llvm/bin/llvm-dlltool")
@@ -56,10 +69,12 @@ fn build_dll(root: &Path, dir: &Path) {
     };
     cc(&["-c", "-DDllMain=other_main"], &fixtures.join("testpe.c"), "testpe.o");
     cc(&["-c"], &fixtures.join("hostprobe.c"), "hostprobe.o");
+    std::fs::write(dir.join("mode.c"), MODE_C).unwrap();
+    cc(&["-c"], &dir.join("mode.c"), "mode.o");
     run(Command::new(root.join("tools/macos/gnullvm-cc.sh"))
         .args(["-nostdlib", "-shared", "-Wl,--entry=DllMain", "-o"])
         .arg(dir.join("missed.dll"))
-        .args([dir.join("testpe.o"), dir.join("hostprobe.o")])
+        .args([dir.join("testpe.o"), dir.join("hostprobe.o"), dir.join("mode.o")])
         .arg(format!("-L{}", dir.display()))
         .arg("-lhost"));
 }
@@ -154,4 +169,14 @@ fn missed_functions_run_translated_beside_the_lifted_ones() {
     assert_eq!(host.call_ex("t_lerp", &args, 0b111).unwrap().1, f64::from(lerp).to_bits());
     let args = [3.1f64, 4.2].map(f64::to_bits);
     assert_eq!(host.call_ex("t_hyp", &args, 0b11).unwrap().1, (3.1f64 * 3.1 + 4.2 * 4.2).sqrt().to_bits());
+
+    // A mode one missed function sets is there when the next one runs, and never in the host.
+    let args = [1.0f64, 2.0, 0.1].map(f64::to_bits);
+    let lerp = || f64::from_bits(host.call_ex("t_lerp", &args, 0b111).unwrap().1);
+    assert_eq!(lerp(), f64::from(1.1f32));
+    call("t_mode", &[0x1f80 | 3 << 13]);
+    assert_eq!(float_mode(), 0);
+    assert_eq!(lerp(), f64::from(1.1f32.next_down()), "rounds toward zero");
+    call("t_mode", &[0x1f80]);
+    assert_eq!(lerp(), f64::from(1.1f32));
 }

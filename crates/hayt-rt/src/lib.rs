@@ -187,6 +187,8 @@ struct Rt {
     resolves: Resolves,
     #[cfg(target_arch = "aarch64")]
     dispatch_from_fallback: Dispatch,
+    #[cfg(target_arch = "aarch64")]
+    guest_mode: unsafe extern "C" fn(i32),
 }
 #[cfg(target_arch = "aarch64")]
 type Resolves = unsafe extern "C" fn(u64) -> i32;
@@ -262,8 +264,14 @@ pub unsafe fn run_missed(cpu: *mut Cpu, target: u64) -> Option<Result<(), String
     let jit = JIT.get_or_init(|| {
         jit::run::Jit::new(jit::run::Runtime { resolves, dispatch, code_at, ldmxcsr, stmxcsr })
     });
-    // SAFETY: forwarded.
-    Some(unsafe { jit.run(cpu.cast(), target) })
+    let guest_mode = RT.get()?.guest_mode;
+    // SAFETY: forwarded; the switches of the floating-point mode go around title code, on its thread.
+    unsafe {
+        guest_mode(1);
+        let done = jit.run(cpu.cast(), target);
+        guest_mode(0);
+        Some(done)
+    }
 }
 
 /// The executable section of an attached image that holds `addr`: its start and length.
@@ -448,6 +456,10 @@ pub fn open(dylib: &Path) -> Result<()> {
             #[cfg(target_arch = "aarch64")]
             dispatch_from_fallback: std::mem::transmute::<*mut c_void, Dispatch>(sym(
                 "rt_dispatch_from_fallback",
+            )?),
+            #[cfg(target_arch = "aarch64")]
+            guest_mode: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32)>(sym(
+                "rt_guest_mode",
             )?),
         }
     };
