@@ -27,9 +27,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hayt_core::diagnose::{
     ActiveSnapSession, HostHealthSnapshot, SnapSessionSummary, SymptomCategory, WorkaroundsFile,
     analyze_session, default_active_snap_session_path, default_snaps_root,
-    default_workarounds_path, github_issue_url, load_workarounds, parse_session_log,
+    default_workarounds_path, github_issue_url, load_active_snap_session, load_workarounds, parse_session_log,
     render_clean_room_issue, save_active_snap_session, save_workarounds, scan_latest_snap_session,
-    trigger_flash_watch, trigger_snap_burst,
+    MOST_PASS_FRAMES, collect_pass_log, trigger_flash_watch, trigger_pass_log, trigger_snap_burst,
 };
 use hayt_core::ensure_outside_repo;
 use hayt_core::run_config::{
@@ -299,6 +299,18 @@ enum TopCommand {
             conflicts_with_all = ["frames", "stride", "label", "json"]
         )]
         watch: Option<u32>,
+        /// Instead of pictures: write down every compute dispatch, copy and clear of the next frames (2 without
+        /// a number, at most 4) with the memory each reads and writes, into one text file (names, addresses
+        /// and sizes only).
+        #[arg(
+            long,
+            value_name = "FRAMES",
+            num_args = 0..=1,
+            default_missing_value = "2",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MOST_PASS_FRAMES)),
+            conflicts_with_all = ["frames", "stride", "label", "json", "watch"]
+        )]
+        passes: Option<u32>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -3005,6 +3017,7 @@ fn prepare_snap_session(
         manifest: manifest_line.to_owned(),
         started_at_unix: ts,
         next_seq: 0,
+        passes_dir: Some(snap_dir.clone()),
     };
     save_active_snap_session(&session_file, &session)?;
     let mut env = BTreeMap::new();
@@ -3016,7 +3029,22 @@ fn prepare_snap_session(
         "HAYT_VISUAL_SHOT_TRIGGER".to_owned(),
         trigger_path.display().to_string(),
     );
+    env.insert("HAYT_PASS_LOG_DIR".to_owned(), snap_dir.display().to_string());
     Ok((session_file, session, env))
+}
+
+/// Mast's guest cannot open the snaps folder: its pass logs go to a folder on its C drive, which is
+/// `container` on this Mac. Gives the folder's guest path, for `HAYT_PASS_LOG_DIR`.
+fn mast_pass_log_dir(session_file: &Path, container: Option<&Path>) -> Result<Option<String>> {
+    let mut session = load_active_snap_session(session_file)?;
+    session.passes_dir = container.map(|c| c.join("hayt").join("passes"));
+    if let Some(dir) = &session.passes_dir {
+        std::fs::create_dir_all(dir)?;
+        // One an earlier session never took.
+        let _ = std::fs::remove_file(dir.join("passes.trigger"));
+    }
+    save_active_snap_session(session_file, &session)?;
+    Ok(session.passes_dir.map(|_| r"C:\hayt\passes".to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3241,6 +3269,18 @@ fn run_flash_watch(minutes: u32) -> Result<ExitCode> {
         println!("  pictures around each find (watch-01-b0.png, ...): {}", dir.display());
         println!("  note: they stay strictly local on this Mac; look at them yourself, a muzzle flash is found too");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_pass_log(frames: u32) -> Result<ExitCode> {
+    let session_file = default_active_snap_session_path()
+        .context("cannot determine active snap session path (HOME / XDG_CACHE_HOME unset)")?;
+    let file = trigger_pass_log(&session_file, frames)?;
+    println!("hayt snap: writing down the next {frames} frame(s); keep the game running...");
+    let kept = collect_pass_log(&session_file, &file, std::time::Duration::from_secs(60))?;
+    println!("hayt snap: pass log written");
+    println!("  send this file: {}", kept.display());
+    println!("  note: program names, addresses, sizes and formats only; no pictures, shader code or memory contents");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -3987,6 +4027,12 @@ fn main() -> Result<ExitCode> {
                         sync_mast_cache_in(Path::new(cache), container);
                     }
                 }
+                if let Some(sf) = &active_snap_file {
+                    match mast_pass_log_dir(sf, mast_container.as_deref())? {
+                        Some(dir) => guest_env.insert("HAYT_PASS_LOG_DIR".to_owned(), dir),
+                        None => guest_env.remove("HAYT_PASS_LOG_DIR"),
+                    };
+                }
                 let merged_bridges = stage_mast_bridge_folder(&bridge_dir, &mast_fw)?;
                 let args = mast_run_args(
                     game_dir,
@@ -4351,9 +4397,11 @@ fn main() -> Result<ExitCode> {
             label,
             json,
             watch,
-        } => match watch {
-            Some(minutes) => run_flash_watch(minutes),
-            None => run_snap(frames, stride, label.as_deref(), json),
+            passes,
+        } => match (watch, passes) {
+            (Some(minutes), _) => run_flash_watch(minutes),
+            (None, Some(frames)) => run_pass_log(frames),
+            (None, None) => run_snap(frames, stride, label.as_deref(), json),
         },
         TopCommand::PerfTrace { hours, out } => run_perf_trace(hours, out),
         TopCommand::Workaround { sub } => run_workaround(sub),
@@ -5726,6 +5774,7 @@ TeamIdentifier=ABCDE12345
                 manifest: "hayt-run: profile=default".to_owned(),
                 started_at_unix: 1000,
                 next_seq: 0,
+                passes_dir: None,
             },
         )
         .unwrap();
@@ -5754,6 +5803,7 @@ TeamIdentifier=ABCDE12345
                 manifest: String::new(),
                 started_at_unix: 1000,
                 next_seq: 0,
+                passes_dir: None,
             },
         )
         .unwrap();
@@ -5771,6 +5821,59 @@ TeamIdentifier=ABCDE12345
         assert_eq!(watch(&["hayt", "snap", "--watch", "0"]), Some(Some(0)));
         assert_eq!(watch(&["hayt", "snap", "--watch", "61"]), None);
         assert_eq!(watch(&["hayt", "snap", "--watch", "--frames", "3"]), None);
+    }
+
+    #[test]
+    fn a_pass_log_is_asked_for_and_collected() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("active-snap-session.toml");
+        let soon = std::time::Duration::from_millis(1);
+        assert!(trigger_pass_log(&session_file, 2).is_err(), "no session is running");
+        let snap_dir = dir.path().join("snaps");
+        let session = ActiveSnapSession {
+            snap_dir: snap_dir.clone(),
+            trigger_path: snap_dir.join("trigger"),
+            log_path: None,
+            manifest: String::new(),
+            started_at_unix: 1000,
+            next_seq: 0,
+            passes_dir: Some(snap_dir.clone()),
+        };
+        // Wine: the title writes into the snaps folder itself.
+        save_active_snap_session(&session_file, &session).unwrap();
+        let file = trigger_pass_log(&session_file, 9).unwrap();
+        let trigger = snap_dir.join("passes.trigger");
+        assert_eq!(std::fs::read_to_string(&trigger).unwrap(), "passes-01 4\n");
+        let untaken = collect_pass_log(&session_file, &file, soon).unwrap_err().to_string();
+        assert!(untaken.contains("did not take"), "{untaken}");
+        assert!(!trigger.exists(), "the request is taken back");
+        let unwritten = collect_pass_log(&session_file, &file, soon).unwrap_err().to_string();
+        assert!(unwritten.contains("wrote no file"), "{unwritten}");
+        std::fs::write(&file, "log").unwrap();
+        assert_eq!(collect_pass_log(&session_file, &file, soon).unwrap(), snap_dir.join("passes-01.txt"));
+        assert!(trigger_pass_log(&session_file, 2).unwrap().ends_with("passes-02.txt"));
+
+        // Mast: into its own C drive, and copied from there.
+        let container = dir.path().join("container");
+        let guest = mast_pass_log_dir(&session_file, Some(&container)).unwrap();
+        assert_eq!(guest.as_deref(), Some(r"C:\hayt\passes"));
+        let file = trigger_pass_log(&session_file, 1).unwrap();
+        assert_eq!(file, container.join("hayt/passes/passes-02.txt"));
+        std::fs::write(&file, "log").unwrap();
+        assert_eq!(collect_pass_log(&session_file, &file, soon).unwrap(), snap_dir.join("passes-02.txt"));
+        assert!(!file.exists());
+        assert_eq!(mast_pass_log_dir(&session_file, None).unwrap(), None);
+        assert!(trigger_pass_log(&session_file, 1).is_err());
+
+        let passes = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.command) {
+            Ok(TopCommand::Snap { passes, .. }) => Some(passes),
+            _ => None,
+        };
+        assert_eq!(passes(&["hayt", "snap"]), Some(None));
+        assert_eq!(passes(&["hayt", "snap", "--passes"]), Some(Some(2)));
+        assert_eq!(passes(&["hayt", "snap", "--passes", "3"]), Some(Some(3)));
+        assert_eq!(passes(&["hayt", "snap", "--passes", "5"]), None);
+        assert_eq!(passes(&["hayt", "snap", "--passes", "--watch"]), None);
     }
 
     #[test]

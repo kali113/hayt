@@ -758,6 +758,7 @@ pub(crate) fn present(
 ) {
     // mac: the auto-exposure's step (`HAYT_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    crate::pass_log::presented(frame, crate::list::metal::passes::names, crate::list::metal::passes::groups_at);
     // `HAYT_WIRE_OVERLAY`: coverage no upscale used this frame goes, unless work held behind a wait may
     // still bring its upscale.
     if super::wire_overlay::on()
@@ -1487,6 +1488,10 @@ fn maybe_promote_execute_thread() {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     if crate::anti_lag::on() {
         crate::anti_lag::hands_over(lists.iter().map(|&l| crate::list::metal::newly_recorded(l)));
+    }
+    // `hayt snap --passes`, while one is taken.
+    if crate::pass_log::recording() {
+        crate::list::metal::passes::submitted(queue, lists);
     }
     workers();
     maybe_promote_execute_thread();

@@ -69,6 +69,7 @@ hayt diagnose --issue                      # Clean-room, text-only GitHub issue 
 hayt run --safe <game.exe>                 # Fast Safe Mode (zero shader cache rebuild)
 hayt run --snap <game.exe>                 # Arm zero-overhead local burst capture; run `hayt snap` while playing
 hayt snap --watch 5                        # In a --snap session: save the pictures around anything that flashes for 1-3 pictures
+hayt snap --passes                         # In a --snap session: write down what every compute dispatch of 2 frames reads and writes
 hayt perf-trace --hours 2                  # Apple's Metal performance trace of a slow run (macOS 27+), kept local
 hayt workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water squares"
 hayt workaround list                       # Show active saved workarounds & last-known-good state
@@ -78,7 +79,19 @@ hayt cache reset                           # Confirmed shader/pipeline cache res
 - **Surgical single-flag fixes first:** When log triage pinpoints a specific failure (outdated Mast, 16 GB OOM, Redstone init failure, Metal 4 halt, or binary archive corruption), `hayt diagnose` recommends disabling only that single feature rather than jumping straight to Safe Mode.
 - **Confirmed cache resets:** Both `hayt run --reset-cache` (isolated temp cache test) and `hayt cache reset` require explicit confirmation (`[y/N]` or `--yes`) before discarding or bypassing cached shaders/pipelines.
 - **Flash watch:** `hayt snap --watch [minutes]` (5 by default, `0` ends it) looks at every rendered picture for places that are wrong for one to three pictures, such as a road going black or a lost tile, and saves the picture before, the wrong ones and the one after as `watch-NN-b0.png` and so on (at most 24 finds; `hayt bench flicker` reads them). It only collects; a person judges, because muzzle flashes and lightning are found too. It compares colours without the motion of the picture, so it judges only while the camera is still or slow. It does not see generated frames, faults of four pictures or more, or HDR output. It costs a full-screen copy a picture, some CPU time and about 120 MB at 1440p while on, so do not measure speed with it. Not yet run in the title.
+- **Pass log:** see [below](#pass-log-who-reads-what).
 - **Clean-room boundary:** Local burst PNGs (`hayt run --snap` + `hayt snap`) stay strictly on the user's Mac outside the repository and are never included in `--issue` output.
+
+### Pass log: who reads what
+
+`hayt snap --passes [frames]` (2 by default, at most 4) writes one text file with every compute dispatch, direct and indirect, and the copies, clears, resolves, upscales and draws between them, in the order the title submits them: program name and hash, size, the memory each reads and writes, and which operation made or uses it. It is for judging whether a pass could run every other frame. Steps for a tester:
+
+1. Start the game with the log armed: `./target/release/hayt run --snap --profile seriesx-1440p-rt "/path/to/<title>.exe"`
+2. Go to the place to look at (outdoors with fog and clouds, or indoors with bounced light) and stay there a few seconds.
+3. With the game still running and not paused, in another terminal in the same folder: `./target/release/hayt snap --passes`
+4. It prints `send this file:` and a path ending in `passes-01.txt`. Send that one file. Once per place is enough; each call makes a new file.
+
+The file has names, addresses, sizes and formats only: no shader code, textures, memory contents or local paths. It explains its own signs at the top. The title takes its views from the heap by computed numbers in many programs; such a dispatch is marked `unknown:` and its lists are not complete, so a missing link proves nothing there. `maybe:` lines are guesses from its constants. Without `--snap` nothing looks for a request; with it, one file is looked for every 16 presents, and nothing is noted until asked. The frames being noted are slower. Metal only. Not yet run in the title.
 
 ## Shader Cache Decoupling & BridgeConfig ABI 44
 

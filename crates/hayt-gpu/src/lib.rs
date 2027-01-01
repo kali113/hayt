@@ -92,6 +92,10 @@ mod mask_count;
 // mac: `HAYT_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+// mac: `hayt snap --passes`, nothing kept until asked; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pass_log;
 /// Full-screen 16:9 films on wider outputs.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod video_aspect;

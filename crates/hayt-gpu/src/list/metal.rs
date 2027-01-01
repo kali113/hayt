@@ -36,12 +36,14 @@ use crate::metal::texture::MetalTexture;
 use crate::metal::{Handle, Stream, format};
 use crate::metal_pass_samples::render_pass_samples;
 use crate::object::This;
+use crate::pass_log::Kind as PassKind;
 use crate::queue::Written;
 use hayt_shader::emit::root::{ParamKind, Visibility};
 use hayt_shader::native::RootType;
 
 pub(crate) mod character_graph;
 mod merge;
+pub(crate) mod passes;
 pub(crate) mod plan;
 mod pull;
 
@@ -248,6 +250,8 @@ pub(crate) struct Segment {
     pub(crate) wire_resolve: Option<crate::metal::wire_overlay::Target>,
     /// `HAYT_CHARACTER_GRAPH`: resources and readbacks for fused character network jobs.
     character_graph: crate::metal::character_graph::Kept,
+    /// What it does, while a pass log is taken ([`passes`]); none for a list begun before.
+    passes: Option<Vec<crate::pass_log::Op>>,
 }
 
 impl Segment {
@@ -858,6 +862,8 @@ pub(crate) struct Recording {
     /// eligible for the pipeline's `rect_vertex` variant; `bind_draw_rects`
     /// leaves it `true` only when that variant was actually bound.
     rect_draw: bool,
+    /// What it records, noted while a pass log is taken ([`passes`]).
+    passes: Option<crate::pass_log::Notes>,
 }
 
 impl Default for Recording {
@@ -934,6 +940,7 @@ impl Default for Recording {
             recorded: None,
             pending_query_resolves: Vec::new(),
             rect_draw: false,
+            passes: crate::pass_log::recording().then(Default::default),
         }
     }
 }
@@ -1617,6 +1624,7 @@ impl Recording {
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
+        segment.passes = self.passes.as_mut().map(|n| std::mem::take(n).ops);
         segment.stream.finished();
         segment.stream.sealed();
         self.done.push(Arc::new(segment));
@@ -2977,6 +2985,9 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
+        if self.passes.is_some() {
+            self.log_draw(p);
+        }
         Some((p, pulled.map(|(_, ring, record)| (ring, record))))
     }
 
@@ -4007,6 +4018,9 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
         return false;
     }
     with(list, |r| {
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Upscale, &[passes::side(src)], &[passes::side(dst)]);
+        }
         r.flush_clears_for(src);
         r.flush_clears_for(dst);
         r.end_pass();
@@ -4071,6 +4085,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         );
     });
     with(list, |r| {
+        if r.passes.is_some() {
+            let inputs = [desc.color, desc.depth, desc.motion, desc.exposure, desc.reactive].map(passes::side);
+            r.log_plain(PassKind::Upscale, &inputs, &[passes::side(desc.output)]);
+        }
         r.flush_clears_for(desc.color);
         if depth.is_some() { r.flush_clears_for(desc.depth); }
         if motion.is_some() { r.flush_clears_for(desc.motion); }
@@ -4257,6 +4275,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         if p.barrier_after {
             r.current.stream.barrier();
+        }
+        if r.passes.is_some() {
+            r.log_dispatch(p, groups, None);
         }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
@@ -5259,6 +5280,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Clear, &[], &[passes::side(record.resource)]);
+        }
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
             let colour = t.small_format().map_or(colour, |small| crate::metal::wide_small::clear_colour(small, colour));
@@ -5400,6 +5424,9 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Clear, &[], &[passes::side(record.resource)]);
+        }
         r.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
             let full_clear = rects.is_empty()
@@ -5554,6 +5581,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         } else if waits {
             r.current.stream.rt_join();
         }
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Copy, &[passes::bytes(src, bytes)], &[passes::bytes(dst, bytes)]);
+        }
         r.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), bytes);
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
@@ -5665,6 +5695,9 @@ impl Recording {
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if self.passes.is_some() {
+                self.log_dispatch(p, [0; 3], Some((records_va, len, max)));
+            }
             if p.barrier_after {
                 self.current.stream.barrier();
             }
@@ -6409,6 +6442,9 @@ extern "system" fn copy_texture_region(
         return;
     };
     with(this, |r| {
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Copy, &[passes::copy_side(src)], &[passes::copy_side(dst)]);
+        }
         if !r.copy_region(dst, [x, y, z], src, b) {
             // A copy the GPU path cannot make is dropped: counted, and named
             // for the first 16 and every 1024th after.
@@ -6438,6 +6474,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
+            if r.passes.is_some() {
+                r.log_plain(PassKind::Copy, &[passes::side(src)], &[passes::side(dst)]);
+            }
             let _ = r.copy_whole(dst, src);
         }),
     }
@@ -6449,7 +6488,12 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 
 extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
     let mut done = false;
-    with(this, |r| done = r.resolve(dst, dst_sub, src, src_sub));
+    with(this, |r| {
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Resolve, &[passes::side(src)], &[passes::side(dst)]);
+        }
+        done = r.resolve(dst, dst_sub, src, src_sub);
+    });
     if !done {
         // One Metal cannot make is dropped: the first few are logged, so a run says what the title resolves.
         static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -6540,6 +6584,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         _ => (None, None),
     };
     with_state(this, |r| {
+        if r.passes.is_some() {
+            r.log_plain(PassKind::Clear, &[], &[passes::cleared(cpu)]);
+        }
         if let Some((at, len, desc)) = buf_target {
             let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, true, len));
             if size == 0 {

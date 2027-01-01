@@ -3433,6 +3433,9 @@ pub struct ActiveSnapSession {
     pub started_at_unix: u64,
     #[serde(default)]
     pub next_seq: u32,
+    /// The folder the running title writes pass logs to (`HAYT_PASS_LOG_DIR`), as this Mac sees it.
+    #[serde(default)]
+    pub passes_dir: Option<PathBuf>,
 }
 
 /// Default local snaps root outside the repository (`~/.cache/hayt/snaps`).
@@ -3550,6 +3553,52 @@ pub fn trigger_flash_watch(session_file: &Path, minutes: u32) -> Result<PathBuf>
     std::fs::create_dir_all(&session.snap_dir)?;
     write_snap_trigger(&session.trigger_path, &format!(".watch {}\n", minutes.min(60)))?;
     Ok(session.snap_dir)
+}
+
+/// The most frames of a pass log (`crates/hayt-gpu/src/pass_log.rs`).
+pub const MOST_PASS_FRAMES: u32 = 4;
+
+/// Ask a running `hayt run --snap` session for a pass log of `frames` frames. Returns the file the title
+/// will write; [`collect_pass_log`] waits for it.
+pub fn trigger_pass_log(session_file: &Path, frames: u32) -> Result<PathBuf> {
+    let session = load_active_snap_session(session_file)?;
+    let dir = session
+        .passes_dir
+        .context("this session takes no pass log; quit and start it again with this version's `hayt run --snap`")?;
+    ensure_outside_repo(&dir)?;
+    std::fs::create_dir_all(&dir)?;
+    let label = (1..1000)
+        .map(|n| format!("passes-{n:02}"))
+        .find(|l| !dir.join(format!("{l}.txt")).exists() && !session.snap_dir.join(format!("{l}.txt")).exists())
+        .context("too many pass logs in this session")?;
+    write_snap_trigger(&dir.join("passes.trigger"), &format!("{label} {}\n", frames.clamp(1, MOST_PASS_FRAMES)))?;
+    Ok(dir.join(format!("{label}.txt")))
+}
+
+/// Wait for the pass log `file` and put it in the session's snaps folder. Takes the request back if nothing
+/// came by `limit`.
+pub fn collect_pass_log(session_file: &Path, file: &Path, limit: std::time::Duration) -> Result<PathBuf> {
+    let until = std::time::Instant::now() + limit;
+    while !file.is_file() {
+        if std::time::Instant::now() >= until {
+            let trigger = file.with_file_name("passes.trigger");
+            let untaken = trigger.exists();
+            let _ = std::fs::remove_file(&trigger);
+            if untaken {
+                bail!("the title did not take the request: is it running and showing new pictures?");
+            }
+            bail!("the title took the request but wrote no file; look for \"pass log\" in the session log");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let snap_dir = load_active_snap_session(session_file)?.snap_dir;
+    let kept = snap_dir.join(file.file_name().context("a pass log without a name")?);
+    if kept != file {
+        std::fs::create_dir_all(&snap_dir)?;
+        std::fs::copy(file, &kept).with_context(|| format!("copying the pass log to {}", kept.display()))?;
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(kept)
 }
 
 /// Write a `visual-shot.h` trigger file and a synchronized sanitized log-moment file.
