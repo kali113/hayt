@@ -36,8 +36,6 @@ OBJC
             /^static MTLTextureUsage sanitize_texture_usage(/,/^}/p' "$bridge"
     sed -n '/^struct placed_args {/p' "$root/bridge/metal/direct-textures.h"
     echo 'static void direct_textures(struct placed_args *a) { abort(); }'
-    # Storage only, never the usage checked here.
-    echo 'static void tex_plain_apply(MTLTextureDescriptor *d) { (void)d; }'
     sed -n '/^static NTSTATUS placed(/,/^}/p' "$bridge"
     cat <<'OBJC'
 int main(void)
