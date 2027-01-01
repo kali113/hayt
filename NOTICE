@@ -697,6 +697,13 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   answers null, adapted from larp-more-better v0.6.3 by UnknownSafe
   (GPL-3.0-or-later) by way of Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/kind_lookup.rs: an id of none of the
+  tables, adapted from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim), which has it
+  from earlier ports through Tequila (https://github.com/recompdev/tequila);
+  the fault was also guarded in Vodka Continued
+  (https://git.gtahub.st/ClemEsBot1/vodka-continued). All GPL-3.0-or-later,
+  changed for Hayt.
 
 No game files
 -------------

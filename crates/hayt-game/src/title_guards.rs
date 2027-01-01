@@ -39,6 +39,7 @@
 //! - Children: one of an entity's that is gone ([`child_entities`]).
 //! - Models: the check of the handle that means none ([`model_check`]).
 //! - Element pool: a full one answers null ([`element_pool`]).
+//! - Kinds: an id none of the tables knows ([`kind_lookup`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -51,6 +52,7 @@ mod element_pool;
 mod entities;
 mod jobs;
 mod junctions;
+mod kind_lookup;
 mod legs;
 mod loading;
 mod menus;
@@ -275,7 +277,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 28] = [
+    let guards: [(&str, Place); 29] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -304,6 +306,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("child entities", child_entities::place),
         ("model check", model_check::place),
         ("element pool", element_pool::place),
+        ("unknown ids", kind_lookup::place),
     ];
     let count = guards.len();
     let mut placed = 0;
