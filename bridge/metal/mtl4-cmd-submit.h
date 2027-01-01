@@ -2671,7 +2671,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (kind_q == 0) {
                     M4_PREP_BLIT();
                     if (ok) {
+                        // A copy like any other: in order behind an earlier one that touches the same bytes.
+                        u64 slo = src_h.gpuAddress + (u64)first_q * 8, dlo = dst_h.gpuAddress + dst_off, n = (u64)count_q * 8;
+                        if (!blit_coal || blit_untracked
+                            || m4_buf_has_hazard(&m4_buf_st, slo, slo + n, 0)
+                            || m4_buf_has_hazard(&m4_buf_st, dlo, dlo + n, 1)) {
+                            if (ce4_stages_dirty & MTLStageBlit) M4_BLIT_BARRIER();
+                        }
                         [ce4 copyFromBuffer:src_h sourceOffset:(NSUInteger)first_q * 8 toBuffer:dst_h destinationOffset:(NSUInteger)dst_off size:(NSUInteger)count_q * 8];
+                        if (blit_coal) {
+                            if (!m4_buf_record(&m4_buf_st, slo, slo + n, 0) || !m4_buf_record(&m4_buf_st, dlo, dlo + n, 1))
+                                blit_untracked = 1;
+                        }
                         ce4_stages_dirty |= MTLStageBlit;
                         compute_dirty = 1;
                     }
