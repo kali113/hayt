@@ -23,15 +23,18 @@ unsafe impl GlobalAlloc for Capped {
         if l.size() > LIMIT.load(Relaxed) {
             return std::ptr::null_mut();
         }
+        // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         if n > LIMIT.load(Relaxed) {
             return std::ptr::null_mut();
         }
+        // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.realloc(p, l, n) }
     }
 }
