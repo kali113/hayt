@@ -35,19 +35,22 @@
 //!   the frame allocator's detour (`spin_fixes`), and needs `HAYT_SPIN_FIXES`.
 //! - Wheels: ground let go while the wheels are seen to ([`wheel_ground`]).
 //! - Junctions: one let go while a vehicle drives to it ([`junctions`]).
-//! - Wheel contacts: let go of once, by whichever thread is first\n//!   ([`wheel_contacts`]).
+//! - Wheel contacts: let go of once, by whichever thread is first
+//!   ([`wheel_contacts`]).
 //! - Children: one of an entity's that is gone ([`child_entities`]).
 //! - Models: the check of the handle that means none ([`model_check`]).
 //! - Element pool: a full one answers null ([`element_pool`]).
 //! - Kinds: an id none of the tables knows ([`kind_lookup`]).
 //! - Frame contexts: none free for a moment ([`frame_batch`]).
 //! - Breaking apart: an attachment whose bone is gone stays ([`skeleton_lookup`]).
-//! - Colliders: tables made anew before they name freed memory\n//!   ([`collider_tables`]).
+//! - Colliders: tables made anew before they name freed memory
+//!   ([`collider_tables`]).
 //! - Lamps: no two draw their shadows into one map ([`lamp_maps`]).
 //! - View corners: worked out in double precision ([`view_corners`]).
 //! - Paths: a link's region number is tested on both ways ([`path_regions`]).
 //! - Graphics reset: done only where it was made ready ([`reset_order`]).
-//! - Sound effects: clears on their way counted, and nothing filled or tuned\n//!   meanwhile ([`mixer_clears`]).
+//! - Sound effects: clears on their way counted, and nothing filled or tuned
+//!   meanwhile ([`mixer_clears`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
