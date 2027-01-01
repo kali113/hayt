@@ -336,6 +336,10 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Whether it declares an operation (`dx.op.` left out) that `is` names, called or not.
+    pub(super) fn declares(&self, is: impl Fn(&str) -> bool) -> bool {
+        self.funcs.iter().filter_map(|f| f.name.strip_prefix("dx.op.")).any(is)
+    }
     pub(super) fn air_types(&self) -> &[TypeDef] { &self.types }
     pub(super) fn air_consts(&self) -> &[(Ty, Const)] { &self.consts }
     pub(super) fn air_globals(&self) -> &[Global] { &self.globals }

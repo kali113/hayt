@@ -7,23 +7,21 @@
 //!
 //! The ring is used a pass at a time: each pass claims from its start, and its kernels run after
 //! the render passes before it have read theirs, as any compute work runs after the draws before
-//! it, so frames in flight never share a place. A draw that does not fit draws nothing and is
-//! counted; the first one seen (by a later frame, when the GPU has run it) sends every mesh draw
-//! back to the mesh route for the rest of the run. So the worst case is missing geometry in the
-//! few frames in flight, once.
+//! it, so frames in flight never share a place. Or, where no pass needs more than three quarters
+//! of a half, in halves by turns, so that kernels may run beside the drawing of the pass before
+//! (`crate::pull_ring`). A draw that does not fit draws nothing and is counted; the first one seen
+//! (by a later frame, when the GPU has run it) makes a halved ring whole again, and with a whole
+//! one sends every mesh draw back to the mesh route for the rest of the run. So the worst case is
+//! missing geometry in the few frames in flight, once for each.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use hayt_shader::emit::{PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT};
+use hayt_shader::emit::{PULL_CROWDED_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS};
 
 use crate::metal::Handle;
-
-/// The most draws of one pass that are pulled; further ones stay mesh draws.
-pub(crate) const MOST_DRAWS: usize = 8192;
-
-/// Where the draws' vertices and indices start.
-const DATA_AT: u64 = (PULL_RECORDS_AT as u64 + MOST_DRAWS as u64 * PULL_RECORD_BYTES as u64).next_multiple_of(4096);
+pub(crate) use crate::pull_ring::MOST_DRAWS;
+use crate::pull_ring::{DATA_AT, Region, Use};
 
 /// The ring's size in MiB; 0 turns the route off.
 pub(crate) use crate::mac_switches::mesh_pull_mib as ring_mib;
@@ -33,28 +31,23 @@ pub(crate) struct Ring {
     pub(crate) handle: Handle,
     pub(crate) gpu: u64,
     cpu: usize,
-    bytes: u64,
+    pub(crate) bytes: u64,
     pub(crate) prep: Handle,
 }
 
 impl Ring {
-    /// The byte of the record of a pass's draw `index`.
-    pub(crate) fn record(index: usize) -> u64 {
-        u64::from(PULL_RECORDS_AT) + index as u64 * u64::from(PULL_RECORD_BYTES)
-    }
-
-    /// The preparing program's constants for draw `index` of a pass: a mesh program of `threads`
+    /// The preparing program's constants for draw `index` of a pass that has `part` of the ring: a mesh program of `threads`
     /// a group writing `stride` bytes a vertex; `direct` groups, or none for groups read from the
     /// title's record (`n00`: with a record of `(x, 0, 0)` counted as `(x, 1, 1)`,
     /// `HAYT_METAL_MESH_N00`).
-    pub(crate) fn constants(&self, index: usize, threads: u32, stride: u32, direct: Option<u32>, n00: bool) -> [u32; PULL_PREP_CONSTANTS as usize] {
-        let size = self.bytes - DATA_AT;
+    pub(crate) fn constants(part: &Region, index: usize, threads: u32, stride: u32, direct: Option<u32>, n00: bool) -> [u32; PULL_PREP_CONSTANTS as usize] {
+        let size = part.size;
         let a_group = u64::from(threads) * u64::from(stride + hayt_shader::emit::PULL_INDEX_BYTES);
         // (And no draw of more indices than the list's clamp passes on whole, 2^24.)
         let most = ((size - u64::from(stride)) / a_group.max(1)).min((1 << 24) / (3 * u64::from(threads)).max(1));
         [
-            Self::record(index) as u32,
-            DATA_AT as u32,
+            part.record(index) as u32,
+            part.data as u32,
             size as u32,
             threads,
             stride,
@@ -64,13 +57,23 @@ impl Ring {
                 Some(_) => 0,
                 None => 1 + u32::from(n00),
             },
+            part.header as u32,
+            part.line as u32,
+            0,
+            0,
         ]
     }
 
-    /// Draws that did not fit, as far as the GPU has run.
-    fn overflows(&self) -> u32 {
-        // SAFETY: the ring is a live shared buffer; the GPU writes this word atomically.
-        unsafe { std::ptr::read_volatile((self.cpu + PULL_OVERFLOWS_AT as usize) as *const u32) }
+    /// Draws that did not fit, and that ended past their part's line, as far as the GPU has run.
+    fn counts(&self) -> [u32; 2] {
+        [PULL_OVERFLOWS_AT, PULL_CROWDED_AT].map(|at| {
+            [0, 1]
+                .map(|side| Region::of(self.bytes, true, side).header as usize + at as usize)
+                // SAFETY: the ring is a live shared buffer; the GPU writes these words atomically.
+                .map(|at| unsafe { std::ptr::read_volatile((self.cpu + at) as *const u32) })
+                .into_iter()
+                .fold(0, u32::wrapping_add)
+        })
     }
 }
 
@@ -110,26 +113,47 @@ fn make() -> Option<Ring> {
     Some(Ring { handle: buffer.handle, gpu: buffer.gpu, cpu: buffer.cpu, bytes, prep })
 }
 
-/// Whether a draw recorded now may be pulled, and into which ring. The overflow count is read
-/// once a frame, at the first draw of a new one, so the route changes at a frame's start.
+static OFF: AtomicBool = AtomicBool::new(false);
+static HALVED: AtomicBool = AtomicBool::new(false);
+
+/// Whether passes of a stream begun now take turns in the ring's halves.
+pub(crate) fn halved() -> bool {
+    HALVED.load(Ordering::Relaxed)
+}
+
+/// Whether a draw recorded now may be pulled, and into which ring. The counts are read once a
+/// frame, at the first draw of a new one, so the route and the ring's use change at a frame's start.
 pub(crate) fn usable() -> Option<&'static Ring> {
-    static OFF: AtomicBool = AtomicBool::new(false);
     static SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+    static USE: Mutex<Use> = Mutex::new(Use::Trying(0));
     if ring_mib() == 0 || OFF.load(Ordering::Relaxed) {
         return None;
     }
     let ring = ring()?;
     let frame = crate::frame::current();
     if SEEN.swap(frame, Ordering::Relaxed) != frame {
-        let lost = ring.overflows();
-        if lost != 0 {
-            OFF.store(true, Ordering::Relaxed);
-            tracing::warn!(
-                draws = lost,
-                mib = ring.bytes >> 20,
-                "HAYT_METAL_MESH_PULL: draws did not fit the scratch ring and drew nothing; mesh draws stay mesh draws from here on"
-            );
-            return None;
+        let [lost, crowded] = ring.counts();
+        let mut now = USE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *now;
+        *now = before.next(lost, crowded, crate::pull_ring::overlap());
+        HALVED.store(*now == Use::Halves, Ordering::Relaxed);
+        OFF.store(*now == Use::Off, Ordering::Relaxed);
+        match (before, *now) {
+            (Use::Trying(_), Use::Halves) => {
+                tracing::info!("HAYT_METAL_PULL_OVERLAP: mesh draws run as compute beside the drawing before them, in halves of the scratch ring");
+            }
+            (Use::Halves, Use::Whole(..)) => {
+                tracing::info!(draws = lost, "HAYT_METAL_PULL_OVERLAP: half the scratch ring is too little for a pass (draws: lost, if any); it is used whole from here on, behind the drawing before");
+            }
+            (_, Use::Off) => {
+                tracing::warn!(
+                    draws = lost,
+                    mib = ring.bytes >> 20,
+                    "HAYT_METAL_MESH_PULL: draws did not fit the scratch ring and drew nothing; mesh draws stay mesh draws from here on"
+                );
+                return None;
+            }
+            _ => {}
         }
     }
     Some(ring)

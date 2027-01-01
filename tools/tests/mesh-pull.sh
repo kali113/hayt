@@ -3,7 +3,8 @@
 # mesh route on the GPU: the same pixels and the same depth bit for bit, one route's depth passing
 # the other's equal test, indirect and direct draws, several in one pass, and a ring too small.
 # For a plain mesh program, one with clip distances, and that one linked with its pixel program
-# (the mesh route draws the linked pair, the other route the two programs made each by itself).
+# (the mesh route draws the linked pair, the other route the two programs made each by itself),
+# and the clipped one without the output its pixel program does not read.
 # Skips on hosts without a Metal device that draws meshes (CI's paravirtual runners).
 set -eu
 cd "$(dirname "$0")/../.."
@@ -34,7 +35,8 @@ let size = 128
 // The kind tested now: its programs' names, and the bytes of a vertex in the ring.
 struct Kind { var name: String; var prefix: String; var stride: UInt32 }
 let kinds = [Kind(name: "plain", prefix: "", stride: 32), Kind(name: "clip distances", prefix: "clip-", stride: 64),
-             Kind(name: "linked pair", prefix: "linked-", stride: 64)]
+             Kind(name: "linked pair", prefix: "linked-", stride: 64),
+             Kind(name: "unread outputs left out", prefix: "lean-", stride: 48)]
 var stride: UInt32 = 0
 var kernel: MTLComputePipelineState! = nil
 var meshPipeline: MTLRenderPipelineState! = nil
@@ -103,16 +105,17 @@ func compute(_ cb: MTLCommandBuffer, _ draws: [Draw], _ title: MTLBuffer, _ ring
     c.useResource(title, usage: .read)
     c.setComputePipelineState(prep)
     for (i, d) in draws.enumerated() {
-        var args = [UInt8](repeating: 0, count: 48)
+        var args = [UInt8](repeating: 0, count: 64)
         let most = d.groups == 0 ? 0 : UInt32(dataBytes - Int(stride)) / (threads * (stride + 12))
         let constants: [UInt32] = [UInt32(recordsAt + recordBytes * i), UInt32(dataAt), UInt32(dataBytes), threads, stride,
-                                   most, d.indirect ? 0 : d.groups, d.indirect ? (d.lone ? 2 : 1) : 0]
+                                   most, d.indirect ? 0 : d.groups, d.indirect ? (d.lone ? 2 : 1) : 0,
+                                   0, UInt32(dataBytes), 0, 0]
         let record = d.indirect ? title.gpuAddress + UInt64(12 * i) : ring.gpuAddress
         let at = ring.gpuAddress
         args.withUnsafeMutableBytes { raw in
             constants.withUnsafeBytes { raw.copyMemory(from: $0) }
-            raw.storeBytes(of: record, toByteOffset: 32, as: UInt64.self)
-            raw.storeBytes(of: at, toByteOffset: 40, as: UInt64.self)
+            raw.storeBytes(of: record, toByteOffset: 48, as: UInt64.self)
+            raw.storeBytes(of: at, toByteOffset: 56, as: UInt64.self)
         }
         c.setBytes(&args, length: args.count, index: 2)
         c.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
@@ -262,10 +265,11 @@ for kind in kinds {
     let past = Data(bytes: small.2.contents() + dataAt + tiny, count: guardBytes)
     check(past.allSatisfy { $0 == 0xAB }, "nothing written past the ring")
 }
-// The three kinds draw the same triangles, the last two with a part cut off.
+// The kinds draw the same triangles, all but the first with a part cut off.
 testing = "clipping"
 check(pixels[1] < pixels[0], "the distances cut something away (\(pixels))")
 check(pixels[1] == pixels[2], "a pair without the distances that never clip draws the same (\(pixels))")
+check(pixels[1] == pixels[3], "and so does one without its unread outputs (\(pixels))")
 
 if failed != 0 { exit(1) }
 print("mesh-pull: ok (\(device.name), \(pixels) pixels)")

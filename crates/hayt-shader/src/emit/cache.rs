@@ -73,6 +73,7 @@ pub(super) fn encode_host(s: &HostShader) -> Vec<u8> {
         view_addresses,
         heap,
         heap_writes,
+        reach,
         view_marks,
         host_reads,
     } = s;
@@ -129,7 +130,9 @@ pub(super) fn encode_host(s: &HostShader) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(reach.stores) << 6
+            | u32::from(reach.textures) << 7,
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
@@ -230,6 +233,7 @@ pub fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         view_addresses: memory & 4 != 0,
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
+        reach: super::Reach { stores: memory & 64 != 0, textures: memory & 128 != 0 },
         view_marks: memory & 32 != 0,
         host_reads: std::sync::Arc::new(host_reads),
     }))
