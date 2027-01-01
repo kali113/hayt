@@ -128,6 +128,7 @@ for test_script in \
     tools/tests/fg-fast-gate.sh \
     tools/tests/temporal-prewarm.sh \
     tools/tests/archive-batch.sh \
+    tools/tests/archive-open.sh \
     tools/tests/placed-atomic.sh \
     tools/tests/matmul-dispatch.sh \
     tools/tests/game-app.sh \
