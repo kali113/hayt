@@ -17,12 +17,66 @@
 //! RDNA2 hardware published by others. Probes whose result no public source
 //! fixes (`model: None`) only check that the two adapters agree.
 
+#[cfg(windows)]
 use super::host::{Dispatch, Host, Root, Stride, View};
+#[cfg(windows)]
 use super::valu_tests::ONE_AT_A_TIME;
-use super::{HostShader, lower, validator};
+#[cfg(windows)]
+use super::validator;
+use super::{HostShader, lower};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
+#[cfg(target_os = "macos")]
+use metal::{Host, ONE_AT_A_TIME};
+
+/// The probes on the Mac's GPU: Direct-AIR, run by `tools/tests/semantics-metal.m`, which
+/// `tools/tests/semantics-metal.sh` builds and names in `HAYT_SEMANTICS_RUNNER`.
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::HostShader;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    pub static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub struct Host {
+        runner: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Host {
+        /// There is no second adapter here, and no runner means no hardware one.
+        pub fn new(warp: bool) -> Result<Host, String> {
+            if warp {
+                return Err("no WARP on the Mac".into());
+            }
+            let runner = PathBuf::from(std::env::var_os("HAYT_SEMANTICS_RUNNER").ok_or("no runner")?);
+            let dir = std::env::temp_dir().join(format!("hayt-semantics-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("a scratch folder");
+            Ok(Host { runner, dir })
+        }
+
+        /// The output buffer's dwords after `groups` groups over `input`.
+        pub fn run(&self, shader: &HostShader, input: &[u32], groups: usize) -> Result<Vec<u32>, String> {
+            let hair = crate::emit::air::extract_hair_part(&shader.dxil).ok_or("no Direct-AIR payload")?;
+            let [h, i, o] = ["hair", "in", "out"].map(|n| self.dir.join(n));
+            let bytes: Vec<u8> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&h, hair).map_err(|e| e.to_string())?;
+            std::fs::write(&i, bytes).map_err(|e| e.to_string())?;
+            let out = Command::new(&self.runner)
+                .args([&h, &i, &o])
+                .args([groups.to_string(), (groups * 64 * 16).to_string()])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("{}: {}", out.status, String::from_utf8_lossy(&out.stderr)));
+            }
+            let read = std::fs::read(&o).map_err(|e| e.to_string())?;
+            Ok(read.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+        }
+    }
+}
 use crate::{gfx10, io, ir, resource, structure};
 
 // ---- encodings ----
@@ -244,6 +298,33 @@ fn program(body: &[u32], scalar: bool) -> Vec<u32> {
     w
 }
 
+/// The float switches the probes are lowered with.
+#[cfg(windows)]
+fn probe_mac() -> lower::Mac {
+    Default::default()
+}
+
+/// On the Mac the probes run as Direct-AIR with the switches that promise the same results which a
+/// title gets on Apple family 10: `HAYT_AGX_FAST_VALU`, which rests on the GPU reading 32-bit
+/// denormals as zeros, `HAYT_FAST_MATH` and `HAYT_FAST_FLUSH`. `HAYT_SEMANTICS_PLAIN=1`: without
+/// them. `HAYT_SEMANTICS_FAST=1`: also the switches that relax results around zeros, denormals and
+/// rounding (`docs/tuning.md`), to see what they change; probes fail then.
+#[cfg(target_os = "macos")]
+fn probe_mac() -> lower::Mac {
+    let exact = std::env::var_os("HAYT_SEMANTICS_PLAIN").is_none();
+    let fast = std::env::var_os("HAYT_SEMANTICS_FAST").is_some();
+    lower::Mac {
+        air_direct: true,
+        agx_fast_valu: exact,
+        fast_math: exact,
+        fast_flush: exact,
+        dxil_fast_math: fast,
+        fast_legacy_mul: fast,
+        fast_minmax: fast,
+        ..Default::default()
+    }
+}
+
 /// Lowers a probe's program: a 64-thread group of two waves of 32, 512
 /// bytes of LDS; one view table at s4 (the input buffer, then the output
 /// UAV), the group id in s6.
@@ -299,7 +380,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac: probe_mac(),
         view_marks: false,
     })
     .map_err(e)?;
@@ -339,6 +420,7 @@ fn disassembly(body: &[u32], scalar: bool) -> String {
 }
 
 /// Runs a lowered probe on `host` over `inputs`: each input's v5..v8.
+#[cfg(windows)]
 fn run(
     host: &Host,
     shader: &HostShader,
@@ -380,6 +462,27 @@ fn run(
         },
     )?;
     let lane = |t: usize| -> [u32; 4] { out[0][4 * t..4 * t + 4].try_into().expect("4 dwords") };
+    Ok((0..inputs.len())
+        .map(|i| {
+            if scalar {
+                // Both waves of the group must agree.
+                let (a, b) = (lane(64 * i), lane(64 * i + 33));
+                if a == b { a } else { [0xBAD0_BAD0; 4] }
+            } else {
+                lane(i)
+            }
+        })
+        .collect())
+}
+
+/// Runs a lowered probe on `host` over `inputs`: each input's v5..v8.
+#[cfg(target_os = "macos")]
+fn run(host: &Host, shader: &HostShader, inputs: &[[u32; 4]], scalar: bool) -> Result<Vec<[u32; 4]>, String> {
+    let groups = if scalar { inputs.len() } else { inputs.len().div_ceil(64) };
+    let mut data: Vec<u32> = inputs.iter().flatten().copied().collect();
+    data.resize(data.len().max(4 * if scalar { groups } else { 64 * groups }), 0);
+    let out = host.run(shader, &data, groups)?;
+    let lane = |t: usize| -> [u32; 4] { out[4 * t..4 * t + 4].try_into().expect("4 dwords") };
     Ok((0..inputs.len())
         .map(|i| {
             if scalar {
@@ -562,8 +665,13 @@ fn check(probes: &[Probe]) -> Vec<String> {
         .into_iter()
         .filter_map(|(label, warp)| Host::new(warp).ok().map(|h| (label, warp, h)))
         .collect();
+    if cfg!(target_os = "macos") && hosts.is_empty() {
+        eprintln!("SKIPPED, NOT CHECKED: tools/tests/semantics-metal.sh runs these on the Mac");
+        return Vec::new();
+    }
     assert!(!hosts.is_empty(), "no SM 6.6 device");
     let report = std::env::var("HAYT_SEMANTICS_REPORT").ok();
+    #[cfg(windows)]
     let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref());
     let mut failures = Vec::new();
     for p in probes {
@@ -576,6 +684,7 @@ fn check(probes: &[Probe]) -> Vec<String> {
                 continue;
             }
         };
+        #[cfg(windows)]
         if let Ok(val) = validator.as_mut()
             && let Err(e) = val.validate(&mut shader.dxil.clone())
         {
@@ -3001,6 +3110,7 @@ fn f16_results_round_as_the_mode_says() {
 
 /// The check `hayt-gpu` runs at device creation: the RX 6700 XT fuses
 /// the lowering's multiply-add, WARP does not.
+#[cfg(windows)]
 #[test]
 fn hosts_that_do_not_fuse_are_named() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

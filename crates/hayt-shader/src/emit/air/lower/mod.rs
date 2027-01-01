@@ -2247,7 +2247,18 @@ pub(super) fn lower_one_inst(
                                 };
                                 let a0 = ctx.val_of(*args.get(1)?)?;
                                 let fn_id = ctx.air.declare_fn(air_name, ctx.f32_ty, vec![ctx.f32_ty], 3);
-                                MappedVal::Val(ctx.air.emit(ab, ctx.f32_ty, AirOp::Call { func: fn_id, args: vec![a0] }))
+                                let r = ctx.air.emit(ab, ctx.f32_ty, AirOp::Call { func: fn_id, args: vec![a0] });
+                                if op != 22 {
+                                    MappedVal::Val(r)
+                                } else {
+                                    // Metal's fract of an infinity is 0; D3D's frc and the console's give NaN.
+                                    let abs_fn = ctx.air.declare_fn("air.fast_fabs.f32", ctx.f32_ty, vec![ctx.f32_ty], 3);
+                                    let size = ctx.air.emit(ab, ctx.f32_ty, AirOp::Call { func: abs_fn, args: vec![a0] });
+                                    let inf = ctx.air.c_f32(0x7f80_0000);
+                                    let is_inf = ctx.air.emit(ab, ctx.i1_ty, AirOp::Cmp { pred: 1, a: size, b: inf }); // FCMP_OEQ
+                                    let nan = ctx.air.c_f32(0x7fc0_0000);
+                                    MappedVal::Val(ctx.air.emit(ab, ctx.f32_ty, AirOp::Select { cond: is_inf, t: nan, f: r }))
+                                }
                             }
                             ("dx.op.unary.f16", op) => {
                                 let air_name = match op {
@@ -2271,7 +2282,18 @@ pub(super) fn lower_one_inst(
                                 };
                                 let a0 = ctx.val_of(*args.get(1)?)?;
                                 let fn_id = ctx.air.declare_fn(air_name, ctx.f16_ty, vec![ctx.f16_ty], 3);
-                                MappedVal::Val(ctx.air.emit(ab, ctx.f16_ty, AirOp::Call { func: fn_id, args: vec![a0] }))
+                                let r = ctx.air.emit(ab, ctx.f16_ty, AirOp::Call { func: fn_id, args: vec![a0] });
+                                if op != 22 {
+                                    MappedVal::Val(r)
+                                } else {
+                                    // Metal's fract of an infinity is 0; D3D's frc and the console's give NaN.
+                                    let abs_fn = ctx.air.declare_fn("air.fast_fabs.f16", ctx.f16_ty, vec![ctx.f16_ty], 3);
+                                    let size = ctx.air.emit(ab, ctx.f16_ty, AirOp::Call { func: abs_fn, args: vec![a0] });
+                                    let inf = ctx.air.c_f16(0x7c00);
+                                    let is_inf = ctx.air.emit(ab, ctx.i1_ty, AirOp::Cmp { pred: 1, a: size, b: inf }); // FCMP_OEQ
+                                    let nan = ctx.air.c_f16(0x7e00);
+                                    MappedVal::Val(ctx.air.emit(ab, ctx.f16_ty, AirOp::Select { cond: is_inf, t: nan, f: r }))
+                                }
                             }
                             ("dx.op.binary.f32", op) => {
                                 let air_name = match op {
