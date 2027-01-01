@@ -294,7 +294,8 @@ fn operands(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             let size = c.tex[1].size;
             let mut a = Vec::new();
             if o {
-                a.push(offset(&mut r));
+                // A gather's offsets have six bits each, -32 to 31.
+                a.push(if r.below(2) == 0 { offset(&mut r) } else { r.next() & 0x3f3f });
             }
             for k in 0..2 {
                 // A quarter of a texel from where the four texels change.

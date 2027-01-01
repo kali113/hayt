@@ -1220,6 +1220,57 @@ impl<'a> LowerCtx<'a> {
         Some(MappedVal::Val(val))
     }
 
+    /// A gather's texel offsets for Metal, and the coordinates to use with
+    /// them. Metal takes -8 to 7 (it keeps the low four bits of any other,
+    /// as on Apple 10), while the console and D3D give a gather's offsets six
+    /// bits, -32 to 31, and let the program compute them. What is past
+    /// Metal's range, a multiple of 16 texels, moves the coordinate instead.
+    fn gather_offsets(&mut self, ab: usize, kind: u8, tex: AirV, args: &[DxV], uv: [AirV; 2]) -> Option<(AirV, AirV, AirV)> {
+        let constant = |x: Option<&DxV>| match x {
+            None => Some(0),
+            Some(&x) if self.is_undef(x) => Some(0),
+            Some(&x) => self.const_u32(x).map(|n| n as i32),
+        };
+        if let (Some(x), Some(y)) = (constant(args.get(7)), constant(args.get(8)))
+            && (-8..=7).contains(&x)
+            && (-8..=7).contains(&y)
+        {
+            return Some((self.air.c_v2i32(x, y), uv[0], uv[1]));
+        }
+        let (ty, sizes) = match kind {
+            2 => (self.tex2d_p, ["air.get_width_texture_2d", "air.get_height_texture_2d"]),
+            7 => (self.tex2d_arr_p, ["air.get_width_texture_2d_array", "air.get_height_texture_2d_array"]),
+            _ => {
+                super::super::set_why(format!("tex_kind:{kind}"));
+                return None;
+            }
+        };
+        let mut off = self.air.c_undef(self.v2i32_ty);
+        let mut uv = uv;
+        for k in 0..2 {
+            let o = match args.get(7 + k) {
+                Some(&x) if !self.is_undef(x) => self.val_of(x)?,
+                _ => self.air.c_i32(0),
+            };
+            let (eight, fifteen) = (self.air.c_i32(8), self.air.c_i32(15));
+            let bin = |s: &mut Self, op, a, b| s.air.emit(ab, s.i32_ty, AirOp::Bin { op, a, b, fast_math: 0 });
+            let t = bin(self, BinOp::Add, o, eight);
+            let t = bin(self, BinOp::And, t, fifteen);
+            let near = bin(self, BinOp::Sub, t, eight);
+            let far = bin(self, BinOp::Sub, o, near);
+            let size_fn = self.air.declare_fn(sizes[k], self.i32_ty, vec![ty, self.i32_ty], 4);
+            let c0 = self.air.c_i32(0);
+            let size = self.air.emit(ab, self.i32_ty, AirOp::Call { func: size_fn, args: vec![tex, c0] });
+            let size = self.air.emit(ab, self.f32_ty, AirOp::Cast { op: CastOp::UiToFp, v: size });
+            let far = self.air.emit(ab, self.f32_ty, AirOp::Cast { op: CastOp::SiToFp, v: far });
+            let moved = self.air.emit(ab, self.f32_ty, AirOp::Bin { op: BinOp::SDiv, a: far, b: size, fast_math: 0 });
+            uv[k] = self.air.emit(ab, self.f32_ty, AirOp::Bin { op: BinOp::Add, a: uv[k], b: moved, fast_math: 0 });
+            let idx = self.air.c_i32(k as i32);
+            off = self.air.emit(ab, self.v2i32_ty, AirOp::InsertElement { vec: off, elt: near, idx });
+        }
+        Some((off, uv[0], uv[1]))
+    }
+
     /// Lowers `dx.op.textureGather.f32` (73) for 1D, 1D-array, 2D, and 2D-array textures.
     pub(super) fn lower_gather(&mut self, ab: usize, args: &[DxV]) -> Option<MappedVal> {
         let th = self.handle_of(*args.get(1)?)?;
@@ -1233,25 +1284,10 @@ impl<'a> LowerCtx<'a> {
         let tex = self.resolve_tex_ptr(th, tex_ty)?;
         let t_true = self.air.c_i1(true);
         let c0 = self.air.c_i32(0);
-        // A gather's offsets may be the program's own (`image_gather4_o` takes
-        // them from a register), as Metal's may be.
-        let constant = |x: Option<&DxV>| x.is_none_or(|&x| self.is_undef(x) || self.const_u32(x).is_some());
-        let off = if constant(args.get(7)) && constant(args.get(8)) {
-            let ox = self.opt_const_i32_offset(args.get(7))?;
-            let oy = self.opt_const_i32_offset(args.get(8))?;
-            self.air.c_v2i32(ox, oy)
-        } else {
-            let mut off = self.air.c_undef(self.v2i32_ty);
-            for (k, at) in [(0, 7), (1, 8)] {
-                let elt = self.val_of(*args.get(at)?)?;
-                let idx = self.air.c_i32(k);
-                off = self.air.emit(ab, self.v2i32_ty, AirOp::InsertElement { vec: off, elt, idx });
-            }
-            off
-        };
         let comp = self.val_of(*args.get(9)?)?;
         let u = self.val_of(*args.get(3)?)?;
         let v = self.val_of(*args.get(4)?)?;
+        let (off, u, v) = self.gather_offsets(ab, kind, tex, args, [u, v])?;
         let uv = self.mk_v2f32(ab, u, v);
         match kind {
             2 => {
