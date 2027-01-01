@@ -24,7 +24,8 @@
 //! **What is not moved**, looked at under the handles' lock at the moment of the exchange: a texture with a handle whose
 //! change is open (its reads are on their way), one that an open change found in the store, one not filled whole, one
 //! whose handle was released or shows another by now, and a volume. They stay where they are, and the next round looks
-//! again. All users of a name move at once, and the store with them.
+//! again. All users of a name move at once, and the store with them. A heap with a volume in it cannot be emptied: nothing
+//! is moved out of it, and it is left alone as one without room elsewhere is.
 //!
 //! No new heap is made for a move, so none can add to what is resident; where no other heap has room, the heap takes
 //! textures again and is left alone for [`LEFT_ALONE`].
@@ -126,6 +127,12 @@ fn swap(m: &mut Mips, s: &Standing, new: &Arc<Hosted>) -> bool {
     true
 }
 
+/// Of the textures `inside` the heap being emptied, those to move; none where the heap cannot be emptied.
+#[cfg(any(windows, test))]
+fn to_move(inside: Vec<Standing>) -> Option<Vec<Standing>> {
+    inside.iter().all(|s| s.hosted.can_move()).then_some(inside)
+}
+
 /// Heaps emptied, heaps left alone, textures moved, their bytes, textures someone changed meanwhile: since the start.
 static DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -191,6 +198,7 @@ fn empty(m: &crate::metal::Metal) -> bool {
         let inside: std::collections::HashSet<_> = inside.into_iter().collect();
         // The others are let go of at once: held here, one replaced meanwhile would stay on the card.
         all.retain(|s| s.hosted.made().is_some_and(|t| inside.contains(&t)));
+        let Some(all) = to_move(all) else { return false };
         let mut step = (0, 0);
         for s in all {
             let Some(new) = s.hosted.moved() else { return false };
@@ -408,13 +416,25 @@ mod tests {
         take();
     }
 
-    #[test]
-    fn volumes_stay() {
-        // 64 by 64 by 64, one level, BGRA8.
+    /// A 64 by 64 by 64 volume, one level, BGRA8.
+    fn volume() -> Arc<Hosted> {
         let mut d = desc();
         (d[0], d[4], d[6], d[7], d[8]) = (4, 64, 64, 64 | 1 << 16, 28);
         let shape = mipcard::handle_shape(&mipcard::desc_key(&d), 0).expect("the layout library knows it");
-        assert!(!Hosted::for_handle(&shape).unwrap().can_move());
+        Hosted::for_handle(&shape).unwrap()
+    }
+
+    #[test]
+    fn volumes_stay() {
+        assert!(!volume().can_move());
         assert!(another().can_move());
+    }
+
+    /// A heap with a volume in it cannot be given back: nothing else is moved out of it for that.
+    #[test]
+    fn nothing_moves_out_of_a_heap_that_cannot_be_emptied() {
+        let stands = |hosted| Standing { hosted, name: None, handles: Vec::new() };
+        assert!(to_move(vec![stands(another()), stands(volume()), stands(another())]).is_none());
+        assert_eq!(to_move(vec![stands(another()), stands(another())]).map(|m| m.len()), Some(2));
     }
 }
