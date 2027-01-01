@@ -99,12 +99,16 @@ enum Perm {
     Swizzle { and: u32, or: u32, xor: u32 },
     /// `ds_bpermute_b32` by `v<at>`.
     Bpermute { at: u32 },
-    /// DPP16 `v_mov_b32`.
+    /// DPP16 `v_mov_b32` (`ctrl` with [`DPP_FI`] or not).
     Dpp { ctrl: u32, row: u32, bank: u32, zero: bool },
     Dpp8 { sel: u32 },
-    /// `v_permlane16_b32` or (across) `v_permlanex16_b32`.
-    Lanes16 { across: bool, lo: u32, hi: u32 },
+    /// `v_permlanex16_b32`; `fi`: lanes outside EXEC give theirs too.
+    /// (`v_permlane16_b32`, its own row, is not translated.)
+    Lanes16 { fi: bool, lo: u32, hi: u32 },
 }
+
+/// With a DPP16 control: lanes outside EXEC give theirs too (`FI`).
+const DPP_FI: u32 = 1 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct At {
@@ -312,8 +316,7 @@ impl Gen {
                 Perm::Dpp { ctrl, row: mask(r), bank: mask(r), zero: r.one_in(2) }
             }
             3 => Perm::Dpp8 { sel: r.n(1 << 24) },
-            // (`v_permlane16_b32`, its own row, is not translated.)
-            _ => Perm::Lanes16 { across: true, lo: r.next() as u32, hi: r.next() as u32 },
+            _ => Perm::Lanes16 { fi: false, lo: r.next() as u32, hi: r.next() as u32 },
         }
     }
 
@@ -604,9 +607,32 @@ fn found(n: u64) -> Option<Case> {
                 reset(21, 54), reset(24, 4), reset(26, 12), reset(27, 41), reset(34, 50), reset(35, 8),
             ]
         }
+        // A read of another lane (3 to 7: a permute, 8 and 9: one that takes
+        // it whatever EXEC is, 9 by DPP) round a loop with a loop inside that
+        // lanes leave one by one (6 and 7: none): a read that asked no ballot
+        // whether the lane is there got 0 for the lanes still in the inner
+        // loop, and in code only some lanes run (4 to 7) for those outside it.
+        3..=9 => {
+            let p = match n {
+                9 => Perm::Dpp { ctrl: 0x140 | DPP_FI, row: 15, bank: 15, zero: false },
+                _ => Perm::Lanes16 { fi: n == 8, lo: 0xf1d2_c7a3, hi: 0x0e70_2eb5 },
+            };
+            let mut round = vec![op(Op::Perm { d: 14, a: 10, p })];
+            if !matches!(n, 6 | 7) {
+                round.push(Stmt::Leave { a: 11, body: vec![] });
+            }
+            let mut body = vec![op(Op::Select { d: 11, a: 13, b: 12, m: 34 })];
+            body.push(match n {
+                4 | 6 => Stmt::Leave { a: 11, body: round },
+                5 | 7 => Stmt::If { c: Err(28), then: vec![Stmt::Loop { n: 3, body: round }], other: vec![], skip: true },
+                _ => Stmt::Loop { n: 3, body: round },
+            });
+            body
+        }
         _ => return None,
     };
     let seeds = [0x1234_5678, 0x9abc_def1, 0x0fed_cba9, 0x7654_3210, 0x1357_9bdf, 0x2468_ace0, 5, 9];
+    let seeds = if n < 3 { seeds } else { [0xc502_8519, 0x451c_fe73, 0x66db_1dc1, 0xddfd_8d06, 1, 0xb8b4_c689, 0xdc6a_6631, 0] };
     Some(Case { body, group: 64, seeds })
 }
 
@@ -725,10 +751,10 @@ impl Enc {
                 }
                 Perm::Dpp { ctrl, row, bank, zero } => self.dpp(0x7E00_02FA | d << 17, a, ctrl, zero, bank, row),
                 Perm::Dpp8 { sel } => self.0.extend([0x7E00_02E9 | d << 17, a | sel << 8]),
-                Perm::Lanes16 { across, lo, hi } => {
+                Perm::Lanes16 { fi, lo, hi } => {
                     self.s_mov_k(66, lo);
                     self.s_mov_k(67, hi);
-                    self.vop3(if across { 0xD778_0000 } else { 0xD777_0000 }, d, v(a), 66, 67);
+                    self.vop3(0xD778_0000 | u32::from(fi) << 11, d, v(a), 66, 67);
                 }
             },
             Op::Reduce { f, d, a } => {
@@ -1123,17 +1149,19 @@ impl Model<'_> {
                             if row >> (l / 16) & 1 == 0 || bank >> (l % 16 / 4) & 1 == 0 {
                                 None
                             } else {
-                                match dpp_source(ctrl, l) {
+                                match dpp_source(ctrl & !DPP_FI, l) {
                                     Some(s) => Some(src[s]),
                                     None => zero.then_some(0),
                                 }
                             }
                         }
                         Perm::Dpp8 { sel } => Some(src[(l & !7) | (sel >> (3 * (l & 7)) & 7) as usize]),
-                        Perm::Lanes16 { across, lo, hi } => {
+                        Perm::Lanes16 { fi, lo, hi } => {
                             let sel = u64::from(lo) | u64::from(hi) << 32;
-                            let row = if across { (l & !15) ^ 16 } else { l & !15 };
-                            Some(src[row | (sel >> (4 * (l & 15)) & 15) as usize])
+                            let row = (l & !15) ^ 16;
+                            let from = row | (sel >> (4 * (l & 15)) & 15) as usize;
+                            // (A lane switched off gives nothing: the destination stays.)
+                            (fi || exec >> from & 1 == 1).then_some(src[from])
                         }
                     };
                     if let Some(value) = value {
@@ -1327,9 +1355,12 @@ pub(super) fn native(words: &[u32], threads: u32) -> NativeProgram {
     }
 }
 
-/// The product's translation for this Mac (`plain`), or with the switches
-/// for the halves' hand-overs and orders on too.
-fn options(switched: bool) -> super::Options {
+/// How a case is translated for this Mac: without the halves' switches; with
+/// those for their hand-overs and orders; and with EXEC balloted where it is
+/// written too, as the product runs.
+const WAYS: [&str; 3] = ["plain", "switched", "balloted"];
+
+fn options(way: &str) -> super::Options {
     let mut o = super::Options {
         air_direct: true,
         host_wave32: true,
@@ -1341,7 +1372,7 @@ fn options(switched: bool) -> super::Options {
         join_reads: 2,
         ..Default::default()
     };
-    if switched {
+    if way != "plain" {
         o.halves_exchange = true;
         o.halves_walk = true;
         o.halves_across = true;
@@ -1354,12 +1385,13 @@ fn options(switched: bool) -> super::Options {
         o.lds_waits = true;
         o.meet_together = true;
         o.halves_order = true;
+        o.halves_exec_ballot = way == "balloted";
     }
     o
 }
 
 /// The metallib of `words`, or why there is none.
-pub(super) fn translated(words: &[u32], threads: u32, switched: bool) -> Result<Vec<u8>, String> {
+pub(super) fn translated(words: &[u32], threads: u32, way: &str) -> Result<Vec<u8>, String> {
     let native = native(words, threads);
     let e = |e: crate::ShaderError| e.to_string();
     let p = ir::build(&native.code, true, native.vgprs).map_err(e)?;
@@ -1368,7 +1400,7 @@ pub(super) fn translated(words: &[u32], threads: u32, switched: bool) -> Result<
     let io = io::raise(&p, &native).map_err(e)?;
     let empty = super::container::build(&[]);
     let c = crate::dxbc::Container::parse(&empty).map_err(|x| x.to_string())?;
-    let made = super::emit_with(&c, &native, &p, &st, &io, &res, options(switched)).map_err(e)?;
+    let made = super::emit_with(&c, &native, &p, &st, &io, &res, options(way)).map_err(e)?;
     let hair = super::air::extract_hair_part(&made.dxil).ok_or("no AIR part")?;
     let at = hair.windows(4).position(|w| w == b"MTLB").ok_or("no metallib")?;
     Ok(hair[at..].to_vec())
@@ -1433,8 +1465,8 @@ fn writes_halves_fuzz_cases() {
             continue;
         }
         let mut want = false;
-        for (switched, name) in [(false, "plain"), (true, "switched")] {
-            let made = std::panic::catch_unwind(|| translated(&words, case.group, switched));
+        for name in WAYS {
+            let made = std::panic::catch_unwind(|| translated(&words, case.group, name));
             match made {
                 Ok(Ok(lib)) => {
                     std::fs::write(dir.join(format!("{seed}-{name}.metallib")), lib).unwrap();
@@ -1465,14 +1497,24 @@ fn writes_halves_fuzz_cases() {
     std::fs::write(dir.join("list"), list).unwrap();
 }
 
+/// A read of another lane is not refused for the loops or branches round it.
+#[test]
+fn a_lane_read_round_loops_lanes_leave_translates() {
+    for n in 3..=9 {
+        for way in WAYS {
+            translated(&words(&case(FOUND + n), &[]), 64, way).unwrap_or_else(|why| panic!("{n} {way}: {why}"));
+        }
+    }
+}
+
 /// A value a refused read across the halves would leave is not 0 in the lanes
 /// that keep it past a later write: the program is refused.
 #[test]
 fn a_refused_read_across_the_halves_is_not_kept_as_zero() {
-    for (n, switched) in [(1, false), (2, false), (2, true)] {
+    for (n, way) in [(1, "plain"), (2, "plain"), (2, "switched")] {
         let case = case(FOUND + n);
-        let why = translated(&words(&case, &[]), case.group, switched).expect_err("refused");
-        assert!(why.contains("32-lane"), "{n} {switched}: {why}");
+        let why = translated(&words(&case, &[]), case.group, way).expect_err("refused");
+        assert!(why.contains("32-lane"), "{n} {way}: {why}");
     }
 }
 
@@ -1486,7 +1528,7 @@ fn the_fuzzer_makes_programs_that_decode_and_translate() {
         let decoded = crate::gfx10::decode(&code).expect("decodes");
         assert!(decoded.iter().all(|i| i.name().is_some()), "seed {seed}");
         assert_eq!(console(&case, 1, &[]).0.len(), (dwords(case.group)) as usize);
-        made += u32::from(translated(&words, case.group, false).is_ok());
+        made += u32::from(translated(&words, case.group, "plain").is_ok());
     }
     assert!(made > 10, "{made} of 40 translated");
 }

@@ -3438,6 +3438,32 @@ impl<'a> Lower<'a> {
         Some(self.lane_bit_of(c, ballot_lane, lo, hi))
     }
 
+    /// Host lane `src` for a read that takes it whatever EXEC is (`FI`), by
+    /// lane `own`. Round a loop, the read hangs on a ballot, as one that
+    /// asks EXEC does ([`Self::src_lane_active`]): without one Apple's
+    /// compiler lets the lanes first out of an inner loop run on round the
+    /// outer one alone, and the read finds its source missing and gives 0.
+    fn fetched_lane(&mut self, src: V, own: V) -> V {
+        if self.s.pixel || !self.console_lanes || self.counters.is_empty() {
+            return src;
+        }
+        let c = self.cur;
+        let (i32t, on) = (self.s.t.i32, self.s.m.bool(true));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+        self.s.flags |= flags::WAVE_OPS;
+        let zero = self.s.m.i32(0);
+        let mut word = self.s.m.extract(c, ballot, 0);
+        for i in 1..4 {
+            let w = self.s.m.extract(c, ballot, i);
+            word = self.s.m.bin(c, Bin::Or, word, w);
+        }
+        let met = self.s.m.cmp(c, pred::NE, word, zero);
+        self.s.m.select(c, met, src, own)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {

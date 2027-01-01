@@ -159,6 +159,7 @@ impl<'a> Lower<'a> {
         let mut r = if use_quad {
             self.quad_pick(x, src, pattern)
         } else {
+            let src = if fi { self.fetched_lane(src, lane) } else { src };
             let safe_src = match valid {
                 Some(ok) => self.s.m.select(c, ok, src, lane),
                 None => src,
@@ -1188,7 +1189,7 @@ impl<'a> Lower<'a> {
 
                 // With FI clear, guest EXEC controls whether the source
                 // contributes. BOUND_CTRL selects zero or keeps the old dst.
-                if !self.x.mac.exec_half_ballot {
+                if self.s.pixel && !self.x.mac.exec_half_ballot {
                     let value = self.read_lane(value, source);
                     if let Some(active) = guard.filter(|_| v.opsel & 1 == 0) {
                         let src_active = self.s.m.cast(c, Cast::ZExt, active, self.s.t.i32);
@@ -1204,9 +1205,8 @@ impl<'a> Lower<'a> {
                     }
                     return int(self, value);
                 }
-                // `Mac::exec_half_ballot`: the source lane's EXEC bit from a
-                // ballot taken where EXEC is written, and an inactive source
-                // lane is not read.
+                // The source lane's EXEC bit from a ballot, as DPP asks for it,
+                // and an inactive source lane is not read.
                 let src_active = if v.opsel & 1 == 0 {
                     self.src_lane_active(inst, source, guard, false, None)
                 } else {
@@ -1214,7 +1214,7 @@ impl<'a> Lower<'a> {
                 };
                 let safe_source = match src_active {
                     Some(ok) => self.s.m.select(c, ok, source, lane),
-                    None => source,
+                    None => self.fetched_lane(source, lane),
                 };
                 let value = self.read_lane(value, safe_source);
                 if let Some(src_active) = src_active {

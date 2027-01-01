@@ -2835,3 +2835,34 @@ fn packed_norms_translate() {
         lower_valu(&[0xD400_0000 | op << 16, 0x0002_0501]).unwrap_or_else(|e| panic!("{op:#x}: {e}"));
     }
 }
+
+/// `v_permlanex16_b32` asks a ballot whether its source lane is there, in code
+/// only some lanes run as well; with `FI` (the lane whatever EXEC is) round a
+/// loop, where the lanes first out of an inner one may run on alone.
+#[test]
+fn a_permute_asks_a_ballot_for_its_source_lane() {
+    let ballots = |fi: u32, rounds: bool| {
+        let mut words = vec![
+            0xBE82_047E, // s_mov_b64 s[2:3], exec
+            0xBE86_0382, // s_mov_b32 s6, 2
+            0xD765_0001,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            // The loop's head.
+            0x7DA2_0285, // v_cmpx_lt_u32 5, v1
+            0xBF88_0002, // s_cbranch_execz +2
+            0xD778_0002 | fi << 11,
+            0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+            0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+            0x8086_C106, // s_add_u32 s6, s6, -1
+            0xBF07_8006, // s_cmp_lg_u32 s6, 0
+        ];
+        words.extend(rounds.then_some(0xBF85_FFF8)); // s_cbranch_scc1, to the head
+        words.extend([0xD834_0000, 0x0000_0201, S_ENDPGM]); // ds_write_b32 v1, v2
+        lowered(&words, 64, true).wave_ballot_blocks.len()
+    };
+    assert_ne!(ballots(0, false), 0);
+    assert_ne!(ballots(0, true), 0);
+    assert_ne!(ballots(1, true), 0);
+    assert_eq!(ballots(1, false), 0);
+}
