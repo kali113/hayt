@@ -407,3 +407,82 @@ pub(crate) fn analyze_with(
         }
     }
 }
+
+/// A console wave's lone wait for its stores (`s_waitcnt_vscnt`, which
+/// `ir` drops before a barrier or the end) is where the halves must meet:
+/// the console compiler takes a one-wave group's `s_barrier` out and leaves
+/// the wait, and the memory fence it lowers to does not make one host wave
+/// wait for the other. The waits that get a group barrier, as (block,
+/// instruction to sync before): those every lane of the group runs together
+/// ([`super::in_step`]), with a store on a way to them since the last
+/// barrier (`syncs`: those already placed) and an access on a way from them
+/// before the next.
+pub(super) fn store_waits(
+    p: &Program,
+    st: &Structured,
+    native: &NativeProgram,
+    res: &Resources,
+    syncs: &Set<(usize, usize)>,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Set<(usize, usize)> {
+    let mut found = Set::default();
+    let wait = |i: &Inst| i.name() == "s_waitcnt_vscnt";
+    if !p.blocks.iter().any(|b| b.insts.iter().any(wait))
+        || p.blocks.iter().any(|b| matches!(b.exit, Exit::Indirect))
+    {
+        return found;
+    }
+    let ops = accesses(p, native, res, syncs);
+    let n = p.blocks.len();
+    // Whether an access is reached from a block's start before any barrier.
+    let mut ahead = vec![false; n];
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let now = match ops[b].first() {
+                Some(&(_, op)) => op != Op::Sync,
+                None => p.blocks[b].exit.successors().into_iter().any(|t| ahead[t]),
+            };
+            changed |= std::mem::replace(&mut ahead[b], now) != now;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let followed = |b: usize, i: usize| match ops[b].iter().find(|o| o.0 >= i) {
+        Some(&(_, op)) => op != Op::Sync,
+        None => p.blocks[b].exit.successors().into_iter().any(|t| ahead[t]),
+    };
+    let step = in_step_with(p, st, lockstep);
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut out = vec![Since::default(); n];
+    loop {
+        let mut changed = false;
+        found.clear();
+        for &b in &order {
+            let mut since = p.blocks[b]
+                .preds
+                .iter()
+                .fold(Since::default(), |a, &q| a.or(out[q]));
+            let mut next = ops[b].iter().peekable();
+            for i in 0..=p.blocks[b].insts.len() {
+                while let Some(&(_, op)) = next.next_if(|o| o.0 == i) {
+                    since = since.after(op);
+                }
+                if step[b]
+                    && p.blocks[b].insts.get(i).is_some_and(wait)
+                    && (since.written || since.atomic)
+                    && followed(b, i)
+                {
+                    found.insert((b, i));
+                    since = Since::default();
+                }
+            }
+            let since = out[b].or(since);
+            changed |= std::mem::replace(&mut out[b], since) != since;
+        }
+        if !changed {
+            return found;
+        }
+    }
+}

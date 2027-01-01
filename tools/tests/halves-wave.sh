@@ -1,0 +1,80 @@
+#!/bin/sh
+# A console wave of 64 run as two 32-lane host waves keeps the console's order
+# (hayt-shader emit::halves_wave_tests): each program 16 times over 512 groups on
+# the GPU against what the console gives. Skips without an Apple GPU.
+set -eu
+cd "$(dirname "$0")/../.."
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+HAYT_AIR_DUMP_DIR="$tmp" cargo test -p hayt-shader --locked --lib emit::halves_wave_tests::writes_halves_wave_metallibs -- --ignored --exact --nocapture >"$tmp/dump.log" 2>&1 || { cat "$tmp/dump.log"; exit 1; }
+[ -z "${VERBOSE:-}" ] || cat "$tmp/dump.log"
+
+cat > "$tmp/check.swift" <<'SWIFT'
+import Foundation
+import Metal
+
+guard let device = MTLCreateSystemDefaultDevice(), device.supportsFamily(.apple7),
+      !device.name.contains("Paravirtual") else {
+    print("halves-wave: no Apple Silicon Metal device; skipping")
+    exit(0)
+}
+let dir = CommandLine.arguments[1]
+let groups = 512, runs = 16
+let queue = device.makeCommandQueue()!
+
+// What the console leaves in dword `n` of group `g`'s 128.
+func console(_ name: String, _ g: UInt32, _ n: UInt32) -> UInt32 {
+    let x = { (t: UInt32) in 1000 * g + t }
+    return n < 64 ? x(n) : x(n - 64) + x((n - 64) ^ 32)
+}
+
+var failed = false
+for name in ["wait-none", "wait", "wait-barrier"] {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib")) else {
+        print("halves-wave: \(name): not translated")
+        failed = true
+        continue
+    }
+    let library = try! device.makeLibrary(data: data.withUnsafeBytes { DispatchData(bytes: $0) })
+    let pipeline = try! device.makeComputePipelineState(function: library.makeFunction(name: "main")!)
+    var wrong: [Int] = []
+    for _ in 0..<runs {
+        let out = device.makeBuffer(length: groups * 128 * 4, options: .storageModeShared)!
+        memset(out.contents(), 0xA5, out.length)
+        // The descriptor heap's entry 0 (address, size), which zeroed user data names.
+        let heap = device.makeBuffer(length: 64, options: .storageModeShared)!
+        memset(heap.contents(), 0, 64)
+        heap.contents().storeBytes(of: out.gpuAddress, toByteOffset: 0, as: UInt64.self)
+        heap.contents().storeBytes(of: UInt64(out.length), toByteOffset: 8, as: UInt64.self)
+        let top = device.makeBuffer(length: 64, options: .storageModeShared)!
+        memset(top.contents(), 0, 64)
+        let cb = queue.makeCommandBuffer()!
+        let enc = cb.makeComputeCommandEncoder()!
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(heap, offset: 0, index: 0)
+        enc.setBuffer(heap, offset: 0, index: 1)
+        enc.setBuffer(top, offset: 0, index: 2)
+        enc.useResource(out, usage: [.read, .write])
+        enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        precondition(cb.status == .completed, "\(name): \(String(describing: cb.error))")
+        let got = out.contents().bindMemory(to: UInt32.self, capacity: groups * 128)
+        var count = 0
+        for g in 0..<groups {
+            for n in 0..<128 where got[g * 128 + n] != console(name, UInt32(g), UInt32(n)) { count += 1 }
+        }
+        wrong.append(count)
+    }
+    print("halves-wave: \(name): wrong dwords a run, of \(groups * 128): \(wrong)")
+    // The program without its wait or barrier races by itself; how often is the GPU's affair.
+    if name != "wait-none" && wrong.contains(where: { $0 != 0 }) { failed = true }
+}
+exit(failed ? 1 : 0)
+SWIFT
+swiftc -O -o "$tmp/check" "$tmp/check.swift"
+"$tmp/check" "$tmp"

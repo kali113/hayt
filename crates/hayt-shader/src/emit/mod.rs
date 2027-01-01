@@ -308,6 +308,8 @@ mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
 #[cfg(test)]
+mod halves_wave_tests;
+#[cfg(test)]
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;

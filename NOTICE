@@ -351,6 +351,10 @@ Adapted code
   that project's additional term (GPL version 3, section 7 b):
     Contains parts of HybridMac by bobaknabe,
     https://github.com/TheHandsomeShr3k/HybridMac
+- crates/hayt-shader/src/emit/lower/uav_order.rs (`store_waits`: the halves of
+  a console wave meet at its lone waits for stores), the rule adapted from
+  Mandy by OreoFR and the Mandy authors (https://git.getmandy.ch/Mandy/Mandy,
+  commit 7260e99, GPL-3.0-or-later), written for Hayt.
 
 WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------

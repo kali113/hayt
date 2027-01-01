@@ -1,0 +1,228 @@
+//! What a console wave run as two 32-lane host waves must keep of the console's
+//! order, in programs of a thread group of 64. The programs are written here by
+//! hand; `tools/tests/halves-wave.sh` runs them on the GPU.
+
+use super::lower::{self, Mac};
+use crate::native::{
+    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+};
+use crate::{io, ir, resource, structure};
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+const S_NOP: u32 = 0xBF80_0000;
+const S_BARRIER: u32 = 0xBF8A_0000;
+/// `s_waitcnt_vscnt null, 0`: the wave's stores have landed.
+const STORES_DONE: u32 = 0xBBFD_0000;
+
+const fn sop1(op: u32, d: u32, a: u32) -> u32 {
+    0xBE80_0000 | d << 16 | op << 8 | a
+}
+const fn sop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
+    0x8000_0000 | op << 23 | d << 16 | b << 8 | a
+}
+/// `b` is a VGPR's number, `a` any source code (a VGPR is 256 on).
+const fn vop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
+    op << 25 | d << 17 | b << 9 | a
+}
+const fn v_mov(d: u32, a: u32) -> u32 {
+    0x7E00_0200 | d << 17 | a
+}
+/// `v_cmp_<op>_u32 vcc, a, v<b>`.
+const fn cmp(op: u32, a: u32, b: u32) -> u32 {
+    0x7C00_0000 | op << 17 | b << 9 | a
+}
+/// An inline constant.
+const fn k(n: u32) -> u32 {
+    128 + n
+}
+
+/// `buffer_load_dword` or `buffer_store_dword v<data>, v<at>, s[0:3], 0 offen`.
+const fn buffer_dword(store: bool, data: u32, at: u32) -> [u32; 2] {
+    let op = if store { 0x1C } else { 0x0C };
+    [0xE000_1000 | op << 18, 0x8000_0000 | data << 8 | at]
+}
+
+/// `s[0:3]`: a raw view at the root address in user data. `s7`: the group.
+/// `v4`: 1000 times the group plus the thread. `v1`: 4 times the thread.
+/// `s13`: the byte at which the group's 128 dwords begin.
+fn start() -> Vec<u32> {
+    vec![
+        sop1(0x03, 7, 2),   // s_mov_b32 s7, s2
+        sop1(0x03, 2, 193), // s_mov_b32 s2, -1
+        sop1(0x03, 3, 255), // s_mov_b32 s3, the format of a raw view
+        0x2101_6FAC,
+        sop2(0x26, 12, 7, 255), // s_mul_i32 s12, s7, 1000
+        1000,
+        vop2(0x25, 4, 12, 0),    // v_add_nc_u32 v4, s12, v0
+        sop2(0x1e, 13, 7, k(9)), // s_lshl_b32 s13, s7, 9
+        vop2(0x1a, 1, k(2), 0),  // v_lshlrev_b32 v1, 2, v0
+    ]
+}
+
+/// Holds back the threads from 32 on (`upper`) or below 32 for a while, so
+/// that one half of the wave is well ahead of the other. The turns add up in
+/// `v10`, and into `v4` where they end on one given number, which they do not:
+/// no compiler takes them out.
+fn delay(upper: bool) -> Vec<u32> {
+    vec![
+        v_mov(10, 256), // v_mov_b32 v10, v0
+        cmp(
+            if upper { 0xc3 } else { 0xc4 },
+            k(31) + u32::from(!upper),
+            0,
+        ), // 31 < v0, or 32 > v0
+        sop1(0x24, 16, 106), // s_and_saveexec_b64 s[16:17], vcc
+        0xBF88_0007,    // s_cbranch_execz over
+        sop1(0x03, 18, k(0)), // s_mov_b32 s18, 0
+        vop2(0x0b, 10, 256 + 10, 10), // v_mul_u32_u24 v10, v10, v10
+        vop2(0x25, 10, k(13), 10), // v_add_nc_u32 v10, 13, v10
+        sop2(0x00, 18, 18, k(1)), // s_add_u32 s18, s18, 1
+        0xBF0A_0000 | 255 << 8 | 18, // s_cmp_lt_u32 s18, the turns
+        4000,
+        0xBF85_FFFA, // s_cbranch_scc1 back
+        // over:
+        sop1(0x04, 126, 16), // s_mov_b64 exec, s[16:17]
+        cmp(0xc2, 255, 10),  // v_cmp_eq_u32 vcc, ?, v10
+        0x1234_5677,
+        0xD501_000A, // v_cndmask_b32 v10, 0, 1, vcc
+        k(0) | k(1) << 9 | 106 << 18,
+        vop2(0x25, 4, 256 + 10, 4), // v_add_nc_u32 v4, v10, v4
+    ]
+}
+
+/// Each thread stores `v4`, has `between`, reads what the thread 32 on stored
+/// (the other half of the wave) and stores the two added up, 64 dwords on.
+pub(super) fn half_reads_half(between: u32) -> Vec<u32> {
+    let mut w = start();
+    w.extend(delay(true));
+    w.push(vop2(0x25, 7, 13, 1)); // v_add_nc_u32 v7, s13, v1
+    w.extend(buffer_dword(true, 4, 7));
+    w.push(between);
+    w.extend([vop2(0x1d, 2, 255, 7), 128]); // v_xor_b32 v2, 128, v7
+    w.extend(buffer_dword(false, 5, 2));
+    w.push(vop2(0x25, 6, 256 + 5, 4)); // v_add_nc_u32 v6, v5, v4
+    w.extend([vop2(0x25, 7, 255, 7), 256]); // v_add_nc_u32 v7, 256, v7
+    w.extend(buffer_dword(true, 6, 7));
+    w.push(S_ENDPGM);
+    w
+}
+
+pub(super) fn native(words: &[u32]) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            // Two user SGPRs, then the group's x.
+            rsrc2: 2 << 1 | 1 << 7,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// `words` lowered to AIR for a host of 32-lane waves.
+pub(super) fn lowered(words: &[u32], mac: Mac) -> Result<lower::Lowered, crate::ShaderError> {
+    let native = native(words);
+    let p = ir::build(&native.code, true, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        view_marks: false,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        narrow_waves: true,
+        halves_local: Default::default(),
+        mac: Mac {
+            air_direct: true,
+            ..mac
+        },
+        host_wave32: true,
+    })
+}
+
+fn metallib(container: &[u8]) -> Vec<u8> {
+    let hair = super::air::extract_hair_part(container).expect("lowered to AIR");
+    let at = hair
+        .windows(4)
+        .position(|w| w == b"MTLB")
+        .expect("a metallib");
+    hair[at..].to_vec()
+}
+
+#[test]
+#[ignore = "writes the metallibs tools/tests/halves-wave.sh runs"]
+fn writes_halves_wave_metallibs() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("HAYT_AIR_DUMP_DIR").expect("HAYT_AIR_DUMP_DIR unset"),
+    );
+    let programs = [
+        ("wait-none", half_reads_half(S_NOP), Mac::default()),
+        ("wait", half_reads_half(STORES_DONE), Mac::default()),
+        ("wait-barrier", half_reads_half(S_BARRIER), Mac::default()),
+    ];
+    for (name, words, mac) in programs {
+        match lowered(&words, mac) {
+            Ok(l) => {
+                eprintln!(
+                    "{name}: wave {:?}, root UAVs {:?}, user data {}, split barriers {}",
+                    l.wave_size,
+                    l.root_uavs,
+                    l.user_data.len(),
+                    l.split_barriers
+                );
+                std::fs::write(dir.join(format!("{name}.metallib")), metallib(&l.dxil)).unwrap();
+            }
+            Err(e) => eprintln!("{name}: refused: {e}"),
+        }
+    }
+}
+
+/// The halves of a console wave meet at a wait for stores that stands alone, as
+/// at the barrier it stood beside; not where nothing was stored before it.
+#[test]
+fn a_lone_wait_for_stores_is_where_the_halves_meet() {
+    let barriers = |words: &[u32]| {
+        lowered(words, Mac::default())
+            .expect("lowered")
+            .split_barriers
+    };
+    assert_eq!(barriers(&half_reads_half(S_NOP)), 0);
+    assert_eq!(barriers(&half_reads_half(STORES_DONE)), 1);
+    let mut unstored = start();
+    unstored.extend([STORES_DONE]);
+    unstored.extend(buffer_dword(false, 5, 1));
+    unstored.extend(buffer_dword(true, 5, 1));
+    unstored.push(S_ENDPGM);
+    assert_eq!(barriers(&unstored), 0);
+}

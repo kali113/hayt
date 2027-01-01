@@ -1163,6 +1163,13 @@ impl<'a> Lower<'a> {
                 split_barriers.extend(barriers::before_lone_writes(p, x.st));
                 split_fenced = true;
             }
+            // Mac: and at a console wave's lone waits for its stores, which
+            // its lowering (a fence) does not make the other half keep.
+            if uav_order::applies(x) {
+                let waits = uav_order::store_waits(p, x.st, x.native, x.res, &split_barriers, lockstep);
+                split_fenced |= !waits.is_empty();
+                split_barriers.extend(waits);
+            }
         }
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
