@@ -689,6 +689,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   gone is left out, adapted from larp-more-better v0.6.3 by UnknownSafe
   (commit af6892c, GPL-3.0-or-later) by way of Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/model_check.rs: the check of the handle
+  that means no model, adapted from Kelvaroq-Resurrectum 0.4.0 and Suspect
+  Classic (GPL-3.0-or-later) by way of Tequila
+  (https://github.com/recompdev/tequila), changed for Hayt.
 
 No game files
 -------------
