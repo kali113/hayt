@@ -1,5 +1,8 @@
 // The window's drawables fetched ahead (bridge/metal/drawable-ahead-show.h): its own code with a made-up layer, GPU and
 // display. No window, no Metal device and no title files, so a virtual Mac runs it too.
+// Call-to-screen times before and ahead are compared, so both must see the same made-up world: its waits end on time
+// (macOS wakes a plain sleep about a fifth late, and by more or less from run to run) and its refreshes sit the same
+// way to the title's start. A few ms more or less is else enough to move a case to the other side of the refresh rate.
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -59,6 +62,14 @@ static _Atomic int pictures_made;
 - (id)newResidencySetWithDescriptor:(id)d error:(NSError **)e { (void)d; (void)e; return [TestSet new]; }
 @end
 
+// A sleep that ends on time: sleeps half of what is left over and over, so a late wake stays short of the end.
+static void nap(double s)
+{
+    const double until = CACurrentMediaTime() + s;
+    for (double left = s; left > 0; left = until - CACurrentMediaTime())
+        if (left > 100e-6) usleep((useconds_t)(left * 0.5e6));
+}
+
 // The display: every refresh the oldest presented drawable comes on, and the one before goes back to the layer.
 enum { POOL = 3, MOST = 4000 };
 static pthread_mutex_t glass = PTHREAD_MUTEX_INITIALIZER;
@@ -68,6 +79,7 @@ static int wait_in, wait_out;
 static u64 last_shown, shown_count;
 static double asked_at[MOST], shown_at[MOST];
 static double refresh_s = 1.0 / 60;
+static double grid_s; // the refreshes are whole ones after this
 static _Atomic BOOL display_on, no_drawables;
 static _Atomic int fetch_calls, on_title;
 static pthread_t title_thread;
@@ -118,7 +130,7 @@ static pthread_t title_thread;
 @end
 static void *display(void *arg)
 {
-    double next = CACurrentMediaTime();
+    double next = grid_s;
     BOOL something = NO;
     while (atomic_load(&display_on)) {
         next += refresh_s;
@@ -161,7 +173,7 @@ static BOOL test_copy(HaytFGPresent *job, id<CAMetalDrawable> to, void (^done)(v
     d->nr = job->ahead;
     dispatch_group_enter(job->users);
     dispatch_async(copier, ^{
-        usleep(400);
+        nap(400e-6);
         [d present];
         done();
         dispatch_group_leave(job->users);
@@ -206,7 +218,7 @@ static void one_present(TestLayer *layer, u64 frame, BOOL ahead, unsigned drawin
             job->handed = YES;
         }
         dispatch_async(gpu, ^{
-            usleep(drawing_us);
+            nap(drawing_us * 1e-6);
             if (job) fg_present_composed(job, FG_PRESENT_REAL, YES);
             else if (nr) {
                 da_show(nr, (id<CAMetalDrawable>)(id)d);
@@ -222,7 +234,8 @@ static int by_size(const void *a, const void *b) { double x = *(const double *)a
 struct result { double wait_ms, wait_worst_ms, late_ms, fps, made_fps; u64 straights, copies, drops; };
 static u64 frame_now;
 
-static struct result play(TestLayer *layer, BOOL ahead, int frames, unsigned cpu_us, unsigned gpu_us, const char *what)
+// `phase`: where in a refresh the title starts.
+static struct result play(TestLayer *layer, BOOL ahead, double phase, int frames, unsigned cpu_us, unsigned gpu_us, const char *what)
 {
     static double waits[MOST], lates[MOST];
     pthread_t screen;
@@ -232,16 +245,19 @@ static struct result play(TestLayer *layer, BOOL ahead, int frames, unsigned cpu
     assert(!COUNTS || out_there == 0);
     out_there = 0;
     atomic_store(&display_on, YES);
+    const double start_s = CACurrentMediaTime() + 0.005;
+    grid_s = start_s - phase * refresh_s;
     assert(!pthread_create(&screen, NULL, display, NULL));
     title_thread = pthread_self();
     dispatch_semaphore_t in_flight = dispatch_semaphore_create(2);
     const struct result was = { .straights = da.straights, .copies = da.copies, .drops = da.drops };
     if (ahead) set_surface();
     const int titles = atomic_load(&on_title);
+    nap(start_s - CACurrentMediaTime());
     const double begun = CACurrentMediaTime();
     int n = 0;
     for (int i = 0; i < frames; i++) {
-        usleep(cpu_us);
+        nap(cpu_us * 1e-6);
         dispatch_semaphore_wait(in_flight, DISPATCH_TIME_FOREVER);
         const double from = CACurrentMediaTime();
         one_present(layer, ++frame_now, ahead, gpu_us, in_flight);
@@ -280,6 +296,7 @@ static void test_changes(TestLayer *layer)
     out_there = 0;
     frame_now = 0;
     atomic_store(&display_on, YES);
+    grid_s = CACurrentMediaTime();
     assert(!pthread_create(&screen, NULL, display, NULL));
     dispatch_semaphore_t in_flight = dispatch_semaphore_create(2);
     set_surface();
@@ -343,20 +360,30 @@ int main(void)
     gpu = dispatch_queue_create("test.gpu", DISPATCH_QUEUE_SERIAL);
     copier = dispatch_queue_create("test.copy", DISPATCH_QUEUE_SERIAL);
     TestLayer *layer = [TestLayer new];
-    // The GPU sets the pace (45 a second on 60 Hz, two frames with it): next to no wait, no frame lost, no delay added.
-    struct result was = play(layer, NO, 150, 2000, 22000, "GPU sets the pace"), is = play(layer, YES, 150, 2000, 22000, "GPU sets the pace");
-    assert(is.wait_ms < was.wait_ms && is.copies > 20 && is.drops <= 5 && is.late_ms < was.late_ms + 17);
-    // The title is about as fast as the display, or faster: held to it as before, straight into the drawable, no delay added.
-    was = play(layer, NO, 240, 2000, 14500, "as fast as the display");
-    is = play(layer, YES, 240, 2000, 14500, "as fast as the display");
-    assert(is.drops <= 5 && is.late_ms < was.late_ms + 17);
-    was = play(layer, NO, 300, 1000, 4000, "faster than the display");
-    is = play(layer, YES, 300, 1000, 4000, "faster than the display");
-    assert(is.drops <= 5 && is.late_ms < was.late_ms + 17 && is.fps > 45 && is.made_fps < 1.3 / refresh_s);
-    // The title itself sets the pace.
-    was = play(layer, NO, 150, 21000, 9000, "title sets the pace");
-    is = play(layer, YES, 150, 21000, 9000, "title sets the pace");
-    assert(is.straights > is.copies && is.late_ms < was.late_ms + 17);
+    // Each case with the title starting early and late in a refresh. `SOON`: the same frames, on the screen no later.
+#define SOON (is.late_ms < was.late_ms + 3)
+    for (int i = 0; i < 2; i++) {
+        const double at = i ? 0.75 : 0.25;
+        // The GPU sets the pace (45 a second on 60 Hz, two frames with it): next to no wait, no frame lost, no delay added.
+        struct result was = play(layer, NO, at, 100, 2000, 22000, "GPU sets the pace");
+        struct result is = play(layer, YES, at, 100, 2000, 22000, "GPU sets the pace");
+        assert(is.wait_ms < was.wait_ms && is.copies > 20 && is.drops <= 5 && SOON);
+        // The GPU is just too slow for the display.
+        was = play(layer, NO, at, 120, 2000, 17500, "a little under the display");
+        is = play(layer, YES, at, 120, 2000, 17500, "a little under the display");
+        assert(is.drops <= 5 && SOON);
+        // The title is about as fast as the display, or faster: held to it as before, straight into the drawable.
+        was = play(layer, NO, at, 120, 2000, 14500, "as fast as the display");
+        is = play(layer, YES, at, 120, 2000, 14500, "as fast as the display");
+        assert(is.drops <= 5 && SOON);
+        was = play(layer, NO, at, 150, 1000, 4000, "faster than the display");
+        is = play(layer, YES, at, 150, 1000, 4000, "faster than the display");
+        assert(is.drops <= 5 && SOON && is.fps > 45 && is.made_fps < 1.3 / refresh_s);
+        // The title itself sets the pace.
+        was = play(layer, NO, at, 90, 21000, 9000, "title sets the pace");
+        is = play(layer, YES, at, 90, 21000, 9000, "title sets the pace");
+        assert(is.straights > is.copies && SOON);
+    }
     test_changes(layer);
     return 0;
 }
