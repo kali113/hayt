@@ -3230,6 +3230,13 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64 { 64 } else { 32 }
     }
 
+    /// The lane a scalar names for `v_readlane_b32` or `v_writelane_b32`:
+    /// its low six bits, or five in a wave32 program.
+    fn named_lane(&mut self, lane: V) -> V {
+        let m = self.s.m.i32(self.wave() - 1);
+        self.s.m.bin(self.cur, Bin::And, lane, m)
+    }
+
     fn lane_index(&mut self) -> V {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
