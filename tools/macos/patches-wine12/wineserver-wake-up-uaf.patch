@@ -1,0 +1,100 @@
+# Prevent use-after-free in wineserver wake_up() and add_completion() when a
+# waiting thread dies with EPIPE during send_thread_wakeup().
+#
+# In completion.c:add_completion(), wake_up(&wait->obj, 1) calls wake_thread()
+# -> send_thread_wakeup() -> EPIPE -> kill_thread() -> cleanup_thread() ->
+# cleanup_thread_completion(), which unlinks wait->wait_queue_entry and calls
+# release_object(&wait->obj) -> free(wait) while wake_up() is still iterating
+# &wait->obj.wait_queue. send_thread_wakeup() returns -1, wake_thread() returns
+# -1 (skipping `if (ret > 0 && max && !--max) break`), and wake_up() restarts
+# `ptr = &obj->wait_queue` on the freed struct completion_wait (SIGSEGV at
+# addr=0x18 pc=wineserver!wake_up+0x38, F0D13UY130T / F0D1DU7HGNQ).
+#
+# Fix: grab/release `obj` across wake_up() for all callers, grab `thread` in
+# completion_close_handle(), clear `wait->completion` on unlink in
+# cleanup_thread_completion(), and guard add_completion()'s wait_queue traversal
+# against re-entrant unlink/destroy.
+#
+# Like Wine, this patch is under the LGPL 2.1 or later.
+diff --git a/server/thread.c b/server/thread.c
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -1366,6 +1366,7 @@ void wake_up( struct object *obj, int max )
+     struct list *ptr;
+     int ret;
+ 
++    grab_object( obj );
+     LIST_FOR_EACH( ptr, &obj->wait_queue )
+     {
+         struct wait_queue_entry *entry = LIST_ENTRY( ptr, struct wait_queue_entry, entry );
+@@ -1374,6 +1375,7 @@ void wake_up( struct object *obj, int max )
+         /* restart at the head of the list since a wake up can change the object wait queue */
+         ptr = &obj->wait_queue;
+     }
++    release_object( obj );
+ }
+ 
+ /* return the apc queue to use for a given apc type */
+diff --git a/server/completion.c b/server/completion.c
+--- a/server/completion.c
++++ b/server/completion.c
+@@ -217,8 +217,10 @@ static int completion_close_handle( struct object *obj, struct process *process,
+         list_remove( &wait->wait_queue_entry );
+         if (!wait->msg)
+         {
++            struct thread *thread = (struct thread *)grab_object( wait->thread );
+             wake_up( &wait->obj, 0 );
+-            cleanup_thread_completion( wait->thread );
++            cleanup_thread_completion( thread );
++            release_object( thread );
+         }
+     }
+     signal_sync( completion->sync );
+@@ -234,7 +236,11 @@ void cleanup_thread_completion( struct thread *thread )
+         close_handle( thread->process, thread->completion_wait->handle );
+         thread->completion_wait->handle = 0;
+     }
+-    if (thread->completion_wait->completion) list_remove( &thread->completion_wait->wait_queue_entry );
++    if (thread->completion_wait->completion)
++    {
++        list_remove( &thread->completion_wait->wait_queue_entry );
++        thread->completion_wait->completion = NULL;
++    }
+     release_object( &thread->completion_wait->obj );
+     thread->completion_wait = NULL;
+ }
+@@ -264,6 +270,7 @@ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_
+ {
+     struct comp_msg *msg = mem_alloc( sizeof( *msg ) );
+     struct completion_wait *wait;
++    struct list *ptr;
+ 
+     if (!msg)
+         return;
+@@ -275,12 +282,24 @@ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_
+ 
+     list_add_tail( &completion->queue, &msg->queue_entry );
+     completion->depth++;
+-    LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry )
++    grab_object( &completion->obj );
++    for (ptr = list_head( &completion->wait_queue ); ptr; )
+     {
++        wait = LIST_ENTRY( ptr, struct completion_wait, wait_queue_entry );
++        grab_object( &wait->obj );
+         wake_up( &wait->obj, 1 );
+-        if (list_empty( &completion->queue )) return;
++        if (list_empty( &completion->queue ))
++        {
++            release_object( &wait->obj );
++            break;
++        }
++        ptr = (wait->completion == completion)
++            ? list_next( &completion->wait_queue, &wait->wait_queue_entry )
++            : list_head( &completion->wait_queue );
++        release_object( &wait->obj );
+     }
+     if (!list_empty( &completion->queue )) signal_sync( completion->sync );
++    release_object( &completion->obj );
+ }
+ 
+ /* create a completion */
