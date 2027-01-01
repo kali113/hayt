@@ -78,7 +78,7 @@ if CommandLine.arguments.count > 2 {
 }
 
 var failed = false
-for name in ["wait-none", "wait", "wait-barrier", "replace", "replace-listed", "replace-barrier"] {
+for name in ["wait-none", "wait", "wait-barrier", "replace", "replace-listed", "replace-barrier", "replace-branch", "replace-branch-listed"] {
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib")) else {
         print("halves-wave: \(name): not translated")
         failed = true
@@ -119,7 +119,7 @@ for name in ["wait-none", "wait", "wait-barrier", "replace", "replace-listed", "
     }
     print("halves-wave: \(name): wrong dwords a run, of \(groups * 128): \(wrong)")
     // The programs without their wait or barrier race by themselves; how often is the GPU's affair.
-    if name != "wait-none" && name != "replace" && wrong.contains(where: { $0 != 0 }) { failed = true }
+    if name != "wait-none" && name != "replace" && name != "replace-branch" && wrong.contains(where: { $0 != 0 }) { failed = true }
 }
 exit(failed ? 1 : 0)
 SWIFT

@@ -94,6 +94,25 @@ pub(crate) fn set_halves_order(found: Option<[u32; 2]>) {
     FOUND.set(found);
 }
 
+thread_local! {
+    /// What the last translation on this thread found
+    /// ([`take_meeting_places`]).
+    static MEETING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// In the translation this thread made last of a program listed to meet at
+/// an offset (`emit::Options::meet_before`), since the last call: how many
+/// places got the meeting. 0: the offset is no instruction every thread
+/// runs, and the program is as if not listed.
+pub(crate) fn take_meeting_places() -> Option<u32> {
+    MEETING.take()
+}
+
+/// Notes, or puts back, what [`take_meeting_places`] gives.
+pub(crate) fn set_meeting_places(found: Option<u32>) {
+    MEETING.set(found);
+}
+
 /// Whether `x` is a program this is about: a wave64 compute program of
 /// more than 32 threads on a host of 32-lane waves.
 pub(super) fn applies(x: &Parts) -> bool {

@@ -1827,6 +1827,14 @@ pub fn far_trees_meeting(hash: &str) -> u32 {
     PROGRAMS.iter().find(|p| p.0 == hash).map_or(0, |p| p.1)
 }
 
+/// In the translation this thread made last of a program with
+/// [`Options::meet_before`], since the last call: how many places got the
+/// meeting. 0: the offset is no instruction every thread runs, and the list
+/// ([`far_trees_meeting`]) is wrong for this program. `None`: no such program.
+pub fn listed_meeting_places() -> Option<u32> {
+    lower::take_meeting_places()
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -2017,6 +2025,8 @@ struct Lowering {
     made: Result<HostShader, ShaderError>,
     /// What [`halves_order_sites`] gives after it.
     order: Option<[u32; 2]>,
+    /// What [`listed_meeting_places`] gives after it.
+    meeting: Option<u32>,
     /// What [`HALF_READS`] collected while lowering it.
     half_reads: Vec<&'static str>,
 }
@@ -2047,6 +2057,7 @@ impl Tried {
         if let Some(kept) = self.0.iter().find(|l| l.options == options) {
             // Restore side-channel state as if this lowering ran last.
             lower::set_halves_order(kept.order);
+            lower::set_meeting_places(kept.meeting);
             HALF_READS.with(|r| *r.borrow_mut() = kept.half_reads.clone());
             return kept.made.clone();
         }
@@ -2054,11 +2065,14 @@ impl Tried {
         let made = emit_form(input, options, None);
         let order = lower::take_halves_order();
         lower::set_halves_order(order);
+        let meeting = lower::take_meeting_places();
+        lower::set_meeting_places(meeting);
         let half_reads = HALF_READS.with(|r| r.borrow().clone());
         self.0.push(Lowering {
             options,
             made: made.clone(),
             order,
+            meeting,
             half_reads,
         });
         made

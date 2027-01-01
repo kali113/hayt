@@ -164,15 +164,22 @@ pub(crate) fn before_lone_writes(p: &Program, st: &Structured) -> Set<(usize, us
 }
 
 /// The instructions at byte offset `at` that every lane of the group runs
-/// together ([`in_step`]), as (block, instruction): where a listed program's
-/// halves meet (`emit::Options::meet_before`).
+/// together, as (block, instruction): where a listed program's halves meet
+/// (`emit::Options::meet_before`). As [`in_step`], but a branch on VCC is
+/// taken together too: the console wave takes it as one, and a listed program's
+/// group is one such wave, whose halves hold the same mask (what the reading of
+/// each listed program says; `in_step` cannot see it where the mask comes from
+/// group memory). A place behind a skip on EXEC is still none.
 pub(crate) fn at_offset(
     p: &Program,
     st: &Structured,
     at: usize,
     lockstep: Option<&super::super::lockstep::Plan>,
 ) -> Set<(usize, usize)> {
-    let step = in_step_with(p, st, lockstep);
+    let on_vcc: Vec<usize> = (0..p.blocks.len())
+        .filter(|&d| p.blocks[d].insts.last().is_some_and(|i| i.name().starts_with("s_cbranch_vcc")))
+        .collect();
+    let step = in_step_past(p, st, lockstep, &on_vcc);
     let here = |b: usize| p.blocks[b].insts.iter().position(|i| i.machine.offset == at);
     (0..p.blocks.len())
         .filter(|&b| step[b])
@@ -203,6 +210,17 @@ pub(crate) fn in_step_with(
     p: &Program,
     st: &Structured,
     lockstep: Option<&super::super::lockstep::Plan>,
+) -> Vec<bool> {
+    in_step_past(p, st, lockstep, &[])
+}
+
+/// [`in_step_with`], the branches closing the blocks `together` taken together
+/// by every lane whatever they are on.
+fn in_step_past(
+    p: &Program,
+    st: &Structured,
+    lockstep: Option<&super::super::lockstep::Plan>,
+    taken_together: &[usize],
 ) -> Vec<bool> {
     let Some(regions) = halves::branch_regions(st) else {
         return once_per_lane(p);
@@ -250,7 +268,7 @@ pub(crate) fn in_step_with(
             let LaneExit::Branch { when, .. } = st.exits[*d] else {
                 continue;
             };
-            if lockstep.is_some_and(|l| l.branches.contains_key(d)) {
+            if lockstep.is_some_and(|l| l.branches.contains_key(d)) || taken_together.contains(d) {
                 continue;
             }
             let together = st
