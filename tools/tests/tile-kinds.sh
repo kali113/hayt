@@ -17,6 +17,7 @@ int main(void)
 {
     @autoreleasepool {
         u64 pass[53] = { 0 };
+        CHECK(tile_kinds_safe(1009) && !tile_kinds_safe(1010));
         pass[48] = 48; pass[49] = 30;
         const u64 two[] = { HEAD(K_DRAW, 6), 4, 0, 12, 16, 0, HEAD(K_DRAW, 6), 4, 0, 12, 16, 0, HEAD(K_END_PASS, 1) };
         CHECK(tile_kinds_side(pass, two, 0, 13) == 2);

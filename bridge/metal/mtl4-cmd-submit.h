@@ -2551,7 +2551,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 const uint32_t survey = tile_survey() ? tile_kind(o, w, at + len, a->words) : 0;
-                tile_set(rpd4, survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words));
+                static int small_tiles = -1;
+                if (small_tiles < 0) {
+                    small_tiles = tile_kinds_safe(hayt_family(device));
+                    if (!small_tiles && tile_kinds_on())
+                        fprintf(stderr, "hayt_metal: 32x32 tiles for every pass: Apple family 10 loses small tiles of compressed targets\n");
+                }
+                tile_set(rpd4, survey ? survey & 3 : small_tiles ? tile_kinds_side(o, w, at + len, a->words) : 0);
                 if (occ_pass_has_queries(w, at + len, a->words)) {
                     occ_attach_scratch(&occ, rpd4, &cb_retain);
                 }
