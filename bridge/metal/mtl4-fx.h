@@ -2713,6 +2713,8 @@ static BOOL present_mtl4_body_impl(
     [renc endEncoding];
     id<MTLTexture> vshot_tex = nil;
     NSString *vshot_path = nil;
+    int watch_slot = -1;
+    uint64_t watch_seq = 0;
     if (pipeline && (scaled || plane)) {
         id<MTLTexture> ov_shot = (a->overlay && overlay_pipeline) ? OBJ(a->overlay) : nil;
         if (paired_shot_path) {
@@ -2726,6 +2728,9 @@ static BOOL present_mtl4_body_impl(
                 ov_shot, overlay_pipeline,
                 frame_id, real_retain, &real_unres, &vshot_tex, &vshot_path);
         }
+        watch_slot = flash_watch_encode_mtl4(cb_r4, at_v, at_f, scaled ?: plane,
+            (filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline,
+            ov_shot, overlay_pipeline, target.pixelFormat, frame_id, real_retain, &watch_seq);
     }
 
     residency_commit_dirty(NULL);
@@ -2744,6 +2749,7 @@ static BOOL present_mtl4_body_impl(
         al_pair_over('p', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
         (void)real_retain;
         visual_shot_finish(vshot_tex, vshot_path, frame_id, fb.error == nil);
+        flash_watch_finish(watch_slot, watch_seq, fb.error == nil);
         defer_unresident_drain(real_defer_unres);
         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (real_unres) { for (id<MTLAllocation> al in real_unres) unresident(al); }

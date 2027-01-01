@@ -3533,6 +3533,25 @@ impl SnapTriggerResult {
     }
 }
 
+/// Write the atomic trigger file read by `bridge/metal/visual-shot.h`.
+fn write_snap_trigger(trigger_path: &Path, payload: &str) -> Result<()> {
+    let tmp_trig = trigger_path.with_extension("tmp");
+    std::fs::write(&tmp_trig, payload)
+        .with_context(|| format!("writing trigger temp file {}", tmp_trig.display()))?;
+    std::fs::rename(&tmp_trig, trigger_path)
+        .with_context(|| format!("moving trigger file to {}", trigger_path.display()))
+}
+
+/// Start the flash watch (`bridge/metal/flash-watch.h`) of a running `hayt run --snap` session for
+/// `minutes` (at most 60), or end it with 0. Returns the local folder its pictures go to.
+pub fn trigger_flash_watch(session_file: &Path, minutes: u32) -> Result<PathBuf> {
+    let session = load_active_snap_session(session_file)?;
+    ensure_outside_repo(&session.snap_dir)?;
+    std::fs::create_dir_all(&session.snap_dir)?;
+    write_snap_trigger(&session.trigger_path, &format!(".watch {}\n", minutes.min(60)))?;
+    Ok(session.snap_dir)
+}
+
 /// Write a `visual-shot.h` trigger file and a synchronized sanitized log-moment file.
 pub fn trigger_snap_burst(
     session_file: &Path,
@@ -3551,13 +3570,7 @@ pub fn trigger_snap_burst(
     };
     std::fs::create_dir_all(&session.snap_dir)?;
 
-    // Write atomic trigger file read by bridge/metal/visual-shot.h
-    let payload = format!("{label} {frames} {stride}\n");
-    let tmp_trig = session.trigger_path.with_extension("tmp");
-    std::fs::write(&tmp_trig, payload)
-        .with_context(|| format!("writing trigger temp file {}", tmp_trig.display()))?;
-    std::fs::rename(&tmp_trig, &session.trigger_path)
-        .with_context(|| format!("moving trigger file to {}", session.trigger_path.display()))?;
+    write_snap_trigger(&session.trigger_path, &format!("{label} {frames} {stride}\n"))?;
 
     // Save synchronized sanitized log-moment snapshot beside the burst PNGs
     let moment_path = session.snap_dir.join(format!("{label}-moment.txt"));

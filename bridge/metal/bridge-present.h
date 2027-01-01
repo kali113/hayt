@@ -1653,18 +1653,24 @@ static NTSTATUS present(void *p)
         id<MTLTexture> vshot_tex = nil;
         NSString *vshot_path = nil;
         u64 vshot_frame = a->frame;
+        int watch_slot = -1;
+        uint64_t watch_seq = 0;
         if (pipeline && (scaled || plane)) {
             id<MTLTexture> ov_shot = (a->overlay && overlay_pipeline) ? OBJ(a->overlay) : nil;
             visual_shot_encode_m3(commands, fence, scaled ?: plane,
                 (filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline,
                 ov_shot, overlay_pipeline,
                 vshot_frame, &vshot_tex, &vshot_path);
+            watch_slot = flash_watch_encode_m3(commands, fence, scaled ?: plane,
+                (filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline,
+                ov_shot, overlay_pipeline, target.pixelFormat, vshot_frame, &watch_seq);
         }
         NSMutableArray<id<MTLAllocation>> *pres_defer_unres = defer_unresident_take();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             const int al_well = done.status != MTLCommandBufferStatusError;
             al_pair_over('p', al_frame, al_well ? done.GPUStartTime : 0, al_well ? done.GPUEndTime : 0, al_well);
             visual_shot_finish(vshot_tex, vshot_path, vshot_frame, done.status == MTLCommandBufferStatusCompleted);
+            flash_watch_finish(watch_slot, watch_seq, done.status == MTLCommandBufferStatusCompleted);
             defer_unresident_drain(pres_defer_unres);
             if (done.status == MTLCommandBufferStatusError) {
                 note_present_error(done.error);
