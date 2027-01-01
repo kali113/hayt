@@ -425,13 +425,14 @@ static void al_sleep(double seconds)
 // HAYT_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
 // allocation (about 0.35 ms for wrapped memory in the 160-185 s scene change of the boat run) and ran on the submit
-// thread with the residency lock held. Off by default.
+// thread with the residency lock held. 1 by default (run_config.rs); the bridge reads unset as off.
 // HAYT_METAL_RESIDENCY_QUEUE=1: threads that add or remove an allocation put it on a pending list under a lock of
 // its own instead of taking the residency lock, which a commit holds for as long as it runs. In the city streaming
 // bursts of a 24 GB M5 Pro, commits held it 775 ms in 5 s and the threads mapping new title memory waited 692 ms on
 // it (46 ms in smooth windows). Whoever commits (submit, or the worker with HAYT_METAL_ASYNC_RESIDENCY=1) moves
 // the pending changes into the set first, with the residency lock held, so a submission still finds every allocation
-// added before it. An allocation removed before its add was moved is simply dropped from the list. Off by default.
+// added before it. An allocation removed before its add was moved is simply dropped from the list.
+// 1 by default (run_config.rs); the bridge reads unset as off.
 static int res_queue_on(void)
 {
     static int on = -1;
@@ -466,7 +467,8 @@ static int keep_ms(void)
 // HAYT_METAL_RESIDENCY_DETACH=1: the set is not attached to the queue; it is asked to be resident after each of
 // its commits instead. The driver's prepare of a submission tries to free wired memory when what is wired plus what
 // the submission requires passes its limit (17.8 GiB on a 24 GB Mac), and with the set attached every submission
-// requires all of it, wired or not: from 8.9 GiB in the set on, that is every submission. Off by default.
+// requires all of it, wired or not: from 8.9 GiB in the set on, that is every submission.
+// 1 by default (run_config.rs); the bridge reads unset as off.
 static int detach_on(void)
 {
     static int on = -1;
