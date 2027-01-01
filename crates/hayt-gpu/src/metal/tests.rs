@@ -2192,7 +2192,7 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
     let counts = m.new_buffer(1 << 16).expect("a buffer");
     // SAFETY: the buffer's own first two dwords, read when the GPU is done.
     let counted = || unsafe { [(counts.cpu as *const u32).read_volatile(), (counts.cpu as *const u32).add(1).read_volatile()] };
-    let before = (crate::rt::counts(), rt::held());
+    let before = (crate::rt::counts_here(), rt::held());
     let mut handles = Vec::new();
     for pass in 0..2 {
         let mut s = Stream::default();
@@ -2203,7 +2203,9 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
             kept.extend(rt::record_jobs(m, &mut s, tops(), false));
             kept
         });
-        assert_eq!(kept.len(), 4, "a call's transforms, two bottom levels and a top level");
+        // Plain indices are clamped on the GPU first (`HAYT_METAL_RT_CLAMP_PLAIN`, on by default),
+        // into a buffer the list keeps.
+        assert_eq!(kept.len(), 5, "a call's transforms and clamped indices, two bottom levels and a top level");
         let built = rt::structure(top).expect("the top level is in the table");
         assert!(built.top && built.header().is_some_and(|gpu| gpu != 0));
         assert_eq!(built.members, placed.len() as u64);
@@ -2245,7 +2247,7 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
     // The second pass built the top level and the first bottom level into the objects that
     // stood there; the second bottom level was shared with its copy, so it got a new one.
     assert_eq!(handles[0], handles[1]);
-    let after = (crate::rt::counts(), rt::held());
+    let after = (crate::rt::counts_here(), rt::held());
     assert_eq!(after.0[C_IN_PLACE] - before.0[C_IN_PLACE], 2);
     assert_eq!(after.0[C_UNBUILT] - before.0[C_UNBUILT], 2, "one instance a pass names an address nothing was built at");
     assert_eq!(after.0[C_NULL] - before.0[C_NULL], 2);
@@ -2773,7 +2775,9 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
         kept.extend(rt::record_jobs(m, &mut s, vec![top(top_copy, copy)], false));
         kept
     });
-    assert_eq!(kept.len(), 2, "no decoded buffer for plain inputs");
+    // The plain 16-bit indices and float positions still go through the GPU passes that clamp
+    // and sanitise them (`HAYT_METAL_RT_CLAMP_PLAIN`, `HAYT_METAL_RT_SANITIZE_FLOAT3`, on by default).
+    assert_eq!(kept.len(), 3, "the clamped and sanitised inputs' buffer, a bottom level and a top level");
     let gpu_plain = trace(&mut s, top_copy);
     println!(
         "{name}: the GPU's rays hit {} times through the decoded inputs (IDs' sum {:#x}), {} through the plain ones, the CPU's {hits} ({ids:#x})",
@@ -3784,7 +3788,7 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
     let res = hayt_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
     let io = hayt_shader::io::raise(&ir, &native).expect("io");
 
-    let build_pipe = |halves_group_skip: bool| -> Option<(ComputePipeline, Vec<u8>)> {
+    let build_pipe = |halves_group_skip: bool| -> Option<(ComputePipeline, Vec<u8>, Vec<u8>)> {
         let opts = Options {
             host_wave32: true,
             narrow_waves: true,
@@ -3793,26 +3797,23 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
             halves_whole_wave: true,
             halves_fast_first: true,
             halves_group_skip,
+            // The bridge takes only Direct-AIR.
+            air_direct: true,
             ..Default::default()
         };
         let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont) {
-            Ok(p) => p,
-            Err(e) if e.contains("HAYT_MSC_LIB") => {
-                println!("SKIPPED {name}: {e}");
-                return None;
-            }
-            Err(e) => panic!("pipeline failed (group_skip={halves_group_skip}): {e}"),
-        };
-        Some((pipe, sh.dxil))
+        let air = hayt_shader::emit::air::extract_hair_part(&cont).expect("a Direct-AIR part").to_vec();
+        let pipe = m.compute_pipeline(&air).unwrap_or_else(|e| panic!("pipeline failed (group_skip={halves_group_skip}): {e}"));
+        Some((pipe, sh.dxil, air))
     };
     let stats_before = emit::group_skip_stats();
-    let Some((p_flat, dxil_flat)) = build_pipe(false) else { return };
-    let Some((p_gs, dxil_gs)) = build_pipe(true) else { return };
+    let Some((p_flat, dxil_flat, air_flat)) = build_pipe(false) else { return };
+    let Some((p_gs, dxil_gs, air_gs)) = build_pipe(true) else { return };
     let stats_after = emit::group_skip_stats();
     assert_ne!(dxil_flat, dxil_gs, "group_skip must produce distinct lockstep DXIL");
+    assert_ne!(air_flat, air_gs, "and distinct Direct-AIR, which is what runs");
     assert_ne!(stats_before, stats_after, "group_skip must record kept branch ({stats_before} -> {stats_after})");
 
     const N: usize = 128;

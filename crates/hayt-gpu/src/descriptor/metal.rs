@@ -8581,25 +8581,37 @@ mod tests {
         heap.set_structure_slot(1, Some((va, 0)));
         assert!(heap.has_structures());
         let mut kept = Vec::new();
-        let first = heap.refresh_structures(&mut kept);
-        assert!(first.is_some());
+        // `top_gen` is the process's, and other tests build top levels beside this one: the
+        // checks are of an attempt in which none did.
+        let mut attempts = 0;
+        loop {
+            let generation = crate::metal::rt::top_gen();
+            let first = heap.refresh_structures(&mut kept);
+            assert!(first.is_some());
 
-        // Duplicate VA with the already-resolved header at the same top_gen must not bump structure_epoch.
-        let ep_after = heap.structure_epoch();
-        let resolved_gpu = heap
-            .structure_slots
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .va_headers
-            .get(&va)
-            .copied()
-            .unwrap_or(empty_gpu);
-        heap.set_structure_slot(2, Some((va, resolved_gpu)));
-        assert_eq!(heap.structure_epoch(), ep_after);
-
-        // Second refresh hits the cache cleanly.
-        let second = heap.refresh_structures(&mut kept);
-        assert_eq!(second, first);
+            // Duplicate VA with the already-resolved header at the same top_gen must not bump structure_epoch.
+            let ep_after = heap.structure_epoch();
+            let resolved_gpu = heap
+                .structure_slots
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .va_headers
+                .get(&va)
+                .copied()
+                .unwrap_or(empty_gpu);
+            heap.set_structure_slot(2, Some((va, resolved_gpu)));
+            let ep_set = heap.structure_epoch();
+            // Second refresh hits the cache cleanly.
+            let second = heap.refresh_structures(&mut kept);
+            if crate::metal::rt::top_gen() == generation {
+                assert_eq!(ep_set, ep_after);
+                assert_eq!(second, first);
+                break;
+            }
+            heap.set_structure_slot(2, None);
+            attempts += 1;
+            assert!(attempts < 1000, "top levels were built throughout");
+        }
 
         // Removing all slots clears cache state without retaining entries.
         heap.set_structure_slot(1, None);

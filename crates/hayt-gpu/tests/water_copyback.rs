@@ -1,5 +1,5 @@
 //! Standalone Metal copy-back regression. Run the Windows test executable with
-//! the Metal bridge, HAYT_GPU=metal and HAYT_WATER_XOR=1. No title files needed.
+//! the Metal bridge and HAYT_GPU=metal. No title files needed.
 #![cfg(windows)]
 
 use std::ffi::c_void;
@@ -30,6 +30,11 @@ fn metal_water_clears_land_before_fence() {
         return;
     }
     let _ = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::INFO).try_init();
+    // The copy-back is a run's default (`run_config`'s engine baseline), which a test process
+    // does not load.
+    // SAFETY: before the device, so before any thread of Hayt's reads the environment; the
+    // binary's other test is ignored.
+    unsafe { std::env::set_var("HAYT_WATER_XOR", "1") };
     hayt_core::title_defaults::give(hayt_core::title_defaults::built_in());
     let mut device = null();
     assert_eq!(

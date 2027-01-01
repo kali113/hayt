@@ -1428,7 +1428,6 @@ mod tests {
         assert_eq!(signal(q, fence, 7), S_OK);
         // Metal signals from its submission thread, as D3D12 may at any time after the call: there the
         // value is waited for.
-        #[cfg(target_os = "macos")]
         if crate::metal::on() {
             if crate::metal::metal().is_none() {
                 crate::skipped!("SKIPPED {}: no Metal bridge", crate::test_name());
