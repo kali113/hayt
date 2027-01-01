@@ -473,7 +473,7 @@ impl<'a> Lower<'a> {
             }
             "v_mov_b32" => {
                 if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
+                    let a = self.fsrc_bits(inst, 0)?;
                     return float(self, a);
                 }
                 let a = s(self, 0)?;
@@ -484,6 +484,14 @@ impl<'a> Lower<'a> {
                 let a = f(self, 0)?;
                 // Mac (`fast_math`): one operand twice is one value.
                 let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
+                // The host's compiler drops a sum with -0 and a difference
+                // with +0, and the other operand's flush with it.
+                let (a, bb) = match name {
+                    "v_add_f32" => (self.flush_beside(bb, 0x8000_0000, a), self.flush_beside(a, 0x8000_0000, bb)),
+                    "v_sub_f32" => (self.flush_beside(bb, 0, a), bb),
+                    "v_subrev_f32" => (a, self.flush_beside(a, 0, bb)),
+                    _ => (a, bb),
+                };
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -1861,7 +1869,7 @@ impl<'a> Lower<'a> {
                     }
                     h
                 } else {
-                    let x = self.fsrc(inst, 0)?;
+                    let x = self.fsrc_bits(inst, 0)?;
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;

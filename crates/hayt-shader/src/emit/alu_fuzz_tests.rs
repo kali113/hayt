@@ -1929,3 +1929,41 @@ fn sign_extended_halves_keep_their_high_bits() {
     }
     hand("halves", shapes);
 }
+
+/// A 32-bit denormal constant, literal or held in an SGPR, is read as a zero
+/// of its sign; a move and `v_cmp_class_f32` see its bits.
+#[test]
+fn denormal_constants_are_flushed_as_register_denormals_are() {
+    use Src::{Lit, S, V};
+    let mut shapes = Vec::new();
+    for (name, k) in [("a positive literal", 0x1E), ("a negative literal", 0x8000_001E)] {
+        let mut body = vec![make("s_mov_b32", 12, &[Lit(k)], "b>b")];
+        for (n, src) in [Lit(k), S(12)].into_iter().enumerate() {
+            let at = 2 + 5 * n as u8;
+            body.push(make("v_ceil_f32", at, &[src], "f>f"));
+            body.push(make("v_floor_f32", at + 1, &[src], "f>f"));
+            body.push(make("v_cvt_flr_i32_f32", at + 2, &[src], "f>b"));
+            body.push(make("v_mov_b32", at + 3, &[src], "b>b"));
+            let mut class = make_inst("v_cmp_class_f32", 0, &[src, S(13)], "fb>b");
+            (class.enc, class.sdst) = (Enc::Vop3, 14 + 2 * n as u8);
+            // Both denormal classes, 0x90.
+            let mut mask = make_inst("s_movk_i32", 13, &[], ">b");
+            mask.imm = 0x90;
+            body.push(Node::Inst(mask));
+            class.src[1] = S(13);
+            body.push(Node::Inst(class));
+        }
+        let mut neg = make_inst("v_mov_b32", 12, &[Lit(k)], "f>f");
+        (neg.enc, neg.opcode, neg.neg) = (Enc::Vop3, neg.opcode + 0x180, 1);
+        body.push(Node::Inst(neg));
+        // Beside an input denormal: the sum and differences that a host's
+        // compiler takes for the other operand alone.
+        body.push(make("v_mov_b32", 14, &[Lit(0x33)], "b>b"));
+        for (n, name) in ["v_add_f32", "v_sub_f32", "v_subrev_f32"].into_iter().enumerate() {
+            body.push(make(name, 15 + 2 * n as u8, &[Lit(k), V(1)], "ff>f"));
+            body.push(make(name, 16 + 2 * n as u8, &[S(12), V(14)], "ff>f"));
+        }
+        shapes.push((name, false, 32, body));
+    }
+    hand("denorm-const", shapes);
+}

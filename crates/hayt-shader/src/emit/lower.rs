@@ -2321,8 +2321,19 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, op, t, right)
     }
 
-    /// A float source with its abs/neg modifiers.
+    /// A float source of arithmetic, with its abs/neg modifiers. A denormal
+    /// constant is read as a zero of its sign here, as the float mode reads
+    /// it: the host's compiler folds with denormals kept.
     fn fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.fsrc_as(inst, k, true)
+    }
+
+    /// [`Self::fsrc`] for a move or a class test, which see a denormal's bits.
+    fn fsrc_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.fsrc_as(inst, k, false)
+    }
+
+    fn fsrc_as(&mut self, inst: &Inst, k: usize, flush: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -2361,7 +2372,20 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
+        let bits = self.s.m.f32_bits(f).or_else(|| self.known.consts.get(&f).copied());
+        let f = match bits {
+            Some(x) if flush && !self.x.mac.dxil_fast_math && x & 0x7F80_0000 == 0 && x & 0x007F_FFFF != 0 => {
+                self.s.m.f32(x & 0x8000_0000)
+            }
+            _ => f,
+        };
         Ok(self.apply_float_mods(f, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
+    }
+
+    /// `x`, flushed where the operand beside it is the constant `identity`.
+    fn flush_beside(&mut self, beside: V, identity: u32, x: V) -> V {
+        let bits = self.s.m.f32_bits(beside).or_else(|| self.known.consts.get(&beside).copied());
+        if bits == Some(identity) { self.ftz(x) } else { x }
     }
 
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
