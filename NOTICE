@@ -713,6 +713,13 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   vectors decoded in one lookup and dequantised in place, adapted from Vodka
   Continued (https://git.gtahub.st/ClemEsBot1/vodka-continued, commit 4f5fde4b
   by Sinkleberg), changed for Hayt.
+- bridge/arm64ec/mem.c (linked in by tools/macos/arm64ec-lld-link.sh) and
+  tools/tests/arm64ec-mem.sh with its C files: NEON memcpy, memmove and memcmp
+  for the ARM64EC programs, adapted from AeroFrame (Copyright (C) 2026
+  AeroFrame contributors, https://github.com/JuanMediaBuyer/AeroFrame, Public
+  Beta 0.1.0), changed for Hayt: memset is left to the C runtime.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------

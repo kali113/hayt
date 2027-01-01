@@ -188,7 +188,8 @@ for test_script in \
     tools/tests/redstone-camera.sh \
     tools/tests/redstone-hud.sh \
     tools/tests/sampler-lod-bias.sh \
-    tools/tests/as-heap.sh
+    tools/tests/as-heap.sh \
+    tools/tests/arm64ec-mem.sh
 do
     step "$test_script"
     sh "$test_script"
