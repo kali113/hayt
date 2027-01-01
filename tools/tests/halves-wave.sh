@@ -2,6 +2,7 @@
 # A console wave of 64 run as two 32-lane host waves keeps the console's order
 # (hayt-shader emit::halves_wave_tests): each program 16 times over 512 groups on
 # the GPU against what the console gives. Skips without an Apple GPU.
+# With `time` as the argument: what the meetings cost instead (a quiet Mac).
 set -eu
 cd "$(dirname "$0")/../.."
 
@@ -33,6 +34,47 @@ func console(_ name: String, _ g: UInt32, _ n: UInt32) -> UInt32 {
     }
     // "replace": 7 in the four dwords, and every lane read them before that.
     return n < 4 ? 7 : untouched
+}
+
+if CommandLine.arguments.count > 2 {
+    // 200 dispatches of 512 groups a buffer, the two of a pair in turn.
+    let out = device.makeBuffer(length: groups * 128 * 4, options: .storageModePrivate)!
+    let heap = device.makeBuffer(length: 64, options: .storageModeShared)!
+    memset(heap.contents(), 0, 64)
+    heap.contents().storeBytes(of: out.gpuAddress, toByteOffset: 0, as: UInt64.self)
+    heap.contents().storeBytes(of: UInt64(out.length), toByteOffset: 8, as: UInt64.self)
+    let top = device.makeBuffer(length: 64, options: .storageModeShared)!
+    memset(top.contents(), 0, 64)
+    let names = ["time-wait-none", "time-wait", "time-replace", "time-replace-listed"]
+    let pipelines = names.map { name -> MTLComputePipelineState in
+        let data = try! Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("\(name).metallib"))
+        let library = try! device.makeLibrary(data: data.withUnsafeBytes { DispatchData(bytes: $0) })
+        return try! device.makeComputePipelineState(function: library.makeFunction(name: "main")!)
+    }
+    var times = names.map { _ in [Double]() }
+    for _ in 0..<15 {
+        for (i, pipeline) in pipelines.enumerated() {
+            let cb = queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(pipeline)
+            enc.setBuffer(heap, offset: 0, index: 0)
+            enc.setBuffer(heap, offset: 0, index: 1)
+            enc.setBuffer(top, offset: 0, index: 2)
+            enc.useResource(out, usage: [.read, .write])
+            for _ in 0..<200 {
+                enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            times[i].append((cb.gpuEndTime - cb.gpuStartTime) * 1e6 / 200)
+        }
+    }
+    for (name, t) in zip(names, times) {
+        print(String(format: "halves-wave: %@: %.2f us a dispatch (median of 15)", name, t.sorted()[7]))
+    }
+    exit(0)
 }
 
 var failed = false
@@ -82,4 +124,4 @@ for name in ["wait-none", "wait", "wait-barrier", "replace", "replace-listed", "
 exit(failed ? 1 : 0)
 SWIFT
 swiftc -O -o "$tmp/check" "$tmp/check.swift"
-"$tmp/check" "$tmp"
+"$tmp/check" "$tmp" ${1:+"$1"}

@@ -59,11 +59,14 @@ fn start() -> Vec<u32> {
     ]
 }
 
+/// Turns of [`delay`] that put one half well behind the other.
+const LATE: u32 = 4000;
+
 /// Holds back the threads from 32 on (`upper`) or below 32 for a while, so
 /// that one half of the wave is well ahead of the other. The turns add up in
 /// `v10`, and into `v4` where they end on one given number, which they do not:
 /// no compiler takes them out.
-fn delay(upper: bool) -> Vec<u32> {
+fn delay(upper: bool, turns: u32) -> Vec<u32> {
     vec![
         v_mov(10, 256), // v_mov_b32 v10, v0
         cmp(
@@ -78,7 +81,7 @@ fn delay(upper: bool) -> Vec<u32> {
         vop2(0x25, 10, k(13), 10), // v_add_nc_u32 v10, 13, v10
         sop2(0x00, 18, 18, k(1)), // s_add_u32 s18, s18, 1
         0xBF0A_0000 | 255 << 8 | 18, // s_cmp_lt_u32 s18, the turns
-        4000,
+        turns,
         0xBF85_FFFA, // s_cbranch_scc1 back
         // over:
         sop1(0x04, 126, 16), // s_mov_b64 exec, s[16:17]
@@ -92,9 +95,9 @@ fn delay(upper: bool) -> Vec<u32> {
 
 /// Each thread stores `v4`, has `between`, reads what the thread 32 on stored
 /// (the other half of the wave) and stores the two added up, 64 dwords on.
-pub(super) fn half_reads_half(between: u32) -> Vec<u32> {
+pub(super) fn half_reads_half(turns: u32, between: u32) -> Vec<u32> {
     let mut w = start();
-    w.extend(delay(true));
+    w.extend(delay(true, turns));
     w.push(vop2(0x25, 7, 13, 1)); // v_add_nc_u32 v7, s13, v1
     w.extend(buffer_dword(true, 4, 7));
     w.push(between);
@@ -111,12 +114,12 @@ pub(super) fn half_reads_half(between: u32) -> Vec<u32> {
 /// then threads 0 to 3 put 7 in those four, as the console's wave does once
 /// all its lanes have read; and each stores what it read, 64 dwords on. Gives
 /// the byte offset of the instruction where `between` stands too.
-pub(super) fn half_replaces_what_half_reads(between: u32) -> (Vec<u32>, usize) {
+pub(super) fn half_replaces_what_half_reads(turns: u32, between: u32) -> (Vec<u32>, usize) {
     let mut w = start();
     w.push(vop2(0x16, 2, k(4), 0)); // v_lshrrev_b32 v2, 4, v0
     w.push(vop2(0x1a, 2, k(2), 2)); // v_lshlrev_b32 v2, 2, v2
     w.push(vop2(0x25, 2, 13, 2)); // v_add_nc_u32 v2, s13, v2
-    w.extend(delay(true));
+    w.extend(delay(true, turns));
     w.extend(buffer_dword(false, 5, 2));
     let at = 4 * w.len();
     w.push(between);
@@ -208,7 +211,7 @@ fn metallib(container: &[u8]) -> Vec<u8> {
 /// load (`emit::Options::meet_before`).
 fn listed() -> Mac {
     // (The instruction behind the `s_nop`, which `ir` drops.)
-    let at = half_replaces_what_half_reads(S_NOP).1 as u32 + 4;
+    let at = half_replaces_what_half_reads(LATE, S_NOP).1 as u32 + 4;
     Mac { meet_before: at, ..Default::default() }
 }
 
@@ -219,12 +222,17 @@ fn writes_halves_wave_metallibs() {
         std::env::var("HAYT_AIR_DUMP_DIR").expect("HAYT_AIR_DUMP_DIR unset"),
     );
     let programs = [
-        ("wait-none", half_reads_half(S_NOP), Mac::default()),
-        ("wait", half_reads_half(STORES_DONE), Mac::default()),
-        ("wait-barrier", half_reads_half(S_BARRIER), Mac::default()),
-        ("replace", half_replaces_what_half_reads(S_NOP).0, Mac::default()),
-        ("replace-listed", half_replaces_what_half_reads(S_NOP).0, listed()),
-        ("replace-barrier", half_replaces_what_half_reads(S_BARRIER).0, Mac::default()),
+        ("wait-none", half_reads_half(LATE, S_NOP), Mac::default()),
+        ("wait", half_reads_half(LATE, STORES_DONE), Mac::default()),
+        ("wait-barrier", half_reads_half(LATE, S_BARRIER), Mac::default()),
+        ("replace", half_replaces_what_half_reads(LATE, S_NOP).0, Mac::default()),
+        ("replace-listed", half_replaces_what_half_reads(LATE, S_NOP).0, listed()),
+        ("replace-barrier", half_replaces_what_half_reads(LATE, S_BARRIER).0, Mac::default()),
+        // For timing: nothing held back, so that a meeting's own cost shows.
+        ("time-wait-none", half_reads_half(1, S_NOP), Mac::default()),
+        ("time-wait", half_reads_half(1, STORES_DONE), Mac::default()),
+        ("time-replace", half_replaces_what_half_reads(1, S_NOP).0, Mac::default()),
+        ("time-replace-listed", half_replaces_what_half_reads(1, S_NOP).0, listed()),
     ];
     for (name, words, mac) in programs {
         match lowered(&words, mac) {
@@ -252,8 +260,8 @@ fn a_lone_wait_for_stores_is_where_the_halves_meet() {
             .expect("lowered")
             .split_barriers
     };
-    assert_eq!(barriers(&half_reads_half(S_NOP)), 0);
-    assert_eq!(barriers(&half_reads_half(STORES_DONE)), 1);
+    assert_eq!(barriers(&half_reads_half(LATE, S_NOP)), 0);
+    assert_eq!(barriers(&half_reads_half(LATE, STORES_DONE)), 1);
     let mut unstored = start();
     unstored.extend([STORES_DONE]);
     unstored.extend(buffer_dword(false, 5, 1));
@@ -266,7 +274,7 @@ fn a_lone_wait_for_stores_is_where_the_halves_meet() {
 /// at a barrier there; no other offset and no other program gets one.
 #[test]
 fn a_listed_program_meets_where_it_is_listed_to() {
-    let words = half_replaces_what_half_reads(S_NOP).0;
+    let words = half_replaces_what_half_reads(LATE, S_NOP).0;
     let barriers = |mac| lowered(&words, mac).expect("lowered").split_barriers;
     assert_eq!(barriers(Mac::default()), 0);
     assert_eq!(barriers(listed()), 1);
