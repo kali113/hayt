@@ -192,6 +192,8 @@ struct Access {
     kind: Kind,
     at: At,
     landed: bool,
+    /// Made in code only some lanes run.
+    divergent: bool,
 }
 
 #[derive(Clone, Default)]
@@ -205,7 +207,7 @@ enum Needs {
 }
 
 impl Since {
-    fn needs(&self, kind: Kind, at: At, group: u32) -> Needs {
+    fn needs(&self, kind: Kind, at: At, group: u32, divergent: bool) -> Needs {
         let mut most = Needs::Nothing;
         for x in &self.0 {
             if x.at.lds != at.lds || x.at.page != at.page {
@@ -224,8 +226,15 @@ impl Since {
                 Needs::Nothing
             } else if at.lds {
                 // One wave's group-shared memory is ordered by its lockstep;
-                // the compiler of a larger group keeps its barriers.
-                if group > 64 { Needs::Barrier } else { Needs::Nothing }
+                // the compiler of a larger group keeps its barriers. The
+                // halves order a read after a write and a write after a
+                // read, but not two writes, nor two accesses both in code
+                // only some lanes run (`lower::barriers`, documented there).
+                if group > 64 || writes(x.kind) && writes(kind) || x.divergent && divergent {
+                    Needs::Barrier
+                } else {
+                    Needs::Nothing
+                }
             } else if !writes(x.kind) {
                 Needs::Barrier
             } else if x.landed {
@@ -239,8 +248,8 @@ impl Since {
         }
         most
     }
-    fn add(&mut self, kind: Kind, at: At) {
-        self.0.push(Access { kind, at, landed: false });
+    fn add(&mut self, kind: Kind, at: At, divergent: bool) {
+        self.0.push(Access { kind, at, landed: false, divergent });
     }
     fn wait(&mut self) {
         for x in &mut self.0 {
@@ -303,7 +312,8 @@ impl Gen {
                 Perm::Dpp { ctrl, row: mask(r), bank: mask(r), zero: r.one_in(2) }
             }
             3 => Perm::Dpp8 { sel: r.n(1 << 24) },
-            _ => Perm::Lanes16 { across: r.one_in(2), lo: r.next() as u32, hi: r.next() as u32 },
+            // (`v_permlane16_b32`, its own row, is not translated.)
+            _ => Perm::Lanes16 { across: true, lo: r.next() as u32, hi: r.next() as u32 },
         }
     }
 
@@ -344,7 +354,7 @@ impl Gen {
                 (Mem::Cas { v }, Kind::Returning)
             }
         };
-        match self.since.needs(kind, at, self.group) {
+        match self.since.needs(kind, at, self.group, ctx.divergent) {
             Needs::Nothing => {}
             Needs::Wait if !ctx.divergent && self.rng.n(4) != 0 => {
                 out.push(Stmt::WaitStores);
@@ -356,7 +366,7 @@ impl Gen {
                 self.since = Since::default();
             }
         }
-        self.since.add(kind, at);
+        self.since.add(kind, at, ctx.divergent);
         out.push(self.op(Op::Mem(mem, at)));
     }
 
@@ -513,10 +523,10 @@ impl Gen {
                         Mem::Atomic { op, ret: None, .. } => Kind::Atomic(*op),
                         _ => Kind::Returning,
                     };
-                    if self.since.needs(kind, *at, self.group) != Needs::Nothing {
+                    if self.since.needs(kind, *at, self.group, false) != Needs::Nothing {
                         return false;
                     }
-                    self.since.add(kind, *at);
+                    self.since.add(kind, *at, false);
                 }
                 Stmt::If { then, other, .. } => {
                     if !self.pass(then) || !self.pass(other) {
@@ -566,6 +576,34 @@ fn found(n: u64) -> Option<Case> {
             Stmt::If { c: Err(30), then: vec![op(Op::Reduce { f: Alu::Add, d: 12, a: 15 })], other: vec![], skip: true },
             Stmt::If { c: Err(28), then: vec![op(Op::Select { d: 12, a: 15, b: 10, m: 32 })], other: vec![], skip: false },
         ],
+        // The same of a lane mask read as data in a loop lanes leave, as a
+        // made-up program had it.
+        2 => {
+            let cmp = |c, a, b| Ok((Cmp(c), a, b));
+            let when = |c, then, skip| Stmt::If { c, then, other: Vec::new(), skip };
+            let reset = |s, k| Stmt::Reset { s, k };
+            vec![
+                when(cmp(1, 10, 9), vec![], true),
+                reset(24, 31), reset(27, 43), reset(32, 0), reset(33, 37),
+                Stmt::Leave { a: 15, body: vec![when(Err(28), vec![], false), reset(20, 30), reset(30, 3), reset(31, 4)] },
+                reset(20, 53), reset(25, 59), reset(30, 44), reset(31, 3),
+                when(cmp(0, 14, 13), vec![], false),
+                reset(25, 49), reset(32, 9), reset(33, 37), reset(34, 47), reset(35, 27),
+                when(Err(32), vec![], true),
+                reset(22, 17),
+                Stmt::Leave {
+                    a: 10,
+                    body: vec![
+                        when(cmp(1, 15, 12), vec![op(Op::Reduce { f: Alu::Max, d: 14, a: 8 }), op(Op::FromScalar { d: 9, s: 34 })], false),
+                        reset(21, 48), reset(24, 17),
+                        op(Op::Ballot { c: Cmp(3), m: 34, a: 9, b: 9 }),
+                        Stmt::Loop { n: 2, body: vec![op(Op::Alu { f: Alu::Or, d: 9, a: 13, b: 11 })] },
+                        Stmt::Loop { n: 3, body: vec![Stmt::WaitStores] },
+                    ],
+                },
+                reset(21, 54), reset(24, 4), reset(26, 12), reset(27, 41), reset(34, 50), reset(35, 8),
+            ]
+        }
         _ => return None,
     };
     let seeds = [0x1234_5678, 0x9abc_def1, 0x0fed_cba9, 0x7654_3210, 0x1357_9bdf, 0x2468_ace0, 5, 9];
@@ -1414,9 +1452,11 @@ fn writes_halves_fuzz_cases() {
 /// that keep it past a later write: the program is refused.
 #[test]
 fn a_refused_read_across_the_halves_is_not_kept_as_zero() {
-    let case = case(FOUND + 1);
-    let why = translated(&words(&case, &[]), case.group, false).expect_err("refused");
-    assert!(why.contains("32-lane"), "{why}");
+    for (n, switched) in [(1, false), (2, false), (2, true)] {
+        let case = case(FOUND + n);
+        let why = translated(&words(&case, &[]), case.group, switched).expect_err("refused");
+        assert!(why.contains("32-lane"), "{n} {switched}: {why}");
+    }
 }
 
 #[test]

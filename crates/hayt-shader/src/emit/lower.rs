@@ -460,7 +460,7 @@ type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
 /// Whether `why` is a read across 32-lane halves that cannot be made.
 fn halves_refusal(why: Why) -> bool {
-    why.contains("32-lane")
+    why.contains("32-lane") || why.contains("lane mask read as data")
 }
 
 struct Lower<'a> {
@@ -3057,7 +3057,7 @@ impl<'a> Lower<'a> {
                     Some(Ok(o)) => o,
                     // Not what a refused read across the halves left: the
                     // lanes keeping it would have 0 for the console's value.
-                    Some(Err(why)) if halves_refusal(why) => {
+                    Some(Err(why)) if self.halves && halves_refusal(why) => {
                         self.vals.insert(new, Val::Missing(why));
                         return;
                     }
