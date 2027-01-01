@@ -653,6 +653,11 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            if !matches!(kind, 5 | 9) && rounds_to_point(ss) {
+                for slot in cs.iter_mut().take(spatial) {
+                    *slot = self.nudge_point(*slot);
+                }
+            }
             let offsets = if matches!(kind, 5 | 9) {
                 0
             } else {
@@ -1301,5 +1306,38 @@ impl<'a> Lower<'a> {
             _ => return None,
         };
         Some(r && never_nan)
+    }
+}
+
+/// An immediate sampler of point filtering that rounds the coordinate
+/// (`TRUNC_COORD`, word 0 bit 27, clear), whichever way control flow picks it.
+fn rounds_to_point(sampler: &Source) -> bool {
+    sampler.leaves().iter().all(|s| {
+        matches!(s, Source::Constant(w) if w.len() >= 4 && w[0] >> 27 & 1 == 0 && w[2] >> 20 & 0xF == 0)
+    })
+}
+
+impl Lower<'_> {
+    /// `u + |u| * 2^-24` where `|u| < 1`. With `TRUNC_COORD` clear the console
+    /// rounds the coordinate times the size to its fixed point (Mesa quotes
+    /// the register as six fraction bits, D3D11.3 7.18.7 asks for eight)
+    /// before it takes the texel; Apple GPUs drop the fraction (measured on
+    /// Apple family 10, M5 Pro, only). So a coordinate one ulp under a texel's
+    /// edge, as `i * (1 / size)` often is, read the texel before.
+    ///
+    /// The step only moves coordinates the console rounds up as well: it is at
+    /// most one ulp of `u`, under 1/1024 of a texel of 16384 while `|u| < 1`.
+    /// Past 1 an ulp can be more than the console's rounding reaches, so
+    /// nothing moves there.
+    fn nudge_point(&mut self, u: V) -> V {
+        let c = self.cur;
+        let (one, zero) = (self.s.m.f32(1.0f32.to_bits()), self.s.m.f32(0));
+        let step = self.s.m.f32((1.0f32 / 16_777_216.0).to_bits());
+        let magnitude = self.unary(6, u);
+        // LLVM's `fcmp olt`.
+        let small = self.s.m.cmp(c, 4, magnitude, one);
+        let step = self.s.m.select(c, small, step, zero);
+        let up = self.s.m.bin(c, Bin::Mul, magnitude, step);
+        self.s.m.bin(c, Bin::Add, u, up)
     }
 }

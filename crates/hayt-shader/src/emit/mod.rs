@@ -302,6 +302,8 @@ mod f16_const_tests;
 #[cfg(test)]
 mod f16_host_tests;
 #[cfg(test)]
+mod point_sample_tests;
+#[cfg(test)]
 mod quad_swap_tests;
 #[cfg(test)]
 mod halves_local_tests;
