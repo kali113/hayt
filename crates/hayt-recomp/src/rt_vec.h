@@ -775,14 +775,14 @@ RT_NHI X128 nh_afp_vsqrtsd(X128 a, X128 b) { double r; __asm__("fsqrt %d0, %d1" 
 RT_NHI X128 nh_afp_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   if (sc) return h_fma_ss(d, a, b, c, ng, sc);
   float r = c.f[0];
-  if (ng) __asm__("fnmadd %s0, %s1, %s2, %s3" : "=w"(r) : "w"(a.f[0]), "w"(b.f[0]), "w"(r));
+  if (ng) __asm__("fmsub %s0, %s1, %s2, %s3" : "=w"(r) : "w"(a.f[0]), "w"(b.f[0]), "w"(r));
   else    __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(r) : "w"(a.f[0]), "w"(b.f[0]), "w"(r));
   d.f[0] = r; return d;
 }
 RT_NHI X128 nh_afp_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) {
   if (sc) return h_fma_sd(d, a, b, c, ng, sc);
   double r = c.g[0];
-  if (ng) __asm__("fnmadd %d0, %d1, %d2, %d3" : "=w"(r) : "w"(a.g[0]), "w"(b.g[0]), "w"(r));
+  if (ng) __asm__("fmsub %d0, %d1, %d2, %d3" : "=w"(r) : "w"(a.g[0]), "w"(b.g[0]), "w"(r));
   else    __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(r) : "w"(a.g[0]), "w"(b.g[0]), "w"(r));
   d.g[0] = r; return d;
 }

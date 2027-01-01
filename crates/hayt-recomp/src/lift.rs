@@ -559,7 +559,10 @@ pub fn compute_summaries(
             let mut written_here = RegSet::EMPTY;
             for ur in info.used_registers() {
                 let r = ur.register();
-                if r.is_xmm() || r.is_ymm() {
+                // A VEX write zeroes the bits above, and iced then names the ZMM register: those count like the others,
+                // or a caller never learns that the callee changed the register.
+                let wide = r.is_ymm() || r.is_zmm();
+                if r.is_xmm() || wide {
                     touches_vec = true;
                     let idx = r.number();
                     if idx >= 16 {
@@ -570,18 +573,18 @@ pub fn compute_summaries(
                     match ur.access() {
                         OpAccess::Read | OpAccess::CondRead => {
                             if (entry_killed.x & bit) == 0 { reads.x |= bit; }
-                            if r.is_ymm() && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
+                            if wide && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
                         }
                         OpAccess::Write | OpAccess::CondWrite => {
                             writes.x |= bit;
                             written_here.x |= bit;
-                            if is_vex || r.is_ymm() { writes.xh |= bit; written_here.xh |= bit; }
+                            if is_vex || wide { writes.xh |= bit; written_here.xh |= bit; }
                         }
                         OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
                             if (entry_killed.x & bit) == 0 { reads.x |= bit; }
                             writes.x |= bit;
-                            if r.is_ymm() && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
-                            if is_vex || r.is_ymm() { writes.xh |= bit; }
+                            if wide && (entry_killed.xh & bit) == 0 { reads.xh |= bit; }
+                            if is_vex || wide { writes.xh |= bit; }
                         }
                         _ => {}
                     }
@@ -3354,8 +3357,9 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         for k in 0..n {
             let out = if is_call[k] {
                 if is_fast_call_site[k].is_some() {
-                    // Only r0 is overwritten directly in the caller's locals; all other dirty regs stay dirty.
-                    dirty_in[k].union(writes[k]).diff(RegSet { g: 1, x: 0, xh: 0 })
+                    // Only r0 is assigned, to the caller's local: it joins the dirty regs, so that a caller which
+                    // returns without reading it still returns the callee's rax.
+                    dirty_in[k].union(writes[k]).union(RegSet { g: 1, x: 0, xh: 0 })
                 } else {
                     let sp = spill_pre_for(k, dirty_in[k]);
                     dirty_in[k].union(writes[k]).diff(sp).diff(call_summary[k].mod_regs)
