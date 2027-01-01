@@ -16,8 +16,11 @@ const DLLTOOL: &str = "x86_64-w64-mingw32-dlltool";
 enum Kind {
     /// A C program built by mingw-w64 against the import libraries named.
     C(&'static [&'static str]),
-    /// An MSVC-ABI source (C++ or assembly) linked by lld against the Microsoft runtime's exports.
+    /// An MSVC-ABI source (C, C++ or assembly) linked by lld against the Microsoft runtime's exports, run with
+    /// the runtime DLLs.
     Msvc,
+    /// The same, but run without them: the host provides the imports.
+    MsvcHost,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +53,8 @@ const CASES: &[Case] = &[
     c("tiny_dll", "tiny_dll_caller.c", &["tiny_dll"]),
     Case { name: "cxx_eh_fh3", source: "msvc_cxx_eh_test.cpp", kind: Kind::Msvc },
     Case { name: "cxx_eh_fh3_hard", source: "msvc_cxx_eh_hard_test.cpp", kind: Kind::Msvc },
+    Case { name: "seh_host", source: "msvc_seh_test.c", kind: Kind::MsvcHost },
+    Case { name: "seh_runtime_dll", source: "msvc_seh_test.c", kind: Kind::Msvc },
     Case { name: "cxx_eh_fh4", source: "msvc_fh4_test.S", kind: Kind::Msvc },
 ];
 
@@ -107,7 +112,7 @@ fn run_case(case: &Case, dir: &Path) -> Outcome {
     run.arg("run").arg(&exe).current_dir(dir);
     let built = match case.kind {
         Kind::C(libs) => build_c(case, libs, &sources, dir, &exe, &mut run),
-        Kind::Msvc => build_msvc(case, &sources, dir, &exe, &mut run),
+        Kind::Msvc | Kind::MsvcHost => build_msvc(case, &sources, dir, &exe, &mut run),
     };
     if let Err(outcome) = built {
         return outcome;
@@ -216,8 +221,14 @@ fn build_c(
 }
 
 fn build_msvc(case: &Case, sources: &Path, dir: &Path, exe: &Path, run: &mut Command) -> Result<(), Outcome> {
-    let Some(runtime) = std::env::var_os("HAYT_MSVC_RUNTIME_DIR").map(PathBuf::from) else {
-        return Err(Outcome::NotRun("set HAYT_MSVC_RUNTIME_DIR to the Microsoft runtime DLLs' folder".into()));
+    let runtime = match case.kind {
+        Kind::MsvcHost => None,
+        _ => match std::env::var_os("HAYT_MSVC_RUNTIME_DIR") {
+            Some(dir) => Some(PathBuf::from(dir)),
+            None => {
+                return Err(Outcome::NotRun("set HAYT_MSVC_RUNTIME_DIR to the Microsoft runtime DLLs' folder".into()));
+            }
+        },
     };
     let llvm = |name: &str| {
         let homebrew = Path::new("/opt/homebrew/opt/llvm/bin").join(name);
@@ -225,7 +236,8 @@ fn build_msvc(case: &Case, sources: &Path, dir: &Path, exe: &Path, run: &mut Com
     };
     let mut libs = Vec::new();
     for (dll, exports) in [
-        ("vcruntime140", "_CxxThrowException\n__CxxFrameHandler3\n"),
+        ("vcruntime140", "_CxxThrowException\n__CxxFrameHandler3\n__C_specific_handler\n"),
+        ("kernel32", "RaiseException\nExitProcess\n"),
         ("vcruntime140_1", "__CxxFrameHandler4\n"),
     ] {
         let def = dir.join(format!("{dll}.def"));
@@ -242,6 +254,8 @@ fn build_msvc(case: &Case, sources: &Path, dir: &Path, exe: &Path, run: &mut Com
     compile.args(["-target", "x86_64-pc-windows-msvc", "-c"]);
     if cpp {
         compile.args(["-O1", "-fno-builtin", "-ffreestanding", "-fexceptions", "-fcxx-exceptions"]);
+    } else if case.source.ends_with(".c") {
+        compile.args(["-O1", "-fno-builtin", "-ffreestanding", "-fms-extensions", "-fms-compatibility"]);
     }
     compile.arg(sources.join(case.source)).arg("-o").arg(&object);
     tool(compile)?;
@@ -250,6 +264,8 @@ fn build_msvc(case: &Case, sources: &Path, dir: &Path, exe: &Path, run: &mut Com
     link.args(["/entry:_start", "/subsystem:console", "/nodefaultlib"]).arg(&object).args(libs);
     link.arg(format!("/out:{}", exe.display()));
     tool(link)?;
-    run.arg("--dll-dir").arg(runtime);
+    if let Some(runtime) = runtime {
+        run.arg("--dll-dir").arg(runtime);
+    }
     Ok(())
 }

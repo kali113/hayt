@@ -526,11 +526,87 @@ unsafe extern "C" fn win32_raise_exception(cpu: *mut Cpu) {
     std::process::abort();
 }
 
+const EXCEPTION_CONTINUE_EXECUTION: i32 = 0;
+const EXCEPTION_CONTINUE_SEARCH: i32 = 1;
+
+/// One entry of a `__try` function's scope table: RVAs of the guarded range, of the filter or `__finally` block
+/// (1 is a filter that always takes the exception) and of the `__except` block (0 for `__finally`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Scope {
+    begin: u32,
+    end: u32,
+    handler: u32,
+    target: u32,
+}
+
+/// `__C_specific_handler`, the language handler of `__try`, for a program that does not bring its runtime DLL.
+extern "C" fn c_specific_handler(
+    record: *mut ExceptionRecord,
+    frame: u64,
+    context: *mut u8,
+    dispatcher: *mut DispatcherContext,
+) -> i32 {
+    // SAFETY: the four pointers of a language handler, and the scope table is its handler data.
+    let (dc, flags) = unsafe { (&mut *dispatcher, (*record).exception_flags) };
+    let base = dc.image_base;
+    let count = unsafe { dc.handler_data.cast::<u32>().read_unaligned() };
+    let scope = |i: u32| unsafe { dc.handler_data.add(4 + i as usize * 16).cast::<Scope>().read_unaligned() };
+    let pc = dc.control_pc - base;
+    let target_ip = dc.target_ip.wrapping_sub(base);
+    let inside = |s: &Scope, at: u64| at >= u64::from(s.begin) && at < u64::from(s.end);
+
+    for i in dc.scope_index..count {
+        let s = scope(i);
+        if !inside(&s, pc) {
+            continue;
+        }
+        if flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND) == 0 {
+            // Looking for who takes it.
+            if s.target == 0 {
+                continue;
+            }
+            let verdict = if s.handler == 1 {
+                1
+            } else {
+                let pointers = [record as u64, context as u64];
+                let args = [pointers.as_ptr() as u64, frame];
+                hayt_rt::call_guest(base + u64::from(s.handler), &args, 0).0 as i32
+            };
+            if verdict < 0 {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if verdict > 0 {
+                // SAFETY: a live record; `__except` is given its code.
+                let code = u64::from(unsafe { (*record).exception_code });
+                // Does not return: it resumes in this frame at the `__except` block.
+                rtl_unwind_ex(frame, base + u64::from(s.target), record, code, context, dc.history_table);
+            }
+        } else {
+            // Unwinding: run the `__finally` blocks being left, not those the target is still inside.
+            if flags & EXCEPTION_TARGET_UNWIND != 0 && inside(&s, target_ip) {
+                break;
+            }
+            if s.target != 0 {
+                if flags & EXCEPTION_TARGET_UNWIND != 0 && target_ip == u64::from(s.target) {
+                    break;
+                }
+                continue;
+            }
+            // Before the call, so an exception inside the block does not run it again.
+            dc.scope_index = i + 1;
+            let _ = hayt_rt::call_guest(base + u64::from(s.handler), &[1, frame], 0);
+        }
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
 pub fn imports() -> Vec<Import> {
     vec![
         Import { name: "RtlVirtualUnwind", binding: Binding::Typed(rtl_virtual_unwind as *const c_void, "iiiiiiii>i") },
         Import { name: "RtlUnwind", binding: Binding::Typed(rtl_unwind as *const c_void, "iiii>v") },
         Import { name: "RtlUnwindEx", binding: Binding::Typed(rtl_unwind_ex as *const c_void, "iiiiii>v") },
         Import { name: "RaiseException", binding: Binding::Raw(win32_raise_exception) },
+        Import { name: "__C_specific_handler", binding: Binding::Typed(c_specific_handler as *const c_void, "iiii>w") },
     ]
 }
