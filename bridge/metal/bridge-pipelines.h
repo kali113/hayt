@@ -40,6 +40,7 @@ static unsigned release_one(u64 handle)
             }
         }
         direct_released(object);
+        hold_until_handled(object);
         return from_heap ? is_tex ? 3 : 1 : 0;
     }
 }

@@ -2786,6 +2786,7 @@ static NTSTATUS submit(void *p)
         }];
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rt_scratch_serial_slot) *rt_scratch_serial_slot = serial;
+        atomic_store(&m3_committed, serial); // before the commit: the event cannot be ahead of it
         [commands encodeSignalEvent:event value:serial];
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) { gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy); }
@@ -2832,6 +2833,7 @@ static NTSTATUS submit(void *p)
                 else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
+            held_drain(serial);
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}

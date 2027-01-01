@@ -155,6 +155,40 @@ static u64 last_serial;
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
+// Metal 3 command buffers keep nothing alive. The event, and with it the title's fence, says a serial is done before
+// Metal has completed its command buffer, so what is let go of in between is held for the completed handler.
+static _Atomic u64 m3_committed, m3_handled;
+static os_unfair_lock held_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *held_objects;
+static NSMutableArray<NSNumber *> *held_serials; // rising, beside `held_objects`
+
+static void hold_until_handled(id object)
+{
+    const u64 done = event.signaledValue;
+    if (!object || done <= atomic_load(&m3_handled) || done > atomic_load(&m3_committed)) return;
+    os_unfair_lock_lock(&held_lock);
+    if (!held_objects) { held_objects = [NSMutableArray new]; held_serials = [NSMutableArray new]; }
+    [held_objects addObject:object];
+    [held_serials addObject:@(MAX(done, held_serials.lastObject.unsignedLongLongValue))];
+    os_unfair_lock_unlock(&held_lock);
+}
+
+// From the completed handler of `serial`'s command buffer.
+static void held_drain(u64 serial)
+{
+    atomic_store(&m3_handled, serial);
+    NSArray *dead = nil; // deallocated outside the lock
+    os_unfair_lock_lock(&held_lock);
+    NSUInteger n = 0;
+    while (n < held_serials.count && held_serials[n].unsignedLongLongValue <= serial) n++;
+    if (n) {
+        dead = [held_objects subarrayWithRange:NSMakeRange(0, n)];
+        [held_objects removeObjectsInRange:NSMakeRange(0, n)];
+        [held_serials removeObjectsInRange:NSMakeRange(0, n)];
+    }
+    os_unfair_lock_unlock(&held_lock);
+    (void)dead;
+}
 // HAYT_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;

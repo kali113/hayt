@@ -176,7 +176,10 @@ static int icb_take(int mesh, u64 want, u64 done_serial)
     id<MTLIndirectCommandBuffer> made = [device newIndirectCommandBufferWithDescriptor:d maxCommandCount:(NSUInteger)room
         options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!made) return -1;
-    if (icb_pool[mesh][free_slot].commands) unresident(icb_pool[mesh][free_slot].commands);
+    if (icb_pool[mesh][free_slot].commands) {
+        unresident(icb_pool[mesh][free_slot].commands);
+        hold_until_handled(icb_pool[mesh][free_slot].commands);
+    }
     icb_pool[mesh][free_slot].commands = made;
     icb_pool[mesh][free_slot].room = room;
     make_resident(made);
