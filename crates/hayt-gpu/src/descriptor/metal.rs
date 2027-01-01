@@ -1012,11 +1012,11 @@ pub(crate) struct MetalHeap {
     /// A view heap's view-stride table.
     strides: Option<Ours>,
     /// Slots currently viewing a depth/stencil texture: `(texture, unordered)`.
-    depth_slots: RwLock<HashMap<u32, (Arc<crate::metal::texture::MetalTexture>, bool)>>,
+    depth_slots: RwLock<U32Map<(Arc<crate::metal::texture::MetalTexture>, bool)>>,
     /// Lock-free bitset mirroring keys in `depth_slots` so non-depth slots skip locking.
     depth_bits: Box<[AtomicU64]>,
     /// Slots holding an unordered view of a texture kind named by `crate::texback`.
-    texback_slots: RwLock<HashMap<u32, usize>>,
+    texback_slots: RwLock<U32Map<usize>>,
     /// Lock-free bitset mirroring keys in `texback_slots`.
     texback_bits: Box<[AtomicU64]>,
     /// Unified lock-free bitset mirroring `depth_bits | texback_bits` so hot loops load one word.
@@ -1236,9 +1236,9 @@ impl MetalHeap {
             forgotten_epoch: AtomicU64::new(0),
             memory: None,
             strides: None,
-            depth_slots: RwLock::new(HashMap::new()),
+            depth_slots: RwLock::default(),
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            texback_slots: RwLock::new(HashMap::new()),
+            texback_slots: RwLock::default(),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             attached_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             attached_count: AtomicU32::new(0),
@@ -3924,7 +3924,7 @@ impl MetalHeap {
         let me = self as *const MetalHeap as usize;
         {
             let mut uses = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
-            uses.get_or_insert_with(HashMap::new).entry(wrap_id).or_default().insert((me, chunk));
+            uses.get_or_insert_with(UseMap::default).entry(wrap_id).or_default().insert((me, chunk));
         }
         self.chunk_mark_wrap(chunk, wrap_id);
     }
@@ -3948,7 +3948,7 @@ impl MetalHeap {
             }
             {
                 let mut uses = USES[shard].lock().unwrap_or_else(|e| e.into_inner());
-                let map = uses.get_or_insert_with(HashMap::new);
+                let map = uses.get_or_insert_with(UseMap::default);
                 let mut prev = (0u64, u32::MAX);
                 for &(wrap_id, chunk) in &items[i..j] {
                     if (wrap_id, chunk) == prev {
@@ -3985,7 +3985,8 @@ static LIVE: Mutex<Option<HashMap<usize, Weak<MetalHeap>>>> = Mutex::new(None);
 /// contain slots made from that wrap (`forget_uses` scans each chunk's
 /// `slot_wraps` under `BUILDING.write()`).
 const USE_SHARDS: usize = 64;
-type UseMap = HashMap<u64, std::collections::HashSet<(usize, u32)>>;
+/// (Mixed: all ids of a shard have the same low bits.)
+type UseMap = crate::mix_hash::MixMap<u64, crate::mix_hash::MixSet<(usize, u32)>>;
 static USES: [Mutex<Option<UseMap>>; USE_SHARDS] = [const { Mutex::new(None) }; USE_SHARDS];
 
 #[inline]

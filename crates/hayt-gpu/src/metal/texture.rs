@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::format::{self, mtl};
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
+use crate::mix_hash::MixMap;
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
 
@@ -216,7 +217,7 @@ pub(crate) struct MetalTexture {
     /// Heap slots that show it now, by their view's first level (0, 1, 2, 3
     /// or coarser): for [`refit`] and the census.
     slot_levels: [AtomicU32; 4],
-    views: RwLock<HashMap<ViewKey, Object>>,
+    views: RwLock<MixMap<ViewKey, Object>>,
     /// Finest mip levels the title has that this texture leaves out
     /// (`HAYT_METAL_TEX_MIP_DROP`, memory on small Macs): level `n` of the
     /// title is level `n - drop` here. `width`, `height` and `mips` stay the
@@ -367,7 +368,7 @@ impl Drop for MetalTexture {
 const TEXTURE_SHARDS: usize = 64;
 
 struct TextureShardInner {
-    map: HashMap<(MemoryKey, u64), Arc<MetalTexture>>,
+    map: MixMap<(MemoryKey, u64), Arc<MetalTexture>>,
     /// Secondary index from base memory address to `map` keys for O(1) eviction.
     by_memory: HashMap<usize, Vec<(MemoryKey, u64)>>,
     /// Bumped on every `forget_at` touching this shard so unlocked `make()`
@@ -378,7 +379,7 @@ struct TextureShardInner {
 impl TextureShardInner {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            map: MixMap::default(),
             by_memory: HashMap::new(),
             forget_gen: 0,
         }
@@ -2909,7 +2910,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         copied_unwatched: AtomicBool::new(false),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
-        views: RwLock::new(HashMap::new()),
+        views: RwLock::new(MixMap::default()),
         drop,
         floor,
         finer_since: AtomicU64::new(u64::MAX),
@@ -4372,7 +4373,7 @@ impl MetalTexture {
                         copied_unwatched: AtomicBool::new(false),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
-                        views: RwLock::new(HashMap::new()),
+                        views: RwLock::new(MixMap::default()),
                         drop: 0,
                         floor: 0,
                         finer_since: AtomicU64::new(u64::MAX),
@@ -6200,7 +6201,7 @@ pub(crate) mod tests {
             listed: AtomicBool::new(false),
             last_used: AtomicU64::new(0),
             est_bytes: 0,
-            views: RwLock::new(HashMap::new()),
+            views: RwLock::new(MixMap::default()),
             drop: 0,
             floor: 0,
             finer_since: AtomicU64::new(u64::MAX),
@@ -6272,7 +6273,7 @@ pub(crate) mod tests {
             last_view: Default::default(),
             views_made: Default::default(),
             slot_levels: Default::default(),
-            views: RwLock::new(HashMap::new()),
+            views: RwLock::new(MixMap::default()),
             drop: 0,
             floor: 0,
             finer_since: AtomicU64::new(u64::MAX),

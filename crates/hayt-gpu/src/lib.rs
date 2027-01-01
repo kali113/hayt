@@ -188,6 +188,9 @@ mod metal {
     #[cfg(test)]
     mod once;
 }
+// mac: a quick hasher for hot tables with pairs, addresses and whole descriptions as keys; plain std.
+#[cfg(any(windows, test))]
+mod mix_hash;
 // mac: which textures `HAYT_METAL_TEX_MIP_DROP` takes levels from; plain std.
 #[cfg(any(windows, test))]
 mod mip_rule;
