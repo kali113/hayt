@@ -1138,15 +1138,15 @@ struct QuickPerformanceBar: View {
             FixedWidthPopUpButton(
                 items: capChoices,
                 selection: s.settings.values["HAYT_FPS_CAP"],
-                width: 98,
+                width: 108,
                 separatorAfterFirst: true,
                 accessibilityLabel: "Frame-rate limit"
             ) { selection in
                 s.settings.values["HAYT_FPS_CAP"] = selection
             }
-            .frame(width: 98)
+            .frame(width: 108)
             .disabled(s.running)
-            .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
+            .help("Caps your frame rate for steadier pacing. Game default keeps 30 FPS native; Uncapped unlocks up to 240 FPS.")
         }
     }
 
@@ -1199,15 +1199,18 @@ struct QuickPerformanceBar: View {
                (env["HAYT_FPS_CAP"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || env["HAYT_FPS_CAP"] == "0",
                let native = Int((env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
                native > 0 {
+                if native >= 240 { return "Auto (Uncapped)" }
                 let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
                 return "Auto (\(native * mult) FPS)"
             }
-            return "Uncapped"
+            return "Game default"
         }()
         let capChoices: [DropdownChoice] = [DropdownChoice(nil, capDefaultLabel)]
-            + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map { DropdownChoice($0.0, $0.1) }
+            + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map {
+                DropdownChoice($0.0, $0.0 == "uncapped" ? "Uncapped" : $0.1)
+            }
         let skipChoices: [DropdownChoice] = [
             DropdownChoice(nil, "Off"),
             DropdownChoice("intro", "Intro movies"),
@@ -1432,7 +1435,10 @@ struct OptionRow: View {
             if hdrBlocked { return "No HDR display detected on this Mac." }
             if hudScaleBlocked { return "Turn on Frame rate and pipeline progress above to adjust overlay size." }
             if fullReflectionsBlocked { return "Requires Hardware or Compute rays." }
-            if fgPausedByCap { return "Paused while Frame-rate limit is below 60 FPS (choose 60 FPS or Uncapped to re-enable)." }
+            if fgPausedByCap { return "Paused while Frame-rate limit is below 60 FPS (choose 60 FPS, Uncapped, or Game default to re-enable)." }
+            if opt.id == "HAYT_FPS_CAP" && s.settings.fpsCapUncapped {
+                return "Unlocks the title’s native frame-rate limit up to 240 FPS while keeping physics and driving at normal speed."
+            }
             if opt.id == "HAYT_FPS_CAP", let cap = s.settings.fpsCapValue {
                 if cap < 60 {
                     return "Locked at \(cap) FPS — frame generation pauses automatically below 60 FPS for lower latency and steady pacing."
@@ -1462,7 +1468,7 @@ struct OptionRow: View {
             }
             if opt.id == "RAYS" { return s.settings.lightingHint }
             if opt.id == upscaler.id { return s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) }
-            if opt.id == wineRuntime.id { return s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: s.mastInstalled) }
+            if opt.id == wineRuntime.id { return s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: s.mastInstalled, legacyLoader: s.arm64LegacyLoader) }
             return opt.hint
         }()
         let hint = dynamicSliderSuffix.map { baseHint.isEmpty ? $0 : "\(baseHint) \($0)" } ?? baseHint
@@ -1782,14 +1788,14 @@ struct OptionRow: View {
         for (value, label) in choices {
             let itemLabel: String
             if opt.id == wineRuntime.id {
-                itemLabel = s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: mastOk)
+                itemLabel = s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: mastOk, legacyLoader: s.arm64LegacyLoader)
             } else if opt.id == "HAYT_METALFX_FG" && value == "redstone" && !s.redstoneInstalled {
                 itemLabel = label + " (not installed)"
             } else {
                 itemLabel = s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
             }
             let runtimeDisabled = opt.id == wineRuntime.id && (
-                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
+                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch || s.arm64LegacyLoader))
                 || (value == "arm64-fex" && !s.arm64Installed)
                 || (value == "arm64-mast" && !mastOk))
             let redstoneDisabled = opt.id == "HAYT_METALFX_FG" && value == "redstone" && !s.redstoneInstalled
@@ -1864,6 +1870,7 @@ struct OptionRow: View {
             if (rawCap.isEmpty || rawCap == "0"),
                let native = Int((cfg.env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
                native > 0 {
+                if native >= 240 { return "Auto (Uncapped · 240)" }
                 let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 if fgOn {

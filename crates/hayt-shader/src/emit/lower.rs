@@ -52,7 +52,7 @@ pub(crate) use mesh::pull_prep_program;
 #[cfg(test)]
 pub(crate) use mesh::{PULL_CLAIM_BYTES, pull_prep, pull_refused, pull_vertex};
 pub use mesh::{
-    PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
+    PULL_CROWDED_AT, PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
 };
 mod mesh_run;
 pub(crate) use mesh_run::run_sum_program;
@@ -151,6 +151,8 @@ pub(crate) struct Lowered {
     /// a table), and whether as unordered access views.
     pub heap: bool,
     pub heap_writes: bool,
+    /// `emit::HostShader::reach`.
+    pub reach: super::Reach,
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
     pub view_marks: bool,
@@ -1832,6 +1834,10 @@ impl<'a> Lower<'a> {
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
+            reach: super::Reach {
+                stores: self.uav_handle || self.heap[1] || self.s.m.declares(|f| f.starts_with("atomic") || f.contains("Store")),
+                textures: self.s.m.declares(|f| f.starts_with("texture") || f.starts_with("sample") || f.starts_with("calculateLOD")),
+            },
             view_marks: self.s.view_writes.is_some(),
             used_native_tex_atomic64: self.s.used_native_tex_atomic64,
             used_hair_order: self.s.used_hair_order,
@@ -1946,7 +1952,7 @@ impl<'a> Lower<'a> {
                     self.s.prims.clear();
                     self.s.mesh = None;
                     self.s.m.geometry_math = true;
-                    let (vertex, stride) = mesh::pull_vertex_program(&outputs, self.x.mac.air_bounds_check);
+                    let (vertex, stride) = mesh::pull_vertex_program(&outputs, self.x.mac.pull_unread, self.x.mac.air_bounds_check);
                     let compute = self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, false, None);
                     super::with_pull_part(&compute, stride, &vertex)
                 } else {

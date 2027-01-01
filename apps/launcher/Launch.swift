@@ -39,7 +39,7 @@ struct Option: Identifiable {
         case "HAYT_KEYS": "Off (default)"
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
-        case "HAYT_FPS_CAP": "Uncapped (default)"
+        case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX": "Off (default)"
@@ -277,9 +277,9 @@ let display = [
            "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; 3× and 4× are built for 120 Hz displays."),
     Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
            "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
-    Option("FPS_CAP", "Frame-rate limit", "30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
-           "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Hayt coordinates frame generation automatically.",
-           detail: "Below 60 FPS, Hayt pauses frame generation and renders natively at your chosen cap for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
+    Option("FPS_CAP", "Frame-rate limit", "uncapped:Uncapped (up to 240 FPS)|30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
+           "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Game default keeps the title’s built-in 30 FPS native limit.",
+           detail: "Game default leaves the title’s built-in 30 FPS native limit alone (60 displayed with 2× frame generation; 20 native on fanless MacBook Air). Uncapped unlocks the title’s frame-rate limit up to 240 FPS while keeping physics, animations, and driving at normal speed. Below 60 FPS, Hayt pauses frame generation and renders natively for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display.", controlStyle: .segmented),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Renders HDR10 highlights on displays with HDR (EDR) headroom.",
@@ -1021,21 +1021,29 @@ struct Settings: Codable {
         return raw.isEmpty ? "default" : raw
     }
 
-    func runtimeLabel(_ value: String, _ label: String, arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false) -> String {
+    func runtimeLabel(_ value: String, _ label: String, arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
         switch value {
-        case "arm64-crossarch": return (arm64Installed && crossArch) ? label : label + " (not installed)"
+        case "arm64-crossarch":
+            if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
+            return (arm64Installed && crossArch) ? label : label + " (not installed)"
         case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
         case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
     }
 
-    func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false) -> String {
+    func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
         if mastInstalled && arm64Installed {
+            if legacyLoader {
+                return "Mast Framework is ready (recommended and faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader)."
+            }
             return "Mast Framework is ready (recommended). Native ARM64 Wine 12 is also installed."
         }
         if mastInstalled {
             return "Mast Framework is ready."
+        }
+        if arm64Installed && legacyLoader {
+            return "Native ARM64 Wine 12 is running with the auto-fetched macOS 12 SDK loader, which supports FEX-darwin only (Apple CrossArch requires an SDK 13+ signed loader). Mast Framework is faster and recommended."
         }
         if arm64Installed && crossArch {
             return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin. Install Mast Framework on System to switch."
@@ -1554,6 +1562,10 @@ struct Settings: Codable {
     func isRedstoneActive(redstoneInstalled: Bool) -> Bool {
         values["HAYT_METALFX_FG"] == "redstone"
             || (values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip)
+    }
+
+    var fpsCapUncapped: Bool {
+        values["HAYT_FPS_CAP"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "uncapped"
     }
 
     var fpsCapValue: Int? {
@@ -2646,7 +2658,9 @@ sys.exit(1)
             return "mast"
         }
         if arm64WineDir(root: root, cache: cache) != nil {
-            return arm64CrossArchInstalled(root: root, cache: cache) ? "crossarch" : "fex"
+            let hasCrossArch = arm64CrossArchInstalled(root: root, cache: cache)
+            let legacyLoader = arm64CrossArchBlockedByLegacyLoader(root: root, cache: cache)
+            return (hasCrossArch && !legacyLoader) ? "crossarch" : "fex"
         }
         return "mast"
     }
@@ -2674,6 +2688,131 @@ sys.exit(1)
         return fm.fileExists(atPath: dir.appendingPathComponent("lib/external/CrossArchitecture.framework").path)
             && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-unix/libcrossarchitecture.so").path)
             && fm.fileExists(atPath: dir.appendingPathComponent("lib/wine/aarch64-windows/libcrossarchitecture.dll").path)
+    }
+
+    /// Parses the major macOS SDK version from `otool -arch arm64 -l` output for a `wine.app` loader.
+    static func parseLoaderSdkMajor(otoolOutput: String) -> Int? {
+        var inVersion = false
+        for line in otoolOutput.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard let first = parts.first else { continue }
+            let second = parts.dropFirst().first
+            if first == "Load" && second == "command" {
+                inVersion = false
+            } else if first == "cmd" && (second == "LC_BUILD_VERSION" || second == "LC_VERSION_MIN_MACOSX") {
+                inVersion = true
+            } else if inVersion && first == "sdk", let ver = second {
+                let majorStr = ver.split(separator: ".").first ?? ver
+                if let major = Int(majorStr), major > 0 { return major }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// Returns the major macOS SDK version of `<wine_dir>/lib/wine/aarch64-unix/wine.app`, or nil when unavailable.
+    static func arm64LoaderSdkMajor(root: URL, cache: URL = arm64Cache) -> Int? {
+        guard let dir = arm64WineDir(root: root, cache: cache) else { return nil }
+        let bin = dir.appendingPathComponent("lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine")
+        guard FileManager.default.fileExists(atPath: bin.path) else { return nil }
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/otool")
+        p.arguments = ["-arch", "arm64", "-l", bin.path]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        return parseLoaderSdkMajor(otoolOutput: String(decoding: data, as: UTF8.self))
+    }
+
+    /// True when ARM64 Wine is installed with a macOS SDK < 13.0 `wine.app` loader (where
+    /// `libcrossarchitecture.so` traps on `os_set_custom_x18_abi_enabled`).
+    static func arm64CrossArchBlockedByLegacyLoader(root: URL, cache: URL = arm64Cache) -> Bool {
+        guard arm64Installed(root: root, cache: cache),
+              let sdk = arm64LoaderSdkMajor(root: root, cache: cache) else { return false }
+        return sdk > 0 && sdk < 13
+    }
+
+    static func formatByteCount(_ bytes: UInt64) -> String {
+        if bytes >= 1_073_741_824 {
+            return String(format: "%.1f GB", Double(bytes) / 1_073_741_824.0)
+        }
+        if bytes >= 1_048_576 {
+            return String(format: "%.0f MB", Double(bytes) / 1_048_576.0)
+        }
+        if bytes > 0 {
+            return String(format: "%.0f KB", max(1.0, Double(bytes) / 1_024.0))
+        }
+        return "0 MB"
+    }
+
+    static func probeStorageCleanup(root: URL) -> StorageCleanupReport? {
+        guard let cli = RunConfigBridge.cliBinary(root: root) else { return nil }
+        let p = Process()
+        let out = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = cli
+        p.arguments = ["clean", "--json"]
+        p.environment = baseEnvironment
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        return try? JSONDecoder().decode(StorageCleanupReport.self, from: data)
+    }
+
+    static func parseStorageCleanupOutput(exitCode: Int32, stdout: Data, stderr: Data) -> (ok: Bool, report: StorageCleanupReport?, message: String) {
+        let errMsg = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let report = try? JSONDecoder().decode(StorageCleanupReport.self, from: stdout) {
+            let freed = formatByteCount(report.freed_bytes)
+            if exitCode == 0 && report.errors.isEmpty {
+                return (true, report, report.freed_bytes > 0 ? "Freed \(freed). Saves, shader caches, and active runtimes were untouched." : "Already clean — nothing to remove.")
+            }
+            if !report.errors.isEmpty {
+                let joined = report.errors.joined(separator: "; ")
+                if report.freed_bytes > 0 {
+                    return (true, report, "Freed \(freed) with \(report.errors.count) warning(s): \(joined)")
+                }
+                return (false, report, "Cleanup failed: \(joined)")
+            }
+            return (false, report, errMsg.isEmpty ? "Cleanup failed (exit \(exitCode))." : errMsg)
+        }
+        if exitCode != 0 {
+            return (false, nil, errMsg.isEmpty ? "Cleanup failed (exit \(exitCode))." : errMsg)
+        }
+        return (true, nil, "Cleanup finished.")
+    }
+
+    static func runStorageCleanup(root: URL, includeWineRuntime: Bool) -> (ok: Bool, report: StorageCleanupReport?, message: String) {
+        guard let cli = RunConfigBridge.cliBinary(root: root) else {
+            return (false, nil, "Hayt CLI not found.")
+        }
+        let p = Process()
+        let out = Pipe()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = cli
+        var args = ["clean", "--apply", "--all-build"]
+        if includeWineRuntime {
+            args.append("--wine-runtime")
+        }
+        args.append("--json")
+        p.arguments = args
+        p.environment = baseEnvironment
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch {
+            return (false, nil, error.localizedDescription)
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return parseStorageCleanupOutput(exitCode: p.terminationStatus, stdout: data, stderr: errData)
     }
 
     /// Native ARM64 Wine setup (System page): runs ./setup.sh --wine.
@@ -3083,12 +3222,34 @@ extension Settings {
         else if rtRaw.contains("fex") { rtShort = "FEX" }
         else { rtShort = "Mast" }
         var parts = [presetLabel, outText, rayText, upText, fgText]
-        if let cap = fpsCapValue {
+        if fpsCapUncapped {
+            parts.append("Uncapped FPS")
+        } else if let cap = fpsCapValue {
             parts.append("\(cap) FPS cap")
         }
         parts.append(rtShort)
         return parts.joined(separator: " · ")
     }
+}
+
+struct StorageCleanupItem: Decodable, Equatable, Sendable {
+    let category: String
+    let label: String
+    let path: String
+    let bytes: UInt64
+    let removed: Bool
+}
+
+struct StorageCleanupReport: Decodable, Equatable, Sendable {
+    let applied: Bool
+    let mast_ready: Bool
+    let build_bytes: UInt64
+    let wine_build_bytes: UInt64
+    let cargo_build_bytes: UInt64
+    let wine_runtime_bytes: UInt64
+    let freed_bytes: UInt64
+    let items: [StorageCleanupItem]
+    let errors: [String]
 }
 
 enum SetupKind: String, Equatable, Sendable {

@@ -719,6 +719,8 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
+    /// What its code may reach, through whatever it takes its views from.
+    pub reach: Reach,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
@@ -732,6 +734,16 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
+}
+
+/// What a program's code may reach ([`HostShader::reach`]): `false` where it certainly does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// It writes a buffer or a texture, whether through a table, the heap, a root view or title
+    /// memory (the page marks count too).
+    pub stores: bool,
+    /// It reads a texture. (Typed buffers are buffers.)
+    pub textures: bool,
 }
 
 impl HostShader {
@@ -753,6 +765,7 @@ impl HostShader {
             view_addresses,
             heap,
             heap_writes,
+            reach: _,
             view_marks,
             host_reads,
         } = self;
@@ -860,6 +873,10 @@ pub struct Options {
     /// (in a part of the container, [`pull_split`]). The translation differs, so the shader cache
     /// keys on it.
     pub mesh_pull: bool,
+    /// With `mesh_pull`: the channels of a vertex the pixel program does not read, four bits a row
+    /// of the signature ([`pull_unread`]). They are not written to the ring, and the vertex program
+    /// gives 0 there. In the shader cache's key.
+    pub pull_unread: u128,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1583,7 +1600,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 pub use lower::{
-    PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
+    PULL_CROWDED_AT, PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
 };
 
 /// The container of the program that claims a pulled draw's place in the ring (`lower::mesh`).
@@ -1598,6 +1615,37 @@ pub fn pull_split(host: &mut HostShader) -> Option<(u32, Vec<u8>)> {
     host.dxil = rest;
     let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
     Some((stride, data[4..].to_vec()))
+}
+
+/// [`Options::pull_unread`] of a mesh program drawn with pixel program `pixel` (or with none), from
+/// both programs' translations: 0, every channel is written, where it is not plain that each thing
+/// the pixel program reads is one the mesh program names. After ZverDVD's
+/// `VICTORY_METAL_PULL_LEAN=reads` (GPL-3.0-or-later; see NOTICE).
+pub fn pull_unread(mesh: &[u8], pixel: Option<&[u8]>) -> u128 {
+    let list = |dxil: &[u8], part| {
+        let c = Container::parse(dxil).ok()?;
+        signature(c.part(part)?.data).ok()
+    };
+    let unread = || {
+        let outputs = list(mesh, FourCC::OSG1)?;
+        let named = |e: &container::SigElement| (e.name.to_ascii_uppercase(), e.index);
+        let arbitrary = || outputs.iter().filter(|e| e.kind == 0).filter_map(|e| Some((e, e.row.filter(|r| *r < 32)?)));
+        let mut read = 0u128;
+        if let Some(pixel) = pixel {
+            let inputs = list(pixel, FourCC::ISG1)?;
+            for (key, channels) in pixel_input_reads(pixel).ok()? {
+                let (_, row) = arbitrary().find(|(e, _)| named(e) == key)?;
+                read |= u128::from(channels & 15) << (4 * row);
+                // (And by place, should the two name one row apart.)
+                for row in inputs.iter().filter(|e| e.kind == 0 && named(e) == key).filter_map(|e| e.row.filter(|r| *r < 32)) {
+                    read |= u128::from(channels & 15) << (4 * row);
+                }
+            }
+        }
+        let written = arbitrary().fold(0u128, |all, (e, row)| all | u128::from(((1u8 << e.cols) - 1) << e.col) << (4 * row));
+        Some(written & !read)
+    };
+    unread().unwrap_or(0)
 }
 
 /// `container` with part [`PULL_PART`]: the stride and the vertex program's container.
@@ -2291,6 +2339,7 @@ fn emit_form_with_fused(
             air_direct: options.air_direct,
             air_bounds_check: stage_air_bounds_check(options, native.stage),
             mesh_pull: options.mesh_pull,
+            pull_unread: options.pull_unread,
             native_atomics,
             hair_order,
             dual_source: options.dual_source,
@@ -2362,6 +2411,7 @@ fn emit_form_with_fused(
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        reach: l.reach,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
     })
@@ -3038,6 +3088,7 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            reach: Default::default(),
             view_marks: false,
             host_reads: Default::default(),
         };
@@ -3057,6 +3108,7 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
+                reach: Default::default(),
                 view_marks: false,
                 host_reads: Default::default(),
             })

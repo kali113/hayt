@@ -9,6 +9,13 @@
 
 enum { RS_HUD_READY_FRAMES = 8 };
 
+typedef enum {
+    RS_HUD_UNKNOWN = -1,
+    RS_HUD_LEARNT,
+    RS_HUD_LAYER,
+    RS_HUD_PLANE,
+} RsHudMode;
+
 typedef struct {
     uint32_t w, h, outW, outH;
     float sx, sy;
@@ -37,6 +44,17 @@ typedef struct {
     uint32_t frames;
     int fresh;
 } RsHudState;
+
+static inline BOOL rs_hud_mode_changed(RsHudState *s, RsHudMode previous, RsHudMode current)
+{
+    if (previous == current) return NO;
+    if (current == RS_HUD_PLANE && s->tiles) {
+        // Clear the old mask when a composited picture next needs learning.
+        s->frames = 0;
+        s->fresh = 1;
+    }
+    return previous != RS_HUD_UNKNOWN;
+}
 
 static inline MTLPixelFormat rs_hud_net_format(MTLPixelFormat fmt)
 {
@@ -307,4 +325,18 @@ static inline void rs_hud_encode_put_learnt(
     [e dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     if (fence) [e updateFence:fence];
     [e endEncoding];
+}
+
+static inline void rs_hud_encode_output(
+    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLFence> fence, RsHudMode mode, id<MTLTexture> made,
+    id<MTLTexture> real_hud, id<MTLTexture> scene_cur, id<MTLTexture> cover, id<MTLTexture> dst, int pq)
+{
+    if (mode == RS_HUD_LAYER) {
+        rs_hud_encode_put_layer(s, cb, fence, made, real_hud, scene_cur, cover, dst, pq);
+    } else if (mode == RS_HUD_PLANE) {
+        // The presenter blends the separate HUD over the generated scene.
+        rs_hud_encode_copy(s, cb, fence, made, dst);
+    } else {
+        rs_hud_encode_put_learnt(s, cb, fence, made, real_hud, dst);
+    }
 }

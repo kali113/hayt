@@ -6,11 +6,12 @@ use super::{ArgFixes, Recording};
 use crate::metal::mesh_pull::{self, Ring};
 use crate::metal::stream::{ArgFix, Indirect, Stream};
 use crate::pipeline::metal::{MetalPipeline, PullPipeline};
+use crate::pull_ring::{Mark, Region};
 
 /// Bytes of the preparing program's arguments: its constants, the title's record and the ring.
-const PREP_ARGS: usize = 48;
+const PREP_ARGS: usize = PREP_RECORD_AT + 16;
 /// Where the record's address is in them.
-const PREP_RECORD_AT: usize = 32;
+const PREP_RECORD_AT: usize = 4 * hayt_shader::emit::PULL_PREP_CONSTANTS as usize;
 
 /// Where a mesh draw's group count is.
 #[derive(Clone, Copy)]
@@ -29,10 +30,11 @@ pub(super) struct PullPass {
     /// Whether a draw of it so far writes memory or views.
     writes: bool,
     jobs: Vec<Job>,
+    /// The ring and the part of it the pass's jobs write.
+    place: Option<(&'static Ring, Region)>,
 }
 
 struct Job {
-    ring: &'static Ring,
     prep: [u8; PREP_ARGS],
     /// The title address of the record the preparing program reads.
     record: Option<u64>,
@@ -41,14 +43,17 @@ struct Job {
     heaps: (crate::metal::Handle, crate::metal::Handle),
     arguments: Vec<u8>,
     fixes: ArgFixes,
+    /// The kernel may read a texture.
+    textures: bool,
 }
 
 impl PullPass {
     /// A render pass starts at the end of `stream`.
     pub(super) fn open(&mut self, stream: &Stream) {
+        // (What draws wrote is settled when their pass ends.)
         self.barriers = stream.barriers();
-        self.writes = false;
         self.jobs.clear();
+        self.place = None;
     }
 
     /// Whether a mesh draw of the open pass may run ahead of it: not after a barrier that may
@@ -81,7 +86,11 @@ impl Recording {
             return None;
         }
         let index = self.pull.jobs.len();
-        let at = Ring::record(index);
+        let part = match self.pull.place {
+            Some((_, part)) => part,
+            None => self.current.stream.pulls.region(ring.bytes, mesh_pull::halved),
+        };
+        let at = part.record(index);
         arguments.get_mut(pull.record_at..pull.record_at + 8)?.copy_from_slice(&(ring.gpu + at).to_le_bytes());
         arguments.get_mut(pull.ring_at..pull.ring_at + 8)?.copy_from_slice(&ring.gpu.to_le_bytes());
         let (direct, record, source) = match groups {
@@ -91,15 +100,15 @@ impl Recording {
         };
         let threads = pull.compute.threads;
         let a_group = u32::try_from(threads.iter().product::<u64>()).ok()?;
-        let constants = ring.constants(index, a_group, pull.stride, direct, crate::mesh_run::n00());
+        let constants = Ring::constants(&part, index, a_group, pull.stride, direct, crate::mesh_run::n00());
         let mut prep = [0u8; PREP_ARGS];
         for (to, from) in prep.as_chunks_mut::<4>().0.iter_mut().zip(constants) {
             *to = from.to_le_bytes();
         }
         prep[PREP_RECORD_AT..PREP_RECORD_AT + 8].copy_from_slice(&source.to_le_bytes());
         prep[PREP_RECORD_AT + 8..].copy_from_slice(&ring.gpu.to_le_bytes());
+        self.pull.place = Some((ring, part));
         self.pull.jobs.push(Job {
-            ring,
             prep,
             record,
             kernel: pull.compute.handle,
@@ -107,6 +116,7 @@ impl Recording {
             heaps,
             arguments: arguments.to_vec(),
             fixes: fixes.clone(),
+            textures: pull.textures,
         });
         Some(at)
     }
@@ -125,20 +135,28 @@ impl Recording {
 
     /// The pass has ended: the claims and kernels of its pulled draws, to go ahead of it.
     pub(super) fn pull_block(&mut self) -> Stream {
-        let block = pull_block(&self.pull.jobs);
-        self.pull.jobs.clear();
+        let jobs = std::mem::take(&mut self.pull.jobs);
+        let textures = (!jobs.is_empty()).then(|| jobs.iter().any(|j| j.textures));
+        let mark = self.current.stream.pulls.passed(self.pull.writes, textures);
+        let block = match self.pull.place.take() {
+            Some((ring, part)) => pull_block(ring, &part, &jobs, mark),
+            None => Stream::default(),
+        };
+        self.pull.writes = false;
         block
     }
 }
 
-/// The commands ahead of a pass with pulled draws: the ring's claim set back (after what drew
-/// before has read it), a claim a draw, then a kernel a draw.
-fn pull_block(jobs: &[Job]) -> Stream {
+/// The commands ahead of a pass with pulled draws: the claim of its part of the ring set back (after
+/// what drew before has read it), a claim a draw, then a kernel a draw.
+fn pull_block(ring: &Ring, part: &Region, jobs: &[Job], mark: Mark) -> Stream {
     let mut block = Stream::default();
-    let Some(first) = jobs.first() else { return block };
-    let ring = first.ring;
-    block.barrier();
-    block.fill(ring.handle, u64::from(hayt_shader::emit::PULL_CURSOR_AT), 4, 0);
+    let edge = |block: &mut Stream, end: bool| match mark.flags(end) {
+        None => block.barrier(),
+        Some(flags) => block.barrier_pull(flags),
+    };
+    edge(&mut block, false);
+    block.fill(ring.handle, part.header + u64::from(hayt_shader::emit::PULL_CURSOR_AT), 4, 0);
     block.barrier();
     for job in jobs {
         block.dispatch(ring.prep, [1, 1, 1], job.heaps, &job.prep, [1, 1, 1]);
@@ -149,10 +167,10 @@ fn pull_block(jobs: &[Job]) -> Stream {
     block.barrier();
     for (index, job) in jobs.iter().enumerate() {
         let what = Indirect::Dispatch { pipeline: job.kernel, threads: job.threads, heaps: job.heaps, arguments: &job.arguments };
-        let at = Ring::record(index) + u64::from(hayt_shader::emit::PULL_DISPATCH_AT);
+        let at = part.record(index) + u64::from(hayt_shader::emit::PULL_DISPATCH_AT);
         block.indirect(what, (ring.handle, at), 12, 1, None, crate::indirect::widest());
         block.fix_bytes(&job.fixes);
     }
-    block.barrier();
+    edge(&mut block, true);
     block
 }

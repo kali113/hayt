@@ -257,7 +257,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hayt-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hayt-core",
  "hayt-formats",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-deflate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cc",
  "miniz_oxide",
@@ -308,14 +308,14 @@ dependencies = [
 
 [[package]]
 name = "hayt-formats"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "hayt-game"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-gpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-hle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "fast-bcpack",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-input"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hayt-core",
  "hayt-game",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-loader"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-mast-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fast-bcpack",
  "hayt-deflate",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-metal-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "hayt-core",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-metal-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows",
  "windows-sys",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-pe"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "object",
  "thiserror",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-pipeline"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-replay"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-shader"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hayt-metal-proto",
  "miniz_oxide",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "hayt-ultrawide"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "miniz_oxide",
 ]
@@ -1130,7 +1130,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",

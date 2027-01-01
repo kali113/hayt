@@ -140,6 +140,7 @@ fn lowered_with(
 
 pub(super) const EARLY: Mac = Mac {
     mesh_pull: false,
+    pull_unread: 0,
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
@@ -341,6 +342,7 @@ fn the_early_depth_option_reaches_the_translation() {
 
 const WRITERS: Mac = Mac {
     mesh_pull: false,
+    pull_unread: 0,
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,

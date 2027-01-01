@@ -194,6 +194,7 @@ for test_script in \
     tools/tests/icb-draws.sh \
     tools/tests/heap-translate.sh \
     tools/tests/mesh-pull.sh \
+    tools/tests/mesh-pull-overlap.sh \
     tools/tests/handoff-gate.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \

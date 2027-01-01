@@ -231,6 +231,11 @@ Adapted code
   ZverDVD by Animacustoms (https://github.com/Animacustoms/ZverDVD, commit
   0796eb3, GPL-3.0-or-later); changed for Hayt: only slots without a texture
   are put off, and none past the list's Close.
+- bridge/metal/tile-kinds.h (`tile_wide`): 16x16 tiles for the large passes of
+  a 16:9 picture on Apple families 7 and 8, adapted from ZverDVD by
+  Animacustoms (https://github.com/Animacustoms/ZverDVD, commit fa7b3366,
+  GPL-3.0-or-later), which has the idea from WinMac (commit e94c844a, Rasmus,
+  GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
@@ -389,6 +394,14 @@ fork are GPL-3.0-or-later. See LICENSE.
   `HostShader::binds_as` in crates/hayt-shader/src/emit/mod.rs) are adapted
   from ZverDVD's VICTORY_METAL_MESH_PULL_MORE (as of commit 0796eb36,
   same address), changed for Hayt: a distance never written clips nothing.
+- `pull_unread` in crates/hayt-shader/src/emit/mod.rs and `pull_places` in
+  lower/mesh.rs: outputs no pixel program reads left out of that form, adapted
+  from ZverDVD's VICTORY_METAL_PULL_LEAN=reads (as of commit fa7b3366, same
+  address, GPL-3.0-or-later), changed for Hayt's linked pairs and signatures.
+- bridge/metal/pull-overlap.h and crates/hayt-gpu/src/pull_ring.rs: kernels of
+  pulled mesh passes beside the drawing before them, in parts of the ring taken
+  by turns, after the description of ZverDVD's VICTORY_METAL_MESH_PULL_AHEAD
+  (as of commit fa7b3366, same address, GPL-3.0-or-later); the code is Hayt's.
 - crates/hayt-shader/src/emit/lower/mesh_run.rs, crates/hayt-gpu/src/mesh_run.rs,
   list/metal/merge.rs and `MergeSlot` in pipeline/metal.rs: neighbouring mesh
   draws that differ only in their user data run as one on Apple GPU families 7

@@ -1,10 +1,10 @@
-// Per-render-pass tile size selection, the table chosen on Apple family 9.
+// Per-render-pass tile size selection: a table surveyed on Apple family 9, and, for 16:9 pictures, one for families 7 and 8.
 // A pass alone gives the same pixels with 32x32, 16x16 and 32x16 tiles. Passes
 // that follow closely on compressed targets do not on Apple family 10 (M5 Pro,
 // macOS 27.3): with 16x16 whole tiles are lost now and then, whatever the
 // passes wait for, and with 32x16 too where nothing orders them
-// (tools/tests/tile-race.sh; one chip measured, M3 and M4 not at all). A title's
-// colour targets and depth are compressed (usage_for), so there the table is not
+// (tools/tests/tile-race.sh; one chip measured, M3, M4, M1 and M2 not at all). A title's
+// colour targets and depth are compressed (usage_for), so there the tables are not
 // applied: tile_kinds_safe.
 //
 // HAYT_METAL_TILE_KINDS=1: apply the table below (Metal 4 queue), on families
@@ -53,6 +53,25 @@ static const uint16_t tile_kinds[][7] = {
     {1536, 1536, 0, 1, 2, 0, 2}, {1728, 1080, 1, 1, 0, 0, 2}, {1728, 1080, 2, 0, 0, 0, 1},
 };
 
+// 16:9 pictures on Apple families 7 and 8 (M1, M2): the title's large passes with depth and 6, 1 or 3 color targets take 16x16
+// tiles, however many draws they hold. Adapted from earlier GPL-3.0-or-later projects (see NOTICE), which surveyed 1280x720,
+// 1120x630 and 896x504 on one M1 Max only. 1120x624 and 960x544 are what Hayt draws at 58 % and 50 % of 1920x1080; neither they
+// nor any size on family 8 were timed. Later families keep the table above alone.
+static const uint16_t tile_wide[][2] = { {1280, 720}, {1120, 624}, {960, 544} };
+
+// 2 (16x16) for such a pass, else 0. `o`: the pass's words.
+static uint32_t tile_wide_side(int family, const u64 *o)
+{
+    if (family != 1007 && family != 1008) return 0;
+    if (!o[40] || o[50] > 1) return 0;
+    int colors = 0;
+    for (int i = 0; i < 8; i++) colors += o[5 * i] != 0;
+    if (colors != 6 && colors != 1 && colors != 3) return 0;
+    for (size_t i = 0; i < sizeof(tile_wide) / sizeof(*tile_wide); i++)
+        if (tile_wide[i][0] == o[48] && tile_wide[i][1] == o[49]) return 2;
+    return 0;
+}
+
 static int tile_survey(void)
 {
     static int on;
@@ -63,22 +82,34 @@ static int tile_survey(void)
 
 static unsigned tile_bits(u64 v) { unsigned n = 0; while (v) { n++; v >>= 1; } return n; }
 
+struct tile_draw_counts { u64 draws, instances; };
+
+static inline void tile_count_draw(struct tile_draw_counts *counts, u64 k, u64 len, const u64 *cmd)
+{
+    if (k == K_DRAW && len == 6) { counts->draws++; counts->instances += cmd[4]; }
+    else if (k == K_DRAW_INDEXED && len == 9) { counts->draws++; counts->instances += cmd[6]; }
+    else if (k == K_DRAW_MESH || k == K_DRAW_GEOMETRY || k == K_INDIRECT) counts->draws++;
+}
+
 // Bits: survey side 0-1, color targets 2-5, depth 6, draws 7-11, instances 12+.
+static uint32_t tile_kind_from_draws(const u64 *o, struct tile_draw_counts counts, int survey)
+{
+    uint32_t colors = 0;
+    for (int i = 0; i < 8; i++) colors += o[5 * i] != 0;
+    const uint32_t side = survey ? 1u + (uint32_t)((u64)CFAbsoluteTimeGetCurrent() % 3) : 0u;
+    return side | colors << 2 | (uint32_t)(o[40] != 0) << 6 | tile_bits(counts.draws) << 7 | tile_bits(counts.instances) << 12;
+}
+
 static uint32_t tile_kind(const u64 *o, const u64 *w, u64 from, u64 words)
 {
-    u64 draws = 0, instances = 0;
+    struct tile_draw_counts counts = {0};
     for (u64 i = from; i < words;) {
         const u64 k = w[i] & 0xffff, l = (w[i] >> 16) & 0xffff;
         if (!l || l > words - i || k == K_END_PASS || k == K_PASS) break;
-        if (k == K_DRAW && l == 6) { draws++; instances += w[i + 4]; }
-        else if (k == K_DRAW_INDEXED && l == 9) { draws++; instances += w[i + 6]; }
-        else if (k == K_DRAW_MESH || k == K_DRAW_GEOMETRY || k == K_INDIRECT) draws++;
+        tile_count_draw(&counts, k, l, w + i);
         i += l;
     }
-    uint32_t colors = 0;
-    for (int i = 0; i < 8; i++) colors += o[5 * i] != 0;
-    const uint32_t side = 1 + (uint32_t)((u64)CFAbsoluteTimeGetCurrent() % 3);
-    return side | colors << 2 | (uint32_t)(o[40] != 0) << 6 | tile_bits(draws) << 7 | tile_bits(instances) << 12;
+    return tile_kind_from_draws(o, counts, 1);
 }
 
 static int tile_kinds_on(void)
@@ -99,18 +130,43 @@ static int tile_kinds_safe(int family)
     return family < 1010;
 }
 
+struct tile_table_key { u64 width, height; unsigned colors, depth, draws, instances; };
+
+static struct tile_table_key tile_make_table_key(const u64 *o, uint32_t kind)
+{
+    const uint32_t inst = kind >> 12;
+    return (struct tile_table_key){
+        o[48], o[49], kind >> 2 & 15, kind >> 6 & 1,
+        (kind >> 7 & 31) / 2, (unsigned)(inst >= 3) + (inst >= 11)
+    };
+}
+
 // Returns 0 if the pass is absent from the table, else tile code + 1 (2: 16x16, 3: 32x16).
+static uint32_t tile_table_side(struct tile_table_key key)
+{
+    for (size_t i = 0; i < sizeof(tile_kinds) / sizeof(*tile_kinds); i++) {
+        const uint16_t *row = tile_kinds[i];
+        if (row[0] == key.width && row[1] == key.height && row[2] == key.colors
+            && row[3] == key.depth && row[4] == key.draws && row[5] == key.instances)
+            return row[6] + 1u;
+    }
+    return 0;
+}
+
+// Returns 0 if the pass is absent from both tables, else tile code + 1 (2: 16x16, 3: 32x16).
 static uint32_t tile_kinds_side(const u64 *o, const u64 *w, u64 from, u64 words)
 {
     if (!tile_kinds_on()) return 0;
-    const uint32_t k = tile_kind(o, w, from, words), draws = k >> 7 & 31, inst = k >> 12;
-    const u64 key[6] = { o[48], o[49], k >> 2 & 15, k >> 6 & 1, draws / 2, (u64)(inst >= 3) + (inst >= 11) };
-    for (size_t i = 0; i < sizeof(tile_kinds) / sizeof(*tile_kinds); i++) {
-        int same = 1;
-        for (int j = 0; j < 6 && same; j++) same = tile_kinds[i][j] == key[j];
-        if (same) return tile_kinds[i][6] + 1u;
+    const uint32_t wide = tile_wide_side(gpu_family, o);
+    if (wide) return wide;
+    struct tile_draw_counts counts = {0};
+    for (u64 i = from; i < words;) {
+        const u64 k = w[i] & 0xffff, l = (w[i] >> 16) & 0xffff;
+        if (!l || l > words - i || k == K_END_PASS || k == K_PASS) break;
+        tile_count_draw(&counts, k, l, w + i);
+        i += l;
     }
-    return 0;
+    return tile_table_side(tile_make_table_key(o, tile_kind_from_draws(o, counts, 0)));
 }
 
 // 0: leave default, 1: 32x32, 2: 16x16, 3: 32x16.

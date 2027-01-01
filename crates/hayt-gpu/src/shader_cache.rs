@@ -954,6 +954,10 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
         h.update(&key);
         // (2: with clip distances.)
         h.update(b"mesh pull 2");
+        if options.pull_unread != 0 {
+            h.update(b"unread");
+            h.update(&options.pull_unread.to_le_bytes());
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -1159,6 +1163,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         mesh_pull: false,
+        pull_unread: 0,
         mesh_run: false,
         reflection_limit: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
@@ -2305,6 +2310,7 @@ mod tests {
             view_addresses: true,
             heap: true,
             heap_writes: true,
+            reach: Default::default(),
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),

@@ -331,6 +331,8 @@ pub(crate) struct Stream {
     traces: bool,
     /// The next dispatch may run ahead of waiting lane parts (`Stream::next_ahead`).
     ahead: bool,
+    /// `HAYT_METAL_MESH_PULL`: its passes with pulled mesh draws so far (`crate::pull_ring`).
+    pub(crate) pulls: crate::pull_ring::Order,
 }
 
 /// mac: the allocations of streams that went, for the next ones. A list's stream grows to hundreds of kilobytes, and
@@ -759,6 +761,14 @@ impl Stream {
         const FLAGS: u64 = 0x0f | (0x0f << 4) | (1 << 8) | (1 << 9);
         barrier_census(std::panic::Location::caller(), Some(FLAGS));
         self.push(Kind::Barrier, &[FLAGS]);
+    }
+
+    /// A barrier as [`Stream::barrier`] makes it, with the marks of `bridge/metal/pull-overlap.h` in its `flags`
+    /// (`crate::pull_ring::Mark::flags`). The Metal 3 path takes it for a plain one.
+    #[track_caller]
+    pub(crate) fn barrier_pull(&mut self, flags: u64) {
+        barrier_census(std::panic::Location::caller(), Some(flags));
+        self.push(Kind::Barrier, &[flags]);
     }
 
     /// A scoped barrier ([`Stream::barrier_scoped`]) that is held while it is the last command: one the

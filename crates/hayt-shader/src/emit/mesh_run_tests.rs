@@ -12,7 +12,7 @@ use crate::{io, ir, resource, structure};
 /// What a program sees: its constants, its thread-group number, and its root buffers in dwords.
 #[derive(Default)]
 pub(super) struct World {
-    pub(super) constants: [u32; 8],
+    pub(super) constants: [u32; 12],
     pub(super) group: u32,
     pub(super) srvs: Vec<(u8, Vec<u32>)>,
     pub(super) uavs: Vec<(u8, Vec<u32>)>,
@@ -155,7 +155,7 @@ fn table(sources: &[u32], stride: u32) -> Vec<u32> {
 
 /// The table after [`run_sum`], and the draws it left out.
 fn summed(table: Vec<u32>, records: Vec<u32>, n00: bool) -> (Vec<u32>, u32) {
-    let mut w = World { constants: [u32::from(n00), 0, 0, 0, 0, 0, 0, 0], srvs: vec![(0, records)], uavs: vec![(0, table), (1, vec![0])], ..World::default() };
+    let mut w = World { constants: [u32::from(n00), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], srvs: vec![(0, records)], uavs: vec![(0, table), (1, vec![0])], ..World::default() };
     run(&run_sum(), &mut w);
     (w.uavs[0].1.clone(), w.uavs[1].1[0])
 }
