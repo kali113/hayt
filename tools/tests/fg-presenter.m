@@ -176,6 +176,33 @@ static void test_copy_pixels(MTLPixelFormat format)
     assert(memcmp(input, output, sizeof(input)) == 0);
 }
 
+// The factor is read when the pictures are acquired and again when they are composed. Another thread changes it in
+// between: every made picture the second reading asks for must be there.
+static _Atomic int test_factor;
+static void *change_factor(void *to) { atomic_store(&test_factor, (int)(intptr_t)to); return NULL; }
+static void test_factor_change(PresenterTestLayer *layer)
+{
+    for (int before = 2; before <= 4; before++)
+        for (int after = 2; after <= 4; after++) {
+            atomic_store(&test_factor, before);
+            BOOL drop = NO;
+            const int asked = atomic_load(&test_factor);
+            HaytFGPresent *job = fg_present_acquire_n(layer, layer.pixelFormat, 0, YES, asked >= 3 ? asked - 1 : 1, YES, NO, &drop, NULL);
+            assert(job && !drop);
+            pthread_t other;
+            assert(!pthread_create(&other, NULL, change_factor, (void *)(intptr_t)after));
+            pthread_join(other, NULL);
+            const int factor = fg_present_factor(job, atomic_load(&test_factor));
+            assert(factor >= 2 && factor <= after);
+            if (after <= before) assert(factor == after);
+            for (int i = 0; i < factor - 1; i++) assert(job->picture[fg_present_made_slot((unsigned)i)]);
+            fg_present_stop(NO);
+            fg_present_producer_done(job);
+            drain_slots();
+        }
+    puts("fg-presenter: a factor changed between acquiring and composing PASS");
+}
+
 static void test_state(PresenterTestLayer *layer)
 {
     test_order();
@@ -261,6 +288,7 @@ static void test_state(PresenterTestLayer *layer)
     fg_present_producer_done(three);
     drain_slots();
     fg_present_stop(NO);
+    test_factor_change(layer);
     screen.maximumRefreshInterval = 1.0 / 60;
     fg_present_update_surface(layer, host, NO);
     layer.allowsNextDrawableTimeout = NO;

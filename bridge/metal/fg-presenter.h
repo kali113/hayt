@@ -438,6 +438,14 @@ static HaytFGPresent *fg_present_acquire(CAMetalLayer *camera, MTLPixelFormat fo
     return fg_present_acquire_n(camera, format, frame, want_fg, 1, NO, trace, drop, NULL);
 }
 
+// The factor a paced frame can be made at: `asked` as read now, but no more made pictures than the job holds pictures
+// for. The multiplier is set once as the bridge starts, so the two readings agree; a setting that changes it while a
+// present is under way gets the old count for that frame, not a picture that is not there.
+static int fg_present_factor(const HaytFGPresent *job, int asked)
+{
+    return MIN(asked, (int)job->capacity);
+}
+
 static void fg_present_composed(HaytFGPresent *job, unsigned image, BOOL ok)
 {
     job->composed[image] = ok;

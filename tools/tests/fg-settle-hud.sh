@@ -11,6 +11,16 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
     cat bridge/metal/hayt-family.h
+    # The bridge's clock, which the test stops for each present: how long a present takes here (ten times as long with
+    # Metal's shader validation, more on a busy Mac) must neither make the frame a slow one nor end the presenter's
+    # watchdog. A present that hangs still fails the wait below.
+    cat <<'CLOCK'
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+static _Atomic uint64_t test_stopped_at;
+static uint64_t test_mach_time(void) { uint64_t at = atomic_load(&test_stopped_at); return at ? at : mach_absolute_time(); }
+#define mach_absolute_time() test_mach_time()
+CLOCK
     cat bridge/metal/bridge.m
     cat <<'TEST'
 #include <assert.h>
@@ -128,7 +138,7 @@ static void show(CAMetalLayer *layer, id<MTLRenderPipelineState> pipe, id<MTLTex
                                       pipe, now_ns(), 0, 0, 0, job, YES));
         if (job) {
             fg_present_producer_done(job);
-            assert(dispatch_group_wait(job->users, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+            assert(dispatch_group_wait(job->users, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) == 0);
             assert(!fg_present_failed);
         }
         assert(a.ok);
@@ -319,8 +329,11 @@ int main(int argc, char **argv)
                 fg_snap_reset = f == -FIRST;
                 atomic_store(&fg_snap_valid, 1);
                 // The test draws slowly; the game would not. One frame of 60 ms: HAYT_METALFX_FG_HITCH_SKIP is on.
+                // Time stands still until the present is over, so the gap is exactly that.
+                atomic_store(&test_stopped_at, mach_absolute_time());
                 fg_prev_time_ns = f == -FIRST ? 0 : now_ns() - (f == -1 ? 60000000ull : 33000000ull);
                 show(layer, pipe, src);
+                atomic_store(&test_stopped_at, 0);
                 // Neither the first frame after a gap nor the one after a slow frame is MetalFX's, and none is left out.
                 // The very first pictures are without the scene (its size is not known yet): one more frame to start its history.
                 if (on && f > -FIRST + (passes && !s ? 2 : 0)) assert(fg_was_projected && fg_project_ready);
