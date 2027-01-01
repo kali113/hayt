@@ -42,6 +42,7 @@ mod fast_math;
 mod halves;
 mod host16;
 mod native16;
+mod kept;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
@@ -504,6 +505,8 @@ struct Lower<'a> {
     /// Phis only read as what the lanes of a guarded write keep
     /// ([`Lower::write_placed`]).
     kept_phis: HashSet<Value>,
+    /// The guarded writes whose other lanes keep a phi.
+    kept_joins: Vec<kept::KeptJoin>,
     /// Every phi consulted, including guarded writes whose old value
     /// does not count as a live read and previously filled phi inputs.
     observed_phis: Set<Value>,
@@ -1278,6 +1281,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             kept_phis: HashSet::new(),
+            kept_joins: Vec::new(),
             observed_phis: Set::default(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -1982,7 +1986,7 @@ impl<'a> Lower<'a> {
             self.vals.insert(v, val);
             return Ok(val);
         }
-        Err("a value defined after its use")
+        Err(kept::NOT_YET)
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -3053,14 +3057,15 @@ impl<'a> Lower<'a> {
             (Some(g), Reg::V(_)) => {
                 let o = inst.read(reg);
                 let read = o.is_some_and(|o| self.read_phis.contains(&o));
-                let old = match o.map(|o| self.i32_of(o)) {
-                    Some(Ok(o)) => o,
-                    // Not what a refused read across the halves left: the
-                    // lanes keeping it would have 0 for the console's value.
-                    Some(Err(why)) if self.halves && halves_refusal(why) => {
+                let old = match self.kept_old(inst, reg, new) {
+                    Ok(old) => old,
+                    Err(why) => {
                         self.vals.insert(new, Val::Missing(why));
                         return;
                     }
+                };
+                let old = match old {
+                    Some(o) => o,
                     // The validator refuses reads of undef.
                     _ => self.s.m.i32(0),
                 };
@@ -3076,6 +3081,33 @@ impl<'a> Lower<'a> {
             _ => x,
         };
         self.vals.insert(new, Val::I32(x));
+    }
+
+    /// What the lanes outside the guarded write of `new` to VGPR `reg` keep;
+    /// none where it has no DXIL form and none of them reads it ([`kept`]).
+    /// Else why it was refused: those lanes would have 0 for the console's
+    /// value.
+    fn kept_old(&mut self, inst: &Inst, reg: Reg, new: Value) -> Result<Option<V>, Why> {
+        if let Some(&why) = self.bad.get(&new) {
+            return Err(why);
+        }
+        let Some(old) = inst.read(reg) else {
+            return Ok(None);
+        };
+        let site = self.inst_at.get(&new).copied();
+        match self.i32_of(old) {
+            Ok(x) => {
+                if let Some(site) = site.filter(|_| self.phi_at.contains_key(&old)) {
+                    self.kept_joins.push((new, old, site, reg));
+                }
+                Ok(Some(x))
+            }
+            Err(why) if self.halves && halves_refusal(why) => Err(why),
+            Err(why) => match site.and_then(|site| self.kept_refused(site, reg, why)) {
+                Some(why) => Err(why),
+                None => Ok(None),
+            },
+        }
     }
 
     /// The SDWA destination selection: a byte or word, and what the other

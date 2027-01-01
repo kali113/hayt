@@ -944,6 +944,9 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        if missing.is_empty() {
+            missing = self.refused_joins();
+        }
         // Never emit the provisional module, even if no instruction
         // observed the failed joins. Rebuild with all of them missing.
         if !missing.is_empty() {

@@ -2866,3 +2866,71 @@ fn a_permute_asks_a_ballot_for_its_source_lane() {
     assert_ne!(ballots(1, true), 0);
     assert_eq!(ballots(1, false), 0);
 }
+
+/// A value the translator refuses is not 0 in the lanes that keep it past a
+/// later write under a narrowed EXEC and read it: the program is refused as
+/// if it read the value there. Where none of them reads it, it is not.
+#[test]
+fn a_refused_value_is_not_kept_as_zero_past_a_guarded_write() {
+    let refusal = |parts: &[&[u32]]| match lowers_valu(&parts.concat()) {
+        Ok(()) => None,
+        Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+        Err(error) => panic!("{error}"),
+    };
+    let timestamp = [
+        0xF490_0180,
+        0,           // s_memtime s[6:7]
+        0x7E00_0206, // v_mov_b32 v0, s6
+    ];
+    let narrow = [0x7DA2_0285]; // v_cmpx_lt_u32 5, v1
+    let write = [0x7E00_0281]; // v_mov_b32 v0, 1
+    let widen = [0xBEFE_03C1]; // s_mov_b32 exec_lo, -1
+    let direct = refusal(&[&timestamp]);
+    assert!(direct.is_some());
+    assert_eq!(refusal(&[&timestamp, &narrow, &write, &widen]), direct);
+    // The same where a join brings it, from the lanes that skip a write.
+    let joined = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0x7E00_0280, // v_mov_b32 v0, 0
+    ];
+    assert_eq!(refusal(&[&timestamp, &joined, &narrow, &write, &widen]), direct);
+    // And from a loop's last round: v0 is written at its head, then the
+    // timestamp, by every lane.
+    let round = [
+        0xBE84_0382, // s_mov_b32 s4, 2
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7DA2_0285, // v_cmpx_lt_u32 5, v1
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x7E04_0300, // v_mov_b32 v2, v0
+        0xF490_0180,
+        0,           // s_memtime s[6:7]
+        0x7E00_0206, // v_mov_b32 v0, s6
+        0x8084_C104, // s_add_u32 s4, s4, -1
+        0xBF07_8004, // s_cmp_lg_u32 s4, 0
+        0xBF85_FFF6, // s_cbranch_scc1 to the v_cmpx
+        0x7E00_0302, // v_mov_b32 v0, v2
+    ];
+    assert_eq!(refusal(&[&round]), direct);
+    // Not where those lanes never read it: written by every lane, read only
+    // by the lanes that wrote it, or written by the others too.
+    let copy = [0x7E00_0300 | 2 << 17]; // v_mov_b32 v2, v0
+    let back = [0x7E00_0302]; // v_mov_b32 v0, v2
+    assert_eq!(refusal(&[&timestamp, &write]), None);
+    assert_eq!(refusal(&[&timestamp, &narrow, &write, &copy, &widen, &write]), None);
+    assert_eq!(refusal(&[&timestamp, &narrow, &write, &copy, &widen, &back]), None);
+    let others = [
+        0xBE82_037E, // s_mov_b32 s2, exec_lo
+        0x7DA2_0285, // v_cmpx_lt_u32 5, v1
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0x897E_7E02, // s_xor_b32 exec_lo, s2, exec_lo
+        0x7E00_0282, // v_mov_b32 v0, 2
+        0xBEFE_0302, // s_mov_b32 exec_lo, s2
+    ];
+    assert_eq!(refusal(&[&timestamp, &others]), None);
+    // DPP takes v0 from lanes in EXEC alone, with FI from the others too.
+    let row = |fi: u32| [0x7E04_02FA, 0xFF00_0000 | 0x140 << 8 | fi << 18]; // v_mov_b32_dpp v2, v0 row_mirror
+    assert_eq!(refusal(&[&timestamp, &narrow, &write, &row(0), &widen, &back]), None);
+    assert_eq!(refusal(&[&timestamp, &narrow, &write, &row(1), &widen, &back]), direct);
+}

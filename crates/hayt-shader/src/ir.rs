@@ -817,6 +817,13 @@ fn effects(
     effects_with(inst, fields, name, lanes, vgprs, m0_max, true)
 }
 
+/// The registers `inst` reads as operands: not a VGPR it writes and reads
+/// only for the lanes outside EXEC. `None` where that cannot be told.
+pub(crate) fn operands(inst: &Inst, lanes: u8) -> Option<Vec<Reg>> {
+    let (reads, _) = effects_with(&inst.machine, &inst.fields, inst.name(), lanes, 256, None, false).ok()??;
+    Some(reads.into_iter().map(|r| r.0).collect())
+}
+
 /// [`effects`], with the old values of the VGPRs a vector instruction
 /// writes among its reads only where `old` asks for them (mac: `walk`
 /// tells the operands apart from them).
