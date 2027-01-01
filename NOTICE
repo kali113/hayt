@@ -817,6 +817,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   mends for broken missions and lost lines are as EngineHook by SavageCore
   (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later) has them,
   cut to one instruction each; changed for Hayt.
+- crates/hayt-game/src/script_fixes/minigames.rs: the arcade shooter's aim and
+  fire straight up and down, as found by EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later): the program,
+  the two places and the numbers are its own.
 - apps/hayt/src/hooks.rs: the second list that goes with the instance list,
   the visibility jobs' batches, is bounded too and places are counted before
   the list is read, adapted from Mandy
