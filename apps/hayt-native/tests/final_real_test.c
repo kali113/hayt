@@ -30,6 +30,17 @@ uint64_t _start(void) {
     uint8_t guid[16] = {0};
     CHECK(CoCreateInstance(guid, NULL, 1, guid, &obj) == (int32_t)0x80040154U && obj == NULL, 14);
 
+    /* The audio device enumerator, and a call through its table from translated code: no capture device (slot 4). */
+    static const uint8_t clsid[16] = { 0x95,0x03,0xde,0xbc,0x2f,0xe5,0x7c,0x46,0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e };
+    static const uint8_t iid[16] = { 0xd2,0x64,0x56,0xa9,0x14,0x96,0x35,0x4f,0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6 };
+    CHECK(CoCreateInstance(clsid, NULL, 1, iid, &obj) == 0 && obj != NULL, 18);
+    void *dev = (void *)1;
+    int32_t (*endpoint)(void *, uint32_t, uint32_t, void **) = (*(void ***)obj)[4];
+    CHECK(endpoint(obj, 1, 0, &dev) == (int32_t)0x80070490U && dev == NULL, 19);
+    CHECK(endpoint(obj, 0, 0, &dev) == 0 && dev != NULL, 20);
+    CHECK(((uint32_t (*)(void *))(*(void ***)dev)[2])(dev) == 0, 21);
+    CHECK(((uint32_t (*)(void *))(*(void ***)obj)[2])(obj) == 0, 22);
+
     CHECK(XGSuggestSwizzleMode(2, 28, 64, 1, 1, 1, 1, 0) == 0, 15);
     CHECK(XGSuggestSwizzleMode(3, 28, 64, 64, 1, 1, 1, 1) == 11, 16);
     CHECK(XGSuggestSwizzleMode(3, 28, 64, 64, 1, 1, 1, 0) == 5, 17);

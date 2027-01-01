@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[cfg(any(target_os = "macos", test))]
+mod audio_endpoint;
+#[cfg(any(target_os = "macos", test))]
 mod compile;
 #[cfg(target_os = "macos")]
 mod cpp_runtime_ext;

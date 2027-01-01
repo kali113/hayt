@@ -2,7 +2,7 @@
 //! - `RtlCaptureContext` (`Binding::Raw`): writes live `hayt_rt::Cpu` regs to Win64 `CONTEXT`.
 //! - `RtlLookupFunctionEntry`: searches the mapped PE's `.pdata` exception directory.
 //! - `SetNamedPipeHandleState` / `WaitNamedPipeW`: honest absent-pipe failures.
-//! - `CoCreateInstance`: honest `REGDB_E_CLASSNOTREG` (`0x80040154`).
+//! - `CoCreateInstance`: the audio device enumerator (`audio_endpoint`), else honest `REGDB_E_CLASSNOTREG`.
 //! - `XGSuggestSwizzleMode`: real swizzle-mode selection based on dimension & flags.
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
@@ -14,7 +14,6 @@ use hayt_rt::{Binding, Cpu, Import, reg};
 const CONTEXT_AMD64: u32 = 0x0010_0000;
 const CONTEXT_CONTROL: u32 = CONTEXT_AMD64 | 0x01;
 const CONTEXT_INTEGER: u32 = CONTEXT_AMD64 | 0x02;
-const REGDB_E_CLASSNOTREG: i32 = -2147221164; // 0x80040154
 
 unsafe extern "C" fn rtl_capture_context(cpu: *mut Cpu) {
     // Win64 x64 ABI: RCX = PCONTEXT; caller pushed return address at [RSP].
@@ -104,19 +103,6 @@ extern "C" fn pipe_wait_w(_name: *const u16, _timeout: u32) -> i32 {
     0
 }
 
-extern "C" fn com_create_instance(
-    _clsid: *const u8,
-    _outer: *mut c_void,
-    _ctx: u32,
-    _iid: *const u8,
-    out: *mut *mut c_void,
-) -> i32 {
-    if !out.is_null() {
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
-    REGDB_E_CLASSNOTREG
-}
-
 /// Real `XGSuggestSwizzleMode` selection for Scarlett/RDNA2 textures:
 /// returns `XG_TILE_MODE_LINEAR` (0) for 1D, `D_64KB` (11) for render/depth targets,
 /// and `S_64KB` (5) for standard sampled 2D/3D textures.
@@ -145,7 +131,7 @@ pub fn imports() -> Vec<Import> {
         Import { name: "RtlLookupFunctionEntry", binding: Binding::Typed(rtl_lookup_function_entry as *const c_void, "iii>i") },
         Import { name: "SetNamedPipeHandleState", binding: Binding::Typed(pipe_set_state as *const c_void, "iiii>w") },
         Import { name: "WaitNamedPipeW", binding: Binding::Typed(pipe_wait_w as *const c_void, "ii>w") },
-        Import { name: "CoCreateInstance", binding: Binding::Typed(com_create_instance as *const c_void, "iiiii>w") },
+        Import { name: "CoCreateInstance", binding: Binding::Typed(crate::audio_endpoint::create as *const c_void, "iiiii>w") },
         Import { name: "XGSuggestSwizzleMode", binding: Binding::Typed(xg_suggest_swizzle_mode as *const c_void, "iiiiiiii>w") },
     ]
 }
