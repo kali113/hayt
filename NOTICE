@@ -747,6 +747,10 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   https://github.com/JuanMediaBuyer/AeroFrame).
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/winemac-fullscreen-mask-offset.patch (LGPL-2.1-or-later,
+  as Wine): from WinMac (commit b4a19733 by Denis).
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------
