@@ -686,6 +686,10 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   termination callback comes after the queue's callbacks under way, and wait
   blocks until then, after MacBox GDK's fork by ZhongDev
   (https://github.com/ZhongDev/macbox-gdk, commit dc6a794), written for Hayt.
+- crates/hayt-hle/src/modules/xasync.rs (XAsyncCancel and pending_with): a
+  cancel leaves ending the call to its provider, adapted from MacBox GDK's fork
+  by ZhongDev (https://github.com/ZhongDev/macbox-gdk, commit c8a5abe),
+  changed for Hayt.
 
 No game files
 -------------
