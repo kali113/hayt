@@ -1041,7 +1041,8 @@ pub(crate) struct MetalHeap {
     pinned_ranges: Vec<(usize, usize)>,
     /// Leaf-locked snapshot of the latest refreshed `(top_gen, structure_epoch)` and `Kept` guards.
     structure_cache: RwLock<StructureRefreshCache>,
-    /// Fast flag indicating whether `structure_cache.kept` is non-empty.
+    /// Fast flag indicating whether `structure_cache` is filled (a refresh with no top level to keep
+    /// fills it too).
     structure_cache_nonempty: std::sync::atomic::AtomicBool,
     /// Empty TLAS header GPU address last written to `NULL_STRUCTURE_VIEW` (0 if uninitialized).
     null_structure_gpu: AtomicU64,
@@ -1781,7 +1782,7 @@ impl MetalHeap {
             cache.top_gen = top_gen;
             cache.structure_epoch = snap_ep;
             cache.kept = new_kept;
-            self.structure_cache_nonempty.store(!cache.kept.is_empty(), Ordering::Relaxed);
+            self.structure_cache_nonempty.store(true, Ordering::Relaxed);
             kept.extend(cache.kept.iter().cloned());
         }
         Some((top_gen, snap_ep))
