@@ -32,6 +32,8 @@ static inline struct m4_pass_metadata m4_collect_pass_metadata(
 // Caller must hold submit_lock.
 static uint32_t m4_cached_tile_side(const u64 *o, struct tile_draw_counts counts)
 {
+    const uint32_t wide = tile_wide_side(gpu_family, o);
+    if (wide) return wide;
     const struct tile_table_key key = tile_make_table_key(o, tile_kind_from_draws(o, counts, 0));
     if (!key.width || !key.height || key.width > UINT16_MAX || key.height > UINT16_MAX) return 0;
     const u64 packed = key.width | (key.height << 16) | ((u64)key.colors << 32) | ((u64)key.depth << 36)
