@@ -1,8 +1,8 @@
 #!/bin/sh
 # Verifies inline Metal 4 FX (MTL4FXTemporalScaler, MTL4FXSpatialScaler,
 # MTL4FXFrameInterpolator, present_mtl4_body):
-# 1. Builds the full dual-arch bridge (x86_64 .so + arm64 .dylib).
-# 2. Verifies -DHAYT_HAVE_MTL4=0 compiles cleanly at macOS 15.0 on both arches.
+# 1. Builds the full arm64 bridge (aarch64 .so + arm64 .dylib).
+# 2. Verifies -DHAYT_HAVE_MTL4=0 compiles cleanly at macOS 15.0.
 # 3. On macOS 26+ Apple Silicon, runs live GPU tests for:
 #    - K_TEMPORAL_UPSCALE mode 0 -> inline MTL4FXTemporalScaler + FG snapshot
 #    - K_TEMPORAL_UPSCALE mode 1 -> inline MTL4FXSpatialScaler
@@ -13,57 +13,47 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/mtl4-fx-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
-MINGW_CC=${WINDOWS_CC:-$(command -v x86_64-w64-mingw32-gcc || true)}
-if [ -z "$MINGW_CC" ]; then
-    echo "mtl4-fx.sh: x86_64-w64-mingw32-gcc not found" >&2
-    exit 1
-fi
-
-# 1. Full dual-arch bridge build.
-sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" "$MINGW_CC"
-test -f "$TMP/out/x86_64-unix/hayt_metal.so"
+# 1. Full ARM64 bridge build.
+sh "$ROOT/tools/macos/build-metal-bridge.sh" "$TMP/out" none
+test -f "$TMP/out/aarch64-unix/hayt_metal.so"
 test -f "$TMP/out/arm64-unix/hayt_metal.dylib"
-nm -gU "$TMP/out/x86_64-unix/hayt_metal.so" | grep -q ___wine_unix_call_funcs
+nm -gU "$TMP/out/aarch64-unix/hayt_metal.so" | grep -q ___wine_unix_call_funcs
 nm -gU "$TMP/out/arm64-unix/hayt_metal.dylib" | grep -q ___wine_unix_call_funcs
 
-# 2. Verify -DHAYT_HAVE_MTL4=0 compiles cleanly on both x86_64 and arm64 at macOS 15.0.
-sed -n '/^#import <AppKit\/AppKit.h>/,/^OBJC$/p' "$ROOT/tools/macos/build-metal-bridge.sh" | sed '$d' > "$TMP/bridge.m"
-for arch in x86_64 arm64; do
-    /usr/bin/clang -include "$TMP/out/hayt-family.h" -arch "$arch" \
-        -mmacosx-version-min=15.0 -DHAYT_HAVE_MTL4=0 -O2 -fobjc-arc -Wall -Wno-unused-function \
-        -Werror=unguarded-availability-new \
-        -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/bridge/metal" \
-        -I"$ROOT" -c -x objective-c "$TMP/bridge.m" -o "$TMP/bridge-$arch.o"
-done
+# 2. Verify -DHAYT_HAVE_MTL4=0 compiles cleanly on arm64 at macOS 15.0.
+/usr/bin/clang -include "$ROOT/bridge/metal/hayt-family.h" -arch arm64 \
+    -mmacosx-version-min=15.0 -DHAYT_HAVE_MTL4=0 -O2 -fobjc-arc -Wall -Wno-unused-function \
+    -Werror=unguarded-availability-new \
+    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/bridge/metal" \
+    -I"$ROOT" -c -x objective-c "$ROOT/bridge/metal/bridge.m" -o "$TMP/bridge-arm64.o"
+
+# The bridge's sources in one file, for what is cut out of them below.
+cat "$ROOT"/bridge/metal/*.h "$ROOT/bridge/metal/bridge.m" > "$TMP/bridge.m"
 
 # Fit a saved counter again when the interpolated drawable changes size.
-# Exercise the two call sites without opening a display or sampling FPS.
+# Exercise the call site without opening a display or sampling FPS.
 {
-    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
-    sed -n '/^static CGSize hud_window_points;/p; /^struct fps_hud_uniform {/,/^};/p; /^static void fit_fps_hud(/,/^}/p' "$TMP/bridge.m" "$ROOT/bridge/metal/layer-hud.h"
+    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>' \
+        'static float hud_compute_scale(float target_w) { return target_w / 960.0f; }'
+    sed -n '/^struct fps_hud_uniform {/,/^};/p; /^static void fit_fps_hud_rect(/,/^}/p' "$ROOT/bridge/metal/layer-hud.h"
     cat <<'OBJC'
 int main(void) {
-    struct fps_hud_uniform hud = {0};
-    hud.inv_target[2] = 2;
-    hud_window_points = (CGSize){1280, 800};
-    CGSize target = {2560, 1600}, viewport = {2560, 1440};
-OBJC
-    sed -n '/^[[:space:]]*fit_fps_hud(&hud,/p' "$ROOT/bridge/metal/mtl4-fx.h"
-    cat <<'OBJC'
-    assert(fabsf(hud.inv_target[0] * 2560 - 1) < 1e-6f);
-    assert(fabsf(hud.inv_target[1] * 1440 - 1) < 1e-6f);
-    struct fps_hud_uniform fg_hud_last = hud;
-    hud_window_points = (CGSize){960, 540};
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLTexture> fg_hud_tex = [dev newTextureWithDescriptor:[MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:32 mipmapped:NO]];
+    struct fps_hud_uniform fg_hud_last = {0};
+    fg_hud_last.inv_target[0] = 1.0f / 2560;
     CGSize itarget = {960, 540}, iviewport = itarget;
 OBJC
-    sed -n '/^[[:space:]]*fit_fps_hud(&fg_hud_last,/p' "$ROOT/bridge/metal/mtl4-fx.h"
+    sed -n '/^[[:space:]]*fit_fps_hud_rect(&fg_hud_last,/p' "$ROOT/bridge/metal/mtl4-fx.h"
     cat <<'OBJC'
-    assert(fabsf(fg_hud_last.inv_target[0] * 960 - 0.5f) < 1e-6f);
-    assert(fabsf(fg_hud_last.inv_target[1] * 540 - 0.5f) < 1e-6f);
+    assert(fabsf(fg_hud_last.inv_target[0] * 960 - 1) < 1e-6f);
+    assert(fabsf(fg_hud_last.inv_target[1] * 540 - 1) < 1e-6f);
+    assert(fg_hud_last.rect[2] == 64 && fg_hud_last.rect[3] == 32);
 }
 OBJC
 } > "$TMP/hud.m"
-/usr/bin/clang -Wall -Wextra -Werror "$TMP/hud.m" -o "$TMP/hud"
+/usr/bin/clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal "$TMP/hud.m" -o "$TMP/hud"
 "$TMP/hud"
 
 # 3. Live MetalFX 4 GPU test.
@@ -73,6 +63,7 @@ OBJC
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #include "tools/metal/fg-projection/projected.h"
+#include "bridge/metal/bridge-config.h"
 #include <dlfcn.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -81,7 +72,7 @@ OBJC
 #include <string.h>
 typedef uint64_t u64;
 HDR
-    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p' "$ROOT/tools/macos/build-metal-bridge.sh"
+    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p' "$TMP/bridge.m"
     cat <<'OBJC'
 static u64 f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, 4); return (u64)u; }
 static uint16_t f32_to_f16(float f) {
@@ -466,4 +457,4 @@ for mode in m4-inline m4-fallback m3; do
     fi
 done
 
-echo "mtl4-fx.sh: dual-arch build, HAYT_HAVE_MTL4=0 check, live MetalFX 4 GPU test, and temporal clamp tests passed"
+echo "mtl4-fx.sh: arm64 build, HAYT_HAVE_MTL4=0 check, live MetalFX 4 GPU test, and temporal clamp tests passed"
