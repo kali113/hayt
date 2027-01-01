@@ -2878,6 +2878,10 @@ impl Recording {
         };
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
+            // `HAYT_MTL4_RT_LANE`: what it traces may still be being built beside the list.
+            if p.traces && crate::mac_switches::metal_rt_lane() {
+                s.rt_join();
+            }
             self.pass_rpipe = Some((rpipe, p.depth));
         }
         let mut r = p.raster;

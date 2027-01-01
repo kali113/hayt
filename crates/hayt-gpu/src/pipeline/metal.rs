@@ -116,6 +116,9 @@ pub(crate) struct MetalPipeline {
     #[cfg_attr(not(windows), allow(dead_code))]
     overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
     overlay: std::sync::OnceLock<Option<Handle>>,
+    /// A draw pipeline with a program that traces rays: its pass waits for structures built beside the list.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) traces: bool,
     /// Compute shader reads the resource heap and uses inline ray queries.
     pub(crate) heap_ray_queries: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
@@ -272,6 +275,7 @@ impl PullPipeline {
             hair_share: None,
             overlay_src: Default::default(),
             overlay: Default::default(),
+            traces: false,
             heap_ray_queries: false,
             heap_only_rtas: false,
             rect_vertex: None,
@@ -458,6 +462,7 @@ impl MergeSource {
             hair_share: None,
             overlay_src: Default::default(),
             overlay: Default::default(),
+            traces: false,
             heap_ray_queries: false,
             heap_only_rtas: false,
             rect_vertex: None,
@@ -1416,6 +1421,7 @@ impl MetalPipeline {
                     hair_share: None,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
+                    traces: false,
                     heap_ray_queries,
                     heap_only_rtas,
                     writes: false,
@@ -1445,6 +1451,8 @@ impl MetalPipeline {
         // expand rectangles into triangles at submission (`primitive::expand_rects`).
         let first_dxil = stages[0].0.dxil();
         let pixel_dxil = stages.get(1).and_then(|(s, _)| s.dxil());
+        // (Before a lean shader's container is set aside.)
+        let traces = stages.iter().any(|(s, _)| s.dxil().is_some_and(|d| hayt_shader::emit::asks_ray_queries(&d) == Some(true)));
         let (geometry, fused_kind) = if rect_list(g, &inputs) {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
@@ -1931,6 +1939,7 @@ impl MetalPipeline {
             hair_share,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
+            traces,
             heap_ray_queries: false,
             heap_only_rtas: false,
             writes,

@@ -430,6 +430,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int lane_n = 0, lane_i = 0, lane_on = 0;
         int ce4_lane = 0;
         int lane_join = 0;
+        int pass_traces = 0;        // a K_RT_JOIN stood in the open render pass: its next encoder waits too
 #ifdef HAYT_HAVE_RT_DIAG
         unsigned index_blocked = 0;
         const int batch_indices = rt_index_enabled() && rt_overlap && !rt_split && !gt_level &&
@@ -1577,6 +1578,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 occ.resume_heap = nil;
                             }
                             [r4 waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
+                            if (pass_traces && rl_armed) [r4 waitForFence:rl_fence beforeEncoderStages:M4_ALL_RENDER];
                             pass_waited_all_render = 1;
                             [r4 setArgumentTable:at_r0 atStages:MTLRenderStageVertex];
                             [r4 setArgumentTable:at_r1 atStages:MTLRenderStageFragment];
@@ -2589,6 +2591,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 r4 = [cb4 renderCommandEncoderWithDescriptor:rpd4];
                 if (!r4) { ok = 0; break; }
                 M4_RESET_R();
+                pass_traces = 0;
                 [r4 waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
                 if (tbdr_pipe && mtl4_last_was_render && mtl4_rfence_armed && !mtl4_render_bar_pending) {
                     // TBDR fragment-only wait on prior render pass; vertex/mesh/object still wait on mtl4_fence.
@@ -4814,6 +4817,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_RT_JOIN: {
                 if (len != 1) { ok = 0; break; }
+                // In a render pass: a draw of it traces. The pass goes on, and waits where it stands; the lane stays
+                // armed, for what traces after it.
+                if (r4 && !lane_on) {
+                    if (rl_armed) [r4 waitForFence:rl_fence beforeEncoderStages:M4_ALL_RENDER];
+                    pass_traces = 1;
+                    break;
+                }
                 M4_LANE_JOIN();
                 break;
             }
