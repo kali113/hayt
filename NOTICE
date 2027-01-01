@@ -804,6 +804,12 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   SavageCore (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later),
   changed for Hayt: tiny signatures in place of its hashed rows; the program's
   layout and the loading call are as it found them.
+- crates/hayt-game/src/script_fixes/timers.rs (and timers/): the waits and
+  steps of scripts timed by the frame, adapted from EngineHook by SavageCore
+  (https://git.gtahub.st/SavageCore/EngineHook, GPL-3.0-or-later), which found
+  the places and how each follows the frame time; changed for Hayt: each
+  constant is read from the instruction as the program loads instead of being
+  stored, and no hash of a script is kept.
 - apps/hayt/src/hooks.rs: the second list that goes with the instance list,
   the visibility jobs' batches, is bounded too and places are counted before
   the list is read, adapted from Mandy

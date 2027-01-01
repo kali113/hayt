@@ -154,6 +154,19 @@ mod hook {
     pub(super) unsafe fn mend<'a>(program: *mut u8, rows: impl Iterator<Item = &'a Row> + Clone) {
         // SAFETY: by this function's contract.
         let key = unsafe { program.add(NAME).cast::<u32>().read() };
+        if timers::wants(key) {
+            // SAFETY: as above.
+            let code = unsafe { program.add(CODE).cast::<*mut u8>().read() };
+            // SAFETY: as above.
+            let len = unsafe { program.add(CODE_LEN).cast::<u32>().read() } as usize;
+            if !code.is_null() {
+                // SAFETY: the code is one writable run of `len` bytes.
+                let code = unsafe { std::slice::from_raw_parts_mut(code, len) };
+                if let Some(written) = timers::mend(key, code) {
+                    report(key, &[(timers::FIX, written)]);
+                }
+            }
+        }
         if !rows.clone().any(|row| row.program == key) {
             return;
         }
@@ -207,10 +220,11 @@ pub unsafe fn install(base: usize, size: usize) {
         println!("script fixes   left out (HAYT_SCRIPT_FIXES)");
         return;
     }
-    let rows: usize = GROUPS.iter().map(|group| group.len()).sum();
-    if rows == 0 {
-        return;
+    // SAFETY: the caller's promise.
+    if let Err(why) = unsafe { timers::install(Title { base, size }) } {
+        println!("script fixes   script timers left out: {why}");
     }
+    let rows: usize = GROUPS.iter().map(|group| group.len()).sum();
     // SAFETY: the caller's promise.
     match unsafe { hook::place(Title { base, size }) } {
         Ok(()) => println!("script fixes   on ({rows} changes, each made where its program fits)"),
