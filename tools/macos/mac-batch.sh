@@ -150,13 +150,17 @@ pr/first-lane:all
 pr/first-lane:crates
 pr/read-retry:all
 pr/read-retry:crates"
-# What ab/everything-risky does not hold: the M1/M2 made frames a person still has to judge, and the translator for the
-# native route. Everything else pushed on the night of Dec 31 is inside ab/everything-risky, tested whole above.
+# What ab/everything-risky does not hold: the M1/M2 made frames a person still has to judge, the translator for the
+# native route and the drawables fetched ahead. The rest of the night of Dec 31 is inside it, tested whole above.
 lane1="$lane1
 ab/nv-frames:all
 ab/nv-frames:crates"
 lane2="$lane2
 ab/xn-native:translator"
+# Left out of ab/everything-risky: its timing check was uneven on GitHub's virtual Mac, so a real chip has to say.
+lane3="$lane3
+ab/drawable:tools/tests/drawable-ahead.sh,tools/tests/fg-presenter.sh
+ab/drawable:crates"
 if [ -n "$quick" ]; then
     # The Rust tests that shared a temporary folder, and the texture check its old setup kept from running.
     branches=
