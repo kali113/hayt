@@ -371,7 +371,8 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
     fg_present_active = YES;
     os_unfair_lock_unlock(&fg_present_lock);
 
-    unsigned need_imgs = (max_made > 1) ? FG_PRESENT_MAX_IMAGES : 2;
+    // One made picture takes slots 0 and 1 (the real one); further made ones follow (fg_present_made_slot).
+    unsigned need_imgs = max_made > 1 ? MIN(max_made + 1, FG_PRESENT_MAX_IMAGES) : 2;
     BOOL size_mismatch = slot->picture[0].width != geometry.width
         || slot->picture[0].height != geometry.height
         || slot->picture[0].pixelFormat != format;
