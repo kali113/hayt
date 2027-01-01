@@ -47,6 +47,10 @@ Adapted code
   7/8 pixel-local 64-bit image atomics, informed by HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac, commits 291b057f / PR #66)
   and re-implemented natively in Direct-AIR 2.7 for Hayt.
+- crates/hayt-recomp/src/analyze.rs: jump tables with 8 and 16 bit entries
+  and with an index scaled before the load, after Rustory VI
+  (https://github.com/starsix55/rustory-vi, commit 2f7e959 by Molly,
+  GPL-3.0-or-later), changed for Hayt.
 - crates/hayt-gpu/src/metal/memory.rs and crates/hayt-core/src/run_config.rs:
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
