@@ -176,6 +176,9 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        return sign | 0x7e00 | (man >> 13) as u16; // NaN stays one
+    }
     if exp >= 31 {
         return sign | 0x7c00; // too large: infinity
     }
@@ -194,10 +197,10 @@ fn f32_to_half(v: f32) -> u16 {
         let m = q + u32::from(r > halfway || (r == halfway && (q & 1) != 0));
         return sign | m as u16;
     }
-    // Rounded to nearest: a carry out of the mantissa is added into the
+    // Rounded to nearest, ties to even: a carry out of the mantissa is added into the
     // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    sign | (half + ((man + 0x0fff + ((man >> 13) & 1)) >> 13)) as u16
 }
 
 #[cfg(test)]
@@ -207,6 +210,21 @@ mod tests {
     /// A rectangle of float2 positions and RGBA8 colors, given as top
     /// left, bottom left, bottom right: the fourth corner completes the
     /// parallelogram at the top right.
+    #[test]
+    fn halves_keep_nan_and_round_ties_to_even() {
+        for nan in [f32::NAN, -f32::NAN, f32::from_bits(0x7f80_0001)] {
+            let h = f32_to_half(nan);
+            assert_eq!((h & 0x7c00, h & 0x8000 != 0), (0x7c00, nan.is_sign_negative()), "{h:#x}");
+            assert_ne!(h & 0x3ff, 0, "{h:#x} is an infinity");
+        }
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        // Halfway between 1 and the next half: down to the even one; between that and the one after: up.
+        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11)), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
+        assert_eq!(f32_to_half(-1.0 - 2f32.powi(-11)), 0xbc00);
+        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11) + 2f32.powi(-20)), 0x3c01);
+    }
+
     #[test]
     fn rectangles_get_their_fourth_corner() {
         let vertex = |x: f32, y: f32, r: u8| {
