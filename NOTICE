@@ -719,6 +719,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   water, adapted from Vodka but my way by JonasGMorsch
   (https://github.com/JonasGMorsch/Vodka-but-my-way, commit 39a6aa9d,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-loader/src/masked.rs: a match of a masked store's bytes inside
+  another instruction is left alone, adapted from Palmera by maxritter
+  (https://github.com/maxritter/palmera, GPL-3.0-or-later), changed for Hayt:
+  only a match inside a function of the image's table is tested.
 
 No game files
 -------------
