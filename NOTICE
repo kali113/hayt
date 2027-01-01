@@ -639,6 +639,16 @@ Changed for Hayt on 1 January 2027:
 - apps/hayt-cli/src/boot_restart.rs: a title whose GPU work stopped for good
   while it starts is started again.
 
+ViceMac and WinMac credit, changes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+-----------------------------------------------------------------------------------------------
+Adapted from ViceMac by Dhwaj1108 (https://github.com/Dhwaj1108/ViceMac, commit 67c6c2dd), which is a
+modified version of WinMac, and:
+Contains code from WinMac by sahib453 and the WinMac contributors
+https://github.com/sahib453/WinMac
+Changed for Hayt on 1 January 2027:
+- crates/hayt-gpu/src/mip_rule.rs: BC3 textures of up to 1024 texels keep every
+  mip level.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

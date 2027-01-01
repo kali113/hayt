@@ -188,6 +188,9 @@ mod metal {
     #[cfg(test)]
     mod once;
 }
+// mac: which textures `HAYT_METAL_TEX_MIP_DROP` takes levels from; plain std.
+#[cfg(any(windows, test))]
+mod mip_rule;
 // Streamed mip levels on the card only, under handles (`HAYT_MIPS_ON_CARD`).
 pub mod mips;
 

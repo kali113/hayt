@@ -3397,21 +3397,18 @@ pub(crate) fn take_deferred() -> bool {
 
 /// How many of the finest mip levels a new texture leaves out: 0 unless
 /// `HAYT_METAL_TEX_MIP_DROP=<n>` is set and the texture is a plain sampled
-/// 2D one of at least 1024 texels with at least 4 levels left after the drop.
-/// Each level dropped takes 3/4 of its memory.
+/// 2D one that [`crate::mip_rule`] lets go of some.
 fn mip_drop(memory: usize, desc: &ResourceDesc, kind: u64, samples: u32, more: u64, target: bool, mips: u32) -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("HAYT_METAL_TEX_MIP_DROP").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3));
     if n == 0 || target || more != 0 || samples != 1 || !matches!(kind, kind::TWO | kind::TWO_ARRAY) {
         return 0;
     }
-    if desc.width.max(u64::from(desc.height)) < 1024 {
+    let drop = crate::mip_rule::left_out(n, desc.width, desc.height, desc.format, mips);
+    if drop == 0 || KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
         return 0;
     }
-    if KEEP_MIPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&memory) {
-        return 0;
-    }
-    n.min(mips.saturating_sub(4))
+    drop
 }
 
 /// Memory whose texture a GPU copy named a level of that `MIP_DROP` left out
