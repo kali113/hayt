@@ -796,6 +796,10 @@ impl Gen {
                     [C::Xchg_rm8_r8, C::Xchg_rm16_r16, C::Xchg_rm32_r32, C::Xchg_rm64_r64],
                 ];
                 let op = r.n(table.len());
+                // After a 32-bit `cmpxchg` that succeeds, a processor leaves rax alone; Rosetta 2 zero-extends eax.
+                if op == 5 && k == 2 {
+                    return None;
+                }
                 let mut i = Instruction::with2(table[op][k], m, reg).unwrap();
                 if op != 6 && r.n(3) != 0 {
                     i.set_has_lock_prefix(true);
@@ -878,7 +882,9 @@ impl Gen {
             let calls: Vec<usize> = if pure { vec![] } else { (k + 1..n).collect() };
             let len = if k == 0 { 5 + self.r.n(40) } else { 3 + self.r.n(15) };
             funcs[k].body = self.block(len, 0, pure, 0, &calls).0;
-            if !calls.is_empty() && self.r.n(8) == 0 {
+            // Not from the outermost function: a register-only tail target leaves the volatile registers to the
+            // caller's discretion, and here no caller would clear them.
+            if !calls.is_empty() && self.r.n(8) == 0 && k > 0 {
                 funcs[k].tail = Some(self.r.pick(&calls));
             }
         }

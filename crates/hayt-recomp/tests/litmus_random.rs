@@ -356,3 +356,19 @@ fn random_litmus_shapes_stay_within_tso() {
     eprintln!("seeds {first}..{}: {count} programs x {iterations} iterations, {} with outcomes outside TSO", first + count, bad.len());
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Message passing with 16-byte accesses (`movdqa`): the store and load order is x86's for those too.
+#[test]
+#[ignore = "shows what the lifted code's plain 16-byte accesses allow"]
+fn message_passing_with_sixteen_byte_accesses() {
+    if !have_tools() {
+        return;
+    }
+    let mp = |data: u32, flag: u32| Program {
+        sizes: vec![data, flag],
+        threads: vec![vec![Op::Store(0, 1), Op::Store(1, 2)], vec![Op::Load(1), Op::Load(0)]],
+    };
+    let programs = [mp(4, 16), mp(16, 4), mp(16, 16), mp(8, 8)];
+    let bad = run_programs("litmus_mp16", &programs, 2_000_000);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
