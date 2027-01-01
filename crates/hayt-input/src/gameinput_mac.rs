@@ -8,7 +8,9 @@
 //! was up in the last reading handed out shows down in the next one if it went
 //! down at any time since, and one that was down shows up if it was let go at
 //! any time since (pressed again as well: down in the reading after). Triggers
-//! show their highest value since the last reading; sticks the latest value.
+//! show their highest value since the last reading, and one let go since then
+//! its lowest (pulled again as well: that in the reading after), so that each
+//! of several quick shots is one; sticks the latest value.
 //! Readings handed out within `LATCH_HOLD` of each other agree.
 //!
 //! `HAYT_STICK_DEADZONE=<share>` (for example 0.15): host pad sticks within
@@ -96,6 +98,51 @@ const LATCH_HOLD: u64 = 15_000;
 /// title that stops asking for a pad never finds a button stuck down.
 const LATCH_MAX: u64 = 2_000_000;
 
+/// A trigger let go by more than this since the title saw it: a release it has to see.
+const TRIGGER_RELEASE: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug)]
+struct LatchedTrigger {
+    /// What readings show, and what the title saw.
+    shown: f32,
+    seen: f32,
+    /// Since that hand-out: the highest value, the lowest, and the highest after the lowest.
+    peak: f32,
+    low: f32,
+    again: f32,
+    /// Pulled again after a release the title saw: the least the next reading shows.
+    queued: f32,
+}
+
+impl Default for LatchedTrigger {
+    fn default() -> Self {
+        Self { shown: 0.0, seen: 0.0, peak: 0.0, low: 1.0, again: 0.0, queued: 0.0 }
+    }
+}
+
+impl LatchedTrigger {
+    fn let_go(&self) -> bool {
+        self.seen - self.low > TRIGGER_RELEASE
+    }
+
+    fn sample(&mut self, value: f32) {
+        self.peak = self.peak.max(value);
+        if value < self.low {
+            (self.low, self.again) = (value, value);
+        }
+        self.again = self.again.max(value);
+    }
+
+    fn show(&mut self) {
+        self.shown = if self.let_go() { self.low } else { self.peak.max(self.queued) };
+    }
+
+    fn hand_out(&mut self) {
+        let queued = if self.let_go() { self.again } else { 0.0 };
+        *self = Self { shown: self.shown, seen: self.shown, queued, ..Self::default() };
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Latch {
     /// Buttons the device's readings show.
@@ -110,9 +157,8 @@ struct Latch {
     /// Pressed again after a release the title is about to see: shown down
     /// in the reading after that one.
     queued: u32,
-    /// Trigger peaks since that hand-out, and what readings show.
-    peak: [f32; 2],
-    triggers: [f32; 2],
+    /// The triggers, left and right.
+    triggers: [LatchedTrigger; 2],
     /// While readings are held as handed out: since when (µs).
     holding: Option<u64>,
     /// The last hand-out or latch reset (µs).
@@ -127,7 +173,7 @@ impl Latch {
         self.queued &= !self.shown;
         self.seen = self.shown;
         (self.down, self.up, self.again) = (0, 0, 0);
-        self.peak = [0.0; 2];
+        self.triggers.iter_mut().for_each(LatchedTrigger::hand_out);
         self.holding = Some(now);
         self.handed = now;
     }
@@ -144,8 +190,8 @@ impl Latch {
         self.again |= self.up & host;
         self.down |= host;
         self.up |= !host;
-        self.peak[0] = self.peak[0].max(pad.left_trigger);
-        self.peak[1] = self.peak[1].max(pad.right_trigger);
+        self.triggers[0].sample(pad.left_trigger);
+        self.triggers[1].sample(pad.right_trigger);
         if self
             .holding
             .is_some_and(|at| now.saturating_sub(at) >= hold)
@@ -156,12 +202,12 @@ impl Latch {
             let seen = self.seen;
             self.queued |= seen & self.up & self.again;
             self.shown = (seen & !self.up) | (!seen & (self.down | self.queued));
-            self.triggers = self.peak;
+            self.triggers.iter_mut().for_each(LatchedTrigger::show);
         }
         PadState {
             buttons: self.shown,
-            left_trigger: self.triggers[0],
-            right_trigger: self.triggers[1],
+            left_trigger: self.triggers[0].shown,
+            right_trigger: self.triggers[1].shown,
             ..pad
         }
     }
@@ -1581,5 +1627,43 @@ mod tests {
         mac.latch(1, pad(A, 0.0), 40);
         assert_eq!(mac.latch(1, None, 50), None);
         assert_eq!(mac.latch(1, pad(0, 0.0), 60).unwrap().buttons, 0);
+    }
+
+    #[test]
+    fn every_quick_shot_is_a_pull_of_its_own_at_a_few_frames_a_second() {
+        // Six shots a second, each pulled for 85 ms, polled each millisecond and read each 73 ms.
+        let mut mac = latch_for_tests(LATCH_HOLD);
+        let (mut shots, mut was) = (0, false);
+        for ms in 0..2_100_u64 {
+            let pulled = ms < 2_000 && ms % 166 < 85;
+            let shown = mac.latch(0, pad(0, if pulled { 1.0 } else { 0.0 }), ms * 1_000 + 1).unwrap();
+            if ms % 73 == 72 {
+                mac.handed(0, ms * 1_000 + 2);
+                let down = shown.left_trigger > 0.5;
+                shots += usize::from(down && !was);
+                was = down;
+            }
+        }
+        assert_eq!(shots, 13);
+    }
+
+    #[test]
+    fn a_trigger_let_go_and_pulled_again_shows_both() {
+        let mut mac = latch_for_tests(0);
+        let mut read = |values: &[f32], at: u64| {
+            let mut shown = 0.0;
+            for (i, v) in values.iter().enumerate() {
+                shown = mac.latch(0, pad(0, *v), at + i as u64).unwrap().left_trigger;
+            }
+            mac.handed(0, at + 50);
+            shown
+        };
+        assert_eq!(read(&[1.0], 100), 1.0);
+        assert_eq!(read(&[0.0, 0.9, 0.0], 200), 0.0, "the release");
+        assert_eq!(read(&[0.0], 300), 0.9, "the second pull");
+        assert_eq!(read(&[0.0], 400), 0.0);
+        // A trigger held with a small wobble is no release.
+        assert_eq!(read(&[1.0], 500), 1.0);
+        assert_eq!(read(&[0.9, 1.0], 600), 1.0);
     }
 }

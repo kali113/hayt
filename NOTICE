@@ -693,6 +693,12 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
 - crates/hayt-hle/src/modules/xasync.rs (Timer): one thread waits out every
   delayed callback's delay, adapted from MacBox GDK's fork by ZhongDev
   (https://github.com/ZhongDev/macbox-gdk, commit fb7c95e), changed for Hayt.
+- crates/hayt-input/src/gameinput_mac.rs (LatchedTrigger and its tests): a
+  trigger let go and pulled again between two readings shows both, adapted from
+  the WinMac fork for M1 and M2 (https://github.com/MarvinCdr/WinMac_M1_M2,
+  commit b87e84f3 by MarvinCdr), changed for Hayt.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
 
 No game files
 -------------
