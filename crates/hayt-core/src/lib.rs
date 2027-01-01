@@ -15,6 +15,7 @@ pub mod frame_budget;
 pub mod heapprof;
 pub mod hle;
 pub mod logging;
+pub mod netrule;
 pub mod pad;
 pub mod photo;
 pub mod platform;

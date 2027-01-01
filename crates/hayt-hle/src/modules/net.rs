@@ -23,6 +23,8 @@ use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
+use hayt_core::netrule::{loopback, loopback_name, narrowed_bind};
+
 use windows_sys::Win32::Foundation::SetLastError;
 
 use crate::modules::files::host;
@@ -119,16 +121,6 @@ fn raw_ip(addr: *const c_char, len: i32, kind: i32) -> Option<IpAddr> {
         (AF_INET6, 16..) => Some(<[u8; 16]>::try_from(&b[..16]).ok()?.into()),
         _ => None,
     }
-}
-
-fn loopback(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
-}
-
-/// `localhost` or a loopback literal (bracketed IPv6 too).
-fn loopback_name(name: &str) -> bool {
-    let bare = name.trim_start_matches('[').trim_end_matches(']');
-    bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback)
 }
 
 fn shown(addr: Option<impl ToString>) -> String {
@@ -516,13 +508,14 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     let host_bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
-        Some(a) if a.ip().is_unspecified() => {
+        Some(a) if narrowed_bind(a.ip()).is_some() => {
             once("network bind narrowed to loopback", a.to_string());
             // SAFETY: `socket_addr` checked `len` readable bytes.
             let mut local = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
-            match a {
-                SocketAddr::V4(_) => local[4..8].copy_from_slice(&[127, 0, 0, 1]),
-                SocketAddr::V6(_) => local[23] = 1,
+            match narrowed_bind(a.ip()) {
+                Some(IpAddr::V4(ip)) => local[4..8].copy_from_slice(&ip.octets()),
+                Some(IpAddr::V6(ip)) => local[8..24].copy_from_slice(&ip.octets()),
+                None => {}
             }
             host_bind(s, local.as_ptr(), len)
         }

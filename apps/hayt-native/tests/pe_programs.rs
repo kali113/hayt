@@ -49,6 +49,7 @@ const CASES: &[Case] = &[
     c("ws2_32", "ws2_32_test.c", &["ws2_32_test", "msvcrt"]),
     c("waits", "waits_test.c", &["msvcrt"]),
     c("onexit", "onexit_test.c", &["onexit_test"]),
+    c("loopback_only", "net_test.c", &["ws2_32_test", "msvcrt"]),
     c("mf_video", "mf_video_test.c", &["mfplat", "mfreadwrite"]),
     c("d3d12_triangle", "d3d12_triangle.c", &["d3d12_xs", "user32"]),
     c("tiny_dll", "tiny_dll_caller.c", &["tiny_dll"]),
@@ -109,7 +110,19 @@ fn run_case(case: &Case, dir: &Path) -> Outcome {
     std::fs::create_dir_all(dir).expect("creating the case folder");
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let exe = dir.join(format!("{}.exe", case.name));
-    let mut run = Command::new(env!("CARGO_BIN_EXE_hayt-native"));
+    let host = env!("CARGO_BIN_EXE_hayt-native");
+    let mut run = if case.name == "loopback_only" {
+        // The system refuses anything else too, so a hole in the host's rule sends no packet.
+        let mut sandboxed = Command::new("sandbox-exec");
+        sandboxed.arg("-p").arg(
+            "(version 1)(allow default)(deny network-outbound (remote ip))\
+             (allow network-outbound (remote ip \"localhost:*\"))",
+        );
+        sandboxed.arg(host);
+        sandboxed
+    } else {
+        Command::new(host)
+    };
     run.arg("run").arg(&exe).current_dir(dir);
     let built = match case.kind {
         Kind::C(libs) => build_c(case, libs, &sources, dir, &exe, &mut run),
