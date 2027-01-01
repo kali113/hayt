@@ -3,6 +3,7 @@
 // heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
 // textures never pin render-target heaps and empty heaps reclaim cleanly.
 // `tex_heap_lock` and `buf_heap_lock` are declared earlier in build-metal-bridge.sh (for say_memory).
+#include "env-switch.h"
 static os_unfair_lock as_heap_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<id<MTLHeap>> *as_heaps;
 // Smaller texture heaps fragment less on <=32 GB Macs (16 MiB default), while
@@ -42,8 +43,7 @@ static int tex_heap_cache_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METAL_TEX_HEAP_CACHE");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_METAL_TEX_HEAP_CACHE")) ? 1 : 0;
     }
     return v;
 }
@@ -198,8 +198,7 @@ static int as_heap_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METAL_AS_HEAP");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_METAL_AS_HEAP")) ? 1 : 0;
     }
     return v;
 }

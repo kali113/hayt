@@ -6,6 +6,7 @@
 // Included by tools/macos/build-metal-bridge.sh before submit(). All macOS 26+ APIs
 // are guarded by HAYT_HAVE_MTL4 and @available(macOS 26.0, *) so both
 // -arch x86_64 and -arch arm64 compile cleanly at -mmacosx-version-min=15.0.
+#include "env-switch.h"
 
 #if HAYT_HAVE_MTL4
 
@@ -78,8 +79,7 @@ static int mtl4_cmd_enabled(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_METAL4_CMD");
-            on = (e && !strcmp(e, "1")) ? 1 : 0;
+            on = (hayt_env_is_1("HAYT_METAL4_CMD")) ? 1 : 0;
         }
     }
     return on;
@@ -100,8 +100,7 @@ static int mtl4_fg_async_q_on(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_MTL4_FG_ASYNC_Q");
-            on = (e && !strcmp(e, "1")) ? 1 : 0;
+            on = (hayt_env_is_1("HAYT_MTL4_FG_ASYNC_Q")) ? 1 : 0;
         }
     }
     return on;
@@ -111,8 +110,7 @@ static int mtl4_tbdr_pipe_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_MTL4_TBDR_PIPE");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
+        on = hayt_env_unless_off("HAYT_MTL4_TBDR_PIPE");
     }
     return on;
 }
@@ -121,8 +119,7 @@ static int mtl4_tbdr_dontcare_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_METAL_TBDR_DONTCARE");
-        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        on = hayt_env_unless_off("HAYT_METAL_TBDR_DONTCARE");
     }
     return on;
 }
@@ -131,8 +128,7 @@ static int mtl4_pass_merge_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_MTL4_PASS_MERGE");
-        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        on = hayt_env_unless_off("HAYT_MTL4_PASS_MERGE");
     }
     return on;
 }
@@ -141,8 +137,7 @@ static int mtl4_compute_lookahead_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_MTL4_COMPUTE_LOOKAHEAD");
-        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+        on = hayt_env_unless_off("HAYT_MTL4_COMPUTE_LOOKAHEAD");
     }
     return on;
 }
@@ -153,8 +148,7 @@ static int mtl4_clamp_barrier_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_MTL4_CLAMP_BARRIER");
-        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        on = (hayt_env_is_1("HAYT_MTL4_CLAMP_BARRIER")) ? 1 : 0;
     }
     return on;
 }
@@ -251,8 +245,7 @@ static int mtl4_rt_m3_lean_on(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_MTL4_RT_M3_LEAN");
-            v = e && strcmp(e, "1") == 0;
+            v = hayt_env_is_1("HAYT_MTL4_RT_M3_LEAN");
         }
         if (v) fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3_LEAN=1: the Metal 3 queue's ray-structure passes take a barrier only after one that wrote what they read or write\n");
     }
@@ -709,13 +702,12 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
         }
         static int early = -1;
         if (early < 0) {
-            const char *e = getenv("HAYT_METAL_COMPLETION_EARLY");
-            early = !(e && strcmp(e, "0") == 0);
+            early = hayt_env_unless_off("HAYT_METAL_COMPLETION_EARLY");
         }
         if (completion_word && early && event.signaledValue >= a->serial) {
             u64 sig = event.signaledValue, seen = atomic_load(completion_word);
             while (seen < sig && !atomic_compare_exchange_weak(completion_word, &seen, sig)) {}
-        } else if (completion_word && getenv("HAYT_METAL_COMPLETION_SPIN") == NULL) {
+        } else if (completion_word && !hayt_env_on("HAYT_METAL_COMPLETION_SPIN")) {
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }

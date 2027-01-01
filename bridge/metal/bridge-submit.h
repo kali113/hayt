@@ -1,12 +1,12 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-submit.h); included in order by bridge.m.
 #pragma once
+#include "env-switch.h"
 static id<MTLBuffer> hayt_rog_anchor_buf = nil;
 static int hayt_hair_order_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_HAIR_ORDER");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_HAIR_ORDER")) ? 1 : 0;
     }
     return v;
 }
@@ -812,7 +812,7 @@ static NTSTATUS submit(void *p)
                     // so HAYT_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
                     // encoder, for HAYT_METAL_CONCURRENT_PIPES, keeps it).
                     static int no_bar = -1;
-                    if (no_bar < 0) { const char *e = getenv("HAYT_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
+                    if (no_bar < 0) { no_bar = hayt_env_on("HAYT_METAL_SERIAL_NO_BARRIER"); }
                     if (no_bar && serial_compute == 1 && !compute_conc) {
                         if (profile_cpu) atomic_fetch_add(&bar_skipped, 1);
                         compute_dirty = 0;
@@ -940,14 +940,12 @@ static NTSTATUS submit(void *p)
                     env_init = 1;
                     // Mode 2 repairs invalid vectors but keeps valid road and vehicle
                     // motion separate at depth edges. Camera handling stays unchanged.
-                    const char *pm = getenv("HAYT_METALFX_FG_PRESERVE");
-                    env_preserve_motion = pm && strcmp(pm, "1") == 0;
+                    env_preserve_motion = hayt_env_is_1("HAYT_METALFX_FG_PRESERVE");
                     if (env_preserve_motion)
                         fprintf(stderr, "hayt_metal: FG clean-up will preserve valid motion vectors\n");
                     const char *s = getenv("HAYT_METALFX_SHARPNESS");
                     if (s && s[0]) env_sharp = strtof(s, NULL);
-                    const char *ae = getenv("HAYT_METALFX_AUTO_EXPOSURE");
-                    if (ae && strcmp(ae, "1") == 0) env_auto_exp = 1;
+                    if (hayt_env_is_1("HAYT_METALFX_AUTO_EXPOSURE")) env_auto_exp = 1;
                     const char *js = getenv("HAYT_METALFX_JITTER_SIGN");
                     if (js && js[0]) {
                         if (strcmp(js, "-1") == 0 || strcmp(js, "--") == 0) { env_j_sign_x = -1.0f; env_j_sign_y = -1.0f; }
@@ -2799,7 +2797,7 @@ static NTSTATUS submit(void *p)
             else if (gt_copy[q].kind == 1) { tl_ner++; tl_ndraw += gt_copy[q].calls; }
         }
         static int cb_log = -1;
-        if (cb_log < 0) cb_log = commit_lines_on() && getenv("HAYT_METAL_COMMIT_LOG") != NULL;
+        if (cb_log < 0) cb_log = commit_lines_on() && hayt_env_on("HAYT_METAL_COMMIT_LOG");
         double cb_log_at = cb_log ? tl_now() : 0;
         NSMutableArray<id<MTLAllocation>> *sub_defer_unres = defer_unresident_take();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -2866,14 +2864,14 @@ static NTSTATUS wait_serial(void *p)
         // the completion thread loop at full speed (millions of calls a second, one core busy), so wait for
         // the word, sleeping in between, within the same timeout.
         static int early = -1;
-        if (early < 0) { const char *e = getenv("HAYT_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
+        if (early < 0) { early = hayt_env_unless_off("HAYT_METAL_COMPLETION_EARLY"); }
         if (completion_word && early && event.signaledValue >= a->serial) {
             // The event is the last thing in the buffer, signalled once its commands have run: the work up to
             // the signalled serial is done, so the word can move now instead of when the completed handler
             // gets to run (it sets it too, never lower). Saves the handler's delay on every fence the title waits for.
             u64 sig = event.signaledValue, seen = atomic_load(completion_word);
             while (seen < sig && !atomic_compare_exchange_weak(completion_word, &seen, sig)) {}
-        } else if (completion_word && getenv("HAYT_METAL_COMPLETION_SPIN") == NULL) {
+        } else if (completion_word && !hayt_env_on("HAYT_METAL_COMPLETION_SPIN")) {
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }

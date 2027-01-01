@@ -70,7 +70,8 @@ impl Control {
                 flag("HAYT_DUALSENSE_MAP") | (flag("HAYT_DUALSENSE_SWIPES") << 1),
             ),
             Self::Light => {
-                let fallback = if get("HAYT_DUALSENSE_LIGHT").is_some() {
+                let own = |v: String| !["", "0", "off", "false"].iter().any(|off| v.eq_ignore_ascii_case(off));
+                let fallback = if get("HAYT_DUALSENSE_LIGHT").is_some_and(own) {
                     2
                 } else {
                     flag("HAYT_DUALSENSE_EFFECTS")
@@ -520,6 +521,9 @@ mod tests {
         for level in 0..=10 {
             assert_eq!(Gain.launch_with(|k| (k == "HAYT_DUALSENSE_GAIN").then(|| level.to_string())), level);
         }
+        // `HAYT_DUALSENSE_LIGHT=0` is no colour of one's own.
+        let light = |v: &str| Light.launch_with(|k| (k == "HAYT_DUALSENSE_LIGHT").then(|| v.to_owned()));
+        assert_eq!(["", "0", "off", "false", "2864ff"].map(light), [0, 0, 0, 0, 2]);
         let trial = |k: &str| (k == "HAYT_DUALSENSE_SPEAKER").then(|| "1".to_owned());
         assert_eq!(Speaker.launch_with(trial), 1);
         assert_eq!(Scanner.launch_with(trial), 1);

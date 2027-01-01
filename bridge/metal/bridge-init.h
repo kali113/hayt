@@ -1,5 +1,6 @@
 // Part of Hayt's ARM64 Metal bridge (bridge-init.h); included in order by bridge.m.
 #pragma once
+#include "env-switch.h"
 #include "mast-bridge.h"
 #include "cpu-tier.h"
 // Does a native MTLSamplerDescriptor.lodBias reach explicit-gradient samples? Asked of the GPU, once: it is not a
@@ -79,8 +80,7 @@ static NTSTATUS init(void *p)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_METAL_NO_APP_NAP");
-            want_no_nap = e && strcmp(e, "0") != 0;
+            want_no_nap = hayt_env_on("HAYT_METAL_NO_APP_NAP");
         }
         if (!nap_activity && want_no_nap) {
             nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"Hayt frame loop"];
@@ -129,8 +129,7 @@ static NTSTATUS init(void *p)
             mtl4_cmd_init();
 #if HAYT_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
-                const char *opt = getenv("HAYT_METALFX_FG_PROJECT");
-                fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family >= 1009;
+                fg_project_enabled = hayt_env_is_1("HAYT_METALFX_FG_PROJECT") && gpu_family >= 1009;
                 const char *ui_split_raw = getenv("HAYT_METALFX_FG_UI_SPLIT");
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
                 if (g_bridge_cfg_set) ui_split_raw = g_bridge_cfg.fg_ui_split ? "1" : "0";
@@ -221,8 +220,7 @@ static CGFloat window_scale(void)
 {
     static int retina = -1;
     if (retina < 0) {
-        const char *v = getenv("HAYT_METAL_RETINA");
-        retina = v && *v && strcmp(v, "0");
+        retina = hayt_env_on("HAYT_METAL_RETINA");
     }
     if (!retina) return layer.contentsScale;
     if (g_mast_host && g_mast_hwnd && !metal_view) {
@@ -362,16 +360,10 @@ static int press_stage, press_seen, press_capable;
 static u64 press_downs;
 static u64 press_events;
 
-static int env_off(const char *name)
-{
-    const char *v = getenv(name);
-    return v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false"));
-}
-
 static int mouse_pad_enabled(void)
 {
     static int on = -1;
-    if (on < 0) on = !env_off("HAYT_MOUSE_PAD");
+    if (on < 0) on = hayt_env_unless_off("HAYT_MOUSE_PAD");
     return on;
 }
 
@@ -379,8 +371,7 @@ static int trackpad_pressure_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *v = getenv("HAYT_TRACKPAD_PRESSURE");
-        on = v && *v && !env_off("HAYT_TRACKPAD_PRESSURE");
+        on = hayt_env_on("HAYT_TRACKPAD_PRESSURE");
     }
     return on;
 }
@@ -880,7 +871,7 @@ static _Atomic unsigned fg_fast_left;
 static BOOL fg_fast_gate_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("HAYT_METALFX_FG_FAST_GATE"); on = !(e && !strcmp(e, "0")); }
+    if (on < 0) { on = hayt_env_unless_off("HAYT_METALFX_FG_FAST_GATE"); }
     return on;
 }
 // What wmMotionRisk said of a rendered frame; `ok`: the GPU finished it.
@@ -1045,8 +1036,7 @@ struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, cle
 // motion vectors as the title wrote them and the fixed camera it had before (near 0.1, far 1000, 60 degrees).
 static int fg_clean_env(void)
 {
-    const char *e = getenv("HAYT_METALFX_FG_CLEAN");
-    return e && e[0] && strcmp(e, "0") != 0;
+    return hayt_env_on("HAYT_METALFX_FG_CLEAN");
 }
 static int fg_clean_on = -1;
 static int fg_clean(void)
@@ -1067,8 +1057,7 @@ static int fg_hitch_skip_on(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_METALFX_FG_HITCH_SKIP");
-            v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+            v = (hayt_env_is_1("HAYT_METALFX_FG_HITCH_SKIP")) ? 1 : 0;
         }
     }
     return v;
@@ -1079,8 +1068,7 @@ static int mfx_fg_sky_dilate_enabled(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METALFX_FG_SKY_DILATE");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_METALFX_FG_SKY_DILATE")) ? 1 : 0;
     }
     return v;
 }
@@ -1243,13 +1231,11 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     NSError *err = nil;
     // The snapshot shader relies on isfinite() for both depth and motion.
     MTLCompileOptions *options = nil;
-    const char *safe = getenv("HAYT_METALFX_FG_SAFE_MATH");
-    if (safe && !strcmp(safe, "1")) {
+    if (hayt_env_is_1("HAYT_METALFX_FG_SAFE_MATH")) {
         options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
     }
-    const char *tiled = getenv("HAYT_METALFX_FG_TILED");
-    if (tiled && !strcmp(tiled, "1")) {
+    if (hayt_env_is_1("HAYT_METALFX_FG_TILED")) {
         if (!options) options = [MTLCompileOptions new];
         options.preprocessorMacros = @{@"FG_TILED": @1};
     }

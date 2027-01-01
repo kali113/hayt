@@ -8,6 +8,7 @@
 // nits. Decided once, so the title (`XDisplayTryEnableHdrMode`, through `hdr_display`) and the layer always agree.
 // Without the switch none of this runs: the layer, its format and the present shaders are as before.
 // Included once, before layer-hud.h.
+#include "env-switch.h"
 
 // The nits SDR white is mapped to in PQ: BT.2408's reference white.
 #define HDR_REFERENCE_WHITE 203.0
@@ -53,8 +54,7 @@ static double hdr_headroom(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_HDR");
-            want_hdr = e && strcmp(e, "0") != 0;
+            want_hdr = hayt_env_on("HAYT_HDR");
         }
         found = 0.0;
         if (want_hdr) {

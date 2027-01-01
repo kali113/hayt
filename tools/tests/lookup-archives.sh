@@ -10,6 +10,7 @@ trap 'rm -rf "$TMP"' EXIT
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <assert.h>
+#include "env-switch.h"
 enum { ARCHIVE_KIND_COMPUTE, ARCHIVE_KIND_RENDER, ARCHIVE_KIND_MESH, KINDS };
 static NSArray *read_mtl4_archives_by_kind[KINDS];
 static int use_mtl4_archive_kind(int kind) { return read_mtl4_archives_by_kind[kind].count != 0; }
@@ -29,6 +30,6 @@ int main(void) { @autoreleasepool {
 } }
 OBJC
 } > "$TMP/test.m"
-/usr/bin/clang -mmacosx-version-min=26.0 -fobjc-arc -Wall -Werror "$TMP/test.m" -framework Foundation -framework Metal -o "$TMP/test"
+/usr/bin/clang -mmacosx-version-min=26.0 -fobjc-arc -Wall -Werror -I"$ROOT/bridge/metal" "$TMP/test.m" -framework Foundation -framework Metal -o "$TMP/test"
 env -u HAYT_METAL_LOOKUP_ARCHIVES "$TMP/test"
 HAYT_METAL_LOOKUP_ARCHIVES=1 "$TMP/test"

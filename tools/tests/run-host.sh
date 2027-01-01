@@ -146,6 +146,7 @@ for test_script in \
     tools/tests/thread-qos.sh \
     tools/tests/shadow-backoff.sh \
     tools/tests/tex-census.sh \
+    tools/tests/env-switches.sh \
     tools/tests/frame-pace.sh \
     tools/tests/clamp-barrier.sh \
     tools/tests/indirect-compact.sh \

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The bridge's side of AMD's frame generation (redstone.h). Not a header: tools/macos/build-metal-bridge.sh compiles this one file as Objective-C++.
 // It finds the camera and hands the wires over; redstone-net.h makes the picture.
+#include "env-switch.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "redstone.h"
@@ -344,8 +345,7 @@ double tested_takes(const std::string &files)
 }
 bool clean_vetoes_neural()
 {
-    const char *e = getenv("HAYT_REDSTONE_CLEAN");
-    return e && !strcmp(e, "1");
+    return hayt_env_is_1("HAYT_REDSTONE_CLEAN");
 }
 void open_engine(Pictures &with)
 {

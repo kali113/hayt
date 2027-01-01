@@ -2,6 +2,7 @@
 // MTLBinaryArchive fallback (with 8-slot offline prebuild builders and legacy
 // v0.1.7 archive compatibility), warm Metal 3 cache preservation, macOS 26/27
 // pipeline hints, and adaptive compiler XPC concurrency scaling.
+#include "env-switch.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/sysctl.h>
 #include "compile-gate.h"
@@ -126,8 +127,7 @@ static int prebuild_mode(void)
     if (prebuild_init_flag) return 1;
     static int env_on = -1;
     if (env_on < 0) {
-        const char *e = getenv("HAYT_PREBUILD");
-        env_on = (e && strcmp(e, "1") == 0);
+        env_on = (hayt_env_is_1("HAYT_PREBUILD"));
     }
     return env_on;
 }
@@ -136,8 +136,7 @@ static int req_tpg_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_METAL_REQ_TPG");
-        on = !(e && (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0));
+        on = hayt_env_unless_off("HAYT_METAL_REQ_TPG");
     }
     return on;
 }
@@ -237,7 +236,7 @@ static int mtl4_compiler_enabled(void)
 #endif
         {
             const char *e = getenv("HAYT_METAL_MTL4_COMPILER");
-            disable = (e && (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 || strcasecmp(e, "false") == 0));
+            disable = e && e[0] && hayt_value_off(e);
         }
         on = 0;
         if (!disable) {
@@ -512,8 +511,7 @@ static int is_transient_compiler_error(NSError *error)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_METAL_COMPILE_RETRY");
-        on = e ? (strcmp(e, "0") != 0) : 1;
+        on = hayt_env_unless_off("HAYT_METAL_COMPILE_RETRY");
     }
     if (!on || !error) return 0;
     NSString *desc = error.localizedDescription;
@@ -811,8 +809,7 @@ static int mtl4_flex_pso_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("HAYT_METAL_MTL4_FLEX_PSO");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (hayt_env_is_1("HAYT_METAL_MTL4_FLEX_PSO")) ? 1 : 0;
     }
     return v;
 }
@@ -825,7 +822,7 @@ static void init_cache(const char *given, BOOL archive_write)
     ir_cache_order = [NSMutableArray new];
     mtl4_compiler_active = mtl4_compiler_enabled();
     unsigned htag = compute_hint_tag();
-    if (getenv("HAYT_METAL_NO_CACHE")) {
+    if (hayt_env_on("HAYT_METAL_NO_CACHE")) {
         if (mtl4_compiler_active) mtl4_compiler_active = init_mtl4_compilers(0);
         return;
     }
@@ -1434,8 +1431,7 @@ static int compiler_reads_archives(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("HAYT_METAL_LOOKUP_ARCHIVES");
-        on = e && strcmp(e, "1") == 0;
+        on = hayt_env_is_1("HAYT_METAL_LOOKUP_ARCHIVES");
     }
     return on;
 }

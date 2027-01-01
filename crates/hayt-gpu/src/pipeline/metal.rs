@@ -2010,7 +2010,7 @@ fn barrier_after_pipes() -> &'static std::collections::HashSet<String> {
 fn names_handles() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("HAYT_METAL_GPU_TIMES").is_some()
+        crate::switch::on("HAYT_METAL_GPU_TIMES")
             || std::env::var("HAYT_METAL_FRAME_LEVELS").as_deref() == Ok("2")
     })
 }

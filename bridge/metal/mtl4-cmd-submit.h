@@ -5,6 +5,7 @@
 // splits, and MTL4CounterHeap GPU timestamp accounting.
 //
 // Included by tools/macos/build-metal-bridge.sh immediately before submit().
+#include "env-switch.h"
 
 #if HAYT_HAVE_MTL4
 #include "raster-diff.h"
@@ -453,8 +454,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         }
         static int ind_compact = -1;
         if (ind_compact < 0) {
-            const char *v = getenv("HAYT_MTL4_INDIRECT_COMPACT");
-            ind_compact = (v && strcmp(v, "1") == 0) ? 1 : 0;
+            ind_compact = (hayt_env_is_1("HAYT_MTL4_INDIRECT_COMPACT")) ? 1 : 0;
         }
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
@@ -2265,8 +2265,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (has_indirect_draws && clamped_at && scratch) {
                     static int hoist_draws = -1;
                     if (hoist_draws < 0) {
-                        const char *e = getenv("HAYT_MTL4_HOIST_DRAW_CLAMPS");
-                        hoist_draws = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+                        hoist_draws = hayt_env_unless_off("HAYT_MTL4_HOIST_DRAW_CLAMPS");
                     }
                     // Scan current pass first; only hoist into subsequent passes if this pass has
                     // unclamped indirect draws or ce4 is already open.
@@ -3854,12 +3853,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 static int env_auto_exp = 0, env_preserve_motion = 0;
                 if (!env_init) {
                     env_init = 1;
-                    const char *pm = getenv("HAYT_METALFX_FG_PRESERVE");
-                    env_preserve_motion = pm && strcmp(pm, "1") == 0;
+                    env_preserve_motion = hayt_env_is_1("HAYT_METALFX_FG_PRESERVE");
                     const char *s = getenv("HAYT_METALFX_SHARPNESS");
                     if (s && s[0]) env_sharp = strtof(s, NULL);
-                    const char *ae = getenv("HAYT_METALFX_AUTO_EXPOSURE");
-                    if (ae && strcmp(ae, "1") == 0) env_auto_exp = 1;
+                    if (hayt_env_is_1("HAYT_METALFX_AUTO_EXPOSURE")) env_auto_exp = 1;
                     const char *js = getenv("HAYT_METALFX_JITTER_SIGN");
                     if (js && js[0]) {
                         if (strcmp(js, "-1") == 0 || strcmp(js, "--") == 0) { env_j_sign_x = -1.0f; env_j_sign_y = -1.0f; }
@@ -3920,8 +3917,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     // Direct RGB9E5Float output view skips the mfx_finish_pipeline(1) pack pass when sharpness=0 and calm=0.
                     static int direct_out_env = -1;
                     if (direct_out_env < 0) {
-                        const char *e = getenv("HAYT_METALFX_DIRECT_OUT");
-                        direct_out_env = !(e && strcmp(e, "0") == 0);
+                        direct_out_env = hayt_env_unless_off("HAYT_METALFX_DIRECT_OUT");
                     }
                     int want_direct_rgb9e5 = direct_out_env && dst_rgb9e5
                         && use_sharp <= 0.001f && mfx_calm_amount() <= 0.0f
@@ -3950,7 +3946,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     // for about 4 s (#452). HAYT_FSR4_MTL4_INLINE=0 keeps the hand-off. A reactive mask, or a frame
                     // the port refuses, takes the hand-off path below as before.
                     static int fsr4_inline = -1;
-                    if (fsr4_inline < 0) { const char *e = getenv("HAYT_FSR4_MTL4_INLINE"); fsr4_inline = !(e && strcmp(e, "0") == 0); }
+                    if (fsr4_inline < 0) { fsr4_inline = hayt_env_unless_off("HAYT_FSR4_MTL4_INLINE"); }
                     if (want_fsr4 && fsr4_inline && !use_reactive) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         id<MTLTexture> out_tex = ensure_mfx_out(out_w, out_h, MTLTextureUsageShaderWrite, cb_retain);

@@ -28,6 +28,7 @@
 // frames: a band behind the outline, as long as the thing is fast. The search knows such a place by the last frame's motion
 // there, which was another thing's. Its sums begin anew (the jump from hair to wall is not a change of the wall), and for 12
 // frames, fading, it is mixed with its own last pictures, softened a little and not sharpened: as far as it does tremble. A wall that is clean at once stays as sharp as the rest, else every edge would trail a soft band in a drive.
+#include "env-switch.h"
 static const char *MFX_CALM_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -241,7 +242,7 @@ static uint32_t mfx_calm_edges(void)
 {
     static uint32_t on;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ const char *e = getenv("HAYT_METALFX_CALM_EDGES"); on = e && !strcmp(e, "1"); });
+    dispatch_once(&once, ^{ on = hayt_env_is_1("HAYT_METALFX_CALM_EDGES"); });
     return on;
 }
 

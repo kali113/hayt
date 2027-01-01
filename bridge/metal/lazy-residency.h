@@ -3,13 +3,13 @@
 // Piggybacks up to HAYT_RES_REMOVE_SLICE (256) removals onto addition
 // commits, drains one slice per present faster than HAYT_RES_REMOVE_LONG_MS
 // (50 ms), and flushes all queued removals at HAYT_HELD_LIMIT_MIB (1024 MiB).
+#include "env-switch.h"
 static int res_remove_lazy_on(void)
 {
     static int on;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *e = getenv("HAYT_RES_REMOVE_LAZY");
-        on = (e && e[0] && strcmp(e, "0") != 0 && strcmp(e, "off") != 0 && strcmp(e, "false") != 0) ? 1 : 0;
+        on = hayt_env_on("HAYT_RES_REMOVE_LAZY");
         if (on) fprintf(stderr, "hayt_metal: HAYT_RES_REMOVE_LAZY=1: lazy residency removal queue active\n");
     });
     return on;

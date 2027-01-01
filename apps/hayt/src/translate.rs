@@ -585,7 +585,7 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
 fn metal_prewarm_expected(metal: bool) -> bool {
     metal
         && std::env::var("HAYT_PREWARM_METAL").as_deref() != Ok("0")
-        && std::env::var_os("HAYT_METAL_NO_CACHE").is_none()
+        && !hayt_core::switch::on("HAYT_METAL_NO_CACHE")
         && std::env::var("HAYT_METAL_CACHE").as_deref() != Ok("0")
 }
 

@@ -12,6 +12,7 @@
 // itself and is left alone. A wire along the road goes along itself and is taken for a drop; nobody has compared that in a drive.
 // Nothing here knows rain by program or mask, only by depth and motion. Every Apple family; the author's cost, none measured here:
 // 0.09 ms at 1280x720 on an M5 Pro. tools/tests/mfx-drops.sh runs it on made-up pictures.
+#include "env-switch.h"
 
 // `drop_past`: a point went another way than one beside it, by `least` points or more and not mostly towards it (`across` lies
 // between them, `along` athwart); no number, or far outside the picture, is no drop. `drop_depth`: 1 is near, 0 endlessly far;
@@ -91,7 +92,7 @@ static int mfx_drops_setting(void)
 {
     static int on;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ const char *e = getenv("HAYT_METALFX_DROPS"); on = e && !strcmp(e, "1"); });
+    dispatch_once(&once, ^{ on = hayt_env_is_1("HAYT_METALFX_DROPS"); });
     return on;
 }
 

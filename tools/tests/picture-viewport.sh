@@ -6,7 +6,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/hayt-viewport.XXXXXX")"
 trap 'rm -f "$tmp/check.m" "$tmp/check"; rmdir "$tmp"' EXIT
 
 {
-    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
+    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>' '#include "env-switch.h"'
     # The Objective-C source is embedded in the bridge's build script.
     sed -n '/^static BOOL picture_fit_enabled(/,/^}/p; /^static MTLViewport picture_viewport(/,/^}/p' "$root/bridge/metal/bridge-present.h"
     cat <<'OBJC'
@@ -76,6 +76,6 @@ int main(void)
 OBJC
 } > "$tmp/check.m"
 
-/usr/bin/clang -Wall -Wextra -Werror "$tmp/check.m" -o "$tmp/check"
+/usr/bin/clang -Wall -Wextra -Werror -I"$(dirname "$0")/../../bridge/metal" "$tmp/check.m" -o "$tmp/check"
 "$tmp/check"
 echo "Metal picture viewport tests passed"

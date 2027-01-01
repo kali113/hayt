@@ -1,5 +1,6 @@
 // Fullscreen and display enumeration for the ARM64 Metal bridge (Wine + Mast).
 #pragma once
+#include "env-switch.h"
 #include "display-bars.h"
 
 // Entry 32: the display mode (hayt-hle's display_mode.rs). Borderless fullscreen is the Win32 side's (a popup over
@@ -71,8 +72,7 @@ static int keep_other_bars(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *v = getenv("HAYT_DISPLAY_KEEP_OTHER_BARS");
-        on = !v || strcmp(v, "0") != 0;
+        on = hayt_env_unless_off("HAYT_DISPLAY_KEEP_OTHER_BARS");
     }
     return on;
 }

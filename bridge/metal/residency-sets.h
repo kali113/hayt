@@ -7,6 +7,7 @@
 //   0: static    (MTLHeap pools and permanent internal rings; rarely commits after warm-up)
 //   1: wraps     (wrapped PE buffers and standalone buffers/textures/acceleration structures)
 //   2: transient (short-lived per-CB scratch/overflow buffers; commits in microseconds)
+#include "env-switch.h"
 
 #define RES_BUCKET_STATIC 0
 #define RES_BUCKET_WRAPS 1
@@ -38,8 +39,7 @@ static int res_partition_on(void)
         } else
 #endif
         {
-            const char *e = getenv("HAYT_METAL_RESIDENCY_PARTITION");
-            v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+            v = (hayt_env_is_1("HAYT_METAL_RESIDENCY_PARTITION")) ? 1 : 0;
         }
     }
     return v;
@@ -185,7 +185,7 @@ static void *res_worker(void *arg)
 static void res_kick(void)
 {
     static int async = -1;
-    if (async < 0) { const char *e = getenv("HAYT_METAL_ASYNC_RESIDENCY"); async = e && strcmp(e, "0") != 0; }
+    if (async < 0) { async = hayt_env_on("HAYT_METAL_ASYNC_RESIDENCY"); }
     if (!async) return;
     if (atomic_exchange(&res_pending, 1)) return;
     static _Atomic int started;
