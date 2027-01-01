@@ -34,6 +34,7 @@
 //! - Frame pools: none asked for memory before it is made; this one is part of
 //!   the frame allocator's detour (`spin_fixes`), and needs `HAYT_SPIN_FIXES`.
 //! - Wheels: ground let go while the wheels are seen to ([`wheel_ground`]).
+//! - Junctions: one let go while a vehicle drives to it ([`junctions`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -43,6 +44,7 @@ mod asm;
 mod collisions;
 mod entities;
 mod jobs;
+mod junctions;
 mod legs;
 mod loading;
 mod menus;
@@ -265,7 +267,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 23] = [
+    let guards: [(&str, Place); 24] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -289,6 +291,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("shader in use", races::place_shader),
         ("queue lists", races::place_queues),
         ("wheel's ground", wheel_ground::place),
+        ("junction entrances", junctions::place),
     ];
     let count = guards.len();
     let mut placed = 0;

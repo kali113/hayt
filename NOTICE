@@ -678,6 +678,9 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
 - crates/hayt-game/src/title_guards/wheel_ground.rs: a wheel whose ground was
   let go, adapted from Tequila by recompdev
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/junctions.rs: a junction let go while a
+  vehicle drives to it, adapted from Tequila by recompdev
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
 
 No game files
 -------------
