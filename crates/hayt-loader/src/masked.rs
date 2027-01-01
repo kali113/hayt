@@ -638,8 +638,7 @@ fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], 
 pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-        VirtualAlloc, VirtualProtect,
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
@@ -666,30 +665,16 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
     if stores.is_empty() {
         return 0;
     }
-    // Trampolines within reach of a rel32 jump: below the image first.
+    // Trampolines within reach of a rel32 jump from every site, below the
+    // image or above it: where Wine puts an image, nothing below it may be
+    // free to have.
     const SIZE: usize = 1 << 20;
-    let mut pool = std::ptr::null_mut();
-    for step in 1..2048u64 {
-        let Some(want) = base.checked_sub(step << 20) else {
-            break;
-        };
-        // SAFETY: a plain reservation at a hint; failure returns null.
-        pool = unsafe {
-            VirtualAlloc(
-                want as *const _,
-                SIZE,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
-        if !pool.is_null() {
-            break;
-        }
-    }
-    if pool.is_null() {
+    let sites_end = stores.iter().map(|(rva, _)| *rva as usize + 16).max().unwrap_or(0);
+    let Ok(pool) = crate::tls::near_image(base as usize, sites_end, SIZE) else {
         tracing::warn!("no memory near the image for masked store trampolines");
         return 0;
-    }
+    };
+    let pool = pool.cast::<core::ffi::c_void>();
     let mut used = 0usize;
     let mut patched = 0;
     for (rva, store) in &stores {
