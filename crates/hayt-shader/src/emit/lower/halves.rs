@@ -205,7 +205,6 @@ impl Lower<'_> {
             n.starts_with("ds_swizzle")
                 || n.starts_with("ds_bpermute")
                 || n.starts_with("v_permlane")
-                || n == "v_readlane_b32" && !i.writes.first().is_some_and(|w| self.x.st.restored.contains_key(&w.1))
                 || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
         };
         let mut insts = self.x.p.blocks.iter().zip(blocks).filter(|(_, b)| **b).flat_map(|(b, _)| &b.insts);

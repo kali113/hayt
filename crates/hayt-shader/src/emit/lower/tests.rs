@@ -2835,3 +2835,36 @@ fn packed_norms_translate() {
         lower_valu(&[0xD400_0000 | op << 16, 0x0002_0501]).unwrap_or_else(|e| panic!("{op:#x}: {e}"));
     }
 }
+
+/// A value the translator refuses is not 0 in the lanes that keep it past a
+/// later write under a narrowed EXEC: the program is refused as if it read it.
+#[test]
+fn a_refused_value_is_not_kept_as_zero_past_a_guarded_write() {
+    let refusal = |body: &[u32]| match lowers_valu(body) {
+        Ok(()) => None,
+        Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
+        Err(error) => panic!("{error}"),
+    };
+    let timestamp = [
+        0xF490_0180,
+        0,           // s_memtime s[6:7]
+        0x7E00_0206, // v_mov_b32 v0, s6
+    ];
+    let some_lanes = [
+        0x7DA2_0285, // v_cmpx_lt_u32 5, v1
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+    ];
+    let direct = refusal(&timestamp);
+    assert!(direct.is_some());
+    assert_eq!(refusal(&[&timestamp[..], &some_lanes].concat()), direct);
+    // The same where a join brings it, from the lanes that skip a write.
+    let joined = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0001, // s_cbranch_scc1 +1
+        0x7E00_0280, // v_mov_b32 v0, 0
+    ];
+    assert_eq!(refusal(&[&timestamp[..], &joined, &some_lanes].concat()), direct);
+    // With every lane writing it, nothing keeps it.
+    assert_eq!(refusal(&[&timestamp[..], &some_lanes[1..2]].concat()), None);
+}

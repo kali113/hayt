@@ -463,6 +463,15 @@ fn halves_refusal(why: Why) -> bool {
     why.contains("32-lane") || why.contains("lane mask read as data")
 }
 
+/// [`Lower::get`] of a value nothing has made: as good as undefined.
+const NOT_YET: Why = "a value defined after its use";
+
+/// Why a value may have no DXIL form and still be zero in the lanes that
+/// keep it past a guarded write: nothing made it; it is an interpolation's
+/// partial sum, which only its second half reads; or it is a descriptor
+/// dword, which programs of the title keep so (refused where read).
+const KEPT_AS_ZERO: [Why; 3] = [NOT_YET, "the first half of an interpolation", "a descriptor read only as data"];
+
 struct Lower<'a> {
     s: Shader,
     /// Mac (`Options::mesh_pull`): this mesh thread's places in the scratch ring.
@@ -1996,7 +2005,7 @@ impl<'a> Lower<'a> {
             self.vals.insert(v, val);
             return Ok(val);
         }
-        Err("a value defined after its use")
+        Err(NOT_YET)
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -3067,14 +3076,14 @@ impl<'a> Lower<'a> {
             (Some(g), Reg::V(_)) => {
                 let o = inst.read(reg);
                 let read = o.is_some_and(|o| self.read_phis.contains(&o));
+                // Not what a refused value left, direct or by a join: the
+                // lanes keeping it would have 0 for the console's value.
+                if let Some(why) = o.and_then(|o| self.refused_in(o, &mut Vec::new())) {
+                    self.vals.insert(new, Val::Missing(why));
+                    return;
+                }
                 let old = match o.map(|o| self.i32_of(o)) {
                     Some(Ok(o)) => o,
-                    // Not what a refused read across the halves left: the
-                    // lanes keeping it would have 0 for the console's value.
-                    Some(Err(why)) if self.halves && halves_refusal(why) => {
-                        self.vals.insert(new, Val::Missing(why));
-                        return;
-                    }
                     // The validator refuses reads of undef.
                     _ => self.s.m.i32(0),
                 };
@@ -3090,6 +3099,26 @@ impl<'a> Lower<'a> {
             _ => x,
         };
         self.vals.insert(new, Val::I32(x));
+    }
+
+    /// Why `v`, or what a join brings it along an edge some lane takes, was
+    /// refused. (Loops' back edges are not there yet.)
+    fn refused_in(&self, v: Value, seen: &mut Vec<Value>) -> Option<Why> {
+        if let Some(&Val::Missing(why)) = self.vals.get(&v) {
+            return Some(why).filter(|w| !KEPT_AS_ZERO.contains(w));
+        }
+        let &(b, i) = self.phi_at.get(&v)?;
+        if seen.contains(&v) {
+            return None;
+        }
+        seen.push(v);
+        let block = &self.x.p.blocks[b];
+        block.phis[i]
+            .args
+            .iter()
+            .zip(&block.preds)
+            .filter(|&(_, &q)| self.block[q].is_some() && !self.never_taken(q, b))
+            .find_map(|(&a, _)| self.refused_in(a, seen))
     }
 
     /// The SDWA destination selection: a byte or word, and what the other
