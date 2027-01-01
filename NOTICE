@@ -694,6 +694,10 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim, commit d4a2ce1,
   GPL-3.0-or-later), written for Hayt.
+- `open_shards` in bridge/metal/mtl4-pipeline.h and tools/tests/archive-open.sh:
+  pipeline archive shards are opened side by side, adapted from macbox-gdk by
+  Jason Zhong (https://github.com/ZhongDev/macbox-gdk, commit df581af,
+  GPL-3.0-or-later), written for Hayt.
 
 WinMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------------------------------
