@@ -319,8 +319,8 @@ fn a_count_where_only_some_lanes_ran_is_handed_over() {
 }
 
 /// [`under_a_group_branch`] with a tail that makes the lowering start over
-/// once: an SCC joined from a compare and from a signed add's carry (which
-/// has no DXIL form here), read by `s_cselect_b32` into a value nothing
+/// once: an SCC joined from a compare and from a zero count's (which has no
+/// DXIL form here), read by `s_cselect_b32` into a value nothing
 /// stores.
 fn with_a_retry() -> Vec<u32> {
     let mut w = under_a_group_branch();
@@ -328,7 +328,7 @@ fn with_a_retry() -> Vec<u32> {
     w.extend([
         0xBF06_8000, // s_cmp_eq_u32 s0, 0
         scc1(1),
-        0x8114_8100,    // s_add_i32 s20, s0, 1
+        0xBE94_0D00,    // s_bcnt0_i32_b32 s20, s0
         0x8515_8081,    // s_cselect_b32 s21, 1, 0
         vop1(5, 1, 21), // v_mov_b32 v5, s21
         S_ENDPGM,
@@ -336,7 +336,7 @@ fn with_a_retry() -> Vec<u32> {
     w
 }
 
-/// SCC from a signed add passes through two joins. Only the second
+/// SCC without a value passes through two joins. Only the second
 /// join is read by an instruction. Both must be missing in the retry.
 #[test]
 fn forwarded_missing_join_retries_once() {
@@ -346,7 +346,7 @@ fn forwarded_missing_join_retries_once() {
         scc1(4),
         0xBF06_8100, // s_cmp_eq_u32 s0, 1
         scc1(1),
-        0x8114_8100, // s_add_i32 s20, s0, 1
+        0xBE94_0D00, // s_bcnt0_i32_b32 s20, s0
         S20_IS_0,
         0x8515_8081, // s_cselect_b32 s21, 1, 0
         vop1(5, 1, 21),
@@ -383,7 +383,7 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
         .collect();
     for want in [
         "s_cmp_eq_u32 s0, 0",
-        "s_add_i32 s20, s0, 1",
+        "s_bcnt0_i32_b32 s20, s0",
         "s_cselect_b32 s21, 1, 0",
         "v_mov_b32 v5, s21",
     ] {
