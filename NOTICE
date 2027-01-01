@@ -704,6 +704,11 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   the fault was also guarded in Vodka Continued
   (https://git.gtahub.st/ClemEsBot1/vodka-continued). All GPL-3.0-or-later,
   changed for Hayt.
+- crates/hayt-game/src/title_guards/frame_batch.rs: a take of a frame's job
+  context waits for a free one, adapted from Vodka Continued
+  (https://git.gtahub.st/ClemEsBot1/vodka-continued, GPL-3.0-or-later; the
+  recovery by switchboy and BigBungus1234), changed for Hayt: a stub on the
+  test of the free list in place of an exception handler.
 
 No game files
 -------------
