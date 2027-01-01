@@ -313,6 +313,44 @@ fn in_step_past(
     }
 }
 
+/// Where block `b` is where lanes come out of a loop inside another loop that
+/// they leave one by one (a per-lane branch out of the inner one), the blocks
+/// of the loop around.
+pub(super) fn after_lane_loop(p: &Program, st: &Structured, rpo: &[usize], b: usize) -> Option<Vec<bool>> {
+    // The blocks of the loop headed at `h`; none if `h` heads no loop.
+    let body = |h: usize| {
+        let mut inside = vec![false; p.blocks.len()];
+        let mut stack: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| rpo[q] != usize::MAX && rpo[h] <= rpo[q])
+            .collect();
+        if !stack.is_empty() {
+            inside[h] = true;
+        }
+        while let Some(x) = stack.pop() {
+            if !std::mem::replace(&mut inside[x], true) {
+                stack.extend(p.blocks[x].preds.iter().copied().filter(|&q| rpo[q] != usize::MAX));
+            }
+        }
+        inside
+    };
+    let loops: Vec<Vec<bool>> = (0..p.blocks.len())
+        .filter(|&h| rpo[h] != usize::MAX)
+        .map(body)
+        .filter(|l| l.contains(&true))
+        .collect();
+    let left = p.blocks[b].preds.iter().filter(|&&q| {
+        matches!(st.exits[q], LaneExit::Branch { when, .. }
+            if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
+            && loops.iter().any(|inner| inner[q] && !inner[b])
+    });
+    left.flat_map(|&q| loops.iter().filter(move |outer| outer[b] && outer[q]))
+        .min_by_key(|l| l.iter().filter(|&&x| x).count())
+        .cloned()
+}
+
 /// Per block, whether each lane of the group runs it exactly once: no cycle
 /// passes through it, and every path from the entry to an end does. A group
 /// barrier needs every lane of the group, so it can go only in these.

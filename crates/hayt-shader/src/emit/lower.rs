@@ -100,7 +100,7 @@ pub(crate) use together::together_blocks;
 pub(crate) use uav_order::{set_halves_order, set_meeting_places, take_halves_order, take_meeting_places};
 #[cfg(test)]
 use barriers::split_wave_barriers;
-use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
+use barriers::{after_lane_loop, in_step_with, split_wave_barriers_in, split_wave_barriers_with};
 use mesh::prune_signature;
 
 type Why = &'static str;
@@ -1726,6 +1726,20 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
                 self.lane_slot_phis(b, i, phi.value);
+            }
+            if self.halves
+                && let Some(around) = after_lane_loop(p, self.x.st, &self.rpo, b)
+            {
+                // A host wave's lanes leave the inner loop at different
+                // rounds, and Apple's compiler lets the first out run on
+                // round the outer loop alone, where a read of another lane
+                // finds it missing: the group meets here. Where only some
+                // of it comes, no barrier can, and such a read is refused.
+                if self.step.get(b).copied().unwrap_or(false) {
+                    self.tgsm_barrier(self.cur);
+                } else if let Some(offset) = self.reads_another_lane(&around) {
+                    return Err(unsupported(offset, halves::LOOP_ACROSS));
+                }
             }
             let mut i = 0;
             self.mode16 = self.round16[b];

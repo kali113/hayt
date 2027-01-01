@@ -197,6 +197,21 @@ impl Lower<'_> {
         }
     }
 
+    /// The offset of an instruction of `blocks` that reads the value a
+    /// particular other lane holds.
+    pub(super) fn reads_another_lane(&self, blocks: &[bool]) -> Option<usize> {
+        let named = |i: &&Inst| {
+            let n = i.name();
+            n.starts_with("ds_swizzle")
+                || n.starts_with("ds_bpermute")
+                || n.starts_with("v_permlane")
+                || n == "v_readlane_b32" && !i.writes.first().is_some_and(|w| self.x.st.restored.contains_key(&w.1))
+                || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+        };
+        let mut insts = self.x.p.blocks.iter().zip(blocks).filter(|(_, b)| **b).flat_map(|(b, _)| &b.insts);
+        insts.find(named).map(|i| i.machine.offset as usize)
+    }
+
     /// Whether the halves can pass each other values where the instruction
     /// being lowered is: in halves, in a group of more than one host wave, in
     /// a block every lane of the group runs together ([`in_step`]), before
@@ -460,6 +475,11 @@ pub(super) const MASK_ACROSS: Why = "a lane mask read as data (wave64 on a 32-la
 /// The group-shared dwords a D3D12 compute program may declare, at most
 /// (32 KiB).
 const GROUP_SHARED_DWORDS: u32 = 8192;
+
+/// Why a read of another lane after inner loops the lanes leave one by one
+/// is refused ([`barriers::after_lane_loop`](super::barriers::after_lane_loop)).
+pub(super) const LOOP_ACROSS: Why =
+    "a lane read round a loop with a loop inside that lanes leave, not run by every lane (wave64 on a 32-lane host)";
 
 /// Why a first-lane read stops in halves: the console's first lane may be
 /// in the other half, and the value is not known to be the same there.
