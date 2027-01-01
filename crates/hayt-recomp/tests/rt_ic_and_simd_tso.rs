@@ -264,7 +264,7 @@ fn the_native_flags_order_shared_memory() {
     let (dir, _) = prepare("native_flags_asm", &cases, 0);
     write_runtime(&dir);
     let asm = run(Command::new("clang")
-        .args(hayt_recomp::NATIVE_CFLAGS)
+        .args(hayt_recomp::native_cflags())
         .args(["-S", "-o", "-", "-I"])
         .arg(&dir)
         .arg(dir.join("unit.c")));

@@ -44,6 +44,11 @@ void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
 /* Runtime-detected FEAT_AFP (FPCR.AH): 1 on cores where hardware handles x86 NaN and min/max semantics directly. */
 extern int rt_has_afp;
+/* Set by hayt-native on a Mac that has FEAT_AFP: translated code then keeps only the paths it would take there at run
+ * time, and clang does not compile the others. rt_host.c still asks the chip, and stops if they disagree. */
+#ifdef RT_HOST_AFP
+#define rt_has_afp 1
+#endif
 
 /* Maps the table over an image already placed at `img` (size bytes): builds the lookup hash. */
 void rt_init(u8 *img, u64 size);

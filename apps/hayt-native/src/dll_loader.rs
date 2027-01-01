@@ -61,7 +61,7 @@ impl DllExportIndex {
     }
 }
 
-/// Compiles translated sources with [`hayt_recomp::NATIVE_CFLAGS`], objects kept between runs.
+/// Compiles translated sources with [`hayt_recomp::native_cflags`], objects kept between runs.
 #[cfg(target_os = "macos")]
 pub fn compile(
     work: &Path,
@@ -70,7 +70,7 @@ pub fn compile(
     extra_cflags: &[&str],
     extra_ldflags: &[&str],
 ) -> Result<()> {
-    let mut cflags = hayt_recomp::NATIVE_CFLAGS.to_vec();
+    let mut cflags = hayt_recomp::native_cflags();
     cflags.extend_from_slice(extra_cflags);
     let mut ldflags = vec!["-arch", "arm64", "-shared"];
     ldflags.extend_from_slice(extra_ldflags);

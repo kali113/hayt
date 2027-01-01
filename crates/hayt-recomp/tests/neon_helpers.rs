@@ -47,7 +47,7 @@ fn neon_fast_paths_match_scalar_bits_with_the_native_flags() {
     let src = dir.join("neon_helpers.c");
     std::fs::copy(repo_root().join("crates/hayt-recomp/tests/fixtures/neon_helpers.c"), &src).unwrap();
     let exe = dir.join("neon_helpers");
-    run(Command::new("clang").args(hayt_recomp::NATIVE_CFLAGS).arg("-w").arg("-I").arg(&dir).arg(&src).arg("-o").arg(&exe));
+    run(Command::new("clang").args(hayt_recomp::native_cflags()).arg("-w").arg("-I").arg(&dir).arg(&src).arg("-o").arg(&exe));
     let out = run(Command::new(&exe).arg("200000"));
     eprintln!("{out}");
     assert!(out.contains("PASS: 0 mismatches"), "{out}");

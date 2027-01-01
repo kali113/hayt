@@ -11,6 +11,46 @@ pub const RT_HOST_C: &str = include_str!("rt_host.c");
 pub const RT_UNIT_C: &str = include_str!("rt_unit.c");
 pub const HARNESS_H: &str = include_str!("harness.h");
 
+/// [`NATIVE_CFLAGS`], and what depends on the chip: translated code is compiled on the Mac that runs it.
+pub fn native_cflags() -> Vec<&'static str> {
+    let mut flags = NATIVE_CFLAGS.to_vec();
+    if host_has_afp() {
+        flags.push("-DRT_HOST_AFP");
+    }
+    flags
+}
+
+/// Whether the chip has FEAT_AFP (the Apple M3 and later do, and FPCR.AH then gives x86's NaN and min/max rules).
+fn host_has_afp() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                old_len: *mut usize,
+                new: *mut std::ffi::c_void,
+                new_len: usize,
+            ) -> i32;
+        }
+        let mut value = 0i32;
+        let mut len = size_of::<i32>();
+        // SAFETY: the name is NUL-terminated, and `value` and `len` are live locals of the sizes given.
+        let status = unsafe {
+            sysctlbyname(
+                c"hw.optional.arm.FEAT_AFP".as_ptr(),
+                (&raw mut value).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        status == 0 && value == 1
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    false
+}
+
 /// What `hayt-native` hands clang for every translated file and the runtime beside it (without `-c`, `-o` and `-I`).
 /// Here rather than in the host so that the tests compile with exactly these.
 pub const NATIVE_CFLAGS: &[&str] = &[

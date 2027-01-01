@@ -762,7 +762,7 @@ mod tests {
             "#define IMAGE_BASE 0x140000000ull\n#include \"rt.h\"\nu64 f(u8 *p) { return sld64(p) + H(0x140001000ull)[0]; }\n",
         )
         .unwrap();
-        let mut cflags = hayt_recomp::NATIVE_CFLAGS.to_vec();
+        let mut cflags = hayt_recomp::native_cflags();
         cflags.retain(|f| *f != "-arch" && *f != "arm64");
         let cache = dir.path().join("cache");
         std::fs::create_dir_all(&cache).unwrap();
