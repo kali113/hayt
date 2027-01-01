@@ -214,6 +214,26 @@ static NTSTATUS submit(void *p)
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
 #if defined(__aarch64__)
 #define RESET_RENDER_SPLIT_STATE() do { cur_n_vp = 0; cur_n_sc = 0; memset(cur_rarg_kind, 0, sizeof(cur_rarg_kind)); memset(cur_vb, 0, sizeof(cur_vb)); } while (0)
+// The sample counts of the render encoder just ended, into their query heaps.
+#define OCC_ACCUMULATE() do { \
+    if (occ.count > 0 && occ.scratch) { \
+        occ_ensure_pipelines(); \
+        if (occ_accum_pso) { \
+            uint32_t occ_n = occ.count; \
+            COMPUTE \
+            if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
+            [compute setComputePipelineState:occ_accum_pso]; \
+            RESET_COMPUTE_CACHE(); \
+            [compute setBuffer:occ.scratch offset:0 atIndex:0]; \
+            [compute setBytes:occ.recs length:occ_n * sizeof(struct occ_rec) atIndex:1]; \
+            [compute setBytes:&occ_n length:sizeof(uint32_t) atIndex:2]; \
+            [compute dispatchThreadgroups:MTLSizeMake((occ_n + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; \
+            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
+            compute_dirty = 0; \
+        } \
+        occ.count = 0; \
+    } \
+} while (0)
 #define CLEAR_PASS_O() do { cur_pass_o = NULL; } while (0)
 #else
 #define RESET_RENDER_SPLIT_STATE() do {} while (0)
@@ -1838,23 +1858,7 @@ static NTSTATUS submit(void *p)
                     occ_record_end(&occ, 0);
                 }
                 END_RENDER
-                if (occ.count > 0 && occ.scratch) {
-                    occ_ensure_pipelines();
-                    if (occ_accum_pso) {
-                        uint32_t occ_n = occ.count;
-                        COMPUTE
-                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        [compute setComputePipelineState:occ_accum_pso];
-                        RESET_COMPUTE_CACHE();
-                        [compute setBuffer:occ.scratch offset:0 atIndex:0];
-                        [compute setBytes:occ.recs length:occ_n * sizeof(struct occ_rec) atIndex:1];
-                        [compute setBytes:&occ_n length:sizeof(uint32_t) atIndex:2];
-                        [compute dispatchThreadgroups:MTLSizeMake((occ_n + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        compute_dirty = 0;
-                    }
-                    occ.count = 0;
-                }
+                OCC_ACCUMULATE();
                 break;
             case K_QUERY_BEGIN: {
                 if (len != 3) { ok = 0; break; }

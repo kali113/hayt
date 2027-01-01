@@ -2484,6 +2484,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     pi += pl;
                 }
                 u64 chain_extra = 0, last_after_end = pass1_after_end;
+                int chain_queries = 0; // a pass made one with this one counts samples: the encoder needs the buffer
                 const u64 *last_pass_o = o;
                 if (pass_merge && !gt_split && !will_split && pass1_after_end < a->words) {
                     u64 cur_pos = pass1_after_end;
@@ -2534,6 +2535,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         }
                         if (!body_ok) break;
                         if (mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
+                        chain_queries |= occ_pass_has_queries(w, tmp_pos + nl, a->words);
                         chain_extra++;
                         last_pass_o = o2;
                         last_after_end = o2_after;
@@ -2562,7 +2564,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         fprintf(stderr, "hayt_metal: 32x32 tiles for every pass: Apple family 10 loses small tiles of compressed targets\n");
                 }
                 tile_set(rpd4, survey ? survey & 3 : small_tiles ? tile_kinds_side(o, w, at + len, a->words) : 0);
-                if (occ_pass_has_queries(w, at + len, a->words)) {
+                if (chain_queries || occ_pass_has_queries(w, at + len, a->words)) {
                     occ_attach_scratch(&occ, rpd4, &cb_retain);
                 }
                 merged_passes_remaining = chain_extra;
@@ -2673,7 +2675,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (kind_q == 0) {
                     M4_PREP_BLIT();
                     if (ok) {
+                        // A copy like any other: in order behind an earlier one that touches the same bytes.
+                        u64 slo = src_h.gpuAddress + (u64)first_q * 8, dlo = dst_h.gpuAddress + dst_off, n = (u64)count_q * 8;
+                        if (!blit_coal || blit_untracked
+                            || m4_buf_has_hazard(&m4_buf_st, slo, slo + n, 0)
+                            || m4_buf_has_hazard(&m4_buf_st, dlo, dlo + n, 1)) {
+                            if (ce4_stages_dirty & MTLStageBlit) M4_BLIT_BARRIER();
+                        }
                         [ce4 copyFromBuffer:src_h sourceOffset:(NSUInteger)first_q * 8 toBuffer:dst_h destinationOffset:(NSUInteger)dst_off size:(NSUInteger)count_q * 8];
+                        if (blit_coal) {
+                            if (!m4_buf_record(&m4_buf_st, slo, slo + n, 0) || !m4_buf_record(&m4_buf_st, dlo, dlo + n, 1))
+                                blit_untracked = 1;
+                        }
                         ce4_stages_dirty |= MTLStageBlit;
                         compute_dirty = 1;
                     }
