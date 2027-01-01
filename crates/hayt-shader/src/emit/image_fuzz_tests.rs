@@ -88,10 +88,10 @@ const MODES: [u32; 4] = [0, 2, 3, 4];
 
 #[derive(Clone, Debug)]
 enum Op {
-    Load { t: usize, mip: bool, dmask: u32, d16: bool },
+    Load { t: usize, mip: bool, dmask: u32, d16: bool, a16: bool },
     ResInfo { t: usize, dmask: u32 },
     /// `image_sample_lz`, `_l` (`lod`), `_d`, each maybe `_o`.
-    Sample { t: usize, mode: usize, how: How, offset: bool, dmask: u32, d16: bool },
+    Sample { t: usize, mode: usize, how: How, offset: bool, dmask: u32, d16: bool, a16: bool },
     /// `image_sample_c_lz` of the depth texture.
     Compare { mode: usize, func: usize, offset: bool },
     Gather { mode: usize, channel: u32, offset: bool },
@@ -171,16 +171,17 @@ fn generate(seed: u64) -> Case {
         let mode = r.below(4) as usize;
         let dmask = 1 + r.below(15);
         let d16 = r.below(5) == 0;
+        let a16 = r.below(4) == 0;
         let offset = r.below(3) == 0;
         let op = match r.below(8) {
-            0 if c.tex[t].kind != Kind::Cube => Op::Load { t, mip: r.below(2) == 0, dmask, d16 },
+            0 if c.tex[t].kind != Kind::Cube => Op::Load { t, mip: r.below(2) == 0, dmask, d16, a16 },
             1 => Op::ResInfo { t, dmask },
             2..=4 => {
                 let how = r.pick(&[How::Implicit, How::Bias, How::Lz, How::Level, How::Gradient]);
                 let cube = c.tex[t].kind == Kind::Cube;
                 // A cube's gradients need the derivative of its face maths.
                 let how = if cube && how == How::Gradient { How::Level } else { how };
-                Op::Sample { t, mode, how, offset: false, dmask, d16 }
+                Op::Sample { t, mode, how, offset: false, dmask, d16, a16: a16 && how != How::Gradient }
             }
             5 => Op::Compare { mode, func: r.below(6) as usize, offset: false },
             6 => {
@@ -214,6 +215,55 @@ fn generate(seed: u64) -> Case {
 
 /// The operands of lane `lane` of instruction `i`, in AMD's order, as dwords.
 fn operands(c: &Case, i: usize, lane: u32) -> Vec<u32> {
+    let mut a = logical(c, i, lane);
+    // 16-bit addresses: what a half cannot hold is rounded before both sides
+    // see it.
+    if matches!(c.ops[i], Op::Sample { a16: true, .. }) {
+        for x in &mut a {
+            *x = from_half(to_half(f32::from_bits(*x))).to_bits();
+        }
+    }
+    a
+}
+
+/// The nearest half to `v`, which is well inside a half's range.
+fn to_half(v: f32) -> u32 {
+    let sign = v.to_bits() >> 16 & 0x8000;
+    let m = v.abs();
+    if m < 6.2e-5 {
+        return sign | (m * 16_777_216.0).round() as u32;
+    }
+    let bits = m.to_bits();
+    // Round to nearest even at the 13th bit; the exponent carries by itself.
+    let rounded = bits + 0x0fff + (bits >> 13 & 1);
+    sign | ((rounded >> 13) - (112 << 10))
+}
+
+fn from_half(h: u32) -> f32 {
+    let (s, e, m) = (h >> 15, h >> 10 & 31, h & 0x3ff);
+    let v = if e == 0 { m as f32 / 16_777_216.0 } else { f32::from_bits((e + 112) << 23 | m << 13) };
+    if s == 1 { -v } else { v }
+}
+
+/// The operands as the input holds them: with 16-bit addresses, coordinates
+/// (and the level) two to a dword, low half first; the bias in the low half
+/// of a dword of its own.
+fn packed(c: &Case, i: usize, lane: u32) -> Vec<u32> {
+    let a = operands(c, i, lane);
+    match c.ops[i] {
+        Op::Load { a16: true, .. } => a.chunks(2).map(|p| p[0] | p.get(1).copied().unwrap_or(0) << 16).collect(),
+        Op::Sample { a16: true, how, .. } => {
+            let whole = usize::from(how == How::Bias);
+            let mut out: Vec<u32> = a[..whole].iter().map(|&x| to_half(f32::from_bits(x))).collect();
+            let halves: Vec<u32> = a[whole..].iter().map(|&x| to_half(f32::from_bits(x))).collect();
+            out.extend(halves.chunks(2).map(|p| p[0] | p.get(1).copied().unwrap_or(0) << 16));
+            out
+        }
+        _ => a,
+    }
+}
+
+fn logical(c: &Case, i: usize, lane: u32) -> Vec<u32> {
     let mut r = Rng(c.seed ^ ((i as u64) << 32) ^ (u64::from(lane) << 48) ^ 0xabcd);
     let f = f32::to_bits;
     // A coordinate in texel units that stays a quarter away from any edge.
@@ -472,7 +522,7 @@ fn expected(c: &Case, i: usize, lane: u32) -> Vec<u32> {
         }
     };
     match c.ops[i] {
-        Op::Load { t: ti, mip, dmask, d16 } => {
+        Op::Load { t: ti, mip, dmask, d16, .. } => {
             let t = &c.tex[ti];
             let n = t.kind.spatial();
             let mut at = [0u32; 3];
@@ -497,7 +547,7 @@ fn expected(c: &Case, i: usize, lane: u32) -> Vec<u32> {
             };
             pick(v, dmask, false)
         }
-        Op::Sample { t: ti, mode, how, offset, dmask, d16 } => {
+        Op::Sample { t: ti, mode, how, offset, dmask, d16, .. } => {
             let t = &c.tex[ti];
             let mut k = usize::from(offset);
             let off = if offset { offsets_of(a[0]) } else { [0; 3] };
@@ -635,22 +685,22 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
         for k in 0..4 {
             a.v_const(4 + k, POISON);
         }
-        let mimg = |a: &mut Asm, op: u32, dim: u32, dmask: u32, addr: u32, data: u32, sampler: bool, d16: bool| {
+        let mimg = |a: &mut Asm, op: u32, dim: u32, dmask: u32, addr: u32, data: u32, sampler: bool, d16: bool, a16: bool| {
             a.0.push(0xF000_0000 | op << 18 | dmask << 8 | dim << 3);
             let s = if sampler { (smp / 4) << 21 } else { 0 };
-            a.0.push(u32::from(d16) << 31 | s | (rsrc / 4) << 16 | data << 8 | addr);
+            a.0.push(u32::from(d16) << 31 | u32::from(a16) << 30 | s | (rsrc / 4) << 16 | data << 8 | addr);
             a.wait();
         };
         match *op {
-            Op::Load { t, mip, dmask, d16 } => {
+            Op::Load { t, mip, dmask, d16, a16 } => {
                 load_desc(&mut a, TEX_SLOT + t as u8, 8, rsrc);
-                mimg(&mut a, u32::from(mip), c.tex[t].kind.dim(), dmask, 8, 4, false, d16);
+                mimg(&mut a, u32::from(mip), c.tex[t].kind.dim(), dmask, 8, 4, false, d16, a16);
             }
             Op::ResInfo { t, dmask } => {
                 load_desc(&mut a, TEX_SLOT + t as u8, 8, rsrc);
-                mimg(&mut a, 0x0E, c.tex[t].kind.dim(), dmask, 8, 4, false, false);
+                mimg(&mut a, 0x0E, c.tex[t].kind.dim(), dmask, 8, 4, false, false, false);
             }
-            Op::Sample { t, mode, how, offset, dmask, d16 } => {
+            Op::Sample { t, mode, how, offset, dmask, d16, a16 } => {
                 load_desc(&mut a, TEX_SLOT + t as u8, 8, rsrc);
                 load_desc(&mut a, SMP_SLOT + NAMES[mode] as u8, 4, smp);
                 let code = match how {
@@ -664,7 +714,7 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
                 if offset {
                     a.v_const(8, operands(c, i, 0)[0]);
                 }
-                mimg(&mut a, code, c.tex[t].kind.dim(), dmask, 8, 4, true, d16);
+                mimg(&mut a, code, c.tex[t].kind.dim(), dmask, 8, 4, true, d16, a16);
             }
             Op::Compare { offset, .. } => {
                 load_desc(&mut a, DEPTH_SLOT, 8, rsrc);
@@ -672,12 +722,12 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
                 if offset {
                     a.v_const(8, operands(c, i, 0)[0]);
                 }
-                mimg(&mut a, if offset { 0x3F } else { 0x2F }, 1, 1, 8, 4, true, false);
+                mimg(&mut a, if offset { 0x3F } else { 0x2F }, 1, 1, 8, 4, true, false, false);
             }
             Op::Gather { mode, channel, offset } => {
                 load_desc(&mut a, TEX_SLOT + 1, 8, rsrc);
                 load_desc(&mut a, SMP_SLOT + NAMES[mode] as u8, 4, smp);
-                mimg(&mut a, if offset { 0x57 } else { 0x47 }, 1, 1 << channel, 8, 4, true, false);
+                mimg(&mut a, if offset { 0x57 } else { 0x47 }, 1, 1 << channel, 8, 4, true, false, false);
             }
             Op::Atomic { code, glc, .. } => {
                 load_desc(&mut a, STORE_SLOT + 1, 8, rsrc);
@@ -692,7 +742,7 @@ fn assemble(c: &Case) -> (Vec<u32>, Option<(u32, u32)>) {
             Op::Store { t, dmask, d16 } => {
                 load_desc(&mut a, STORE_SLOT + t as u8, 8, rsrc);
                 // Address in v8.., data in v12...
-                mimg(&mut a, 0x08, c.store[t].kind.dim(), dmask, 8, 12, false, d16);
+                mimg(&mut a, 0x08, c.store[t].kind.dim(), dmask, 8, 12, false, d16, false);
             }
         }
         a.mubuf(0x1E, 4, 21, 20, 128, i as u32 * OUT, true, false, false);
@@ -820,7 +870,7 @@ fn build(c: &Case) -> Result<Vec<u8>, String> {
     let mut input = vec![0u32; (LANES * IN) as usize * OPS / 4];
     for lane in 0..LANES {
         for i in 0..c.ops.len() {
-            let a = operands(c, i, lane);
+            let a = packed(c, i, lane);
             let at = ((lane * OPS as u32 + i as u32) * IN / 4) as usize;
             input[at..at + a.len()].copy_from_slice(&a);
         }
