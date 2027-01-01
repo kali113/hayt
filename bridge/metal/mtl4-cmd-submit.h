@@ -650,7 +650,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         // Acquire initial command buffer ring slot.
         int slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1));
-        if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
+        if (!mtl4_wait_slot(slot, "submit_mtl4")) {
             free(clamped_at);
             free(rect_offs);
             icb_end(&icb, 0);
@@ -659,6 +659,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        q4 = (id<MTL4CommandQueue>)mtl4_queue; // replaced while this waited, maybe
         // Size per-slot TLAB buffer (256 KiB baseline + stream bytes, min 1 MiB).
         size_t want_tlab = (size_t)(((tlab_bytes + (256ull << 10) + 262143ull) & ~262143ull));
         if (want_tlab < (1u << 20)) want_tlab = (1u << 20);
@@ -1101,10 +1102,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
         hg_tell(q4, mtl4_xev, _wv); \
-        hg_reached(mtl4_xev, _wv, (u64)mtl4_wait_secs() * 1000000000ull); \
+        mtl4_wait_sent(_wv); \
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
-    if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
+    if (!mtl4_wait_slot(slot, "mid_cb")) { ok = 0; break; } \
+    q4 = (id<MTL4CommandQueue>)mtl4_queue; \
     slot_room(slot, want_tlab); \
     alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot]; \
     cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot]; \
@@ -4957,6 +4959,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         }
 
         residency_commit_dirty("submit_mtl4");
+        q4 = (id<MTL4CommandQueue>)mtl4_queue; // a wait for a slot of frame generation may have replaced it
 
         [cb4 endCommandBuffer];
         u64 serial = ++last_serial;

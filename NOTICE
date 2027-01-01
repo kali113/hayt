@@ -376,6 +376,15 @@ command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
     Contains code from WinMac by sahib453 and the WinMac contributors
     https://github.com/sahib453/WinMac
 
+Looking after a stalled Metal 4 queue while a submission waits for one of its
+slots (`bridge/metal/mtl4-cmd-state.h`, `bridge/metal/mtl4-cmd-submit.h`,
+`bridge/metal/mtl4-queue-recovery.h`, and the stall cases in
+`tools/tests/mtl4-cmd.sh`) follows WinMac pull request 914, rewritten for
+Hayt's queue recovery. Credit, kept as the WinMac licence asks:
+
+    Contains code from WinMac by sahib453 and the WinMac contributors
+    https://github.com/sahib453/WinMac
+
 Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.

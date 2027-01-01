@@ -627,4 +627,181 @@ OBJC
     -x objective-c "$TMP/gen_test.m" -o "$TMP/gen_test"
 "$TMP/gen_test"
 
+# 6. A queue that stalls and never says so (no program runs: a stand-in takes the main queue's orders and drops or
+# delays them). The whole bridge is compiled into the test, with a stall window of 2 s in place of 8.
+if [ "${gpu_fam:-0}" -ge 1007 ] && [ "${macos_major:-0}" -ge 26 ]; then
+cat > "$TMP/stall.m" <<'OBJC'
+#include "bridge.m"
+#import <objc/runtime.h>
+
+enum { RUNS, DROPS, HOLDS, SLOW };
+static _Atomic int gpu_stopped; // while set, every new queue drops its orders too
+
+API_AVAILABLE(macos(26.0)) @interface Stand : NSObject { @public id<MTL4CommandQueue> real; _Atomic int mode; dispatch_queue_t line; NSMutableArray *held; } @end
+@implementation Stand
+- (void)order:(void (^)(void))run {
+    switch (atomic_load(&mode)) {
+    case DROPS: return;
+    case HOLDS: @synchronized (self) { [held addObject:[run copy]]; } return;
+    case SLOW: dispatch_async(line, run); return;
+    default: run();
+    }
+}
+- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained *)cbs count:(NSUInteger)n options:(MTL4CommitOptions *)o {
+    id<MTL4CommandBuffer> cb = cbs[0];
+    assert(n == 1);
+    int slow = atomic_load(&mode) == SLOW;
+    [self order:^{ if (slow) usleep(300000); const id<MTL4CommandBuffer> one[1] = { cb }; [real commit:one count:1 options:o]; }];
+}
+- (void)signalEvent:(id<MTLEvent>)e value:(uint64_t)v { [self order:^{ [real signalEvent:e value:v]; }]; }
+- (void)waitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self order:^{ [real waitForEvent:e value:v]; }]; }
+- (void)release_held {
+    @synchronized (self) { atomic_store(&mode, RUNS); for (void (^run)(void) in held) run(); [held removeAllObjects]; }
+}
+- (id)forwardingTargetForSelector:(SEL)s { (void)s; return real; }
+@end
+static Stand *stand(id q, int mode) {
+    Stand *s = [Stand new];
+    s->real = q; atomic_store(&s->mode, mode); s->held = [NSMutableArray new];
+    s->line = dispatch_queue_create("slow", DISPATCH_QUEUE_SERIAL);
+    return s;
+}
+static void wrap_new_queues(void) API_AVAILABLE(macos(26.0)) {
+    SEL name = @selector(newMTL4CommandQueue);
+    Method m = class_getInstanceMethod(object_getClass(device), name);
+    typedef id (*maker)(id, SEL) __attribute__((ns_returns_retained));
+    maker make = (maker)method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^id(id self) {
+        id made = make(self, name);
+        if (atomic_load(&gpu_stopped)) made = stand(made, DROPS);
+        return (__bridge id)CFBridgingRetain(made); // a new... method hands its result over
+    }));
+}
+
+typedef NTSTATUS (*entry)(void *);
+#define CALL(n, a) ((entry)__wine_unix_call_funcs[n])(a)
+#define CHECK(x) do { if (!(x)) { printf("stall %s: line %d: %s\n", which, __LINE__, #x); exit(1); } } while (0)
+static const char *which;
+static struct new_buffer_args out = { .len = 65536 };
+static _Atomic u64 comp, errs, gpu_ns;
+static u64 sent; // the last serial
+
+static volatile uint8_t *bytes_(void) { return (volatile uint8_t *)(uintptr_t)out.cpu; }
+// Submission `k` fills 16 bytes of its own. `drain`: a second fill behind a processor's wait, in 16 bytes of its own.
+static void fill(int k, int drain) {
+    u64 s[32], n = 0;
+    s[n++] = 4ull | (5ull << 16); s[n++] = out.handle; s[n++] = 16u * k; s[n++] = 16; s[n++] = 7;
+    if (drain) {
+        s[n++] = 42ull | (2ull << 16); s[n++] = 1;
+        s[n++] = 4ull | (5ull << 16); s[n++] = out.handle; s[n++] = 16u * (k + 1); s[n++] = 16; s[n++] = 7;
+    }
+    struct submit_args a = { .stream = (u64)(uintptr_t)s, .words = n };
+    CHECK(!CALL(7, &a) && a.ok);
+    sent = a.serial;
+}
+static void all_done(void) {
+    struct wait_args w = { .serial = sent, .timeout_ms = 30000 };
+    CHECK(!CALL(8, &w) && w.done >= sent);
+    for (int i = 0; i < 1000 && atomic_load(&comp) < sent; i++) usleep(1000);
+    CHECK(atomic_load(&comp) >= sent && !atomic_load(&mtl4_gpu_halted));
+}
+static int filled(int k) { return bytes_()[16 * k] == 7 && bytes_()[16 * k + 15] == 7; }
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            CHECK(argc == 2);
+            which = argv[1];
+            struct init_args ia;
+            memset(&ia, 0, sizeof(ia));
+            ia.abi = ABI;
+            ia.completion = (u64)(uintptr_t)&comp;
+            ia.errors = (u64)(uintptr_t)&errs;
+            ia.gpu_ns = (u64)(uintptr_t)&gpu_ns;
+            CHECK(!CALL(0, &ia) && ia.ok && !CALL(16, &out) && out.ok && mtl4_cmd_is_active);
+            wrap_new_queues();
+            memset((void *)bytes_(), 0, 65536);
+            int k = 0;
+            if (!strcmp(which, "play")) { for (; k < 40; k++) fill(k, 0); all_done(); }
+            uint32_t gen = atomic_load(&mtl4_queue_gen);
+            Stand *q = stand(mtl4_queue, RUNS);
+            mtl4_queue = q;
+            const int from = k;
+            if (!strcmp(which, "start") || !strcmp(which, "play")) {
+                // Nobody waits: the ring fills up behind a queue that takes its orders and does nothing.
+                atomic_store(&q->mode, DROPS);
+                for (; k < from + 40; k++) fill(k, 0);
+                all_done();
+                CHECK(atomic_load(&mtl4_queue_gen) == gen + 1);
+                // The dead queue had a ring full: lost. The one that waited for a slot and all after it ran.
+                for (int i = from; i < k; i++) CHECK(filled(i) == (i >= from + MTL4_CMD_RING));
+            } else if (!strcmp(which, "drain")) {
+                // A processor's wait inside a submission, with the lock held: what follows it goes to the new queue.
+                atomic_store(&q->mode, DROPS);
+                fill(k, 1);
+                all_done();
+                CHECK(atomic_load(&mtl4_queue_gen) == gen + 1 && !filled(k) && filled(k + 1));
+                k += 2;
+            } else if (!strcmp(which, "late")) {
+                // A busy Mac: no queue gets anything done for 7 s. Nothing is replaced, lost or halted.
+                atomic_store(&gpu_stopped, 1);
+                atomic_store(&q->mode, HOLDS);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+                    atomic_store(&gpu_stopped, 0);
+                    [q release_held];
+                });
+                u64 t = now_ns();
+                for (; k < from + 40; k++) fill(k, 0);
+                all_done();
+                CHECK(now_ns() - t > 6000000000ull && atomic_load(&mtl4_queue_gen) == gen);
+                for (int i = from; i < k; i++) CHECK(filled(i));
+            } else if (!strcmp(which, "screen")) {
+                // A present's slot that never comes back while the main queue lives: the display queue is replaced.
+                Stand *d = stand(mtl4_disp_queue, DROPS);
+                mtl4_disp_queue = d;
+                CHECK(mtl4_pres_sem[0] && !dispatch_semaphore_wait(mtl4_pres_sem[0], DISPATCH_TIME_NOW));
+                pthread_mutex_lock(&submit_lock);
+                CHECK(!mtl4_wait_sem(mtl4_pres_sem[0], "present_real") && !atomic_load(&mtl4_gpu_halted));
+                mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
+                CHECK(mtl4_disp_queue != (id)d && mtl4_wait_sem(mtl4_pres_sem[0], "present_real"));
+                dispatch_semaphore_signal(mtl4_pres_sem[0]);
+                pthread_mutex_unlock(&submit_lock);
+            } else {
+                // A slow GPU that lives: every submission takes 0.3 s, the ring longer than the stall window.
+                atomic_store(&q->mode, SLOW);
+                for (; k < from + 45; k++) fill(k, 0);
+                all_done();
+                CHECK(atomic_load(&mtl4_queue_gen) == gen);
+                for (int i = from; i < k; i++) CHECK(filled(i));
+                atomic_store(&q->mode, RUNS);
+            }
+            for (int i = k; i < k + 40; i++) fill(i, 0);
+            all_done();
+            for (int i = k; i < k + 40; i++) CHECK(filled(i));
+            CHECK(!atomic_load(&errs));
+            printf("stall %s: ok\n", which);
+        }
+    }
+    return 0;
+}
+OBJC
+    /usr/bin/clang++ -arch arm64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=15.0 -I"$ROOT/bridge/metal" \
+        -x objective-c++ -c "$ROOT/bridge/metal/redstone-glue.h" -o "$TMP/redstone.o"
+    /usr/bin/clang -include "$ROOT/bridge/metal/hayt-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc \
+        -Wno-unused-function -DMTL4_SILENT_STALL_NS=2000000000ull \
+        -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/bridge/metal" -I"$ROOT/bridge/metal" -I"$ROOT" \
+        "$ROOT/bridge/metal/dualsense.m" "$TMP/redstone.o" -lc++ -x objective-c "$TMP/stall.m" -o "$TMP/stall" \
+        -framework IOKit -framework CoreAudio -framework GameController -framework CoreHaptics -framework Metal \
+        -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreText \
+        -framework IOSurface
+    for c in ${STALL_ONLY:-start play drain late slow screen}; do
+        HAYT_METAL4_CMD=1 HAYT_METAL_NO_CACHE=1 "$TMP/stall" "$c" > "$TMP/stall-$c.log" 2>&1 || {
+            cat "$TMP/stall-$c.log"
+            echo "mtl4-cmd.sh: stall case $c failed"
+            exit 1
+        }
+        grep -E '^stall |silent stall|replaced command queue' "$TMP/stall-$c.log" || true
+    done
+fi
+
 echo "mtl4-cmd.sh: dual-arch build, HAYT_HAVE_MTL4=0 check, live Metal 4 GPU smoke, and queue-recovery test passed"
