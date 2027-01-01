@@ -3451,7 +3451,6 @@ mod tests {
 
         // The title's list, still empty when the request is submitted.
         let list = Box::leak(Box::new([0usize; 1]));
-        let at = std::ptr::from_mut(list) as usize;
         let plain = pattern(4096);
         let (queue, array) = (new_queue(1), status_array(1));
         let r = request(
@@ -3462,17 +3461,16 @@ mod tests {
             0,
             plain.len(),
         );
-        let number = page[0];
-        let filler = std::thread::spawn(move || {
-            std::thread::sleep(delay);
-            // SAFETY: the leaked list, alive for the whole test.
-            unsafe { std::ptr::write_volatile(at as *mut usize, number) };
-        });
         enqueue(queue, &r);
         enqueue_status(queue, array, 0);
         void(queue, 0x30);
+        // Filled from this thread, which is running already: one started for
+        // it can take longer to start than the request waits, under Wine
+        // with the processors all busy.
+        std::thread::sleep(delay);
+        // SAFETY: the leaked list, alive for the whole test.
+        unsafe { std::ptr::write_volatile(std::ptr::from_mut(list).cast::<usize>(), page[0]) };
         assert_eq!(wait(array, 0), S_OK);
-        filler.join().unwrap();
         // SAFETY: the page is mapped read-write.
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), plain.len()) };
         assert_eq!(seen, plain);

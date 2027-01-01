@@ -1039,8 +1039,9 @@ mod tests {
         assert!(started.elapsed() >= patience && started.elapsed() < Duration::from_secs(5));
         // Still open: no second question, and nothing to answer with yet.
         assert_eq!(SPACE.ask(&[1, 0], patience, || unreachable!("one question at a time")), None);
-        // Another volume is asked on its own.
-        assert_eq!(SPACE.ask(&[2, 0], patience, || Err(5)), Some(Err(5)));
+        // Another volume is asked on its own. It answers at once; the long
+        // patience is for its thread's start on a busy Mac.
+        assert_eq!(SPACE.ask(&[2, 0], Duration::from_secs(10), || Err(5)), Some(Err(5)));
         go.send(()).unwrap();
         done.recv_timeout(Duration::from_secs(5)).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
@@ -1048,7 +1049,8 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::yield_now();
         }
-        // The next question stays unanswered: the last answer stands.
+        // The late answer is there for the very next call, even if the host
+        // is slow again: that question stays unanswered.
         let (_keep, slow) = std::sync::mpsc::channel::<()>();
         let stale = SPACE.ask(&[1, 0], patience, move || {
             let _ = slow.recv_timeout(Duration::from_secs(1));

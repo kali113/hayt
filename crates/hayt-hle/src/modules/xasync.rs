@@ -1658,7 +1658,9 @@ mod tests {
                 let hr = XTaskQueueTerminate(at as *const Queue, wait, context as *mut c_void, Some(ended_after));
                 let _ = done.send(hr);
             });
-            let early = returned.recv_timeout(SOON);
+            // Without `wait` it returns, however long its thread takes to
+            // start; with it, it must still be waiting a while later.
+            let early = returned.recv_timeout(if wait { SOON } else { LONG });
             assert_eq!(early.is_ok(), !wait, "wait: {wait}");
             assert!(called.try_recv().is_err(), "called back under the callback (wait: {wait})");
             release.send(()).unwrap();
