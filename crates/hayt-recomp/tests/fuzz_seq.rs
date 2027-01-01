@@ -326,6 +326,18 @@ fn instance(code: Code, r: &mut Rng, pure: bool, want_mem: bool) -> Option<Vec<I
     {
         return None;
     }
+    // A failed 32-bit `cmpxchg` into a register: Rosetta 2 zero-extends it, the processor the translator's
+    // fixtures were taken on keeps the upper half.
+    if code.mnemonic() == Mnemonic::Cmpxchg && oc.op_count() == 2 && ins.op0_kind() == OpKind::Register && ins.op0_register().size() == 4 {
+        return None;
+    }
+    // The upper bits of the rounding immediates are reserved; Rosetta 2 does not ignore them.
+    if matches!(code.mnemonic(), Mnemonic::Vcvtps2ph) {
+        ins.set_immediate8(ins.immediate8() & 7);
+    }
+    if m.contains("round") {
+        ins.set_immediate8(ins.immediate8() & 15);
+    }
     // bsf/bsr of zero leave the destination undefined.
     if matches!(code.mnemonic(), Mnemonic::Bsf | Mnemonic::Bsr) {
         if ins.op1_kind() != OpKind::Register {
@@ -557,6 +569,10 @@ fn flags_after(i: &Instruction, mut def: u32) -> Option<u32> {
             Some(1) => def | RflagsBits::CF | RflagsBits::OF,
             _ => def & !RflagsBits::OF,
         }),
+        // A processor clears PF, SF and OF here; Rosetta 2 sets PF, and can leave SF as it was before.
+        M::Ptest | M::Vptest | M::Vtestps | M::Vtestpd => {
+            Some(def & !(RflagsBits::PF | RflagsBits::SF | RflagsBits::OF) | RflagsBits::CF | RflagsBits::ZF)
+        }
         // Rosetta 2 sets CF, SF, OF and PF of `cmpxchg` as for the reversed compare: only ZF is a reference.
         M::Cmpxchg => Some(def & !(FIVE & !RflagsBits::ZF) | RflagsBits::ZF),
         _ => {
