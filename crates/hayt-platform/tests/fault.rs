@@ -83,3 +83,41 @@ fn a_write_watched_allocation_answers_for_its_own_range_only() {
         assert_ne!(VirtualFree(q as *mut c_void, 0, MEM_RELEASE), 0);
     }
 }
+
+/// As Windows: a view is mapped memory of its own allocation (the change tracking guards views, and
+/// leaves plain committed memory alone), and pages not committed cannot be given a protection.
+#[test]
+fn a_view_is_mapped_memory_and_uncommitted_pages_take_no_protection() {
+    use hayt_platform::win32::{
+        CreateFileMappingW, MEMORY_BASIC_INFORMATION, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
+    };
+    let query = |at: usize| {
+        // SAFETY: plain data filled in by the query.
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)), 0);
+            info
+        }
+    };
+    // SAFETY: our own section, views and reservation, released below.
+    unsafe {
+        let section = CreateFileMappingW(-1isize as _, std::ptr::null(), READ_WRITE, 0, PAGE as u32 * 2, std::ptr::null());
+        let view = MapViewOfFile(section, 2, 0, 0, PAGE * 2);
+        let at = view.Value as usize;
+        let info = query(at + PAGE);
+        assert_eq!(info.Type, 0x4_0000, "MEM_MAPPED");
+        assert_eq!(info.AllocationBase as usize, at);
+        assert_eq!((info.BaseAddress as usize, info.RegionSize), (at + PAGE, PAGE));
+        assert_ne!(UnmapViewOfFile(view), 0);
+
+        let p = VirtualAlloc(std::ptr::null(), PAGE * 2, MEM_RESERVE, READ_WRITE) as usize;
+        assert!(!VirtualAlloc(p as *const c_void, PAGE, MEM_COMMIT, READ_WRITE).is_null());
+        let mut old = 0;
+        assert_eq!(VirtualProtect((p + PAGE) as *const c_void, PAGE, READ_ONLY, &mut old), 0);
+        assert_eq!(VirtualProtect(p as *const c_void, PAGE * 2, READ_ONLY, &mut old), 0);
+        assert_eq!(query(p + PAGE).State, 0x2000, "still only reserved");
+        assert_ne!(VirtualProtect(p as *const c_void, PAGE, READ_ONLY, &mut old), 0);
+        assert_eq!(query(p).Type, 0x2_0000, "MEM_PRIVATE");
+        assert_ne!(VirtualFree(p as *mut c_void, 0, MEM_RELEASE), 0);
+    }
+}

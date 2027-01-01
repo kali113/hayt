@@ -538,6 +538,8 @@ unsafe impl Sync for PagePool {}
 
 /// The kernel's page size (16 KiB): pools and their bases are a multiple of it.
 const KERNEL_PAGE: usize = 0x4000;
+/// Windows' allocation granularity.
+const GRANULARITY: usize = 0x1_0000;
 
 impl PagePool {
     /// A pool of `len` bytes (rounded up to 16 KiB), zero filled, committed
@@ -655,13 +657,13 @@ impl PagePool {
         // A mapping of our own goes above 4 GiB, which the kernel does not
         // do by itself: the low 4 GiB is where 32-bit `XMemAlloc` memory
         // must come from, and gigabytes of pool bases would fill it.
-        if let Some(high) = free_gap(1 << 32, 1 << 46, len, KERNEL_PAGE)
+        // On 64 KiB, the allocation granularity of Windows views (callers count on it).
+        if let Some(high) = free_gap(1 << 32, 1 << 46, len, GRANULARITY)
             && let Ok(p) = try_map(high as u64, VM_FLAGS_FIXED, 0)
         {
             return Ok(p);
         }
-        // 16 KiB aligned anywhere, also under Rosetta (4 KiB there).
-        try_map(0, VM_FLAGS_ANYWHERE, KERNEL_PAGE as u64 - 1)
+        try_map(0, VM_FLAGS_ANYWHERE, GRANULARITY as u64 - 1)
     }
 
     /// Maps `[offset, offset + len)` at `at`, in place of what is there (a

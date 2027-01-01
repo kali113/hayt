@@ -192,6 +192,11 @@ struct Reservation {
 }
 
 impl Reservation {
+    /// Whether all of `[start, end)` is committed (the ranges are merged).
+    fn covers(&self, start: usize, end: usize) -> bool {
+        self.committed.iter().any(|&(s, e)| s <= start && end <= e)
+    }
+
     fn mark_committed(&mut self, start: usize, end: usize) {
         self.committed.push((start, end));
         self.committed.sort_unstable();
@@ -233,6 +238,13 @@ impl Reservation {
 fn reservations() -> &'static Mutex<BTreeMap<usize, Reservation>> {
     static TABLE: OnceLock<Mutex<BTreeMap<usize, Reservation>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The mapped view holding `addr`: its base and length.
+fn view_of(addr: usize) -> Option<(usize, usize)> {
+    let views = mapped_views().lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, view) = views.range(..=addr).next_back()?;
+    (addr < base.saturating_add(view.len)).then_some((base, view.len))
 }
 
 fn find_reservation(table: &BTreeMap<usize, Reservation>, addr: usize) -> Option<(usize, &Reservation)> {
@@ -411,6 +423,11 @@ pub unsafe extern "C" fn VirtualFree(addr: *mut c_void, size: usize, free_type: 
         if len == 0 {
             return 0;
         }
+        // Views that filled placeholders in the range go with it.
+        mapped_views()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&base, _| !(key..key.saturating_add(len)).contains(&base));
         // SAFETY: releases the full tracked reservation range.
         i32::from(unsafe { release(addr.cast(), len) }.is_ok())
     } else {
@@ -425,6 +442,15 @@ pub unsafe extern "C" fn VirtualProtect(
     new_protect: u32,
     old_protect: *mut u32,
 ) -> i32 {
+    // As Windows: pages not committed take no protection (`mprotect` would open them).
+    let (start, end) = round_range(addr as usize, size);
+    let reserved_only = view_of(start).is_none()
+        && find_reservation(&reservations().lock().unwrap_or_else(|e| e.into_inner()), start)
+            .is_some_and(|(_, res)| !res.covers(start, end));
+    if reserved_only {
+        SetLastError(487); // ERROR_INVALID_ADDRESS
+        return 0;
+    }
     // SAFETY: forwarded to `hayt_platform::mem::protect`.
     match unsafe { protect(addr as *mut u8, size, to_protect(new_protect)) } {
         Ok(old) => {
@@ -520,37 +546,45 @@ pub unsafe extern "C" fn VirtualQuery(
         return core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
     };
 
-    let (alloc_base, alloc_protect, state, prot) = if let Some((base, res)) = tracked {
+    // As Windows: the region starts at the page asked about and ends where its allocation does (the
+    // host joins neighbours of one protection). A view is mapped memory, an allocation of its own.
+    let page = a & !0xfff;
+    let view = view_of(a);
+    let mut end = r.base.saturating_add(r.len);
+    let (alloc_base, alloc_protect, state, prot, kind) = if let Some((base, len)) = view {
+        end = end.min(base + len);
+        let protect = from_protect(r.protect);
+        (base, protect, MEM_COMMIT, protect, 0x4_0000) // MEM_MAPPED
+    } else if let Some((base, res)) = tracked {
+        end = end.min(base.saturating_add(res.len));
         let is_comm = res.is_committed(a);
         (
-            base as *mut c_void,
+            base,
             res.alloc_protect,
             if is_comm { MEM_COMMIT } else { MEM_RESERVE },
-            if is_comm {
-                from_protect(r.protect)
-            } else {
-                0
-            },
+            if is_comm { from_protect(r.protect) } else { 0 },
+            0x2_0000, // MEM_PRIVATE
         )
     } else {
         let is_none = r.protect == Protect::NO_ACCESS;
         (
-            r.base as *mut c_void,
+            r.base,
             from_protect(r.protect),
             if is_none { MEM_RESERVE } else { MEM_COMMIT },
             if is_none { 0 } else { from_protect(r.protect) },
+            0x2_0000,
         )
     };
 
     let info = MEMORY_BASIC_INFORMATION {
-        BaseAddress: r.base as *mut c_void,
-        AllocationBase: alloc_base,
+        BaseAddress: page as *mut c_void,
+        AllocationBase: alloc_base as *mut c_void,
         AllocationProtect: alloc_protect,
         PartitionId: 0,
-        RegionSize: r.len,
+        RegionSize: end.saturating_sub(page),
         State: state,
         Protect: prot,
-        Type: 0x20000, // MEM_PRIVATE
+        Type: kind,
     };
     // SAFETY: caller supplied writable `buf` of at least `size_of::<MEMORY_BASIC_INFORMATION>()`.
     unsafe { buf.write(info) };
@@ -692,7 +726,7 @@ pub unsafe extern "C" fn VirtualAlloc2(
     if want_reserve {
         let ptr = if let Some((low, high, align)) = req {
             // SAFETY: fresh reservation inside caller-requested bounds.
-            unsafe { reserve_in(low, high, rounded, align) }.and_then(|p| {
+            unsafe { reserve_in(low, high, rounded, align.max(0x1_0000)) }.and_then(|p| {
                 if want_commit {
                     // SAFETY: commit the newly reserved pages.
                     unsafe { commit(p, rounded, prot) }?;
@@ -701,12 +735,20 @@ pub unsafe extern "C" fn VirtualAlloc2(
             })
         } else {
             let at = (!base_address.is_null()).then_some(base_address as usize);
-            if want_commit {
+            match (at, want_commit) {
+                // 64 KiB aligned, as Windows allocates.
+                // SAFETY: a fresh reservation anywhere, committed if asked.
+                (None, _) => unsafe { reserve_in(0x1_0000, usize::MAX, rounded, 0x1_0000) }.and_then(|p| {
+                    if want_commit {
+                        // SAFETY: the pages just reserved.
+                        unsafe { commit(p, rounded, prot) }?;
+                    }
+                    Ok(p)
+                }),
                 // SAFETY: fresh anonymous committed region.
-                unsafe { alloc(at, rounded, prot) }
-            } else {
+                (Some(_), true) => unsafe { alloc(at, rounded, prot) },
                 // SAFETY: fresh anonymous reserved region with NO_ACCESS pages.
-                unsafe { reserve(at, rounded) }
+                (Some(_), false) => unsafe { reserve(at, rounded) },
             }
         };
         let Ok(p) = ptr else {
