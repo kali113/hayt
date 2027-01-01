@@ -43,8 +43,10 @@ let heap = device.makeBuffer(length: textures + 64, options: .storageModeShared)
 let smpHeap = device.makeBuffer(length: 64, options: .storageModeShared)!
 let table = device.makeBuffer(length: 16, options: .storageModeShared)!
 table.contents().storeBytes(of: sampler.gpuResourceID, toByteOffset: 0, as: MTLResourceID.self)
-let topAB = device.makeBuffer(length: 16, options: .storageModeShared)!
-topAB.contents().storeBytes(of: table.gpuAddress, toByteOffset: 8, as: UInt64.self)
+// Four dwords of user data, then the static sampler table.
+let topAB = device.makeBuffer(length: 32, options: .storageModeShared)!
+memset(topAB.contents(), 0, 32)
+topAB.contents().storeBytes(of: table.gpuAddress, toByteOffset: 16, as: UInt64.self)
 
 let most = 4096
 let input = device.makeBuffer(length: most * 16, options: .storageModeShared)!
