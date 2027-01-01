@@ -1036,9 +1036,42 @@ mod tests {
         assert_eq!(sorted(&c.coef[1]), (0..=243).collect::<Vec<i32>>());
         assert_eq!(sorted(&c.vec1), (0..=100).collect::<Vec<i32>>());
 
-        let mut want: Vec<i32> = VEC4_SYMS.iter().map(|&s| i32::from(s) - 1).collect();
-        want.sort_unstable();
-        assert_eq!(sorted(&c.vec4), want);
+        // vec4: the escape, and every code with every suffix of sign bits
+        // (a set bit is positive, the first value's sign first), each naming
+        // its signed vector.
+        let read = |word: u64| {
+            let bytes = ((word << 32) as u64).to_be_bytes();
+            let mut bits = Bits::new(&bytes, 32);
+            (c.vec4.read(&mut bits), bits.consumed())
+        };
+        let (mut start, mut leaves) = (0u64, 0usize);
+        for (&symbol, len) in VEC4_SYMS.iter().zip(VEC4_LENS) {
+            let (code, len) = (start, usize::from(len));
+            start += 1u64 << (32 - len);
+            if symbol == 0 {
+                assert_eq!(read(code), (-1, len), "the escape");
+                leaves += 1;
+                continue;
+            }
+            let values = [12, 8, 4, 0].map(|shift| (((symbol - 1) >> shift) & 15) as i8);
+            let count = values.iter().filter(|&&v| v != 0).count();
+            for signs in 0..1u64 << count {
+                let (index, used) = read(code | signs << (32 - len - count));
+                assert_eq!(used, len + count, "symbol {symbol}, signs {signs:b}");
+                let mut left = count;
+                let want = values.map(|v| {
+                    if v == 0 {
+                        return 0;
+                    }
+                    left -= 1;
+                    if signs >> left & 1 == 1 { v } else { -v }
+                });
+                assert_eq!(c.vectors[index as usize], want, "symbol {symbol}, signs {signs:b}");
+                leaves += 1;
+            }
+        }
+        assert_eq!(c.vec4.codes.len(), leaves);
+        assert_eq!(c.vectors.len(), leaves - 1);
         let mut want: Vec<i32> = VEC2.iter().map(|&(s, _)| i32::from(s) - 1).collect();
         want.sort_unstable();
         assert_eq!(sorted(&c.vec2), want);

@@ -709,6 +709,10 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   gets it, from WinMac PR #940 by Entropy.Xu, changed for Hayt: always on.
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- crates/hayt-formats/src/xma.rs (signed_vectors and dequantize): signed
+  vectors decoded in one lookup and dequantised in place, adapted from Vodka
+  Continued (https://git.gtahub.st/ClemEsBot1/vodka-continued, commit 4f5fde4b
+  by Sinkleberg), changed for Hayt.
 
 No game files
 -------------
