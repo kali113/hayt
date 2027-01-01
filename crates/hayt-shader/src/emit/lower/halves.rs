@@ -38,7 +38,8 @@
 //!   same in every lane of the console wave ([`lane_uniform`], what the
 //!   compiler reads first lanes for) and in a group of 32 threads or fewer
 //!   (one host wave holds the whole console wave); otherwise the lower
-//!   half's first lane ([`Lower::first_lane_across`]); refused where no
+//!   half's first lane (under a narrowed EXEC the first switched on,
+//!   [`Lower::first_lane_across`]); refused where no
 //!   exchange can go ([`FIRST_ACROSS`]).
 //!
 //! A refusal in a value no instruction ends up needing costs nothing (the
