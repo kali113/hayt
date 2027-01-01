@@ -386,6 +386,8 @@ fn skipped(code: Code) -> bool {
         "vrcpss", "vrsqrtps", "vrsqrtss", "nop", "pause", "lahf", "sahf", "std", "cli", "sti", "xgetbv", "ldmxcsr", "stmxcsr",
         "vldmxcsr", "vstmxcsr", "emms", "wait", "maskmovdqu", "vmaskmovdqu", "clzero", "enter", "leave", "xlatb", "ud0", "ud1",
         "ud2", "int1", "int3", "clflush", "clflushopt", "clwb", "popfq", "pushfq",
+        // Which NaN comes out of a dot product is the processor's choice.
+        "dpps", "dppd", "vdpps", "vdppd",
     ];
     // Rosetta 2 deviates from Intel's manual, so it is no reference: `movsxd` without REX.W zero-extends into the
     // whole register on a processor, Rosetta sign-extends to 64 bits; `vpsllvq`/`vpsrlvq` by 2^32 and more give 0 on
@@ -652,13 +654,13 @@ impl Gen {
                 let src = r.pick(if pure { &[R::RCX, R::R8, R::R9, R::R10][..] } else { &[R::RCX, R::RBX, R::RSI, R::R8, R::R9, R::R12][..] });
                 let signed = r.n(2) == 0;
                 let bits = r.pick(&[8u32, 16, 32, 64]);
+                // Rosetta 2 can lose the remainder `div r8` leaves in ah when a later instruction reads eax, so it
+                // is no reference for the 8-bit divisions (the single-form tests cover them).
+                if bits == 8 {
+                    return None;
+                }
                 let s = part(src, bits, false);
                 match (bits, signed) {
-                    (8, false) => v.push(ins2(C::Movzx_r32_rm8, R::EAX, R::AL)),
-                    (8, true) => {
-                        v.push(Instruction::with2(C::And_rm8_imm8, R::AL, 0x7f).unwrap());
-                        v.push(Instruction::with(C::Cbw));
-                    }
                     (_, false) => v.push(ins2(C::Xor_rm32_r32, R::EDX, R::EDX)),
                     (16, true) => {
                         v.push(Instruction::with2(C::And_rm16_imm16, R::AX, 0x7fff_u32).unwrap());
@@ -674,7 +676,6 @@ impl Gen {
                     }
                 }
                 let or = match bits {
-                    8 => C::Or_rm8_imm8,
                     16 => C::Or_rm16_imm8,
                     32 => C::Or_rm32_imm8,
                     _ => C::Or_rm64_imm8,
@@ -687,8 +688,6 @@ impl Gen {
                     v.push(Instruction::with2(C::Shr_rm32_imm8, R::EDX, 1).unwrap());
                 }
                 let code = match (bits, signed) {
-                    (8, false) => C::Div_rm8,
-                    (8, true) => C::Idiv_rm8,
                     (16, false) => C::Div_rm16,
                     (16, true) => C::Idiv_rm16,
                     (32, false) => C::Div_rm32,
@@ -1351,6 +1350,9 @@ static GUEST: LazyLock<()> = LazyLock::new(|| {
 
 fn run_jit(b: &Built, input: &[u8]) -> Result<Vec<u8>, (usize, String)> {
     LazyLock::force(&GUEST);
+    // One window and one guest stack: the tests of this file take turns.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let len = b.blob.len().next_multiple_of(0x4000);
     let p = map(0, len);
     // SAFETY: a fresh mapping of at least the blob's length.
