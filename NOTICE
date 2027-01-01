@@ -723,6 +723,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   another instruction is left alone, adapted from Palmera by maxritter
   (https://github.com/maxritter/palmera, GPL-3.0-or-later), changed for Hayt:
   only a match inside a function of the image's table is tested.
+- crates/hayt-game/src/weather.rs: the weather watchdog no longer takes the
+  save's "cheat used" flag for "clock stopped", as found in larp-more-better
+  (https://github.com/larp-more-better/larp-more-better, issue 1130 and pull
+  request 1182, GPL-3.0-or-later).
 
 No game files
 -------------
