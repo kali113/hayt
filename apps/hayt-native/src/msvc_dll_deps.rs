@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::win32_core::norm_path;
 use hayt_rt::{Binding, Import};
 
 unsafe extern "C" {
@@ -61,10 +62,6 @@ unsafe fn write_wcstr(dst: *mut u16, cap: usize, s: &str) -> i32 {
         dst.add(n).write(0);
     }
     (n + 1) as i32
-}
-
-fn norm_path(raw: &str) -> PathBuf {
-    PathBuf::from(raw.replace('\\', "/"))
 }
 
 // ============================================================================

@@ -190,8 +190,31 @@ unsafe fn read_wcstr(p: *const u16) -> String {
     String::from_utf16_lossy(&u)
 }
 
-fn norm_path(p: &str) -> PathBuf {
-    PathBuf::from(p.replace('\\', "/"))
+/// The console's fixed drives, as `hayt run` mounts them: the title's folder as `G:`, temporary files as `T:`.
+static DRIVES: OnceLock<[(u8, PathBuf); 2]> = OnceLock::new();
+
+pub(crate) fn mount_title_drives(title: PathBuf, temp: PathBuf) {
+    let _ = DRIVES.set([(b'G', title), (b'T', temp)]);
+}
+
+/// The host path of a title's path: a console drive becomes its folder (`..` does not climb out of it), and
+/// backslashes become slashes.
+pub(crate) fn norm_path(p: &str) -> PathBuf {
+    let path = p.strip_prefix(r"\\?\").unwrap_or(p).replace('\\', "/");
+    if let [letter, b':', ..] = path.as_bytes()
+        && let Some((_, root)) = DRIVES.get().and_then(|d| d.iter().find(|d| d.0 == letter.to_ascii_uppercase()))
+    {
+        let mut parts = Vec::new();
+        for part in path[2..].split('/') {
+            match part {
+                "" | "." => {}
+                ".." => drop(parts.pop()),
+                _ => parts.push(part),
+            }
+        }
+        return parts.iter().fold(root.clone(), |host, part| host.join(part));
+    }
+    PathBuf::from(path)
 }
 
 extern "C" fn w32_multi_byte_to_wide_char(
@@ -1338,4 +1361,26 @@ pub fn imports() -> Vec<Import> {
         Import { name: "FindClose", binding: Binding::Typed(w32_find_close as *const c_void, "i>w") },
         Import { name: "GetDiskFreeSpaceExW", binding: Binding::Typed(w32_get_disk_free_space_ex_w as *const c_void, "iiii>w") },
     ]
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    #[test]
+    fn console_drives_are_their_folders() {
+        mount_title_drives(PathBuf::from("/title"), PathBuf::from("/scratch"));
+        for (given, host) in [
+            (r"G:\data\a.bin", "/title/data/a.bin"),
+            ("g:/data/a.bin", "/title/data/a.bin"),
+            (r"\\?\G:\data", "/title/data"),
+            ("G:", "/title"),
+            ("G:name", "/title/name"),
+            (r"T:\x\..\..\..\etc", "/scratch/etc"),
+            (r"C:\other", "C:/other"),
+            (r"sub\file", "sub/file"),
+        ] {
+            assert_eq!(norm_path(given), PathBuf::from(host), "{given}");
+        }
+    }
 }

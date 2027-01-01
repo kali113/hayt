@@ -794,6 +794,11 @@ fn cmd_run(
         hayt_rt::Host::load(&dylib, &pe_bytes, &imports)
             .context("loading translated guest.dylib via hayt-rt")?
     };
+    // The console's fixed drives, as `hayt run` mounts them.
+    let title_dir = std::path::absolute(pe_path)?.parent().map(Path::to_path_buf).unwrap_or_default();
+    let temp = std::env::temp_dir().join("hayt-native-title-temp");
+    std::fs::create_dir_all(&temp).context("creating the title's temporary folder")?;
+    win32_core::mount_title_drives(title_dir, temp);
     host.init_thread();
     host.set_fallback(missing_import_trap_extern);
     host.init_dlls();

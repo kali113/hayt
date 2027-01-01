@@ -1604,6 +1604,7 @@ fn resolve_local_path(url: &str) -> Result<String, i32> {
     } else {
         url.replace('\\', "/")
     };
+    let path = crate::win32_core::norm_path(&path).to_string_lossy().into_owned();
     if !std::path::Path::new(&path).exists() {
         return Err(HRESULT_FILE_NOT_FOUND);
     }
