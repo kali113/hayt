@@ -685,6 +685,8 @@ GPL-3.0-or-later), changed for Hayt:
   one per console wave.
 - crates/hayt-shader/src/emit/lower/exchange.rs and valu.rs (commit 4e22c24):
   helper lanes take the host's answer while a covered lane is left.
+- crates/hayt-shader/src/emit/lower/buffer.rs (commit c7d6963):
+  buffer_atomic_sub translates.
 
 The bound a conservative depth output declares to the GPU
 (crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by
