@@ -681,6 +681,10 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
 - crates/hayt-game/src/title_guards/junctions.rs: a junction let go while a
   vehicle drives to it, adapted from Tequila by recompdev
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/wheel_contacts.rs: the object of what the
+  wheels touch is ended once, adapted from Tequila by recompdev
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt:
+  the pointer is taken by an exchange in place of a hook.
 
 No game files
 -------------
