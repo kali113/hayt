@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Barrier, OnceLock};
 
-use hayt_loader::native::NativeImage;
+use hayt_native_loader::NativeImage;
 use hayt_rt::{Binding, Cpu};
 
 unsafe extern "C" {

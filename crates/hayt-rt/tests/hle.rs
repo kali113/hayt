@@ -1,34 +1,88 @@
 //! Lifted title code on an arm64 host calling the real `hayt-hle`: build `hleprobe.c` into a Windows DLL
 //! whose import table names `kernel32.dll` and `xgameruntime.dll`, lift it, load it into this (arm64) test
-//! process, and bind every import through the HLE resolver and its signature strings. Nothing of the host's
-//! is mocked: the calls land in `host_posix` (events, tick count, last error, feature bits) and in the
-//! console runtime (`QueryApiImpl`, then a method through the object's method table, thunked per slot).
+//! process and bind every import. The console runtime is `hayt-hle`'s own (`QueryApiImpl`, then a method
+//! through the object's method table). `hayt-hle` has no `kernel32` of its own for these on macOS (on Windows
+//! they pass through to the host), so this test stands in for them, over the platform layer's events and the
+//! loader's TEB: what they check is the arguments and results across the runtime's thunks.
 //!
 //! One test: the runtime keeps its state in the dylib, so one host per process.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod common;
+
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use hayt_hle::{HleResolver, HostPolicy, arm64};
-use hayt_loader::native::teb;
+use common::{host, root, run};
+use hayt_hle::modules::xgameruntime::{QueryApiImpl, XGameRuntimeInitialize};
+use hayt_native_loader::{call_win64, teb};
+use hayt_platform::sync::Event;
 use hayt_recomp::{image::Image, lift_image};
-use hayt_rt::Host;
+use hayt_rt::{Binding, Cpu, Host, Import, reg};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+extern "C" fn get_tick_count64() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-fn run(cmd: &mut Command) {
-    let out = cmd
-        .output()
-        .unwrap_or_else(|e| panic!("spawn {cmd:?}: {e}"));
-    assert!(
-        out.status.success(),
-        "{cmd:?} failed:\n{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+extern "C" fn create_event_w(_attributes: usize, manual: i32, initial: i32, _name: usize) -> u64 {
+    Box::into_raw(Box::new(Event::new(manual != 0, initial != 0).unwrap())) as u64
+}
+
+extern "C" fn set_event(event: *const Event) -> i32 {
+    // SAFETY: a handle `create_event_w` made and `close_handle` has not freed.
+    unsafe { (*event).set() };
+    1
+}
+
+extern "C" fn wait_for_single_object(event: *const Event, milliseconds: u32) -> u32 {
+    // SAFETY: as above.
+    let signalled = unsafe { (*event).wait(Some(Duration::from_millis(u64::from(milliseconds)))) };
+    if signalled { 0 } else { 0x102 }
+}
+
+extern "C" fn close_handle(event: *mut Event) -> i32 {
+    // SAFETY: as above, closed once.
+    drop(unsafe { Box::from_raw(event) });
+    1
+}
+
+extern "C" fn set_last_error(code: u32) {
+    // SAFETY: this thread's TEB.
+    unsafe { teb::last_error_slot().write(code) };
+}
+
+extern "C" fn get_last_error() -> u32 {
+    // SAFETY: as above.
+    unsafe { teb::last_error_slot().read() }
+}
+
+extern "C" fn is_processor_feature_present(feature: u32) -> i32 {
+    i32::from(matches!(feature, 39 | 40))
+}
+
+extern "C" fn query_performance_frequency(out: *mut i64) -> i32 {
+    // SAFETY: the guest's out pointer.
+    unsafe { out.write_unaligned(1_000_000_000) };
+    1
+}
+
+extern "C" fn current_thread_id() -> u32 {
+    hayt_platform::thread::current_id()
+}
+
+/// A call through a method table: the target is a function of the host, not one the runtime knows.
+unsafe extern "C" fn method(c: *mut Cpu, target: u64) {
+    type Method = extern "C" fn(u64, u64, u64, u64) -> u64;
+    // SAFETY: the Cpu of the call, and a `hayt-hle` method of at most four integer arguments.
+    unsafe {
+        let c = &mut *c;
+        let f = std::mem::transmute::<usize, Method>(target as usize);
+        c.r[reg::RAX] = f(c.r[reg::RCX], c.r[reg::RDX], c.r[reg::R8], c.r[reg::R9]);
+        c.r[reg::RSP] += 8;
+    }
 }
 
 /// Builds `hleprobe.c` and its import libraries, lifts it, and builds lifted code and runtime into a
@@ -92,17 +146,31 @@ fn build() -> (Vec<u8>, PathBuf) {
 fn lifted_code_calls_the_real_hle_on_arm64() {
     let (pe, dylib) = build();
 
-    // The imports as the host's binder resolves them, with their derived signatures.
-    let image = Image::parse(&pe).unwrap();
-    let resolver = HleResolver::new(HostPolicy::default());
-    let (imports, missing) = arm64::rt_imports(&resolver, &image.info.imports);
-    assert!(missing.is_empty(), "not served: {missing:?}");
-    assert_eq!(imports.len(), 12);
+    let typed = |name, f: *const (), sig| Import { name, binding: Binding::Typed(f as *const c_void, sig) };
+    let imports = [
+        typed("GetTickCount64", get_tick_count64 as *const (), ">i"),
+        typed("GetCurrentThreadId", current_thread_id as *const (), ">w"),
+        typed("CreateEventW", create_event_w as *const (), "iiii>i"),
+        typed("SetEvent", set_event as *const (), "i>w"),
+        typed("WaitForSingleObject", wait_for_single_object as *const (), "ii>w"),
+        typed("CloseHandle", close_handle as *const (), "i>w"),
+        typed("SetLastError", set_last_error as *const (), "i>v"),
+        typed("GetLastError", get_last_error as *const (), ">w"),
+        typed("IsProcessorFeaturePresent", is_processor_feature_present as *const (), "i>w"),
+        typed("QueryPerformanceFrequency", query_performance_frequency as *const (), "i>w"),
+        Import {
+            name: "XGameRuntimeInitialize",
+            binding: Binding::Typed(XGameRuntimeInitialize as *const () as *const c_void, ">w"),
+        },
+        Import { name: "QueryApiImpl", binding: Binding::Typed(QueryApiImpl as *const () as *const c_void, "iii>w") },
+    ];
 
+    // `load` refuses an image with an import that is not listed.
     let host = Host::load(&dylib, &pe, &imports).expect("load");
+    host.set_fallback(method);
     // The loader's TEB (static TLS, last error) is the one `gs:` reads, from here on.
-    arm64::install();
-    arm64::attach_thread();
+    host::install();
+    host::attach_thread();
     let call = |name: &str, args: &[u64]| host.call(name, args).unwrap();
     assert_eq!(call("guest_teb_self", &[]), teb::current() as u64);
 
@@ -138,9 +206,9 @@ fn lifted_code_calls_the_real_hle_on_arm64() {
         (export("guest_last_error"), export("guest_teb_self"), export("guest_thread_id"));
     let (other_thread, other_last) = std::thread::spawn(move || {
         // SAFETY (for each): an export of the lifted image taking these integer arguments.
-        let last = unsafe { arm64::call_win64(last_error, &[99]) };
-        assert_eq!(unsafe { arm64::call_win64(teb_self, &[]) }, teb::current() as u64);
-        (unsafe { arm64::call_win64(thread_id, &[]) }, last)
+        let last = unsafe { call_win64(last_error, &[99]) };
+        assert_eq!(unsafe { call_win64(teb_self, &[]) }, teb::current() as u64);
+        (unsafe { call_win64(thread_id, &[]) }, last)
     })
     .join()
     .unwrap();

@@ -1,5 +1,5 @@
 //! A title DLL on the arm64 host: mapped by the loader's `map_title_dll` (which gives its static TLS an index),
-//! bound through the HLE binder, started with `attach_dll` (TLS callbacks, then `DllMain`) through the
+//! bound through the tests' binder, started with `attach_dll` (TLS callbacks, then `DllMain`) through the
 //! arm64 caller, told of threads (`DLL_THREAD_ATTACH`/`DETACH`) by `spawn_title_thread`, and run as the main
 //! image by `run_entry_with` (its TLS callbacks, then the entry point, then detach).
 //!
@@ -10,14 +10,16 @@ mod common;
 
 use std::sync::mpsc;
 
-use hayt_hle::{HleResolver, HostPolicy, arm64};
-use hayt_loader::native::dll::{WithTitleDlls, map_title_dll};
-use hayt_loader::native::{attach_dll, register_dll_thread_notices, run_entry_with, spawn_title_thread};
-use hayt_loader::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, UnimplementedPolicy};
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::dll::{WithTitleDlls, map_title_dll};
+use hayt_native_loader::{
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, attach_dll, call_win64, register_dll_thread_notices, run_entry_with,
+    spawn_title_thread,
+};
 
 #[test]
 fn a_title_dll_starts_with_tls_callbacks_and_dllmain() {
-    let (pe, dylib) = common::build("dllprobe", "dllprobe.c", &[], &["-fno-emulated-tls"]);
+    let (_, dylib) = common::build("dllprobe", "dllprobe.c", &[], &["-fno-emulated-tls"]);
     hayt_rt::open(&dylib).expect("open");
     // The loader's own path: found in the title's folder, mapped, its TLS registered.
     let dir = dylib.parent().unwrap();
@@ -27,20 +29,20 @@ fn a_title_dll_starts_with_tls_callbacks_and_dllmain() {
     assert!(image.tls().is_some(), "the fixture has a TLS directory");
     // SAFETY: the image stays mapped for the process.
     unsafe { hayt_rt::attach_image(image.base() as *mut u8, image.len()).unwrap() };
-    let hle = HleResolver::new(HostPolicy::default());
-    let report = arm64::bind_imports(image, &WithTitleDlls { inner: &hle }, UnimplementedPolicy::ReturnZero)
-        .expect("bind");
+    let served = Host::default();
+    let report = host::bind_imports(image, &WithTitleDlls { inner: &served }, Unserved::ReturnZero);
     assert!(report.missing.is_empty());
-    arm64::install();
+    image.finalize().expect("finalize");
+    host::install();
     let export = |name| image.export(name).unwrap();
     let events = || {
         let mut out = [0u32; 32];
         // SAFETY: an export taking a pointer to 32 words.
-        let n = unsafe { arm64::call_win64(export("probe_events"), &[out.as_mut_ptr() as u64]) } as usize;
+        let n = unsafe { call_win64(export("probe_events"), &[out.as_mut_ptr() as u64]) } as usize;
         out[..n].to_vec()
     };
     // SAFETY (for every call below): exports of the lifted DLL with the arguments they take.
-    let call = |name, args: &[u64]| unsafe { arm64::call_win64(export(name), args) } as u32;
+    let call = |name, args: &[u64]| unsafe { call_win64(export(name), args) } as u32;
 
     // DLL_PROCESS_ATTACH: TLS callbacks first, then DllMain.
     assert!(unsafe { attach_dll(image, DLL_PROCESS_ATTACH, 1) });

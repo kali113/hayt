@@ -7,29 +7,13 @@
 
 mod common;
 
-use hayt_hle::{HleResolver, HostPolicy, abi, arm64};
-use hayt_loader::native::NativeImage;
-use hayt_loader::{ImportResolver, Provenance, Resolution, UnimplementedPolicy};
-use hayt_pe::ImportSymbol;
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::{NativeImage, call_win64};
+use hayt_rt::Binding;
 
 /// A function of the host that calls a guest function back: what `EnumWindows` or a `qsort` comparator is.
 extern "C" fn host_apply(cb: u64, arg: u64) -> u64 {
     hayt_rt::call_guest(cb, &[arg], 0).0
-}
-
-struct WithHostApply<'a>(&'a dyn ImportResolver);
-
-impl ImportResolver for WithHostApply<'_> {
-    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        match symbol {
-            ImportSymbol::Name { name, .. } if name == "host_apply" => {
-                let address = host_apply as *const () as usize;
-                abi::record(address, "ii>i");
-                Resolution::Found { address, provenance: Provenance::Host }
-            }
-            _ => self.0.resolve(dll, symbol),
-        }
-    }
 }
 
 #[test]
@@ -39,14 +23,14 @@ fn divide_errors_continued_faults_and_exceptions_across_a_host_function() {
     let image = NativeImage::map(&pe, None).expect("map");
     // SAFETY: the image stays mapped for the process.
     unsafe { hayt_rt::attach_image(image.base() as *mut u8, image.len()).unwrap() };
-    let hle = HleResolver::new(HostPolicy::default());
-    let report = arm64::bind_imports(&image, &WithHostApply(&hle), UnimplementedPolicy::Trap).expect("bind");
+    let apply = Binding::Typed(host_apply as *const () as *const std::ffi::c_void, "ii>i");
+    let report = host::bind_imports(&image, &Host::default().with("host_apply", apply), Unserved::Refuse);
     assert!(report.missing.is_empty(), "{:?}", report.missing);
-    arm64::install();
+    host::install();
 
     // SAFETY (for every call): exports of the lifted image with the arguments they take; the pointers are valid or
     // null where a fault is the point.
-    let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(image.export(name).unwrap(), args) };
+    let call = |name: &str, args: &[u64]| unsafe { call_win64(image.export(name).unwrap(), args) };
 
     // --- integer divide errors ---
     assert_eq!(call("probe_div", &[5]) as u32, 20, "no fault when the divisor is not zero");

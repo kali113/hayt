@@ -2,6 +2,8 @@
 //! runtime into a dylib. The runtime keeps its state in the dylib, so each test file is one host per process.
 #![allow(dead_code)]
 
+pub mod host;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

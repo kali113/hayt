@@ -1,13 +1,12 @@
 //! Binding a lifted image the way the loader binds a native one: `NativeImage::map` places and relocates it,
-//! the HLE binder fills its IAT, and what the HLE does not serve (a name, an ordinal) is stubbed to log and
-//! return 0 (`UnimplementedPolicy::ReturnZero`) rather than refused.
+//! the tests' binder fills its IAT, and what nobody serves (a name, an ordinal) is stubbed to return 0
+//! rather than refused.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 mod common;
 
-use hayt_hle::{HleResolver, HostPolicy, arm64};
-use hayt_loader::UnimplementedPolicy;
-use hayt_loader::native::NativeImage;
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::{NativeImage, call_win64};
 
 #[test]
 fn a_native_image_binds_with_stubs_for_the_unserved() {
@@ -16,27 +15,22 @@ fn a_native_image_binds_with_stubs_for_the_unserved() {
     let image = NativeImage::map(&pe, None).expect("map");
     // SAFETY: the image stays mapped for the process.
     unsafe { hayt_rt::attach_image(image.base() as *mut u8, image.len()).unwrap() };
-    let report = arm64::bind_imports(
-        &image,
-        &HleResolver::new(HostPolicy::default()),
-        UnimplementedPolicy::ReturnZero,
-    )
-    .expect("bind");
-    assert_eq!(report.hle + report.host, 1, "{report:?}");
-    let mut missing: Vec<_> = report.missing.iter().map(|m| (m.dll.as_str(), m.symbol.as_str())).collect();
+    let report = host::bind_imports(&image, &Host::default(), Unserved::ReturnZero);
+    assert_eq!(report.host, 1, "{report:?}");
+    let mut missing: Vec<_> = report.missing.iter().map(|m| (m.0.as_str(), m.1.as_str())).collect();
     missing.sort();
     assert_eq!(missing.len(), 2, "{missing:?}");
     assert!(missing.iter().any(|m| m.1 == "NotServedByName"), "{missing:?}");
     assert!(missing.iter().any(|m| m.1.contains('9')), "ordinal 9: {missing:?}");
 
-    arm64::install();
+    host::install();
     // SAFETY: exports of the lifted image taking no arguments.
-    let call = |name: &str| unsafe { arm64::call_win64(image.export(name).unwrap(), &[]) };
-    // The served import runs the real HLE: the loader's thread id, the same one the host reports.
+    let call = |name: &str| unsafe { call_win64(image.export(name).unwrap(), &[]) };
+    // The served import reaches the host: the platform's thread id, the same one the host reports.
     let tid = call("probe_served") as u32;
     assert_eq!(tid, hayt_platform::thread::current_id());
     // The unserved ones returned 0 (the constants added after are all that is left), and the second call
-    // does not log again or fail.
+    // does not fail.
     for _ in 0..2 {
         assert_eq!(call("probe_unserved"), 7 | 11 << 32);
     }

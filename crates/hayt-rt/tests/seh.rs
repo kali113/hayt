@@ -8,9 +8,8 @@
 
 mod common;
 
-use hayt_hle::{HleResolver, HostPolicy, arm64};
-use hayt_loader::UnimplementedPolicy;
-use hayt_loader::native::NativeImage;
+use common::host::{self, Host, Unserved};
+use hayt_native_loader::{NativeImage, call_win64};
 
 #[test]
 fn faults_and_raised_exceptions_are_handled_by_the_images_try_blocks() {
@@ -19,18 +18,13 @@ fn faults_and_raised_exceptions_are_handled_by_the_images_try_blocks() {
     let image = NativeImage::map(&pe, None).expect("map");
     // SAFETY: the image stays mapped for the process.
     unsafe { hayt_rt::attach_image(image.base() as *mut u8, image.len()).unwrap() };
-    let report = arm64::bind_imports(
-        &image,
-        &HleResolver::new(HostPolicy::default()),
-        UnimplementedPolicy::Trap,
-    )
-    .expect("bind");
+    let report = host::bind_imports(&image, &Host::default(), Unserved::Refuse);
     assert!(report.missing.is_empty(), "every exception function is served: {:?}", report.missing);
-    arm64::install();
+    host::install();
 
     // SAFETY (for every call): exports of the lifted image with the arguments they take; a null or
     // small pointer is only ever stored to inside a `__try`.
-    let call = |name: &str, args: &[u64]| unsafe { arm64::call_win64(image.export(name).unwrap(), args) };
+    let call = |name: &str, args: &[u64]| unsafe { call_win64(image.export(name).unwrap(), args) };
     let mut ok = 0i32;
     let valid = &raw mut ok as u64;
 
