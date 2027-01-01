@@ -884,7 +884,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     // 2. Hardware Policy
     SettingSpec { key: "HAYT_METAL_MTL4_COMPILER", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BOUNDS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
-    SettingSpec { key: "HAYT_METAL_IR_YIELD", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NATIVE_ATOMICS", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_HAIR_ORDER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
@@ -945,8 +944,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RT_TOP_REFIT", category: SettingCategory::EngineBaseline, default_value: "12", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_TOP_NEW_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "16", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAY_QUERIES", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: true },
-    SettingSpec { key: "HAYT_RAY_STRICT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
-    SettingSpec { key: "HAYT_NAN_BITS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_F16_LEAN", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_F16_HOST", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FAST_MATH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -1206,6 +1203,14 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_WINE_RUNTIME", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_BVH_BRANCH", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_COMPUTE_PACK", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_APU_ASYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_AUDIO_DIAG", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DSP_ASYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_CHECK", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_HDR_PAPER_WHITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_COLORSPACE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_GOVERNOR_GB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_SPATIAL_QUEUE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIAGNOSTICS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS_PLUS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAY_SKIP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -2348,6 +2353,12 @@ pub fn parse_allow_unknown(raw: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The eight compute programs beside the ray passes that a user's shader folder may replace ([`resolve`]).
+const COMPUTE_HELPERS: [&str; 8] = [
+    "34fb51b8a0312e82", "2dc364df5d3278b8", "940c2635dc1312f4", "f0c91b4d2578f5bf",
+    "0908c3a85098c08c", "a25ed0e3d4d521ba", "eae3498e6553afa8", "b1317a69b11072be",
+];
+
 /// `HardwarePolicy` math selector for AMD Redstone frame generation:
 /// Apple 10+ (M5+) -> 1 (`m5`), Apple 9 (M3/M4) -> 2 (`simd`), Apple 7/8 (M1/M2) -> 3 (`simd32`).
 pub fn redstone_math_for_host(gpu_family: u32) -> u64 {
@@ -2451,7 +2462,6 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     if h.gpu_family <= 8 {
         set(&mut entries, "HAYT_METAL_BOUNDS", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_JOIN_READS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
-        set(&mut entries, "HAYT_METAL_IR_YIELD", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         // Apple's Metal Feature Set Tables (64-bit atomics, note 7): on macOS, Apple 8 has 64-bit min and max with no
         // result, on buffers and RG32Uint textures. HAYT_NATIVE_ATOMICS turns only those native; every other 64-bit
         // atomic keeps its lock. Apple 7 has none: locks, or raster order. Not measured on an M2 yet.
@@ -2895,7 +2905,6 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         for (k, v) in [
             ("HAYT_METAL4_CMD", "0"),
             ("HAYT_METAL_BOUNDS", "1"),
-            ("HAYT_METAL_IR_YIELD", "1"),
             ("HAYT_NATIVE_ATOMICS", "0"),
             ("HAYT_NATIVE_F16", "0"),
             ("HAYT_AGX_FAST_VALU", "0"),
@@ -3172,6 +3181,22 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             }
         }
         _ => {}
+    }
+
+    // With compute rays, the helpers that do not trace take the replacements of the folder the user gives
+    // (`HAYT_SHADERS_DIR`), where it has them; `HAYT_COMPUTE_PACK=0` leaves them out, a list of one's own wins.
+    if rays == "compute"
+        && entries.get("HAYT_COMPUTE_PACK").is_none_or(|e| matches!(e.value.trim(), "" | "1"))
+        && entries.get("HAYT_SHADER_REPLACE").is_none_or(|e| e.value.is_empty())
+        && let Some(folder) = entries.get("HAYT_SHADERS_DIR").map(|e| e.value.clone()).filter(|d| !d.is_empty())
+    {
+        let helpers: Vec<&str> = COMPUTE_HELPERS
+            .into_iter()
+            .filter(|hash| Path::new(&folder).join(format!("{hash}.compute.hlsl")).is_file())
+            .collect();
+        if !helpers.is_empty() {
+            set(&mut entries, "HAYT_SHADER_REPLACE", &helpers.join(","), ValueSource::HardwarePolicy("rays-compute"));
+        }
     }
 
     // Apple 7-8 (M1/M2) with Metal 4 and rays: Metal 4 cannot build ray structures on these GPUs
@@ -3877,11 +3902,10 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL4_CMD"), "0");
                             assert_eq!(resolved.get("HAYT_MTL4_FX"), "0");
                         }
-                        // Invariant 3: Apple 7/8 always keep converter bounds/yield & disable TLAS refit; native 64-bit
+                        // Invariant 3: Apple 7/8 always keep converter bounds & disable TLAS refit; native 64-bit
                         // min/max from Apple 8, raster order in its place on Apple 7
                         if gpu_family <= 8 {
                             assert_eq!(resolved.get("HAYT_METAL_BOUNDS"), "1");
-                            assert_eq!(resolved.get("HAYT_METAL_IR_YIELD"), "1");
                             let m2 = gpu_family == 8;
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), if m2 { "1" } else { "0" });
                             assert_eq!(resolved.get("HAYT_HAIR_ORDER"), if m2 { "0" } else { "1" });

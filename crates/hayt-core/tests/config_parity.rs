@@ -154,3 +154,93 @@ fn residency_partitioning_answers_to_the_name_the_bridge_uses() {
         }
     }
 }
+
+/// Every file of the program that could read a setting: sources and scripts, without the registry itself, the
+/// launcher's list of names it accepts, and tests of their own.
+fn sources() -> Vec<String> {
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("source folder") {
+            let path = entry.expect("entry").path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if path.is_dir() {
+                if !["target", "tests"].contains(&name) {
+                    walk(&path, out);
+                }
+            } else if ["rs", "h", "m", "mm", "c", "cpp", "swift", "sh", "py", "patch"]
+                .contains(&path.extension().and_then(|e| e.to_str()).unwrap_or_default())
+                && !["run_config.rs", "CommunityModel.swift", "config_parity.rs"].contains(&name)
+            {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let code = text.lines().filter(|l| {
+                    let l = l.trim_start();
+                    !(l.starts_with("//") || l.starts_with('#') || l.starts_with("* "))
+                });
+                out.push(code.collect::<Vec<_>>().join("\n"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for dir in ["crates", "apps", "bridge", "tools"] {
+        walk(&repo().join(dir), &mut out);
+    }
+    out
+}
+
+/// A setting nothing reads changes nothing: the user who sets it, and the rule that sets it for safety, are misled.
+#[test]
+fn every_registered_setting_has_a_reader() {
+    // No reader yet: the branch ab/mfx-exposure brings it (`mfx_exposure` in the bridge).
+    const COMING: &[&str] = &["HAYT_METALFX_EXPOSURE"];
+    // Read by the resolver itself.
+    const RESOLVER: &[&str] = &["HAYT_ALLOW_UNKNOWN", "HAYT_COMPUTE_PACK"];
+    let sources = sources();
+    let read = |key: &str| {
+        let forms = [format!("\"{key}\""), format!("${key}"), format!("${{{key}")];
+        sources.iter().any(|text| forms.iter().any(|f| text.contains(f.as_str())))
+    };
+    let unread: Vec<&str> = REGISTRY.iter().map(|s| s.key).filter(|k| !COMING.contains(k) && !RESOLVER.contains(k) && !read(k)).collect();
+    assert!(unread.is_empty(), "nothing reads {unread:?}");
+    let came: Vec<&&str> = COMING.iter().filter(|k| read(k)).collect();
+    assert!(came.is_empty(), "read now, take out of COMING: {came:?}");
+}
+
+/// The names written between quotes in the part of `file` from `from` to the next `]`.
+fn names_listed(file: &str, from: &str) -> BTreeSet<String> {
+    let text = std::fs::read_to_string(repo().join(file)).expect(file);
+    let list = &text[text.find(from).expect(from) + from.len()..];
+    let list = &list[..list.find("\n    ]").expect("end of the list")];
+    list.split('"').skip(1).step_by(2).map(str::to_owned).collect()
+}
+
+/// A shared configuration may name what the launcher accepts: the run has to know each name, or it calls it unknown.
+#[test]
+fn the_launchers_community_names_are_registered() {
+    let accepted = names_listed("apps/launcher/CommunityModel.swift", "fallbackKnownKeys: Set<String> = [");
+    assert!(accepted.len() > 50, "{accepted:?}");
+    // Switches of an earlier test, which the launcher takes from a shared configuration to remove them.
+    let retired = names_listed("apps/launcher/Launch.swift", "meshPullCompanions = [");
+    let known: BTreeSet<&str> = REGISTRY.iter().map(|s| s.key).collect();
+    let unknown: Vec<&String> = accepted.iter().filter(|k| !known.contains(k.as_str()) && !retired.contains(*k)).collect();
+    assert!(unknown.is_empty(), "not registered: {unknown:?}");
+}
+
+/// `tools/macos/rays-compute.sh`, before the resolver took its place: with rays as compute, the helpers that do not
+/// trace are replaced where the folder the user gives has them, unless `HAYT_COMPUTE_PACK=0`.
+#[test]
+fn compute_rays_take_the_helpers_of_the_given_shader_folder() {
+    let folder = tempfile::tempdir().expect("folder");
+    for hash in ["34fb51b8a0312e82", "b1317a69b11072be"] {
+        std::fs::write(folder.path().join(format!("{hash}.compute.hlsl")), "").expect("helper");
+    }
+    let dir = folder.path().to_str().expect("utf-8 path");
+    let replaced = |more: &[(&str, &str)]| {
+        let env = [("HAYT_RAYS", "compute"), ("HAYT_SHADERS_DIR", dir)].into_iter().chain(more.iter().copied());
+        let explicit_env = env.map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        resolve(&ResolveInput { explicit_env, ..Default::default() }).get("HAYT_SHADER_REPLACE").to_owned()
+    };
+    assert_eq!(replaced(&[]), "34fb51b8a0312e82,b1317a69b11072be");
+    assert_eq!(replaced(&[("HAYT_COMPUTE_PACK", "1")]), "34fb51b8a0312e82,b1317a69b11072be");
+    assert_eq!(replaced(&[("HAYT_COMPUTE_PACK", "0")]), "");
+    assert_eq!(replaced(&[("HAYT_SHADER_REPLACE", "0123456789abcdef")]), "0123456789abcdef");
+    assert_eq!(replaced(&[("HAYT_RAYS", "1")]), "");
+}
