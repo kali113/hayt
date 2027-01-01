@@ -4,7 +4,7 @@ on:
   workflow_call:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
 
 permissions:
   contents: read
@@ -98,3 +98,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run unified macOS host regression suite
         run: sh tools/tests/run-host.sh
+      - name: Translator tests
+        run: |
+          brew install llvm lld mingw-w64 >/dev/null
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          cargo test -p hayt-recomp --test jit
+          cargo test -p hayt-rt --test missed
