@@ -709,7 +709,13 @@ struct SetupGuide: View {
                     showSession: showSession
                 )
             } else if installed {
-                if crossArch {
+                if s.arm64LegacyLoader {
+                    row("Installed with FEX-darwin (auto-fetched macOS 12 SDK loader).", true)
+                    Text("Apple CrossArchitecture.framework cannot run under the auto-fetched macOS 12 SDK loader (it traps on x18 ABI switching). To use CrossArch, reinstall with an SDK 13+ signed loader (self-signed Apple Developer profile or CrossOver Preview). Mast Framework is faster and recommended.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if crossArch {
                     row("Installed with Apple CrossArchitecture.framework. Choose Apple CrossArch under Active runtime below.", true)
                 } else {
                     row("Installed with FEX-darwin. Choose FEX-darwin under Active runtime below.", true)
@@ -730,7 +736,7 @@ struct SetupGuide: View {
             } else if arm64Skipped {
                 Text("Setup postponed. Install Native ARM64 Wine to launch titles with Hayt.").foregroundStyle(.secondary)
             } else {
-                Text("Runs Hayt’s Wine host, GPU translation and Metal bridge natively on Apple Silicon. First setup takes about 20 minutes and 20 GB free.")
+                Text("Runs Hayt’s Wine host, GPU translation and Metal bridge natively on Apple Silicon. First setup takes about 20 minutes and up to 20 GB temporarily (build intermediates are cleaned up automatically after installation).")
                     .fixedSize(horizontal: false, vertical: true)
                 if let core {
                     let space = (core.freeGB ?? 20) >= 20 || installed

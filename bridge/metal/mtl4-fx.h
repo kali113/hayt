@@ -1223,15 +1223,17 @@ static BOOL present_mtl4_body_impl(
                 made_target = nil;
             } else {
                 rs_handled = YES;
-                BOOL rs_layered = layered && fg_scene_cover != nil;
+                RsHudMode rs_hud_mode = rs_hud_present_mode(src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil,
+                                                           layered && fg_scene_cover != nil);
+                BOOL rs_layered = rs_hud_mode == RS_HUD_LAYER;
                 BOOL rs_need_conv = (rs_net_fmt != src.pixelFormat);
                 MTLTextureUsage rs_col_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                 id<MTLTexture> rs_prev = fg_prev_color;
                 int rs_prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                     && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                     && fg_prev_fmt == (u64)src.pixelFormat;
-                int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
-                int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
+                BOOL rs_mode_changed = rs_hud_mode_changed(&rs_hud, rs_prev_hud_mode, rs_hud_mode);
+                int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_mode_changed;
                 if (!rs_prev_ok || !made_target) {
                     rs_stat_no_prev++;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
@@ -1244,7 +1246,7 @@ static BOOL present_mtl4_body_impl(
                         fg_need_reset = 1;
                         rs_need_history_reset = 1;
                         rs_work_prev_valid = 0;
-                        rs_prev_layered = (int)rs_layered;
+                        rs_prev_hud_mode = rs_hud_mode;
                         fg_timing_seed();
                     }
                     made_target = nil;
@@ -1274,7 +1276,7 @@ static BOOL present_mtl4_body_impl(
                         fg_need_reset = 1;
                         rs_need_history_reset = 1;
                         rs_work_prev_valid = 0;
-                        rs_prev_layered = (int)rs_layered;
+                        rs_prev_hud_mode = rs_hud_mode;
                         made_target = nil;
                     } else {
                     // The network needs a reset after repeating frames while the HUD learns.
@@ -1348,10 +1350,8 @@ static BOOL present_mtl4_body_impl(
                                 rs_work_prev_valid = 1;
                             }
                         }
-                        int rs_learnt_ready = 0;
-                        if (!rs_layered) {
-                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
-                        }
+                        BOOL rs_hud_ready = rs_hud_mode != RS_HUD_LEARNT
+                            || rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
                         int r_prev_turn = (rs_turn + 3) % 4;
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
@@ -1434,7 +1434,7 @@ static BOOL present_mtl4_body_impl(
                         if (r_old) [rs_retain addObject:r_old];
                         if (r_motion) [rs_retain addObject:r_motion];
                         if (rs_cover) [rs_retain addObject:rs_cover];
-                        if (!rs_layered && !rs_learnt_ready) {
+                        if (!rs_hud_ready) {
                             // Advance the real-frame history while HUD learning is still in progress.
                             rs_stat_hud_lrn++;
                             rs_need_history_reset = 1;
@@ -1460,13 +1460,11 @@ static BOOL present_mtl4_body_impl(
                             int *made_count_p = &disp_made_count;
                             BOOL rs_pq = (a->pq != 0);
                             MTLPixelFormat src_fmt = src.pixelFormat;
+                            id<MTLTexture> rs_real_hud = rs_layered ? src : rs_cur;
                             int (^encode_post)(id<MTLCommandBuffer>, id<MTLFence>, int) = ^int(id<MTLCommandBuffer> post_cb, id<MTLFence> post_fence, int from_neural) {
                                 if (!use_paced_row) {
-                                    if (rs_layered) {
-                                        rs_hud_encode_put_layer(&rs_hud, post_cb, post_fence, rs_net_out, src, rs_cur, rs_cover, rs_dst, rs_pq);
-                                    } else {
-                                        rs_hud_encode_put_learnt(&rs_hud, post_cb, post_fence, rs_net_out, rs_cur, rs_dst);
-                                    }
+                                    rs_hud_encode_output(&rs_hud, post_cb, post_fence, rs_hud_mode, rs_net_out,
+                                                         rs_real_hud, rs_cur, rs_cover, rs_dst, rs_pq);
                                     out_row_p[0] = rs_dst;
                                     *made_count_p = 1;
                                     return 1;
@@ -1503,10 +1501,9 @@ static BOOL present_mtl4_body_impl(
                                     if (!dst_tex) continue;
                                     if (rs_marks) {
                                         rs_marks_put(post_cb, post_fence, src_net, src, rs_cur, rs_cover, dst_tex, part_t);
-                                    } else if (rs_layered) {
-                                        rs_hud_encode_put_layer(&rs_hud, post_cb, post_fence, src_net, src, rs_cur, rs_cover, dst_tex, rs_pq);
                                     } else {
-                                        rs_hud_encode_put_learnt(&rs_hud, post_cb, post_fence, src_net, rs_cur, dst_tex);
+                                        rs_hud_encode_output(&rs_hud, post_cb, post_fence, rs_hud_mode, src_net,
+                                                             rs_real_hud, rs_cur, rs_cover, dst_tex, rs_pq);
                                     }
                                     out_row_p[out_n] = dst_tex;
                                     made_at_p[out_n] = made_at_p[ri];
@@ -1634,7 +1631,7 @@ static BOOL present_mtl4_body_impl(
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s, hud=%s%s, mult=%dx, pacing=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
-                                            rs_layered ? "layer" : "learnt",
+                                            rs_layered ? "layer" : rs_hud_mode == RS_HUD_PLANE ? "plane" : "learnt",
                                             a->pq ? ", HDR10" : ", SDR",
                                             rs_mult_eff, use_paced_row ? "even" : "legacy", ane_str);
                                 });
@@ -1643,7 +1640,7 @@ static BOOL present_mtl4_body_impl(
                                 made_target = nil;
                             }
                             fg_need_reset = 0;
-                            rs_prev_layered = (int)rs_layered;
+                            rs_prev_hud_mode = rs_hud_mode;
                             if (redstone_neural_asked() && redstone_neural()) {
                                 id<MTLTexture> old_prev = fg_prev_color;
                                 u64 op_w = fg_prev_w, op_h = fg_prev_h, op_f = fg_prev_fmt, op_u = fg_prev_usage;

@@ -12,3 +12,4 @@ lighting = "0"
 crowd_density = "0.3"
 traffic_density = "0.3"
 draw_scale = "0.5"
+frame_rate = 240

@@ -1713,8 +1713,118 @@ struct Launcher: View {
                      : "HAYT_DATA_DIR, HAYT_SAVES_FOLDER=0 or data_dir in hayt.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            heading("Storage & cleanup")
+            StorageCleanupPanel(s: s)
         }
     }
+
+struct StorageCleanupPanel: View {
+    @ObservedObject var s: Session
+    @State private var confirmCleanBuild = false
+    @State private var confirmRemoveWine = false
+
+    var body: some View {
+        Panel {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Build intermediates & optional runtimes").bold()
+                    if s.cleaningStorage {
+                        Text("Cleaning up files…").foregroundStyle(.secondary)
+                    } else if s.scanningStorage && s.storageCleanup == nil {
+                        Text("Scanning storage…").foregroundStyle(.secondary)
+                    } else if let report = s.storageCleanup {
+                        let wineBuildText = Settings.formatByteCount(report.wine_build_bytes)
+                        let cargoBuildText = Settings.formatByteCount(report.cargo_build_bytes)
+                        Text("Reclaimable build files: \(Settings.formatByteCount(report.build_bytes)) (Wine/FEX: \(wineBuildText) · Rust: \(cargoBuildText))")
+                            .foregroundStyle(.secondary)
+                        if s.mastReady && s.arm64Installed && report.wine_runtime_bytes > 0 {
+                            Text("Optional ARM64 Wine toolchain & runtime: \(Settings.formatByteCount(report.wine_runtime_bytes)) (safe to remove while using Mast)")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Scan to see reclaimable one-time build files.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Refresh") { s.refreshStorageCleanup() }
+                    .disabled(s.scanningStorage || s.cleaningStorage || s.running)
+            }
+
+            HStack(spacing: 10) {
+                Button("Clean up build files…") {
+                    confirmRemoveWine = false
+                    confirmCleanBuild = true
+                }
+                .disabled((s.storageCleanup?.build_bytes ?? 0) == 0 || s.running || s.cleaningStorage)
+
+                if s.mastReady && s.arm64Installed && (s.storageCleanup?.wine_runtime_bytes ?? 0) > 0 {
+                    Button("Remove optional ARM64 Wine…") {
+                        confirmCleanBuild = false
+                        confirmRemoveWine = true
+                    }
+                    .disabled(s.running || s.cleaningStorage)
+                }
+            }
+
+            if confirmCleanBuild, let report = s.storageCleanup {
+                InlineBanner(
+                    title: "Clean up \(Settings.formatByteCount(report.build_bytes)) of build files?",
+                    message: "Removes one-time Wine/FEX build directories, downloaded archives, and Rust compiler intermediates. Installed runtimes, Hayt binaries, saves, and shader caches are untouched.",
+                    icon: "trash",
+                    tint: spice
+                ) {
+                    Button("Clean up") {
+                        confirmCleanBuild = false
+                        s.cleanStorage(includeWineRuntime: false)
+                    }
+                    .buttonStyle(Primary())
+                    Button("Cancel") { confirmCleanBuild = false }
+                        .buttonStyle(SecondaryCapsule())
+                }
+            }
+
+            if confirmRemoveWine, let report = s.storageCleanup {
+                let total = report.build_bytes + report.wine_runtime_bytes
+                InlineBanner(
+                    title: "Remove optional ARM64 Wine (\(Settings.formatByteCount(total)))?",
+                    message: "Also removes target/wine-arm64, llvm-mingw, arm64ec-pc-windows-msvc, and the cached ARM64EC SDK/loader. Mast Framework stays active, and your saves and Wine prefixes stay untouched.",
+                    icon: "trash",
+                    tint: spice
+                ) {
+                    Button("Remove") {
+                        confirmRemoveWine = false
+                        s.cleanStorage(includeWineRuntime: true)
+                    }
+                    .buttonStyle(Primary())
+                    Button("Cancel") { confirmRemoveWine = false }
+                        .buttonStyle(SecondaryCapsule())
+                }
+            }
+
+            if let notice = s.storageNotice {
+                HStack {
+                    Text(notice).font(.callout)
+                    Spacer()
+                    Button("OK") { s.storageNotice = nil }.buttonStyle(.link)
+                }
+                .padding(10)
+                .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Text("Cleanup never touches your game files, Saves folder, shader caches, or Mast Framework.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .task {
+            if s.storageCleanup == nil {
+                s.refreshStorageCleanup()
+            }
+        }
+    }
+}
 
     func openFile(_ name: String) {
         NSWorkspace.shared.open(root.appendingPathComponent(name))

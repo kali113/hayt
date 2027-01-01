@@ -761,7 +761,7 @@ static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
 static u64 rs_work_sw, rs_work_sh, rs_work_sfmt, rs_work_susage;
 static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
 static int rs_work_prev_valid;
-static int rs_prev_layered = -1;
+static RsHudMode rs_prev_hud_mode = RS_HUD_UNKNOWN;
 static int rs_need_history_reset = 1;
 #include "fg-scene-state.h"
 static void rs_fg_scene_next(id<MTLTexture> src, BOOL pq)
@@ -1217,6 +1217,13 @@ static id<MTLTexture> mfx_ensure_private_tex(
 }
 
 #include "fg-pass-capture.h"
+
+static RsHudMode rs_hud_present_mode(id<MTLTexture> src, id<MTLTexture> overlay, BOOL has_coverage)
+{
+    if (has_coverage) return RS_HUD_LAYER;
+    if (src && overlay && !fg_pass_tex_aliases(src, overlay)) return RS_HUD_PLANE;
+    return RS_HUD_LEARNT;
+}
 
 #if HAYT_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))

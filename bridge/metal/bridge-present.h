@@ -901,15 +901,17 @@ static NTSTATUS present(void *p)
                     drawable_interp = nil;
                 } else {
                     rs_handled = YES;
-                    BOOL rs_layered = layered && fg_scene_cover != nil;
+                    RsHudMode rs_hud_mode = rs_hud_present_mode(src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil,
+                                                               layered && fg_scene_cover != nil);
+                    BOOL rs_layered = rs_hud_mode == RS_HUD_LAYER;
                     BOOL rs_need_conv = (rs_net_fmt != src.pixelFormat);
                     MTLTextureUsage rs_col_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                     id<MTLTexture> rs_prev = fg_prev_color;
                     int rs_prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                         && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                         && fg_prev_fmt == (u64)src.pixelFormat;
-                    int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
-                    int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
+                    BOOL rs_mode_changed = rs_hud_mode_changed(&rs_hud, rs_prev_hud_mode, rs_hud_mode);
+                    int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_mode_changed;
                     if (!rs_prev_ok || !drawable_interp) {
                         id<MTLTexture> seed = mfx_ensure_private_tex(
                             &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
@@ -921,7 +923,7 @@ static NTSTATUS present(void *p)
                             fg_need_reset = 1;
                             rs_need_history_reset = 1;
                             rs_work_prev_valid = 0;
-                            rs_prev_layered = (int)rs_layered;
+                            rs_prev_hud_mode = rs_hud_mode;
                             fg_timing_seed();
                         }
                         drawable_interp = nil;
@@ -950,7 +952,7 @@ static NTSTATUS present(void *p)
                             fg_need_reset = 1;
                             rs_need_history_reset = 1;
                             rs_work_prev_valid = 0;
-                            rs_prev_layered = (int)rs_layered;
+                            rs_prev_hud_mode = rs_hud_mode;
                             drawable_interp = nil;
                         } else {
                         // The network needs a reset after repeating frames while the HUD learns.
@@ -996,16 +998,14 @@ static NTSTATUS present(void *p)
                                     rs_work_prev_valid = 1;
                                 }
                             }
-                            int rs_learnt_ready = 0;
-                            if (!rs_layered) {
-                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
-                            }
+                            BOOL rs_hud_ready = rs_hud_mode != RS_HUD_LEARNT
+                                || rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                             id<MTLTexture> r_depth = rs_depth[rs_turn];
                             int r_prev_turn = (rs_turn + 3) % 4;
                             id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
                                 ? rs_depth[r_prev_turn] : nil;
                             int made = 0;
-                            if (!rs_layered && !rs_learnt_ready) {
+                            if (!rs_hud_ready) {
                                 // Advance the real-frame history while HUD learning is still in progress.
                                 rs_need_history_reset = 1;
                             } else {
@@ -1037,11 +1037,8 @@ static NTSTATUS present(void *p)
                                 } else {
                                     rs_need_history_reset = 0;
                                     if (made > 0) {
-                                        if (rs_layered) {
-                                            rs_hud_encode_put_layer(&rs_hud, cb_interp, fence, rs_net_out, src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
-                                        } else {
-                                            rs_hud_encode_put_learnt(&rs_hud, cb_interp, fence, rs_net_out, src, rs_dst);
-                                        }
+                                        rs_hud_encode_output(&rs_hud, cb_interp, fence, rs_hud_mode, rs_net_out,
+                                                             src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
                                     }
                                 }
                             }
@@ -1114,7 +1111,7 @@ static NTSTATUS present(void *p)
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (m3, %lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
-                                            rs_layered ? "layer" : "learnt",
+                                            rs_layered ? "layer" : rs_hud_mode == RS_HUD_PLANE ? "plane" : "learnt",
                                             a->pq ? ", HDR10" : ", SDR");
                                 });
                                 fg_paced_real = bail_hold ? 0 : 1;
@@ -1128,7 +1125,7 @@ static NTSTATUS present(void *p)
                                 rs_depth_used = rs_depth_no[rs_turn];
                                 rs_history_advanced = 1;
                                 fg_need_reset = 0;
-                                rs_prev_layered = (int)rs_layered;
+                                rs_prev_hud_mode = rs_hud_mode;
                                 id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
                                 u64 tmp_u;
                                 tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;

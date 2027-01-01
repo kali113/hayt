@@ -25,6 +25,7 @@
 
 #include "barrier-chains.h"
 #include "slot-room.h"
+#include "mtl4-pass-metadata.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -397,6 +398,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        const int do_tile_survey = tile_survey();
+        const int do_tile_kinds = tile_kinds_on();
+        const int count_tiles = do_tile_survey || do_tile_kinds;
         // HAYT_MTL4_RT_M3: the open Metal 3 command buffer and structure encoder of a run of ray-structure commands.
         // Adapted from earlier GPL-3.0-or-later work (see NOTICE).
         const int rt_m3 = mtl4_rt_m3_on();
@@ -2466,19 +2470,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_CE4();
-                BOOL will_split = (pass_has & PASS_UNKNOWN) ? mtl4_pass_has_inpass_split(w, at + len, a->words) != 0
-                                                            : (pass_has & PASS_SPLITS) != 0;
-                // Find Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
-                u64 pass1_after_end = a->words;
-                u64 scan_ind = indirect_seen;
-                for (u64 pi = at + len; pi < a->words;) {
-                    u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
-                    if (!pl || pl > a->words - pi) break;
-                    if (pk == K_END_PASS) { pass1_after_end = pi + pl; break; }
-                    if (pk == K_PASS) { pass1_after_end = pi; break; }
-                    if (pk == K_INDIRECT && pl == 17) scan_ind++;
-                    pi += pl;
-                }
+                const struct m4_pass_metadata facts = m4_collect_pass_metadata(
+                    w, at + len, a->words, indirect_seen, count_tiles);
+                // The submission's table already says whether a barrier splits the pass; past its end, ask the stream.
+                BOOL will_split = (pass_has & PASS_UNKNOWN)
+                    ? (facts.barrier && mtl4_pass_has_inpass_split(w, at + len, a->words))
+                    : (pass_has & PASS_SPLITS) != 0;
+                // Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
+                u64 pass1_after_end = facts.after;
+                u64 scan_ind = facts.next_indirect;
                 u64 chain_extra = 0, last_after_end = pass1_after_end;
                 const u64 *last_pass_o = o;
                 if (pass_merge && !gt_split && !will_split && pass1_after_end < a->words) {
@@ -2514,13 +2514,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (fg_pass_will_overwrite(o2, &ow2) && ow2) break;
                         }
                         // Reject merging o2 if it contains any rect expansion or unclamped/compute indirect.
-                        int body_ok = 1;
+                        int body_ok = 1, o2_barrier = 0;
                         u64 o2_after = a->words, o2_ind = scan_ind;
                         for (u64 pi = tmp_pos + nl; pi < a->words;) {
                             u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
                             if (!pl || pl > a->words - pi) { body_ok = 0; break; }
                             if (pk == K_END_PASS) { o2_after = pi + pl; break; }
                             if (pk == K_PASS) { o2_after = pi; break; }
+                            if (pk == K_BARRIER) o2_barrier = 1;
                             if (pk == K_EXPAND_RECTS_INDIRECT) { body_ok = 0; break; }
                             if (pk == K_INDIRECT && pl == 17) {
                                 if (w[pi + 1] == 2 || !clamped_at || !clamped_at[o2_ind]) { body_ok = 0; break; }
@@ -2529,7 +2530,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             pi += pl;
                         }
                         if (!body_ok) break;
-                        if (mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
+                        if (o2_barrier && mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
                         chain_extra++;
                         last_pass_o = o2;
                         last_after_end = o2_after;
@@ -2550,9 +2551,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 lamp_layers, o[48], o[49]);
                     }
                 }
-                const uint32_t survey = tile_survey() ? tile_kind(o, w, at + len, a->words) : 0;
-                tile_set(rpd4, survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words));
-                if (occ_pass_has_queries(w, at + len, a->words)) {
+                const uint32_t survey = do_tile_survey ? tile_kind_from_draws(o, facts.table_draws, 1) : 0;
+                const uint32_t side = survey ? (survey & 3)
+                    : (do_tile_kinds ? m4_cached_tile_side(o, facts.table_draws) : 0);
+                tile_set(rpd4, side);
+                if (facts.queries) {
                     occ_attach_scratch(&occ, rpd4, &cb_retain);
                 }
                 merged_passes_remaining = chain_extra;

@@ -5,6 +5,7 @@
 #   Case A: HUD-free scenes + cover layer (SDR RGBA8Unorm & HDR10 RGB10A2Unorm) -> 0 byte diff on opaque HUD pixels.
 #   Case B: Baked HUD learnt over 10 frames via wmHudSeen/wmHudIs -> 0 byte diff on opaque HUD pixels in learnt tiles.
 #   Case C: Learning phase (before 8 frames) -> shows real picture unchanged (0 byte diff whole frame).
+#   Case E: Separate HUD plane -> scene-only output in SDR and HDR10, with a fresh mask on return to learning.
 #   Timing: ms per made picture for m5, simd, and simd32, with and without the HUD step.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -161,7 +162,7 @@ int main(int argc, char **argv) {
             RSInput in1 = { t_sc1, t_sc0, depth, nil, motion, t_made, nil, nil, nil };
             f.reset = false; f.frame = 2;
             if (rs_encode(net_sdr, cb1, &in1, &f, why, sizeof why) != 1) { fprintf(stderr, "make A SDR: %s\n", why); return 1; }
-            rs_hud_encode_put_layer(&hud, cb1, hud.fence, t_made, t_hud1, t_sc1, t_cov, t_final, 0);
+            rs_hud_encode_output(&hud, cb1, hud.fence, RS_HUD_LAYER, t_made, t_hud1, t_sc1, t_cov, t_final, 0);
             [cb1 commit]; [cb1 waitUntilCompleted];
             [t_final getBytes:out_cpu.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
             size_t checked = 0, diff = 0;
@@ -170,6 +171,16 @@ int main(int argc, char **argv) {
             }
             if (!checked || diff) { fprintf(stderr, "FAIL case A SDR: checked=%zu diff=%zu\n", checked, diff); return 1; }
             printf("PASS case A SDR (layer): %zu opaque HUD px checked, 0 byte diff\n", checked);
+
+            id<MTLCommandBuffer> plane_cb = [q commandBuffer];
+            rs_hud_encode_output(&hud, plane_cb, hud.fence, RS_HUD_PLANE, t_sc1, nil, nil, nil, t_final, 0);
+            [plane_cb commit]; [plane_cb waitUntilCompleted];
+            [t_final getBytes:out_cpu.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            if (plane_cb.status != MTLCommandBufferStatusCompleted || out_cpu != scene1 || hud.tiles) {
+                fprintf(stderr, "FAIL case E SDR: separate plane must preserve the scene without a HUD mask\n");
+                return 1;
+            }
+            printf("PASS case E SDR (separate plane, 0 byte diff)\n");
         }
 
         // ---- Case A (HDR10 RGB10A2Unorm -> RGBA16Float Redstone -> RGB10A2Unorm) ----
@@ -243,6 +254,16 @@ int main(int argc, char **argv) {
             }
             if (bad_d) { fprintf(stderr, "FAIL case D HDR10 (over=0 final-pass delta): %zu px diverged\n", bad_d); return 1; }
             printf("PASS case D HDR10 (layer over=0 preserves final-pass delta, 0 px > 1 LSB)\n");
+
+            id<MTLCommandBuffer> plane_cb = [q commandBuffer];
+            rs_hud_encode_output(&hud, plane_cb, hud.fence, RS_HUD_PLANE, twm, nil, nil, nil, th_fin, 1);
+            [plane_cb commit]; [plane_cb waitUntilCompleted];
+            [th_fin getBytes:hout.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            if (plane_cb.status != MTLCommandBufferStatusCompleted || hout != hsc1 || hud.tiles) {
+                fprintf(stderr, "FAIL case E HDR10: separate plane must convert the scene without a HUD mask\n");
+                return 1;
+            }
+            printf("PASS case E HDR10 (separate plane, 0 byte diff)\n");
         }
         rs_close(net_f16);
 
@@ -282,7 +303,7 @@ int main(int argc, char **argv) {
                     f.frame = uint64_t(10 + fr);
                     int got = rs_encode(net_sdr, cb, &in, &f, why, sizeof why);
                     if (got < 0) { fprintf(stderr, "case B rs_encode: %s\n", why); return 1; }
-                    if (got == 1) rs_hud_encode_put_learnt(&hud, cb, hud.fence, t_made, tc, t_final);
+                    if (got == 1) rs_hud_encode_output(&hud, cb, hud.fence, RS_HUD_LEARNT, t_made, tc, nil, nil, t_final, 0);
                     [cb commit]; [cb waitUntilCompleted];
                     if (got == 1 && !case_b_done) {
                         [t_final getBytes:h_out.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
@@ -305,6 +326,13 @@ int main(int argc, char **argv) {
             }
             if (!case_c_checked) { fprintf(stderr, "FAIL case C not exercised\n"); return 1; }
             printf("PASS case C (learning fallback): 0 byte diff vs real frame\n");
+            if (!rs_hud_mode_changed(&hud, RS_HUD_LEARNT, RS_HUD_PLANE) || hud.frames != 0 || !hud.fresh
+                || rs_hud_mode_changed(&hud, RS_HUD_PLANE, RS_HUD_PLANE)
+                || !rs_hud_mode_changed(&hud, RS_HUD_PLANE, RS_HUD_LEARNT)) {
+                fprintf(stderr, "FAIL case E: HUD mode transitions must restart history and invalidate the old HUD mask\n");
+                return 1;
+            }
+            printf("PASS case E (separate plane mode transitions)\n");
             if (!case_b_done) { fprintf(stderr, "FAIL case B did not complete\n"); return 1; }
         }
         rs_close(net_sdr);
