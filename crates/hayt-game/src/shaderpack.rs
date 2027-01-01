@@ -402,6 +402,9 @@ pub fn program_id(code: &[u8]) -> Option<[u8; 24]> {
 
 #[cfg(test)]
 mod tests {
+    #[path = "shaderpack_fuzz.rs"]
+    mod fuzz;
+
     use super::*;
 
     fn le(out: &mut Vec<u8>, words: &[u32]) {
