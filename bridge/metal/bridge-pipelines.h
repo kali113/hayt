@@ -1700,7 +1700,9 @@ static id<MTLTexture> ensure_mfx_unit_exp(void)
     return mfx_unit_exp;
 }
 
-struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels; };
+// `pad`: the kernels' ClearUavArgs starts with a uint4, so Metal takes 48 bytes (API validation stops at 40).
+struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, pad[2]; };
+_Static_assert(sizeof(struct clear_uav_args) == 48, "ClearUavArgs in the kernels");
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
