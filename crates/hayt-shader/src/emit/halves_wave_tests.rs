@@ -134,18 +134,47 @@ pub(super) fn half_replaces_what_half_reads(turns: u32, between: u32) -> (Vec<u3
     (w, at)
 }
 
-/// [`half_replaces_what_half_reads`] behind a branch on VCC that no lane takes,
-/// on a value every lane loaded: the console wave takes it as one, which
-/// nothing says of the halves. Gives where the meeting goes too.
-fn behind_a_branch_on_vcc(turns: u32) -> (Vec<u32>, u32) {
+/// Where the mask of [`behind_a_branch_on_vcc`] comes from.
+#[derive(Clone, Copy)]
+enum Mask {
+    /// A word of group memory that lane 0 wrote, every lane loading it from
+    /// one address: the same in both halves.
+    Shared,
+    /// The thread id: the lower half's lanes pass the compare, the upper's not.
+    PerLane,
+    /// A word of group memory each lane loads from an address of its own.
+    OwnAddress,
+    /// A word of a buffer every lane loads.
+    Buffer,
+}
+
+/// [`half_replaces_what_half_reads`] behind a branch on VCC (no lane takes it
+/// where the mask is [`Mask::Shared`] or [`Mask::Buffer`]): the console wave
+/// takes it as one. Gives where the meeting goes too.
+fn behind_a_branch_on_vcc(turns: u32, mask: Mask) -> (Vec<u32>, u32) {
     let (mut w, at) = half_replaces_what_half_reads(turns, S_NOP);
     let begin = start().len();
     let mut head = vec![
-        v_mov(2, 13),                          // v_mov_b32 v2, s13
-        vop2(0x25, 2, k(16), 2),               // v_add_nc_u32 v2, 16, v2: a dword nothing writes
+        v_mov(2, k(0)),                        // v_mov_b32 v2, 0
+        v_mov(9, k(0)),                        // v_mov_b32 v9, 0
+        cmp(0xc2, k(0), 0),                    // v_cmp_eq_u32 vcc, 0, v0
+        sop1(0x24, 16, 106),                   // s_and_saveexec_b64 s[16:17], vcc
+        0xD834_0000, 2 | 9 << 8,               // ds_write_b32 v2, v9
+        sop1(0x04, 126, 16),                   // s_mov_b64 exec, s[16:17]
     ];
-    head.extend(buffer_dword(false, 9, 2));
-    head.push(cmp(0xc2, k(7), 9));             // v_cmp_eq_u32 vcc, 7, v9
+    match mask {
+        Mask::Shared => head.extend([0xD8D8_0000, 9 << 24 | 2]), // ds_read_b32 v9, v2
+        Mask::OwnAddress => head.extend([0xD8D8_0000, 9 << 24 | 1]), // ds_read_b32 v9, v1
+        Mask::Buffer => {
+            head.extend([v_mov(2, 13), vop2(0x25, 2, k(16), 2)]); // a dword nothing writes
+            head.extend(buffer_dword(false, 9, 2));
+        }
+        Mask::PerLane => {}
+    }
+    head.push(match mask {
+        Mask::PerLane => cmp(0xc4, k(32), 0), // v_cmp_gt_u32 vcc, 32, v0
+        _ => cmp(0xc2, k(7), 9),              // v_cmp_eq_u32 vcc, 7, v9
+    });
     head.push(0xBF87_0000 | (w.len() - begin - 1) as u32); // s_cbranch_vccnz to the end
     // (The meeting goes behind the `s_nop`, which `ir` drops.)
     let at = (at + 4 * head.len() + 4) as u32;
@@ -178,7 +207,8 @@ pub(super) fn native(words: &[u32]) -> NativeProgram {
         }],
         io: StageIo::Cs(ComputeIo {
             // Two user SGPRs, then the group's x.
-            rsrc2: 2 << 1 | 1 << 7,
+            // (And 512 bytes of group memory where a program writes it.)
+            rsrc2: 2 << 1 | 1 << 7 | u32::from(words.contains(&0xD834_0000)) << 15,
             threads: [64, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -247,8 +277,8 @@ fn writes_halves_wave_metallibs() {
         ("replace", half_replaces_what_half_reads(LATE, S_NOP).0, Mac::default()),
         ("replace-listed", half_replaces_what_half_reads(LATE, S_NOP).0, listed()),
         ("replace-barrier", half_replaces_what_half_reads(LATE, S_BARRIER).0, Mac::default()),
-        ("replace-branch", behind_a_branch_on_vcc(LATE).0, Mac::default()),
-        ("replace-branch-listed", behind_a_branch_on_vcc(LATE).0, Mac { meet_before: behind_a_branch_on_vcc(LATE).1, ..Default::default() }),
+        ("replace-branch", behind_a_branch_on_vcc(LATE, Mask::Shared).0, Mac::default()),
+        ("replace-branch-listed", behind_a_branch_on_vcc(LATE, Mask::Shared).0, Mac { meet_before: behind_a_branch_on_vcc(LATE, Mask::Shared).1, ..Default::default() }),
         // For timing: nothing held back, so that a meeting's own cost shows.
         ("time-wait-none", half_reads_half(1, S_NOP), Mac::default()),
         ("time-wait", half_reads_half(1, STORES_DONE), Mac::default()),
@@ -320,8 +350,17 @@ fn a_listed_program_meets_where_it_is_listed_to_or_says_not() {
     skipped.extend(buffer_dword(true, 6, 1));
     skipped.push(S_ENDPGM);
     assert_eq!(barriers(&skipped, inside), (0, Some(0)), "behind a skip");
-    let (behind, at) = behind_a_branch_on_vcc(LATE);
-    assert_eq!(barriers(&behind, at), (1, Some(1)), "behind a branch on VCC");
+    // Behind a branch on VCC: only where both halves are shown to hold the
+    // same mask. (The others are never run: a half alone at a barrier hangs.)
+    let placed = |mask| {
+        let (words, at) = behind_a_branch_on_vcc(LATE, mask);
+        let (all, places) = barriers(&words, at);
+        (all - barriers(&words, 0).0, places)
+    };
+    assert_eq!(placed(Mask::Shared), (1, Some(1)));
+    assert_eq!(placed(Mask::PerLane), (0, Some(0)));
+    assert_eq!(placed(Mask::OwnAddress), (0, Some(0)));
+    assert_eq!(placed(Mask::Buffer), (0, Some(0)));
     assert_eq!(super::far_trees_meeting("1c4b3c0547e3e6fa"), 0x51f8);
     assert_eq!(super::far_trees_meeting("0000000000000000"), 0);
 }

@@ -165,21 +165,31 @@ pub(crate) fn before_lone_writes(p: &Program, st: &Structured) -> Set<(usize, us
 
 /// The instructions at byte offset `at` that every lane of the group runs
 /// together, as (block, instruction): where a listed program's halves meet
-/// (`emit::Options::meet_before`). As [`in_step`], but a branch on VCC is
-/// taken together too: the console wave takes it as one, and a listed program's
-/// group is one such wave, whose halves hold the same mask (what the reading of
-/// each listed program says; `in_step` cannot see it where the mask comes from
-/// group memory). A place behind a skip on EXEC is still none.
+/// (`emit::Options::meet_before`). As [`in_step`], but a branch on VCC whose
+/// mask is shown to be the same in both halves ([`same_in_both_halves`]) is
+/// taken together too: `in_step` sees no such thing of a mask. A group barrier
+/// one half alone reaches would hang the GPU, so what is not shown is none.
+/// `syncs`: the barriers already placed.
 pub(crate) fn at_offset(
     p: &Program,
     st: &Structured,
     at: usize,
+    syncs: &Set<(usize, usize)>,
     lockstep: Option<&super::super::lockstep::Plan>,
 ) -> Set<(usize, usize)> {
-    let on_vcc: Vec<usize> = (0..p.blocks.len())
-        .filter(|&d| p.blocks[d].insts.last().is_some_and(|i| i.name().starts_with("s_cbranch_vcc")))
+    let place = |b: usize, i: usize| p.blocks[b].insts.get(i).is_some_and(|n| n.machine.offset == at);
+    let mut shown: Vec<usize> = (0..p.blocks.len())
+        .filter(|&d| same_in_both_halves(p, st, d, syncs, &place))
         .collect();
-    let step = in_step_past(p, st, lockstep, &on_vcc);
+    // (A branch only counts where both halves come to it.)
+    let step = loop {
+        let step = in_step_past(p, st, lockstep, &shown);
+        let before = shown.len();
+        shown.retain(|&d| step[d]);
+        if shown.len() == before {
+            break step;
+        }
+    };
     let here = |b: usize| p.blocks[b].insts.iter().position(|i| i.machine.offset == at);
     (0..p.blocks.len())
         .filter(|&b| step[b])
@@ -212,6 +222,124 @@ pub(crate) fn in_step_with(
     lockstep: Option<&super::super::lockstep::Plan>,
 ) -> Vec<bool> {
     in_step_past(p, st, lockstep, &[])
+}
+
+/// Whether block `d` ends in a branch on VCC that both halves of a console
+/// wave are shown to take alike. Shown only for this: the mask is a compare,
+/// in that block, that every lane reaching it runs, of constants, user SGPRs
+/// and words of group memory, each loaded there by every such lane from one
+/// constant address; between the last barrier of the group and such a load
+/// nothing writes group memory, and nothing does after it before the next
+/// barrier (or `place`, where one is about to go), so the half that comes
+/// later reads what the earlier one did.
+fn same_in_both_halves(
+    p: &Program,
+    st: &Structured,
+    d: usize,
+    syncs: &Set<(usize, usize)>,
+    place: &dyn Fn(usize, usize) -> bool,
+) -> bool {
+    let block = &p.blocks[d];
+    let Some(branch) = block.insts.last().filter(|i| i.name().starts_with("s_cbranch_vcc")) else {
+        return false;
+    };
+    // The instruction of the block that gave `reg` the value read, if every
+    // lane reaching the block runs it.
+    let made = |reg: Reg, value: Option<Value>| {
+        let value = value?;
+        let i = block.insts.iter().position(|i| i.writes.contains(&(reg, value)))?;
+        st.guards[d][i].is_none().then_some(i)
+    };
+    let user = |code: u8, dwords: u8, value: Option<Value>| {
+        dwords == 1 && value.is_some_and(|v| p.inputs.contains(&(Reg::S(code), v)))
+    };
+    let constant = |op: &Operand| matches!(op, Operand::Const(128..=208 | 240..=248) | Operand::Literal(_));
+    // A VGPR set to a constant or a user SGPR.
+    let set = |reg: u8, value: Option<Value>| {
+        made(Reg::V(reg), value).is_some_and(|i| {
+            let inst = &block.insts[i];
+            inst.name() == "v_mov_b32"
+                && matches!(&inst.fields, Fields::Valu(v) if match v.src[..] {
+                    [ref op @ Operand::Scalar { code, dwords }] => constant(op) || user(code, dwords, inst.read(Reg::S(code))),
+                    [ref op] => constant(op),
+                    _ => false,
+                })
+        })
+    };
+    let writes_lds = |i: &Inst| match i.fields {
+        Fields::Ds { .. } => {
+            let name = i.name();
+            !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+        }
+        Fields::Buffer { lds, .. } | Fields::Flat { lds, .. } => lds,
+        _ => false,
+    };
+    let barrier = |b: usize, i: usize| {
+        syncs.contains(&(b, i)) || p.blocks[b].insts.get(i).is_some_and(|n| n.name() == "s_barrier")
+    };
+    // Nothing writes group memory around the load at `at` of this block.
+    let quiet = |at: usize| {
+        let mut i = at;
+        loop {
+            if syncs.contains(&(d, i)) {
+                break;
+            }
+            let Some(before) = i.checked_sub(1) else {
+                return false;
+            };
+            i = before;
+            if block.insts[i].name() == "s_barrier" {
+                break;
+            }
+            if writes_lds(&block.insts[i]) {
+                return false;
+            }
+        }
+        let mut seen = vec![false; p.blocks.len()];
+        let mut next = vec![(d, at + 1)];
+        'paths: while let Some((b, from)) = next.pop() {
+            for i in from..=p.blocks[b].insts.len() {
+                if barrier(b, i) || place(b, i) {
+                    continue 'paths;
+                }
+                if p.blocks[b].insts.get(i).is_some_and(writes_lds) {
+                    return false;
+                }
+            }
+            for t in p.blocks[b].exit.successors() {
+                if !std::mem::replace(&mut seen[t], true) {
+                    next.push((t, 0));
+                }
+            }
+        }
+        true
+    };
+    // A word of group memory from a constant address.
+    let loaded = |reg: u8, value: Option<Value>| {
+        made(Reg::V(reg), value).is_some_and(|i| {
+            let inst = &block.insts[i];
+            inst.name() == "ds_read_b32"
+                && matches!(inst.fields, Fields::Ds { addr: Some(Operand::Vector { reg, .. }), gds: false, .. }
+                    if set(reg, inst.read(Reg::V(reg))))
+                && quiet(i)
+        })
+    };
+    let Some(compare) = made(Reg::S(VCC), branch.read(Reg::S(VCC))) else {
+        return false;
+    };
+    let compare = &block.insts[compare];
+    let Fields::Valu(v) = &compare.fields else {
+        return false;
+    };
+    compare.name().starts_with("v_cmp_")
+        && v.src.iter().all(|op| match *op {
+            Operand::Vector { reg, dwords: 1 } => {
+                let value = compare.read(Reg::V(reg));
+                set(reg, value) || loaded(reg, value)
+            }
+            Operand::Scalar { code, dwords } => constant(op) || user(code, dwords, compare.read(Reg::S(code))),
+            _ => constant(op),
+        })
 }
 
 /// [`in_step_with`], the branches closing the blocks `together` taken together
