@@ -979,7 +979,11 @@ static void init_cache(const char *given, BOOL archive_write)
     // Metal 3 sharded archives + read-only compatibility for legacy v0.1.7 batch files.
     NSMutableArray<id<MTLBinaryArchive>> *legacy = [NSMutableArray new];
     u64 refused = 0;
-    for (NSString *p in legacy_paths) {
+    // Under MTL_SHADER_VALIDATION no archive is used, and none may be opened: Metal crashes opening one written without it.
+    // The files stay as they are.
+    int open_archives = binary_archives_enabled();
+    if (!open_archives) fprintf(stderr, "hayt_metal: binary archives are off under MTL_SHADER_VALIDATION; none are read or written\n");
+    for (NSString *p in open_archives ? legacy_paths : @[]) {
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         bd.url = [NSURL fileURLWithPath:p];
         err = nil;
@@ -1004,7 +1008,7 @@ static void init_cache(const char *given, BOOL archive_write)
         NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
         int last_valid_idx = -1;
         u64 last_valid_size = 0;
-        for (int i = 0; i < found_n[kind]; i++) {
+        for (int i = 0; open_archives && i < found_n[kind]; i++) {
             int sidx = found_shards[kind][i].idx;
             NSString *p = archive_shard_path(kind, sidx);
             MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];

@@ -140,7 +140,9 @@ int main(int argc, char **argv)
         }
 
         if (strcmp(mode, "m3_preserve") == 0) {
+            // With archives on disk: under MTL_SHADER_VALIDATION none is opened (Metal crashes on one written without it).
             init_cache(cache_dir, YES);
+            if (getenv("MTL_SHADER_VALIDATION") && !mtl4_compiler_active) assert(atomic_load(&archive_shards_loaded) == 0);
             const char *asked = getenv("HAYT_METAL_MTL4_COMPILER");
             if (asked && !strcmp(asked, "0")) assert(mtl4_compiler_active == 0);
             // Apple families 9 and 10 move to Metal 4 where they can; families 7 and 8 keep the warm Metal 3 archive.
@@ -244,12 +246,22 @@ OBJC
 clang -fobjc-arc -DHAYT_HAVE_MTL4=1 -iquote bridge/metal \
     -framework Foundation -framework Metal "$tmp/check.m" -o "$tmp/check"
 
-HAYT_METAL_MTL4_COMPILER=0 "$tmp/check" m3 "$tmp" "$REPO"
-HAYT_METAL_MTL4_COMPILER=0 "$tmp/check" m3_append "$tmp" "$REPO"
+# Under MTL_SHADER_VALIDATION the layer saves an archive that it then cannot find its own pipeline in (a pipeline added
+# and read back misses with MTLPipelineOptionFailOnBinaryArchiveMiss), so the bridge keeps no binary archive there. The
+# runs that write and read archives go without that one variable; MTL_DEBUG_LAYER stays as given.
+# (A prefix, not a function: sh keeps the assignments made before a function call for the lines after it.)
+archives=
+if [ -n "${MTL_SHADER_VALIDATION+x}" ]; then
+    echo "archive-batch: NOT CHECKED under MTL_SHADER_VALIDATION: Metal 3 and Metal 4 archive writes and reads (the bridge turns archives off there); they run without it" >&2
+    archives="env -u MTL_SHADER_VALIDATION"
+fi
+
+HAYT_METAL_MTL4_COMPILER=0 $archives "$tmp/check" m3 "$tmp" "$REPO"
+HAYT_METAL_MTL4_COMPILER=0 $archives "$tmp/check" m3_append "$tmp" "$REPO"
 HAYT_PREBUILD=1 HAYT_PREWARM=auto "$tmp/check" m3_preserve "$tmp" "$REPO"
 HAYT_METAL_MTL4_COMPILER=0 HAYT_PREBUILD=1 HAYT_PREWARM=auto "$tmp/check" m3_preserve "$tmp" "$REPO"
-HAYT_PREBUILD=1 HAYT_PREWARM=pipelines "$tmp/check" m4_write "$tmp" "$REPO"
-HAYT_PREBUILD=1 "$tmp/check" m4_write "$tmp2" "$REPO"
-"$tmp/check" m4_read "$tmp2" "$REPO"
-"$tmp/check" m4_play_killed "$tmp3" "$REPO"
-"$tmp/check" m4_read "$tmp3" "$REPO"
+HAYT_PREBUILD=1 HAYT_PREWARM=pipelines $archives "$tmp/check" m4_write "$tmp" "$REPO"
+HAYT_PREBUILD=1 $archives "$tmp/check" m4_write "$tmp2" "$REPO"
+$archives "$tmp/check" m4_read "$tmp2" "$REPO"
+$archives "$tmp/check" m4_play_killed "$tmp3" "$REPO"
+$archives "$tmp/check" m4_read "$tmp3" "$REPO"
