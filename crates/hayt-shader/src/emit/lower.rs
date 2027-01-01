@@ -1906,7 +1906,7 @@ impl<'a> Lower<'a> {
                     self.s.prims.clear();
                     self.s.mesh = None;
                     self.s.m.geometry_math = true;
-                    let (vertex, stride) = mesh::pull_vertex_program(&outputs, self.x.mac.air_bounds_check);
+                    let (vertex, stride) = mesh::pull_vertex_program(&outputs, self.x.mac.pull_unread, self.x.mac.air_bounds_check);
                     let compute = self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, false, None);
                     super::with_pull_part(&compute, stride, &vertex)
                 } else {

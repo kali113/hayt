@@ -54,6 +54,10 @@ fn signature() -> Vec<SigElement> {
 }
 
 fn translated(mesh_pull: bool) -> lower::Lowered {
+    translated_for(mesh_pull, 0)
+}
+
+fn translated_for(mesh_pull: bool, pull_unread: u128) -> lower::Lowered {
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: true,
@@ -93,7 +97,7 @@ fn translated(mesh_pull: bool) -> lower::Lowered {
         narrow_waves: false,
         halves_local: Default::default(),
         // (With the fast float flags the game is translated with.)
-        mac: Mac { air_direct: true, air_bounds_check: true, dxil_fast_math: true, mesh_pull, ..EARLY },
+        mac: Mac { air_direct: true, air_bounds_check: true, dxil_fast_math: true, mesh_pull, pull_unread, ..EARLY },
         view_marks: false,
     })
     .unwrap()
@@ -212,6 +216,9 @@ struct Clipped {
     mesh: super::HostShader,
     pixel: super::HostShader,
     pulled: super::HostShader,
+    /// The compute form without what the pixel program does not read.
+    lean: super::HostShader,
+    unread: u128,
     linked_mesh: super::HostShader,
     linked_pixel: super::HostShader,
 }
@@ -297,8 +304,12 @@ fn clipped() -> Clipped {
     assert_eq!(live, [(1, 0b0011)], "two of the distances can clip");
     let mut reads = super::pixel_input_reads(&pixel.dxil).unwrap();
     lower::plan_merge(&mut reads, &outputs, false, true, true, false, true, None, &live);
+    let mesh = super::emit_pruned(&ms_in, options, None).unwrap();
+    let pull_unread = super::pull_unread(&mesh.dxil, Some(&pixel.dxil));
     Clipped {
-        mesh: super::emit_pruned(&ms_in, options, None).unwrap(),
+        mesh,
+        lean: super::emit_pruned(&ms_in, super::Options { mesh_pull: true, pull_unread, ..options }, None).unwrap(),
+        unread: pull_unread,
         pulled: super::emit_pruned(&ms_in, super::Options { mesh_pull: true, ..options }, None).unwrap(),
         linked_mesh: super::emit_pruned(&ms_in, options, Some(&reads)).unwrap(),
         linked_pixel: super::emit_pruned(&ps_in, options, Some(&reads)).unwrap(),
@@ -342,6 +353,62 @@ fn a_clipped_or_linked_pair_has_a_compute_form_of_the_titles_own_programs() {
     assert!(!other.binds_as(&c.linked_pixel));
 }
 
+/// The ring holds only what the pixel program reads, and the vertex program declares every output.
+#[test]
+fn what_no_pixel_program_reads_is_not_in_the_ring() {
+    use crate::dxbc::{Container, FourCC};
+    let mut c = clipped();
+    assert_eq!(c.unread, 0xF << (4 * 3), "the second parameter");
+    assert!(super::pull_only_writes_ring(&c.lean) && c.lean.binds_as(&c.pulled));
+    let (_, whole) = super::pull_split(&mut c.pulled).unwrap();
+    let (stride, lean) = super::pull_split(&mut c.lean).unwrap();
+    assert_eq!(stride, 48);
+    let declared = |dxil: &[u8]| Container::parse(dxil).unwrap().part(FourCC::OSG1).unwrap().data.to_vec();
+    assert_eq!(declared(&whole), declared(&lean));
+    let code = |dxil: &[u8]| super::air::extract_hair_part(dxil).expect("lowered to AIR").len();
+    assert!(code(&c.lean.dxil) < code(&c.pulled.dxil) && code(&lean) < code(&whole), "less is worked out and read");
+    // No pixel program: neither parameter. What is not understood: every channel.
+    assert_eq!(super::pull_unread(&c.mesh.dxil, None), 0xFF << (4 * 2));
+    assert_eq!(super::pull_unread(&c.mesh.dxil, Some(b"no container")), 0);
+    assert_eq!(super::pull_unread(b"no container", None), 0);
+    // The same name one row on is still the one that is read.
+    assert_eq!(super::pull_unread(&translated(false).dxil, Some(&c.pixel.dxil)), 0);
+    // A pixel program that reads what the mesh program does not name.
+    let other = crate::dxbc::build(&[(FourCC::ISG1, &super::container::signature(&[SigElement { usage: 1, ..element("COLOR", 0, 2, 2) }], true))]);
+    assert_eq!(super::pull_unread(&c.mesh.dxil, Some(&other)), 0);
+}
+
+/// An element keeps its components from the first to the last that is read; the rest is 0.
+#[test]
+fn a_vertex_in_the_ring_has_the_components_that_are_read() {
+    use super::mesh_run_tests::{World, run};
+    let outputs = [
+        element("SV_Position", 3, 4, 0),
+        SigElement { usage: 0xF, ..element("SV_ClipDistance", 6, 2, 1) },
+        element("TEXCOORD", 0, 2, 2),
+        SigElement { comp: 5, ..element("TEXCOORD", 0, 1, 3) },
+        SigElement { col: 1, cols: 3, ..element("TEXCOORD", 0, 2, 4) },
+    ];
+    // (Rows 0 and 1 are not arbitrary: kept whole whatever is said of them.)
+    let unread = 0xFF | 0b1001 << 8 | 0xF << 12 | 0b1010 << 16;
+    let (program, stride) = lower::pull_vertex(&outputs, unread);
+    assert_eq!(stride, 4 * (4 + 4 + 2 + 1));
+    let ring: Vec<u32> = (0..44).map(|k| 1000 + k).collect();
+    let mut w = World { vertex: 2, srvs: vec![(super::PULL_RING, ring)], ..World::default() };
+    run(&program, &mut w);
+    let at = |k: u32| 1000 + 2 * 11 + k;
+    let want = [
+        vec![at(0), at(1), at(2), at(3)],
+        vec![at(4), at(5), at(6), at(7)],
+        vec![0, at(8), at(9), 0],
+        vec![0, 0, 0, 0],
+        vec![0, at(10), 0],
+    ];
+    let want: Vec<(u32, u32, u32)> =
+        want.iter().zip(0..).flat_map(|(v, id)| v.iter().zip(0..).map(move |(x, c)| (id, c, *x)).collect::<Vec<_>>()).collect();
+    assert_eq!(w.outputs, want);
+}
+
 /// The ring holds what earlier draws left in it: a distance the mesh program never writes must
 /// not be taken from there, where it may be negative.
 #[test]
@@ -352,7 +419,7 @@ fn a_clip_distance_never_written_clips_nothing() {
         SigElement { usage: 0b0011, ..element("SV_ClipDistance", 6, 2, 1) },
         SigElement { usage: 0b0001, ..element("TEXCOORD", 0, 2, 2) },
     ];
-    let (program, stride) = lower::pull_vertex(&outputs);
+    let (program, stride) = lower::pull_vertex(&outputs, 0);
     assert_eq!(stride, 48);
     let ring: Vec<u32> = (0..36).map(|k| 0x8000_0000 | k).collect();
     let mut w = World { vertex: 2, srvs: vec![(super::PULL_RING, ring)], ..World::default() };
@@ -374,6 +441,8 @@ fn writes_mesh_pull_metallibs() {
     let mut c = clipped();
     let (stride, clip_vertex) = super::pull_split(&mut c.pulled).unwrap();
     assert_eq!(stride, 64);
+    let (stride, lean_vertex) = super::pull_split(&mut c.lean).unwrap();
+    assert_eq!(stride, 48);
     for (name, container) in [
         ("mesh", translated(false).dxil),
         ("mesh-pixel", pixel()),
@@ -382,7 +451,7 @@ fn writes_mesh_pull_metallibs() {
         ("pixel", pixel()),
         ("prep", super::mesh_pull_prep(true)),
         // The clipped pair: both stages as they are, and against the linked pair's mesh route.
-        ("clip-mesh", c.mesh.dxil),
+        ("clip-mesh", c.mesh.dxil.clone()),
         ("clip-mesh-pixel", c.pixel.dxil.clone()),
         ("linked-mesh", c.linked_mesh.dxil),
         ("linked-mesh-pixel", c.linked_pixel.dxil),
@@ -391,7 +460,13 @@ fn writes_mesh_pull_metallibs() {
         ("clip-pixel", c.pixel.dxil.clone()),
         ("linked-kernel", c.pulled.dxil),
         ("linked-vertex", clip_vertex),
-        ("linked-pixel", c.pixel.dxil),
+        ("linked-pixel", c.pixel.dxil.clone()),
+        // And without the parameter the pixel program does not read.
+        ("lean-mesh", c.mesh.dxil),
+        ("lean-mesh-pixel", c.pixel.dxil.clone()),
+        ("lean-kernel", c.lean.dxil),
+        ("lean-vertex", lean_vertex),
+        ("lean-pixel", c.pixel.dxil),
     ] {
         std::fs::write(dir.join(format!("{name}.metallib")), metallib(&container)).unwrap();
     }

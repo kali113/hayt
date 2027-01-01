@@ -3,7 +3,8 @@
 # mesh route on the GPU: the same pixels and the same depth bit for bit, one route's depth passing
 # the other's equal test, indirect and direct draws, several in one pass, and a ring too small.
 # For a plain mesh program, one with clip distances, and that one linked with its pixel program
-# (the mesh route draws the linked pair, the other route the two programs made each by itself).
+# (the mesh route draws the linked pair, the other route the two programs made each by itself),
+# and the clipped one without the output its pixel program does not read.
 # Skips on hosts without a Metal device that draws meshes (CI's paravirtual runners).
 set -eu
 cd "$(dirname "$0")/../.."
@@ -34,7 +35,8 @@ let size = 128
 // The kind tested now: its programs' names, and the bytes of a vertex in the ring.
 struct Kind { var name: String; var prefix: String; var stride: UInt32 }
 let kinds = [Kind(name: "plain", prefix: "", stride: 32), Kind(name: "clip distances", prefix: "clip-", stride: 64),
-             Kind(name: "linked pair", prefix: "linked-", stride: 64)]
+             Kind(name: "linked pair", prefix: "linked-", stride: 64),
+             Kind(name: "unread outputs left out", prefix: "lean-", stride: 48)]
 var stride: UInt32 = 0
 var kernel: MTLComputePipelineState! = nil
 var meshPipeline: MTLRenderPipelineState! = nil
@@ -263,10 +265,11 @@ for kind in kinds {
     let past = Data(bytes: small.2.contents() + dataAt + tiny, count: guardBytes)
     check(past.allSatisfy { $0 == 0xAB }, "nothing written past the ring")
 }
-// The three kinds draw the same triangles, the last two with a part cut off.
+// The kinds draw the same triangles, all but the first with a part cut off.
 testing = "clipping"
 check(pixels[1] < pixels[0], "the distances cut something away (\(pixels))")
 check(pixels[1] == pixels[2], "a pair without the distances that never clip draws the same (\(pixels))")
+check(pixels[1] == pixels[3], "and so does one without its unread outputs (\(pixels))")
 
 if failed != 0 { exit(1) }
 print("mesh-pull: ok (\(device.name), \(pixels) pixels)")

@@ -822,7 +822,7 @@ impl Lower<'_> {
                 return Err(why);
             }
             let thread = self.mesh_thread();
-            let pull = Pull::start(&mut self.s, thread, mesh.max_primitives.min(threads));
+            let pull = Pull::start(&mut self.s, thread, mesh.max_primitives.min(threads), self.x.mac.pull_unread);
             pull.indices(&mut self.s, self.cur, [pull.first; 3]);
             self.pull = Some(pull);
             return Ok(());
@@ -866,19 +866,40 @@ impl Lower<'_> {
     }
 }
 
-/// Where each output element of a vertex is in the scratch ring (bytes from the vertex's
-/// start; none for an element without a register), and the bytes of a vertex: the elements one
-/// after another, four bytes a component.
-pub(crate) fn pull_places(outputs: &[SigElement]) -> (Vec<Option<u32>>, u32) {
+/// Where an output element of a vertex is in the scratch ring: its components from `first` on,
+/// `cols` of them, at byte `at` from the vertex's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    at: u32,
+    first: u8,
+    cols: u8,
+}
+
+impl Place {
+    fn holds(&self, col: u8) -> bool {
+        (self.first..self.first + self.cols).contains(&col)
+    }
+}
+
+/// The place of each output element (none for an element without a register, or one that is not
+/// read at all), and the bytes of a vertex: the elements one after another, four bytes a component.
+/// Of an arbitrary element, the components from the first to the last that is read
+/// (`emit::Options::pull_unread`).
+pub(crate) fn pull_places(outputs: &[SigElement], unread: u128) -> (Vec<Option<Place>>, u32) {
     let mut bytes = 0;
     let places = outputs
         .iter()
         .map(|e| {
-            e.row.map(|_| {
-                let at = bytes;
-                bytes += 4 * u32::from(e.cols);
-                at
-            })
+            let row = e.row?;
+            let unread = if e.kind == 0 && row < 32 { (unread >> (4 * row)) as u8 & 15 } else { 0 };
+            let read = !(unread >> e.col) & ((1u8 << e.cols) - 1);
+            if read == 0 {
+                return None;
+            }
+            let first = read.trailing_zeros() as u8;
+            let place = Place { at: bytes, first, cols: 8 - read.leading_zeros() as u8 - first };
+            bytes += 4 * u32::from(place.cols);
+            Some(place)
         })
         .collect();
     (places, bytes.max(4))
@@ -918,11 +939,11 @@ pub(crate) struct Pull {
     thread: V,
     threads: u32,
     primitives: u32,
-    places: Vec<Option<u32>>,
+    places: Vec<Option<Place>>,
 }
 
 impl Pull {
-    pub(crate) fn start(s: &mut Shader, thread: V, primitives: u32) -> Pull {
+    pub(crate) fn start(s: &mut Shader, thread: V, primitives: u32, unread: u128) -> Pull {
         let e = s.entry;
         let record = s.root_srv_handle(PULL_RECORD);
         let ring = s.root_uav_handle(PULL_RING, false);
@@ -937,7 +958,7 @@ impl Pull {
         let size = s.m.i32(threads);
         let in_draw = s.m.bin(e, Bin::Mul, group, size);
         let slot = s.m.bin(e, Bin::Add, in_draw, thread);
-        let places = pull_places(&s.outputs);
+        let places = pull_places(&s.outputs, unread);
         let (stride, index_bytes) = (s.m.i32(places.1), s.m.i32(PULL_INDEX_BYTES));
         let v = s.m.bin(e, Bin::Mul, slot, stride);
         let vertex = s.m.bin(e, Bin::Add, vertices_at, v);
@@ -985,8 +1006,10 @@ impl Pull {
     }
 
     /// Channels of this thread's vertex (output element, channel, the bits; sorted), in
-    /// neighbouring runs.
+    /// neighbouring runs, but for those without a place: nothing reads them.
     pub(crate) fn vertex(&self, s: &mut Shader, block: usize, stores: &[(usize, u8, V)]) {
+        let stores: Vec<(usize, u8, V)> =
+            stores.iter().copied().filter(|&(id, col, _)| self.places[id].is_some_and(|p| p.holds(col))).collect();
         let mut i = 0;
         while i < stores.len() {
             let (id, col, _) = stores[i];
@@ -994,10 +1017,9 @@ impl Pull {
             while n < 4 && i + n < stores.len() && stores[i + n].0 == id && usize::from(stores[i + n].1) == usize::from(col) + n {
                 n += 1;
             }
-            // (An element without a register has no place: nothing reads it.)
             if let Some(place) = self.places[id] {
                 let values: Vec<V> = stores[i..i + n].iter().map(|s| s.2).collect();
-                let byte = s.m.i32(place + 4 * u32::from(col));
+                let byte = s.m.i32(place.at + 4 * u32::from(col - place.first));
                 let at = s.m.bin(block, Bin::Add, self.vertex, byte);
                 self.store(s, block, at, &values);
             }
@@ -1009,19 +1031,19 @@ impl Pull {
 /// The vertex program of a mesh program with these outputs: the same output signature, each
 /// element loaded from the scratch ring (root SRV `t`[`PULL_RING`]) at `SV_VertexID` times the
 /// bytes of a vertex plus the element's place. The indices count from the ring's start and the
-/// draw's base vertex is 0.
+/// draw's base vertex is 0. A component that is not in the ring is 0.
 ///
 /// A clip distance the mesh program never writes (`SigElement::usage`) is 0, which clips nothing:
 /// its place in the ring holds what an earlier draw left there, and a negative one would cut the
 /// triangle away.
-pub(crate) fn pull_vertex_program(outputs: &[SigElement], bounds_check: bool) -> (Vec<u8>, u32) {
-    let (s, stride) = pull_vertex(outputs);
+pub(crate) fn pull_vertex_program(outputs: &[SigElement], unread: u128, bounds_check: bool) -> (Vec<u8>, u32) {
+    let (s, stride) = pull_vertex(outputs, unread);
     (s.finish_with_air(0, true, bounds_check), stride)
 }
 
 /// [`pull_vertex_program`], not yet written.
-pub(crate) fn pull_vertex(outputs: &[SigElement]) -> (Shader, u32) {
-    let (places, stride) = pull_places(outputs);
+pub(crate) fn pull_vertex(outputs: &[SigElement], unread: u128) -> (Shader, u32) {
+    let (places, stride) = pull_places(outputs, unread);
     let mut s = Shader::new(false);
     s.inputs.push(SigElement {
         name: "SV_VertexID".into(),
@@ -1035,7 +1057,7 @@ pub(crate) fn pull_vertex(outputs: &[SigElement]) -> (Shader, u32) {
         usage: 1,
         half: false,
     });
-    let kept: Vec<(&SigElement, u32)> = outputs.iter().zip(&places).filter_map(|(e, p)| p.map(|p| (e, p))).collect();
+    let kept: Vec<(&SigElement, Option<Place>)> = outputs.iter().zip(places).filter(|(e, _)| e.row.is_some()).collect();
     s.outputs = kept.iter().map(|(e, _)| SigElement { usage: (1u8 << e.cols) - 1, ..(*e).clone() }).collect();
     let b = s.entry;
     let (void, i32t) = (s.t.void, s.t.i32);
@@ -1051,11 +1073,17 @@ pub(crate) fn pull_vertex(outputs: &[SigElement]) -> (Shader, u32) {
         } else {
             ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32")
         };
-        let byte = s.m.i32(place);
-        let at = s.m.bin(b, Bin::Add, base, byte);
-        let (mask, align) = (s.m.i8(((1u16 << e.cols) - 1) as u8), s.m.i32(4));
-        let loaded = s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align]);
-        let values: Vec<V> = (0..e.cols).map(|c| s.m.extract(b, loaded, u32::from(c))).collect();
+        let none = if e.comp == 9 { s.m.f32(0) } else { s.m.i32(0) };
+        let mut values = vec![none; usize::from(e.cols)];
+        if let Some(place) = place {
+            let byte = s.m.i32(place.at);
+            let at = s.m.bin(b, Bin::Add, base, byte);
+            let (mask, align) = (s.m.i8(((1u16 << place.cols) - 1) as u8), s.m.i32(4));
+            let loaded = s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align]);
+            for c in 0..place.cols {
+                values[usize::from(place.first + c)] = s.m.extract(b, loaded, u32::from(c));
+            }
+        }
         for (c, x) in values.into_iter().enumerate() {
             let x = if e.kind == 6 && e.usage >> c & 1 == 0 { s.m.f32(0) } else { x };
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(c as u8), x];

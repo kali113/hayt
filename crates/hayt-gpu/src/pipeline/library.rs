@@ -665,9 +665,9 @@ fn metal_prebuilt_tag_for(
         h.update(b"\0rect-vertex-1");
     }
     // Mesh programs' compute forms (`HAYT_METAL_MESH_PULL`) are pre-built with them: a list made
-    // without them does not hold (2: with clip distances and linked pairs). The ring's size changes no program.
+    // without them does not hold (2: with clip distances and linked pairs; 3: without the outputs no pixel program reads). The ring's size changes no program.
     if env_lookup("HAYT_METAL_MESH_PULL").is_some_and(|v| v.trim().parse::<u64>().is_ok_and(|mib| mib != 0)) {
-        h.update(b"\0mesh-pull-2");
+        h.update(b"\0mesh-pull-3");
     }
     if let Some(v) = env_lookup("HAYT_NOFENCE") {
         let t = v.trim();

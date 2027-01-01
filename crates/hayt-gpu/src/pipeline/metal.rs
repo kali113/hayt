@@ -182,11 +182,11 @@ impl Drop for PullPipeline {
 }
 
 impl PullPipeline {
-    /// The compute form of mesh program `ms`, drawn with pixel program `fragment` into
-    /// `targets`; `None` where the program stays on the mesh route (`translate`'s refusals) or
+    /// The compute form of mesh program `ms`, drawn with pixel program `fragment` (`pixel`, its
+    /// shader) into `targets`; `None` where the program stays on the mesh route (`translate`'s refusals) or
     /// Metal refuses either pipeline. For a pre-build (`prebuild`) both are made and archived as a
     /// run makes them, without the samplers' table, which only a draw needs.
-    fn new(m: &crate::metal::Metal, ms: &Arc<Shader>, fragment: Option<&[u8]>, targets: &RenderTargets, prebuild: bool) -> Option<Box<PullPipeline>> {
+    fn new(m: &crate::metal::Metal, ms: &Arc<Shader>, pixel: Option<&Shader>, fragment: Option<&[u8]>, targets: &RenderTargets, prebuild: bool) -> Option<Box<PullPipeline>> {
         use hayt_shader::emit::root::ParamKind;
         let mesh = &ms.translated()?.host;
         // (Writes the mesh program makes itself would run ahead of the pass's earlier draws.)
@@ -195,6 +195,12 @@ impl PullPipeline {
         }
         let mut options = ms.translation_options();
         options.mesh_pull = true;
+        // What the pixel program does not read is neither worked out nor kept.
+        options.pull_unread = match (fragment, pixel) {
+            (None, _) => hayt_shader::emit::pull_unread(&ms.dxil()?, None),
+            (Some(_), Some(pixel)) => hayt_shader::emit::pull_unread(&ms.dxil()?, Some(&pixel.dxil()?)),
+            (Some(_), None) => 0,
+        };
         let pulled = match ms.retranslate_with(options) {
             Ok(p) => p,
             Err(e) => {
@@ -1880,7 +1886,8 @@ impl MetalPipeline {
             } else {
                 (containers.len() > 1).then(|| containers[1].as_ref())
             };
-            let pull = PullPipeline::new(m, ms, fragment, &targets, prebuild);
+            let pixel = if linked { own.as_deref() } else { stages.get(1).map(|(s, _)| &**s) };
+            let pull = PullPipeline::new(m, ms, pixel, fragment, &targets, prebuild);
             drop(own_dxil);
             if linked {
                 Shader::release_dxil(ms);

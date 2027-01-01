@@ -381,6 +381,10 @@ fork are GPL-3.0-or-later. See LICENSE.
   `HostShader::binds_as` in crates/hayt-shader/src/emit/mod.rs) are adapted
   from ZverDVD's VICTORY_METAL_MESH_PULL_MORE (as of commit 0796eb36,
   same address), changed for Hayt: a distance never written clips nothing.
+- `pull_unread` in crates/hayt-shader/src/emit/mod.rs and `pull_places` in
+  lower/mesh.rs: outputs no pixel program reads left out of that form, adapted
+  from ZverDVD's VICTORY_METAL_PULL_LEAN=reads (as of commit fa7b3366, same
+  address, GPL-3.0-or-later), changed for Hayt's linked pairs and signatures.
 - bridge/metal/pull-overlap.h and crates/hayt-gpu/src/pull_ring.rs: kernels of
   pulled mesh passes beside the drawing before them, in parts of the ring taken
   by turns, after the description of ZverDVD's VICTORY_METAL_MESH_PULL_AHEAD

@@ -322,6 +322,8 @@ pub(crate) struct Mac {
     pub air_bounds_check: bool,
     /// A mesh program as compute (`emit::Options::mesh_pull`).
     pub mesh_pull: bool,
+    /// The channels of its vertex it does not write (`emit::Options::pull_unread`).
+    pub pull_unread: u128,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 8+).
     pub native_atomics: bool,

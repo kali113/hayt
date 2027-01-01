@@ -862,6 +862,10 @@ pub struct Options {
     /// (in a part of the container, [`pull_split`]). The translation differs, so the shader cache
     /// keys on it.
     pub mesh_pull: bool,
+    /// With `mesh_pull`: the channels of a vertex the pixel program does not read, four bits a row
+    /// of the signature ([`pull_unread`]). They are not written to the ring, and the vertex program
+    /// gives 0 there. In the shader cache's key.
+    pub pull_unread: u128,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1594,6 +1598,37 @@ pub fn pull_split(host: &mut HostShader) -> Option<(u32, Vec<u8>)> {
     Some((stride, data[4..].to_vec()))
 }
 
+/// [`Options::pull_unread`] of a mesh program drawn with pixel program `pixel` (or with none), from
+/// both programs' translations: 0, every channel is written, where it is not plain that each thing
+/// the pixel program reads is one the mesh program names. After ZverDVD's
+/// `VICTORY_METAL_PULL_LEAN=reads` (GPL-3.0-or-later; see NOTICE).
+pub fn pull_unread(mesh: &[u8], pixel: Option<&[u8]>) -> u128 {
+    let list = |dxil: &[u8], part| {
+        let c = Container::parse(dxil).ok()?;
+        signature(c.part(part)?.data).ok()
+    };
+    let unread = || {
+        let outputs = list(mesh, FourCC::OSG1)?;
+        let named = |e: &container::SigElement| (e.name.to_ascii_uppercase(), e.index);
+        let arbitrary = || outputs.iter().filter(|e| e.kind == 0).filter_map(|e| Some((e, e.row.filter(|r| *r < 32)?)));
+        let mut read = 0u128;
+        if let Some(pixel) = pixel {
+            let inputs = list(pixel, FourCC::ISG1)?;
+            for (key, channels) in pixel_input_reads(pixel).ok()? {
+                let (_, row) = arbitrary().find(|(e, _)| named(e) == key)?;
+                read |= u128::from(channels & 15) << (4 * row);
+                // (And by place, should the two name one row apart.)
+                for row in inputs.iter().filter(|e| e.kind == 0 && named(e) == key).filter_map(|e| e.row.filter(|r| *r < 32)) {
+                    read |= u128::from(channels & 15) << (4 * row);
+                }
+            }
+        }
+        let written = arbitrary().fold(0u128, |all, (e, row)| all | u128::from(((1u8 << e.cols) - 1) << e.col) << (4 * row));
+        Some(written & !read)
+    };
+    unread().unwrap_or(0)
+}
+
 /// `container` with part [`PULL_PART`]: the stride and the vertex program's container.
 pub(crate) fn with_pull_part(container: &[u8], stride: u32, vertex: &[u8]) -> Vec<u8> {
     let Ok(c) = crate::dxbc::Container::parse(container) else { return container.to_vec() };
@@ -2247,6 +2282,7 @@ fn emit_form_with_fused(
             air_direct: options.air_direct,
             air_bounds_check: stage_air_bounds_check(options, native.stage),
             mesh_pull: options.mesh_pull,
+            pull_unread: options.pull_unread,
             native_atomics,
             hair_order,
             dual_source: options.dual_source,
