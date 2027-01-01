@@ -125,8 +125,14 @@ for m in m3 m4; do
     c=0
     [ "$m" = m3 ] || c=1
     mkdir "$tmp/$m-make" "$tmp/$m-run"
+    # The bridge keeps and writes no archive under MTL_SHADER_VALIDATION (archive-batch.sh), so that part goes without it.
+    archives=
+    if [ -n "${MTL_SHADER_VALIDATION+x}" ]; then
+        echo "archive-open: NOT CHECKED under MTL_SHADER_VALIDATION: Metal 3 and Metal 4 shards; they run without it" >&2
+        archives="env -u MTL_SHADER_VALIDATION"
+    fi
     rc=0
-    one=$(HAYT_METAL_MTL4_COMPILER=$c HAYT_PREBUILD=1 "$tmp/check" "$m" "$tmp/$m-make" make) || rc=$?
+    one=$(HAYT_METAL_MTL4_COMPILER=$c HAYT_PREBUILD=1 $archives "$tmp/check" "$m" "$tmp/$m-make" make) || rc=$?
     [ "$rc" != 77 ] || { echo "archive-open: no Apple Silicon Metal device; skipping"; exit 0; }
     [ "$rc" = 0 ] && [ -s "$one" ] || { echo "archive-open: $m wrote no shard ($rc)"; exit 1; }
     # The same place under a second, empty cache, and every tenth shard cut short.
@@ -146,7 +152,7 @@ for m in m3 m4; do
         fi
         i=$((i + 1))
     done
-    HAYT_METAL_MTL4_COMPILER=$c "$tmp/check" "$m" "$tmp/$m-run" "$good" 2> "$tmp/$m.log" || { cat "$tmp/$m.log"; exit 1; }
+    HAYT_METAL_MTL4_COMPILER=$c $archives "$tmp/check" "$m" "$tmp/$m-run" "$good" 2> "$tmp/$m.log" || { cat "$tmp/$m.log"; exit 1; }
     left=$(ls "$dir" | grep -c '\.metallib$')
     [ "$left" = "$good" ] || { echo "archive-open: $m left $left shards, wanted $good"; exit 1; }
 done
