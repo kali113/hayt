@@ -44,6 +44,7 @@ const CASES: &[Case] = &[
     c("win32_core", "win32_core_test.c", &["win32_core_test", "msvcrt"]),
     c("win32_sync_ext", "win32_sync_ext_test.c", &["win32_sync_ext_test", "msvcrt"]),
     c("ws2_32", "ws2_32_test.c", &["ws2_32_test", "msvcrt"]),
+    c("waits", "waits_test.c", &["msvcrt"]),
     c("mf_video", "mf_video_test.c", &["mfplat", "mfreadwrite"]),
     c("d3d12_triangle", "d3d12_triangle.c", &["d3d12_xs", "user32"]),
     c("tiny_dll", "tiny_dll_caller.c", &["tiny_dll"]),

@@ -100,15 +100,10 @@ extern "C" fn dep_beginthreadex(
     _stack: u32,
     start: u64,
     arg: u64,
-    _flags: u32,
+    flags: u32,
     out_tid: *mut u32,
 ) -> *mut c_void {
-    if start == 0 { return core::ptr::null_mut(); }
-    let jh = std::thread::spawn(move || {
-        let _ = hayt_rt::call_guest(start, &[arg], 0);
-    });
-    if !out_tid.is_null() { unsafe { out_tid.write(1) }; }
-    Box::into_raw(Box::new(jh)).cast()
+    crate::win32_core::create_thread(start, arg, flags, out_tid)
 }
 extern "C" fn dep_endthreadex(_code: u32) {}
 

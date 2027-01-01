@@ -58,6 +58,9 @@ extern "C" fn mt_suspend_thread(h: *mut c_void) -> u32 {
 }
 
 extern "C" fn mt_resume_thread(h: *mut c_void) -> u32 {
+    if let Some(before) = crate::win32_core::resume_created(h) {
+        return before;
+    }
     let port = thread_ports().lock().unwrap_or_else(|e| e.into_inner()).get(&(h as u64)).copied();
     let Some(p) = port else { return u32::MAX };
     if unsafe { thread_resume(p) } == 0 { 0 } else { u32::MAX }
