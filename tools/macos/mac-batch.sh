@@ -4,6 +4,7 @@
 # of the branches that have not run on a real chip. Tests that measure speed, and any that failed, run one at a time after.
 # Each part has its own log in ~/hayt-mac-batch/logs, and all of it goes to one file to send back.
 #   sh tools/macos/mac-batch.sh ["/path/to/game.exe"]
+# For the missed-code test: brew install llvm lld mingw-w64 (without them it says NOT RUN).
 #   sh tools/macos/mac-batch.sh quick      only what the last run left to check again, without the game
 set -u
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -149,6 +150,13 @@ pr/first-lane:all
 pr/first-lane:crates
 pr/read-retry:all
 pr/read-retry:crates"
+# What ab/everything-risky does not hold: the M1/M2 made frames a person still has to judge, and the translator for the
+# native route. Everything else pushed on the night of Dec 31 is inside ab/everything-risky, tested whole above.
+lane1="$lane1
+ab/nv-frames:all
+ab/nv-frames:crates"
+lane2="$lane2
+ab/xn-native:translator"
 if [ -n "$quick" ]; then
     # The Rust tests that shared a temporary folder, and the texture check its old setup kept from running.
     branches=
@@ -224,6 +232,21 @@ lane() {
         borrow "$branch" "$n"
         id=$(echo "${branch#ab/}" | tr / -)
         case $list in
+        translator)
+            # Made-up code only: each piece of x86-64 against its translation, and title code the lifter missed.
+            part "$id" "translator tests of $branch" sh -c '
+                cd "$1" || exit 1
+                PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+                rc=0
+                cargo test -q --no-fail-fast -p hayt-recomp -p hayt-native || rc=1
+                if [ -x /opt/homebrew/opt/llvm/bin/llvm-dlltool ] && [ -x /opt/homebrew/opt/lld/bin/ld.lld ] &&
+                    [ -d /opt/homebrew/opt/mingw-w64 ]; then
+                    cargo test -q -p hayt-rt --test missed || rc=1
+                else
+                    echo "error: NOT RUN, the missed-code test needs: brew install llvm lld mingw-w64"
+                    rc=1
+                fi
+                exit $rc' sh "$tree" < /dev/null ;;
         bare:*)
             # The check alone: it needs nothing from the branch's setup.
             part "$id" "own check of $branch" sh "$tree/${list#bare:}" < /dev/null ;;
