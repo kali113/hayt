@@ -708,6 +708,12 @@ Changed for Hayt on 1 January 2027:
   presenting thread waits 100 ms at most for the main thread's look at the
   window's size (pull request 911, by anilmetin0). Changed for Hayt.
 
+HybridMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+------------------------------------------------------------------------------------
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+- The cheaper search for the marks that go with the world in
+  bridge/metal/redstone-marks.h (commit ec915d9), changed for Hayt.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,
