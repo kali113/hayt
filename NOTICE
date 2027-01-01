@@ -684,6 +684,10 @@ Fixes found in other ports, 1 January 2027 (GPL-3.0-or-later)
   no whole primitive are not run, adapted from srt54558's macbox-gdk
   (https://github.com/srt54558/macbox-gdk, commit ca0d773, by lukaskraic,
   GPL-3.0-or-later), changed for Hayt.
+- the rectangle-list expansion (bridge/metal, crates/hayt-gpu/src/list/metal.rs
+  and metal/stream.rs) and tools/tests/rect-indirect.sh: every record of an
+  indirect rectangle list is expanded, adapted from srt54558's macbox-gdk
+  (commit 05f29e0, by lukaskraic, GPL-3.0-or-later), changed for Hayt.
 
 WinMac credit, fixes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
 ---------------------------------------------------------------------------------

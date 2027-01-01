@@ -146,6 +146,7 @@ for test_script in \
     tools/tests/indirect-compact.sh \
     tools/tests/indirect-budget.sh \
     tools/tests/empty-draws.sh \
+    tools/tests/rect-indirect.sh \
     tools/tests/window-look.sh \
     tools/tests/drain-gpu-shared.sh \
     tools/tests/command-errors.sh \
