@@ -453,10 +453,10 @@ impl Play {
         }
 
         if flying {
-            out.right_trigger =
-                value("flight_throttle_up").max(f32::from(u8::from(down.contains(&MOUSE_LEFT))));
-            out.left_trigger =
-                value("flight_throttle_down").max(f32::from(u8::from(down.contains(&MOUSE_RIGHT))));
+            // With the keyboard flying, a click (of a trackpad above all) leaves the throttle alone.
+            let click = |button: u8| f32::from(u8::from(mouse_flies && down.contains(&button)));
+            out.right_trigger = value("flight_throttle_up").max(click(MOUSE_LEFT));
+            out.left_trigger = value("flight_throttle_down").max(click(MOUSE_RIGHT));
             out.left_x = free_axis("flight_roll_right", "flight_roll_left");
             // Forward (stick up) is nose down.
             out.left_y = free_axis("flight_pitch_down", "flight_pitch_up");
@@ -873,6 +873,21 @@ mod tests {
         let mut play = Play { bindings: Bindings::parse("flight_mouse = 0"), ..Default::default() };
         let (pad, _) = play.apply(PadState::default(), &[b'K'], PILOT, (0.0, 90.0), 0);
         assert_eq!(pad.left_y, -1.0);
+    }
+
+    #[test]
+    fn a_click_moves_the_throttle_only_while_the_mouse_flies() {
+        let triggers = |file: &str, keys: &[u8]| {
+            let mut play = Play { bindings: Bindings::parse(file), ..Default::default() };
+            let (pad, _) = play.apply(PadState::default(), keys, PILOT, (0.0, 0.0), 0);
+            (pad.right_trigger, pad.left_trigger)
+        };
+        let clicks = [MOUSE_LEFT, MOUSE_RIGHT];
+        assert_eq!(triggers("", &clicks), (1.0, 1.0));
+        assert_eq!(triggers("flight_mouse = 0", &clicks), (0.0, 0.0));
+        // The keys still do.
+        assert_eq!(triggers("flight_mouse = 0", b"W"), (1.0, 0.0));
+        assert_eq!(triggers("flight_mouse = 0", b"S"), (0.0, 1.0));
     }
 
     #[test]

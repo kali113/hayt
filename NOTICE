@@ -648,6 +648,8 @@ https://github.com/sahib453/WinMac
 Changed for Hayt on 1 January 2027:
 - crates/hayt-gpu/src/mip_rule.rs: BC3 textures of up to 1024 texels keep every
   mip level.
+- crates/hayt-input/src/gameinput_play.rs: with `flight_mouse` at 0 a click does
+  not move the throttle.
 
 No game files
 -------------
