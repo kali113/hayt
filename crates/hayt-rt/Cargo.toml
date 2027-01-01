@@ -12,6 +12,9 @@ hayt-recomp.workspace = true
 hayt-pe.workspace = true
 anyhow.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+hayt-platform.workspace = true
+
 [lints]
 workspace = true
 

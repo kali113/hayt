@@ -634,6 +634,9 @@ pub fn install_fault_hook(hook: unsafe extern "C" fn(*const Fault)) {
     let rt = RT.get().expect("no host loaded");
     // SAFETY: forwarded.
     unsafe { (rt.fault_install)(hook) };
+    // Vectored handlers (the GPU side's write guards) are asked before the hook.
+    #[cfg(target_os = "macos")]
+    hayt_platform::fault::take_precedence();
 }
 
 /// Continues lifted code at `rip`: the innermost handler frame above `gpr[4]` (rsp) gets the registers (`gpr` in

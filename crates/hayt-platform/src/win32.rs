@@ -15,6 +15,7 @@ use crate::mem::{
     release, reserve, reserve_in,
 };
 use crate::sync;
+pub use crate::fault::{EXCEPTION_POINTERS, EXCEPTION_RECORD};
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -184,6 +185,8 @@ pub struct MEMORY_BASIC_INFORMATION {
 struct Reservation {
     len: usize,
     alloc_protect: u32,
+    /// Made with `MEM_WRITE_WATCH`.
+    write_watch: bool,
     /// Sorted, non-overlapping committed ranges `[start, end)` inside this reservation.
     committed: Vec<(usize, usize)>,
 }
@@ -338,6 +341,7 @@ pub unsafe extern "C" fn VirtualAlloc(
                 Reservation {
                     len: rounded,
                     alloc_protect: fl_protect & 0xff,
+                    write_watch: alloc_type & MEM_WRITE_WATCH != 0,
                     committed,
                 },
             );
@@ -657,7 +661,7 @@ pub unsafe extern "C" fn VirtualAlloc2(
         return core::ptr::null_mut();
     }
     let ps = page_size();
-    // Strip flags macOS doesn't need at allocation time (`MEM_RESERVE_PLACEHOLDER`, `MEM_WRITE_WATCH`).
+    // `MEM_RESERVE_PLACEHOLDER` needs nothing at allocation time.
     let want_reserve = allocation_type & MEM_RESERVE != 0;
     let want_commit = allocation_type & MEM_COMMIT != 0;
     let prot = to_protect(page_protection);
@@ -722,6 +726,7 @@ pub unsafe extern "C" fn VirtualAlloc2(
                 Reservation {
                     len: rounded,
                     alloc_protect: page_protection & 0xff,
+                    write_watch: allocation_type & MEM_WRITE_WATCH != 0,
                     committed,
                 },
             );
@@ -926,17 +931,48 @@ pub unsafe extern "C" fn UnmapViewOfFile2(
     }
 }
 
+/// A watched allocation (`MEM_WRITE_WATCH`) answers for a range inside it; macOS keeps no record of
+/// which pages were written, so the whole range asked about is reported as written, as one page of
+/// its length: never less than what was written. What tracks changes finely does it with page
+/// protection (`AddVectoredExceptionHandler`), and asks this only whether the memory is watched.
 #[unsafe(export_name = "GetWriteWatch")]
 pub unsafe extern "C" fn GetWriteWatch(
     _flags: u32,
-    _base_address: *const c_void,
-    _region_size: usize,
-    _addresses: *mut *mut c_void,
-    _count: *mut usize,
-    _granularity: *mut u32,
+    base_address: *const c_void,
+    region_size: usize,
+    addresses: *mut *mut c_void,
+    count: *mut usize,
+    granularity: *mut u32,
 ) -> u32 {
-    // Kernel write-watch tracking is not available on macOS; return ERROR_INVALID_PARAMETER (87).
-    87
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let start = base_address as usize & !0xfff;
+    let Some(end) = (base_address as usize)
+        .checked_add(region_size)
+        .and_then(|end| end.checked_next_multiple_of(0x1000))
+    else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let inside = {
+        let table = reservations().lock().unwrap_or_else(|e| e.into_inner());
+        find_reservation(&table, start)
+            .is_some_and(|(base, res)| res.write_watch && end <= base.saturating_add(res.len))
+    };
+    let Ok(length) = u32::try_from(end - start) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if !inside || count.is_null() || granularity.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: the caller's `count` addresses, and its two results.
+    unsafe {
+        let fits = usize::from(length != 0 && *count != 0 && !addresses.is_null());
+        if fits != 0 {
+            addresses.write(start as *mut c_void);
+        }
+        count.write(fits);
+        granularity.write(length.max(0x1000));
+    }
+    0
 }
 
 #[unsafe(export_name = "ReadProcessMemory")]
@@ -1241,15 +1277,15 @@ pub unsafe extern "C" fn RtlCaptureStackBackTrace(
 
 #[unsafe(export_name = "AddVectoredExceptionHandler")]
 pub unsafe extern "C" fn AddVectoredExceptionHandler(
-    _first: u32,
-    _handler: *const c_void,
+    first: u32,
+    handler: *const c_void,
 ) -> *mut c_void {
-    core::ptr::null_mut()
+    crate::fault::add(first != 0, handler)
 }
 
 #[unsafe(export_name = "RemoveVectoredExceptionHandler")]
-pub unsafe extern "C" fn RemoveVectoredExceptionHandler(_handle: *mut c_void) -> u32 {
-    0
+pub unsafe extern "C" fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32 {
+    u32::from(crate::fault::remove(handle))
 }
 
 #[unsafe(export_name = "GetModuleHandleA")]

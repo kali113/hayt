@@ -9,6 +9,8 @@
 #[cfg(target_os = "macos")]
 pub mod cpu;
 #[cfg(target_os = "macos")]
+pub mod fault;
+#[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
 pub mod mem;
