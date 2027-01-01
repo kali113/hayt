@@ -24,6 +24,14 @@ static id<MTLTexture> texture(MTLPixelFormat format, NSUInteger w, NSUInteger h)
 static uint8_t *plane(void) { static uint8_t p[W * H * 4]; return p; }
 static void fill(id<MTLTexture> t, uint8_t v, int bytes) { memset(plane(), v, W * H * 4); [t replaceRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0 withBytes:plane() bytesPerRow:t.width * (NSUInteger)bytes]; }
 static void square(id<MTLTexture> t, NSUInteger x, NSUInteger y, int bytes) { memset(plane(), 255, SIZE * SIZE * 4); [t replaceRegion:MTLRegionMake2D(x, y, SIZE, SIZE) mipmapLevel:0 withBytes:plane() bytesPerRow:(NSUInteger)(SIZE * bytes)]; }
+// A wide hint of uneven blocks, more tiles than a group of threads: what the search hands out tile by tile.
+enum { BAR_W = 512, BAR_H = 128 };
+static int block(int x, int y) { uint32_t q = (uint32_t)(x / 7) * 2654435761u + (uint32_t)(y / 7) * 40503u; return (q * 1664525u >> 13 & 1u) != 0; }
+static void bar(id<MTLTexture> t, NSUInteger x, NSUInteger y, int bytes)
+{
+    for (int v = 0; v < BAR_H; v++) for (int h = 0; h < BAR_W; h++) memset(plane() + (v * BAR_W + h) * bytes, block(h, v) ? 255 : 0, (size_t)bytes);
+    [t replaceRegion:MTLRegionMake2D(x, y, BAR_W, BAR_H) mipmapLevel:0 withBytes:plane() bytesPerRow:(NSUInteger)(BAR_W * bytes)];
+}
 static int lit(id<MTLTexture> t, NSUInteger x, NSUInteger y) { uint8_t p[4]; [t getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0]; return p[1] > 200; }
 int main(void)
 {
@@ -48,6 +56,8 @@ int main(void)
             fill(hud, 60, 4); fill(cover, 0, 1);
             square(hud, x, y, 4); square(cover, x, y, 1);
             square(hud, 1500, 900, 4); square(cover, 1500, 900, 1);
+            bar(hud, x, 160, 4);
+            [cover replaceRegion:MTLRegionMake2D(x, 160, BAR_W, BAR_H) mipmapLevel:0 withBytes:memset(plane(), 255, BAR_W * BAR_H) bytesPerRow:BAR_W];
             for (int q = 1; q <= 3; q += 2) {
                 const float t = (float)q / 4;
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -59,6 +69,11 @@ int main(void)
                 const int stands = lit(to, 1520, 920) && !lit(to, 1495, 920) && !lit(to, 1545, 920);
                 // How far behind its place on the next real picture it is.
                 const int back = (int)((1 - t) * STEP + 0.5f), goes = lit(to, x - (NSUInteger)back + 2, y + 20) && !lit(to, x - (NSUInteger)back - 3, y + 20) && !lit(to, x - (NSUInteger)back + SIZE + 3, y + 20);
+                // The wide one, drawn where it stood on the made picture: its blocks' pattern, pixel for pixel.
+                int off = 0;
+                for (int v = 10; v < BAR_H - 10; v += 5) for (int h = 40; h < BAR_W - 40; h += 5)
+                    if (h % 7 > 0 && h % 7 < 6 && v % 7 > 0 && v % 7 < 6) off += lit(to, x - (NSUInteger)back + (NSUInteger)h, 160 + (NSUInteger)v) != block(h, v);
+                if (n >= 2 && off) { bad++; printf("not so: picture %d at %.2f: %d points of the wide one are not in their place\n", n, t, off); }
                 if (!stands || (n >= 2 && !goes)) { bad++; printf("not so: picture %d at %.2f: the one that stands %d, the one that goes %d\n", n, t, stands, goes); }
             }
         }
