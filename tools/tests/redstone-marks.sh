@@ -30,7 +30,8 @@ int main(void)
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (!device) { puts("redstone-marks: no Metal device, not run"); return 0; }
-        for (int i = 0; i < 600 && !rs_marks_ready(device) && atomic_load(&mk_made) < 2; i++) usleep(100000);
+        // Up to five minutes: on a busy Mac the compiler service keeps the programs waiting far longer than they take.
+        for (int i = 0; i < 3000 && !rs_marks_ready(device) && atomic_load(&mk_made) < 2; i++) usleep(100000);
         if (!rs_marks_ready(device)) { puts("not so: its programs are not there"); return 1; }
         id<MTLCommandQueue> queue = [device newCommandQueue];
         id<MTLFence> fence = [device newFence];
