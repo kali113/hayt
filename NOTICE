@@ -750,6 +750,12 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   Sim by RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/mixer_clears.rs: the clears of a group of
+  sound effects are counted, adapted from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt: a
+  stub on the setting in place of rewritten title code.
 
 No game files
 -------------
