@@ -311,7 +311,26 @@ impl<'a> Image<'a> {
                 c.varint()?;
             }
             if unwind_map {
-                c.i32()?;
+                let mut u = Cursor { img: self, at: c.i32()? as u32 };
+                let states = u.varint()?;
+                if states > 4096 {
+                    return None;
+                }
+                for _ in 0..states {
+                    // UnwindMapEntry4: the offset to the previous entry << 2 | type; then, by type, nothing (0), an
+                    // action and the offset of the object to destroy (1, 2), or an action alone (3).
+                    let kind = u.varint()? & 3;
+                    if kind == 0 {
+                        continue;
+                    }
+                    let action = u.i32()? as u32;
+                    if self.is_exec(action) {
+                        actions.push(action);
+                    }
+                    if kind != 3 {
+                        u.varint()?;
+                    }
+                }
             }
             if !try_map {
                 return Some((actions, handlers, conts));
@@ -334,8 +353,8 @@ impl<'a> Image<'a> {
                     return None;
                 }
                 for _ in 0..n {
-                    // header: adjectives, dispType, dispCatchObj present; continuations are function-relative;
-                    // how many continuation addresses (0, 1 or 2)
+                    // header: adjectives, dispType, dispCatchObj present; continuations are image RVAs (else offsets
+                    // from the function's start); how many continuation addresses (0, 1 or 2)
                     let flags = h.u8()?;
                     if flags & 1 != 0 {
                         h.varint()?;
@@ -351,8 +370,8 @@ impl<'a> Image<'a> {
                         handlers.push(funclet);
                     }
                     for _ in 0..(flags >> 4) & 3 {
-                        let rel = flags & 8 != 0;
-                        let v = if rel { f.begin.wrapping_add(h.varint()?) } else { h.i32()? as u32 };
+                        let is_rva = flags & 8 != 0;
+                        let v = if is_rva { h.i32()? as u32 } else { f.begin.wrapping_add(h.varint()?) };
                         conts.push(v);
                     }
                 }
@@ -517,7 +536,92 @@ fn read_varint(b: &[u8]) -> Option<(u32, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_varint;
+    use super::{Func, Image, read_varint};
+
+    /// A PE32+ image of one executable section at RVA 0x1000, importing `__CxxFrameHandler4`, with `parts` put at
+    /// their RVAs.
+    fn image_with(parts: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x1400];
+        let mut put = |at: usize, bytes: &[u8]| pe[at..at + bytes.len()].copy_from_slice(bytes);
+        let word = |v: u32| v.to_le_bytes();
+        put(0, b"MZ");
+        put(0x3c, &word(0x80));
+        put(0x80, b"PE\0\0");
+        put(0x84, &0x8664u16.to_le_bytes()); // machine
+        put(0x86, &1u16.to_le_bytes()); // one section
+        put(0x94, &240u16.to_le_bytes()); // optional header size
+        let opt = 0x98;
+        put(opt, &0x20bu16.to_le_bytes());
+        put(opt + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(opt + 32, &word(0x1000)); // section alignment
+        put(opt + 36, &word(0x200)); // file alignment
+        put(opt + 56, &word(0x2000)); // image size
+        put(opt + 60, &word(0x400)); // headers size
+        put(opt + 108, &word(16));
+        put(opt + 112 + 8, &word(0x1380)); // import directory
+        put(opt + 112 + 12, &word(40));
+        let sec = opt + 240;
+        put(sec, b".text");
+        put(sec + 8, &word(0x1000));
+        put(sec + 12, &word(0x1000));
+        put(sec + 16, &word(0x1000));
+        put(sec + 20, &word(0x400));
+        put(sec + 36, &word(0x6000_0020));
+        let at = |rva: u32| rva as usize - 0x1000 + 0x400;
+        // `jmp qword ptr [rip + slot]` to the handler, then the import it goes through.
+        put(at(0x1200), &[0xFF, 0x25]);
+        put(at(0x1202), &word(0x1300 - 0x1206));
+        put(at(0x1300), &word(0x1340));
+        put(at(0x1320), &word(0x1340));
+        put(at(0x1342), b"__CxxFrameHandler4\0");
+        put(at(0x1360), b"vcruntime140_1.dll\0");
+        put(at(0x1380), &word(0x1320));
+        put(at(0x138c), &word(0x1360));
+        put(at(0x1390), &word(0x1300));
+        // UNWIND_INFO with both handler flags, no codes: the handler, then the FuncInfo4's RVA.
+        put(at(0x1400), &[0x19, 0, 0, 0]);
+        put(at(0x1404), &word(0x1200));
+        put(at(0x1408), &word(0x1500));
+        for &(rva, bytes) in parts {
+            put(at(rva), bytes);
+        }
+        pe
+    }
+
+    #[test]
+    fn fh4_tables_name_destructor_funclets_and_continuations() {
+        let le = |v: u32| v.to_le_bytes();
+        // FuncInfo4: an unwind map and a try block map, then the IP map.
+        let info = [&[0x18u8][..], &le(0x1600), &le(0x1700), &le(0x1800)].concat();
+        // UnwindMapEntry4, each `offset to the previous entry << 2 | type`, as a compressed integer (value << 1
+        // in one byte): 1 destructor of an object (action, object offset), 2 of a pointed-to object, 3 a plain
+        // function (action), 0 nothing.
+        let unwind = [
+            &[4 << 1][..],
+            &[5 << 1], &le(0x1A00), &[8 << 1],
+            &[((6 << 2) | 2) << 1], &le(0x1A10), &[16 << 1],
+            &[((6 << 2) | 3) << 1], &le(0x1A20),
+            &[(5 << 2) << 1],
+        ]
+        .concat();
+        // One try block: tryLow, tryHigh, catchHigh, then the handlers.
+        let tries = [&[1 << 1, 0, 0, 2 << 1][..], &le(0x1780)].concat();
+        // Two handlers. Header bit 3 (`contIsRVA`) set: the continuation is an image RVA; clear: an offset from
+        // the function's start. Bits 4..6 count the continuations.
+        let handlers = [
+            &[2 << 1][..],
+            &[0x1E], &le(0), &[0x78], &le(0x1A30), &le(0x1040),
+            &[0x24], &[0x78], &le(0x1A40), &[0x50 << 1, 0x60 << 1],
+        ]
+        .concat();
+        let pe = image_with(&[(0x1500, &info), (0x1600, &unwind), (0x1700, &tries), (0x1780, &handlers)]);
+        let img = Image::parse(&pe).unwrap();
+        let f = Func { begin: 0x1000, end: 0x1100, unwind: 0x1400, chained: false };
+        let (actions, catches, conts) = img.cxx_funclets(&f).expect("the FH4 data reads");
+        assert_eq!(actions, [0x1A00, 0x1A10, 0x1A20]);
+        assert_eq!(catches, [0x1A30, 0x1A40]);
+        assert_eq!(conts, [0x1040, 0x1050, 0x1060]);
+    }
 
     #[test]
     fn fh4_integers_decode_in_every_length() {
