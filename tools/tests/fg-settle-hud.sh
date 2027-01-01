@@ -343,7 +343,10 @@ int main(void) { puts("no Metal 4 in this SDK"); return 0; }
 #endif
 TEST
 } > "$tmp/t.m"
+# The bridge links Redstone from an object of its own (build-metal-bridge.sh).
+/usr/bin/clang++ -std=c++17 -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -Ibridge/metal -x objective-c++ -c bridge/metal/redstone-glue.h -o "$tmp/redstone.o"
 /usr/bin/clang -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -iquote . -iquote tools/metal/frame-replay -iquote bridge/metal "$tmp/t.m" \
+    -x none "$tmp/redstone.o" -lc++ \
     bridge/metal/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
     -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/t"
 run() {
