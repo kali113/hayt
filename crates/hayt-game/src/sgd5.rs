@@ -404,6 +404,9 @@ fn effect<'a>(c: &mut Cursor<'a>, shaders: &[Vec<Shader<'a>>; 6]) -> Option<Effe
 
 #[cfg(test)]
 mod tests {
+    #[path = "sgd5_fuzz.rs"]
+    mod fuzz;
+
     use super::*;
 
     fn record_bytes(name: &str, kind: u8, payload: &[u8]) -> Vec<u8> {

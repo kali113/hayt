@@ -626,6 +626,9 @@ impl Frame {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[path = "wire_fuzz.rs"]
+    mod fuzz;
+
     use super::*;
 
     fn there_and_back<T: Wire + PartialEq + std::fmt::Debug>(x: &T) {
@@ -877,8 +880,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn a_frame_comes_back() {
+    fn a_frame() -> Frame {
         let props = HeapProps {
             kind: 4,
             cpu: 3,
@@ -911,7 +913,7 @@ pub(crate) mod tests {
             name: "a texture".into(),
             castable: vec![28, 29],
         };
-        let frame = Frame {
+        Frame {
             adapter: "a card".into(),
             vendor: 0x1002,
             device: 0x744c,
@@ -1008,7 +1010,12 @@ pub(crate) mod tests {
                 pitch: 256,
                 file: 0,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn a_frame_comes_back() {
+        let frame = a_frame();
         there_and_back(&frame);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.bin");

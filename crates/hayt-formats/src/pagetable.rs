@@ -304,4 +304,59 @@ mod tests {
         }
         assert_eq!(overflowed, 8, "the rounds past the capacity overflow it");
     }
+
+    /// Random copies, many of them on block and page edges, with the scratch
+    /// kept between builds. `FUZZ_SECS` makes a long run of it.
+    #[test]
+    fn random_copies_build_what_page_by_page_does() {
+        let read = |v: &str| std::env::var(v).ok().and_then(|v| v.parse::<u64>().ok());
+        let (first, secs) = (read("FUZZ_SEED").unwrap_or(1), read("FUZZ_SECS"));
+        let start = std::time::Instant::now();
+        let (mut scratch, mut out) = (Scratch::default(), Outputs::default());
+        let mut seed = first;
+        loop {
+            let mut state = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let mut next = move |n: u64| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 31) % n
+            };
+            let most = if next(10) == 0 { 900 } else { 6 };
+            let regions = 1 + next(most);
+            let copies: Vec<(u64, u64)> = (0..next(60))
+                .map(|_| {
+                    let edge = [0, 0x1_0000, 1 << 28, 1 << 40][next(4) as usize];
+                    let at = match next(3) {
+                        0 => ((next(regions) << 28) + edge.min(1 << 28) + next(5)).saturating_sub(2),
+                        1 => (next(regions) << 28) + (next(8) << 16),
+                        _ => edge.max(2) + next(5) - 2,
+                    };
+                    let len = match next(5) {
+                        0 => next(3),
+                        1 => (1 << 16) + next(5) - 2,
+                        2 => (1 << 28) + next(5) - 2,
+                        3 => next(3) << 28,
+                        _ => next(1 << 22),
+                    };
+                    (at, len)
+                })
+                .collect();
+            let pairs: Vec<u32> = (0..copies.len() as u32).map(|k| 0x40_000 | k).collect();
+            let null = if next(4) == 0 { 0 } else { 7 };
+            let built = scratch.build(&copies, &pairs, null, &mut out);
+            let (dwords, blocks, owners, full) = page_by_page(&copies, &pairs, null);
+            assert_eq!(built.blocks, blocks.as_slice(), "seed {seed}");
+            assert_eq!(built.owners, owners.as_slice(), "seed {seed}");
+            assert_eq!(built.full, full, "seed {seed}");
+            assert!(built.dwords == dwords.as_slice(), "seed {seed}: the dwords");
+            seed += 1;
+            let more = match secs {
+                Some(s) => start.elapsed().as_secs() < s,
+                None => seed - first < 40,
+            };
+            if !more {
+                break;
+            }
+        }
+        println!("FUZZ OK pagetable cases {} seeds {first}..{seed}", seed - first);
+    }
 }

@@ -431,3 +431,56 @@ fn fnv(bytes: &[u8]) -> u64 {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })
 }
+
+/// Random streams, whole and damaged, against the reference. `FUZZ_SECS`
+/// makes a long run of it, `FUZZ_SEED` says where it starts.
+#[test]
+fn random_and_damaged_streams_match_reference() {
+    let read = |v: &str| std::env::var(v).ok().and_then(|v| v.parse::<u64>().ok());
+    let pairs = [Pair::new(false), Pair::new(true)];
+    let start = std::time::Instant::now();
+    let (first, secs) = (read("FUZZ_SEED").unwrap_or(1), read("FUZZ_SECS"));
+    let mut seed = first;
+    loop {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+        let pair = &pairs[usize::from(rng.below(5) == 0)];
+        let mode = MODES[rng.below(6) as usize];
+        let (bc, block) = (mode.codec() / 4, mode.block_bytes());
+        let most = if rng.below(8) == 0 { 3000 } else { 40 };
+        let blocks = 1 + rng.below(most) as usize;
+        let piece = 1 + rng.below(300) as usize;
+        let (mut src, _) = encode::synthetic(mode, rng.next_u64(), blocks, piece, &pair.fast.0);
+        assert!(pair.check(bc, &src, blocks * block), "seed {seed}");
+        // A shorter or longer destination, then damage.
+        let len = match rng.below(3) {
+            0 => blocks,
+            1 => 1 + rng.below(blocks as u64) as usize,
+            _ => blocks + 1 + rng.below(20) as usize,
+        } * block;
+        pair.check(bc, &src, len);
+        for _ in 0..8 {
+            let mut bad = src.clone();
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(bad.len() as u64) as usize;
+                bad[at] = match rng.below(3) {
+                    0 => 0,
+                    1 => 0xff,
+                    _ => bad[at] ^ (1 << rng.below(8)),
+                };
+            }
+            pair.check(bc, &bad, len);
+        }
+        let cut = rng.below(src.len() as u64) as usize;
+        src.truncate(cut);
+        pair.check(bc, &src, len);
+        seed += 1;
+        let more = match secs {
+            Some(s) => start.elapsed().as_secs() < s,
+            None => seed - first < 300,
+        };
+        if !more {
+            break;
+        }
+    }
+    println!("FUZZ OK bcpack cases {} seeds {first}..{seed}", seed - first);
+}
