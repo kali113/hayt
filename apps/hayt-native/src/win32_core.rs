@@ -19,8 +19,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hayt_rt::{Binding, Import};
 
@@ -29,6 +29,9 @@ const INVALID_HANDLE_VALUE: isize = -1;
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -54,7 +57,7 @@ extern "C" fn w32_get_last_error() -> u32 {
     LAST_ERROR.with(Cell::get)
 }
 
-static UNHANDLED_FILTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNHANDLED_FILTER: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn w32_set_unhandled_exception_filter(f: u64) -> u64 {
     UNHANDLED_FILTER.swap(f, Ordering::Relaxed)
@@ -187,8 +190,31 @@ unsafe fn read_wcstr(p: *const u16) -> String {
     String::from_utf16_lossy(&u)
 }
 
-fn norm_path(p: &str) -> PathBuf {
-    PathBuf::from(p.replace('\\', "/"))
+/// The console's fixed drives, as `hayt run` mounts them: the title's folder as `G:`, temporary files as `T:`.
+static DRIVES: OnceLock<[(u8, PathBuf); 2]> = OnceLock::new();
+
+pub(crate) fn mount_title_drives(title: PathBuf, temp: PathBuf) {
+    let _ = DRIVES.set([(b'G', title), (b'T', temp)]);
+}
+
+/// The host path of a title's path: a console drive becomes its folder (`..` does not climb out of it), and
+/// backslashes become slashes.
+pub(crate) fn norm_path(p: &str) -> PathBuf {
+    let path = p.strip_prefix(r"\\?\").unwrap_or(p).replace('\\', "/");
+    if let [letter, b':', ..] = path.as_bytes()
+        && let Some((_, root)) = DRIVES.get().and_then(|d| d.iter().find(|d| d.0 == letter.to_ascii_uppercase()))
+    {
+        let mut parts = Vec::new();
+        for part in path[2..].split('/') {
+            match part {
+                "" | "." => {}
+                ".." => drop(parts.pop()),
+                _ => parts.push(part),
+            }
+        }
+        return parts.iter().fold(root.clone(), |host, part| host.join(part));
+    }
+    PathBuf::from(path)
 }
 
 extern "C" fn w32_multi_byte_to_wide_char(
@@ -349,7 +375,15 @@ enum CoreHandle {
     Find { entries: Mutex<Vec<PathBuf>>, idx: Mutex<usize> },
     WinMutex(Arc<(Mutex<(u32, u32)>, Condvar)>), // (owner_tid, depth)
     Semaphore(Arc<(Mutex<i32>, Condvar)>),
-    Thread(Mutex<Option<std::thread::JoinHandle<u32>>>),
+    Thread(Arc<ThreadState>),
+}
+
+/// A thread this host started: its id, whether it may run yet and whether it has ended.
+struct ThreadState {
+    tid: u32,
+    /// (suspended, ended)
+    run: Mutex<(bool, bool)>,
+    changed: Condvar,
 }
 
 fn core_handles() -> &'static Mutex<HashMap<u64, Arc<CoreHandle>>> {
@@ -444,55 +478,59 @@ extern "C" fn w32_release_semaphore(h: *mut c_void, count: i32, prev: *mut i32) 
     1
 }
 
+/// Waits on `cv` while `blocked`; `None` once `timeout` passes.
+fn wait_while<'a, T>(
+    mut guard: MutexGuard<'a, T>,
+    cv: &Condvar,
+    timeout: Option<Duration>,
+    blocked: impl Fn(&T) -> bool,
+) -> Option<MutexGuard<'a, T>> {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    while blocked(&guard) {
+        guard = match deadline {
+            None => cv.wait(guard).unwrap_or_else(|e| e.into_inner()),
+            Some(deadline) => {
+                let left = deadline.checked_duration_since(Instant::now()).filter(|l| !l.is_zero())?;
+                cv.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0
+            }
+        };
+    }
+    Some(guard)
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 extern "C" fn w32_wait_for_single_object_ex(h: *mut c_void, ms: u32, _alertable: i32) -> u32 {
     if let Some(entry) = get_handle(h) {
-        let timeout = if ms == u32::MAX {
-            None
-        } else {
-            Some(std::time::Duration::from_millis(u64::from(ms)))
-        };
+        let timeout = (ms != u32::MAX).then(|| Duration::from_millis(u64::from(ms)));
         match &*entry {
             CoreHandle::WinMutex(arc) => {
                 let (lock, cv) = &**arc;
                 let me = w32_get_current_thread_id();
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let deadline = timeout.map(|d| Instant::now() + d);
-                while g.0 != 0 && g.0 != me {
-                    if let Some(dl) = deadline {
-                        let rem = dl.saturating_duration_since(Instant::now());
-                        if rem.is_zero() { return 0x102; /* WAIT_TIMEOUT */ }
-                        g = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner()).0;
-                    } else {
-                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                    }
-                }
+                let Some(mut g) = wait_while(locked(lock), cv, timeout, |g| g.0 != 0 && g.0 != me) else {
+                    return WAIT_TIMEOUT;
+                };
                 g.0 = me;
                 g.1 += 1;
                 return 0;
             }
             CoreHandle::Semaphore(arc) => {
                 let (lock, cv) = &**arc;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let deadline = timeout.map(|d| Instant::now() + d);
-                while *g <= 0 {
-                    if let Some(dl) = deadline {
-                        let rem = dl.saturating_duration_since(Instant::now());
-                        if rem.is_zero() { return 0x102; }
-                        g = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner()).0;
-                    } else {
-                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                    }
-                }
+                let Some(mut g) = wait_while(locked(lock), cv, timeout, |count| *count <= 0) else {
+                    return WAIT_TIMEOUT;
+                };
                 *g -= 1;
                 return 0;
             }
-            CoreHandle::Thread(jh) => {
-                if let Some(handle) = jh.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = handle.join();
-                }
-                return 0;
+            CoreHandle::Thread(t) => {
+                return match wait_while(locked(&t.run), &t.changed, timeout, |run| !run.1) {
+                    Some(_) => 0,
+                    None => WAIT_TIMEOUT,
+                };
             }
-            _ => return 0xFFFF_FFFF,
+            _ => return WAIT_FAILED,
         }
     }
     unsafe { hayt_platform::win32::WaitForSingleObject(h, ms) }
@@ -500,6 +538,67 @@ extern "C" fn w32_wait_for_single_object_ex(h: *mut c_void, ms: u32, _alertable:
 
 extern "C" fn w32_wait_for_single_object(h: *mut c_void, ms: u32) -> u32 {
     w32_wait_for_single_object_ex(h, ms, 0)
+}
+
+/// Takes every object of `handles` if all are signalled, and none otherwise: `Ok(false)` when not all are,
+/// `Err` for a handle that cannot be waited on.
+///
+/// The host's own objects are all locked (in handle order, so two such waits cannot block each other) while they
+/// are looked at and taken. Events live in `hayt-platform`, which can only take one at a time, so those already
+/// taken are set again when a later object is not ready.
+fn try_take_all(handles: &[*mut c_void]) -> Result<bool, ()> {
+    let mut order: Vec<*mut c_void> = handles.to_vec();
+    order.sort_unstable();
+    order.dedup();
+    let entries: Vec<(*mut c_void, Option<Arc<CoreHandle>>)> = order.iter().map(|&h| (h, get_handle(h))).collect();
+
+    let me = w32_get_current_thread_id();
+    let mut mutexes = Vec::new();
+    let mut semaphores = Vec::new();
+    for (_, entry) in &entries {
+        match entry.as_deref() {
+            Some(CoreHandle::WinMutex(arc)) => {
+                let g = locked(&arc.0);
+                if g.0 != 0 && g.0 != me {
+                    return Ok(false);
+                }
+                mutexes.push(g);
+            }
+            Some(CoreHandle::Semaphore(arc)) => {
+                let g = locked(&arc.0);
+                if *g <= 0 {
+                    return Ok(false);
+                }
+                semaphores.push(g);
+            }
+            Some(CoreHandle::Thread(t)) => {
+                if !locked(&t.run).1 {
+                    return Ok(false);
+                }
+            }
+            Some(_) => return Err(()),
+            None => {}
+        }
+    }
+    let mut taken = Vec::new();
+    for &(h, _) in entries.iter().filter(|(_, entry)| entry.is_none()) {
+        let got = unsafe { hayt_platform::win32::WaitForSingleObject(h, 0) };
+        if got != 0 {
+            for &h in &taken {
+                unsafe { hayt_platform::win32::SetEvent(h) };
+            }
+            return if got == WAIT_TIMEOUT { Ok(false) } else { Err(()) };
+        }
+        taken.push(h);
+    }
+    for g in &mut mutexes {
+        g.0 = me;
+        g.1 += 1;
+    }
+    for g in &mut semaphores {
+        **g -= 1;
+    }
+    Ok(true)
 }
 
 extern "C" fn w32_wait_for_multiple_objects(
@@ -510,39 +609,31 @@ extern "C" fn w32_wait_for_multiple_objects(
 ) -> u32 {
     if count == 0 || handles.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
-        return 0xFFFF_FFFF;
+        return WAIT_FAILED;
     }
     let slice = unsafe { core::slice::from_raw_parts(handles, count as usize) };
-    let deadline = if ms == u32::MAX {
-        None
-    } else {
-        Some(Instant::now() + std::time::Duration::from_millis(u64::from(ms)))
-    };
-    if wait_all != 0 {
-        for &h in slice {
-            let rem = match deadline {
-                Some(dl) => dl.saturating_duration_since(Instant::now()).as_millis() as u32,
-                None => u32::MAX,
-            };
-            let r = w32_wait_for_single_object_ex(h, rem, 0);
-            if r != 0 {
-                return r;
-            }
-        }
-        return 0;
-    }
+    let deadline = (ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
     loop {
-        for (i, &h) in slice.iter().enumerate() {
-            if w32_wait_for_single_object_ex(h, 0, 0) == 0 {
-                return i as u32;
+        if wait_all != 0 {
+            match try_take_all(slice) {
+                Ok(true) => return 0,
+                Ok(false) => {}
+                Err(()) => {
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    return WAIT_FAILED;
+                }
+            }
+        } else {
+            for (i, &h) in slice.iter().enumerate() {
+                if w32_wait_for_single_object_ex(h, 0, 0) == 0 {
+                    return i as u32;
+                }
             }
         }
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return 0x102; // WAIT_TIMEOUT
-            }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return WAIT_TIMEOUT;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -579,26 +670,73 @@ extern "C" fn w32_set_file_time(
     i32::from(unsafe { futimens(f.as_raw_fd(), times.as_ptr()) } == 0)
 }
 
+const CREATE_SUSPENDED: u32 = 0x4;
+
+/// Starts a guest thread at `start(param)`; its handle and its id, the one `GetCurrentThreadId` returns on it.
+pub(crate) fn create_thread(start: u64, param: u64, flags: u32, out_tid: *mut u32) -> *mut c_void {
+    if start == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    let (to_parent, from_child) = std::sync::mpsc::channel::<Arc<ThreadState>>();
+    let suspended = flags & CREATE_SUSPENDED != 0;
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let state = Arc::new(ThreadState {
+            tid: w32_get_current_thread_id(),
+            run: Mutex::new((suspended, false)),
+            changed: Condvar::new(),
+        });
+        // The parent waits for this, so the send cannot fail while it matters.
+        let _ = to_parent.send(Arc::clone(&state));
+        drop(wait_while(locked(&state.run), &state.changed, None, |run| run.0));
+        let _ = hayt_rt::call_guest(start, &[param], 0);
+        locked(&state.run).1 = true;
+        state.changed.notify_all();
+    });
+    let Some(state) = spawned.ok().and_then(|_| from_child.recv().ok()) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return core::ptr::null_mut();
+    };
+    if !out_tid.is_null() {
+        unsafe { out_tid.write(state.tid) };
+    }
+    insert_handle(CoreHandle::Thread(state))
+}
+
+/// `ResumeThread` of a thread created suspended: its suspend count before. `None` for any other handle.
+pub(crate) fn resume_created(h: *mut c_void) -> Option<u32> {
+    let entry = get_handle(h);
+    let Some(CoreHandle::Thread(t)) = entry.as_deref() else { return None };
+    let mut run = locked(&t.run);
+    let before = u32::from(run.0);
+    run.0 = false;
+    t.changed.notify_all();
+    Some(before)
+}
+
 extern "C" fn w32_create_thread(
     _sa: *const c_void,
     _stack_size: usize,
     start: u64,
     param: u64,
-    _flags: u32,
+    flags: u32,
     out_tid: *mut u32,
 ) -> *mut c_void {
-    if start == 0 {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return core::ptr::null_mut();
+    create_thread(start, param, flags, out_tid)
+}
+
+extern "C" fn w32_get_thread_id(h: *mut c_void) -> u32 {
+    // The `GetCurrentThread` pseudo-handle.
+    if h as isize == -2 {
+        return w32_get_current_thread_id();
     }
-    let jh = std::thread::spawn(move || {
-        let (rc, _) = hayt_rt::call_guest(start, &[param], 0);
-        rc as u32
-    });
-    if !out_tid.is_null() {
-        unsafe { out_tid.write(1) };
+    match get_handle(h).as_deref() {
+        Some(CoreHandle::Thread(t)) => t.tid,
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
     }
-    insert_handle(CoreHandle::Thread(Mutex::new(Some(jh))))
 }
 
 // ============================================================================
@@ -1157,6 +1295,7 @@ pub fn imports() -> Vec<Import> {
         Import { name: "InitializeSListHead", binding: Binding::Typed(w32_initialize_slist_head as *const c_void, "i>v") },
         Import { name: "LocalFree", binding: Binding::Typed(w32_local_free as *const c_void, "i>i") },
         Import { name: "GetCommandLineA", binding: Binding::Typed(w32_get_command_line_a as *const c_void, ">i") },
+        Import { name: "GetThreadId", binding: Binding::Typed(w32_get_thread_id as *const c_void, "i>w") },
         Import { name: "GetCurrentThreadId", binding: Binding::Typed(w32_get_current_thread_id as *const c_void, ">w") },
         Import { name: "GetProcessId", binding: Binding::Typed(w32_get_process_id as *const c_void, "i>w") },
         Import { name: "TerminateProcess", binding: Binding::Typed(w32_terminate_process as *const c_void, "ii>w") },
@@ -1222,4 +1361,26 @@ pub fn imports() -> Vec<Import> {
         Import { name: "FindClose", binding: Binding::Typed(w32_find_close as *const c_void, "i>w") },
         Import { name: "GetDiskFreeSpaceExW", binding: Binding::Typed(w32_get_disk_free_space_ex_w as *const c_void, "iiii>w") },
     ]
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    #[test]
+    fn console_drives_are_their_folders() {
+        mount_title_drives(PathBuf::from("/title"), PathBuf::from("/scratch"));
+        for (given, host) in [
+            (r"G:\data\a.bin", "/title/data/a.bin"),
+            ("g:/data/a.bin", "/title/data/a.bin"),
+            (r"\\?\G:\data", "/title/data"),
+            ("G:", "/title"),
+            ("G:name", "/title/name"),
+            (r"T:\x\..\..\..\etc", "/scratch/etc"),
+            (r"C:\other", "C:/other"),
+            (r"sub\file", "sub/file"),
+        ] {
+            assert_eq!(norm_path(given), PathBuf::from(host), "{given}");
+        }
+    }
 }

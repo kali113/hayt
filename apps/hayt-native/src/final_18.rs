@@ -74,6 +74,7 @@ const MF_PD_DURATION: [u8; 16] = [
 const MF_SOURCE_READER_ALL_STREAMS: u32 = 0xFFFF_FFFE;
 const MF_SOURCE_READER_ANY_STREAM: u32 = 0xFFFF_FFFE;
 const MF_SOURCE_READER_MEDIASOURCE: u32 = 0xFFFF_FFFF;
+const MF_E_INVALIDREQUEST: i32 = 0xC00D_36B2_u32 as i32;
 const MF_E_UNSUPPORTED_SERVICE: i32 = 0xC00D_36BA_u32 as i32;
 const MF_E_OPERATION_CANCELLED: i32 = 0xC00D_36ED_u32 as i32;
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
@@ -91,8 +92,13 @@ const MF_ATTRIBUTE_DOUBLE: u32 = 5;  // VT_R8
 const MF_ATTRIBUTE_GUID: u32 = 72;   // VT_CLSID
 const MF_ATTRIBUTE_STRING: u32 = 31; // VT_LPWSTR
 const MF_ATTRIBUTE_BLOB: u32 = 0x1011; // VT_VECTOR | VT_UI1
+const MF_ATTRIBUTE_IUNKNOWN: u32 = 13; // VT_UNKNOWN
 
 // Well-known GUIDs (little-endian bytes)
+const MF_SOURCE_READER_ASYNC_CALLBACK: [u8; 16] = [
+    0xac, 0xbe, 0x3d, 0x1e, 0x43, 0xbb, 0x35, 0x4c,
+    0xb5, 0x07, 0xcd, 0x64, 0x44, 0x64, 0xc9, 0x65,
+];
 const IID_IUNKNOWN: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -567,11 +573,26 @@ static MS_VTABLE: MsVTable = MsVTable([
 struct MfSourceReaderObj {
     vtable: *const *const c_void,
     ref_count: AtomicU32,
+    state: std::sync::Arc<ReaderState>,
+    /// With `MF_SOURCE_READER_ASYNC_CALLBACK`: the queue of the thread that reads and calls back. Dropping it
+    /// with the reader ends that thread, which lets go of the callback.
+    queue: Option<std::sync::mpsc::Sender<Request>>,
+}
+
+/// What reading needs, shared with the reader's thread.
+struct ReaderState {
     shared: std::sync::Arc<AvfShared>,
     video_selected: AtomicBool,
     audio_selected: AtomicBool,
     video_ended: AtomicBool,
     audio_ended: AtomicBool,
+    /// Bumped by `Flush`: reads asked for before it are dropped.
+    flushes: AtomicU32,
+}
+
+enum Request {
+    Read { stream_idx: u32, flushes: u32 },
+    Flush { stream_idx: u32 },
 }
 
 /// Our stream number (0 video, 1 audio) for a reader stream index. Streams are numbered from 0 as the file has
@@ -643,6 +664,11 @@ fn requested_format(shared: &AvfShared, mapped: i32, mt: *mut c_void) -> Result<
         return Err(MF_E_INVALIDTYPE);
     }
     let subtype = guid(&MF_MT_SUBTYPE);
+    // No scaling here.
+    let size = ((shared.width.max(0) as u64) << 32) | shared.height.max(0) as u64;
+    if mapped == 0 && matches!(map.get(&MF_MT_FRAME_SIZE), Some(AttrValue::U64(v)) if *v != size) {
+        return Err(MF_E_INVALIDTYPE);
+    }
     let format = if mapped == 0 {
         match subtype {
             None => shared.video_format.load(Ordering::Relaxed) as i32,
@@ -703,7 +729,7 @@ extern "C" fn srr_get_stream_selection(
     out_sel: *mut i32,
 ) -> i32 {
     if out_sel.is_null() { return E_POINTER; }
-    let r = unsafe { &*this };
+    let r = &unsafe { &*this }.state;
     match map_stream_index(&r.shared, stream_idx) {
         Some(0) => { unsafe { out_sel.write(i32::from(r.video_selected.load(Ordering::Relaxed))) }; S_OK }
         Some(_) => { unsafe { out_sel.write(i32::from(r.audio_selected.load(Ordering::Relaxed))) }; S_OK }
@@ -716,7 +742,7 @@ extern "C" fn srr_set_stream_selection(
     stream_idx: u32,
     sel: i32,
 ) -> i32 {
-    let r = unsafe { &*this };
+    let r = &unsafe { &*this }.state;
     if stream_idx == MF_SOURCE_READER_ALL_STREAMS {
         r.video_selected.store(sel != 0 && r.shared.has_video, Ordering::Relaxed);
         r.audio_selected.store(sel != 0 && r.shared.has_audio, Ordering::Relaxed);
@@ -737,7 +763,7 @@ extern "C" fn srr_get_native_media_type(
 ) -> i32 {
     if out_mt.is_null() { return E_POINTER; }
     unsafe { out_mt.write(core::ptr::null_mut()) };
-    let r = unsafe { &*this };
+    let r = &unsafe { &*this }.state;
     let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
         return MF_E_INVALIDSTREAMNUMBER;
     };
@@ -754,7 +780,7 @@ extern "C" fn srr_get_current_media_type(
 ) -> i32 {
     if out_mt.is_null() { return E_POINTER; }
     unsafe { out_mt.write(core::ptr::null_mut()) };
-    let r = unsafe { &*this };
+    let r = &unsafe { &*this }.state;
     let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
         return MF_E_INVALIDSTREAMNUMBER;
     };
@@ -767,7 +793,7 @@ extern "C" fn srr_set_current_media_type(
     _reserved: *mut u32,
     mt: *mut c_void,
 ) -> i32 {
-    let r = unsafe { &*this };
+    let r = &unsafe { &*this }.state;
     let Some(mapped) = map_stream_index(&r.shared, stream_idx) else {
         return MF_E_INVALIDSTREAMNUMBER;
     };
@@ -812,7 +838,7 @@ extern "C" fn srr_set_current_position(
     }
     #[cfg(target_os = "macos")]
     {
-        let r = unsafe { &*this };
+        let r = &unsafe { &*this }.state;
         let guard = r.shared.handle.lock().unwrap_or_else(|e| e.into_inner());
         let h = *guard;
         if h.is_null() {
@@ -829,42 +855,42 @@ extern "C" fn srr_set_current_position(
     }
 }
 
-extern "C" fn srr_read_sample(
-    this: *mut MfSourceReaderObj,
-    stream_idx: u32,
-    _control_flags: u32,
-    out_actual_idx: *mut u32,
-    out_flags: *mut u32,
-    out_ts: *mut i64,
-    out_sample: *mut *mut c_void,
-) -> i32 {
-    if !out_actual_idx.is_null() { unsafe { out_actual_idx.write(0) }; }
-    if !out_flags.is_null() { unsafe { out_flags.write(0) }; }
-    if !out_ts.is_null() { unsafe { out_ts.write(0) }; }
-    if !out_sample.is_null() { unsafe { out_sample.write(core::ptr::null_mut()) }; }
+struct ReadOutcome {
+    actual: u32,
+    flags: u32,
+    ts: i64,
+    /// Holds one reference, or is null.
+    sample: *mut MfSampleObj,
+}
 
-    let r = unsafe { &*this };
+/// Reads the next sample of `stream_idx`; the HRESULT with what there is to report either way.
+fn read_next(r: &ReaderState, stream_idx: u32) -> (i32, ReadOutcome) {
+    let mut out = ReadOutcome { actual: 0, flags: 0, ts: 0, sample: core::ptr::null_mut() };
+    let video_on = r.video_selected.load(Ordering::Relaxed);
+    let audio_on = r.audio_selected.load(Ordering::Relaxed);
     let mapped = if stream_idx == MF_SOURCE_READER_ANY_STREAM {
+        if !video_on && !audio_on {
+            return (MF_E_INVALIDREQUEST, out);
+        }
         // The selected stream that is furthest behind and not at its end.
-        let video = r.video_selected.load(Ordering::Relaxed) && !r.video_ended.load(Ordering::Relaxed);
-        let audio = r.audio_selected.load(Ordering::Relaxed) && !r.audio_ended.load(Ordering::Relaxed);
+        let video = video_on && !r.video_ended.load(Ordering::Relaxed);
+        let audio = audio_on && !r.audio_ended.load(Ordering::Relaxed);
         let behind = r.shared.video_next.load(Ordering::Relaxed) <= r.shared.audio_next.load(Ordering::Relaxed);
-        i32::from(r.shared.has_audio && (!r.shared.has_video || (audio && (!video || !behind))))
+        i32::from(!video_on || (audio && (!video || !behind)))
     } else {
         match map_stream_index(&r.shared, stream_idx) {
             Some(m) => m,
-            None => return MF_E_INVALIDSTREAMNUMBER,
+            None => return (MF_E_INVALIDSTREAMNUMBER, out),
         }
     };
-    if !out_actual_idx.is_null() {
-        let actual = if r.shared.has_video { mapped as u32 } else { 0 };
-        unsafe { out_actual_idx.write(actual) };
+    out.actual = if r.shared.has_video { mapped as u32 } else { 0 };
+    if !(if mapped == 0 { video_on } else { audio_on }) {
+        return (MF_E_INVALIDREQUEST, out);
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = r;
-        return E_NOTIMPL;
+        (E_NOTIMPL, out)
     }
 
     #[cfg(target_os = "macos")]
@@ -872,7 +898,7 @@ extern "C" fn srr_read_sample(
         let guard = r.shared.handle.lock().unwrap_or_else(|e| e.into_inner());
         let h = *guard;
         if h.is_null() {
-            return MF_E_NOT_INITIALIZED;
+            return (MF_E_NOT_INITIALIZED, out);
         }
         let mut data: *mut u8 = core::ptr::null_mut();
         let mut len: u32 = 0;
@@ -888,43 +914,109 @@ extern "C" fn srr_read_sample(
         if rc == 1 {
             let ended = if mapped == 0 { &r.video_ended } else { &r.audio_ended };
             ended.store(true, Ordering::Relaxed);
-            if !out_flags.is_null() {
-                unsafe { out_flags.write(MF_SOURCE_READERF_ENDOFSTREAM) };
-            }
-            return S_OK;
+            out.flags = MF_SOURCE_READERF_ENDOFSTREAM;
+            return (S_OK, out);
         }
         if rc != 0 {
-            return E_INVALIDARG;
+            return (E_FAIL, out);
         }
-        if !out_ts.is_null() {
-            unsafe { out_ts.write(ts) };
-        }
-        if !out_sample.is_null() {
-            let buf_obj = Box::into_raw(Box::new(MfMediaBufferObj {
-                vtable: MB_VTABLE.0.as_ptr(),
-                ref_count: AtomicU32::new(1),
-                data,
-                max_len: len,
-                cur_len: len,
-            }));
-            crate::register_com_object(buf_obj as *const c_void, 8);
-            let smp_obj = Box::into_raw(Box::new(MfSampleObj {
-                vtable: SMP_VTABLE.0.as_ptr(),
-                ref_count: AtomicU32::new(1),
-                timestamp_100ns: ts,
-                duration_100ns: duration,
-                buffer: buf_obj,
-            }));
-            crate::register_com_object(smp_obj as *const c_void, 47);
-            unsafe { out_sample.write(smp_obj as *mut c_void) };
-        } else if !data.is_null() {
-            unsafe { avf_free_buffer(data) };
-        }
-        S_OK
+        out.ts = ts;
+        let buf_obj = Box::into_raw(Box::new(MfMediaBufferObj {
+            vtable: MB_VTABLE.0.as_ptr(),
+            ref_count: AtomicU32::new(1),
+            data,
+            max_len: len,
+            cur_len: len,
+        }));
+        crate::register_com_object(buf_obj as *const c_void, 8);
+        out.sample = Box::into_raw(Box::new(MfSampleObj {
+            vtable: SMP_VTABLE.0.as_ptr(),
+            ref_count: AtomicU32::new(1),
+            timestamp_100ns: ts,
+            duration_100ns: duration,
+            buffer: buf_obj,
+        }));
+        crate::register_com_object(out.sample as *const c_void, 47);
+        (S_OK, out)
     }
 }
 
-extern "C" fn srr_flush(_this: *mut MfSourceReaderObj, _stream_idx: u32) -> i32 {
+extern "C" fn srr_read_sample(
+    this: *mut MfSourceReaderObj,
+    stream_idx: u32,
+    _control_flags: u32,
+    out_actual_idx: *mut u32,
+    out_flags: *mut u32,
+    out_ts: *mut i64,
+    out_sample: *mut *mut c_void,
+) -> i32 {
+    let r = unsafe { &*this };
+    if let Some(queue) = &r.queue {
+        if !out_actual_idx.is_null() || !out_flags.is_null() || !out_ts.is_null() || !out_sample.is_null() {
+            return E_INVALIDARG;
+        }
+        let flushes = r.state.flushes.load(Ordering::Acquire);
+        return match queue.send(Request::Read { stream_idx, flushes }) {
+            Ok(()) => S_OK,
+            Err(_) => E_FAIL,
+        };
+    }
+    let (hr, out) = read_next(&r.state, stream_idx);
+    if !out_actual_idx.is_null() { unsafe { out_actual_idx.write(out.actual) }; }
+    if !out_flags.is_null() { unsafe { out_flags.write(out.flags) }; }
+    if !out_ts.is_null() { unsafe { out_ts.write(out.ts) }; }
+    if !out_sample.is_null() {
+        unsafe { out_sample.write(out.sample.cast()) };
+    } else if !out.sample.is_null() {
+        smp_release(out.sample);
+    }
+    hr
+}
+
+/// The thread of a reader with a callback: reads in the order asked and reports through
+/// `IMFSourceReaderCallback` (3 `OnReadSample`, 4 `OnFlush`) until the reader is released.
+fn reader_thread(state: &ReaderState, callback: &ComRef, requests: std::sync::mpsc::Receiver<Request>) {
+    for request in requests {
+        // SAFETY: a COM object starts with its vtable pointer, and `callback` holds a reference.
+        let vtbl = unsafe { *(callback.0 as *const *const u64) };
+        let this = callback.0 as u64;
+        match request {
+            Request::Read { stream_idx, flushes } => {
+                if flushes != state.flushes.load(Ordering::Acquire) {
+                    continue;
+                }
+                let (hr, out) = read_next(state, stream_idx);
+                let args = [
+                    this,
+                    u64::from(hr as u32),
+                    u64::from(out.actual),
+                    u64::from(out.flags),
+                    out.ts as u64,
+                    out.sample as u64,
+                ];
+                // SAFETY: slot 3 of the callback's table.
+                let _ = hayt_rt::call_guest(unsafe { *vtbl.add(3) }, &args, 0);
+                if !out.sample.is_null() {
+                    smp_release(out.sample);
+                }
+            }
+            Request::Flush { stream_idx } => {
+                // SAFETY: slot 4 of the callback's table.
+                let _ = hayt_rt::call_guest(unsafe { *vtbl.add(4) }, &[this, u64::from(stream_idx)], 0);
+            }
+        }
+    }
+}
+
+extern "C" fn srr_flush(this: *mut MfSourceReaderObj, stream_idx: u32) -> i32 {
+    let r = unsafe { &*this };
+    // Without a callback nothing is queued: each `ReadSample` has already returned.
+    if let Some(queue) = &r.queue {
+        r.state.flushes.fetch_add(1, Ordering::AcqRel);
+        if queue.send(Request::Flush { stream_idx }).is_err() {
+            return E_FAIL;
+        }
+    }
     S_OK
 }
 
@@ -950,7 +1042,7 @@ extern "C" fn srr_get_presentation_attribute(
     if stream_idx != MF_SOURCE_READER_MEDIASOURCE || key != MF_PD_DURATION {
         return MF_E_ATTRIBUTENOTFOUND;
     }
-    let duration = unsafe { &*this }.shared.duration_100ns.max(0) as u64;
+    let duration = unsafe { &*this }.state.shared.duration_100ns.max(0) as u64;
     // PROPVARIANT: 24 bytes, u16 vt at 0 (VT_UI8 = 21), the value at 8.
     unsafe {
         out_var.write_bytes(0, 24);
@@ -980,8 +1072,80 @@ static SRR_VTABLE: SrrVTable = SrrVTable([
     srr_get_presentation_attribute as *const c_void, // 12 GetPresentationAttribute
 ]);
 
+/// A reference to a guest COM object, held by an attribute or a reader's thread.
+#[derive(PartialEq)]
+struct ComRef(*mut c_void);
+
+// SAFETY: COM objects handed to Media Foundation are used from its own threads.
+unsafe impl Send for ComRef {}
+
+impl ComRef {
+    fn new(obj: *mut c_void) -> Self {
+        // SAFETY: `obj` is a live COM object the caller passed in.
+        unsafe { com_add_ref_raw(obj) };
+        ComRef(obj)
+    }
+}
+
+impl Clone for ComRef {
+    fn clone(&self) -> Self {
+        Self::new(self.0)
+    }
+}
+
+impl Drop for ComRef {
+    fn drop(&mut self) {
+        // SAFETY: this holds one reference.
+        unsafe { com_release_raw(self.0) };
+    }
+}
+
+/// The object stored under `key` in one of our attribute stores.
+fn attribute_object(attrs: *mut c_void, key: &[u8; 16]) -> Option<ComRef> {
+    // SAFETY: a COM object starts with its vtable pointer; only our own attribute objects are read further.
+    if attrs.is_null() || unsafe { *(attrs as *const *const *const c_void) } != MF_VTABLE.0.as_ptr() {
+        return None;
+    }
+    match unsafe { lock_map(attrs as *mut MfAttributesObj) }.get(key) {
+        Some(AttrValue::Unknown(obj)) => Some(obj.clone()),
+        _ => None,
+    }
+}
+
+extern "C" fn mf_set_unknown(this: *mut MfAttributesObj, key: *const c_void, val: *mut c_void) -> i32 {
+    let Some(key) = (unsafe { read_guid(key) }) else { return E_INVALIDARG; };
+    let new = (!val.is_null()).then(|| AttrValue::Unknown(ComRef::new(val)));
+    // What was there is released after the lock: `Release` is the guest's code.
+    let old = {
+        let mut map = unsafe { lock_map(this) };
+        match new {
+            Some(v) => map.insert(key, v),
+            None => map.remove(&key),
+        }
+    };
+    drop(old);
+    S_OK
+}
+
+extern "C" fn mf_get_unknown(
+    this: *mut MfAttributesObj,
+    key: *const c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() { return E_POINTER; }
+    unsafe { out.write(core::ptr::null_mut()) };
+    let Some(key) = (unsafe { read_guid(key) }) else { return E_INVALIDARG; };
+    let Some(obj) = attribute_object(this.cast(), &key) else { return MF_E_ATTRIBUTENOTFOUND; };
+    // SAFETY: slot 0 of any COM object is `QueryInterface`.
+    let query = unsafe { **(obj.0 as *const *const u64) };
+    let (hr, _) = hayt_rt::call_guest(query, &[obj.0 as u64, riid as u64, out as u64], 0);
+    hr as i32
+}
+
 #[derive(Clone, PartialEq)]
 enum AttrValue {
+    Unknown(ComRef),
     U32(u32),
     U64(u64),
     F64(f64),
@@ -999,6 +1163,7 @@ impl AttrValue {
             AttrValue::Guid(_) => MF_ATTRIBUTE_GUID,
             AttrValue::Str(_) => MF_ATTRIBUTE_STRING,
             AttrValue::Blob(_) => MF_ATTRIBUTE_BLOB,
+            AttrValue::Unknown(_) => MF_ATTRIBUTE_IUNKNOWN,
         }
     }
 }
@@ -1082,12 +1247,14 @@ extern "C" fn mf_delete_item(this: *mut MfAttributesObj, key: *const c_void) -> 
     let Some(k) = (unsafe { read_guid(key) }) else {
         return E_INVALIDARG;
     };
-    unsafe { lock_map(this) }.remove(&k);
+    let old = unsafe { lock_map(this) }.remove(&k);
+    drop(old);
     S_OK
 }
 
 extern "C" fn mf_delete_all(this: *mut MfAttributesObj) -> i32 {
-    unsafe { lock_map(this) }.clear();
+    let old = std::mem::take(&mut *unsafe { lock_map(this) });
+    drop(old);
     S_OK
 }
 
@@ -1237,8 +1404,8 @@ extern "C" fn mf_get_count(this: *mut MfAttributesObj, out: *mut u32) -> i32 {
 extern "C" fn mf_copy_all(this: *mut MfAttributesObj, dest: *mut MfAttributesObj) -> i32 {
     if dest.is_null() { return E_POINTER; }
     let cloned = unsafe { lock_map(this) }.clone();
-    let mut dst = unsafe { lock_map(dest) };
-    *dst = cloned;
+    let old = std::mem::replace(&mut *unsafe { lock_map(dest) }, cloned);
+    drop(old);
     S_OK
 }
 
@@ -1283,7 +1450,7 @@ static MF_VTABLE: MfVTable = MfVTable([
     mf_get_blob_size as *const c_void, // 14 GetBlobSize
     mf_get_blob as *const c_void,      // 15 GetBlob
     mf_not_impl as *const c_void,      // 16 GetAllocatedBlob
-    mf_not_impl as *const c_void,      // 17 GetUnknown
+    mf_get_unknown as *const c_void,   // 17 GetUnknown
     mf_not_impl as *const c_void,      // 18 SetItem
     mf_delete_item as *const c_void,   // 19 DeleteItem
     mf_delete_all as *const c_void,    // 20 DeleteAllItems
@@ -1293,7 +1460,7 @@ static MF_VTABLE: MfVTable = MfVTable([
     mf_set_guid as *const c_void,      // 24 SetGUID
     mf_set_str as *const c_void,       // 25 SetString
     mf_set_blob as *const c_void,      // 26 SetBlob
-    mf_not_impl as *const c_void,      // 27 SetUnknown
+    mf_set_unknown as *const c_void,   // 27 SetUnknown
     mf_lock_noop as *const c_void,     // 28 LockStore
     mf_lock_noop as *const c_void,     // 29 UnlockStore
     mf_get_count as *const c_void,     // 30 GetCount
@@ -1437,6 +1604,7 @@ fn resolve_local_path(url: &str) -> Result<String, i32> {
     } else {
         url.replace('\\', "/")
     };
+    let path = crate::win32_core::norm_path(&path).to_string_lossy().into_owned();
     if !std::path::Path::new(&path).exists() {
         return Err(HRESULT_FILE_NOT_FOUND);
     }
@@ -1900,7 +2068,7 @@ extern "C" fn mf_create_source_resolver(out: *mut *mut c_void) -> i32 {
 
 extern "C" fn mf_create_source_reader(
     src: *mut c_void,
-    _attrs: *mut c_void,
+    attrs: *mut c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     if out.is_null() {
@@ -1915,14 +2083,25 @@ extern "C" fn mf_create_source_reader(
         return E_INVALIDARG;
     }
     let ms = unsafe { &*(src as *const MfMediaSourceObj) };
-    let reader = Box::into_raw(Box::new(MfSourceReaderObj {
-        vtable: SRR_VTABLE.0.as_ptr(),
-        ref_count: AtomicU32::new(1),
+    let state = std::sync::Arc::new(ReaderState {
         shared: std::sync::Arc::clone(&ms.shared),
         video_selected: AtomicBool::new(ms.shared.has_video),
         audio_selected: AtomicBool::new(ms.shared.has_audio),
         video_ended: AtomicBool::new(false),
         audio_ended: AtomicBool::new(false),
+        flushes: AtomicU32::new(0),
+    });
+    let queue = attribute_object(attrs, &MF_SOURCE_READER_ASYNC_CALLBACK).map(|callback| {
+        let (queue, requests) = std::sync::mpsc::channel();
+        let state = std::sync::Arc::clone(&state);
+        std::thread::spawn(move || reader_thread(&state, &callback, requests));
+        queue
+    });
+    let reader = Box::into_raw(Box::new(MfSourceReaderObj {
+        vtable: SRR_VTABLE.0.as_ptr(),
+        ref_count: AtomicU32::new(1),
+        state,
+        queue,
     })) as *mut c_void;
     crate::register_com_object(reader, 13);
     unsafe { out.write(reader) };

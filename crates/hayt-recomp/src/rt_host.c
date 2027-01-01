@@ -593,7 +593,7 @@ void rt_resume(const u64 *gpr, const X128 *xmm, u64 rip, u64 ret) {
   rt_frames = fr; rt_cur = fr->cur; rt_cur_imp = (const RtImport *)fr->cur_imp; rt_run = c; rt_cb_top = (RtCb *)fr->cb;
   rt_resume_va = rip; rt_resume_ret_va = ret; rt_resume_call = is_function_start(rip);
   rt_fp_guest();
-  longjmp(fr->jb, 1);
+  _longjmp(fr->jb, 1); /* the frame was saved by _setjmp: plain longjmp would set a signal mask it never stored */
 }
 
 /* After the longjmp, in a frame whose function was asked to "call" `rt_resume_va`. */

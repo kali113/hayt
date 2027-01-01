@@ -91,7 +91,7 @@ unsafe fn read_wcstr(p: *const u16) -> String {
 }
 
 fn normalize_path(raw: &str) -> String {
-    raw.replace('\\', "/")
+    crate::win32_core::norm_path(raw).to_string_lossy().into_owned()
 }
 
 extern "C" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {

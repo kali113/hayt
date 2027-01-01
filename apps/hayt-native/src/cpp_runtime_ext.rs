@@ -58,6 +58,9 @@ extern "C" fn mt_suspend_thread(h: *mut c_void) -> u32 {
 }
 
 extern "C" fn mt_resume_thread(h: *mut c_void) -> u32 {
+    if let Some(before) = crate::win32_core::resume_created(h) {
+        return before;
+    }
     let port = thread_ports().lock().unwrap_or_else(|e| e.into_inner()).get(&(h as u64)).copied();
     let Some(p) = port else { return u32::MAX };
     if unsafe { thread_resume(p) } == 0 { 0 } else { u32::MAX }
@@ -228,15 +231,6 @@ extern "C" fn ext_wcsftime(buf: *mut u16, max: usize, fmt: *const u16, tm: *cons
     cp
 }
 
-extern "C" fn ext_c_specific_handler(
-    _exc_rec: *const c_void,
-    _est_frame: u64,
-    _ctx: *mut c_void,
-    _disp_ctx: *mut c_void,
-) -> i32 {
-    1 // ExceptionContinueSearch
-}
-
 unsafe extern "C" fn ext_intrinsic_setjmp(cpu: *mut Cpu) {
     // Win64 jmp_buf (256 bytes): save Frame, RBX, RSP, RBP, RSI, RDI, R12-R15, RIP.
     let c = unsafe { &mut *cpu };
@@ -273,7 +267,6 @@ pub fn imports() -> Vec<Import> {
         Import { name: "GetThreadContext", binding: Binding::Typed(ext_get_thread_context as *const c_void, "ii>w") },
         Import { name: "SetThreadContext", binding: Binding::Typed(ext_set_thread_context as *const c_void, "ii>w") },
         Import { name: "wcsftime", binding: Binding::Typed(ext_wcsftime as *const c_void, "iiii>i") },
-        Import { name: "__C_specific_handler", binding: Binding::Typed(ext_c_specific_handler as *const c_void, "iiii>w") },
         Import { name: "__intrinsic_setjmp", binding: Binding::Raw(ext_intrinsic_setjmp) },
         Import { name: "longjmp", binding: Binding::Typed(ext_longjmp as *const c_void, "ii>v") },
         Import { name: "OpenThread", binding: Binding::Typed(mt_open_thread as *const c_void, "iii>i") },

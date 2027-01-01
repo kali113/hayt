@@ -22,6 +22,7 @@ use core::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::win32_core::norm_path;
 use hayt_rt::{Binding, Import};
 
 unsafe fn read_wcstr(p: *const u16) -> String {
@@ -61,10 +62,6 @@ unsafe fn write_cstr(dst: *mut u8, cap: usize, s: &str) -> u32 {
         dst.add(n).write(0);
     }
     n as u32
-}
-
-fn norm_path(p: &str) -> PathBuf {
-    PathBuf::from(p.replace('\\', "/"))
 }
 
 // ============================================================================

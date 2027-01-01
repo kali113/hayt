@@ -34,3 +34,7 @@ extern "C" uint64_t _start(void) {
     }
     return 0;
 }
+
+/* The type descriptor of `int` points at type_info's table, which the runtime DLL exports as data: a
+ * definition of our own satisfies the linker, and matching a catch never reads it. */
+extern "C" void *const type_info_vftable asm("??_7type_info@@6B@") = 0;

@@ -8,6 +8,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use core::ffi::{c_char, c_void};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
@@ -240,6 +241,8 @@ struct OnexitTable {
 }
 
 static ATEXIT_LIST: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// What each `_onexit_table_t` holds, by its address.
+static ONEXIT_TABLES: Mutex<BTreeMap<usize, Vec<u64>>> = Mutex::new(BTreeMap::new());
 static THREAD_ATEXIT_LIST: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 extern "C" fn crt_initialize_onexit_table(table: *mut OnexitTable) -> i32 {
@@ -253,15 +256,29 @@ extern "C" fn crt_initialize_onexit_table(table: *mut OnexitTable) -> i32 {
             end: core::ptr::null_mut(),
         });
     }
+    ONEXIT_TABLES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(table as usize));
     0
 }
 
-extern "C" fn crt_register_onexit_function(_table: *mut OnexitTable, func: u64) -> i32 {
-    if func == 0 {
+extern "C" fn crt_register_onexit_function(table: *mut OnexitTable, func: u64) -> i32 {
+    if table.is_null() || func == 0 {
         return -1;
     }
-    ATEXIT_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(func);
+    let mut tables = ONEXIT_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    tables.entry(table as usize).or_default().push(func);
     0
+}
+
+extern "C" fn crt_execute_onexit_table(table: *mut OnexitTable) -> i32 {
+    if table.is_null() {
+        return -1;
+    }
+    // Taken first: a function may register another, and the guest must run without the lock.
+    loop {
+        let next = ONEXIT_TABLES.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(table as usize)).and_then(Vec::pop);
+        let Some(f) = next else { return 0 };
+        let _ = hayt_rt::call_guest(f, &[], 0);
+    }
 }
 
 extern "C" fn crt_atexit(func: u64) -> i32 {
@@ -284,6 +301,12 @@ fn run_atexit_callbacks() {
         list.drain(..).rev().collect()
     };
     for f in funcs {
+        let _ = hayt_rt::call_guest(f, &[], 0);
+    }
+    // Tables nobody executed: the host has no module unload to do it.
+    loop {
+        let next = ONEXIT_TABLES.lock().unwrap_or_else(|e| e.into_inner()).values_mut().find_map(Vec::pop);
+        let Some(f) = next else { break };
         let _ = hayt_rt::call_guest(f, &[], 0);
     }
     let tfuncs: Vec<u64> = {
@@ -380,6 +403,7 @@ pub fn imports() -> Vec<Import> {
         Import { name: "_initterm_e", binding: Binding::Typed(crt_initterm_e as *const c_void, "ii>w") },
         Import { name: "_invalid_parameter_noinfo", binding: Binding::Typed(crt_invalid_parameter_noinfo as *const c_void, ">v") },
         Import { name: "_invalid_parameter_noinfo_noreturn", binding: Binding::Typed(crt_invalid_parameter_noinfo_noreturn as *const c_void, ">v") },
+        Import { name: "_execute_onexit_table", binding: Binding::Typed(crt_execute_onexit_table as *const c_void, "i>w") },
         Import { name: "_register_onexit_function", binding: Binding::Typed(crt_register_onexit_function as *const c_void, "ii>w") },
         Import { name: "_register_thread_local_exe_atexit_callback", binding: Binding::Typed(crt_register_thread_local_exe_atexit_callback as *const c_void, "i>v") },
         Import { name: "_seh_filter_exe", binding: Binding::Typed(crt_seh_filter_exe as *const c_void, "ii>w") },

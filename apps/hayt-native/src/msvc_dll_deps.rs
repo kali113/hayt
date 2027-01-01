@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::win32_core::norm_path;
 use hayt_rt::{Binding, Import};
 
 unsafe extern "C" {
@@ -63,10 +64,6 @@ unsafe fn write_wcstr(dst: *mut u16, cap: usize, s: &str) -> i32 {
     (n + 1) as i32
 }
 
-fn norm_path(raw: &str) -> PathBuf {
-    PathBuf::from(raw.replace('\\', "/"))
-}
-
 // ============================================================================
 // Math / convert / utility / heap / runtime
 // ============================================================================
@@ -93,22 +90,16 @@ extern "C" fn dep_callnewh(sz: usize) -> i32 {
     r as i32
 }
 extern "C" fn dep_seh_filter_dll(_code: u32, _ep: *const c_void) -> i32 { 0 }
-extern "C" fn dep_execute_onexit_table(_table: *mut c_void) -> i32 { 0 }
 
 extern "C" fn dep_beginthreadex(
     _sa: *const c_void,
     _stack: u32,
     start: u64,
     arg: u64,
-    _flags: u32,
+    flags: u32,
     out_tid: *mut u32,
 ) -> *mut c_void {
-    if start == 0 { return core::ptr::null_mut(); }
-    let jh = std::thread::spawn(move || {
-        let _ = hayt_rt::call_guest(start, &[arg], 0);
-    });
-    if !out_tid.is_null() { unsafe { out_tid.write(1) }; }
-    Box::into_raw(Box::new(jh)).cast()
+    crate::win32_core::create_thread(start, arg, flags, out_tid)
 }
 extern "C" fn dep_endthreadex(_code: u32) {}
 
@@ -600,7 +591,6 @@ pub fn imports() -> Vec<Import> {
         Import { name: "_callnewh", binding: Binding::Typed(dep_callnewh as *const c_void, "i>w") },
         Import { name: "_set_new_handler", binding: Binding::Typed(dep_set_new_handler as *const c_void, "i>i") },
         Import { name: "_seh_filter_dll", binding: Binding::Typed(dep_seh_filter_dll as *const c_void, "ii>w") },
-        Import { name: "_execute_onexit_table", binding: Binding::Typed(dep_execute_onexit_table as *const c_void, "i>w") },
         Import { name: "_beginthreadex", binding: Binding::Typed(dep_beginthreadex as *const c_void, "iiiiii>i") },
         Import { name: "_endthreadex", binding: Binding::Typed(dep_endthreadex as *const c_void, "i>v") },
         Import { name: "isupper", binding: Binding::Typed(dep_isupper as *const c_void, "i>w") },

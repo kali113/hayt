@@ -8,6 +8,9 @@
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::cell::Cell;
+use std::net::IpAddr;
+
+use hayt_core::netrule;
 
 use hayt_rt::{Binding, Import};
 
@@ -17,6 +20,9 @@ const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23; // Windows AF_INET6
 const BSD_AF_INET6: u8 = 30; // macOS AF_INET6
 const WSAHOST_NOT_FOUND: i32 = 11001;
+const WSAEINVAL: i32 = 10022;
+const WSAEADDRNOTAVAIL: i32 = 10049;
+const WSAENETUNREACH: i32 = 10051;
 const SOL_SOCKET_WIN: i32 = 0xffff;
 const SOL_SOCKET_BSD: c_int = 0xffff;
 const FIONBIO: u32 = 0x8004_667e;
@@ -215,13 +221,71 @@ extern "C" fn ws_socket(af: i32, ty: i32, proto: i32) -> u64 {
     }
 }
 
+// A title reaches loopback only, by the rule normal Hayt applies (`hayt_core::netrule`), with the same errors.
+
+/// The address in a Windows `sockaddr_in` or `sockaddr_in6` of `len` bytes.
+fn win_ip(addr: *const u8, len: i32) -> Option<IpAddr> {
+    let len = usize::try_from(len).ok()?;
+    if addr.is_null() || len < 4 {
+        return None;
+    }
+    // SAFETY: the title passes `len` readable bytes.
+    let b = unsafe { core::slice::from_raw_parts(addr, len) };
+    match u16::from_le_bytes([b[0], b[1]]) {
+        AF_INET if len >= 16 => Some(<[u8; 4]>::try_from(&b[4..8]).ok()?.into()),
+        AF_INET6 if len >= 28 => Some(<[u8; 16]>::try_from(&b[8..24]).ok()?.into()),
+        _ => None,
+    }
+}
+
+/// True for a loopback destination; otherwise sets `WSAENETUNREACH`, before anything reaches the system.
+fn reachable(addr: *const u8, len: i32) -> bool {
+    let ok = win_ip(addr, len).is_some_and(netrule::loopback);
+    if !ok {
+        set_wsa_err(WSAENETUNREACH);
+    }
+    ok
+}
+
+/// A connection-oriented socket, whose sends go to the peer `connect` vetted.
+fn is_stream(s: u64) -> bool {
+    const SO_TYPE: c_int = 0x1008;
+    const SOCK_STREAM: c_int = 1;
+    let (mut kind, mut len): (c_int, c_uint) = (0, 4);
+    // SAFETY: an int and its size.
+    let r = unsafe { getsockopt(s as c_int, SOL_SOCKET_BSD, SO_TYPE, (&raw mut kind).cast(), &mut len) };
+    r == 0 && kind == SOCK_STREAM
+}
+
 extern "C" fn ws_bind(s: u64, addr: *const u8, len: i32) -> i32 {
-    let (bsd, n) = win_to_bsd_sa(addr, len);
+    let ip = win_ip(addr, len);
+    let local = ip.and_then(netrule::narrowed_bind);
+    if local.is_none() && !ip.is_some_and(netrule::loopback) {
+        set_wsa_err(WSAEADDRNOTAVAIL);
+        return SOCKET_ERROR;
+    }
+    let (mut bsd, n) = win_to_bsd_sa(addr, len);
+    // All interfaces become loopback, so nothing on the network can connect in.
+    match local {
+        Some(IpAddr::V4(ip)) => bsd[4..8].copy_from_slice(&ip.octets()),
+        Some(IpAddr::V6(ip)) => bsd[8..24].copy_from_slice(&ip.octets()),
+        None => {}
+    }
+    // SAFETY: a BSD sockaddr of `n` bytes.
     let r = unsafe { bind(s as c_int, bsd.as_ptr(), n) };
     if r < 0 { set_wsa_err(map_errno(last_host_errno())); SOCKET_ERROR } else { 0 }
 }
 
 extern "C" fn ws_listen(s: u64, backlog: i32) -> i32 {
+    // The system would listen on every interface from an unbound socket; Windows refuses one.
+    let mut name = [0u8; 128];
+    let mut name_len: c_uint = 128;
+    // SAFETY: a buffer of `name_len` bytes.
+    let named = unsafe { getsockname(s as c_int, name.as_mut_ptr(), &mut name_len) };
+    if named == 0 && name[2] == 0 && name[3] == 0 {
+        set_wsa_err(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
     let r = unsafe { listen(s as c_int, backlog) };
     if r < 0 { set_wsa_err(map_errno(last_host_errno())); SOCKET_ERROR } else { 0 }
 }
@@ -239,6 +303,9 @@ extern "C" fn ws_accept(s: u64, addr: *mut u8, len: *mut i32) -> u64 {
 }
 
 extern "C" fn ws_connect(s: u64, addr: *const u8, len: i32) -> i32 {
+    if !reachable(addr, len) {
+        return SOCKET_ERROR;
+    }
     let (bsd, n) = win_to_bsd_sa(addr, len);
     let r = unsafe { connect(s as c_int, bsd.as_ptr(), n) };
     if r < 0 { set_wsa_err(map_errno(last_host_errno())); SOCKET_ERROR } else { 0 }
@@ -260,8 +327,13 @@ extern "C" fn ws_send(s: u64, buf: *const c_void, len: i32, flags: i32) -> i32 {
 }
 
 extern "C" fn ws_sendto(s: u64, buf: *const c_void, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+    if !to.is_null() && !is_stream(s) && !reachable(to, tolen) {
+        return SOCKET_ERROR;
+    }
     let (bsd, n) = win_to_bsd_sa(to, tolen);
-    let r = unsafe { sendto(s as c_int, buf, len.max(0) as usize, flags, bsd.as_ptr(), n) };
+    let to_ptr = if to.is_null() { core::ptr::null() } else { bsd.as_ptr() };
+    let n = if to.is_null() { 0 } else { n };
+    let r = unsafe { sendto(s as c_int, buf, len.max(0) as usize, flags, to_ptr, n) };
     if r < 0 { set_wsa_err(map_errno(last_host_errno())); SOCKET_ERROR } else { r as i32 }
 }
 
