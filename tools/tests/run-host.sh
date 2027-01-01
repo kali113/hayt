@@ -189,7 +189,8 @@ for test_script in \
     tools/tests/redstone-hud.sh \
     tools/tests/sampler-lod-bias.sh \
     tools/tests/as-heap.sh \
-    tools/tests/arm64ec-mem.sh
+    tools/tests/arm64ec-mem.sh \
+    tools/tests/wine-longjmp-masks.sh
 do
     step "$test_script"
     sh "$test_script"

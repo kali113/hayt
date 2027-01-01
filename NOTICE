@@ -731,6 +731,16 @@ Sound, storage and Wine credit, changes of 1 January 2027 (GPL-3.0-or-later)
   (https://github.com/MarvinCdr/WinMac_M1_M2, commit 5f429bcf by bgrishin).
   Contains code from WinMac by sahib453 and the WinMac contributors
   https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/wine-ntdll-macos-longjmp-keeps-masks.patch and
+  tools/tests/wine-longjmp-masks.sh: from WinMac PR #883 by iMonZ.
+  Contains code from WinMac by sahib453 and the WinMac contributors
+  https://github.com/sahib453/WinMac
+- tools/macos/patches-wine12/ntdll-try-leaves-signal-mask.patch (the setjmp
+  side): from Florida Driving Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim),
+  by way of AeroFrame (Copyright (C) 2026 AeroFrame contributors,
+  https://github.com/JuanMediaBuyer/AeroFrame).
+  Both patches are LGPL-2.1-or-later, as Wine.
 
 No game files
 -------------
