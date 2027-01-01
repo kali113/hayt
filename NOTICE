@@ -669,6 +669,9 @@ Shader translation fixes adapted from ZhongDev's fork of macbox-gdk
 GPL-3.0-or-later), changed for Hayt:
 - crates/hayt-shader/src/resource.rs (commit cafd6c9): a global address's
   offset follows a VGPR write only where every lane of the access ran it.
+- crates/hayt-shader/src/emit/lower.rs (commit 2fe4935): a lane mask held as a
+  number tests the high dword its uses read, and is refused where that is not
+  known.
 
 The bound a conservative depth output declares to the GPU
 (crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by
