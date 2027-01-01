@@ -745,6 +745,11 @@ Crash guards, changes of 1 January 2027 (GPL-3.0-or-later)
   Sim by RobinWithoutBatman
   (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/reset_order.rs: a graphics reset needs both
+  answers, adapted from Florida Driving
+  Sim by RobinWithoutBatman
+  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
+  GPL-3.0-or-later), changed for Hayt.
 
 No game files
 -------------
