@@ -682,15 +682,6 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
-    // And the first active lane read under a narrowed EXEC (`HAYT_FIRST_ACTIVE_LANE`); off, nothing.
-    let key = if options.first_active {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"first active lane");
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
     // And lane-dependent inputs kept out of the values one per console wave
     // (`HAYT_HALVES_UNIFORM_STRICT=1`); off, nothing.
     let key = if options.halves_uniform_strict {
@@ -1147,7 +1138,6 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         uniform_first: crate::mac_switches::uniform_first(),
-        first_active: crate::mac_switches::first_active(),
         halves_order: false,
         // Per program ([`host_shader_with_path`]).
         fenced_counts: false,
@@ -2029,7 +2019,6 @@ mod tests {
             hayt_shader::emit::Options { no_loop_discard: true, ..off },
             hayt_shader::emit::Options { meet_together: true, ..off },
             hayt_shader::emit::Options { first_lane: true, ..off },
-            hayt_shader::emit::Options { first_active: true, ..off },
             hayt_shader::emit::Options { typed_fuse: true, ..off },
             hayt_shader::emit::Options { guarded_texture_waterfall: true, ..off },
             hayt_shader::emit::Options { texture_width_waterfall: true, ..off },

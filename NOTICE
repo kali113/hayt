@@ -443,12 +443,6 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/sahib453/WinMac, commits 970b8a2 and e31bcc0 by kyrod,
   GPL-3.0-or-later), changed for Hayt: recorded in the stream, always on.
 
-- crates/hayt-shader/src/emit/lower/first_active.rs and
-  first_active_tests.rs (`HAYT_FIRST_ACTIVE_LANE`): the first active lane of a
-  narrowed EXEC, from WinMac PR #721 (https://github.com/sahib453/WinMac,
-  GPL-3.0-or-later) by way of florida-driving-sim (GPL-3.0-or-later), changed
-  for Hayt.
-
 - bridge/metal/read-ahead.h and crates/hayt-hle/src/read_ahead.rs
   (`HAYT_NO_READ_AHEAD`): no macOS read-ahead in the title's archives, from
   WinMac PR #826 by Gabom4 (https://github.com/sahib453/WinMac,
