@@ -3212,6 +3212,119 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     m.release(counts.handle);
 }
 
+/// Finite coordinates far outside a scene are ordinary triangles to D3D12: only a NaN x makes one inactive, and
+/// an update may not turn an active one inactive or back. So vertices that go beyond 100,000 and return are hit
+/// again after the refit, and a huge triangle is hit where it crosses the view. Random squares of a grid.
+#[test]
+fn vertices_far_outside_the_scene_stay_in_a_refitted_structure() {
+    use crate::rt::{Described, Geometry, Job};
+    let name = "vertices_far_outside_the_scene_stay_in_a_refitted_structure";
+    let Some(m) = bridge(name) else { return };
+    rt::switches_for_test(7);
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    // 8x8 squares over the unit square at z 0, each its own two triangles: 256 of the view's rays a square.
+    const SIDE: usize = 8;
+    const VERTICES: u32 = (6 * SIDE * SIDE) as u32;
+    let vb = 0x1000usize;
+    // A square of `away` has its corners moved out by `far`.
+    let place = |away: u64, far: f32| {
+        for q in 0..SIDE * SIDE {
+            for (v, (dx, dy)) in [(0, 0), (1, 0), (0, 1), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
+                let x = ((q % SIDE + dx) as f32) / SIDE as f32 + if away >> q & 1 != 0 { far } else { 0.0 };
+                let y = ((q / SIDE + dy) as f32) / SIDE as f32;
+                for (k, c) in [x, y, 0.0].into_iter().enumerate() {
+                    memory.words()[vb / 4 + 3 * (6 * q + v) + k] = c.to_bits();
+                }
+            }
+        }
+    };
+    let (bottom, top) = (base + 0xD_0000, base + 0xD_1000);
+    let level = |flags: u32| Job {
+        dest: bottom,
+        top: false,
+        flags,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 0, vertex_format: 6, transform: 0, indices: 0, vertices: VERTICES, ib: 0, vb: base + vb as u64, stride: 12, swap: false },
+            vertex_len: 12 * u64::from(VERTICES),
+            index_len: 0,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let over = || {
+        let mut d = [0u32; 16];
+        (d[0], d[5], d[10]) = (1.0f32.to_bits(), 1.0f32.to_bits(), 1.0f32.to_bits());
+        d[12] = 0x77 | 0xFF << 24;
+        d[14] = bottom as u32;
+        d[15] = (bottom >> 32) as u32;
+        Job { dest: top, top: true, flags: 0, count: 1, geometries: Vec::new(), instances: vec![d] }
+    };
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    // Builds or updates the bottom level and counts the hits of 256x256 rays straight down from -0.5 to 1.5.
+    let mut kept = Vec::new();
+    let mut hits = |flags: u32| -> u32 {
+        let mut s = Stream::default();
+        let (more, _pins) = memory::collecting(|| {
+            let mut kept = rt::record_jobs(m, &mut s, vec![level(flags)], false);
+            kept.extend(rt::record_jobs(m, &mut s, vec![over()], false));
+            kept
+        });
+        kept.extend(more);
+        // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+        unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+        s.rt_view(rt::structure(top).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [0.5, 0.5, 1.0, 10.0, -1.0, 1.0]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        // SAFETY: as above; the GPU is done.
+        unsafe { (counts.cpu as *const u32).read_volatile() }
+    };
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let whole = (256 * SIDE * SIDE) as u32;
+    let want = |away: u64| whole - 256 * away.count_ones();
+    let refits = rt::stage3()[0];
+    let mut wrong = Vec::new();
+    for round in 0..40 {
+        // Beyond the old limit, far beyond it, near the end of the range, and infinite.
+        let far = [2.0e5f32, -3.0e6, 1.0e12, 1.0e30, f32::INFINITY, f32::NEG_INFINITY][round % 6];
+        let (first, then) = (random(), random() & random());
+        place(first, far);
+        let built = hits(1);
+        place(then, far);
+        let refitted = hits(1 | 0x20);
+        place(0, far);
+        let back = hits(1 | 0x20);
+        if (built, refitted, back) != (want(first), want(then), whole) {
+            wrong.push((round, far, [built, refitted, back], [want(first), want(then), whole]));
+        }
+    }
+    assert!(rt::stage3()[0] - refits >= 80, "the updates were refits");
+    assert!(wrong.is_empty(), "{} of 40 rounds: {:?}", wrong.len(), &wrong[..wrong.len().min(4)]);
+    // One triangle far larger than the view crosses all of it; one vertex with no finite x leaves it out.
+    for far in [2.0e5f32, 1.0e8, 1.0e18] {
+        memory.words()[vb / 4..vb / 4 + 3 * VERTICES as usize].fill(0);
+        for (k, c) in [-far, -far, 0.0, 3.0 * far, -far, 0.0, -far, 3.0 * far, 0.0].into_iter().enumerate() {
+            memory.words()[vb / 4 + k] = c.to_bits();
+        }
+        assert_eq!(hits(1), 65536, "a triangle of {far} covers the view");
+    }
+    memory.words()[vb / 4] = f32::NAN.to_bits();
+    assert_eq!(hits(1), 0, "a NaN x makes it inactive");
+    rt::switches_for_test(0);
+    drop(kept);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
 /// `HAYT_METAL_RT_TOP_REFIT`: a top level built again where it stands is a refit while its entries keep their places, and
 /// then the rays hit what they hit in one built in full for the same entries: after all of them moved a little, after a few went,
 /// came or were given another place, bottom level, ID or mask. Entries that moved too far, or a refit too many in a row, make a full build.
