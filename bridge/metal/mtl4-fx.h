@@ -2174,6 +2174,9 @@ static BOOL present_mtl4_body(
 
 #else
 
+// The Metal 3 presenter takes the scene without its HUD too (Redstone), so builds without Metal 4 need it.
+#include "fg-scene.h"
+
 static int mtl4_fx_enabled(void) { return 0; }
 static BOOL fg_risk_wanted(void) { return YES; }
 static void mtl4_fx_init(void) {}
