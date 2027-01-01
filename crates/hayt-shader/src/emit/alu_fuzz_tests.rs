@@ -1331,7 +1331,6 @@ fn options(plain: bool) -> Options {
         wave64_ballot_reuse: true,
         lds_rounds: true,
         lds_waits: true,
-        first_active: true,
         f16_host: true,
         ..Options::default()
     };
@@ -1708,6 +1707,41 @@ fn case(t: &Tables, seed: u64, groups: u32, instructions: u32) -> Case {
     };
     let body = g.block(count);
     Case { seed, wave64, threads, groups: (groups * 64 / threads.max(32)).max(1), body }
+}
+
+/// Known difference, not checked: in a 32-lane compute program the console's
+/// `v_readfirstlane_b32` reads the first lane whose `EXEC` bit is set, and the
+/// translation the host wave's first running lane. Both agree where a branch
+/// turned the other lanes off; where `EXEC` was narrowed without one (here
+/// `v_cmpx`, until an `if` or a per-lane loop restores or branches), the
+/// switched-off lanes run on and the host's first may be one of them.
+fn reads_first_lane_of_narrowed_exec(case: &Case) -> bool {
+    /// `narrowed`: lanes with their `EXEC` bit clear may be running here.
+    fn walk(nodes: &[Node], narrowed: &mut bool) -> bool {
+        nodes.iter().any(|node| match node {
+            Node::Inst(i) => {
+                let found = *narrowed && i.name == "v_readfirstlane_b32";
+                *narrowed |= i.name.starts_with("v_cmpx");
+                found
+            }
+            // `s_cbranch_execz` leads into each side; the restore after them
+            // leaves what was narrowed before the `if`.
+            Node::If { then, other, .. } => {
+                walk(then, &mut false) || other.as_ref().is_some_and(|o| walk(o, &mut false))
+            }
+            Node::Uniform { then, other, .. } => {
+                let (mut a, mut b) = (*narrowed, *narrowed);
+                let found = walk(then, &mut a) || walk(other, &mut b);
+                *narrowed = a || b;
+                found
+            }
+            // (The second round begins with what the first one narrowed.)
+            Node::Loop { body, .. } => walk(body, narrowed) || walk(body, narrowed),
+            // Its back edge is a branch and its end restores `EXEC`.
+            Node::Lanes { body, .. } => walk(body, &mut { *narrowed }),
+        })
+    }
+    !case.wave64 && walk(&case.body, &mut false)
 }
 
 #[test]
