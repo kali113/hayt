@@ -762,3 +762,38 @@ fn a_byte_of_the_thread_id_does_not_name_the_console_wave() {
         assert!(!in_lockstep(&words, 320), "{name} of a byte");
     }
 }
+
+/// [`whole_wave_value_read_after`]'s `if` with `write` of v2 in every lane
+/// before v2 is stored.
+fn written_before_the_read(write: &[u32]) -> Vec<u32> {
+    let mut w = start();
+    w.extend([SAVE, INSIDE, execz(BODY.len() as u32 - 1)]);
+    w.extend(BODY);
+    w.extend(store(1, 0));
+    w.extend(write);
+    w.extend(store(2, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Where every lane writes v2 with something of its old value (a MAC's sum,
+/// a half of it, one lane of it), what the whole-wave code left is still
+/// read; a write of all of it ends that.
+#[test]
+fn a_write_that_keeps_some_of_the_old_value_leaves_it_read() {
+    for (what, write, walked) in [
+        ("v_mov_b32 v2, 0", &[0x7E04_0280][..], true),
+        ("v_fmac_f32 v2, v0, v0", &[0x5604_0100], false),
+        ("v_mac_f32 v2, v0, v0", &[0x3E04_0100], false),
+        ("v_mov_b32_sdwa v2, v0 (word 0, the rest kept)", &[0x7E04_02F9, 0x0004_1400], false),
+        ("v_writelane_b32 v2, s6, 0", &[0xD761_0002, 128 << 9 | 6], false),
+    ] {
+        let words = written_before_the_read(write);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = gfx10::decode(&code).expect("decode").iter().map(|i| i.text(true)).collect();
+        let name = what.split([' ', '(']).next().unwrap_or(what).trim_end_matches("_sdwa");
+        assert!(text.iter().any(|t| t.starts_with(name)), "{what}: {text:#?}");
+        let on = translated(&words, 64, true, false, walking(true));
+        assert_eq!(on.is_ok(), walked, "{what}: {:?}", on.err());
+    }
+}

@@ -676,6 +676,8 @@ GPL-3.0-or-later), changed for Hayt:
   for a region in a loop.
 - crates/hayt-shader/src/emit/lockstep.rs (commit fc01a0a): a compare of part
   of the thread id names no console wave.
+- crates/hayt-shader/src/emit/walk.rs (commit f4beea1): a write made of the old
+  destination is a read of it.
 
 The bound a conservative depth output declares to the GPU
 (crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by
