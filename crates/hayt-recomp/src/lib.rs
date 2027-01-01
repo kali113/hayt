@@ -11,6 +11,28 @@ pub const RT_HOST_C: &str = include_str!("rt_host.c");
 pub const RT_UNIT_C: &str = include_str!("rt_unit.c");
 pub const HARNESS_H: &str = include_str!("harness.h");
 
+/// What `hayt-native` hands clang for every translated file and the runtime beside it (without `-c`, `-o` and `-I`).
+/// Here rather than in the host so that the tests compile with exactly these.
+pub const NATIVE_CFLAGS: &[&str] = &[
+    "-arch",
+    "arm64",
+    "-O2",
+    // x86 code multiplies and adds in two steps, and the translator's tests compile
+    // without fusing them; the game has to match both.
+    "-ffp-contract=off",
+    // x86 keeps stores in order and loads in order; ARM does not unless the accesses say so (rt.h,
+    // "Memory ordering"). Without this, lock-free code in the title reads stale data.
+    "-DRT_TSO",
+    // The NEON fast paths of rt_vec.h, bit for bit the same as the scalar helpers (tests/neon_helpers.rs).
+    "-DRT_NEON_HELPERS",
+    "-fPIC",
+    "-Wno-unused-label",
+    "-Wno-unused-variable",
+    "-Wno-unused-but-set-variable",
+    "-Wno-parentheses-equality",
+    "-Wno-incompatible-pointer-types",
+];
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};

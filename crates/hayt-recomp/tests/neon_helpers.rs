@@ -39,6 +39,20 @@ fn neon_fast_paths_match_scalar_bits() {
     }
 }
 
+/// The same, with the flags `hayt-native` compiles the title with.
+#[test]
+fn neon_fast_paths_match_scalar_bits_with_the_native_flags() {
+    let dir = workdir("neon_helpers_native");
+    write_runtime(&dir);
+    let src = dir.join("neon_helpers.c");
+    std::fs::copy(repo_root().join("crates/hayt-recomp/tests/fixtures/neon_helpers.c"), &src).unwrap();
+    let exe = dir.join("neon_helpers");
+    run(Command::new("clang").args(hayt_recomp::NATIVE_CFLAGS).arg("-w").arg("-I").arg(&dir).arg(&src).arg("-o").arg(&exe));
+    let out = run(Command::new(&exe).arg("200000"));
+    eprintln!("{out}");
+    assert!(out.contains("PASS: 0 mismatches"), "{out}");
+}
+
 /// Without the define (`HAYT_LIFT_NEON_HELPERS=0`), the scalar helpers keep their names.
 #[test]
 fn default_build_keeps_scalar_names() {

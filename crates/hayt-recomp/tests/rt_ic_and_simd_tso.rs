@@ -247,3 +247,28 @@ fn simd_128bit_loads_and_stores_omit_dmb_under_rt_tso() {
         "scalar sld32/sst32 must still emit ldar/ldapr/stlr under -DRT_TSO:\n{asm}"
     );
 }
+
+/// x86 keeps stores in order and loads in order, so lifted code that shares memory between threads needs release
+/// stores and acquire loads. This compiles a lifted unit with exactly what `hayt-native` hands clang.
+#[test]
+fn the_native_flags_order_shared_memory() {
+    if !have_tools() {
+        eprintln!("skipped: needs Rosetta 2 and clang");
+        return;
+    }
+    let cases = [case("native_flags", "load_store", Kind::Int, |a, _| {
+        a.mov(eax, dword_ptr(rcx))?;
+        a.mov(dword_ptr(rdx), eax)?;
+        a.ret()
+    })];
+    let (dir, _) = prepare("native_flags_asm", &cases, 0);
+    write_runtime(&dir);
+    let asm = run(Command::new("clang")
+        .args(hayt_recomp::NATIVE_CFLAGS)
+        .args(["-S", "-o", "-", "-I"])
+        .arg(&dir)
+        .arg(dir.join("unit.c")));
+    let has = |ops: &[&str]| asm.lines().any(|l| ops.iter().any(|op| l.trim_start().starts_with(op)));
+    assert!(has(&["ldar", "ldapr"]), "the shared load is not an acquire load:\n{asm}");
+    assert!(has(&["stlr"]), "the shared store is not a release store:\n{asm}");
+}

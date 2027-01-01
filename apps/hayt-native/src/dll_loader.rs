@@ -61,7 +61,7 @@ impl DllExportIndex {
     }
 }
 
-/// Compiles translated sources: `-O2` ARM64, objects kept between runs.
+/// Compiles translated sources with [`hayt_recomp::NATIVE_CFLAGS`], objects kept between runs.
 #[cfg(target_os = "macos")]
 pub fn compile(
     work: &Path,
@@ -70,20 +70,7 @@ pub fn compile(
     extra_cflags: &[&str],
     extra_ldflags: &[&str],
 ) -> Result<()> {
-    let mut cflags = vec![
-        "-arch",
-        "arm64",
-        "-O2",
-        // x86 code multiplies and adds in two steps, and the translator's tests compile
-        // without fusing them; the game has to match both.
-        "-ffp-contract=off",
-        "-fPIC",
-        "-Wno-unused-label",
-        "-Wno-unused-variable",
-        "-Wno-unused-but-set-variable",
-        "-Wno-parentheses-equality",
-        "-Wno-incompatible-pointer-types",
-    ];
+    let mut cflags = hayt_recomp::NATIVE_CFLAGS.to_vec();
     cflags.extend_from_slice(extra_cflags);
     let mut ldflags = vec!["-arch", "arm64", "-shared"];
     ldflags.extend_from_slice(extra_ldflags);
