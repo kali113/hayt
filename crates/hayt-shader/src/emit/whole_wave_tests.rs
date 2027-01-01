@@ -797,3 +797,43 @@ fn a_write_that_keeps_some_of_the_old_value_leaves_it_read() {
         assert_eq!(on.is_ok(), walked, "{what}: {:?}", on.err());
     }
 }
+
+/// `v_readfirstlane_b32` of a multiply-accumulate of 1.0 by 1.0 whose
+/// accumulator is the lane's own thread id (the console's first lane gives
+/// every lane 1.0), where every lane runs the read or only those of thread
+/// ids other than 5.
+fn first_lane_of_an_accumulator(narrowed: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        V16_IS_32_TIMES_V0,
+        0x7E02_0D00, // v_cvt_f32_u32 v1, v0
+        0x7E10_02F2, // v_mov_b32 v8, 1.0
+        0x5602_1108, // v_fmac_f32 v1, v8, v8
+    ]);
+    if narrowed {
+        // v_cmpx_ne_u32 exec, 5, v0; s_cbranch_execz over the read
+        w.extend([SAVE, 0x7DAA_0085, execz(2)]);
+    }
+    w.extend([0x7E18_0501, 0x7E04_020C]); // v_readfirstlane_b32 s12, v1; v_mov_b32 v2, s12
+    if narrowed {
+        w.push(RESTORE);
+    }
+    w.extend(store(2, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The strict rules for one value per console wave apply without the switch
+/// where they leave a program translated; where they would refuse it, the
+/// old ones do as before.
+#[test]
+fn the_strict_rules_apply_where_they_refuse_nothing() {
+    let halves = |narrowed, strict| {
+        let options = super::Options { host_wave32: true, halves_uniform_strict: strict, ..Default::default() };
+        emitted_wave64(&first_lane_of_an_accumulator(narrowed), 64, options).map(|s| s.dxil)
+    };
+    let every = halves(false, false).expect("translates");
+    assert!(every == halves(false, true).expect("handed over"), "the strict form");
+    assert!(halves(true, true).is_err(), "no hand-over reaches a narrowed read");
+    assert!(halves(true, false).is_ok(), "kept as before");
+}

@@ -680,6 +680,9 @@ GPL-3.0-or-later), changed for Hayt:
   destination is a read of it.
 - crates/hayt-shader/src/resource.rs (commit b19fe3a): a group id is no root
   parameter past the user SGPRs.
+- crates/hayt-shader/src/emit/lower/halves.rs, lds_rounds.rs and valu16.rs
+  (commits fb7a176 and 4752a2f): more of what differs between lanes is no value
+  one per console wave.
 
 The bound a conservative depth output declares to the GPU
 (crates/hayt-shader/src/emit/air/lower/graphics.rs), adapted from osx-box by

@@ -557,6 +557,40 @@ fn wave_tid(x: &Parts) -> Option<Value> {
         .map(|(_, v)| *v)
 }
 
+/// Instructions that also read their destination's old value in every lane
+/// they run in, beyond the operands they name: a MAC's accumulator (`v_fmac`,
+/// `v_mac`, their legacy and packed forms), the `c` dot products' sum, a
+/// swap's other side, the half of the register that a 16-bit operation or
+/// load (`_d16`) keeps, and the M0-relative moves whose destination is a
+/// range of registers each kept or replaced lane by lane. Each lane's result
+/// depends on its own old value ([`lane_uniform`], `lds_rounds` under the
+/// same switch, and the walk's [`super::super::walk`]).
+pub(in crate::emit) fn reads_destination(name: &str) -> bool {
+    name.contains("mac_")
+        || super::valu16::writes_half(name)
+        || name.contains("_d16")
+        || matches!(
+            name,
+            "v_swap_b32"
+                | "v_fma_mixlo_f16"
+                | "v_fma_mixhi_f16"
+                | "v_dot2c_f32_f16"
+                | "v_dot4c_i32_i8"
+                | "v_movreld_b32"
+                | "v_movrelsd_b32"
+                | "v_movrelsd_2_b32"
+                | "v_swaprel_b32"
+        )
+}
+
+/// The VGPRs that hold nothing on entry: each reads 0 in every lane.
+pub(super) fn unset_vgprs(x: &Parts) -> impl Iterator<Item = Value> {
+    let set = |v: Value| x.io.inputs.iter().any(|i| i.0 == v);
+    (x.p.inputs.iter())
+        .filter(move |(r, v)| matches!(r, Reg::V(_)) && !set(*v))
+        .map(|r| r.1)
+}
+
 /// VGPR values that are the same in every lane of a console wave holding
 /// them, so that a first-lane read in either half gives the console's
 /// value: written lane by lane from scalars, constants and such values, by
@@ -588,10 +622,22 @@ pub(super) fn lane_uniform_with(
     let regions = branch_regions(st);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let per_lane = |v: Value| x.res.waterfall.reads.contains(&v);
-    // Three inputs that differ between lanes
-    // are not taken as one value per wave (`emit::Options::halves_uniform_strict`).
+    // Inputs that differ between lanes are not taken as one value per wave
+    // (`emit::Options::halves_uniform_strict`).
     let strict = x.mac.uniform_strict;
-    let mut same: HashSet<Value> = HashSet::new();
+    // Strict: the lane's bit of a mask that is neither EXEC's nor a VALU
+    // result's (a constant, an opaque value, a select of them), by either
+    // dword of the pair.
+    let other_low: Map<Value, Value> = st.other_highs.iter().map(|(&lo, &hi)| (hi, lo)).collect();
+    let other_mask = |v: Value| {
+        let lo = other_low.get(&v).copied().unwrap_or(v);
+        st.other.get(&lo).copied()
+    };
+    let mut same: HashSet<Value> = if strict {
+        unset_vgprs(x).collect()
+    } else {
+        HashSet::new()
+    };
     loop {
         let alike_atom = |same: &HashSet<Value>, a: &Atom| match *a {
             Atom::Uniform(_) => true,
@@ -643,6 +689,14 @@ pub(super) fn lane_uniform_with(
                 }
             }
             let known = |next: &HashSet<Value>, v: &Value| next.contains(v) || same.contains(v);
+            // Implicit vector reads outside the operands: a MAC's
+            // accumulator, a dot product's sum, a swap's other side, a kept
+            // half, the registers an M0-relative destination may keep.
+            let implicit = |next: &HashSet<Value>, inst: &crate::ir::Inst| {
+                !strict
+                    || !reads_destination(inst.name())
+                    || (inst.reads.iter()).all(|(r, x)| !matches!(r, Reg::V(_)) || known(next, x))
+            };
             for (i, inst) in block.insts.iter().enumerate() {
                 let name = inst.name();
                 // Under a condition: only one every lane holds alike, and
@@ -684,7 +738,11 @@ pub(super) fn lane_uniform_with(
                             .all(|k| inst.read(Reg::S(code + k)).is_none_or(|v| !per_lane(v))),
                         _ => true,
                     };
-                    if (!(*offen || *idxen) || vector(addr)) && scalar(rsrc) && scalar(soffset) {
+                    if (!(*offen || *idxen) || vector(addr))
+                        && scalar(rsrc)
+                        && scalar(soffset)
+                        && implicit(&next, inst)
+                    {
                         next.extend(
                             inst.writes
                                 .iter()
@@ -719,7 +777,7 @@ pub(super) fn lane_uniform_with(
                         Some(Operand::Scalar { .. }) => true,
                         _ => false,
                     };
-                    if addr_ok && saddr_ok {
+                    if addr_ok && saddr_ok && implicit(&next, inst) {
                         next.extend(
                             inst.writes
                                 .iter()
@@ -778,7 +836,9 @@ pub(super) fn lane_uniform_with(
                     && name.starts_with("ds_read")
                     && data.is_empty()
                 {
-                    if inst.read(Reg::V(*reg)).is_some_and(|a| known(&next, &a)) {
+                    if inst.read(Reg::V(*reg)).is_some_and(|a| known(&next, &a))
+                        && implicit(&next, inst)
+                    {
                         next.extend(
                             inst.writes
                                 .iter()
@@ -842,24 +902,27 @@ pub(super) fn lane_uniform_with(
                         }
                     }
                     // A scalar is one value; a lane mask is not, unless a
-                    // compare of alike values made it.
-                    Operand::Scalar { code, .. } if code != NULL => inst
-                        .read(Reg::S(code))
-                        .is_none_or(|x| !is_mask(x) && !per_lane(x) || known(&next, &x)),
+                    // compare of alike values made it, or (strict) its
+                    // lane's bit is alike. Strict: every dword of it (the
+                    // high one of a 64-bit mask too).
+                    Operand::Scalar { code, dwords } if code != NULL => {
+                        let n = if strict { dwords.max(1) } else { 1 };
+                        (0..n).all(|k| {
+                            inst.read(Reg::S(code.wrapping_add(k))).is_none_or(|x| {
+                                known(&next, &x)
+                                    || !is_mask(x)
+                                        && !per_lane(x)
+                                        && (!strict
+                                            || other_mask(x).is_none_or(|b| alike_bool(&same, b)))
+                            })
+                        })
+                    }
                     // EXECZ, VCCZ, SCC and the LDS direct read depend on
                     // what runs, an attribute on the lane.
                     Operand::Const(251..=254) | Operand::Attr { .. } => !strict,
                     _ => true,
                 });
-                // Implicit vector reads outside the operands: a MAC's
-                // accumulator, a swap's other side.
-                let implicit = !strict
-                    || !(name == "v_swap_b32" || name.contains("mac_"))
-                    || inst
-                        .reads
-                        .iter()
-                        .all(|(r, x)| !matches!(r, Reg::V(_)) || known(&next, x));
-                if alike && implicit {
+                if alike && implicit(&next, inst) {
                     next.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                 }
             }
@@ -905,7 +968,12 @@ mod tests {
     /// Per instruction of [`STRICT_INPUTS`] (block 0), whether what it
     /// writes to VGPRs is one value per console wave.
     fn alike_writes(strict: bool) -> Vec<(String, bool)> {
-        let code: Vec<u8> = STRICT_INPUTS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        alike_writes_of(&STRICT_INPUTS, strict)
+    }
+
+    /// [`alike_writes`] of the program `words`.
+    fn alike_writes_of(words: &[u32], strict: bool) -> Vec<(String, bool)> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: true,
@@ -1009,6 +1077,115 @@ mod tests {
         for alike in [&old, &new] {
             assert!(alike[at("v_mov_b32", 0)].1, "{alike:?}");
             assert!(!alike[at("v_mov_b32", 3)].1 && !alike[at("v_mov_b32", 4)].1, "{alike:?}");
+        }
+    }
+
+    /// More inputs whose lanes differ, each its own program after
+    /// `v_mov_b32 v8, 1.0` (alike): an accumulator a `c` dot product reads
+    /// (the thread id copied to `v4`), a 64-bit mask whose low dword is a
+    /// constant and whose high one a compare of the thread id made, a
+    /// constant mask whose lane bit is the half (-1 low, 0 high), and an
+    /// M0-relative move whose destination range holds the thread id (`v2`),
+    /// and a 64-bit number whose high dword is a compare's mask. The last
+    /// instruction's writes are the ones asked about.
+    const MORE_INPUTS: [(&str, &[u32]); 5] = [
+        (
+            "a dot product's sum",
+            &[
+                0x7E08_0300, // v_mov_b32 v4, v0
+                0x1A08_1108, // v_dot4c_i32_i8 v4, v8, v8
+            ],
+        ),
+        (
+            "the high dword of a mask",
+            &[
+                0xD4C4_0004,
+                0x0002_0085, // v_cmp_gt_u32 s[4:5], 5, v0
+                0xBE84_0380, // s_mov_b32 s4, 0
+                0xD501_0005,
+                0x0011_E480, // v_cndmask_b32 v5, 0, 1.0, s[4:5]
+            ],
+        ),
+        (
+            "a constant mask's lane bit",
+            &[
+                0xBE86_03C1, // s_mov_b32 s6, -1
+                0xBE87_0380, // s_mov_b32 s7, 0
+                0xD501_0005,
+                0x0019_E480, // v_cndmask_b32 v5, 0, 1.0, s[6:7]
+            ],
+        ),
+        (
+            "an M0-relative move's destination range",
+            &[
+                0xBEFC_0381, // s_mov_b32 m0, 1
+                0x7E04_0300, // v_mov_b32 v2, v0
+                0x7E02_8508, // v_movreld_b32 v1, v8
+            ],
+        ),
+        (
+            "a 64-bit operand's high dword",
+            &[
+                0xD4C4_0004,
+                0x0002_0085, // v_cmp_gt_u32 s[4:5], 5, v0
+                0xBE84_0380, // s_mov_b32 s4, 0
+                0x7E18_0280, // v_mov_b32 v12, 0
+                0x7E1A_0280, // v_mov_b32 v13, 0
+                0xD564_000A,
+                0x0002_1804, // v_add_f64 v[10:11], s[4:5], v[12:13]
+            ],
+        ),
+    ];
+
+    /// Without the switch each of [`MORE_INPUTS`]' results is taken as one
+    /// value per wave; strict, none is. The constant `v8` is alike either
+    /// way.
+    #[test]
+    fn more_lane_dependent_inputs_are_not_one_value_per_wave_when_strict() {
+        for (what, program) in MORE_INPUTS {
+            let mut words = vec![0x7E10_02F2]; // v_mov_b32 v8, 1.0
+            words.extend(program);
+            words.push(0xBF81_0000); // s_endpgm
+            let old = alike_writes_of(&words, false);
+            let new = alike_writes_of(&words, true);
+            let last = old.len() - 2;
+            assert!(old[last].1, "without the switch: {what} taken as alike (the hole): {old:?}");
+            assert!(!new[last].1, "strict: {what} is not one value per wave: {new:?}");
+            assert!(old[0].1 && new[0].1, "{old:?} {new:?}");
+        }
+    }
+
+    /// What keeps half of its old destination in every lane (16-bit
+    /// operations, a 16-bit LDS load) gives one value per console wave only
+    /// over an old value that is one: another alike value, or a register
+    /// nothing wrote, which reads 0. A conversion that writes the whole
+    /// register keeps nothing.
+    #[test]
+    fn a_kept_half_is_one_value_per_wave_only_when_the_old_value_is() {
+        let ops: [(&str, &[u32]); 7] = [
+            ("v_add_f16", &[0x6408_1108]),                    // v4, v8, v8
+            ("v_cvt_f16_f32", &[0x7E08_1508]),                // v4, v8
+            ("v_lshlrev_b16", &[0xD714_0004, 0x0002_1108]),   // v4, v8, v8
+            ("v_fma_mixhi_f16", &[0xCC22_0004, 0x0422_1108]), // v4, v8, v8, v8
+            ("ds_read_u16_d16", &[0xDA98_0000, 0x0400_0008]), // v4, v8
+            ("ds_read_u8_d16_hi", &[0xDA8C_0000, 0x0400_0008]),
+            ("v_cvt_f32_f16", &[0x7E08_1708]), // v4, v8
+        ];
+        // v_mov_b32 v4, v0 (the thread id) or v8, or nothing.
+        for (old, old_alike) in [(&[0x7E08_0300][..], false), (&[0x7E08_0308], true), (&[], true)] {
+            for (name, op) in ops {
+                let mut words = vec![0x7E10_02F2]; // v_mov_b32 v8, 1.0
+                words.extend(old);
+                words.extend(op);
+                words.push(0xBF81_0000); // s_endpgm
+                for strict in [false, true] {
+                    let w = alike_writes_of(&words, strict);
+                    let (got, alike) = &w[w.len() - 2];
+                    assert_eq!(got, name);
+                    let want = !strict || old_alike || name == "v_cvt_f32_f16";
+                    assert_eq!(*alike, want, "strict {strict}: {w:?}");
+                }
+            }
         }
     }
 

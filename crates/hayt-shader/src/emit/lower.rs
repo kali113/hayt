@@ -83,6 +83,7 @@ use interp::barycentric_signature;
 use smem::code_table_start;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
+pub(super) use halves::reads_destination;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
 pub(crate) use together::group_values;

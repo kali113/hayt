@@ -604,20 +604,8 @@ impl Vgprs {
 /// MAC's sum, a swap's other side, a move into a range of registers, a write
 /// of part of a register (SDWA, `op_sel`, d16) or of one lane.
 fn keeps_some_of_destination(inst: &ir::Inst) -> bool {
-    let name = inst.name();
-    name.contains("mac_")
-        || matches!(
-            name,
-            "v_swap_b32"
-                | "v_dot2c_f32_f16"
-                | "v_dot4c_i32_i8"
-                | "v_movreld_b32"
-                | "v_movrelsd_b32"
-                | "v_movrelsd_2_b32"
-                | "v_swaprel_b32"
-                | "v_writelane_b32"
-        )
-        || name.contains("d16")
+    lower::reads_destination(inst.name())
+        || inst.name() == "v_writelane_b32"
         || matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_some_and(|s| s.dst_sel < 6) || v.opsel != 0)
 }
 

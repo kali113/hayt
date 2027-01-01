@@ -1152,13 +1152,20 @@ pub struct Options {
     pub frame_seconds_at: Option<u32>,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
-    /// read is kept for) no longer takes three lane-dependent inputs as
-    /// such: `v_div_fmas`'s VCC (no operand names it), the inline sources
-    /// 251-254 (VCCZ, EXECZ, SCC, the LDS direct read) and attribute
-    /// operands, and the implicit vector reads of a MAC's accumulator and
-    /// `v_swap_b32`'s other side. More conservative only: a first-lane read
-    /// of such a value is handed over across the halves or refused instead
-    /// of kept. The shader cache keys on it. Mac.
+    /// read is kept for) does not take lane-dependent inputs as such:
+    /// `v_div_fmas`'s VCC (no operand names it), the inline sources 251-254
+    /// (VCCZ, EXECZ, SCC, the LDS direct read), attribute operands, the
+    /// destination's old value that a MAC, a `c` dot product, `v_swap_b32`,
+    /// a 16-bit write or an M0-relative move reads in every lane
+    /// (`lower::halves::reads_destination`), every dword of a scalar operand,
+    /// and constant or opaque lane masks whose lane bit differs. A
+    /// first-lane read of such a value is handed over across the halves.
+    ///
+    /// These rules are tried for every wave64 program in halves, on or off.
+    /// Off, a program they would refuse (the read is where no hand-over
+    /// reaches) is translated by the old ones instead, which keep the host
+    /// wave's first lane; on, it is refused. The shader cache keys on it.
+    /// Mac.
     pub halves_uniform_strict: bool,
     /// Outside halves too, a first-lane read (`v_readfirstlane_b32`) of a value that is the same in every lane
     /// of the console wave ([`lower::halves::lane_uniform`]'s rule) is the lane's own value, with no wave
@@ -1971,7 +1978,7 @@ fn emit_pruned(
             set_halves_report("lockstep", &[]);
             return Ok(exact);
         }
-        let made = tried.lower(input, options);
+        let made = tried.strict_first(input, options);
         let reads = HALF_READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
         set_halves_report("form", &reads);
         return made;
@@ -1997,6 +2004,20 @@ struct Lowering {
 }
 
 impl Tried {
+    /// [`Self::lower`] of a wave64 program in halves with the strict rules
+    /// for what is one value per console wave
+    /// ([`Options::halves_uniform_strict`]), and as `options` say where
+    /// those refuse it.
+    fn strict_first(&mut self, input: &EmitInput<'_>, options: Options) -> Result<HostShader, ShaderError> {
+        if input.native.wave64 && options.host_wave32 && !options.halves_uniform_strict {
+            let strict = self.lower(input, Options { halves_uniform_strict: true, ..options });
+            if strict.is_ok() {
+                return strict;
+            }
+        }
+        self.lower(input, options)
+    }
+
     /// [`emit_form`] of `input`, the same program in every call. One made
     /// before leaves nothing with [`lower::exchanges_wanted`]: under that,
     /// ask for new options.
