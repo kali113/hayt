@@ -583,7 +583,7 @@ extern "system" fn CoCreateInstance(
         // SAFETY: the host stored an owned IMMDeviceEnumerator.
         let native = unsafe { IMMDeviceEnumerator::from_raw(*out) };
         let mute = std::env::var("HAYT_SILENT_AUDIO").as_deref() == Ok("1");
-        let routed = route(native, mute, super::steady::on());
+        let routed = route(native, mute, true);
         // SAFETY: as above.
         unsafe { *out = routed.into_raw() };
     }
