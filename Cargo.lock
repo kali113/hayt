@@ -494,6 +494,7 @@ dependencies = [
  "memchr",
  "tracing",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

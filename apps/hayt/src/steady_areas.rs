@@ -110,7 +110,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
 mod site {
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -122,7 +122,8 @@ mod site {
         // SAFETY: the title's own globals, read on the thread and at the moment it reads them itself; no more
         // entries than it has room for.
         let named: Vec<(Place, u32)> = unsafe {
-            let many = ((base + NAMED) as *const u32).read_volatile().min(ROOM) as usize;
+            // Acquire: the entries read next are those the count speaks of.
+            let many = AtomicU32::from_ptr((base + NAMED) as *mut u32).load(Ordering::Acquire).min(ROOM) as usize;
             (0..many)
                 .map(|i| base + QUEUE + i * STEP)
                 .map(|at| ((at as *const Place).read_unaligned(), ((at + 16) as *const u32).read_unaligned()))
@@ -157,6 +158,24 @@ mod site {
         // signature.
         unsafe { hayt_loader::detour(base + TAKE, &TAKE_ENTRY, &[], take as *const () as usize, &ORIGINAL) }
             .map_err(|e| e.to_string())
+    }
+
+    /// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+    #[cfg(all(test, target_arch = "arm64ec"))]
+    mod order_tests {
+        use super::*;
+        use crate::order_probe::Shared;
+
+        extern "system" fn title() {}
+
+        #[test]
+        fn the_number_of_named_places_is_read_with_acquire() {
+            let shared = Shared::new(1);
+            BASE.store(shared.at.wrapping_sub(NAMED), Ordering::Release);
+            ORIGINAL.store(title as *const () as usize, Ordering::Release);
+            // The count says how many entries lie behind it; they are read behind it.
+            shared.assert_x86_order(1, || take());
+        }
     }
 }
 

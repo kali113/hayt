@@ -104,6 +104,9 @@ impl Gate {
     }
 }
 
+/// Tests that place hooks or set the statics above take turns.
+#[cfg(test)]
+static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GATE: Gate = Gate(Mutex::new(Objections::none()));
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -138,8 +141,9 @@ extern "system" fn scope_end(_: u8) {
 /// `graph` is the title's graph.
 unsafe extern "system" fn graph_state(graph: *mut u8, state: u32) {
     change(|o| o.simulation = state & NOT_NOW == NOT_NOW);
-    // SAFETY: by contract; the title's function writes it too.
-    unsafe { graph.add(STATE).cast::<u32>().write(state) };
+    // Release, as the title's own store is: the tasks' threads read it.
+    // SAFETY: by contract, aligned; the title's function writes it too.
+    unsafe { AtomicU32::from_ptr(graph.add(STATE).cast()) }.store(state, Ordering::Release);
 }
 
 /// # Safety
@@ -220,6 +224,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_titles_own_code_keeps_the_byte_down_for_everyone() {
+        let _turn = super::TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::title_guards::testing::Image;
         let sites = [&HOLD, &LET_GO, &SET, &PEDS_BEGIN, &PEDS_END, &SCOPE_BEGIN, &SCOPE_END];
         let image = Image::new(&sites);
@@ -271,5 +276,26 @@ mod tests {
             run(GRAPH_STATE.at, graph.as_mut_ptr() as usize, state as usize);
             assert_eq!((now().0, graph[STATE]), (at_once, state as u8));
         }
+    }
+}
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_graph_s_state_is_written_with_release() {
+        use crate::title_guards::testing::Image;
+        let _turn = TEST_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let image = Image::new(&[]);
+        image.write(AT_ONCE, &[1]);
+        image.write(COUNTER, &[0; 4]);
+        BASE.store(image.base, Ordering::Release);
+        let graph = Shared::new(1);
+        // SAFETY: a graph as long as the state's place.
+        // A state in which nobody objects: the gate is the process's.
+        graph.assert_x86_order(1, || unsafe { graph_state(graph.at as *mut u8, 0) });
     }
 }

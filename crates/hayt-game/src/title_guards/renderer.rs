@@ -100,3 +100,26 @@ mod tests {
         assert!(KNOWN.windows(2).all(|k| k[0].at + k[0].len <= k[1].at));
     }
 }
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    extern "system" fn title() -> u64 {
+        1
+    }
+
+    #[test]
+    fn a_pass_s_two_pointers_are_read_with_acquire() {
+        let shared = Shared::new(1);
+        for (n, at) in POINTERS_AT.iter().enumerate() {
+            // SAFETY: committed memory of ours.
+            unsafe { ((shared.at + 64 * n) as *mut usize).write(8) };
+            at.store(shared.at + 64 * n, Relaxed);
+        }
+        ORIGINAL.store(title as *const () as usize, Relaxed);
+        shared.assert_x86_order(2, || assert_eq!(pass(), 1));
+    }
+}

@@ -7,7 +7,7 @@
 //!   made: the upload takes its space from an empty pool, and the title
 //!   stops. Such an upload is left for the next frame.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 
 use super::Site;
@@ -45,6 +45,9 @@ extern "system" fn pool_phase(index: u32) {
     IN_PHASE.set(false);
 }
 
+/// Tests that place hooks or set the statics above take turns.
+#[cfg(test)]
+static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static EARLY_UPLOAD_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static RING_AT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// Both were seen set (the ring stays made).
@@ -58,8 +61,9 @@ extern "system" fn early_upload(context: usize, table: usize, buffer: usize) -> 
         unsafe { std::mem::transmute(EARLY_UPLOAD_ORIGINAL.load(Ordering::Acquire)) };
     // With a table and no buffer it takes space from the ring.
     if table != 0 && buffer == 0 && !RING_MADE.load(Ordering::Acquire) {
-        // SAFETY: two words of the title's image, read only.
-        let made = RING_AT.iter().all(|at| unsafe { (at.load(Ordering::Relaxed) as *const u64).read_volatile() } != 0);
+        // The thread that makes the ring writes them: acquire, as the title's x86 loads are.
+        // SAFETY: two aligned words of the title's image, read only.
+        let made = RING_AT.iter().all(|at| unsafe { AtomicU64::from_ptr(at.load(Ordering::Relaxed) as *mut u64) }.load(Ordering::Acquire) != 0);
         if !made {
             SAID.call_once(|| tracing::info!("title guards: constants uploaded before their ring is made wait a frame"));
             return 0;
@@ -156,6 +160,7 @@ mod tests {
 
     #[test]
     fn an_upload_waits_for_the_ring_alone() {
+        let _turn = super::TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let image = Image::new(&[&EARLY_UPLOAD]);
         image.write(
             EARLY_UPLOAD.at + EARLY_UPLOAD.bytes.len(),
@@ -181,5 +186,31 @@ mod tests {
     fn other_code_is_left_as_it_is() {
         Image::new(&[&POOL_PHASE]).refuses_other_code(&[&POOL_PHASE], place_pool_phase);
         Image::new(&[&EARLY_UPLOAD]).refuses_other_code(&[&EARLY_UPLOAD], place_early_upload);
+    }
+}
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    extern "system" fn upload(_: usize, _: usize, _: usize) -> usize {
+        1
+    }
+
+    #[test]
+    fn the_ring_s_two_words_are_read_with_acquire() {
+        let _turn = TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = Shared::new(1);
+        for (n, at) in RING_AT.iter().enumerate() {
+            // SAFETY: committed memory of ours.
+            unsafe { ((shared.at + 64 * n) as *mut u64).write(1) };
+            at.store(shared.at + 64 * n, Ordering::Relaxed);
+        }
+        EARLY_UPLOAD_ORIGINAL.store(upload as *const () as usize, Ordering::Release);
+        RING_MADE.store(false, Ordering::Release);
+        shared.assert_x86_order(2, || assert_eq!(early_upload(1, 1, 0), 1));
+        RING_MADE.store(false, Ordering::Release);
     }
 }

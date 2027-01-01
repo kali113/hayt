@@ -8,7 +8,7 @@
 //! The function's first bytes and a hash of more of it are compared first; another build stays as it is.
 //! [`in_world`] tells `hayt_hle::modules::load_ahead` when a load is over.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// `mov r12d, 1024`: files under way at once.
@@ -58,13 +58,22 @@ impl State {
     fn now() -> Option<Self> {
         let base = BASE.load(Ordering::Acquire);
         // SAFETY: `install` stored the base of an image that holds all three; aligned numbers of the title's.
-        (base != 0).then(|| unsafe {
+        (base != 0).then(|| unsafe { Self::at(base + FRONTEND, base + SCREEN, base + PLAYER) })
+    }
+
+    /// Other threads of the title's write the three: acquire, as its x86 loads are.
+    ///
+    /// # Safety
+    /// Three words of the title's, aligned.
+    unsafe fn at(menu: usize, screen: usize, player: usize) -> Self {
+        // SAFETY: by contract.
+        unsafe {
             Self {
-                menu: ((base + FRONTEND) as *const u8).read_volatile() != 0,
-                screen: ((base + SCREEN) as *const u32).read_volatile() != 0,
-                player: ((base + PLAYER) as *const usize).read_volatile() != 0,
+                menu: AtomicU8::from_ptr(menu as *mut u8).load(Ordering::Acquire) != 0,
+                screen: AtomicU32::from_ptr(screen as *mut u32).load(Ordering::Acquire) != 0,
+                player: AtomicUsize::from_ptr(player as *mut usize).load(Ordering::Acquire) != 0,
             }
-        })
+        }
     }
 }
 
@@ -178,5 +187,19 @@ mod tests {
     #[test]
     fn nothing_is_known_before_the_image() {
         assert!(!in_world());
+    }
+}
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_three_flags_are_read_with_acquire() {
+        let shared = Shared::new(1);
+        // SAFETY: committed, aligned memory of ours.
+        shared.assert_x86_order(3, || assert!(!unsafe { State::at(shared.at, shared.at + 64, shared.at + 128) }.menu));
     }
 }

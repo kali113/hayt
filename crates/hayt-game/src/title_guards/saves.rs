@@ -9,7 +9,7 @@
 //! whether it is there and let it go: only the time that lies in the handle
 //! between them is ours. Nothing of the save's data or files changes.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::Site;
 #[cfg(windows)]
@@ -43,8 +43,9 @@ static CLOCK_AT: AtomicUsize = AtomicUsize::new(0);
 static BOTH: AtomicBool = AtomicBool::new(false);
 
 fn now() -> u32 {
-    // SAFETY: a word of the title's image, read only.
-    unsafe { (CLOCK_AT.load(Ordering::Relaxed) as *const u32).read_volatile() }
+    // The title's clock, which another thread of its writes.
+    // SAFETY: an aligned word of the title's image, read only.
+    unsafe { AtomicU32::from_ptr(CLOCK_AT.load(Ordering::Relaxed) as *mut u32) }.load(Ordering::Acquire)
 }
 
 /// The time `frames` of the console after `now`, never 0. The clock wraps.
@@ -232,5 +233,19 @@ mod tests {
         // SAFETY: as above.
         assert_eq!((unsafe { expired(handle) }, kept(), ASKED.load(SeqCst) - asked), (0, 3_333, 1));
         Image::new(&SITES).refuses_other_code(&SITES, place);
+    }
+}
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_title_s_clock_is_read_with_acquire() {
+        let shared = Shared::new(1);
+        CLOCK_AT.store(shared.at, Ordering::Relaxed);
+        shared.assert_x86_order(1, || assert_eq!(now(), 0));
     }
 }

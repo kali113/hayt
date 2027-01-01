@@ -79,11 +79,11 @@ impl Pool {
             }
             // SAFETY: a place of the pool, by contract.
             let link = unsafe { &*self.next.add(place as usize) };
-            let then = first >> 32 << 32 | u64::from(link.load(Ordering::Relaxed) & PLACE);
+            let then = first >> 32 << 32 | u64::from(link.load(Ordering::Acquire) & PLACE);
             match self.first.compare_exchange_weak(first, then, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.used.fetch_add(1, Ordering::AcqRel);
-                    link.fetch_or(self.taken, Ordering::Relaxed);
+                    link.fetch_or(self.taken, Ordering::AcqRel);
                     let job = self.memory + self.apart as usize * place as usize;
                     if self.noted != 0 {
                         note(self, job);
@@ -330,5 +330,32 @@ mod tests {
             });
             assert_eq!(start(&[0, 0, AS_NUMBER, 0]), 0x7000);
         });
+    }
+}
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_free_list_of_the_title_s_pool_is_taken_in_x86_s_order() {
+        let next = Shared::new(1);
+        // SAFETY: committed memory of ours.
+        unsafe { (next.at as *mut u32).write(NO_PLACE) };
+        let pool = Pool {
+            memory: 0x1000,
+            apart: JOB as u32,
+            places: 1,
+            used: AtomicU32::new(0),
+            _pad: 0,
+            noted: 0,
+            first: AtomicU64::new(0),
+            next: next.at as *const AtomicU32,
+            taken: 0x2_0000,
+        };
+        // SAFETY: a pool as the title's.
+        next.assert_x86_order(2, || assert_eq!(unsafe { pool.take(|_, _| {}) }, Some(0x1000)));
     }
 }

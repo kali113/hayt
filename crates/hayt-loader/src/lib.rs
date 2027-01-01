@@ -46,6 +46,8 @@ pub mod callhook;
 pub mod kept_pipelines;
 #[cfg(windows)]
 pub mod title_loops;
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_probe;
 #[cfg(windows)]
 pub mod batch_fill;
 #[cfg(windows)]

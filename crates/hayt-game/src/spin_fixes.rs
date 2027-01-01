@@ -24,7 +24,7 @@
 //! no stub, no other register touched. Each of the three is compared byte for
 //! byte before anything is written, and goes in or is left out on its own.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The spin phase, from its `test ebp, ebp` to the slow wait.
@@ -163,7 +163,7 @@ fn remainder(x: u64, align: u64) -> u64 {
 /// title compares.
 fn take(state: &AtomicU64, size: u32, from_top: bool, delta: u64, align: u64) -> Option<u32> {
     const MOST: u64 = i32::MAX as u64;
-    let mut seen = state.load(Ordering::Relaxed);
+    let mut seen = state.load(Ordering::Acquire);
     loop {
         let (bottom, top) = (seen & 0xFFFF_FFFF, seen >> 32);
         if top > MOST || bottom > top {
@@ -185,7 +185,7 @@ fn take(state: &AtomicU64, size: u32, from_top: bool, delta: u64, align: u64) ->
             }
             (at, top << 32 | end)
         };
-        match state.compare_exchange_weak(seen, next, Ordering::AcqRel, Ordering::Relaxed) {
+        match state.compare_exchange_weak(seen, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return Some(at as u32),
             Err(now) => {
                 std::hint::spin_loop();
@@ -215,11 +215,13 @@ unsafe extern "system" fn frame_alloc(size: u64, from_top: u64, class: u64, alig
     // SAFETY: the title's own tables, set before the detour was placed, read
     // at the class and heap it passes, as its allocator reads them.
     let (class_align, delta, base, state) = unsafe {
-        let base = *((bases + at * 8) as *const u64);
-        let bias = u64::from(*((biases + at * 4) as *const u32));
-        let buffer = *((buffers + at * 0x18) as *const u64);
+        // Acquire, as the title's x86 loads: the thread that sets a frame's heaps up writes these.
+        let long = |at: usize| AtomicU64::from_ptr(at as *mut u64).load(Ordering::Acquire);
+        let base = long(bases + at * 8);
+        let bias = u64::from(AtomicU32::from_ptr((biases + at * 4) as *mut u32).load(Ordering::Acquire));
+        let buffer = long(buffers + at * 0x18);
         (
-            *((classes + class as u32 as usize * 8) as *const u64),
+            long(classes + class as u32 as usize * 8),
             bias.wrapping_add(base).wrapping_sub(buffer),
             base,
             AtomicU64::from_ptr((states + at * 8) as *mut u64),
@@ -302,3 +304,25 @@ unsafe fn replace_frame_alloc(base: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    #[test]
+    fn the_frame_allocator_reads_its_tables_and_takes_in_x86_s_order() {
+        let shared = Shared::new(5);
+        let tables: [usize; 5] = std::array::from_fn(|n| shared.at + n * 0x1_0000);
+        let [classes, _, _, _, states] = tables;
+        // SAFETY: committed memory of ours.
+        unsafe { ((classes as *mut u64).write(16), (states as *mut u64).write(0x1_0000 << 32)) };
+        for (table, at) in TABLES.iter().zip(tables) {
+            table.store(at, Ordering::Relaxed);
+        }
+        // Class, bias, base, buffer and the state, which is read and then exchanged.
+        // SAFETY: the tables above.
+        shared.assert_x86_order(6, || assert_eq!(unsafe { frame_alloc(32, 0, 0, 16, 0) }, 0));
+    }
+}

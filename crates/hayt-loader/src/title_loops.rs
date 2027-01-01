@@ -5,7 +5,7 @@
 //! - `sweep` (+0x4da9ec0): the look through 2,248 slots of a context, nearly all empty, tests 16 at a time.
 //! - `ring` (+0x55ae4b0): the job ring finds its next place without a division, unless the cursor is past the end.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::detour::{DetourError, detour, jump_stub, patch};
 
@@ -218,6 +218,8 @@ static SWEEP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// `count` slots at `slot`, one after the other as the title does it: read when its turn comes, zeroed after its call.
+/// Other threads fill the slots, so each read is an acquire and each zero a release, as the title's x86 loads and stores
+/// are.
 ///
 /// # Safety
 /// The slots are the caller's to read and write, and `each` may be called for them.
@@ -225,10 +227,11 @@ unsafe fn one_by_one(context: usize, slot: *mut u64, count: usize, each: Each) {
     for i in 0..count {
         // SAFETY: by contract.
         unsafe {
-            let value = slot.add(i).read_volatile();
+            let slot = AtomicU64::from_ptr(slot.add(i));
+            let value = slot.load(Ordering::Acquire);
             if value != 0 {
                 each(context, value);
-                slot.add(i).write_volatile(0);
+                slot.store(0, Ordering::Release);
             }
         }
     }
@@ -245,7 +248,9 @@ unsafe fn sweep(context: usize, each: Each) {
         // SAFETY: inside the slots.
         unsafe {
             let slot = first.add(i);
-            let empty = n == AT_ONCE && slot.cast::<[u64; AT_ONCE]>().read_unaligned().iter().fold(0, |a, b| a | b) == 0;
+            // Not a vector load: that one would keep no order with what is read after it.
+            let read = |k| AtomicU64::from_ptr(slot.add(k)).load(Ordering::Acquire);
+            let empty = n == AT_ONCE && (0..AT_ONCE).fold(0, |any, k| any | read(k)) == 0;
             if !empty {
                 one_by_one(context, slot, n, each);
             }
@@ -360,3 +365,24 @@ unsafe fn ring(base: usize) -> Result<(), DetourError> {
 
 #[cfg(test)]
 mod tests;
+
+/// Which instructions touch the title's memory: x86's order must stay (`order_probe.rs`).
+#[cfg(all(test, windows, target_arch = "arm64ec"))]
+mod order_tests {
+    use super::*;
+    use crate::order_probe::Shared;
+
+    extern "system" fn nothing(_: usize, _: u64) {}
+
+    #[test]
+    fn the_sweep_reads_a_slot_with_acquire_and_frees_it_with_release() {
+        let shared = Shared::new(1);
+        let slots = shared.at as *mut u64;
+        // SAFETY: committed memory of ours, as long as the slots.
+        unsafe { (slots.write(7), slots.add(40).write(9), slots.add(2247).write(11)) };
+        // SAFETY: the slots are all the sweep touches of the context.
+        shared.assert_x86_order(2248 + 6, || unsafe { sweep(shared.at - SLOTS.start, nothing) });
+        // SAFETY: as above.
+        assert_eq!(unsafe { (slots.read(), slots.add(40).read(), slots.add(2247).read()) }, (0, 0, 0));
+    }
+}
