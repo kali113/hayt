@@ -89,8 +89,8 @@ unsafe fn bytes<'a>(title: Title, at: usize, len: usize) -> Result<&'a [u8], Str
 /// `title` is the mapped image; no title thread runs yet.
 pub(in crate::script_fixes) unsafe fn install(title: Title) -> Result<(), String> {
     let other = |at: usize| format!("title+{at:#x} is not the code this was written for");
-    // SAFETY: by contract, here and below.
     let same = |at: usize, expected: &[u8]| {
+        // SAFETY: `title` is the mapped image, by contract.
         (unsafe { bytes(title, at, expected.len()) }? == expected)
             .then_some(())
             .ok_or_else(|| other(at))
@@ -116,11 +116,13 @@ pub(in crate::script_fixes) unsafe fn install(title: Title) -> Result<(), String
     let named = |(at, start): (usize, &[u8]), size: usize| {
         same(at, start)?;
         let len = start.len() + 4;
+        // SAFETY: `title` is the mapped image, by contract.
         let end = unsafe { bytes(title, at, len) }?;
         let by = i32::from_le_bytes(end[start.len()..].try_into().expect("four bytes"));
         let data = (at + len)
             .checked_add_signed(by as isize)
             .ok_or_else(|| other(at))?;
+        // SAFETY: `title` is the mapped image, by contract.
         unsafe { bytes(title, data, size) }
     };
     let factor = named((FACTOR_LOAD.0, &FACTOR_LOAD.1), 2)?[0];
