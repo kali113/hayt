@@ -3,16 +3,26 @@
 //! Serializing goes to the host's `D3D12SerializeRootSignature` (or its
 //! versioned form): the description is laid out as on PC, and the blob it
 //! returns works as the console's, whose two methods sit in the same slots.
-//! The console's own flags (bit 24 and up) are dropped first.
+//! The console's own flags (bit 24 and up) are dropped first. A host with
+//! no `d3d12.dll` (the native one) writes and reads the blobs itself
+//! ([`native`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_void};
+#[cfg(windows)]
+use std::ffi::CStr;
+use std::ffi::c_void;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 use crate::object::{
-    self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, ROOT_SIGNATURE, Table, This, guid,
+    self, E_INVALIDARG, HRESULT, Iid, Object, ROOT_SIGNATURE, Table, This, guid,
 };
 use crate::resource::PAGEABLE_IIDS;
+#[cfg(windows)]
+use crate::object::E_NOTIMPL;
+
+#[cfg(not(windows))]
+mod native;
 
 const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
     guid(
@@ -45,37 +55,34 @@ pub struct VersionedDesc {
     desc: Desc,
 }
 
+#[cfg(windows)]
 type Serialize =
     unsafe extern "system" fn(*const Desc, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
+#[cfg(windows)]
 type SerializeVersioned =
     unsafe extern "system" fn(*const VersionedDesc, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
 
 /// An export of the host's `d3d12.dll` in System32, looked up once.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg(windows)]
 fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
     *cache.get_or_init(|| {
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            use windows_sys::Win32::System::LibraryLoader::{
-                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-            };
-            let dll: Vec<u16> = "d3d12.dll".encode_utf16().chain([0]).collect();
-            // SAFETY: a NUL-terminated name; System32 only.
-            let module = unsafe {
-                LoadLibraryExW(
-                    dll.as_ptr(),
-                    std::ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-            };
-            if module.is_null() {
-                return None;
-            }
-            // SAFETY: a loaded module and a NUL-terminated name.
-            unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize)
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        let dll: Vec<u16> = "d3d12.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name; System32 only.
+        let module = unsafe {
+            LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return None;
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        None
+        // SAFETY: a loaded module and a NUL-terminated name.
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize)
     })
 }
 
@@ -103,19 +110,31 @@ pub extern "system" fn serialize(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
-        return E_NOTIMPL;
-    };
-    // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe {
-        std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
-            version,
-            blob,
-            error,
-        )
+    #[cfg(not(windows))]
+    {
+        // The unversioned entry point serializes version 1.0 only.
+        if version != 1 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: the title's description and result pointers.
+        return unsafe { native::serialize(version, &desc, blob, error) };
+    }
+    #[cfg(windows)]
+    {
+        static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+        let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
+            tracing::warn!("no host d3d12.dll to serialize root signatures");
+            return E_NOTIMPL;
+        };
+        // SAFETY: the export has this signature; it takes what the title passed.
+        unsafe {
+            std::mem::transmute::<usize, Serialize>(address)(
+                &without_console_flags(desc),
+                version,
+                blob,
+                error,
+            )
+        }
     }
 }
 
@@ -129,19 +148,28 @@ pub extern "system" fn serialize_versioned(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
-        return E_NOTIMPL;
-    };
-    let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
-        ..desc
-    };
-    // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: the title's description and result pointers.
+        return unsafe { native::serialize(desc.version, &desc.desc, blob, error) };
+    }
+    #[cfg(windows)]
+    {
+        static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+        let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
+            tracing::warn!("no host d3d12.dll to serialize root signatures");
+            return E_NOTIMPL;
+        };
+        let desc = VersionedDesc {
+            desc: without_console_flags(desc.desc),
+            ..desc
+        };
+        // SAFETY: the export has this signature; it takes what the title passed.
+        unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    }
 }
 
+#[cfg(windows)]
 type Deserialize =
     unsafe extern "system" fn(*const u8, usize, *const Iid, *mut *mut c_void) -> HRESULT;
 
@@ -161,13 +189,21 @@ pub extern "system" fn create_deserializer(
     if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
-    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
-        tracing::warn!("no host d3d12.dll to deserialize root signatures");
-        return E_NOTIMPL;
-    };
-    // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, Deserialize>(address)(blob, size, iid, out) }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: checked non-null above; the title passes `size` bytes.
+        return unsafe { native::deserialize(blob, size, iid, out) };
+    }
+    #[cfg(windows)]
+    {
+        static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+        let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
+            tracing::warn!("no host d3d12.dll to deserialize root signatures");
+            return E_NOTIMPL;
+        };
+        // SAFETY: the export has this signature; it takes what the title passed.
+        unsafe { std::mem::transmute::<usize, Deserialize>(address)(blob, size, iid, out) }
+    }
 }
 
 #[repr(C)]
@@ -219,7 +255,7 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{E_NOINTERFACE, E_POINTER, S_FALSE, S_OK, slot};
+    use crate::object::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_FALSE, S_OK, slot};
 
     /// An interface we do not implement.
     const OTHER_IID: Iid = guid(0x5a5a_5a5a, 0x5a5a, 0x5a5a, [0x5a; 8]);
@@ -592,4 +628,77 @@ mod tests {
         assert!(out.is_null());
         slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
     }
+
+    /// A 1.1 description with a table, constants, a root view and a static sampler: the blob reads
+    /// back as a 1.0 description with the same entries.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tables_and_samplers_survive_a_round_trip() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 7,
+            BaseShaderRegister: 3,
+            RegisterSpace: 2,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 5,
+        };
+        let parameters = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &raw const range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 4, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC { ShaderRegister: 9, MaxLOD: 13.0, ..Default::default() };
+        let desc = VersionedDesc {
+            version: 2,
+            desc: Desc {
+                parameter_count: 2,
+                parameters: parameters.as_ptr().cast(),
+                sampler_count: 1,
+                samplers: (&raw const sampler).cast(),
+                flags: 1,
+            },
+        };
+        let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(serialize_versioned(&desc, &mut blob, &mut error), S_OK);
+        let blob = blob.cast_const().cast::<Object>();
+        let data = slot::<extern "system" fn(This) -> *const u8>(blob, 0x18)(blob);
+        let size = slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob);
+        let iid = guid(0x34ab647b, 0x3cc8, 0x46ac, [0x84, 0x1b, 0xc0, 0x96, 0x56, 0x45, 0xc0, 0x46]);
+        let mut out = std::ptr::null_mut();
+        assert_eq!(create_deserializer(data, size, &iid, &mut out), S_OK);
+        slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
+        // SAFETY: the interface just handed out.
+        let deserializer = unsafe { ID3D12RootSignatureDeserializer::from_raw(out) };
+        // SAFETY: valid while the deserializer lives.
+        unsafe {
+            let read = &*deserializer.GetRootSignatureDesc();
+            assert_eq!((read.NumParameters, read.NumStaticSamplers, read.Flags.0), (2, 1, 1));
+            let read_parameters = std::slice::from_raw_parts(read.pParameters, 2);
+            let table = read_parameters[0].Anonymous.DescriptorTable;
+            assert_eq!(table.NumDescriptorRanges, 1);
+            let r = *table.pDescriptorRanges;
+            assert_eq!(
+                (r.RangeType, r.NumDescriptors, r.BaseShaderRegister, r.RegisterSpace, r.OffsetInDescriptorsFromTableStart),
+                (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 7, 3, 2, 5)
+            );
+            let cbv = read_parameters[1].Anonymous.Descriptor;
+            assert_eq!((cbv.ShaderRegister, cbv.RegisterSpace), (4, 1));
+            let s = &*read.pStaticSamplers;
+            assert_eq!((s.ShaderRegister, s.MaxLOD), (9, 13.0));
+        }
+    }
+
 }
