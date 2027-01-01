@@ -1041,7 +1041,8 @@ pub(crate) struct MetalHeap {
     pinned_ranges: Vec<(usize, usize)>,
     /// Leaf-locked snapshot of the latest refreshed `(top_gen, structure_epoch)` and `Kept` guards.
     structure_cache: RwLock<StructureRefreshCache>,
-    /// Fast flag indicating whether `structure_cache.kept` is non-empty.
+    /// Fast flag indicating whether `structure_cache` is filled (a refresh with no top level to keep
+    /// fills it too).
     structure_cache_nonempty: std::sync::atomic::AtomicBool,
     /// Empty TLAS header GPU address last written to `NULL_STRUCTURE_VIEW` (0 if uninitialized).
     null_structure_gpu: AtomicU64,
@@ -1781,7 +1782,7 @@ impl MetalHeap {
             cache.top_gen = top_gen;
             cache.structure_epoch = snap_ep;
             cache.kept = new_kept;
-            self.structure_cache_nonempty.store(!cache.kept.is_empty(), Ordering::Relaxed);
+            self.structure_cache_nonempty.store(true, Ordering::Relaxed);
             kept.extend(cache.kept.iter().cloned());
         }
         Some((top_gen, snap_ep))
@@ -7170,8 +7171,14 @@ mod tests {
                 // Use fresh addresses for the seven-slot batch to require pins.
                 let offset = index % 128 + if count == 7 { 128 } else { 0 };
                 let v = View::Constant(at + offset as u64 * 256, 256);
-                let [i, generation] = super::super::inline::words(&v, false).unwrap();
-                r[..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+                // The seven as table entries: a constant buffer named whole in its record is written
+                // without a look at the table, and so pins no view.
+                if count == 7 {
+                    super::super::record_entry(r.as_mut_ptr() as u64, v);
+                } else {
+                    let [i, generation] = super::super::inline::words(&v, false).unwrap();
+                    r[..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+                }
             }
             h.sync_ranges(&[(0, 260)], records.as_ptr() as u64, step);
             for (idx, r) in records.iter().enumerate() {
@@ -8244,8 +8251,9 @@ mod tests {
         let biased = sampler_entry(words);
         let m = crate::metal::metal().unwrap();
         let bias = hayt_metal_proto::texel::sampler_bias_words(words[4], m.native_lod_bias(), m.grad_ignores_native_bias());
-        assert_eq!(biased.metadata, bias);
-        // Without a native bias both share one sampler.
+        // With a native bias it is part of the Metal sampler: another sampler, and only what that
+        // sampler leaves out for the shader to add. Without one both share one sampler.
+        assert_eq!(biased, Entry { gpu: biased.gpu, view: 0, metadata: bias });
         assert_eq!(biased.gpu == plain.gpu, !m.native_lod_bias());
         assert_eq!(std::thread::spawn(move || sampler_entry(words)).join().unwrap(), biased);
         assert_eq!(plain.metadata, 0);
@@ -8573,25 +8581,37 @@ mod tests {
         heap.set_structure_slot(1, Some((va, 0)));
         assert!(heap.has_structures());
         let mut kept = Vec::new();
-        let first = heap.refresh_structures(&mut kept);
-        assert!(first.is_some());
+        // `top_gen` is the process's, and other tests build top levels beside this one: the
+        // checks are of an attempt in which none did.
+        let mut attempts = 0;
+        loop {
+            let generation = crate::metal::rt::top_gen();
+            let first = heap.refresh_structures(&mut kept);
+            assert!(first.is_some());
 
-        // Duplicate VA with the already-resolved header at the same top_gen must not bump structure_epoch.
-        let ep_after = heap.structure_epoch();
-        let resolved_gpu = heap
-            .structure_slots
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .va_headers
-            .get(&va)
-            .copied()
-            .unwrap_or(empty_gpu);
-        heap.set_structure_slot(2, Some((va, resolved_gpu)));
-        assert_eq!(heap.structure_epoch(), ep_after);
-
-        // Second refresh hits the cache cleanly.
-        let second = heap.refresh_structures(&mut kept);
-        assert_eq!(second, first);
+            // Duplicate VA with the already-resolved header at the same top_gen must not bump structure_epoch.
+            let ep_after = heap.structure_epoch();
+            let resolved_gpu = heap
+                .structure_slots
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .va_headers
+                .get(&va)
+                .copied()
+                .unwrap_or(empty_gpu);
+            heap.set_structure_slot(2, Some((va, resolved_gpu)));
+            let ep_set = heap.structure_epoch();
+            // Second refresh hits the cache cleanly.
+            let second = heap.refresh_structures(&mut kept);
+            if crate::metal::rt::top_gen() == generation {
+                assert_eq!(ep_set, ep_after);
+                assert_eq!(second, first);
+                break;
+            }
+            heap.set_structure_slot(2, None);
+            attempts += 1;
+            assert!(attempts < 1000, "top levels were built throughout");
+        }
 
         // Removing all slots clears cache state without retaining entries.
         heap.set_structure_slot(1, None);
