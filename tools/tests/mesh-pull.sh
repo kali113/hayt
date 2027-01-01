@@ -103,16 +103,17 @@ func compute(_ cb: MTLCommandBuffer, _ draws: [Draw], _ title: MTLBuffer, _ ring
     c.useResource(title, usage: .read)
     c.setComputePipelineState(prep)
     for (i, d) in draws.enumerated() {
-        var args = [UInt8](repeating: 0, count: 48)
+        var args = [UInt8](repeating: 0, count: 64)
         let most = d.groups == 0 ? 0 : UInt32(dataBytes - Int(stride)) / (threads * (stride + 12))
         let constants: [UInt32] = [UInt32(recordsAt + recordBytes * i), UInt32(dataAt), UInt32(dataBytes), threads, stride,
-                                   most, d.indirect ? 0 : d.groups, d.indirect ? (d.lone ? 2 : 1) : 0]
+                                   most, d.indirect ? 0 : d.groups, d.indirect ? (d.lone ? 2 : 1) : 0,
+                                   0, UInt32(dataBytes), 0, 0]
         let record = d.indirect ? title.gpuAddress + UInt64(12 * i) : ring.gpuAddress
         let at = ring.gpuAddress
         args.withUnsafeMutableBytes { raw in
             constants.withUnsafeBytes { raw.copyMemory(from: $0) }
-            raw.storeBytes(of: record, toByteOffset: 32, as: UInt64.self)
-            raw.storeBytes(of: at, toByteOffset: 40, as: UInt64.self)
+            raw.storeBytes(of: record, toByteOffset: 48, as: UInt64.self)
+            raw.storeBytes(of: at, toByteOffset: 56, as: UInt64.self)
         }
         c.setBytes(&args, length: args.count, index: 2)
         c.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))

@@ -708,6 +708,8 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
+    /// What its code may reach, through whatever it takes its views from.
+    pub reach: Reach,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
@@ -721,6 +723,16 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
+}
+
+/// What a program's code may reach ([`HostShader::reach`]): `false` where it certainly does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// It writes a buffer or a texture, whether through a table, the heap, a root view or title
+    /// memory (the page marks count too).
+    pub stores: bool,
+    /// It reads a texture. (Typed buffers are buffers.)
+    pub textures: bool,
 }
 
 impl HostShader {
@@ -742,6 +754,7 @@ impl HostShader {
             view_addresses,
             heap,
             heap_writes,
+            reach: _,
             view_marks,
             host_reads,
         } = self;
@@ -1564,7 +1577,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 pub use lower::{
-    PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
+    PULL_CROWDED_AT, PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
 };
 
 /// The container of the program that claims a pulled draw's place in the ring (`lower::mesh`).
@@ -2305,6 +2318,7 @@ fn emit_form_with_fused(
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        reach: l.reach,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
     })
@@ -2959,6 +2973,7 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            reach: Default::default(),
             view_marks: false,
             host_reads: Default::default(),
         };
@@ -2978,6 +2993,7 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
+                reach: Default::default(),
                 view_marks: false,
                 host_reads: Default::default(),
             })

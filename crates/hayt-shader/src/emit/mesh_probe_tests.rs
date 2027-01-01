@@ -456,6 +456,7 @@ mod gpu {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            reach: Default::default(),
             view_marks: false,
             host_reads: Default::default(),
         };

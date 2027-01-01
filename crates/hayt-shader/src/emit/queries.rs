@@ -446,6 +446,7 @@ mod tests {
             view_addresses: false,
             heap: true,
             heap_writes: false,
+            reach: Default::default(),
             view_marks: false,
             host_reads: std::sync::Arc::new(Vec::new()),
         };

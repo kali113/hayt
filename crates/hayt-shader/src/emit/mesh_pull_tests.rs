@@ -155,6 +155,7 @@ fn host(dxil: Vec<u8>) -> super::HostShader {
         view_addresses: false,
         heap: false,
         heap_writes: false,
+        reach: Default::default(),
         view_marks: false,
         host_reads: Default::default(),
     }
@@ -396,27 +397,32 @@ fn writes_mesh_pull_metallibs() {
     }
 }
 
+/// The header the test's claims use: not the ring's first.
+const HEADER: u32 = 16;
+
 /// Claims for `draws` (their groups) one after another in a ring of `size` data bytes at 4096 whose
-/// cursor stands at `cursor`: what each draw's record holds, and the draws counted as lost.
-fn claimed(draws: &[u32], size: u32, cursor: u32) -> (Vec<Vec<u32>>, u32) {
+/// cursor stands at `cursor`: what each draw's record holds, the draws counted as lost and those
+/// counted as past `line`.
+fn claimed(draws: &[u32], size: u32, cursor: u32, line: u32) -> (Vec<Vec<u32>>, u32, u32) {
     use super::mesh_run_tests::{World, run};
     let (threads, stride) = (3, 32);
     let most = (size - stride) / (threads * (stride + super::PULL_INDEX_BYTES));
     let prep = lower::pull_prep();
     let mut ring = vec![0; 1024];
-    ring[super::PULL_CURSOR_AT as usize / 4] = cursor;
+    ring[(HEADER + super::PULL_CURSOR_AT) as usize / 4] = cursor;
     let mut records = Vec::new();
     for (k, &groups) in draws.iter().enumerate() {
         let at = super::PULL_RECORDS_AT + k as u32 * super::PULL_RECORD_BYTES;
         // By turns direct, and from the title's record `(groups, 0, 0)`.
         let record = k as u32 % 2;
-        let constants = [at, 4096, size, threads, stride, most, if record == 0 { groups } else { 7 }, 2 * record];
+        let constants = [at, 4096, size, threads, stride, most, if record == 0 { groups } else { 7 }, 2 * record, HEADER, line, 0, 0];
         let mut w = World { constants, srvs: vec![(0, vec![groups, 0, 0])], uavs: vec![(0, ring)], ..World::default() };
         run(&prep, &mut w);
         ring = w.uavs.remove(0).1;
         records.push(ring[at as usize / 4..][..16].to_vec());
     }
-    (records, ring[super::PULL_OVERFLOWS_AT as usize / 4])
+    assert_eq!(ring[..HEADER as usize / 4], [0; 4], "another part's header");
+    (records, ring[(HEADER + super::PULL_OVERFLOWS_AT) as usize / 4], ring[(HEADER + super::PULL_CROWDED_AT) as usize / 4])
 }
 
 #[test]
@@ -425,8 +431,9 @@ fn draws_get_places_of_their_own_inside_the_ring() {
     // Room for all but the draw of four groups, which claims nothing: the last one still fits.
     let draws = [1, 3, 0, 2, 4, 1];
     let size = bytes(1) + bytes(3) + bytes(2) + bytes(1) + 16;
-    let (records, lost) = claimed(&draws, size, 0);
-    assert_eq!(lost, 1);
+    // (The line lies where the third draw ends: the last one alone is past it.)
+    let (records, lost, crowded) = claimed(&draws, size, 0, bytes(1) + bytes(3) + bytes(2));
+    assert_eq!((lost, crowded), (1, 1));
     let mut end = 4096;
     for (k, (&groups, r)) in draws.iter().zip(&records).enumerate() {
         if groups == 0 || k == 4 {
@@ -441,8 +448,8 @@ fn draws_get_places_of_their_own_inside_the_ring() {
     assert!(end <= 4096 + size);
     // A cursor past the end, as claims that lost a race leave it: nothing is placed, or claimed.
     for cursor in [size / 64 - 1, size / 64, u32::MAX / 2] {
-        let (records, lost) = claimed(&[1, 2], size, cursor);
-        assert_eq!(lost, 2);
+        let (records, lost, crowded) = claimed(&[1, 2], size, cursor, 0);
+        assert_eq!((lost, crowded), (2, 0));
         assert!(records.iter().all(|r| r[4..7] == [0; 3] && r[8..13] == [0; 5]));
     }
 }

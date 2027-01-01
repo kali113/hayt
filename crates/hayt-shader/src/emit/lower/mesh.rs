@@ -1066,14 +1066,18 @@ pub(crate) fn pull_vertex(outputs: &[SigElement]) -> (Shader, u32) {
     (s, stride)
 }
 
-/// The layout of the scratch ring, shared by the preparing program and the host: a pass's claim in
-/// [`PULL_CLAIM_BYTES`] (reset at each pass), the count of draws that did not fit (kept), a record a
-/// draw of the pass, then the draws' vertices and indices.
+/// The layout of the scratch ring, shared by the preparing program and the host: headers, a record a
+/// draw of the pass, then the draws' vertices and indices. Here, where a header (one of 16 bytes for
+/// each part of the ring the host shares out) has its pass's claim in [`PULL_CLAIM_BYTES`] (reset at
+/// each pass); behind it two counts that are kept: of draws that did not fit, and of draws that end
+/// past the line the host gives.
 pub const PULL_CURSOR_AT: u32 = 0;
 /// The ring is claimed in units of this many bytes.
 pub const PULL_CLAIM_BYTES: u32 = 64;
 /// See [`PULL_CURSOR_AT`].
 pub const PULL_OVERFLOWS_AT: u32 = 4;
+/// See [`PULL_CURSOR_AT`].
+pub const PULL_CROWDED_AT: u32 = 8;
 /// Where the records start.
 pub const PULL_RECORDS_AT: u32 = 256;
 /// Bytes of a record: vertices at, indices at, first vertex; at 16 the groups the compute form
@@ -1088,8 +1092,9 @@ pub const PULL_DRAW_AT: u32 = 32;
 /// start and its length, the mesh program's threads a group, the bytes of a vertex, the most
 /// groups the ring holds, the groups of a direct draw, and 0; or 1 where the groups are read from
 /// the title's record (root SRV `t0`) instead, 2 where a record of `(x, 0, 0)` counts as
-/// `(x, 1, 1)` there, as the list's clamp counts it (`HAYT_METAL_MESH_N00`).
-pub const PULL_PREP_CONSTANTS: u32 = 8;
+/// `(x, 1, 1)` there, as the list's clamp counts it (`HAYT_METAL_MESH_N00`). Then the byte of the
+/// header, the line (bytes of the data), and two zeros.
+pub const PULL_PREP_CONSTANTS: u32 = 12;
 
 /// The program that claims a draw's place in the ring, one thread a draw: root SRV `t0` the
 /// title's indirect record (any buffer for a direct draw), root UAV `u0` the ring. A draw that
@@ -1118,7 +1123,7 @@ pub(crate) fn pull_prep() -> Shader {
             constants[(row * 4 + k) as usize] = s.m.extract(e, loaded, k);
         }
     }
-    let [job, data, size, threads, stride, most, direct, indirect] = constants;
+    let [job, data, size, threads, stride, most, direct, indirect, header, line, ..] = constants;
     let (zero, one, four, x65535) = (s.m.i32(0), s.m.i32(1), s.m.i32(4), s.m.i32(65535));
     let mask = s.m.i8(0x7);
     let loaded = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 139, &[record, zero, undef, mask, four]);
@@ -1161,7 +1166,10 @@ pub(crate) fn pull_prep() -> Shader {
     let may = s.m.bin(e, Bin::And, some, fits);
     let whole = s.m.cmp(e, pred::IULE, units, size);
     let last = s.m.bin(e, Bin::Sub, size, units);
-    let cursor = s.m.i32(PULL_CURSOR_AT);
+    let [cursor, overflows, crowded] = [PULL_CURSOR_AT, PULL_OVERFLOWS_AT, PULL_CROWDED_AT].map(|at| {
+        let at = s.m.i32(at);
+        s.m.bin(e, Bin::Add, header, at)
+    });
     let one_word = s.m.i8(1);
     let taken = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 139, &[ring, cursor, undef, one_word, four]);
     let taken = s.m.extract(e, taken, 0);
@@ -1172,19 +1180,25 @@ pub(crate) fn pull_prep() -> Shader {
     let seen = inside(&mut s, taken);
     let may = s.m.bin(e, Bin::And, may, seen);
     let claim = s.m.select(e, may, units, zero);
-    let add = |s: &mut Shader, at: u32, value: V| {
-        let (op, at) = (s.m.i32(0), s.m.i32(at));
+    let add = |s: &mut Shader, at: V, value: V| {
+        let op = s.m.i32(0);
         s.op(e, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[ring, op, at, undef, undef, value])
     };
-    let before = add(&mut s, PULL_CURSOR_AT, claim);
+    let before = add(&mut s, cursor, claim);
     let held = inside(&mut s, before);
     let placed = s.m.bin(e, Bin::And, may, held);
+    let end = s.m.bin(e, Bin::Add, before, units);
+    let line = s.m.bin(e, Bin::LShr, line, shift);
+    let past = s.m.cmp(e, pred::IUGT, end, line);
+    let past = s.m.bin(e, Bin::And, placed, past);
+    let past = s.m.select(e, past, one, zero);
+    add(&mut s, crowded, past);
     let before = s.m.bin(e, Bin::Shl, before, shift);
     let not = s.m.bool(true);
     let unplaced = s.m.bin(e, Bin::Xor, placed, not);
     let lost = s.m.bin(e, Bin::And, some, unplaced);
     let lost = s.m.select(e, lost, one, zero);
-    add(&mut s, PULL_OVERFLOWS_AT, lost);
+    add(&mut s, overflows, lost);
     let base = s.m.bin(e, Bin::Add, data, before);
     let base = s.m.select(e, placed, base, data);
     let up = s.m.bin(e, Bin::Sub, stride, one);

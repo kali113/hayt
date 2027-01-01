@@ -2924,6 +2924,7 @@ fn translation_for_replacement(user_data: Vec<hayt_shader::emit::UserData>) -> h
         view_addresses: false,
         heap: false,
         heap_writes: false,
+        reach: Default::default(),
         view_marks: false,
         host_reads: Default::default(),
     }

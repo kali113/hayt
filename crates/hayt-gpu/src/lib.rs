@@ -157,6 +157,11 @@ mod aside;
 #[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mesh_run;
+// `HAYT_METAL_MESH_PULL`: how the passes of pulled mesh draws share the scratch ring, and which
+// run beside the drawing before them (Apple GPU families 7 and 8); plain, as above.
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pull_ring;
 // mac: buffer view entries kept until their own wrap goes; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod kept_by_wrap;

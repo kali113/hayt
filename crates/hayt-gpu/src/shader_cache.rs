@@ -2306,6 +2306,7 @@ mod tests {
             view_addresses: true,
             heap: true,
             heap_writes: true,
+            reach: Default::default(),
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),

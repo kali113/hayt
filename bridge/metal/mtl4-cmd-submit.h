@@ -24,7 +24,19 @@
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
 #include "barrier-chains.h"
+#include "pull-overlap.h"
 #include "slot-room.h"
+
+// pull-overlap.h: a fence for each half of the mesh ring. Under submit_lock.
+static id<MTLFence> pull_fence[2];
+static int pull_fences_for_gen(uint32_t gen)
+{
+    static uint32_t of;
+    if (pull_fence[0] && pull_fence[1] && of == gen) return 1;
+    of = gen;
+    for (int i = 0; i < 2; i++) pull_fence[i] = [device newFence];
+    return pull_fence[0] && pull_fence[1];
+}
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -429,6 +441,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int lane_n = 0, lane_i = 0, lane_on = 0;
         int ce4_lane = 0;
         int lane_join = 0;
+        struct pull_order pull = { .drawing = -1 };     // pull-overlap.h
 #ifdef HAYT_HAVE_RT_DIAG
         unsigned index_blocked = 0;
         const int batch_indices = rt_index_enabled() && rt_overlap && !rt_split && !gt_level &&
@@ -751,6 +764,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             [r4 updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:M4_ALL_RENDER]; \
             mtl4_rfence_armed = 0; \
         } \
+        const int _half = pull_drawn(&pull); \
+        if (_half >= 0) [r4 updateFence:pull_fence[_half] afterEncoderStages:M4_ALL_RENDER]; \
         [r4 endEncoding]; \
         r4 = nil; rays_ahead = 0; rl_adjacent = 0; \
         if (fg_pass_desc) { \
@@ -787,10 +802,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         rl_adjacent = !ce4_lane; \
         [ce4 endEncoding]; \
         ce4 = nil; rays_ahead = rays_open; rays_open = 0; \
-        if (!ce4_lane) mtl4_rfence_armed = 0; \
+        /* (One that ran ahead of drawing leaves that drawing to be waited for, and the order among passes as it was.) */ \
+        if (!ce4_lane && !pull.ahead) mtl4_rfence_armed = 0; \
         ce4_lane = 0; \
-        mtl4_last_was_render = 0; \
-        mtl4_render_bar_pending = 0; \
+        mtl4_last_was_render = pull.ahead ? pull.was_render : 0; \
+        mtl4_render_bar_pending = pull.ahead ? pull.was_barred : 0; \
+        pull.ahead = 0; \
         if (gt4_heap && gt_cur) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
@@ -803,6 +820,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     } \
 } while (0)
 #define M4_OPEN_CE4() do { \
+    if (ce4 && pull.ahead && !pull.open) M4_END_CE4(); \
     if (!ce4) { \
         M4_END_R4(); \
         if (lane_use == 2 && rl_armed && !lane_on && !lane_join && !rl_adjacent) { \
@@ -824,7 +842,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         barrier_chains_reset(); \
         [ce4 setArgumentTable:at_c]; \
         [ce4 waitForFence:mtl4_fence beforeEncoderStages:M4_CE_ALL3]; \
-        if (mtl4_rfence_armed) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
+        const int _drawn = pull_opens(&pull, mtl4_rfence_armed); \
+        if (_drawn & 1) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
+        if (_drawn & 2) [ce4 waitForFence:pull_fence[pull.side] beforeEncoderStages:M4_CE_ALL3]; \
         if (rl_armed && (lane_on || lane_join)) { \
             [ce4 waitForFence:rl_fence beforeEncoderStages:M4_CE_ALL3]; \
             rl_armed = 0; \
@@ -1415,6 +1435,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     M4_END_R4();
                 }
                 u64 bflags = (len == 2) ? o[0] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
+                if (bflags & PULL_MARKS) {
+                    // pull-overlap.h: the kernels of a pulled pass.
+                    const u64 marks = bflags & PULL_MARKS;
+                    bflags &= ~(u64)PULL_MARKS;
+                    if (marks & PULL_END) pull.open = 0;
+                    if (marks & PULL_BEGIN) {
+                        M4_END_R4();
+                        if (pull.ahead) M4_END_CE4();
+                        const int may = tbdr_pipe && pull_fences_for_gen(atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed));
+                        if (pull_begin(&pull, marks, ce4 != nil, may, mtl4_last_was_render, mtl4_render_bar_pending)) break;
+                    }
+                }
                 int vis_alias = (bflags & (1ULL << 9)) ? 1 : 0;
                 if (vis_alias) {
                     if (ce4) {
@@ -2269,6 +2301,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         i += l;
                     }
                     u64 n_jobs = 0, scan_end = at + len;
+                    // pull-overlap.h: clamped and expanded in the encoder of the pass's kernels, if that is open.
+                    pull.open = ce4 != nil && pull.ahead;
                     if (pass0_jobs > 0 || (hoist_draws && ce4 != nil)) {
                         int in_first = 1, first_saw_barrier = 0;
                         for (u64 i = at + len, k = indirect_seen; i < a->words;) {
@@ -2466,6 +2500,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_CE4();
+                pull.open = 0;
                 BOOL will_split = (pass_has & PASS_UNKNOWN) ? mtl4_pass_has_inpass_split(w, at + len, a->words) != 0
                                                             : (pass_has & PASS_SPLITS) != 0;
                 // Find Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.

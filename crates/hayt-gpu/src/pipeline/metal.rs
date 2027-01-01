@@ -120,7 +120,8 @@ pub(crate) struct MetalPipeline {
     pub(crate) heap_ray_queries: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
     pub(crate) heap_only_rtas: bool,
-    /// A render pipeline whose programs write memory or views.
+    /// A render pipeline whose programs may write memory or views, in any way
+    /// (`hayt_shader::emit::Reach::stores`).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) writes: bool,
     /// `HAYT_METAL_MESH_PULL`: a mesh pipeline whose draws may run as compute.
@@ -146,6 +147,8 @@ pub(crate) struct PullPipeline {
     pub(crate) ring_at: usize,
     /// The bytes of a vertex in the ring.
     pub(crate) stride: u32,
+    /// Whether the compute form may read a texture.
+    pub(crate) textures: bool,
 }
 
 /// The title's own pixel program `own`, translated by itself, where it can take the place of a
@@ -187,7 +190,7 @@ impl PullPipeline {
         use hayt_shader::emit::root::ParamKind;
         let mesh = &ms.translated()?.host;
         // (Writes the mesh program makes itself would run ahead of the pass's earlier draws.)
-        if mesh.memory_writes || mesh.heap_writes || !mesh.root_uavs.is_empty() {
+        if mesh.memory_writes || mesh.heap_writes || !mesh.root_uavs.is_empty() || mesh.reach.stores {
             return None;
         }
         let mut options = ms.translation_options();
@@ -293,7 +296,8 @@ impl PullPipeline {
         };
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!(hash = %ms.hash, stride, "HAYT_METAL_MESH_PULL: first mesh program made as compute"));
-        Some(Box::new(PullPipeline { compute, render, record_at, ring_at, stride }))
+        let textures = host.reach.textures;
+        Some(Box::new(PullPipeline { compute, render, record_at, ring_at, stride, textures }))
     }
 }
 
@@ -1825,6 +1829,7 @@ impl MetalPipeline {
         let writes = stages.iter().any(|(s, _)| {
             s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
         });
+        let stores = writes || stages.iter().any(|(s, _)| s.translated().is_none_or(|t| t.host.reach.stores));
         // `HAYT_METAL_MERGE_DRAWS`: the mesh program as the title has it (not a linked pair's or a
         // replacement), where the order of its draws cannot show.
         #[cfg(windows)]
@@ -1933,7 +1938,7 @@ impl MetalPipeline {
             overlay: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
-            writes,
+            writes: stores,
             pull,
             #[cfg(windows)]
             merge,
