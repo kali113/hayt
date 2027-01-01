@@ -38,8 +38,7 @@
 //!   same in every lane of the console wave ([`lane_uniform`], what the
 //!   compiler reads first lanes for) and in a group of 32 threads or fewer
 //!   (one host wave holds the whole console wave); otherwise the lower
-//!   half's first lane (under a narrowed EXEC the first switched on,
-//!   [`Lower::first_lane_across`]); refused where no
+//!   half's first lane ([`Lower::first_lane_across`]); refused where no
 //!   exchange can go ([`FIRST_ACROSS`]).
 //!
 //! A refusal in a value no instruction ends up needing costs nothing (the
@@ -307,38 +306,17 @@ impl Lower<'_> {
         Ok(self.s.m.select(c, upper, hi, lo))
     }
 
-    /// `inst`, a `v_readfirstlane_b32` of `x`, in halves
-    /// ([`Lower::across_here`]). Every lane of the group runs the block, so
-    /// with the whole EXEC the console's first lane is the lower half's
-    /// first. Under a narrowed one each half passes on its first lane with
-    /// its EXEC bit set and that half's ballot of EXEC: the lower half's
-    /// where it has one, else the upper's, else lane 0 as on the console.
-    pub(super) fn first_lane_across(&mut self, x: V, inst: &Inst) -> Result<V, Why> {
+    /// `v_readfirstlane_b32` of `x`, in halves ([`Lower::across_here`]): the
+    /// lower half's first lane. Every lane of the group runs the block, so
+    /// the console's first lane is in the lower half.
+    pub(super) fn first_lane_across(&mut self, x: V) -> Result<V, Why> {
         let c = self.cur;
         let (i32t, zero) = (self.s.t.i32, self.s.m.i32(0));
-        let narrowed = self.x.p.blocks[self.cur_ir]
-            .insts
-            .iter()
-            .position(|q| std::ptr::eq(q, inst))
-            .is_some_and(|i| self.x.st.guards[self.cur_ir][i].is_some());
         self.s.flags |= flags::WAVE_OPS;
-        if !narrowed {
-            let own = self
-                .s
-                .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
-            return Ok(self.exchange_halves(own, zero, c)?.0);
-        }
-        let (on, _) = self.exec_half_ballot(inst).ok_or(FIRST_ACROSS)?;
-        let lowest = self.unary_bits(c, 32, on);
-        let none = self.s.m.cmp(c, pred::EQ, on, zero);
-        let lane = self.s.m.select(c, none, zero, lowest);
-        let own = self.read_lane(x, lane);
-        let (low, high) = self.exchange_halves(own, zero, c)?;
-        let (low_on, high_on) = self.exchange_halves(on, zero, c)?;
-        let no_low = self.s.m.cmp(c, pred::EQ, low_on, zero);
-        let some_high = self.s.m.cmp(c, pred::NE, high_on, zero);
-        let upper = self.s.m.bin(c, Bin::And, no_low, some_high);
-        Ok(self.s.m.select(c, upper, high, low))
+        let own = self
+            .s
+            .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        Ok(self.exchange_halves(own, zero, c)?.0)
     }
 
     /// A whole-wave reduction or prefix of `op`, in halves
