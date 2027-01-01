@@ -1,6 +1,8 @@
 // Metal 4 live command queue recovery and per-submission GPU breadcrumb trail.
 // Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //
+// The wait for a slot that looks after a stalled queue follows earlier GPL-3.0-or-later work (see NOTICE).
+//
 // Included by bridge/metal/mtl4-cmd-state.h inside `#if HAYT_HAVE_MTL4`.
 // All macOS 26+ APIs are guarded by API_AVAILABLE(macos(26.0)) so macOS 15.0
 // dual-arch builds compile cleanly with -Werror=unguarded-availability-new.
@@ -509,21 +511,40 @@ static void mtl4_check_queue_health_locked(void) API_AVAILABLE(macos(26.0))
     }
 }
 
-static void mtl4_check_silent_stall(u64 wait_serial) API_AVAILABLE(macos(26.0))
+// Whether a queue made just now gets a job done. While it does not, the GPU is busy or held up as a whole, and the
+// queue in use is not to blame.
+static int mtl4_fresh_queue_runs(void) API_AVAILABLE(macos(26.0))
 {
-    if (!mtl4_queue_recovery_on() || atomic_load(&mtl4_gpu_halted)) return;
-    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
-    int inf = atomic_load_explicit(&mtl4_gen_inflight[gen & (MTL4_GEN_RING - 1)], memory_order_acquire);
-    if (inf <= 0) return;
-    u64 pub = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
-    if (wait_serial > pub) return;
-    u64 busy = atomic_load_explicit(&mtl4_busy_since_ns, memory_order_acquire);
-    u64 now = now_ns();
-    if (!busy || now < busy || now - busy < MTL4_SILENT_STALL_NS) return;
-    if (now < atomic_load_explicit(&mtl4_stall_probe_quiet_until_ns, memory_order_acquire)) return;
+    id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+    id<MTLSharedEvent> done = [device newSharedEvent];
+    if (!q || !alloc || !cb || !done || !mtl4_mark_buf) return 0;
+    residency_attach_m4_queue(q);
+    [cb beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce fillBuffer:mtl4_mark_buf range:NSMakeRange(24, 8) value:0];
+    [ce endEncoding];
+    [cb endCommandBuffer];
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)fb; (void)q; (void)alloc; (void)cb;
+    }];
+    const id<MTL4CommandBuffer> one[1] = { cb };
+    [q commit:one count:1 options:opts];
+    [q signalEvent:done value:1];
+    const BOOL ran = [done waitUntilSignaledValue:1 timeoutMS:2000];
+    residency_detach_m4_queue(q);
+    return ran;
+}
 
-    if (pthread_mutex_trylock(&submit_lock) != 0) return;
-    if (!atomic_load(&mtl4_gpu_halted) && mtl4_queue && event && event.signaledValue < wait_serial) {
+// submit_lock is held. A queue with work out, none of which has finished for MTL4_SILENT_STALL_NS, is tested, and
+// replaced if it answers nothing while a new one does. `wait_serial`: nothing to do once `event` has got that far; 0
+// where the caller waits for a slot and not for a serial.
+static void mtl4_look_stalled_locked(u64 wait_serial) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_queue_recovery_on()) return;
+    if (!atomic_load(&mtl4_gpu_halted) && mtl4_queue && event && (!wait_serial || event.signaledValue < wait_serial)) {
         uint32_t gen2 = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
         int inf2 = atomic_load_explicit(&mtl4_gen_inflight[gen2 & (MTL4_GEN_RING - 1)], memory_order_acquire);
         u64 busy2 = atomic_load_explicit(&mtl4_busy_since_ns, memory_order_acquire);
@@ -540,6 +561,12 @@ static void mtl4_check_silent_stall(u64 wait_serial) API_AVAILABLE(macos(26.0))
                         "hayt_metal: mtl4 silent stall probe ran cleanly (stalled_ms=%llu inflight=%d); keeping active queue\n",
                         stalled_ms, inf2);
                 mtl4_advance_busy_ts(now_ns());
+            } else if (pr == MTL4_PROBE_LATE
+                       && (atomic_load_explicit(&mtl4_busy_since_ns, memory_order_acquire) != busy2 || !mtl4_fresh_queue_runs())) {
+                // Something finished meanwhile, or no queue gets anything done: slow, not stalled.
+                fprintf(stderr,
+                        "hayt_metal: mtl4 nothing finished for %llu ms, but the GPU is only busy (inflight=%d); keeping active queue\n",
+                        stalled_ms, inf2);
             } else {
                 fprintf(stderr,
                         "hayt_metal: mtl4 silent stall detected (stalled_ms=%llu inflight=%d wait_serial=%llu ev=%llu xev=%llu/%llu probe=%s); replacing command queue\n",
@@ -552,6 +579,23 @@ static void mtl4_check_silent_stall(u64 wait_serial) API_AVAILABLE(macos(26.0))
             }
         }
     }
+}
+
+static void mtl4_check_silent_stall(u64 wait_serial) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_queue_recovery_on() || atomic_load(&mtl4_gpu_halted)) return;
+    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+    int inf = atomic_load_explicit(&mtl4_gen_inflight[gen & (MTL4_GEN_RING - 1)], memory_order_acquire);
+    if (inf <= 0) return;
+    u64 pub = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+    if (wait_serial > pub) return;
+    u64 busy = atomic_load_explicit(&mtl4_busy_since_ns, memory_order_acquire);
+    u64 now = now_ns();
+    if (!busy || now < busy || now - busy < MTL4_SILENT_STALL_NS) return;
+    if (now < atomic_load_explicit(&mtl4_stall_probe_quiet_until_ns, memory_order_acquire)) return;
+
+    if (pthread_mutex_trylock(&submit_lock) != 0) return;
+    mtl4_look_stalled_locked(wait_serial);
     pthread_mutex_unlock(&submit_lock);
 }
 
@@ -601,7 +645,7 @@ static void mtl4_check_disp_queue_health_locked(
     enum mtl4_probe_result pr = mtl4_probe_queue_locked(new_dq, 16, &pd);
     fprintf(stderr,
             "hayt_metal: mtl4 replaced display queue #%u (reason=%s, probe=%s) gen=%u probe_ms=%llu ev=%llu->%llu/%llu xev=%llu->%llu/%llu\n",
-            rep_num, dp >= 2 ? "access-revoked" : "timeout-recovery", mtl4_probe_name(pr),
+            rep_num, dp >= 2 ? "revoked-or-stalled" : "timeout-recovery", mtl4_probe_name(pr),
             new_dgen, pd.probe_ms, pd.ev_before, pd.ev_after, pd.ev_target,
             pd.xev_before, pd.xev_after, pd.xev_target);
 }

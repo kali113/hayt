@@ -833,7 +833,8 @@ measurement of time blocked on compilation.
   and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
   regions, `2` uses exact texture boxes).
 - **`HAYT_MTL4_WAIT_SECS`** *(default `20`, range `6`–`60`)*: Bounded wait
-  before tripping the Metal 4 halt breaker on a stalled ring slot.
+  before tripping the Metal 4 halt breaker on a stalled ring slot. With queue
+  recovery on, 24 s at least, so that a stalled queue is looked at first.
 - **`HAYT_MTL4_FX`** *(default `1` when `HAYT_METAL4_CMD=1`)*: Encodes
   `MTL4FXTemporalScaler`, `MTL4FXSpatialScaler`, and
   `MTL4FXFrameInterpolator` inline on the Metal 4 command queue (eliminating
@@ -848,7 +849,13 @@ measurement of time blocked on compilation.
   records a lightweight 64-entry GPU submission trail for fault diagnostics.
   Adapted from earlier GPL-3.0-or-later projects (see NOTICE). Set `0`
   to disable queue replacement and trail recording and keep the immediate halt
-  breaker. Not measured on any Apple family yet.
+  breaker. A queue that sends no error and finishes nothing for 8 s, while the
+  title or a submission waits for it, is tested; it is replaced if it answers
+  nothing and a new queue does. While no queue gets anything done (a busy Mac),
+  it is kept. Work already handed to a replaced queue that answered nothing is
+  not run again; all later work goes to the new one. Stalls tested on Apple
+  family 10 only, and only with made-up ones. Not measured on any Apple family
+  yet.
 - **`HAYT_MTL4_TEST_QUEUE_REPLACE`** *(default `0`, test-only)*: When set to
   a positive submission count `N`, forces a live `MTL4CommandQueue`
   replacement once `last_serial >= N` and probes the replacement queue.

@@ -1827,6 +1827,7 @@ static BOOL present_mtl4_body_impl(
                                 dispatch_semaphore_signal(mtl4_pres_sem[fg_slot]);
                             }
                         }
+                        q4 = (id<MTL4CommandQueue>)mtl4_queue; // a failed wait may have replaced it
                         if (slots_ok) {
                             id<MTL4CommandQueue> async_fgq = mtl4_ensure_fg_queue_locked();
                             int fg_async = (async_fgq != nil && mtl4_fg_ev != nil);
@@ -1837,6 +1838,7 @@ static BOOL present_mtl4_body_impl(
                                     fg_async = 0;
                                     snap_slot = -1;
                                 }
+                                q4 = (id<MTL4CommandQueue>)mtl4_queue;
                             }
                             id<MTL4CommandQueue> fgq = fg_async ? async_fgq : q4;
                             if (mtl4_disp_done_val > 0) {
@@ -2295,6 +2297,7 @@ static BOOL present_mtl4_body_impl(
     }
 
     // Stage 2: cross-queue handoff from q4 (render + FG compute) to dq4 (display queue).
+    q4 = (id<MTL4CommandQueue>)mtl4_queue; // a wait for a slot above may have replaced it
     u64 handoff_val = ++mtl4_xval;
     hg_tell(q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.

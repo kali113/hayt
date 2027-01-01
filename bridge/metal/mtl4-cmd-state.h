@@ -561,16 +561,28 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     return 0;
 }
 
+// submit_lock is held. 0 without a halt: the queue was replaced, and `sem` may never come.
 static int mtl4_wait_sem_for(dispatch_semaphore_t sem, const char *where, int limit_s)
 {
     if (atomic_load(&mtl4_gpu_halted)) return 0;
-    int waited = 0;
-    while (waited < limit_s) {
+    const uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+    for (int waited_ms = 0; waited_ms < limit_s * 1000; waited_ms += 200) {
         if (atomic_load(&mtl4_gpu_halted)) return 0;
-        int slice = (limit_s - waited < 5) ? (limit_s - waited) : 5;
-        dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)slice * NSEC_PER_SEC);
-        if (dispatch_semaphore_wait(sem, dl) == 0) return 1;
-        waited += slice;
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) == 0) return 1;
+        // Nothing else can look after the queue while this thread holds the lock.
+        if (@available(macOS 26.0, *)) mtl4_look_stalled_locked(0);
+        if (atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire) != gen) return 0;
+    }
+    // A present's slot that never comes back while the main queue lives: the display queue is the one to look at.
+    if (@available(macOS 26.0, *)) {
+        if (where && !strncmp(where, "present_", 8) && mtl4_disp_queue && mtl4_queue_recovery_on()
+            && atomic_load(&mtl4_disp_replaces) < MTL4_MAX_QUEUE_REPLACES
+            && mtl4_probe_queue_locked((id<MTL4CommandQueue>)mtl4_disp_queue, 16, NULL) != MTL4_PROBE_RAN) {
+            fprintf(stderr, "hayt_metal: mtl4 the display queue stalled (%s); replacing it\n", where);
+            mtl4_arm_recover(&mtl4_disp_recover_pending, atomic_load(&mtl4_disp_gen), 2u);
+            if (mtl4_refresh_pres_ring_fn) mtl4_refresh_pres_ring_fn();
+            return 0;
+        }
     }
     if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
         if (error_word) atomic_fetch_add(error_word, 1);
@@ -587,9 +599,27 @@ static int mtl4_wait_sem_for(dispatch_semaphore_t sem, const char *where, int li
     return 0;
 }
 
+// HAYT_MTL4_WAIT_SECS, and with queue recovery at least long enough to look at a stalled queue twice.
+static int mtl4_wait_limit_s(void)
+{
+    const int look = (int)(3 * MTL4_SILENT_STALL_NS / 1000000000ull);
+    const int secs = mtl4_wait_secs();
+    return mtl4_queue_recovery_on() && secs < look ? look : secs;
+}
+
 static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
 {
-    return mtl4_wait_sem_for(sem, where, mtl4_wait_secs());
+    return mtl4_wait_sem_for(sem, where, mtl4_wait_limit_s());
+}
+
+// A slot of the main queue's ring. A queue replaced meanwhile gave the slot a new semaphore.
+static int mtl4_wait_slot(int slot, const char *where)
+{
+    for (;;) {
+        const uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+        if (mtl4_wait_sem(mtl4_sem[slot], where)) return 1;
+        if (atomic_load(&mtl4_gpu_halted) || gen == atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire)) return 0;
+    }
 }
 
 // --- TLAB bump allocator (replaces Metal 3 setBytes) ---
@@ -675,6 +705,15 @@ static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
         return v;
     }
     return 0;
+}
+
+// The processor's wait, inside a submission, for work it has just handed over. submit_lock is held.
+static void mtl4_wait_sent(u64 value) API_AVAILABLE(macos(26.0))
+{
+    for (int waited_ms = 0; waited_ms < mtl4_wait_limit_s() * 1000 && !atomic_load(&mtl4_gpu_halted); waited_ms += 200) {
+        if (hg_reached(mtl4_xev, value, 200000000ull)) return;
+        mtl4_look_stalled_locked(0);
+    }
 }
 
 // --- Wait handler ---
