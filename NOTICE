@@ -639,6 +639,15 @@ Changed for Hayt on 1 January 2027:
 - apps/hayt-cli/src/boot_restart.rs: a title whose GPU work stopped for good
   while it starts is started again.
 
+WinMac credit, changes of 1 January 2027 (GPL-3.0-or-later, version 3, section 7 b)
+------------------------------------------------------------------------------------
+Contains code from WinMac by sahib453 and the WinMac contributors
+https://github.com/sahib453/WinMac
+Changed for Hayt on 1 January 2027:
+- fg_project_size in tools/metal/fg-projection/projected.h (WinMac v0.1.22 and
+  commit 2cf6f9d8, by Coderunner07): generated frames are cleaned at every render
+  size. Changed for Hayt: from 37% of the output on a side.
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

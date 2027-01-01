@@ -13,8 +13,12 @@
 #include "projected.h"
 
 // Fixed sizes keep the reference calculation cheap under validation.
-#if defined(ADAPTIVE)
+#if defined(HALF)
 enum { W = 1920, H = 1080, IW = 960, IH = 544 };
+#elif defined(ODD) // 52% of the launcher's 1664x936, the Series X profile's rounding
+enum { W = 1664, H = 936, IW = 864, IH = 486 };
+#elif defined(SMALL) // 66% of it, the Series S profile's
+enum { W = 1664, H = 936, IW = 1104, IH = 624 };
 #elif defined(BALANCED)
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(SX_BALANCED)
@@ -159,10 +163,6 @@ static void init(void)
     tex[5] = make(
         W, H, MTLPixelFormatRGBA8Unorm,
         fx.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite);
-    check(!fg_project_size(960, 544, 1920, 1080), "adaptive grid off by default");
-#if defined(ADAPTIVE)
-    fg_project_adaptive = YES;
-#endif
     check(fg_project_init(gpu, tex[0], tex[1]), "MSL compilation");
     printf("GPU=%s validation=%d image=%ux%u motion=%ux%u\n", gpu.name.UTF8String, validation, W, H, IW, IH);
 }
@@ -422,7 +422,8 @@ static void checkGuards(void)
     check(!fg_project_ready, "invalid history reused after fallback");
     check(
         !fg_project_size(0, 0, W, H) && !fg_project_size(IW, IH, 1, 1) &&
-            !fg_project_size(1920, 1080, 3840, 2160) && !fg_project_size(2560, 1639, 3840, 2160),
+            !fg_project_size(2560, 1639, 3840, 2160) && !fg_project_size(640, 360, 1920, 1080) &&
+            !fg_project_size(1280, 800, 1920, 1080) && !fg_project_size(1920, 1080, 1280, 720),
         "unsupported grid");
     check(fg_project_size(IW, IH, W, H), "supported grid");
     finish(cb);
