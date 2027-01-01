@@ -1700,6 +1700,23 @@ fn subpages() -> bool {
 /// The unit [`subpages`] opens: the x86 page.
 const SUB: usize = 4 << 10;
 
+/// What a protection call changes, of [`subpages`]: a 4 KiB page, or the host's own page where that
+/// is larger (16 KiB natively on an Apple chip, where changing one 4 KiB page changes the four). What
+/// [`Guards::exempt`] records as open is always whole ones.
+fn sub_unit() -> usize {
+    #[cfg(target_os = "macos")]
+    return hayt_platform::mem::page_size().clamp(SUB, PAGE);
+    #[cfg(not(target_os = "macos"))]
+    SUB
+}
+
+/// The bits of [`sub_mask`] of every unit of `unit` bytes that `mask` has a bit in.
+fn whole_units(mask: u16, unit: usize) -> u16 {
+    let bits = (unit / SUB) as u32;
+    let one = u16::MAX >> (16 - bits);
+    (0..16).step_by(bits as usize).filter(|&i| mask & one << i != 0).fold(0, |all, i| all | one << i)
+}
+
 /// Since the last line: write faults that opened one 4 KiB page, and 4 KiB
 /// pages guarded again for a new tracker or a new address.
 static SUB_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1733,16 +1750,16 @@ fn tracked_subs(g: &Guards, block: usize) -> Option<u16> {
     held.then_some(mask)
 }
 
-/// A write fault at `at`: the bit of its 4 KiB page if that is one of a
-/// guarded block that no tracker's bytes lie on ([`tracked_subs`]), so that
-/// it may have write access back alone. No allocation.
+/// A write fault at `at`: the bits of its unit ([`sub_unit`]) if that is one
+/// of a guarded block that no tracker's bytes lie on ([`tracked_subs`]), so
+/// that it may have write access back alone. No allocation.
 fn sub_to_open(g: &Guards, at: usize) -> Option<u16> {
     let block = at / PAGE;
     if !g.protected.contains(&block) || g.busy.iter().any(|&(a, b)| (a..b).contains(&block)) {
         return None;
     }
-    let bit = 1u16 << ((at % PAGE) / SUB);
-    (tracked_subs(g, block)? & bit == 0).then_some(bit)
+    let bits = whole_units(1u16 << ((at % PAGE) / SUB), sub_unit());
+    (tracked_subs(g, block)? & bits == 0).then_some(bits)
 }
 
 /// A write fault at `at`: if its 4 KiB page is one of a guarded block that
@@ -1756,7 +1773,8 @@ fn open_sub(g: &mut Guards, at: usize) -> bool {
     };
     let mut old = 0;
     // SAFETY: a page of a block we made read-only.
-    if !timed_protect(|| unsafe { VirtualProtect((at / SUB * SUB) as *const _, SUB, PAGE_READWRITE, &mut old) } != 0) {
+    let unit = sub_unit();
+    if !timed_protect(|| unsafe { VirtualProtect((at / unit * unit) as *const _, unit, PAGE_READWRITE, &mut old) } != 0) {
         return false;
     }
     *g.exempt.entry(block).or_default() |= bit;
@@ -1773,15 +1791,17 @@ fn guard_subs(g: &mut Guards, block: usize, mask: u16) {
         let Some(open) = g.exempt.get_mut(&q) else {
             continue;
         };
+        let unit = sub_unit();
+        let mask = whole_units(mask, unit);
         let again = *open & mask;
         *open &= !mask;
         if *open == 0 {
             g.exempt.remove(&q);
         }
-        for i in (0..PAGE / SUB).filter(|i| again & (1 << i) != 0) {
+        for i in (0..PAGE / SUB).step_by(unit / SUB).filter(|i| again & (1 << i) != 0) {
             let mut old = 0;
-            // SAFETY: a page of a block we made read-only, opened by `open_sub`.
-            timed_protect(|| unsafe { VirtualProtect((q * PAGE + i * SUB) as *const _, SUB, PAGE_READONLY, &mut old) } != 0);
+            // SAFETY: a unit of a block we made read-only, opened by `open_sub`.
+            timed_protect(|| unsafe { VirtualProtect((q * PAGE + i * SUB) as *const _, unit, PAGE_READONLY, &mut old) } != 0);
             SUB_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -4010,37 +4030,77 @@ pub(crate) mod tests {
         assert_eq!(sub_mask(b, b * PAGE + 5, b * PAGE + 5), 0, "empty");
     }
 
-    /// `HAYT_WATCH_SUBPAGES`: a write beside a tracker's bytes opens its
-    /// 4 KiB page alone and marks nothing; a write to the bytes opens the
-    /// block as before, and the next take guards all of it again.
+    /// The 4 KiB pages of the block at `at` that take a write.
+    fn writable_subs(at: usize) -> u16 {
+        (0..16).filter(|i| writable(at + i * SUB)).fold(0, |m, i| m | 1 << i)
+    }
+
+    /// The bits of the host units the bytes at these offsets of a block lie on.
+    fn units_of(offsets: &[usize]) -> u16 {
+        offsets.iter().fold(0, |m, &o| m | whole_units(1 << (o / SUB), sub_unit()))
+    }
+
     #[test]
-    fn a_write_beside_a_trackers_bytes_opens_its_4_kib_page_alone() {
+    fn whole_units_cover_what_a_protection_call_changes() {
+        assert_eq!(whole_units(0b10, SUB), 0b10);
+        assert_eq!(whole_units(0b10, 4 * SUB), 0x000f);
+        assert_eq!(whole_units(1 << 8 | 1, 4 * SUB), 0x0f0f);
+        assert_eq!(whole_units(1 << 15, PAGE), u16::MAX);
+        assert_eq!(whole_units(0, 4 * SUB), 0);
+    }
+
+    /// `HAYT_WATCH_SUBPAGES`: a write beside a tracker's bytes opens its
+    /// unit alone ([`sub_unit`]) and marks nothing; a write to the bytes opens
+    /// the block as before, and the next take guards all of it again.
+    #[test]
+    fn a_write_beside_a_trackers_bytes_opens_its_unit_alone() {
         SUBPAGES.with(|s| s.set(Some(true)));
         let p = pool(2);
         let first = p / PAGE;
+        // Two offsets in different units, neither the tracker's.
+        let (one, two) = (0x1000, 0x1000 + sub_unit());
         let t = track(p + 0x8000, 0x1000, true).expect("pool memory is tracked");
         assert_eq!(t.take(p + 0x8000, p + 0x9000), [(p + 0x8000, p + 0x9000)]);
         assert!(read_only(p) && !t.changed(first));
         // SAFETY: committed pages of ours; the handler gives write access back.
-        unsafe { ((p + 0x1000) as *mut u8).write_volatile(1) };
-        assert!(writable(p + 0x1000), "the page written is open");
-        assert!(read_only(p) && read_only(p + 0x2000) && read_only(p + 0x8000), "the block's other pages stay guarded");
+        unsafe { ((p + one) as *mut u8).write_volatile(1) };
+        assert_eq!(writable_subs(p), units_of(&[one]), "its unit is open, the rest of the block guarded");
         assert!(!t.changed(first), "nothing is marked");
-        assert_eq!(open_subs(p), 1 << 1);
-        // The host guards 4 KiB at a time too: the page after it still stops a write.
+        assert_eq!(open_subs(p), units_of(&[one]), "recorded as opened");
+        // The next unit still stops a write.
         // SAFETY: as above.
-        unsafe { ((p + 0x2000) as *mut u8).write_volatile(2) };
-        assert_eq!(open_subs(p), 0b11 << 1, "a second fault, for the second page");
+        unsafe { ((p + two) as *mut u8).write_volatile(2) };
+        assert_eq!(open_subs(p), units_of(&[one, two]), "a second fault, for the second unit");
+        assert_eq!(writable_subs(p), units_of(&[one, two]));
         // SAFETY: as above; open pages take writes with no fault.
-        unsafe { ((p + 0x1004) as *mut u8).write_volatile(3) };
+        unsafe { ((p + one + 4) as *mut u8).write_volatile(3) };
         assert!(!t.changed(first) && read_only(p + 0x8000));
         // The tracker's own bytes: the block opens whole, as before.
         // SAFETY: as above.
         unsafe { ((p + 0x8010) as *mut u8).write_volatile(4) };
-        assert!(t.changed(first) && writable(p) && writable(p + 0x8000));
+        assert!(t.changed(first) && writable_subs(p) == u16::MAX);
         assert_eq!(open_subs(p), 0, "an open block has no such pages");
         assert_eq!(t.take(p + 0x8000, p + 0x9000), [(p + 0x8000, p + 0x9000)]);
-        assert!(read_only(p + 0x1000) && read_only(p + 0x2000), "guarded whole again at the take");
+        assert_eq!(writable_subs(p), 0, "guarded whole again at the take");
+        drop(t);
+        SUBPAGES.with(|s| s.set(None));
+        free(p);
+    }
+
+    /// Whatever the host's page size, a write to a tracker's own bytes after one
+    /// beside them is seen: nothing is opened that is not recorded as open.
+    #[test]
+    fn a_write_to_the_tracked_bytes_after_one_beside_them_is_seen() {
+        SUBPAGES.with(|s| s.set(Some(true)));
+        let p = pool(1);
+        let t = track(p + 0x8000, 0x1000, true).expect("pool memory is tracked");
+        t.take(p + 0x8000, p + 0x9000);
+        // SAFETY: committed pages of ours; the handler gives write access back.
+        unsafe {
+            ((p + 0x9000) as *mut u8).write_volatile(1);
+            ((p + 0x8010) as *mut u8).write_volatile(1);
+        }
+        assert!(t.changed(p / PAGE), "the tracked bytes were written");
         drop(t);
         SUBPAGES.with(|s| s.set(None));
         free(p);
@@ -4053,19 +4113,21 @@ pub(crate) mod tests {
         SUBPAGES.with(|s| s.set(Some(true)));
         let p = pool(1);
         let first = p / PAGE;
+        // Two offsets in different units, neither the first tracker's.
+        let (one, other) = (0x1000, if sub_unit() == SUB { 0x3000 } else { 0x1000 + sub_unit() });
         let t = track(p + 0x8000, 0x1000, true).expect("tracked");
         t.take(p + 0x8000, p + 0x9000);
         // SAFETY: committed pages of ours; the handler gives write access back.
         unsafe {
-            ((p + 0x1000) as *mut u8).write_volatile(1);
-            ((p + 0x3000) as *mut u8).write_volatile(1);
+            ((p + one) as *mut u8).write_volatile(1);
+            ((p + other) as *mut u8).write_volatile(1);
         }
-        assert_eq!(open_subs(p), 0b101 << 1);
+        assert_eq!(open_subs(p), units_of(&[one, other]));
         // A tracker whose bytes lie on one of them: that page is guarded again.
         let u = track(p + 0x1800, 0x100, true).expect("tracked");
-        assert!(read_only(p + 0x1000), "guarded again for the new tracker");
-        assert!(writable(p + 0x3000), "the other stays open");
-        assert_eq!(open_subs(p), 1 << 3);
+        assert!(read_only(p + one), "guarded again for the new tracker");
+        assert!(writable(p + other), "the other stays open");
+        assert_eq!(open_subs(p), units_of(&[other]));
         // A write to it is the new tracker's: the block opens and both are marked, as before.
         // SAFETY: as above.
         unsafe { ((p + 0x1800) as *mut u8).write_volatile(2) };
@@ -4074,10 +4136,10 @@ pub(crate) mod tests {
         t.take(p + 0x8000, p + 0x9000);
         u.take(p + 0x1800, p + 0x1900);
         // SAFETY: as above.
-        unsafe { ((p + 0x3000) as *mut u8).write_volatile(3) };
-        assert_eq!(open_subs(p), 1 << 3);
+        unsafe { ((p + other) as *mut u8).write_volatile(3) };
+        assert_eq!(open_subs(p), units_of(&[other]));
         title_memory_aliased(p, &[0x7e10_0000_0000]);
-        assert!(read_only(p + 0x3000), "guarded again for the new address");
+        assert!(read_only(p + other), "guarded again for the new address");
         assert_eq!(open_subs(p), 0);
         title_memory_remapped(p, PAGE);
         drop((t, u));
@@ -4100,7 +4162,7 @@ pub(crate) mod tests {
         unsafe { ((c + 0x1000) as *mut u8).write_volatile(1) };
         assert!(writable(c + 0x1000) && read_only(c + 0x8000) && read_only(a + 0x1000));
         assert!(!t.changed(a / PAGE), "nothing is marked");
-        assert_eq!((open_subs(c), open_subs(a)), (1 << 1, 0));
+        assert_eq!((open_subs(c), open_subs(a)), (units_of(&[0x1000]), 0));
         // SAFETY: as above.
         unsafe { ((c + 0x8000) as *mut u8).write_volatile(2) };
         assert!(t.changed(a / PAGE), "a write on the tracked bytes, through the other address, is seen");

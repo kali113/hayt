@@ -1802,15 +1802,16 @@ impl WritingRuns {
 
 // ---- ours ----
 
-/// A 4 KiB page of a guarded block is given write access (`open`) or made
+/// A unit ([`sub_unit`]) of a guarded block is given write access (`open`) or made
 /// read-only again, by a thread that holds the block's stripe. True if the
 /// call succeeded.
 fn protect_sub(at: usize, open: bool) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let to = if open { PAGE_READWRITE } else { PAGE_READONLY };
     let mut old = 0;
-    // SAFETY: a page of a block we made read-only.
-    timed_protect(|| unsafe { VirtualProtect((at / SUB * SUB) as *const _, SUB, to, &mut old) } != 0)
+    let unit = sub_unit();
+    // SAFETY: a unit of a block we made read-only.
+    timed_protect(|| unsafe { VirtualProtect((at / unit * unit) as *const _, unit, to, &mut old) } != 0)
 }
 
 /// `HAYT_WATCH_READ_AHEAD=1` (off unless set, and
@@ -2083,6 +2084,7 @@ pub(super) fn guard_subs_striped(blocks: &[(usize, u16)]) -> bool {
             let Some(open) = g.exempt.get_mut(&q) else {
                 continue;
             };
+            let mask = whole_units(mask, sub_unit());
             let again = *open & mask;
             *open &= !mask;
             if *open == 0 {
@@ -2090,7 +2092,7 @@ pub(super) fn guard_subs_striped(blocks: &[(usize, u16)]) -> bool {
             }
             again
         };
-        let subs = || (0..PAGE / SUB).filter(move |i| again & (1 << i) != 0).map(move |i| q * PAGE + i * SUB);
+        let subs = || (0..PAGE / SUB).step_by(sub_unit() / SUB).filter(move |i| again & (1 << i) != 0).map(move |i| q * PAGE + i * SUB);
         for at in subs() {
             protect_sub(at, false);
             SUB_COUNTS[1].fetch_add(1, Ordering::Relaxed);
