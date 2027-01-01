@@ -264,6 +264,8 @@
 //!   console never exports them).
 
 pub mod air;
+#[cfg(all(test, target_os = "macos"))]
+mod alu_fuzz_tests;
 pub mod cache;
 pub mod trace;
 mod bitcode;

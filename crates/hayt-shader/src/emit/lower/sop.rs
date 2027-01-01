@@ -316,17 +316,29 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // SCC of the signed forms: the sum overflowed (its sign
+                    // is neither source's).
+                    let x = self.s.m.bin(c, Bin::Xor, r, a);
+                    let y = self.s.m.bin(c, Bin::Xor, r, b);
+                    self.sign_of_both(x, y)
                 };
-                (r, carry)
+                (r, Some(carry))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Overflowed: the sources' signs differ and the
+                    // difference's is not the first's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    self.sign_of_both(x, y)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -403,7 +415,15 @@ impl<'a> Lower<'a> {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC: the carry out of bit 31, of the shift or of the sum
+                // (RDNA2 ISA).
+                let up = self.s.m.i32(32 - u32::from(name.as_bytes()[6] - b'0'));
+                let out = self.s.m.bin(c, Bin::LShr, a, up);
+                let zero = self.s.m.i32(0);
+                let shifted_out = self.s.m.cmp(c, pred::NE, out, zero);
+                let wrapped = self.s.m.cmp(c, pred::IULT, r, t);
+                (r, Some(self.s.m.bin(c, Bin::Or, shifted_out, wrapped)))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -476,9 +496,6 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(());
                 }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
-                    Val::Missing("the carry of a scalar operation")
-                }
                 None => {
                     let z = self.s.m.i32(0);
                     Val::Bit(self.s.m.cmp(c, pred::NE, r, z))
@@ -487,6 +504,14 @@ impl<'a> Lower<'a> {
             self.vals.insert(scc, val);
         }
         Ok(())
+    }
+
+    /// Whether bit 31 is set in both `x` and `y`.
+    fn sign_of_both(&mut self, x: V, y: V) -> V {
+        let c = self.cur;
+        let both = self.s.m.bin(c, Bin::And, x, y);
+        let zero = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::SLT, both, zero)
     }
 
     /// Packs whether each consecutive group of four pixels has a set bit.
