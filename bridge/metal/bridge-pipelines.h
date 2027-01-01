@@ -1401,6 +1401,7 @@ static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
 static id<MTLTexture> mfx_unit_exp;
+#include "mfx-drops.h"
 #include "mfx-calm.h"
 static id<MTLTexture> mfx_clamp_tex;
 static u64 mfx_clamp_w, mfx_clamp_h, mfx_clamp_fmt, mfx_clamp_usage;
@@ -1470,7 +1471,9 @@ static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
         !width || !height || width > out_width || height > out_height ||
         out_width > 4096 || out_height > 4096) return 0;
     *key = (struct mfx_temporal_key){
-        .color_fmt = MTLPixelFormatRGBA16Float, .depth_fmt = MTLPixelFormatDepth32Float_Stencil8,
+        .color_fmt = MTLPixelFormatRGBA16Float,
+        // With `HAYT_METALFX_DROPS` the scaler reads a depth of its own (mfx-drops.h).
+        .depth_fmt = mfx_drops_setting() ? MTLPixelFormatR32Float : MTLPixelFormatDepth32Float_Stencil8,
         .motion_fmt = MTLPixelFormatRG16Float, .in_w = width, .in_h = height,
         .out_w = out_width, .out_h = out_height
     };

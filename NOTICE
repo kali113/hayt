@@ -651,6 +651,10 @@ Changed for Hayt on 1 January 2027:
 - crates/hayt-input/src/gameinput_play.rs: with `flight_mouse` at 0 a click does
   not move the throttle.
 
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+- (GPL-3.0-or-later) The raindrop depth for MetalFX (bridge/metal/mfx-drops.h,
+  tools/tests/mfx-drops.sh).
+
 No game files
 -------------
 This repository contains no game executables, data, assets, benchmark DLLs,

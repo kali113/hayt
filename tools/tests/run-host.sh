@@ -148,6 +148,7 @@ for test_script in \
     tools/tests/saves-folder.sh \
     tools/tests/ambient-smooth.sh \
     tools/tests/mfx-calm.sh \
+    tools/tests/mfx-drops.sh \
     tools/tests/single-clamp.sh \
     tools/tests/air-direct.sh \
     tools/tests/mtl4-tbdr-polish.sh \
