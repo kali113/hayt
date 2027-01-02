@@ -827,6 +827,8 @@ static NTSTATUS sc_submit(void *p)
 
 // A good moment: the world drawn for ten seconds on end (long streams and a GPU at work), no pipeline made or asked for
 // in that time. The first one, then another after at least five minutes, three in a run.
+// This measuring branch captures by key alone: a capture would fall into the turns that are timed (switch-in-play.h).
+static const int SC_BY_ITSELF = 0;
 static int sc_good_moment(const struct present_args *a, u64 words)
 {
     static u64 since, last, gpu_was; static int taken;
@@ -834,7 +836,7 @@ static int sc_good_moment(const struct present_args *a, u64 words)
     gpu_was = gpu;
     if (words < 30000 || spent < 4000000ull || a->pipes_left || now - atomic_load(&sc_compiled) < 10000000000ull) { since = 0; return 0; }
     if (!since) since = now;
-    if (taken >= 3 || now - since < 10000000000ull || (last && now - last < 300000000000ull)) return 0;
+    if (taken >= SC_BY_ITSELF || now - since < 10000000000ull || (last && now - last < 300000000000ull)) return 0;
     last = now; taken++;
     return 1;
 }
