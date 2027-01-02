@@ -17,9 +17,9 @@
 //! All on; `0` leaves one out. At 30 frames a second and below the title's own
 //! numbers come out.
 
+use std::sync::atomic::AtomicU32;
 #[cfg(windows)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[cfg(windows)]
 use std::sync::{Mutex, PoisonError};
 #[cfg(windows)]
