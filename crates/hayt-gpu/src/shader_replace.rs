@@ -1181,7 +1181,6 @@ pub(crate) fn standalone_for_test(path: &Path) -> Result<(HostShader, &'static s
         heap: false,
         heap_writes: false,
         // (Its code is not looked at.)
-        reach: hayt_shader::emit::Reach { stores: true, textures: true },
         view_marks: false,
         host_reads: Default::default(),
     };
@@ -1345,7 +1344,6 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
-            reach: Default::default(),
             view_marks: false,
             host_reads: Default::default(),
         }

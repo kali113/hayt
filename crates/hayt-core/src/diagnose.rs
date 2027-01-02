@@ -895,9 +895,6 @@ pub fn parse_session_log(
         {
             s.mesh_pull_dropped_total = s.mesh_pull_dropped_total.saturating_add(dropped);
         }
-        if lower.contains("did not fit the scratch ring") {
-            s.mesh_pull_dropped_total = s.mesh_pull_dropped_total.saturating_add(extract_u32_kv(line, "draws=").unwrap_or(1).max(1));
-        }
         if lower.contains("redstone")
             && !lower.contains("falling back to gpu redstone")
             && !lower.contains("stay on the graphics chip")
@@ -1546,7 +1543,6 @@ pub fn analyze_session(
         });
     }
 
-    let mesh_pull_active = !matches!(resolved.get("HAYT_METAL_MESH_PULL").trim(), "" | "0");
     // Rule 3c: Opt-in Speed Boost experiments active during a crash, GPU fault, or mesh-pull ring drop
     let (active_exp_names, active_exp_rollbacks, active_exp_rebuilds_shaders) = {
         let mut names: Vec<&'static str> = Vec::new();
@@ -1558,10 +1554,18 @@ pub fn analyze_session(
                 .get(key)
                 .is_some_and(|e| matches!(e.source, ValueSource::ExplicitEnv | ValueSource::Workaround(_)))
         };
-        // (On by default on Apple 7-8: an experiment only where it was asked for.)
-        if is_opt_in("HAYT_METAL_MESH_PULL") && mesh_pull_active {
+        let mp = resolved.get("HAYT_METAL_MESH_PULL").trim().to_ascii_lowercase();
+        let pull_ahead_active = resolved.get("HAYT_METAL_MESH_PULL_AHEAD").trim() == "1";
+        let pull_once_active = resolved.get("HAYT_METAL_PULL_ONCE").trim() == "1";
+        if matches!(mp.as_str(), "1" | "all" | "depth") {
             names.push("Faster 3D geometry (Mesh-Pull)");
             rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+            if pull_ahead_active {
+                rollbacks.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "0".to_owned());
+            }
+            if pull_once_active {
+                rollbacks.insert("HAYT_METAL_PULL_ONCE".to_owned(), "0".to_owned());
+            }
             rebuilds = true;
         }
         if resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
@@ -1570,7 +1574,13 @@ pub fn analyze_session(
             rebuilds = true;
         }
         let bounds = resolved.get("HAYT_METAL_BOUNDS").trim().to_ascii_lowercase();
-        if matches!(bounds.as_str(), "nobounds_compute" | "graphics") {
+        let null_guard_on = resolved.get("HAYT_METAL_NULL_GUARD").trim() == "1";
+        if matches!(bounds.as_str(), "nobounds_compute" | "graphics")
+            || (resolved.host.gpu_family <= 8
+                && bounds == "0"
+                && null_guard_on
+                && is_opt_in("HAYT_METAL_BOUNDS"))
+        {
             names.push("Faster background GPU work");
             rollbacks.insert(
                 "HAYT_METAL_BOUNDS".to_owned(),
@@ -1627,8 +1637,42 @@ pub fn analyze_session(
             names.push("Lower memory spikes");
             rollbacks.insert("HAYT_FIRST_LEVEL".to_owned(), "0".to_owned());
         }
+        if is_opt_in("HAYT_FG_MULTIPLIER")
+            && resolved
+                .get("HAYT_FG_MULTIPLIER")
+                .trim()
+                .eq_ignore_ascii_case("auto")
+        {
+            names.push("Adaptive display-Hz frame gen");
+            rollbacks.insert("HAYT_FG_MULTIPLIER".to_owned(), "2".to_owned());
+        }
+        if is_opt_in("HAYT_FG_EXTRAPOLATE")
+            && matches!(
+                resolved
+                    .get("HAYT_FG_EXTRAPOLATE")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Low-latency frame extrapolation");
+            rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
+        }
+        if resolved.host.gpu_family <= 8
+            && is_opt_in("HAYT_FSR4")
+            && matches!(resolved.get("HAYT_FSR4").trim(), "1" | "412")
+            && resolved
+                .get("HAYT_FSR4_MODE")
+                .trim()
+                .eq_ignore_ascii_case("lite-rg")
+        {
+            names.push("FSR 4 Lite (reduced grid)");
+            rollbacks.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        }
         (names, rollbacks, rebuilds)
     };
+    let mesh_pull_active = active_exp_rollbacks.contains_key("HAYT_METAL_MESH_PULL");
     if log_summary.mesh_pull_dropped_total > 0 && mesh_pull_active {
         findings.push(DiagnosisFinding {
             id: "mesh-pull-ring-dropped".to_owned(),
@@ -1637,11 +1681,17 @@ pub fn analyze_session(
                 "Faster 3D geometry (Mesh-Pull) ring overflowed ({} dropped draw(s))",
                 log_summary.mesh_pull_dropped_total
             ),
-            detail: "The compute mesh-pull scratch ring ran out of room during busy frames. Give it more room (HAYT_METAL_MESH_PULL, in MiB), or turn Mesh-Pull off.".to_owned(),
+            detail: "The compute mesh-pull scratch ring ran out of room during busy frames. Step down to Safe full / Depth only, or turn Mesh-Pull off.".to_owned(),
             rule: "log:mesh-pull-ring-dropped".to_owned(),
         });
         let mut ov = BTreeMap::new();
         ov.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+        if resolved.get("HAYT_METAL_MESH_PULL_AHEAD").trim() == "1" {
+            ov.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "0".to_owned());
+        }
+        if resolved.get("HAYT_METAL_PULL_ONCE").trim() == "1" {
+            ov.insert("HAYT_METAL_PULL_ONCE".to_owned(), "0".to_owned());
+        }
         push_pinpointed(TroubleshootCandidate {
             id: "disable-mesh-pull".to_owned(),
             title: "Turn off Faster 3D geometry (Mesh-Pull)".to_owned(),
@@ -1992,6 +2042,108 @@ pub fn analyze_session(
             changed_since_last_good: false,
             pinpointed: true,
         });
+    } else if let Some(exc) = &log_summary.guest_crash_exception
+        && exc.eq_ignore_ascii_case("0x80000003")
+        && log_summary
+            .guest_crash_site
+            .as_deref()
+            .is_some_and(|site| site.to_ascii_lowercase().ends_with("+0x2473e88"))
+    {
+        findings.push(DiagnosisFinding {
+            id: "render-target-page-pool-overflow".to_owned(),
+            severity: FindingSeverity::Critical,
+            title: "Render-target 64 KiB page pool overflow (0x80000003 at +0x2473e88)".to_owned(),
+            detail: "This frame's render targets exceeded the title's 64 KiB page pool (common at high output or internal resolution with Pro graphics, full-resolution reflections, or HDR). Lower the upscaler quality mode or output resolution.".to_owned(),
+            rule: "log:rt-page-pool-overflow".to_owned(),
+        });
+        let up_mode = resolved.get("HAYT_UPSCALER_MODE").trim().to_ascii_lowercase();
+        let output = resolved.get("HAYT_OUTPUT").trim().to_ascii_lowercase();
+        let high_output = output
+            .split_once('x')
+            .and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?))
+            .is_some_and(|px| px > 2560 * 1440)
+            || (output.is_empty()
+                && resolved.get("HAYT_CONSOLE").eq_ignore_ascii_case("series-x"));
+        let pro_look = resolved.get("HAYT_PRO_LOOK").trim();
+        let pro_on = pro_look == "1"
+            || pro_look.eq_ignore_ascii_case("true")
+            || pro_look.eq_ignore_ascii_case("on");
+        let candidate = if matches!(up_mode.as_str(), "quality" | "ultra-quality" | "native") {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_UPSCALER_MODE".to_owned(), "balanced".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-lower-upscaler-mode".to_owned(),
+                title: "Switch upscaler quality to Balanced (HAYT_UPSCALER_MODE=balanced)"
+                    .to_owned(),
+                reason: "Reduces internal frame render-target footprint so the frame fits within the 64 KiB page pool without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        } else if high_output {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-lower-output".to_owned(),
+                title: "Lower output resolution to 2560x1440 (HAYT_OUTPUT=2560x1440)".to_owned(),
+                reason: "Shrinks output and intermediate render targets below the 64 KiB page-pool ceiling without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        } else if pro_on {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_PRO_LOOK".to_owned(), "0".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-disable-pro-look".to_owned(),
+                title: "Disable Pro graphics (HAYT_PRO_LOOK=0)".to_owned(),
+                reason: "Cuts high-resolution reflection and render-target demand inside the 64 KiB page pool."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: true,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        } else {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_UPSCALER_MODE".to_owned(), "balanced".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-lower-upscaler-mode".to_owned(),
+                title: "Switch upscaler quality to Balanced (HAYT_UPSCALER_MODE=balanced)"
+                    .to_owned(),
+                reason: "Reduces internal frame render-target footprint so the frame fits within the 64 KiB page pool without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        };
+        push_pinpointed(candidate);
     } else if let Some(exc) = &log_summary.guest_crash_exception {
         let title = match &log_summary.guest_crash_site {
             Some(site) => format!("Guest process crashed ({exc} at {site})"),
@@ -2034,7 +2186,14 @@ pub fn analyze_session(
         && pinpointed_candidates.is_empty()
         && !findings
             .iter()
-            .any(|f| matches!(f.id.as_str(), "guest-crash-exception" | "headless-window-session"))
+            .any(|f| {
+                matches!(
+                    f.id.as_str(),
+                    "guest-crash-exception"
+                        | "headless-window-session"
+                        | "render-target-page-pool-overflow"
+                )
+            })
     {
         let detail = if log_summary.gpu_errors_max > 0 {
             format!(
@@ -4513,6 +4672,46 @@ mod tests {
     }
 
     #[test]
+    fn pinpoints_rt_page_pool_overflow_at_2473e88() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_UPSCALER_MODE".to_owned(), "quality".to_owned());
+        env.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 128, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "Hayt: unhandled exception 0x80000003 at title.dll+0x2473e88\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(3),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "render-target-page-pool-overflow"));
+        assert!(!report.findings.iter().any(|f| f.id == "guest-crash-exception"));
+        assert!(!report.findings.iter().any(|f| f.id == "unclassified-failure"));
+        assert_eq!(report.candidates[0].id, "page-pool-lower-upscaler-mode");
+        assert_eq!(
+            report.candidates[0]
+                .env_overrides
+                .get("HAYT_UPSCALER_MODE")
+                .map(String::as_str),
+            Some("balanced")
+        );
+        assert!(report.candidates[0].pinpointed);
+    }
+
+    #[test]
     fn generic_guest_exception_under_mast_is_unclear_not_pinpointed_to_crossarch() {
         let resolved = resolve(&ResolveInput {
             host: sample_host(9, 96, WineRuntime::Arm64Mast),
@@ -4784,6 +4983,43 @@ mod tests {
     }
 
     #[test]
+    fn apple7_full_bounds_nofence_all_and_pull_ahead_roll_back_on_fault() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
+        env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+        env.insert("HAYT_NOFENCE".to_owned(), "all".to_owned());
+        env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+        env.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 32, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/32g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=28.0 gpu_ms=34.0 gpu_errors=1 worst_ms=80 hitches=0 skipped=0\n";
+        let report = analyze_session(
+            fault_log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &report.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_METAL_BOUNDS").map(String::as_str), Some("1"));
+        assert_eq!(top.env_overrides.get("HAYT_NOFENCE").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_MESH_PULL_AHEAD").map(String::as_str), Some("0"));
+    }
+
+    #[test]
     fn mesh_pull_ring_drops_pinpoint_disable_mesh_pull() {
         let mut env = BTreeMap::new();
         env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
@@ -4811,14 +5047,6 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.id == "mesh-pull-ring-dropped"));
         assert_eq!(report.candidates[0].id, "disable-mesh-pull");
         assert_eq!(report.candidates[0].env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
-
-        // The line this build says it with, and the ring the chip has by default.
-        let default = resolve(&ResolveInput { host: sample_host(7, 16, WineRuntime::Arm64Mast), ..Default::default() });
-        let log = "hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
-            WARN hayt_gpu::metal::mesh_pull: HAYT_METAL_MESH_PULL: draws did not fit the scratch ring and drew nothing; mesh draws stay mesh draws from here on draws=7 mib=384\n";
-        let report = analyze_session(log, None, Some(0), &default, &sample_health(), &WorkaroundsFile::default(), None, None);
-        assert_eq!(report.log_summary.mesh_pull_dropped_total, 7);
-        assert_eq!(report.candidates[0].id, "disable-mesh-pull");
     }
 
     #[test]
@@ -4869,5 +5097,82 @@ mod tests {
         });
         let a10_def_rep = analyze_session(fault_log, None, Some(0), &a10_def, &sample_health(), &WorkaroundsFile::default(), None, None);
         assert!(!a10_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+    }
+
+    #[test]
+    fn fg_auto_fg_extrap_and_apple7_fsr4_lite_rg_roll_back_without_shader_rebuild() {
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple9/64g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=60 hitches=0 skipped=0\n";
+
+        // 1. Adaptive display-Hz FG + Extrapolation opt-ins roll back cleanly without shader rebuild.
+        let mut fg_env = BTreeMap::new();
+        fg_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "auto".to_owned());
+        fg_env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "1".to_owned());
+        let fg_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: fg_env,
+            ..Default::default()
+        });
+        let fg_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &fg_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(fg_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &fg_rep.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(!top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_FG_MULTIPLIER").map(String::as_str), Some("2"));
+        assert_eq!(top.env_overrides.get("HAYT_FG_EXTRAPOLATE").map(String::as_str), Some("0"));
+
+        // 2. Apple 7 opt-in FSR 4 Lite reduced-grid rolls back HAYT_FSR4=0 without shader rebuild.
+        let mut a7_fsr = BTreeMap::new();
+        a7_fsr.insert("HAYT_FSR4".to_owned(), "412".to_owned());
+        a7_fsr.insert("HAYT_FSR4_MODE".to_owned(), "lite-rg".to_owned());
+        let mut a7_host = sample_host(7, 16, WineRuntime::Arm64Mast);
+        a7_host.fsr4_installed = true;
+        let a7_res = resolve(&ResolveInput {
+            host: a7_host,
+            explicit_env: a7_fsr,
+            ..Default::default()
+        });
+        let a7_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &a7_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(a7_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!a7_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a7_rep.candidates[0].env_overrides.get("HAYT_FSR4").map(String::as_str), Some("0"));
+
+        // 3. Apple 9 default FSR 4 Lite reduced-grid must NOT trigger Apple 7-8 opt-in rollback.
+        let mut a9_host = sample_host(9, 64, WineRuntime::Arm64Mast);
+        a9_host.fsr4_installed = true;
+        let a9_res = resolve(&ResolveInput {
+            host: a9_host,
+            ..Default::default()
+        });
+        let a9_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &a9_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!a9_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
     }
 }

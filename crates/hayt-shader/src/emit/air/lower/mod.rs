@@ -537,7 +537,19 @@ pub(crate) fn lower_compute_module_with_meta(
     top_ab_slots: &[TopAbSlot],
     bounds_check: bool,
 ) -> Option<(Vec<u8>, String)> {
-    lower_module_impl(dx, tg_size, None, top_ab_slots, bounds_check)
+    lower_compute_module_with_meta_opts(dx, tg_size, top_ab_slots, bounds_check, false)
+}
+
+/// Like [`lower_compute_module_with_meta`], optionally forcing precise math
+/// (`fast_math = 0`, matching Vertex/Mesh geometry invariance).
+pub(crate) fn lower_compute_module_with_meta_opts(
+    dx: &DxModule,
+    tg_size: [u32; 3],
+    top_ab_slots: &[TopAbSlot],
+    bounds_check: bool,
+    force_precise_math: bool,
+) -> Option<(Vec<u8>, String)> {
+    lower_module_impl(dx, tg_size, None, top_ab_slots, bounds_check, force_precise_math)
 }
 
 /// Lowers a post-opt graphics `DxModule` (Vertex, Fragment, Mesh) into AIR 2.7
@@ -559,7 +571,7 @@ pub(crate) fn lower_graphics_module_opts(
     top_ab_slots: &[TopAbSlot],
     bounds_check: bool,
 ) -> Option<(Vec<u8>, String)> {
-    lower_module_impl(dx, spec.threads.unwrap_or([1, 1, 1]), Some(spec), top_ab_slots, bounds_check)
+    lower_module_impl(dx, spec.threads.unwrap_or([1, 1, 1]), Some(spec), top_ab_slots, bounds_check, false)
 }
 
 fn lower_module_impl(
@@ -568,6 +580,7 @@ fn lower_module_impl(
     gfx_spec: Option<&GfxSpec<'_>>,
     top_ab_slots: &[TopAbSlot],
     bounds_check: bool,
+    force_precise_math: bool,
 ) -> Option<(Vec<u8>, String)> {
     let total_threads = if gfx_spec.is_some() {
         gfx_spec.and_then(|s| s.threads).map_or(1, |t| t[0].saturating_mul(t[1]).saturating_mul(t[2]))
@@ -799,11 +812,9 @@ fn lower_module_impl(
     // Omit `contract`/`reassoc` binop flags (`0xf8`) on geometry stages so paired
     // depth-prepass and color-pass position math remains invariant; Fragment/Compute
     // keep full `0xf8`, and `air::opt` keeps `opt_fast_math` across all stages.
-    // (And a mesh program run as compute, `Options::mesh_pull`.)
-    let is_geom_stage = dx.air_geometry_math()
-        || gfx_spec.is_some_and(|s| matches!(s.stage, StageKind::Vertex | StageKind::Mesh));
+    let is_geom_stage = gfx_spec.is_some_and(|s| matches!(s.stage, StageKind::Vertex | StageKind::Mesh));
     let opt_fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
-    let fast_math = if is_geom_stage { 0 } else { opt_fast_math };
+    let fast_math = if is_geom_stage || force_precise_math { 0 } else { opt_fast_math };
     air.fast_math = fast_math != 0;
     let mut ctx = LowerCtx {
         air,
@@ -4603,19 +4614,6 @@ mod tests {
         let _ = m.call(bb, cas32_f, vec![c79, h_r32, c3, c0, iu, c0, tid_p1]);
         let _ = m.call(bb, ab32_f, vec![c78, h_tbuf, c0, c0, iu, iu, c1]);
         let _ = m.call(bb, ab64_f, vec![c78, h_raw, c7, c0, iu, iu, v64]);
-        // The buffer's min (byte 8), and both on the other two shapes the game's atomics are native on:
-        // max in slice/plane 1, min in 0.
-        let c8 = m.i32(8);
-        let c4 = m.i32(4);
-        let _ = m.call(bb, ab64_f, vec![c78, h_raw, c6, c8, iu, iu, v64]);
-        for (slot, kind) in [(c3, 7u32), (c4, 4)] {
-            let raw = m.call(bb, ch_f, vec![c218, slot, fl, fl]);
-            let k = m.i32(kind | 0x1000);
-            let props = m.aggregate(props_t, &[k, c0]);
-            let h = m.call(bb, ann_f, vec![c216, raw, props]);
-            let _ = m.call(bb, ab64_f, vec![c78, h, c7, c0, c0, c1, v64]);
-            let _ = m.call(bb, ab64_f, vec![c78, h, c6, c0, c0, c0, v64]);
-        }
         m.terminate(bb, Term::Ret);
 
         let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
@@ -4845,16 +4843,7 @@ mod tests {
         // 3. Contention + fragment fixtures verify under LLVM verifier.
         let cs_bc = build_m7_tex_atomic64_contention_module();
         let ps_bc = build_m7_frag_tex_atomic64_module();
-        if let Some(ll) = verify_bc("cs", &cs_bc) {
-            for op in ["min", "max"] {
-                for shape in ["2d", "2d_array", "3d"] {
-                    let needle = format!("air.atomic_{op}_explicit_texture_{shape}.u.v4i64");
-                    assert!(ll.contains(&needle), "missing {needle} in the contention fixture:\n{ll}");
-                }
-                let needle = format!("air.atomic.global.{op}.u.i64");
-                assert!(ll.contains(&needle), "missing {needle} in the contention fixture:\n{ll}");
-            }
-        }
+        let _ = verify_bc("cs", &cs_bc);
         let _ = verify_bc("ps", &ps_bc);
     }
 
@@ -6203,40 +6192,85 @@ mod tests {
     /// A mesh program run as compute (`Module::geometry_math`) takes the mesh stage's float
     /// rules: lowered with fast flags set, it is the program lowered without them.
     #[test]
-    fn a_pulled_mesh_program_takes_no_fast_flags() {
-        use crate::emit::bitcode::{Bin, Cast};
-        let build = |flags: u64, geometry: bool| -> Vec<u8> {
+    fn compute_force_precise_math_omits_air_binop_fast_math_flags() {
+        let build_compute = |force_precise: bool| -> Vec<u8> {
             let mut m = DxModule::default();
-            (m.fast_math_flags, m.geometry_math) = (flags, geometry);
-            let (i32t, f32t) = (m.int(32), m.float());
-            let (i1t, i8t) = (m.int(1), m.int(8));
+            m.fast_math_flags = 0x19;
+            let i1t = m.int(1);
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let f32t = m.float();
+            let void_t = m.void();
             let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
             let i8p = m.ptr(i8t);
             let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
-            let void_t = m.void();
+            let props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret_f = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
             let bb = m.new_block();
-            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
-            let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
-            let bh_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
-            let bh_f = m.function("dx.op.createHandleFromBinding", bh_ty, Some(Attr::ReadNone), false);
+            let ch_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+            let ch_f = m.function("dx.op.createHandleFromBinding", ch_ty, Some(Attr::ReadNone), false);
+            let an_ty = m.func_ty(handle_t, vec![i32t, handle_t, props_t]);
+            let an_f = m.function("dx.op.annotateHandle", an_ty, Some(Attr::ReadNone), false);
+            let ld_ty = m.func_ty(res_ret_f, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+            let ld_f = m.function("dx.op.rawBufferLoad.f32", ld_ty, Some(Attr::ReadOnly), false);
             let st_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]);
             let st_f = m.function("dx.op.rawBufferStore.f32", st_ty, Some(Attr::NoUnwind), false);
-            let (c0, c1, c4, c93, c140, c217) = (m.i32(0), m.i32(1), m.i32(4), m.i32(93), m.i32(140), m.i32(217));
-            let (c1_i8, fl, iu, fu) = (m.i8(1), m.bool(false), m.undef(i32t), m.undef(f32t));
-            let uav = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
-            let h = m.call(bb, bh_f, vec![c217, uav, c0, fl]);
-            let id = m.call(bb, tid_f, vec![c93, c0]);
-            let x = m.cast(bb, Cast::UiToFp, id, f32t);
-            let tenth = m.f32(0.1f32.to_bits());
-            let y = m.bin(bb, Bin::Mul, x, tenth);
-            let z = m.bin(bb, Bin::Add, y, x);
-            m.call(bb, st_f, vec![c140, h, c0, iu, z, fu, fu, fu, c1_i8, c4]);
+            let c0 = m.i32(0);
+            let c1 = m.i32(1);
+            let c4 = m.i32(4);
+            let c139 = m.i32(139);
+            let c140 = m.i32(140);
+            let c216 = m.i32(216);
+            let c217 = m.i32(217);
+            let c4107 = m.i32(4107);
+            let b1 = m.i8(1);
+            let b3 = m.i8(3);
+            let b_false = m.bool(false);
+            let bind = m.aggregate(bind_t, &[c0, c0, c1, b1]);
+            let h = m.call(bb, ch_f, vec![c217, bind, c0, b_false]);
+            let props = m.aggregate(props_t, &[c4107, c0]);
+            let h = m.call(bb, an_f, vec![c216, h, props]);
+            let iu = m.undef(i32t);
+            let fu = m.undef(f32t);
+            let r = m.call(bb, ld_f, vec![c139, h, c0, iu, b3, c4]);
+            let x = m.extract(bb, r, 0);
+            let y = m.extract(bb, r, 1);
+            let sum = m.bin(bb, crate::emit::bitcode::Bin::Add, x, y);
+            m.call(bb, st_f, vec![c140, h, c0, iu, sum, fu, fu, fu, b1, c4]);
             m.terminate(bb, DxTerm::Ret);
             let slots = [TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
-            lower_compute_module_opts(&m, [1, 1, 1], &slots, false).expect("lowers")
+            lower_compute_module_with_meta_opts(&m, [32, 1, 1], &slots, false, force_precise)
+                .expect("compute shader lowers")
+                .0
         };
-        assert_eq!(build(0x19, true), build(0, false));
-        assert_ne!(build(0x19, false), build(0, false), "the flags would have shown");
+
+        let fast_bc = build_compute(false);
+        let precise_bc = build_compute(true);
+        let dis = "/opt/homebrew/opt/llvm/bin/llvm-dis";
+        let opt = "/opt/homebrew/opt/llvm/bin/opt";
+        if std::path::Path::new(dis).exists() && std::path::Path::new(opt).exists() {
+            for (tag, bc, expect_fmf) in [("cs-fast", &fast_bc, true), ("cs-precise", &precise_bc, false)] {
+                let tmp = std::env::temp_dir().join(format!("hayt-air-cs-fmf-{tag}.bc"));
+                std::fs::write(&tmp, bc).unwrap();
+                let v = std::process::Command::new(opt)
+                    .args(["-mtriple=aarch64-apple-macosx", "-passes=verify", "-disable-output"])
+                    .arg(&tmp)
+                    .output()
+                    .unwrap();
+                assert!(v.status.success(), "opt verify {tag} failed: {}", String::from_utf8_lossy(&v.stderr));
+                let d = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                assert!(d.status.success());
+                let ll = String::from_utf8_lossy(&d.stdout);
+                if expect_fmf {
+                    assert!(ll.contains("fadd reassoc nsz arcp contract afn float"), "default CS should keep FMF:\n{ll}");
+                } else {
+                    assert!(ll.contains("fadd float "), "precise CS must emit strict fadd without FMF:\n{ll}");
+                    assert!(!ll.contains("contract"), "precise CS must omit contract flag:\n{ll}");
+                    assert!(!ll.contains("reassoc"), "precise CS must omit reassoc flag:\n{ll}");
+                }
+            }
+        }
     }
 
     /// Float-to-int casts clamp like D3D: NaN gives 0 and values past the

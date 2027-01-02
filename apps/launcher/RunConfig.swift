@@ -91,7 +91,7 @@ struct EffectiveConfig: Decodable, Equatable {
         var isOverBudget: Bool { isExceeds || isRisky || overflowMB > 0 }
 
         var rangeLabel: String {
-            String(format: "~%.1f–%.1f of %.1f GB", lowGB, highGB, effectiveBudgetGB)
+            String(format: "~%.1f–%.1f of %.1f GB GPU", lowGB, highGB, effectiveBudgetGB)
         }
 
         func fitHeadline(chipName: String, ramGB: Int) -> String {
@@ -167,7 +167,7 @@ struct EffectiveConfig: Decodable, Equatable {
         preflightNotes(fixableKeys: [])
     }
 
-    func preflightNotes(fixableKeys: Set<String> = []) -> [PreflightNote] {
+    func preflightNotes(fixableKeys: Set<String> = [], shellKeys: Set<String> = []) -> [PreflightNote] {
         var notes: [PreflightNote] = []
         var seenGroups = Set<String>()
         var ruleByKey: [String: String] = [:]
@@ -190,24 +190,51 @@ struct EffectiveConfig: Decodable, Equatable {
             let isConflict = diag.severity.lowercased() == "conflict"
 
             if isConflict {
-                if let suggestion = Self.extractSuggestedKey(from: msg) {
-                    appendNote(
-                        id: "conflict:\(key)",
-                        text: "Ignored unrecognized custom switch “\(key)” (did you mean “\(suggestion)”?).",
-                        isConflict: true
-                    )
+                if shellKeys.contains(key) {
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized startup option was ignored (did you mean “\(suggestion)”?). Click Fix settings to clear it for this session.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:shell",
+                            text: "An unrecognized startup option was ignored. Click Fix settings to clear it for this session.",
+                            isConflict: true,
+                            group: "conflict:shell"
+                        )
+                    }
                 } else if fixableKeys.contains(key) {
-                    appendNote(
-                        id: "conflict:\(key)",
-                        text: "Ignored unrecognized custom switch “\(key)” — click Fix settings to remove it.",
-                        isConflict: true
-                    )
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized custom option was ignored (did you mean “\(suggestion)”?). Click Fix settings to remove it.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:saved",
+                            text: "An unrecognized custom option was ignored. Click Fix settings to remove it.",
+                            isConflict: true,
+                            group: "conflict:saved"
+                        )
+                    }
                 } else {
-                    appendNote(
-                        id: "conflict:\(key)",
-                        text: "Ignored unrecognized environment variable “\(key)” from your shell — unset it before opening Hayt.",
-                        isConflict: true
-                    )
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized option from a config file was ignored (did you mean “\(suggestion)”?). Click Reset to Auto to restore safe defaults.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:external",
+                            text: "An unrecognized option from a config file was ignored. Click Reset to Auto to restore safe defaults.",
+                            isConflict: true,
+                            group: "conflict:external"
+                        )
+                    }
                 }
                 continue
             }
@@ -241,7 +268,7 @@ struct EffectiveConfig: Decodable, Equatable {
             {
                 appendNote(
                     id: "rule:fg-multiplier-requires-redstone",
-                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
                     group: "fg-multiplier-requires-redstone"
                 )
             } else if rule == "invalid-fg-multiplier"
@@ -267,6 +294,22 @@ struct EffectiveConfig: Decodable, Equatable {
                     id: "rule:invalid-fg-ane",
                     text: "Reset an invalid Neural Engine frame generation setting to Off.",
                     group: "invalid-fg-ane"
+                )
+            } else if rule == "fg-extrapolate-requires-redstone"
+                || (key == "HAYT_FG_EXTRAPOLATE" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-extrapolate-requires-redstone",
+                    text: "Turned off low-latency frame extrapolation (requires AMD Redstone).",
+                    group: "fg-extrapolate-requires-redstone"
+                )
+            } else if rule == "invalid-fg-extrapolate"
+                || (key == "HAYT_FG_EXTRAPOLATE" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-extrapolate",
+                    text: "Reset an invalid frame extrapolation setting to Off.",
+                    group: "invalid-fg-extrapolate"
                 )
             } else if key == "HAYT_FPS_CAP" && msg.contains("HAYT_FRAME_RATE") {
                 appendNote(
@@ -337,7 +380,7 @@ struct EffectiveConfig: Decodable, Equatable {
             case "fg-multiplier-requires-redstone":
                 appendNote(
                     id: "rule:fg-multiplier-requires-redstone",
-                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
                     group: "fg-multiplier-requires-redstone"
                 )
             case "invalid-fg-multiplier":
@@ -357,6 +400,18 @@ struct EffectiveConfig: Decodable, Equatable {
                     id: "rule:invalid-fg-ane",
                     text: "Reset an invalid Neural Engine frame generation setting to Off.",
                     group: "invalid-fg-ane"
+                )
+            case "fg-extrapolate-requires-redstone":
+                appendNote(
+                    id: "rule:fg-extrapolate-requires-redstone",
+                    text: "Turned off low-latency frame extrapolation (requires AMD Redstone).",
+                    group: "fg-extrapolate-requires-redstone"
+                )
+            case "invalid-fg-extrapolate":
+                appendNote(
+                    id: "rule:invalid-fg-extrapolate",
+                    text: "Reset an invalid frame extrapolation setting to Off.",
+                    group: "invalid-fg-extrapolate"
                 )
             case "invalid-fps-cap":
                 appendNote(

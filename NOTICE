@@ -231,11 +231,6 @@ Adapted code
   ZverDVD by Animacustoms (https://github.com/Animacustoms/ZverDVD, commit
   0796eb3, GPL-3.0-or-later); changed for Hayt: only slots without a texture
   are put off, and none past the list's Close.
-- bridge/metal/tile-kinds.h (`tile_wide`): 16x16 tiles for the large passes of
-  a 16:9 picture on Apple families 7 and 8, adapted from ZverDVD by
-  Animacustoms (https://github.com/Animacustoms/ZverDVD, commit fa7b3366,
-  GPL-3.0-or-later), which has the idea from WinMac (commit e94c844a, Rasmus,
-  GPL-3.0-or-later); changed for Hayt.
 - Parts of the Pro look's settings and the local shadow denoiser patch are
   adapted from PengVIn (GPL-3.0-or-later).
 - crates/hayt-game/src/title_guards.rs and title_guards/: guards of the
@@ -289,6 +284,10 @@ Adapted code
 - crates/hayt-gpu/src/mac_switches.rs (`AIR_BOUNDS_DEFAULT_MARKS`): the list of
   particle programs that keep their bounds checks, adapted from HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+- crates/hayt-gpu/src/mac_switches.rs (`AIR_BOUNDS_DEFAULT_HASHES`): six
+  additional precaution compute shaders keeping selective Direct-AIR bounds
+  checks when `HAYT_METAL_BOUNDS=0`, adapted from Animacustoms/ZverDVD
+  (GPL-3.0-or-later).
 - apps/hayt/src/probe_spacing.rs: keeping the light probes' spacing limit after
   the finest GI quality, adapted from kali113's `ab/probe-spacing` branch and
   WinMac PR #754 (GPL-3.0-or-later).
@@ -318,12 +317,28 @@ Adapted code
   (`HAYT_METAL_NULL_GUARD`), adapted from earlier GPL-3.0-or-later
   compatibility-layer projects (including ZverDVD and MarvinCdr/WinMac_M1_M2)
   for Hayt's Direct-AIR 2.7 backend and split descriptor heap.
+- crates/hayt-gpu/src/ray_skip.rs (`HAYT_RAY_SKIP=chain`): 32-shader dead
+  ray-chain compute skip list for `rays=0`, adapted from Animacustoms/ZverDVD
+  (GPL-3.0-or-later), changed for Hayt with stand-in anchor protection and
+  indirect-counter-clear exclusions.
 - crates/hayt-shader/src/emit/bitcode/own_reads.rs and
   crates/hayt-gpu/src/metal/light_volume.txt: `Options::own_reads`
   (`HAYT_NOFENCE`) pre-write heap UAV texture load re-annotation pass and the
   32-shader volumetric-light compute list, adapted from earlier
   GPL-3.0-or-later compatibility-layer projects (including ZverDVD and
   MarvinCdr/WinMac_M1_M2) for Hayt's Direct-AIR 2.7 backend.
+- crates/hayt-shader/src/emit/lower/mesh.rs,
+  crates/hayt-shader/src/emit/lower/pull_once.rs,
+  crates/hayt-gpu/src/pipeline/, crates/hayt-gpu/src/list/metal.rs, and
+  bridge/metal/mesh-pull.h: opt-in compute mesh-pull pipeline
+  (`HAYT_METAL_MESH_PULL`, scratch ring, GPU prep kernel, pass-lookahead
+  compute hoisting, paired pixel-read channel pruning, packed 16-bit float
+  vertex attributes via `HAYT_METAL_PULL_LEAN=f16`, single-write primitive
+  emission via `HAYT_METAL_PULL_ONCE=1`, and live A/B toggle) adapted from
+  ZverDVD (https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later) and
+  WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
+  re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
+  bridge.
 - crates/hayt-shader/src/emit/bitcode/opt/bits.rs and own_lights.rs,
   crates/hayt-shader/src/emit/lower/cube.rs, cube_direct_tests.rs, and the
   matching parts of the emitter, its tests and
@@ -391,38 +406,6 @@ fork are GPL-3.0-or-later. See LICENSE.
 - crates/hayt-loader/src/crash.rs: stepping over the trap of the title's full
   packet channel, adapted from the same fork (commit d8f5418 by MarvinCdr,
   GPL-3.0-or-later), changed for Hayt: on every runtime, where the bytes match.
-- crates/hayt-shader/src/emit/lower/mesh.rs (the compute form of a mesh
-  program, its vertex program and the program that claims its place),
-  crates/hayt-gpu/src/metal/mesh_pull.rs, list/metal/pull.rs and
-  `PullPipeline` in pipeline/metal.rs: mesh programs run as compute on Apple
-  GPU families 7 and 8, adapted from the same fork (commits d3da8ad and
-  e4603ef by MarvinCdr, from ZverDVD's VICTORY_METAL_MESH_PULL,
-  https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later), changed for
-  Hayt's Direct-AIR lowering and command stream. Clip distances in that form
-  and the form of a linked pair (`unlinked_pixel` in pipeline/metal.rs,
-  `HostShader::binds_as` in crates/hayt-shader/src/emit/mod.rs) are adapted
-  from ZverDVD's VICTORY_METAL_MESH_PULL_MORE (as of commit 0796eb36,
-  same address), changed for Hayt: a distance never written clips nothing.
-- `pull_unread` in crates/hayt-shader/src/emit/mod.rs and `pull_places` in
-  lower/mesh.rs: outputs no pixel program reads left out of that form, adapted
-  from ZverDVD's VICTORY_METAL_PULL_LEAN=reads (as of commit fa7b3366, same
-  address, GPL-3.0-or-later), changed for Hayt's linked pairs and signatures.
-- bridge/metal/pull-overlap.h and crates/hayt-gpu/src/pull_ring.rs: kernels of
-  pulled mesh passes beside the drawing before them, in parts of the ring taken
-  by turns, after the description of ZverDVD's VICTORY_METAL_MESH_PULL_AHEAD
-  (as of commit fa7b3366, same address, GPL-3.0-or-later); the code is Hayt's.
-- crates/hayt-shader/src/emit/lower/mesh_run.rs, crates/hayt-gpu/src/mesh_run.rs,
-  list/metal/merge.rs and `MergeSlot` in pipeline/metal.rs: neighbouring mesh
-  draws that differ only in their user data run as one on Apple GPU families 7
-  and 8, adapted from BareMetalVI
-  (https://github.com/BareMetalVI/BareMetalVI, pull request #1234, commits
-  5367ea3, 98fd1e1 and b560927 by macos-rmxkw, GPL-3.0-or-later), which
-  follows ZverDVD's VICTORY_MERGE_DRAWS
-  (https://github.com/Animacustoms/ZverDVD_M1_Max, GPL-3.0-or-later), and
-  informed by the run scanner of Florida Driving Sim by RobinWithoutBatman
-  (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
-  scripts/build/metal-bridge-mesh.sh, GPL-3.0-or-later), changed for Hayt's Direct-AIR lowering and command
-  stream, and held to draws whose order cannot show.
 - crates/hayt-gpu/src/metal/wire_overlay.rs, its use in stream.rs, queue.rs and
   list/metal.rs, and bridge/metal/wire-overlay.h: overhead wires whose shift is
   settled at submission, and their smooth offsets, HDR knee and soft edges,
@@ -434,6 +417,11 @@ fork are GPL-3.0-or-later. See LICENSE.
   PR #829 by james1238 (https://github.com/sahib453/WinMac,
   GPL-3.0-or-later), changed for Hayt to keep the arithmetic of the per-point
   path. Its authors measured their version on one chip only (M3 Pro).
+- bridge/metal/rt-side.h and bridge/metal/mtl4-cmd-submit.h: cap concurrent
+  fresh (non-refit) bottom-level acceleration-structure builds per Metal 4
+  barrier batch (`HAYT_M4_RT_SIDE`, default `8`), adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, commit 54dbd607,
+  GPL-3.0-or-later), changed for Hayt.
 - apps/hayt/src/discovery.rs (`files`): following links to the title's
   archives when shaders are prepared, each file once, adapted from WinMac
   (https://github.com/sahib453/WinMac, commits 8da2246 and 9881293 by iMonZ,
@@ -472,6 +460,10 @@ fork are GPL-3.0-or-later. See LICENSE.
   before two programs only, adapted from WinMac
   (https://github.com/sahib453/WinMac, commits 970b8a2 and e31bcc0 by kyrod,
   GPL-3.0-or-later), changed for Hayt: recorded in the stream, always on.
+- crates/hayt-game/src/gi_ultra.rs (`FULL_BUT_WATER`, `ultra_water`): keeping
+  water reflections at the title's own size, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 0fce8718 and 812f4a96,
+  GPL-3.0-or-later), changed for Hayt.
 
 - bridge/metal/read-ahead.h and crates/hayt-hle/src/read_ahead.rs
   (`HAYT_NO_READ_AHEAD`): no macOS read-ahead in the title's archives, from
@@ -485,7 +477,7 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/Silica01/Silica, commit 08c8645, GPL-3.0-or-later),
   changed for Hayt.
 
-- bridge/metal/bridge-pipelines.h (`release_many`) and
+- bridge/metal/bridge-pipelines.h (`release_handle_batch`) and
   crates/hayt-gpu/src/mips.rs (`kept_limit_with_room`): expired handles let go
   in one call and kept texture levels by the memory left, adapted from WinMac
   (https://github.com/sahib453/WinMac, PR #630 by ropro64 and commit d39583c5

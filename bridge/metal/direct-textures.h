@@ -136,13 +136,19 @@ static void direct_textures(struct placed_args *a)
     a->ok = 1;
 }
 
-// A released object: op 3's buffer takes its heap out of the residency set.
-static void direct_released(id object)
+// A released buffer: op 3's buffer takes its heap out of the residency set.
+static inline void direct_released_buffer(id<MTLBuffer> buf)
 {
-    if (![object conformsToProtocol:@protocol(MTLBuffer)]) return;
-    id<MTLHeap> h = ((id<MTLBuffer>)object).heap;
+    id<MTLHeap> h = buf.heap;
     if (!h || h.type != MTLHeapTypePlacement || ![h.label isEqualToString:@"direct textures"]) return;
     unresident(h);
     atomic_fetch_sub(&direct_tex_heaps, 1);
     atomic_fetch_sub(&direct_tex_heap_bytes, (long long)h.size);
+}
+
+// A released object: op 3's buffer takes its heap out of the residency set.
+static void direct_released(id object)
+{
+    if (![object conformsToProtocol:@protocol(MTLBuffer)]) return;
+    direct_released_buffer((id<MTLBuffer>)object);
 }

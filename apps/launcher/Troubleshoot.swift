@@ -20,8 +20,7 @@ struct ActiveWorkaroundsBanner: View {
                         }
                         Spacer()
                         Button("Troubleshoot", action: onOpenTroubleshooter)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(ControlButton())
                     }
                     ForEach(state.workarounds) { w in
                         HStack(spacing: 8) {
@@ -43,9 +42,7 @@ struct ActiveWorkaroundsBanner: View {
                             Button("Remove") {
                                 s.removeWorkaround(key: w.key)
                             }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .foregroundStyle(coralAlert)
+                            .buttonStyle(LauncherLink(.destructive))
                         }
                     }
                     if !s.running && !s.settings.exe.isEmpty {
@@ -56,8 +53,7 @@ struct ActiveWorkaroundsBanner: View {
                                     candidate: nil
                                 )
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(ControlButton())
                             Text("Shared with CLI (`workarounds.toml`).")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -106,9 +102,7 @@ struct PostExitTriageCard: View {
                     )
                     Spacer()
                     Button("Dismiss") { s.dismissDiagnosis() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(LauncherLink(.subtle))
                 }
                 Text(report.headline)
                     .font(.callout.weight(.medium))
@@ -134,7 +128,7 @@ struct PostExitTriageCard: View {
                     if hasPinpointedPrimary, let top, !s.running, !s.settings.exe.isEmpty {
                         if top.isMastUpgradeAction {
                             Button(top.title) { s.upgradeMast() }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CompactPrimary(accent: .spice))
                         } else {
                             Button("Retry: \(top.title)") {
                                 if top.requires_confirmation {
@@ -146,23 +140,23 @@ struct PostExitTriageCard: View {
                                     )
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(CompactPrimary(accent: .spice))
                         }
                         if hasPipelineSkips {
                             Button("Prepare all pipelines") {
                                 s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(CompactSecondary())
                         }
                     } else if hasPipelineSkips, !s.running, !s.settings.exe.isEmpty {
                         Button("Prepare all pipelines") {
                             s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(CompactPrimary(accent: .spice))
                     } else if let top, !s.running, !s.settings.exe.isEmpty {
                         if top.isMastUpgradeAction {
                             Button(top.title) { s.upgradeMast() }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CompactPrimary(accent: .spice))
                         } else {
                             Button("Retry: \(top.title)") {
                                 if top.requires_confirmation {
@@ -174,33 +168,34 @@ struct PostExitTriageCard: View {
                                     )
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(CompactPrimary(accent: .spice))
                         }
                     }
                     Button("Open Troubleshooter", action: onOpenTroubleshooter)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(CompactSecondary())
+                }
+                if let cand = pendingConfirmCandidate {
+                    InlineBanner(
+                        title: "Are you sure you want to run this test?",
+                        message: cand.confirmation_prompt ?? "This troubleshooting test may recompile shaders and take longer to start. Are you sure you want to do this?",
+                        icon: "exclamationmark.triangle.fill",
+                        tint: coralAlert
+                    ) {
+                        Button("Continue") {
+                            pendingConfirmCandidate = nil
+                            s.startTroubleshoot(
+                                options: cand.toLaunchOptions(armSnap: false, confirmed: true),
+                                candidate: cand
+                            )
+                        }
+                        .buttonStyle(DestructiveCapsule())
+                        Button("Cancel") { pendingConfirmCandidate = nil }
+                            .buttonStyle(SecondaryCapsule())
+                    }
                 }
             }
         }
-        .alert(
-            "Are you sure you want to do this?",
-            isPresented: Binding(
-                get: { pendingConfirmCandidate != nil },
-                set: { if !$0 { pendingConfirmCandidate = nil } }
-            ),
-            presenting: pendingConfirmCandidate
-        ) { cand in
-            Button("Continue", role: .destructive) {
-                pendingConfirmCandidate = nil
-                s.startTroubleshoot(
-                    options: cand.toLaunchOptions(armSnap: false, confirmed: true),
-                    candidate: cand
-                )
-            }
-            Button("Cancel", role: .cancel) { pendingConfirmCandidate = nil }
-        } message: { cand in
-            Text(cand.confirmation_prompt ?? "This troubleshooting test may recompile shaders and take longer to start. Are you sure you want to do this?")
-        }
+        .animation(.easeInOut(duration: 0.18), value: pendingConfirmCandidate != nil)
     }
 }
 
@@ -234,9 +229,7 @@ struct PostExitSnapCard: View {
                     }
                     Spacer()
                     Button("Dismiss") { s.dismissDiagnosis() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(LauncherLink(.subtle))
                 }
                 Text("Saved locally on your Mac only. Inspect the captured frames in the Troubleshooter or reveal the folder in Finder.")
                     .font(.caption)
@@ -244,11 +237,11 @@ struct PostExitSnapCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
                     Button("Inspect in Troubleshooter", action: onOpenTroubleshooter)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(CompactPrimary(accent: .spice))
                     Button("Reveal in Finder") {
                         NSWorkspace.shared.open(URL(fileURLWithPath: snap.snap_dir_local))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(CompactSecondary())
                 }
             }
         }
@@ -297,25 +290,25 @@ struct TroubleshootPage: View {
                                             savedBanner = "Saved \(pair.key)=\(pair.value) to shared workarounds.toml."
                                             reloadDiagnosis()
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(CompactPrimary(accent: .spice))
                                     } else if let prof = tested.targetProfileOverride {
                                         Button("Yes, switch profile to \(prof)") {
                                             s.selectPreset(prof)
                                             savedBanner = "Switched profile to \(prof)."
                                             reloadDiagnosis()
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(CompactPrimary(accent: .spice))
                                     }
                                     Button("Report Issue on GitHub ↗") {
                                         let wa = tested.primaryWorkaroundPair.map { "\($0.key)=\($0.value)" }
                                         openIssueDraft(confirmedWorkaround: wa)
                                     }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(CompactSecondary())
                                     Button(copiedIssue ? "Copied" : "Copy Text Report") {
                                         let wa = tested.primaryWorkaroundPair.map { "\($0.key)=\($0.value)" }
                                         copyIssueDraft(confirmedWorkaround: wa)
                                     }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(CompactSecondary())
                                 }
                                 if let savedBanner {
                                     Text(savedBanner).font(.caption).foregroundStyle(ibad)
@@ -335,11 +328,11 @@ struct TroubleshootPage: View {
                                 Button("Report Issue on GitHub ↗") {
                                     openIssueDraft(confirmedWorkaround: nil)
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CompactPrimary(accent: .spice))
                                 Button(copiedIssue ? "Copied" : "Copy Text Report") {
                                     copyIssueDraft(confirmedWorkaround: nil)
                                 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(CompactSecondary())
                             }
                             Text("Opens a pre-filled clean-room GitHub issue with your Mac model, settings, and crash or hitch counters. No game files, personal paths, or screenshots are ever included.")
                                 .font(.caption)
@@ -365,15 +358,9 @@ struct TroubleshootPage: View {
                                             Image(systemName: sym.icon)
                                             Text(sym.label).lineLimit(1)
                                         }
-                                        .font(.caption.weight(.semibold))
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 7)
-                                        .padding(.horizontal, 10)
-                                        .background(active ? spice.opacity(0.26) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? spiceGlow : Color.white.opacity(0.12), lineWidth: 1))
-                                        .foregroundStyle(active ? .white : .secondary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(SelectableChipButton(isSelected: active))
                                 }
                             }
                             Toggle(isOn: $armSnapForTest) {
@@ -381,7 +368,7 @@ struct TroubleshootPage: View {
                                     Text("Enable in-game glitch capture (6-frame burst)")
                                         .font(.callout.weight(.medium))
                                         .foregroundStyle(.white)
-                                    Text("Zero performance impact until used. Press Shift+F9 or Option+Shift+S in game (or click Capture Glitch in Session) whenever you see a visual glitch to save 6 quick frames on your Mac.")
+                                    Text("Zero performance impact until used. Press Shift+F9 or Option+Shift+S in game (or click Capture Glitch in Logs & Reports) whenever you see a visual glitch to save 6 quick frames on your Mac.")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -398,7 +385,7 @@ struct TroubleshootPage: View {
                                 } label: {
                                     Label("Play with Glitch Capture", systemImage: "camera.viewfinder")
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CompactPrimary(accent: .spice))
                                 .disabled(s.running || s.settings.exe.isEmpty)
                                 Text("Starts the game with your normal settings, ready to capture a 6-frame glitch burst.")
                                     .font(.caption)
@@ -462,8 +449,7 @@ struct TroubleshootPage: View {
                                         Button(s.prewarmState.isWarming ? "Preparing pipelines…" : "Prepare all pipelines") {
                                             s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
+                                        .buttonStyle(ControlPrimary(accent: .spice))
                                         .disabled(s.running || s.prewarmState.isWarming || s.settings.exe.isEmpty)
                                         Text("Prebuilds extra scene shaders upfront so new areas stutter less.")
                                             .font(.caption)
@@ -504,7 +490,11 @@ struct TroubleshootPage: View {
                                 }
 
                                 if hasTechnicalDetails {
-                                    DisclosureGroup("Technical details", isExpanded: $showDiagnosisTechnicalDetails) {
+                                    LauncherDisclosureButton(
+                                        title: "Technical details",
+                                        isExpanded: $showDiagnosisTechnicalDetails
+                                    )
+                                    if showDiagnosisTechnicalDetails {
                                         VStack(alignment: .leading, spacing: 6) {
                                             if hasTechnicalMetrics {
                                                 let stutters = r.log_summary.stutter_windows ?? 0
@@ -552,10 +542,11 @@ struct TroubleshootPage: View {
                                                 }
                                             }
                                         }
-                                        .padding(.top, 4)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.08), lineWidth: 1))
                                     }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -598,7 +589,7 @@ struct TroubleshootPage: View {
                                                 s.upgradeMast()
                                                 onLaunched()
                                             }
-                                            .buttonStyle(.borderedProminent)
+                                            .buttonStyle(ControlPrimary(accent: .spice))
                                             .disabled(s.running)
                                         } else {
                                             Button("Test Run") {
@@ -608,7 +599,7 @@ struct TroubleshootPage: View {
                                                     launchCandidate(cand, confirmed: false)
                                                 }
                                             }
-                                            .buttonStyle(.borderedProminent)
+                                            .buttonStyle(ControlPrimary(accent: .spice))
                                             .disabled(s.running || s.settings.exe.isEmpty)
                                             .help(cand.retry_command)
                                         }
@@ -616,6 +607,22 @@ struct TroubleshootPage: View {
                                     .padding(10)
                                     .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(priority.tint.opacity(0.26), lineWidth: 1))
+                                }
+                                if let cand = pendingConfirmCandidate {
+                                    InlineBanner(
+                                        title: "Run “\(cand.title)”?",
+                                        message: cand.confirmation_prompt ?? "This troubleshooting test will recompile shaders on launch and take longer to start. Are you sure you want to do this?",
+                                        icon: "exclamationmark.triangle.fill",
+                                        tint: coralAlert
+                                    ) {
+                                        Button("Continue") {
+                                            pendingConfirmCandidate = nil
+                                            launchCandidate(cand, confirmed: true)
+                                        }
+                                        .buttonStyle(DestructiveCapsule())
+                                        Button("Cancel") { pendingConfirmCandidate = nil }
+                                            .buttonStyle(SecondaryCapsule())
+                                    }
                                 }
                             }
                         }
@@ -639,8 +646,7 @@ struct TroubleshootPage: View {
                                         Button("Reveal in Finder") {
                                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: snaps.snap_dir_local)])
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .buttonStyle(ControlButton())
                                     }
                                     Text("Local only: snap PNGs stay strictly on your Mac for side-by-side comparison and are never attached to GitHub issues.")
                                         .font(.caption)
@@ -683,6 +689,7 @@ struct TroubleshootPage: View {
                                                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(isSel ? spiceGlow : Color.white.opacity(0.10), lineWidth: 1))
                                                     }
                                                     .buttonStyle(.plain)
+                                                    .pointerStyle(.link)
                                                 }
                                             }
                                         }
@@ -702,8 +709,24 @@ struct TroubleshootPage: View {
                                     Button("Reset Shader Cache…", role: .destructive) {
                                         confirmCacheReset = true
                                     }
-                                    .buttonStyle(.bordered)
-                                    .disabled(s.running)
+                                    .buttonStyle(ControlButton())
+                                    .disabled(s.running || confirmCacheReset)
+                                }
+                                if confirmCacheReset {
+                                    InlineBanner(
+                                        title: "Reset shader and pipeline cache?",
+                                        message: "This will delete cached Metal pipelines and translated shaders. Your next launch will recompile shaders and take longer. Are you sure you want to do this?",
+                                        icon: "trash",
+                                        tint: coralAlert
+                                    ) {
+                                        Button("Reset Cache") {
+                                            confirmCacheReset = false
+                                            s.resetCacheConfirmed()
+                                        }
+                                        .buttonStyle(DestructiveCapsule())
+                                        Button("Cancel") { confirmCacheReset = false }
+                                            .buttonStyle(SecondaryCapsule())
+                                    }
                                 }
                                 Text("Hayt caches translated shaders and Metal pipelines on your Mac so the game starts quickly and stays smooth. Brief hitches when visiting new areas for the first time are normal and fix themselves once cached; do not reset your shader cache for normal first-run caching. Only reset this cache if you see visual corruption, shader archive load errors, or crashes during loading after a macOS update. Your saves and settings are never touched, and your next launch will re-prepare base shaders before play.")
                                     .font(.caption)
@@ -714,11 +737,9 @@ struct TroubleshootPage: View {
                                 }
                                 HStack(spacing: 10) {
                                     Button("Mac guide") { onOpenFile("docs/macos.md") }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .buttonStyle(ControlButton())
                                     Button("Tuning guide") { onOpenFile("docs/tuning.md") }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .buttonStyle(ControlButton())
                                 }
                                 .padding(.top, 4)
                             }
@@ -737,8 +758,7 @@ struct TroubleshootPage: View {
                                     try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
                                     NSWorkspace.shared.open(logs)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(ControlButton())
                             }
                             Toggle(isOn: $s.settings.keepLog) {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -779,30 +799,8 @@ struct TroubleshootPage: View {
                 reloadDiagnosis()
             }
         }
-        .alert(
-            "Are you sure you want to do this?",
-            isPresented: Binding(
-                get: { pendingConfirmCandidate != nil },
-                set: { if !$0 { pendingConfirmCandidate = nil } }
-            ),
-            presenting: pendingConfirmCandidate
-        ) { cand in
-            Button("Continue", role: .destructive) {
-                pendingConfirmCandidate = nil
-                launchCandidate(cand, confirmed: true)
-            }
-            Button("Cancel", role: .cancel) { pendingConfirmCandidate = nil }
-        } message: { cand in
-            Text(cand.confirmation_prompt ?? "This troubleshooting test will recompile shaders on launch and take longer to start. Are you sure you want to do this?")
-        }
-        .alert("Reset shader and pipeline cache?", isPresented: $confirmCacheReset) {
-            Button("Reset Cache", role: .destructive) {
-                s.resetCacheConfirmed()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This will delete cached Metal pipelines and translated shaders. Your next launch will recompile shaders and take longer. Are you sure you want to do this?")
-        }
+        .animation(.easeInOut(duration: 0.18), value: pendingConfirmCandidate != nil)
+        .animation(.easeInOut(duration: 0.18), value: confirmCacheReset)
     }
 
     private func diagnosisTag(_ text: String, tint: Color) -> some View {
@@ -825,7 +823,7 @@ struct TroubleshootPage: View {
         if cand.changed_since_last_good || (cand.safe_mode == "off" && (index < 2 || selectedSymptom != nil)) {
             return ("TRY NEXT", Color.orange)
         }
-        return ("BROADER TEST", Color(red: 0.96, green: 0.82, blue: 0.28))
+        return ("BROADER TEST", amberWarn)
     }
 
     private func launchCandidate(_ cand: TroubleshootCandidateDTO, confirmed: Bool) {

@@ -107,14 +107,19 @@ fn put(out: &mut Vec<u8>, data: &[u8]) {
 macro_rules! options {
     ($($flag:ident),+ $(,)?) => {
         fn write_options(out: &mut Vec<u8>, opts: Options) {
-            let Options { $($flag,)+ bvh_branch, join_reads, shader_clean, meet_before, frame_seconds_at, reflection_limit, pull_unread } = opts;
+            let Options { $($flag,)+ bvh_branch, join_reads, shader_clean, meet_before, frame_seconds_at, reflection_limit, pull_keep } = opts;
             out.extend([$($flag as u8,)+ bvh_branch, join_reads]);
             out.extend(shader_clean.to_le_bytes());
             out.extend(meet_before.to_le_bytes());
-            out.extend(pull_unread.to_le_bytes());
             for value in [frame_seconds_at, reflection_limit] {
                 out.push(value.is_some() as u8);
                 if let Some(n) = value { out.extend(n.to_le_bytes()); }
+            }
+            out.push(pull_keep.is_some() as u8);
+            if let Some(keep) = pull_keep {
+                out.push(keep.count);
+                out.extend_from_slice(&keep.masks);
+                out.push(keep.half as u8);
             }
         }
         fn read_options(r: &mut Reader<'_>) -> Option<Options> {
@@ -124,9 +129,22 @@ macro_rules! options {
                 join_reads: r.byte()?,
                 shader_clean: r.word()?,
                 meet_before: r.word()?,
-                pull_unread: u128::from_le_bytes(r.take(16)?.try_into().ok()?),
                 frame_seconds_at: r.optional()?,
                 reflection_limit: r.optional()?,
+                pull_keep: if r.flag()? {
+                    let count = r.byte()?;
+                    let mut masks = [0u8; 32];
+                    for slot in &mut masks {
+                        *slot = r.byte()?;
+                    }
+                    Some(emit::PullKeep {
+                        count,
+                        masks,
+                        half: r.flag()?,
+                    })
+                } else {
+                    None
+                },
             })
         }
     }
@@ -195,7 +213,6 @@ options! {
     native_atomics,
     hair_order,
     dual_source,
-    mesh_run,
     no_read_marks,
     no_write_marks,
     host_read_marks,
@@ -210,6 +227,8 @@ options! {
     root_powers,
     last_step,
     mesh_pull,
+    mesh_pull_clip,
+    mesh_pull_once,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.

@@ -1,4 +1,4 @@
-// Per-render-pass tile size selection: a table surveyed on Apple family 9, and, for 16:9 pictures, one for families 7 and 8.
+// Per-render-pass tile size selection: a table surveyed on Apple family 9, with classes for 16:9 pictures.
 // A pass alone gives the same pixels with 32x32, 16x16 and 32x16 tiles. Passes
 // that follow closely on compressed targets do not on Apple family 10 (M5 Pro,
 // macOS 27.3): with 16x16 whole tiles are lost now and then, whatever the
@@ -51,26 +51,21 @@ static const uint16_t tile_kinds[][7] = {
     {1152, 720, 3, 1, 4, 1, 1}, {1152, 720, 3, 1, 5, 0, 1}, {1152, 720, 6, 1, 0, 0, 1}, {1152, 720, 6, 1, 1, 0, 2},
     {1152, 720, 6, 1, 2, 0, 1}, {1152, 720, 6, 1, 3, 0, 2}, {1152, 720, 6, 1, 4, 0, 1}, {1152, 720, 8, 0, 0, 0, 1},
     {1536, 1536, 0, 1, 2, 0, 2}, {1728, 1080, 1, 1, 0, 0, 2}, {1728, 1080, 2, 0, 0, 0, 1},
+    // 1472x828 -> 2560x1440 (16:9 FSR4 Balanced)
+    {46, 26, 0, 0, 1, 1, 1}, {640, 360, 1, 0, 0, 0, 2},
+    {1472, 828, 0, 1, 3, 0, 1}, {1472, 828, 1, 0, 0, 0, 2}, {1472, 828, 1, 1, 1, 1, 1}, {1472, 828, 1, 1, 4, 1, 1},
+    {1472, 828, 2, 1, 0, 0, 1}, {1472, 828, 3, 1, 2, 0, 1}, {1472, 828, 3, 1, 4, 0, 1},
+    {1472, 828, 6, 1, 3, 0, 1}, {1472, 828, 6, 1, 4, 0, 1}, {1472, 828, 6, 1, 5, 0, 1},
+    // 1600x900 -> 2560x1440 (16:9 MetalFX default)
+    {50, 29, 0, 0, 0, 0, 1}, {50, 29, 0, 0, 1, 1, 1}, {300, 170, 3, 0, 0, 1, 1},
+    {1600, 900, 1, 1, 4, 1, 2}, {1600, 900, 2, 1, 0, 0, 1}, {1600, 900, 2, 1, 0, 1, 1},
+    {1600, 900, 3, 1, 4, 0, 1}, {1600, 900, 6, 1, 2, 0, 1}, {1600, 900, 6, 1, 4, 0, 2},
+    // 1120x630 -> 1920x1080 (16:9 FSR4 Balanced)
+    {60, 33, 1, 0, 0, 0, 1}, {210, 118, 3, 0, 0, 1, 1}, {240, 135, 1, 0, 0, 0, 2}, {240, 135, 2, 0, 0, 0, 1},
+    {1120, 630, 0, 1, 2, 0, 1}, {1120, 630, 0, 1, 3, 0, 2}, {1120, 630, 1, 1, 2, 1, 1},
+    {1120, 630, 2, 1, 0, 0, 1}, {1120, 630, 2, 1, 2, 1, 1}, {1120, 630, 3, 1, 2, 0, 1}, {1120, 630, 3, 1, 4, 0, 1},
+    {1120, 630, 6, 1, 1, 0, 2}, {1120, 630, 6, 1, 3, 0, 1}, {1120, 630, 6, 1, 4, 0, 1}, {1120, 630, 6, 1, 5, 0, 1},
 };
-
-// 16:9 pictures on Apple families 7 and 8 (M1, M2): the title's large passes with depth and 6, 1 or 3 color targets take 16x16
-// tiles, however many draws they hold. Adapted from earlier GPL-3.0-or-later projects (see NOTICE), which surveyed 1280x720,
-// 1120x630 and 896x504 on one M1 Max only. 1120x624 and 960x544 are what Hayt draws at 58 % and 50 % of 1920x1080; neither they
-// nor any size on family 8 were timed. Later families keep the table above alone.
-static const uint16_t tile_wide[][2] = { {1280, 720}, {1120, 624}, {960, 544} };
-
-// 2 (16x16) for such a pass, else 0. `o`: the pass's words.
-static uint32_t tile_wide_side(int family, const u64 *o)
-{
-    if (family != 1007 && family != 1008) return 0;
-    if (!o[40] || o[50] > 1) return 0;
-    int colors = 0;
-    for (int i = 0; i < 8; i++) colors += o[5 * i] != 0;
-    if (colors != 6 && colors != 1 && colors != 3) return 0;
-    for (size_t i = 0; i < sizeof(tile_wide) / sizeof(*tile_wide); i++)
-        if (tile_wide[i][0] == o[48] && tile_wide[i][1] == o[49]) return 2;
-    return 0;
-}
 
 static int tile_survey(void)
 {
@@ -153,12 +148,10 @@ static uint32_t tile_table_side(struct tile_table_key key)
     return 0;
 }
 
-// Returns 0 if the pass is absent from both tables, else tile code + 1 (2: 16x16, 3: 32x16).
+// Returns 0 if the pass is absent from the table, else tile code + 1 (2: 16x16, 3: 32x16).
 static uint32_t tile_kinds_side(const u64 *o, const u64 *w, u64 from, u64 words)
 {
     if (!tile_kinds_on()) return 0;
-    const uint32_t wide = tile_wide_side(gpu_family, o);
-    if (wide) return wide;
     struct tile_draw_counts counts = {0};
     for (u64 i = from; i < words;) {
         const u64 k = w[i] & 0xffff, l = (w[i] >> 16) & 0xffff;

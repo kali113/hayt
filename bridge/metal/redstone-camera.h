@@ -162,6 +162,38 @@ static inline RsPose rs_back(thread const RsPose &c)
     return o;
 }
 
+// Extrapolate `dt` frames forward (now -> future) assuming constant body-frame velocity
+// from `c` (now -> before). Uses SO(3) Rodrigues log/exp so small and large turns stay exact.
+static inline RsPose rs_extrap_pose(thread const RsPose &c, float dt)
+{
+    const RsPose home = rs_back(c);
+    const float tr = home.r[0] + home.r[4] + home.r[8];
+    const float cos_t = clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f);
+    const float theta = acos(cos_t);
+    const float s0 = home.r[7] - home.r[5];
+    const float s1 = home.r[2] - home.r[6];
+    const float s2 = home.r[3] - home.r[1];
+    const float k = (theta < 1e-4f) ? (0.5f * dt) : (dt * theta / (2.0f * max(sin(theta), 1e-6f)));
+    const float wx = s0 * k, wy = s1 * k, wz = s2 * k;
+    const float ang2 = wx * wx + wy * wy + wz * wz;
+    const float ang = sqrt(ang2);
+    const float A = (ang < 1e-4f) ? (1.0f - ang2 / 6.0f) : (sin(ang) / ang);
+    const float B = (ang < 1e-4f) ? (0.5f - ang2 / 24.0f) : ((1.0f - cos(ang)) / ang2);
+    RsPose o;
+    o.r[0] = 1.0f - B * (wy * wy + wz * wz);
+    o.r[1] = B * wx * wy - A * wz;
+    o.r[2] = B * wx * wz + A * wy;
+    o.r[3] = B * wx * wy + A * wz;
+    o.r[4] = 1.0f - B * (wx * wx + wz * wz);
+    o.r[5] = B * wy * wz - A * wx;
+    o.r[6] = B * wx * wz - A * wy;
+    o.r[7] = B * wy * wz + A * wx;
+    o.r[8] = 1.0f - B * (wx * wx + wy * wy);
+    for (int i = 0; i < 3; i++)
+        o.t[i] = (o.r[3 * i] * home.t[0] + o.r[3 * i + 1] * home.t[1] + o.r[3 * i + 2] * home.t[2]) * dt;
+    return o;
+}
+
 // c as a matrix for (x, y, near / distance, 1) with x and y from -1 to 1, one column after the other. from, to: the tangents of half the view.
 static inline void rs_matrix(thread const RsPose &c, float scale, float fromX, float fromY, float toX, float toY, thread float *m)
 {

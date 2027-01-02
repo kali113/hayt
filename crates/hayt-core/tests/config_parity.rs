@@ -191,6 +191,8 @@ fn sources() -> Vec<String> {
 fn every_registered_setting_has_a_reader() {
     // No reader yet: the branch ab/mfx-exposure brings it (`mfx_exposure` in the bridge).
     const COMING: &[&str] = &["HAYT_METALFX_EXPOSURE"];
+    // A default of Apple 7-8 that only the shader cache key sees.
+    const CACHE_KEY_ONLY: &[&str] = &["HAYT_METAL_IR_YIELD"];
     // Read by the resolver itself.
     const RESOLVER: &[&str] = &["HAYT_ALLOW_UNKNOWN", "HAYT_COMPUTE_PACK"];
     let sources = sources();
@@ -198,7 +200,7 @@ fn every_registered_setting_has_a_reader() {
         let forms = [format!("\"{key}\""), format!("${key}"), format!("${{{key}")];
         sources.iter().any(|text| forms.iter().any(|f| text.contains(f.as_str())))
     };
-    let unread: Vec<&str> = REGISTRY.iter().map(|s| s.key).filter(|k| !COMING.contains(k) && !RESOLVER.contains(k) && !read(k)).collect();
+    let unread: Vec<&str> = REGISTRY.iter().map(|s| s.key).filter(|k| !COMING.contains(k) && !CACHE_KEY_ONLY.contains(k) && !RESOLVER.contains(k) && !read(k)).collect();
     assert!(unread.is_empty(), "nothing reads {unread:?}");
     let came: Vec<&&str> = COMING.iter().filter(|k| read(k)).collect();
     assert!(came.is_empty(), "read now, take out of COMING: {came:?}");
@@ -217,10 +219,8 @@ fn names_listed(file: &str, from: &str) -> BTreeSet<String> {
 fn the_launchers_community_names_are_registered() {
     let accepted = names_listed("apps/launcher/CommunityModel.swift", "fallbackKnownKeys: Set<String> = [");
     assert!(accepted.len() > 50, "{accepted:?}");
-    // Switches of an earlier test, which the launcher takes from a shared configuration to remove them.
-    let retired = names_listed("apps/launcher/Launch.swift", "meshPullCompanions = [");
     let known: BTreeSet<&str> = REGISTRY.iter().map(|s| s.key).collect();
-    let unknown: Vec<&String> = accepted.iter().filter(|k| !known.contains(k.as_str()) && !retired.contains(*k)).collect();
+    let unknown: Vec<&String> = accepted.iter().filter(|k| !known.contains(k.as_str())).collect();
     assert!(unknown.is_empty(), "not registered: {unknown:?}");
 }
 

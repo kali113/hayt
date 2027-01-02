@@ -42,8 +42,9 @@ struct Option: Identifiable {
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
-        case "HAYT_METAL_RECT_VERTEX": "Off (default)"
-        case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS", "HAYT_METAL_MESH_PULL": "Automatic (default)"
+        case "HAYT_FG_EXTRAPOLATE": "Off (default)"
+        case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
+        case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
         }
     }
@@ -273,10 +274,14 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
-    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|3:3× (120 Hz)|4:4× (120 Hz)",
-           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; 3× and 4× are built for 120 Hz displays."),
+    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|auto:Auto (Match display Hz)|3:3× (120 Hz)|4:4× (120 Hz)",
+           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; Auto adapts 1–3× to match your display refresh rate; 3× and 4× are built for 120 Hz displays."),
     Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
            "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
+    Option("FG_EXTRAPOLATE", "Low-latency extrapolation", "1:On|0:Off",
+           "Experimental. Predicts one frame ahead using 6-DOF camera motion instead of holding a real frame back — cuts ~1 frame of input lag and lowers GPU cost on M3/M4/M5 with AMD Redstone.",
+           detail: "Off by default. Standard frame generation holds each real frame back by one frame so it can blend between two known frames. Extrapolation shows each real frame immediately (0-frame holdback) and projects one forward frame ahead, trading occasional edge disocclusion during fast turns for lower input latency and lighter GPU work. Runs at 2× on the GPU (skips 3×/4× and Neural Engine while enabled).",
+           badges: [.experimental]),
     Option("FPS_CAP", "Frame-rate limit", "uncapped:Uncapped (up to 240 FPS)|30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
            "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Game default keeps the title’s built-in 30 FPS native limit.",
            detail: "Game default leaves the title’s built-in 30 FPS native limit alone (60 displayed with 2× frame generation; 20 native on fanless MacBook Air). Uncapped unlocks the title’s frame-rate limit up to 240 FPS while keeping physics, animations, and driving at normal speed. Below 60 FPS, Hayt pauses frame generation and renders natively for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
@@ -368,7 +373,7 @@ let controlsMore = [
 let inputOptions = controlsPrimary + controlsMore
 let wineRuntime = Option("WINE_RUNTIME", "Runtime / translator",
     "arm64-mast:Mast Framework (recommended)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
-    "Hayt recommends Mast Framework (installed automatically). Native ARM64 Wine 12 (CrossArch or FEX) is optional.")
+    "Mast Framework is faster, simpler, and recommended. Native ARM64 Wine 12 (CrossArch or FEX) is optional and not recommended for most players.")
 let systemRuntimeOptions = [wineRuntime]
 let advancedDisplayFixes = [
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off",
@@ -428,9 +433,10 @@ let advancedExperimental = [
            "Off by default (experimental). Re-annotates pre-write heap UAV texture loads in volumetric-light compute passes as read-only views to avoid AGX texture fences and register spilling.",
            detail: "Targets 32 volumetric-light gather compute shaders. Turning it On triggers a one-time shader pre-warm.",
            badges: [.experimental, .retranslatesShaders]),
-    Option("METAL_MESH_PULL", "Mesh programs as compute (M1/M2)", "0:Off|256:256 MiB ring|384:384 MiB ring|512:512 MiB ring",
-           "Automatic by default: On with a ring by memory on M1/M2 (Apple 7–8), Off on M3/M4/M5 (which have hardware mesh shaders).",
-           detail: "Runs mesh programs as compute before their pass on Macs without mesh shader hardware. Changing between Off and On prepares shaders once more.",
+    Option("METAL_MESH_PULL", "Compute mesh-pull (M1/M2 test)",
+           "all:Full — All passes + clip/linked (recommended test)|all-256:Full — 256 MiB ring (16 GB low-RAM)|all-safe:Safe full — Plain mesh only (no clip/linked)|depth:Depth & shadows only (safest)",
+           "Off by default (experimental, M1/M2 Apple 7–8). Replaces emulated mesh shaders with compute + vertex-pull.",
+           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags and triggers a one-time shader pre-warm. Start on Full; step down to 256 MiB, Safe full, or Depth only if needed. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
            badges: [.experimental, .retranslatesShaders]),
     Option("MTL4_RT_LANE", "Async Metal 4 RT lane (M3–M5 test)", "1:On|0:Off",
            "Off by default (experimental, M3/M4/M5 with ray tracing). Runs Metal 4 RT structure builds on an async compute lane beside drawing.",
@@ -583,6 +589,10 @@ extension Settings {
         return "USB only. Check F10 → DualSense → Test speaker after launch. " + tip
     }
 
+    func padNativeInputEnabled(parent: [String: String] = PadOptions.inherited) -> Bool {
+        padValue(PadOptions.prefix, parent: parent) != "0"
+    }
+
     func padActive(_ key: String, parent: [String: String] = PadOptions.inherited) -> Bool {
         padRequirement(key, parent: parent) == nil
     }
@@ -598,7 +608,7 @@ extension Settings {
         if padValue("HAYT_HOST_PADS", parent: parent) == "0" {
             return "In Controls, turn on Game controllers."
         }
-        guard on("") else { return "Turn on Native input under Basic." }
+        guard padNativeInputEnabled(parent: parent) else { return "Turn on Native input under Basic." }
         if key == prefix + "_FEEDBACK" { return nil }
         if padValue(prefix + "_FEEDBACK", parent: parent) == "0" {
             return "Turn on Native feedback under Advanced → Input and prompts."
@@ -650,9 +660,10 @@ extension Settings {
             case "HAYT_PROMPTS":
                 let layout = padValue("HAYT_KEYMAP", parent: parent)
                 if layout == "xbox" { return "xbox" }
-                if padValue(PadOptions.prefix, parent: parent) == "1",
+                if padNativeInputEnabled(parent: parent),
                    padValue("HAYT_HOST_PADS", parent: parent) != "0" { return "auto" }
                 return layout == "legacy" ? "xbox" : "keyboard"
+            case "HAYT_DUALSENSE": return "1"
             case "HAYT_DUALSENSE_FEEDBACK": return "1"
             case "HAYT_DUALSENSE_GRIP", "HAYT_DUALSENSE_TRIGGER", "HAYT_DUALSENSE_GAIN": return "10"
             case "HAYT_DUALSENSE_RESISTANCE": return "20"
@@ -701,7 +712,7 @@ struct TroubleshootLaunchOptions: Equatable {
     var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
 }
 
-/// Hardware-targeted opt-in tests surfaced in the unified Play-screen Speed Boost Tests card.
+/// Hardware-targeted opt-in tests surfaced in the unified Play-screen Help Improve Hayt card.
 enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case meshPull = "mesh-pull"
     case rectVertex = "rect-vertex"
@@ -712,6 +723,10 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case nativeLodBias = "native-lod-bias"
     case noFence = "nofence"
     case rtLane = "rt-lane"
+    case m1m2Rays = "m1-m2-rays"
+    case fgAuto = "fg-auto"
+    case fgExtrap = "fg-extrap"
+    case fsr4LiteRg = "fsr4-lite-rg"
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
@@ -729,6 +744,10 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "Native texture sharpness math"
         case .noFence: "Faster fog & lighting"
         case .rtLane: "Parallel ray-tracing updates"
+        case .m1m2Rays: "Ray tracing on M1/M2 (Metal 3 queue)"
+        case .fgAuto: "Adaptive display-Hz frame gen"
+        case .fgExtrap: "Low-latency frame extrapolation"
+        case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
@@ -741,14 +760,27 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rectVertex, .directIndirectCompute, .clampBarrier, .nativeLodBias: "Lighter GPU load"
         case .noFence: "Faster lighting"
         case .rtLane: "Smoother RT"
+        case .m1m2Rays: "RT lighting test"
+        case .fgAuto: "Smoother pacing"
+        case .fgExtrap: "Lower input lag"
+        case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
         }
     }
 
     var requiresShaderPrewarm: Bool {
         switch self {
-        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence: true
-        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel: false
+        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
+        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
+             .fgAuto, .fgExtrap, .fsr4LiteRg,
+             .directTextures, .targetEvictAny, .firstLevel: false
+        }
+    }
+
+    var isRecommendedForBulk: Bool {
+        switch self {
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays: false
+        default: true
         }
     }
 
@@ -756,13 +788,17 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         switch self {
         case .meshPull: "HAYT_METAL_MESH_PULL"
         case .rectVertex: "HAYT_METAL_RECT_VERTEX=1"
-        case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD=1"
+        case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute or 0 + HAYT_METAL_NULL_GUARD=1"
         case .nativeF16Valu: "HAYT_NATIVE_F16=1 + HAYT_AGX_FAST_VALU=1"
         case .directIndirectCompute: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE=3"
         case .clampBarrier: "HAYT_MTL4_CLAMP_BARRIER=1"
         case .nativeLodBias: "HAYT_METAL_NATIVE_LOD_BIAS=1"
-        case .noFence: "HAYT_NOFENCE=1"
+        case .noFence: "HAYT_NOFENCE=1 or all"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .m1m2Rays: "HAYT_RAYS=1 + HAYT_MTL4_RT_M3=2"
+        case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
+        case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
+        case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
@@ -776,7 +812,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rectVertex:
             "Draws flat effects and UI boxes directly instead of emulating console geometry on M1/M2."
         case .noBoundsCompute:
-            "Skips extra safety checks on compute shaders while keeping them on 3D graphics with a memory guard."
+            "Skips extra safety checks on compute shaders (or all stages with the 23-shader keep-list) with a memory guard."
         case .nativeF16Valu:
             "Uses native M1/M2 half-float GPU math and vector ALU paths (default on M3–M5)."
         case .directIndirectCompute:
@@ -786,9 +822,17 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias:
             "Uses Metal 4 hardware sampler LOD bias instead of manual shader math (default on M3–M5, macOS 26+)."
         case .noFence:
-            "Lets fog and light-beam shaders read textures faster without extra GPU waits."
+            "Lets fog and light-beam shaders (or all compute shaders) read textures faster without extra GPU waits."
         case .rtLane:
             "Updates ray-tracing scene data in the background while frames draw."
+        case .m1m2Rays:
+            "Tests ray-traced lighting and reflections on 24 GB+ M1/M2 Macs (macOS 26+) using the Metal 3 ray-structure queue. Confirm indoor lighting looks normal and share your session report."
+        case .fgAuto:
+            "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
+        case .fgExtrap:
+            "Generates 2× frames ahead with lower input delay instead of waiting for the next frame. Mutually exclusive with adaptive display-Hz FG."
+        case .fsr4LiteRg:
+            "Tests AMD FSR 4 Lite reduced-grid upscaling on M1/M2 instead of MetalFX temporal so we can measure real-world FPS and stability."
         case .directTextures:
             "Reads textures directly from game memory instead of duplicating them in Metal (default on 16–24 GB M5)."
         case .targetEvictAny:
@@ -799,7 +843,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     }
 }
 
-/// Pure hardware gating policy for the unified Play-screen Speed Boost Tests card.
+/// Pure hardware gating policy for the unified Play-screen Help Improve Hayt card.
 /// Keeps Apple 7–8, Apple 9, and Apple 10 tests strictly scoped to chips where they are not yet defaults.
 enum ExperimentCatalog {
     static func eligible(
@@ -807,7 +851,11 @@ enum ExperimentCatalog {
         fallbackApple7Or8: Bool,
         ramGB: Int,
         macosMajor: Int,
-        raysEnabled: Bool
+        raysEnabled: Bool,
+        maxDisplayHz: Int = 60,
+        redstoneActive: Bool = false,
+        fsrInstalled: Bool = false,
+        fsrReducedGrid: Bool = false
     ) -> [ExperimentID] {
         let isApple7Or8: Bool
         let isApple9Plus: Bool
@@ -824,7 +872,7 @@ enum ExperimentCatalog {
 
         var list: [ExperimentID] = []
         if isApple7Or8 {
-            // (No meshPull: mesh programs run as compute on M1/M2 by default here.)
+            list.append(.meshPull)
             list.append(.rectVertex)
             list.append(.noBoundsCompute)
             list.append(.nativeF16Valu)
@@ -837,6 +885,18 @@ enum ExperimentCatalog {
         list.append(.noFence)
         if isApple9Plus && macosMajor >= 26 && raysEnabled {
             list.append(.rtLane)
+        }
+        if isApple7Or8 && macosMajor >= 26 && ramGB >= 24 {
+            list.append(.m1m2Rays)
+        }
+        if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
+            list.append(.fgAuto)
+        }
+        if isApple9Plus && macosMajor >= 26 && redstoneActive {
+            list.append(.fgExtrap)
+        }
+        if isApple7Or8 && fsrInstalled && fsrReducedGrid {
+            list.append(.fsr4LiteRg)
         }
         if isApple7To9 && ramGB > 0 && ramGB <= 24 {
             list.append(.directTextures)
@@ -855,10 +915,169 @@ enum ExperimentCatalog {
         settingUp: Bool,
         hasExe: Bool,
         anyActive: Bool,
+        dismissed: Bool,
+        pgoActiveOrBusy: Bool = false
+    ) -> Bool {
+        guard (!eligible.isEmpty || pgoActiveOrBusy), !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyActive || pgoActiveOrBusy || !dismissed
+    }
+}
+
+/// Recorded profile coverage reported by `tools/macos/pgo-build.sh status --json`.
+struct PgoRecordedProfiles: Codable, Equatable {
+    var guest: Bool
+    var bridge: Bool
+    var native: Bool
+}
+
+/// Structured JSON payload returned by `tools/macos/pgo-build.sh status --json`.
+struct PgoStatusReport: Codable, Equatable {
+    var state: String
+    var available: Bool
+    var missing_tools: [String]
+    var git_head: String
+    var version: String
+    var saved_head: String
+    var saved_version: String
+    var recorded_profiles: PgoRecordedProfiles
+    var recorded_count: Int
+    var started_at: Int
+    var completed_at: Int
+}
+
+/// Parsed line from `HAYT_PGO_PROGRESS pct=<0..100> step=<k>/<n> label=<text>`.
+struct PgoProgressLine: Equatable {
+    var pct: Int
+    var step: String
+    var label: String
+
+    var fraction: Double {
+        Double(min(100, max(0, pct))) / 100.0
+    }
+
+    static func parse(_ rawLine: String) -> PgoProgressLine? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("HAYT_PGO_PROGRESS ") else { return nil }
+        let rest = String(line.dropFirst("HAYT_PGO_PROGRESS ".count))
+        guard let labelRange = rest.range(of: " label=") else { return nil }
+        let head = rest[..<labelRange.lowerBound]
+        let label = String(rest[labelRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        var pct: Int?
+        var step = ""
+        for token in head.split(separator: " ") {
+            if token.hasPrefix("pct="), let v = Int(token.dropFirst(4)) {
+                pct = min(100, max(0, v))
+            } else if token.hasPrefix("step=") {
+                step = String(token.dropFirst(5))
+            }
+        }
+        guard let pct else { return nil }
+        return PgoProgressLine(pct: pct, step: step, label: label)
+    }
+}
+
+/// Launcher UI state machine for local Engine Speed Tuning (PGO + ThinLTO).
+enum PgoTuningState: Equatable {
+    case unavailable
+    case idle
+    case stale
+    case buildingTrain(label: String, fraction: Double)
+    case recording
+    case readyToFinish(profiles: PgoRecordedProfiles)
+    case buildingOptimized(label: String, fraction: Double)
+    case optimized
+    case reverting(label: String, fraction: Double)
+    case failed(message: String, canRevert: Bool)
+
+    /// True ONLY while actively compiling/rebuilding binaries (gates Play to prevent file races).
+    /// Explicitly false during `.recording` and `.readyToFinish` so Play stays unlocked between Step 1 & Step 2.
+    var isBuilding: Bool {
+        switch self {
+        case .buildingTrain, .buildingOptimized, .reverting: true
+        default: false
+        }
+    }
+
+    var keepsCardVisible: Bool {
+        switch self {
+        case .buildingTrain, .recording, .readyToFinish, .buildingOptimized, .reverting, .failed: true
+        default: false
+        }
+    }
+
+    var progressFraction: Double? {
+        switch self {
+        case .buildingTrain(_, let f), .buildingOptimized(_, let f), .reverting(_, let f):
+            min(1.0, max(0.0, f))
+        default:
+            nil
+        }
+    }
+
+    var progressLabel: String? {
+        switch self {
+        case .buildingTrain(let l, _), .buildingOptimized(let l, _), .reverting(let l, _):
+            l
+        default:
+            nil
+        }
+    }
+
+    var stickyBarTitle: String? {
+        switch self {
+        case .buildingTrain(_, let f):
+            "Tuning engine · Step 1/2 (\(Int((f * 100).rounded()))%)"
+        case .buildingOptimized(_, let f):
+            "Finishing engine tuning · Step 2/2 (\(Int((f * 100).rounded()))%)"
+        case .reverting(_, let f):
+            "Restoring standard build (\(Int((f * 100).rounded()))%)"
+        default:
+            nil
+        }
+    }
+
+    var stickyBarSubtitle: String? {
+        switch self {
+        case .buildingTrain(let l, _), .buildingOptimized(let l, _):
+            "\(l) · Play unlocks automatically when done"
+        case .reverting(let l, _):
+            "\(l) · Play unlocks automatically when done"
+        default:
+            nil
+        }
+    }
+}
+
+/// Pure visibility and timing-estimate policy for the Play hero's opt-in
+/// "Prepare all pipelines" callout.
+enum PreparePipelinesPrompt {
+    static func shouldShow(
+        needsSetup: Bool,
+        settingUp: Bool,
+        running: Bool,
+        updateBlocked: Bool,
+        memBlocked: Bool,
+        hasExe: Bool,
+        prewarmDisabled: Bool,
+        prewarmState: PrewarmGateState,
+        prewarmMode: String,
+        alreadyPrepared: Bool,
         dismissed: Bool
     ) -> Bool {
-        guard !eligible.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
-        return anyActive || !dismissed
+        guard !needsSetup, !settingUp, !running, !updateBlocked, !memBlocked, hasExe else { return false }
+        guard !prewarmDisabled, !alreadyPrepared, !dismissed else { return false }
+        if case .warming = prewarmState, prewarmMode == "pipelines" { return false }
+        return true
+    }
+
+    /// Calibrated from live measurements: Pro/Max/Ultra (~3-4 min on warm shaders, ~8-9 min cold)
+    /// and 16 GB fanless Air (~8-9 min on warm shaders, ~14 min cold).
+    static func timeEstimate(ramGB: Int, baseWarm: Bool) -> String {
+        let isSmallMac = ramGB > 0 && ramGB <= 18
+        if baseWarm {
+            return isSmallMac ? "~8–9 min once" : "~3–4 min once"
+        }
+        return isSmallMac ? "~14 min once" : "~8–9 min once"
     }
 }
 
@@ -964,10 +1183,11 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
-    /// The Upscaler menu says what will run: on M3/M4/M5 (Apple 9+), FSR 4 Lite is the default once installed;
-    /// on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
+    /// The Upscaler menu says what will run: on M3/M4 (Apple 9) FSR 4 Lite reduced grid is the default once installed;
+    /// on M5 (Apple 10+) FSR 4 Lite is the default; on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled && Self.fsrDefaultOnChip ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        guard fsrInstalled && Self.fsrDefaultOnChip else { return "MetalFX temporal (default)" }
+        return Self.defaultFsrChoice == "fsr4-lite-rg" ? "FSR 4 Lite, reduced grid (default)" : upscaler.defaultLabel
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
@@ -1025,8 +1245,8 @@ struct Settings: Codable {
         switch value {
         case "arm64-crossarch":
             if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
-            return (arm64Installed && crossArch) ? label : label + " (not installed)"
-        case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
+            return (arm64Installed && crossArch) ? label + " (not recommended)" : label + " (not installed)"
+        case "arm64-fex": return arm64Installed ? label + " (not recommended)" : label + " (not installed)"
         case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
@@ -1035,21 +1255,21 @@ struct Settings: Codable {
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
         if mastInstalled && arm64Installed {
             if legacyLoader {
-                return "Mast Framework is ready (recommended and faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader)."
+                return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader) and is not recommended for everyday play."
             }
-            return "Mast Framework is ready (recommended). Native ARM64 Wine 12 is also installed."
+            return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is also installed as an optional fallback (not recommended for everyday play)."
         }
         if mastInstalled {
-            return "Mast Framework is ready."
+            return "Mast Framework is ready and recommended. Native ARM64 Wine is optional and not recommended for most players."
         }
         if arm64Installed && legacyLoader {
             return "Native ARM64 Wine 12 is running with the auto-fetched macOS 12 SDK loader, which supports FEX-darwin only (Apple CrossArch requires an SDK 13+ signed loader). Mast Framework is faster and recommended."
         }
         if arm64Installed && crossArch {
-            return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin. Install Mast Framework on System to switch."
+            return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin (not recommended vs Mast). Install Mast Framework above for better performance."
         }
         if arm64Installed {
-            return "Native ARM64 Wine 12 is installed with FEX-darwin. Install Mast Framework (recommended) or CrossArch on System."
+            return "Native ARM64 Wine 12 is installed with FEX-darwin (not recommended vs Mast). Install Mast Framework above for better performance."
         }
         return "Run ./setup.sh (or System → Setup) to install Mast Framework automatically."
     }
@@ -1061,11 +1281,16 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
-    /// Whether FSR 4 Lite is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
+    /// Whether FSR 4 is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
     /// M1/M2 (Apple 7/8) keep MetalFX temporal as default while leaving FSR 4 selectable.
     static var fsrDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
         MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
     } ?? false
+
+    /// Default FSR 4 upscaler choice when `upscaler.id` is unset on Apple 9+.
+    static var defaultFsrChoice: String {
+        fsrNative ? "fsr4-lite" : "fsr4-lite-rg"
+    }
 
     var isRectVertexEnabled: Bool {
         let raw = (values["HAYT_METAL_RECT_VERTEX"] ?? extra["HAYT_METAL_RECT_VERTEX"] ?? "")
@@ -1078,26 +1303,98 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
     }
 
-    var isNoBoundsComputeEnabled: Bool {
+    /// Incremental bounds-check elimination steps for M1/M2 (Apple 7–8) testers.
+    enum BoundsTestStep: String, CaseIterable, Identifiable {
+        case compute = "nobounds_compute"
+        case all = "nobounds_all"
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .compute: "Compute only"
+            case .all: "All stages"
+            }
+        }
+
+        var runtimeValue: String {
+            switch self {
+            case .compute: "nobounds_compute"
+            case .all: "0"
+            }
+        }
+
+        var tag: String {
+            switch self {
+            case .compute: "bounds-gfx"
+            case .all: "bounds-all"
+            }
+        }
+    }
+
+    var boundsTestStep: BoundsTestStep? {
         let raw = (values["HAYT_METAL_BOUNDS"] ?? extra["HAYT_METAL_BOUNDS"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        return raw == "nobounds_compute" || raw == "graphics"
+        switch raw {
+        case "nobounds_compute", "graphics": return .compute
+        case "nobounds_all": return .all
+        default: return nil
+        }
     }
 
-    mutating func setNoBoundsComputeTestEnabled(_ enabled: Bool) {
-        if enabled {
-            values["HAYT_METAL_BOUNDS"] = "nobounds_compute"
+    var isNoBoundsComputeEnabled: Bool { boundsTestStep != nil }
+
+    mutating func selectBoundsTestStep(_ step: BoundsTestStep?) {
+        if let step {
+            values["HAYT_METAL_BOUNDS"] = step.rawValue
             extra.removeValue(forKey: "HAYT_METAL_BOUNDS")
         } else {
             if let v = values["HAYT_METAL_BOUNDS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               v == "nobounds_compute" || v == "graphics" {
+               v == "nobounds_compute" || v == "graphics" || v == "nobounds_all" {
                 values.removeValue(forKey: "HAYT_METAL_BOUNDS")
             }
             if let v = extra["HAYT_METAL_BOUNDS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               v == "nobounds_compute" || v == "graphics" {
+               v == "nobounds_compute" || v == "graphics" || v == "nobounds_all" {
                 extra.removeValue(forKey: "HAYT_METAL_BOUNDS")
             }
+        }
+    }
+
+    mutating func setNoBoundsComputeTestEnabled(_ enabled: Bool) {
+        selectBoundsTestStep(enabled ? .compute : nil)
+    }
+
+    /// Incremental `HAYT_NOFENCE` scope steps for Speed Boost Tests.
+    enum NoFenceStep: String, CaseIterable, Identifiable {
+        case fog = "1"
+        case all = "all"
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .fog: "Fog (32)"
+            case .all: "All compute"
+            }
+        }
+
+        var tag: String {
+            switch self {
+            case .fog: "nofence"
+            case .all: "nofence-all"
+            }
+        }
+    }
+
+    var noFenceStep: NoFenceStep? {
+        let raw = (values["HAYT_NOFENCE"] ?? extra["HAYT_NOFENCE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "", "0": return nil
+        case "all": return .all
+        default: return .fog
         }
     }
 
@@ -1107,9 +1404,13 @@ struct Settings: Codable {
         return !raw.isEmpty && raw != "0"
     }
 
-    mutating func setNoFenceTestEnabled(_ enabled: Bool) {
-        values["HAYT_NOFENCE"] = enabled ? "1" : nil
+    mutating func selectNoFenceStep(_ step: NoFenceStep?) {
+        values["HAYT_NOFENCE"] = step?.rawValue
         extra.removeValue(forKey: "HAYT_NOFENCE")
+    }
+
+    mutating func setNoFenceTestEnabled(_ enabled: Bool) {
+        selectNoFenceStep(enabled ? .fog : nil)
     }
 
     /// Whether this Mac uses Apple GPU family 7 or 8 (M1/M2), which emulate mesh shaders
@@ -1132,7 +1433,7 @@ struct Settings: Codable {
 
         var label: String {
             switch self {
-            case .full: "Full (all + clip/linked)"
+            case .full: "Full (all + clip/linked + overlap)"
             case .lowRAM: "Full — 256 MiB ring (16 GB)"
             case .safeFull: "Safe full (plain mesh only)"
             case .depthOnly: "Depth & shadows only"
@@ -1168,6 +1469,27 @@ struct Settings: Codable {
             case .full, .safeFull, .depthOnly: nil
             }
         }
+
+        var pullAhead: Bool {
+            switch self {
+            case .full: true
+            case .lowRAM, .safeFull, .depthOnly: false
+            }
+        }
+
+        var leanMode: String {
+            switch self {
+            case .full, .lowRAM, .depthOnly: "reads,f16"
+            case .safeFull: "reads"
+            }
+        }
+
+        var pullOnce: Bool {
+            switch self {
+            case .full, .lowRAM, .depthOnly: true
+            case .safeFull: false
+            }
+        }
     }
 
     var meshPullStep: MeshPullStep? {
@@ -1190,21 +1512,7 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
     }
 
-    /// Switches of the earlier mesh-pull test, which this build has not.
-    static let meshPullCompanions = [
-        "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC",
-        "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_AB", "HAYT_METAL_MESH_PULL_MB",
-    ]
-
-    /// Mesh programs stay mesh programs.
-    mutating func turnMeshPullOff() {
-        values["HAYT_METAL_MESH_PULL"] = "0"
-        extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
-    }
-
-    /// Without `enabled` a test's choice goes back to the default; the player's own ring or Off stays.
     mutating func setMeshPullTestEnabled(_ enabled: Bool, mode: String = "all") {
-        guard enabled || isMeshPullEnabled else { return }
         values["HAYT_METAL_MESH_PULL"] = enabled ? mode : nil
         extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
     }
@@ -1235,17 +1543,31 @@ struct Settings: Codable {
     /// that can be cleared in one click to restore safe defaults.
     struct PreflightFixPlan: Equatable {
         let keys: [String]
-        var isEmpty: Bool { keys.isEmpty }
+        let shellKeys: [String]
+
+        init(keys: [String], shellKeys: [String] = []) {
+            self.keys = keys
+            self.shellKeys = shellKeys
+        }
+
+        var allKeys: [String] { Array(Set(keys).union(shellKeys)).sorted() }
+        var isEmpty: Bool { keys.isEmpty && shellKeys.isEmpty }
     }
 
-    /// Computes which saved user overrides (`values` / `extra`) triggered pre-flight
-    /// fallbacks or warnings/conflicts. Purely host-forced fallbacks with no user override
-    /// return an empty plan.
-    func preflightFixPlan(for config: EffectiveConfig) -> PreflightFixPlan {
+    /// Computes which saved user overrides (`values` / `extra`) or inherited shell env vars
+    /// triggered pre-flight fallbacks or warnings/conflicts. Purely host-forced fallbacks with
+    /// no user override or shell var return an empty plan.
+    func preflightFixPlan(
+        for config: EffectiveConfig,
+        processEnv: [String: String] = ProcessInfo.processInfo.environment
+    ) -> PreflightFixPlan {
         var found = Set<String>()
+        var foundShell = Set<String>()
         func addIfOverridden(_ key: String) {
             if values[key] != nil || extra[key] != nil {
                 found.insert(key)
+            } else if processEnv[key] != nil {
+                foundShell.insert(key)
             }
         }
         func inspectImplicatedKey(_ key: String) {
@@ -1269,7 +1591,7 @@ struct Settings: Codable {
             }
             inspectImplicatedKey(diag.key)
         }
-        return PreflightFixPlan(keys: found.sorted())
+        return PreflightFixPlan(keys: found.sorted(), shellKeys: foundShell.sorted())
     }
 
     /// Clears saved user overrides identified by `preflightFixPlan(for:)`, returning the number of keys removed.
@@ -1407,6 +1729,97 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_FIRST_LEVEL")
     }
 
+    var isFgAutoEnabled: Bool {
+        let raw = (values["HAYT_FG_MULTIPLIER"] ?? extra["HAYT_FG_MULTIPLIER"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "auto"
+    }
+
+    mutating func setFgAutoTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_MULTIPLIER"] = "auto"
+            extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            // Mutually exclusive with low-latency frame extrapolation (which forces 2× GPU).
+            setFgExtrapTestEnabled(false)
+        } else {
+            if values["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                values.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            }
+            if extra["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            }
+        }
+    }
+
+    var isFgExtrapEnabled: Bool {
+        let raw = (values["HAYT_FG_EXTRAPOLATE"] ?? extra["HAYT_FG_EXTRAPOLATE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    mutating func setFgExtrapTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_EXTRAPOLATE"] = "1"
+            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            // Mutually exclusive with adaptive display-Hz FG multiplier.
+            setFgAutoTestEnabled(false)
+        } else {
+            values.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+        }
+    }
+
+    var isFsr4LiteRgEnabled: Bool {
+        if values[upscaler.id] == "fsr4-lite-rg" {
+            return true
+        }
+        let fsrRaw = (extra["HAYT_FSR4"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let modeRaw = (extra["HAYT_FSR4_MODE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (fsrRaw == "1" || fsrRaw == "412") && modeRaw == "lite-rg"
+    }
+
+    mutating func setFsr4LiteRgTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values[upscaler.id] = "fsr4-lite-rg"
+            extra.removeValue(forKey: "HAYT_FSR4")
+            extra.removeValue(forKey: "HAYT_FSR4_MODE")
+        } else {
+            if values[upscaler.id] == "fsr4-lite-rg" {
+                values.removeValue(forKey: upscaler.id)
+            }
+            let modeRaw = (extra["HAYT_FSR4_MODE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if modeRaw == "lite-rg" {
+                extra.removeValue(forKey: "HAYT_FSR4_MODE")
+                extra.removeValue(forKey: "HAYT_FSR4")
+            }
+        }
+    }
+
+    var isM1M2RaysEnabled: Bool {
+        let raysRaw = (values["RAYS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let m3Raw = (values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["1", "hw", "hybrid"].contains(raysRaw) && (m3Raw == "2" || m3Raw == "1")
+    }
+
+    mutating func setM1M2RaysTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["RAYS"] = "1"
+            values["HAYT_MTL4_RT_M3"] = "2"
+            extra.removeValue(forKey: "HAYT_MTL4_RT_M3")
+        } else {
+            values.removeValue(forKey: "HAYT_MTL4_RT_M3")
+            extra.removeValue(forKey: "HAYT_MTL4_RT_M3")
+            if values["RAYS"] == "1" {
+                values.removeValue(forKey: "RAYS")
+            }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1425,6 +1838,10 @@ struct Settings: Codable {
         case .nativeLodBias: isNativeLodBiasEnabled
         case .noFence: isNoFenceEnabled
         case .rtLane: isRtLaneEnabled
+        case .m1m2Rays: isM1M2RaysEnabled
+        case .fgAuto: isFgAutoEnabled
+        case .fgExtrap: isFgExtrapEnabled
+        case .fsr4LiteRg: isFsr4LiteRgEnabled
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
@@ -1452,13 +1869,17 @@ struct Settings: Codable {
             tags.append(stepTag)
         }
         if isRectVertexEnabled { tags.append("rect-vertex") }
-        if isNoBoundsComputeEnabled { tags.append("bounds-gfx") }
+        if let boundsStep = boundsTestStep { tags.append(boundsStep.tag) }
         if isNativeF16ValuEnabled { tags.append("native-f16") }
         if isDirectIndirectComputeEnabled { tags.append("direct-indirect") }
         if isClampBarrierEnabled { tags.append("clamp-barrier") }
         if isNativeLodBiasEnabled { tags.append("native-lod-bias") }
-        if isNoFenceEnabled { tags.append("nofence") }
+        if let nfStep = noFenceStep { tags.append(nfStep.tag) }
         if isRtLaneEnabled { tags.append("rt-lane") }
+        if isM1M2RaysEnabled { tags.append("m1-m2-rays") }
+        if isFgAutoEnabled { tags.append("fg-auto") }
+        if isFgExtrapEnabled { tags.append("fg-extrap") }
+        if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
@@ -1476,6 +1897,10 @@ struct Settings: Codable {
         case .nativeLodBias: setNativeLodBiasTestEnabled(enabled)
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
+        case .m1m2Rays: setM1M2RaysTestEnabled(enabled)
+        case .fgAuto: setFgAutoTestEnabled(enabled)
+        case .fgExtrap: setFgExtrapTestEnabled(enabled)
+        case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
@@ -1491,7 +1916,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays:
                 break
             }
         }
@@ -1501,7 +1926,7 @@ struct Settings: Codable {
         for exp in ExperimentID.allCases {
             setExperiment(exp, enabled: false)
         }
-        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             values.removeValue(forKey: key)
             extra.removeValue(forKey: key)
         }
@@ -1510,14 +1935,14 @@ struct Settings: Codable {
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
-            ? upscaler.choices.filter { $0.0 != "fsr4-lite" }
+            ? upscaler.choices.filter { $0.0 != Self.defaultFsrChoice }
             : upscaler.choices.filter { $0.0 != "temporal" }
     }
 
     /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler.
-    /// Unset defaults to FSR 4 Lite on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
+    /// Unset defaults to `Self.defaultFsrChoice` on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
     var fsrMode: String? {
-        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? "fsr4-lite" : "temporal")
+        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? Self.defaultFsrChoice : "temporal")
         return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
     }
 
@@ -1582,11 +2007,11 @@ struct Settings: Codable {
     func activeOptions(redstoneInstalled: Bool) -> [Option] {
         var opts = active
         if fgPausedByFpsCap {
-            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
         } else if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         } else {
-            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
         }
         return opts
     }
@@ -1610,6 +2035,7 @@ struct Settings: Codable {
                 $0.id.hasPrefix("HAYT_METALFX_FG")
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
+                    || $0.id == "HAYT_FG_EXTRAPOLATE"
             }
         }
         if fgPausedByFpsCap {
@@ -1617,13 +2043,14 @@ struct Settings: Codable {
                 $0.id == "HAYT_METALFX_FG_CLEAN"
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
+                    || $0.id == "HAYT_FG_EXTRAPOLATE"
             }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "redstone" {
             options.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "1" {
-            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
         }
         return options
     }
@@ -1712,8 +2139,11 @@ struct Settings: Codable {
         } else {
             result.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
         }
-        if isNoBoundsComputeEnabled && result["HAYT_METAL_NULL_GUARD"] == nil {
-            result["HAYT_METAL_NULL_GUARD"] = "1"
+        if let boundsStep = boundsTestStep {
+            result["HAYT_METAL_BOUNDS"] = boundsStep.runtimeValue
+            if result["HAYT_METAL_NULL_GUARD"] == nil {
+                result["HAYT_METAL_NULL_GUARD"] = "1"
+            }
         }
         if isNativeF16ValuEnabled {
             if values["HAYT_NATIVE_F16"] == "1" || extra["HAYT_NATIVE_F16"] == "1" {
@@ -1741,14 +2171,32 @@ struct Settings: Codable {
         if !isNoFenceEnabled {
             result.removeValue(forKey: "HAYT_NOFENCE")
         }
-        // The value is the scratch ring's size in MiB (0: off), which the run configuration sets by chip. The choices of
-        // the earlier test mean that default, or the ring they name; its companion switches do not exist in this build.
-        if meshPullMode != nil {
-            let ring = meshPullStep?.ringMB ?? result["HAYT_METAL_MESH_PULL_MB"] ?? ""
-            result["HAYT_METAL_MESH_PULL"] = ring.isEmpty || ring == "0" ? nil : ring
+        if let mode = meshPullMode {
+            let step = meshPullStep
+            result["HAYT_METAL_MESH_PULL"] = mode
+            if let more = step?.more, (result["HAYT_METAL_MESH_PULL_MORE"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_MORE"] = more
+            }
+            if (result["HAYT_METAL_PULL_LEAN"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_LEAN"] = step?.leanMode ?? "reads,f16"
+            }
+            if step?.pullOnce == true, (result["HAYT_METAL_PULL_ONCE"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_ONCE"] = "1"
+            }
+            if (result["HAYT_METAL_PULL_ONE_ENC"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_ONE_ENC"] = "1"
+            }
+            if step?.pullAhead == true, (result["HAYT_METAL_MESH_PULL_AHEAD"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_AHEAD"] = "1"
+            }
+            if let mb = step?.ringMB, (result["HAYT_METAL_MESH_PULL_MB"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_MB"] = mb
+            }
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
         }
-        for key in Self.meshPullCompanions {
-            result.removeValue(forKey: key)
+        if isM1M2RaysEnabled {
+            result["HAYT_MTL4_RT_M3"] = values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "2"
         }
         if !isRtLaneEnabled {
             result.removeValue(forKey: "HAYT_MTL4_RT_LANE")
@@ -1925,8 +2373,13 @@ struct Settings: Codable {
         prepareRecent: Bool = false,
         prewarmMode: String? = nil,
         benchmarkMode: Bool = false,
-        troubleshoot: TroubleshootLaunchOptions? = nil
+        troubleshoot: TroubleshootLaunchOptions? = nil,
+        bypassExperiments: Bool = false
     ) -> Process {
+        var effective = self
+        if bypassExperiments && prewarmMode == nil && !prepareRecent && troubleshoot == nil {
+            effective.disableAllExperiments()
+        }
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -1937,11 +2390,11 @@ struct Settings: Codable {
         } else if let ts = troubleshoot {
             p.arguments = troubleshootCLIArguments(for: ts)
         } else {
-            p.arguments = Array(arguments.dropFirst())
+            p.arguments = Array(effective.arguments.dropFirst())
         }
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
-        let launchEnv = launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
+        let launchEnv = effective.launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
         var launch = base.merging(launchEnv) { _, new in new }
         if benchmarkMode && prewarmMode == nil && !prepareRecent {
             launch["HAYT_METALFX_FG"] = "0"
@@ -2788,6 +3241,74 @@ sys.exit(1)
         return (true, nil, "Cleanup finished.")
     }
 
+    static func pgoScript(root: URL) -> URL {
+        root.appendingPathComponent("tools/macos/pgo-build.sh")
+    }
+
+    static func pgoProcess(root: URL, action: String) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [pgoScript(root: root).path, action]
+        var env = baseEnvironment
+        env["HAYT_PGO_ROOT"] = root.path
+        p.environment = env
+        return p
+    }
+
+    static func probePgoStatus(root: URL) -> PgoTuningState {
+        let script = pgoScript(root: root)
+        let cargo = root.appendingPathComponent("Cargo.toml")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: script.path), fm.fileExists(atPath: cargo.path) else {
+            return .unavailable
+        }
+        let p = Process()
+        let out = Pipe()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [script.path, "status", "--json"]
+        var env = baseEnvironment
+        env["HAYT_PGO_ROOT"] = root.path
+        p.environment = env
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return .unavailable }
+        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return parsePgoStatusOutput(exitCode: p.terminationStatus, stdout: outData, stderr: errData)
+    }
+
+    static func parsePgoStatusOutput(exitCode: Int32, stdout: Data, stderr: Data) -> PgoTuningState {
+        guard exitCode == 0,
+              let report = try? JSONDecoder().decode(PgoStatusReport.self, from: stdout) else {
+            let errMsg = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if exitCode != 0 && !errMsg.isEmpty {
+                return .failed(message: errMsg, canRevert: false)
+            }
+            return .unavailable
+        }
+        guard report.available else { return .unavailable }
+        switch report.state {
+        case "idle":
+            return .idle
+        case "stale":
+            return .stale
+        case "recording":
+            return .recording
+        case "ready_to_finish":
+            return .readyToFinish(profiles: report.recorded_profiles)
+        case "optimized":
+            return .optimized
+        case "building_train", "building_optimized":
+            return .failed(message: "Previous tuning build was interrupted. Try again or restore the standard build.", canRevert: true)
+        default:
+            return .idle
+        }
+    }
+
     static func runStorageCleanup(root: URL, includeWineRuntime: Bool) -> (ok: Bool, report: StorageCleanupReport?, message: String) {
         guard let cli = RunConfigBridge.cliBinary(root: root) else {
             return (false, nil, "Hayt CLI not found.")
@@ -3186,10 +3707,18 @@ extension Settings {
         case "hybrid": rayText = "Hybrid RT"
         default: rayText = "No RT"
         }
-        let upChoice = values[upscaler.id] ?? ((fsrInstalled && Self.fsrDefaultOnChip) ? "fsr4-lite" : "temporal")
+        let upChoice = values[upscaler.id] ?? ((fsrInstalled && Self.fsrDefaultOnChip) ? Self.defaultFsrChoice : "temporal")
         let upText: String
         if upChoice.hasPrefix("fsr4-") {
-            upText = fsrInstalled ? (upChoice.contains("full") ? "FSR 4 Full" : "FSR 4 Lite") : "MetalFX"
+            if !fsrInstalled {
+                upText = "MetalFX"
+            } else if upChoice.contains("full") {
+                upText = "FSR 4 Full"
+            } else if upChoice == "fsr4-lite-rg" {
+                upText = "FSR 4 Lite (RG)"
+            } else {
+                upText = "FSR 4 Lite"
+            }
         } else if upChoice == "spatial" {
             upText = "MetalFX Spatial"
         } else if upChoice == "bilinear" {
@@ -3208,9 +3737,19 @@ extension Settings {
         } else if rawFg == "redstone"
             || (values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
             || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
+            let rawExtrap = (values["HAYT_FG_EXTRAPOLATE"] ?? effective?.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased()
+            let extrapOn = ["1", "on", "true", "yes"].contains(rawExtrap)
+            let rawMult = (values["HAYT_FG_MULTIPLIER"] ?? effective?.env["HAYT_FG_MULTIPLIER"] ?? "2")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
             let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
-            fgText = aneOn ? "Redstone FG · ANE" : "Redstone FG"
+            if extrapOn {
+                fgText = "Redstone FG · Extrap"
+            } else {
+                let base = rawMult == "auto" ? "Redstone FG · Auto" : "Redstone FG"
+                fgText = aneOn ? "\(base) · ANE" : base
+            }
         } else if rawFg == "1" {
             fgText = "FG On"
         } else {

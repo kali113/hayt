@@ -620,7 +620,6 @@ fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
-        reach: Default::default(),
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
     };

@@ -12,6 +12,7 @@ static void conc_drop(u64 handle);
 // Lets go of one handle, in the caller's autorelease pool. Whether it lay in a heap (1), and a texture there (2).
 static unsigned release_one(u64 handle)
 {
+    if (!handle) return 0;
     conc_drop(handle);
     shadowRelease(handle);
     {
@@ -46,19 +47,23 @@ static unsigned release_one(u64 handle)
     }
 }
 
-// After `count` things of a heap were let go, `textures` among them: caches of what is full look again, and empty heaps
-// go now and then.
-static void released_from_heaps(u64 count, int textures)
+// After things of a heap were let go: caches of what is full look again, and empty heaps go now and then.
+static void finish_release_heap_accounting(int any_heap_tex, int any_from_heap)
 {
-    if (textures) atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
-    if (!count) return;
-    static _Atomic u64 heap_releases = 0;
-    static _Atomic u64 last_prune_ns = 0;
-    u64 now = now_ns(), last = atomic_load(&last_prune_ns);
-    u64 before = atomic_fetch_add(&heap_releases, count);
-    if ((before + count) / 256 != before / 256 || now - last > 1000000000ull) {
-        atomic_store(&last_prune_ns, now);
-        prune_empty_tex_heaps();
+    if (any_heap_tex) {
+        atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
+    }
+    if (any_from_heap) {
+        // Time-gate passive release-triggered pruning (500 ms) so high-rate streaming
+        // releases do not repeatedly contend on tex/buf/as heap locks. The memory governor
+        // still calls prune_empty_tex_heaps() immediately whenever over budget.
+        static _Atomic u64 last_prune_ns = 0;
+        u64 now = now_ns(), last = atomic_load_explicit(&last_prune_ns, memory_order_relaxed);
+        if (now - last >= 500000000ull
+            && atomic_compare_exchange_strong_explicit(&last_prune_ns, &last, now,
+                                                       memory_order_relaxed, memory_order_relaxed)) {
+            prune_empty_tex_heaps();
+        }
     }
 }
 
@@ -67,35 +72,27 @@ static NTSTATUS release_handle(void *p)
     struct release_args *a = p;
     @autoreleasepool {
         unsigned what = release_one(a->handle);
-        released_from_heaps(what & 1, what & 2);
+        finish_release_heap_accounting(what & 2, what & 1);
     }
     return 0;
 }
 
-// 35: release_handle for `count` handles at `handles` in one call: one way into the library and out, and the heaps looked
+// 34: release_handle for `count` handles at `handles` in one call: one way into the library and out, and the heaps looked
 // at once. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
-struct release_many_args { u64 handles, count; };
-static NTSTATUS release_many(void *p)
+static NTSTATUS release_handle_batch(void *p)
 {
-    struct release_many_args *a = p;
+    struct release_batch_args *a = p;
+    if (!a || !a->handles || a->count == 0) return 0;
     const u64 *handles = (const u64 *)(uintptr_t)a->handles;
-    const u64 began = pace_on() ? now_ns() : 0;
-    u64 from_heaps = 0;
-    int textures = 0;
-    for (u64 base = 0; base < a->count; base += 256) {
+    unsigned any = 0;
+    for (u64 base = 0; base < a->count; base += 64) {
         @autoreleasepool {
-            for (u64 i = base; i < a->count && i < base + 256; i++) {
-                if (!handles[i]) continue;
-                unsigned what = release_one(handles[i]);
-                from_heaps += what & 1;
-                textures |= what & 2;
-            }
+            for (u64 i = base; i < a->count && i < base + 64; i++) any |= release_one(handles[i]);
         }
     }
     @autoreleasepool {
-        released_from_heaps(from_heaps, textures);
+        finish_release_heap_accounting(any & 2, any & 1);
     }
-    if (began) pace_note(&pace_release, now_ns() - began);
     return 0;
 }
 
@@ -1082,11 +1079,13 @@ enum {
     K_CHARACTER_GRAPH = 51, // character-graph.h
     K_RT_LANE = 52, // HAYT_MTL4_RT_LANE: word count | (wide << 32) of commands that may run beside what follows
     K_RT_JOIN = 53, // HAYT_MTL4_RT_LANE: wait for any structure work running beside the stream
-    K_DEPTH_BOUNDS = 54, // min | max << 32 (float bits), within 0..1 or min above max: nothing passes (depth-bounds.h)
+    K_PULL_ARGS = 54, // mesh-pull.h
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_DEPTH_BOUNDS = 55, // min | max << 32 (float bits), within 0..1 or min above max: nothing passes (depth-bounds.h)
 };
 #include "occlusion-query.h"
 #include "character-graph.h"
+#include "mesh-pull.h"
 #include "depth-bounds.h"
 
 #include "fg-ui-split.h"

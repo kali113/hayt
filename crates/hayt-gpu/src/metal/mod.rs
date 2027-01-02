@@ -17,9 +17,6 @@ pub(crate) mod format;
 pub(crate) mod governor;
 #[cfg(windows)]
 pub(crate) mod memory;
-// `HAYT_METAL_MESH_PULL`: mesh programs run as compute (Apple families 7 and 8).
-#[cfg(windows)]
-pub(crate) mod mesh_pull;
 pub(crate) mod mipcard;
 // What only one submission brings to the card is brought again if the GPU lost it.
 #[cfg(windows)]
@@ -63,7 +60,8 @@ use std::time::Duration;
 #[cfg(all(test, windows, hayt_dxc_metal))]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, VmDetachArgs, VmRemapArgs,
+    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, ReleaseBatchArgs,
+    VmDetachArgs, VmRemapArgs,
 };
 #[cfg(windows)]
 use bridge::{
@@ -721,20 +719,40 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
-    /// Releases handles the library handed out, all in one call.
-    pub(crate) fn release_many(&self, handles: &[Handle]) {
-        #[repr(C)]
-        struct Args {
-            handles: u64,
-            count: u64,
+    /// Releases a slice of handles in one bridge crossing (`Call::ReleaseBatch`,
+    /// controlled by `HAYT_METAL_RELEASE_BATCH`, default ON).
+    pub(crate) fn release_batch(&self, handles: &[Handle]) {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        if handles.is_empty() {
+            return;
         }
-        match handles {
-            [] => {}
-            &[one] => self.release(one),
-            many => {
-                let mut a = Args { handles: many.as_ptr() as u64, count: many.len() as u64 };
-                // SAFETY: entry 36's struct (`struct release_many_args`); the handles are no longer used.
-                unsafe { self.bridge.call(Call::ReleaseMany, &mut a) };
+        if handles.len() == 1 {
+            self.release(handles[0]);
+            return;
+        }
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+        let enabled = *ENABLED.get_or_init(|| match std::env::var_os("HAYT_METAL_RELEASE_BATCH") {
+            None => true,
+            set => crate::switch::value_is_on(set.as_deref()),
+        });
+        if !enabled || UNSUPPORTED.load(AtomicOrdering::Relaxed) {
+            for &handle in handles {
+                self.release(handle);
+            }
+            return;
+        }
+        let mut a = ReleaseBatchArgs {
+            handles: handles.as_ptr() as u64,
+            count: handles.len() as u64,
+        };
+        // SAFETY: `handles` stays valid and immutable for the duration of the call,
+        // and no handle in `handles` is used again.
+        let rc = unsafe { self.bridge.call(Call::ReleaseBatch, &mut a) };
+        if rc != 0 {
+            UNSUPPORTED.store(true, AtomicOrdering::Relaxed);
+            for &handle in handles {
+                self.release(handle);
             }
         }
     }

@@ -3,7 +3,8 @@
 //!
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,25 +69,41 @@ pub(crate) trait OfWrap {
     fn wrap_id(&self) -> u64;
 }
 
-/// Entries a generation of a [`Shard`] holds: when `active` is full it becomes `prev`, and those in use move
-/// back.
-const GENERATION: usize = 16384;
+/// Two-way sets of a [`Shard`] (32,768 entries): a lookup is one probe, with no hash map walked.
+const SETS: usize = 16384;
 /// Wraps gone a [`Shard`] remembers before it drops their entries.
 const REMEMBERED: usize = 1024;
 
-/// One thread's kept entries, in two generations.
+#[inline(always)]
+fn set_of(key: u64) -> usize {
+    ((key ^ (key >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SETS.trailing_zeros())) as usize
+}
+
+/// One thread's kept entries, two ways a set: the one looked up longer ago makes room.
 pub(crate) struct Shard<V, S> {
     /// The [`GoneWraps::stamp`] the entries were last held against.
     stamp: u64,
-    active: HashMap<u64, V, S>,
-    prev: HashMap<u64, V, S>,
+    /// Whether any entry may be here.
+    populated: bool,
+    /// Apart from `vals`, so that a lookup that misses reads no entry (0: empty, never a key).
+    keys: Box<[[u64; 2]]>,
+    vals: Box<[[Option<V>; 2]]>,
+    /// The way to replace next in each set.
+    older: Box<[Cell<u8>]>,
     /// Wraps that went while entries of them may still be here.
     gone: HashSet<u64, S>,
 }
 
 impl<V: OfWrap, S: BuildHasher + Default> Shard<V, S> {
     pub(crate) fn new(stamp: u64) -> Self {
-        Self { stamp, active: HashMap::default(), prev: HashMap::default(), gone: HashSet::default() }
+        Self {
+            stamp,
+            populated: false,
+            keys: vec![[0; 2]; SETS].into_boxed_slice(),
+            vals: std::iter::repeat_with(|| [None, None]).take(SETS).collect(),
+            older: vec![Cell::new(0); SETS].into_boxed_slice(),
+            gone: HashSet::default(),
+        }
     }
 
     #[inline]
@@ -96,41 +113,87 @@ impl<V: OfWrap, S: BuildHasher + Default> Shard<V, S> {
 
     /// Learns which wraps went since the last call; false: it is not known, and every entry went.
     pub(crate) fn catch_up(&mut self, wraps: &GoneWraps) -> bool {
-        let Self { stamp, active, prev, gone } = self;
+        let Self { stamp, gone, .. } = self;
         let (now, known) = wraps.since(*stamp, |id| {
             gone.insert(id);
         });
         *stamp = now;
         if !known {
-            active.clear();
-            prev.clear();
-            gone.clear();
-        } else if gone.len() > REMEMBERED {
-            active.retain(|_, v| !gone.contains(&v.wrap_id()));
-            prev.retain(|_, v| !gone.contains(&v.wrap_id()));
-            gone.clear();
+            self.drop_where(|_| true);
+        } else if self.gone.len() > REMEMBERED {
+            let gone = std::mem::take(&mut self.gone);
+            self.drop_where(|v| gone.contains(&v.wrap_id()));
+            self.gone = gone;
+            self.gone.clear();
         }
         known
     }
 
-    /// The entry of `key` if its wrap did not go, and whether it is of the older generation.
-    #[inline]
-    pub(crate) fn get(&self, key: &u64) -> Option<(&V, bool)> {
-        let (v, from_prev) = match self.active.get(key) {
-            Some(v) => (v, false),
-            None if self.prev.is_empty() => return None,
-            None => (self.prev.get(key)?, true),
+    /// Drops the entries `void` names, and with all of them the wraps remembered.
+    fn drop_where(&mut self, void: impl Fn(&V) -> bool) {
+        if self.populated {
+            let mut left = false;
+            for (keys, vals) in self.keys.iter_mut().zip(self.vals.iter_mut()) {
+                for (key, val) in keys.iter_mut().zip(vals.iter_mut()) {
+                    if val.as_ref().is_some_and(&void) {
+                        (*key, *val) = (0, None);
+                    }
+                    left |= val.is_some();
+                }
+            }
+            self.populated = left;
+        }
+        if !self.populated {
+            self.gone.clear();
+        }
+    }
+
+    /// The entry of `key` if its wrap did not go.
+    #[inline(always)]
+    pub(crate) fn get(&self, key: u64) -> Option<&V> {
+        if key == 0 || !self.populated {
+            return None;
+        }
+        let set = set_of(key);
+        let keys = &self.keys[set];
+        let way = if keys[0] == key {
+            0
+        } else if keys[1] == key {
+            1
+        } else {
+            return None;
         };
-        (self.gone.is_empty() || !self.gone.contains(&v.wrap_id())).then_some((v, from_prev))
+        let v = self.vals[set][way].as_ref()?;
+        if !self.gone.is_empty() && self.gone.contains(&v.wrap_id()) {
+            return None;
+        }
+        self.older[set].set(1 - way as u8);
+        Some(v)
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, key: u64, v: V) {
-        if self.active.len() >= GENERATION {
-            std::mem::swap(&mut self.active, &mut self.prev);
-            self.active.clear();
+        if key == 0 {
+            return;
         }
-        self.active.insert(key, v);
+        let set = set_of(key);
+        let keys = &mut self.keys[set];
+        // The key's own way first: a dropped entry leaves its way empty, before one that holds the key.
+        let way = if keys[0] == key {
+            0
+        } else if keys[1] == key {
+            1
+        } else if keys[0] == 0 {
+            0
+        } else if keys[1] == 0 {
+            1
+        } else {
+            usize::from(self.older[set].get() & 1)
+        };
+        keys[way] = key;
+        self.vals[set][way] = Some(v);
+        self.older[set].set(1 - way as u8);
+        self.populated = true;
     }
 }
 
@@ -148,8 +211,13 @@ mod tests {
 
     type Entries = Shard<Of, std::hash::RandomState>;
 
-    fn look(s: &Entries, key: u64) -> Option<(u64, bool)> {
-        s.get(&key).map(|(v, from_prev)| (v.1, from_prev))
+    fn look(s: &Entries, key: u64) -> Option<u64> {
+        s.get(key).map(|v| v.1)
+    }
+
+    /// `n` keys of one set, ascending.
+    fn colliding(n: usize) -> Vec<u64> {
+        (1u64..).filter(|&k| set_of(k) == set_of(1)).take(n).collect()
     }
 
     #[test]
@@ -189,32 +257,45 @@ mod tests {
         assert_ne!(s.stamp(), log.stamp());
         assert!(s.catch_up(&log));
         assert_eq!(s.stamp(), log.stamp());
-        assert_eq!((look(&s, 1), look(&s, 2)), (Some((100, false)), None));
+        assert_eq!((look(&s, 1), look(&s, 2)), (Some(100), None));
         // The same record made again, from the wrap that came in the other's place.
         s.insert(2, Of(21, 201));
-        assert_eq!(look(&s, 2), Some((201, false)));
+        assert_eq!(look(&s, 2), Some(201));
         log.all_went();
         assert!(!s.catch_up(&log));
         assert_eq!((look(&s, 1), look(&s, 2)), (None, None));
     }
 
     #[test]
-    fn a_full_generation_becomes_the_older_one_and_both_lose_a_gone_wraps_entries() {
+    fn a_full_set_loses_the_entry_looked_up_longer_ago() {
+        let mut s = Entries::new(1);
+        let k = colliding(3);
+        s.insert(k[0], Of(1, 10));
+        s.insert(k[1], Of(1, 11));
+        assert_eq!(look(&s, k[0]), Some(10));
+        s.insert(k[2], Of(1, 12));
+        assert_eq!((look(&s, k[0]), look(&s, k[1]), look(&s, k[2])), (Some(10), None, Some(12)));
+        // The same key again takes its own way.
+        s.insert(k[2], Of(1, 13));
+        assert_eq!((look(&s, k[0]), look(&s, k[2])), (Some(10), Some(13)));
+        s.insert(0, Of(1, 14));
+        assert_eq!(look(&s, 0), None);
+    }
+
+    #[test]
+    fn past_what_is_remembered_a_gone_wraps_entries_themselves_go() {
         let log = GoneWraps::new();
         let mut s = Entries::new(log.stamp());
-        let newest = GENERATION as u64 + 1;
-        for key in 1..=newest {
-            s.insert(key, Of(key % 2, key));
-        }
-        assert_eq!((s.active.len(), s.prev.len()), (1, GENERATION));
-        assert_eq!((look(&s, 1), look(&s, newest)), (Some((1, true)), Some((newest, false))));
+        let k = colliding(2);
+        s.insert(k[0], Of(1, 10));
+        s.insert(k[1], Of(2, 11));
         log.went(&[1]);
         assert!(s.catch_up(&log));
-        assert_eq!((look(&s, 1), look(&s, newest), look(&s, 2)), (None, None, Some((2, true))));
-        // Past what it remembers, the entries themselves go.
         log.went(&(100..100 + REMEMBERED as u64).collect::<Vec<_>>());
         assert!(s.catch_up(&log));
-        assert_eq!((s.active.len(), s.prev.len(), s.gone.len()), (0, GENERATION / 2, 0));
-        assert_eq!(look(&s, 2), Some((2, true)));
+        assert_eq!((s.gone.len(), look(&s, k[0]), look(&s, k[1])), (0, None, Some(11)));
+        // The way left empty stands before the key's own: the key's is written, not a second one.
+        s.insert(k[1], Of(3, 12));
+        assert_eq!((s.keys[set_of(k[1])], look(&s, k[1])), ([0, k[1]], Some(12)));
     }
 }

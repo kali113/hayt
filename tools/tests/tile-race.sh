@@ -35,7 +35,6 @@ fi
 #include <stdlib.h>
 #include <string.h>
 typedef unsigned long long u64;
-static int gpu_family = 1009; // tile_kinds_side asks; these passes are of the table above it
 HDR
     sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p' \
         "$ROOT"/bridge/metal/bridge-*.h "$ROOT"/bridge/metal/heap-pools.h

@@ -566,15 +566,27 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     }) {
         key.update(b"rect-vertex-1");
     }
-    // Mesh programs' compute forms are pre-built too (2: clip distances, linked pairs; 3: no unread outputs); the ring's size changes none of them.
-    if std::env::var("HAYT_METAL_MESH_PULL").is_ok_and(|v| v.trim().parse::<u64>().is_ok_and(|mib| mib != 0)) {
-        key.update(b"mesh-pull-3");
-    }
     if let Ok(v) = std::env::var("HAYT_NOFENCE") {
         let t = v.trim();
         if !t.is_empty() && t != "0" {
             key.update(b"nofence=");
             key.update(t.as_bytes());
+        }
+    }
+    if std::env::var("HAYT_METAL_MESH_PULL")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "all" | "depth"))
+    {
+        key.update(b"\0mesh-pull");
+        for name in [
+            "HAYT_METAL_MESH_PULL",
+            "HAYT_METAL_MESH_PULL_MORE",
+            "HAYT_METAL_PULL_LEAN",
+            "HAYT_METAL_PULL_ONCE",
+        ] {
+            key.update(&[0]);
+            if let Some(value) = std::env::var_os(name) {
+                key.update(value.as_encoded_bytes());
+            }
         }
     }
     key.update(b"air-direct");

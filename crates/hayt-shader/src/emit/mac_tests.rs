@@ -138,9 +138,7 @@ fn lowered_with(
     .unwrap()
 }
 
-pub(super) const EARLY: Mac = Mac {
-    mesh_pull: false,
-    pull_unread: 0,
+const EARLY: Mac = Mac {
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
@@ -189,13 +187,16 @@ pub(super) const EARLY: Mac = Mac {
     native_atomics: false,
     hair_order: false,
     dual_source: false,
-    mesh_run: false,
     fused_geom: None,
     reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    mesh_pull: false,
+    mesh_pull_clip: false,
+    pull_keep: None,
+    mesh_pull_once: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -341,8 +342,6 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
-    mesh_pull: false,
-    pull_unread: 0,
     native_metal: false,
     lds_bounds: false,
     ballot_reuse: false,
@@ -391,13 +390,16 @@ const WRITERS: Mac = Mac {
     native_atomics: false,
     hair_order: false,
     dual_source: false,
-    mesh_run: false,
     fused_geom: None,
     reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    mesh_pull: false,
+    mesh_pull_clip: false,
+    pull_keep: None,
+    mesh_pull_once: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

@@ -41,9 +41,7 @@ use hayt_shader::emit::root::{ParamKind, Visibility};
 use hayt_shader::native::RootType;
 
 pub(crate) mod character_graph;
-mod merge;
 pub(crate) mod plan;
-mod pull;
 
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
@@ -792,12 +790,6 @@ pub(crate) struct Recording {
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     /// `HAYT_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
-    /// `HAYT_METAL_MESH_PULL`: the open pass's pulled mesh draws.
-    pull: pull::PullPass,
-    /// `HAYT_METAL_MERGE_DRAWS`: the open pass's runs of mesh draws, and the stream's word where the
-    /// last draw's arguments start.
-    runs: merge::PassRuns,
-    args_word: usize,
     /// The sun shadow mask written by the dispatches just recorded, not yet copied ([`crate::sun_mask`]).
     sun_pending: Option<Arc<MetalTexture>>,
     colors: Vec<Option<RtvRecord>>,
@@ -813,6 +805,8 @@ pub(crate) struct Recording {
     pass: Option<PassKey>,
     /// Whether the open pass is for the targets set now: none were set since a draw found it so.
     pass_kept: bool,
+    /// Whether the draw currently being prepared traces rays and must join the async RT lane on its `K_PASS`.
+    draw_needs_rt_join: bool,
     /// The draws and dispatches recorded since the last [`Recording::count`].
     counted: (u64, u64),
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -901,9 +895,6 @@ impl Default for Recording {
             deferred_left: [0; 2],
             stage_args: Vec::new(),
             pass_wires: Vec::new(),
-            pull: Default::default(),
-            runs: Default::default(),
-            args_word: 0,
             sun_pending: None,
             colors: Vec::new(),
             depth: None,
@@ -916,6 +907,7 @@ impl Default for Recording {
             index: None,
             pass: None,
             pass_kept: false,
+            draw_needs_rt_join: false,
             counted: (0, 0),
             thread_counts: [0; 3],
             vertex: [None; 16],
@@ -1268,7 +1260,6 @@ impl Recording {
             }
             self.current.stream.end_pass();
             self.reset_pass_state();
-            self.settle_mesh_draws();
             // `HAYT_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
                 let wires = std::mem::take(&mut self.pass_wires);
@@ -1278,28 +1269,6 @@ impl Recording {
             }
         }
         self.flush_query_resolves();
-    }
-
-    /// The pass has ended: its merged runs take their draws' places (`HAYT_METAL_MERGE_DRAWS`), and
-    /// what they and its pulled draws (`HAYT_METAL_MESH_PULL`) need done first goes ahead of it, in
-    /// one change of the stream: every place noted while the pass was open is of the words as they
-    /// were recorded.
-    fn settle_mesh_draws(&mut self) {
-        let start = self.runs.start;
-        let mut ahead = self.pull_block();
-        let mut edits = self.merge_runs(&mut ahead);
-        if edits.is_empty() && ahead.is_empty() {
-            return;
-        }
-        let moved = ahead.word_len();
-        edits.insert(0, (start..start, ahead));
-        self.current.stream.edit(start, &edits);
-        // (An open pass has no other command that is written again later.)
-        for write in &mut self.live_pass_writes {
-            if write.actions_word >= start {
-                write.actions_word += moved;
-            }
-        }
     }
 
     /// Closes the current segment (its pass ended, its stream sealed) into
@@ -1709,17 +1678,27 @@ impl Recording {
     }
 
     /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
-    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
-    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+    /// bound view heap's twin before dispatching or drawing with a heap-indexed ray-query shader.
+    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline, compute: bool) {
         if !p.heap_ray_queries {
             return;
         }
         // Any heap-indexed ray-query shader may read structures rebuilt beside the stream.
         if crate::mac_switches::metal_rt_lane() {
-            self.current.stream.next_traces();
+            if compute {
+                self.current.stream.next_traces();
+            } else {
+                self.draw_needs_rt_join = true;
+            }
         }
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
-            if let Some((shader, _)) = p.stages.first() {
+            let stage = p
+                .stages
+                .iter()
+                .map(|(s, _)| s)
+                .find(|s| s.translated().is_some_and(|t| t.host.uses_ray_queries()))
+                .or_else(|| p.stages.first().map(|(s, _)| s));
+            if let Some(shader) = stage {
                 crate::metal::rt::heap_query_bound(&shader.hash);
             }
         }
@@ -1997,7 +1976,7 @@ impl Recording {
                         if compute {
                             self.current.stream.next_traces();
                         } else {
-                            crate::metal::rt::draw_traces(&shader.hash);
+                            self.draw_needs_rt_join = true;
                         }
                     }
                     if !array && crate::mac_switches::ray_queries() {
@@ -2007,14 +1986,22 @@ impl Recording {
                     if array { instances } else { header }
                 }
                 Address::Pool => {
-                    if compute && crate::metal::rt::wide() {
-                        self.current.stream.next_traces();
+                    if crate::metal::rt::wide() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
                     }
                     crate::metal::rt::positions_views().map_or(0, |v| v.0)
                 }
                 Address::Counts => {
-                    if compute && crate::metal::rt::wide() {
-                        self.current.stream.next_traces();
+                    if crate::metal::rt::wide() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
                     }
                     crate::metal::rt::positions_views().map_or(0, |v| v.1)
                 }
@@ -2023,6 +2010,7 @@ impl Recording {
                 Address::ViewAddresses => vh.view_addresses,
                 Address::Marks => vh.marks,
                 Address::ViewWrites => crate::metal::pages::view_writes().unwrap_or(0),
+                Address::Pull => 0,
                 Address::Nothing => 0,
             };
             // 8-byte entries at 8-byte offsets, as the converter lays them out after an odd count of constants.
@@ -2494,6 +2482,13 @@ impl Recording {
         for res in back_colors {
             self.note_texback(res);
         }
+        if crate::pipeline::mesh_pull()
+            && !crate::pipeline::pull_all()
+            && let Some((_, ref t, ..)) = depth
+        {
+            let has_color = color_meta.iter().any(Option::is_some);
+            let _ = t.depth_alone(has_color);
+        }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
             if writes {
@@ -2668,8 +2663,6 @@ impl Recording {
             color_track.clear();
             layers = Self::no_target_layers(size);
         }
-        self.pull.open(&self.current.stream);
-        self.runs.begin(self.current.stream.word_len());
         let has_depth = depth.is_some();
         self.current.stream.pass(
             &colors,
@@ -2735,6 +2728,32 @@ impl Recording {
         self.bind_draw_rects(None, false)
     }
 
+    /// Records a mesh draw's state and arguments, selecting its compute
+    /// mesh-pull variant when `pullable` and eligible.
+    fn bind_mesh(&mut self, pullable: bool) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
+        self.bind_draw_with(None, pullable, false)
+    }
+
+    /// Returns the active compute mesh-pull variant for `p`, gating non-`all`
+    /// modes to depth-only passes whose target has never been paired with color.
+    fn pull_variant(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<&'static crate::pipeline::metal::PullPipeline> {
+        if !p.mesh {
+            return None;
+        }
+        let q = crate::pipeline::metal_pull(self.pipeline as This)?;
+        if !crate::pipeline::pull_all() {
+            if self.colors.iter().any(Option::is_some) {
+                return None;
+            }
+            let d = self.depth?;
+            let (_, t, ..) = attachment(&d, true)?;
+            if !t.depth_alone(false) {
+                return None;
+            }
+        }
+        Some(q)
+    }
+
     /// `HAYT_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
     /// `emit` records), to be drawn again when the pass ends. The draw itself stays in the
     /// G-buffer, unless this says true (`HAYT_WIRE_OVERLAY_ONCE`): then the caller leaves it out. Call right after
@@ -2761,23 +2780,19 @@ impl Recording {
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     /// `quad`: a plain strip of four vertices, as a film is drawn.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>, quad: bool) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_with(expand, None, quad).map(|(p, _)| p)
+        self.bind_draw_with(expand, false, quad).map(|(p, _)| p)
     }
 
-    /// [`Recording::bind_draw`]; a mesh draw with its group count in `groups` may be pulled
-    /// (`HAYT_METAL_MESH_PULL`): then the second value is its ring and the byte of its record
-    /// there, the pipeline's vertex and pixel form is bound, and the draw to record is
-    /// [`Recording::pulled_draw`].
-    #[allow(clippy::type_complexity)]
     fn bind_draw_with(
         &mut self,
         expand: Option<(u32, u32)>,
-        groups: Option<pull::Groups>,
+        pullable: bool,
         quad: bool,
-    ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, Option<(&'static crate::metal::mesh_pull::Ring, u64)>)> {
+    ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
-        let form = Self::pull_form(p, groups);
+        let mut pull = if pullable && expand.is_none() { self.pull_variant(p) } else { None };
         self.pending_twin_uses.clear();
+        self.draw_needs_rt_join = false;
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);
@@ -2800,13 +2815,8 @@ impl Recording {
             };
             let entry = &mut stages[i];
             entry.0 = stage;
-            // A pulled draw: the compute form's arguments for the mesh stage's (the same
-            // resources, from the graphics roots).
-            let made = match form {
-                Some((q, ..)) if stage == RenderStage::Mesh => self.arguments_into(&q.compute, 0, false, &mut entry.1, &mut entry.2),
-                _ => self.arguments_into(p, i, false, &mut entry.1, &mut entry.2),
-            };
-            if !made {
+            let src = if i == 0 && let Some(q) = pull { &q.compute } else { p };
+            if !self.arguments_into(src, i, false, &mut entry.1, &mut entry.2) {
                 ok_stages = false;
                 break;
             }
@@ -2814,6 +2824,10 @@ impl Recording {
         if !ok_stages {
             self.stage_args = stages;
             return None;
+        }
+        self.refresh_heap_structures(p, false);
+        if let Some(q) = pull {
+            self.refresh_heap_structures(&q.compute, false);
         }
         if rect && p.handle_for(&self.pass_formats) != p.handle {
             rect = false;
@@ -2839,28 +2853,27 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
-        // The pulled draw's place, now that its pass is known. Not into targets of other formats
-        // than the title's pipeline names (the pulled form is made for those alone).
-        let (mut pulled, mut failed) = (None, false);
-        if let Some(form) = form {
-            for (i, entry) in stages.iter_mut().enumerate().take(n_stages) {
-                if entry.0 != RenderStage::Mesh {
-                    continue;
-                }
-                if p.handle_for(&self.pass_formats) == p.handle
-                    && let Some(record) = self.pull_job(form, heaps, &mut entry.1, &entry.2)
-                {
-                    pulled = Some((form.0, form.1, record));
-                } else if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2) {
-                    failed = true;
-                }
+        // If render-target format retargeting selects a different PSO, fall back
+        // to the original mesh pipeline for this draw.
+        if pull.is_some() && p.handle_for(&self.pass_formats) != p.handle {
+            pull = None;
+            let entry = &mut stages[0];
+            if !self.arguments_into(p, 0, false, &mut entry.1, &mut entry.2) {
+                self.stage_args = stages;
+                return None;
             }
         }
-        if failed {
-            self.stage_args = stages;
-            return None;
+        if std::mem::take(&mut self.draw_needs_rt_join) {
+            self.current.stream.mark_pass_traces();
+            let hash = p
+                .stages
+                .iter()
+                .map(|(s, _)| s)
+                .find(|s| s.translated().is_some_and(|t| t.host.uses_ray_queries()))
+                .or_else(|| p.stages.first().map(|(s, _)| s))
+                .map_or("", |s| s.hash.as_str());
+            crate::metal::rt::draw_joined(hash);
         }
-        self.pull_noted(p.writes);
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
@@ -2895,17 +2908,15 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = match pulled {
-            Some((q, ..)) => q.render,
-            None if rect => p.rect_vertex.unwrap_or(p.handle),
-            None => plain.unwrap_or_else(|| p.handle_for(&self.pass_formats)),
+        let rpipe = if let Some(q) = pull {
+            q.render
+        } else if rect {
+            p.rect_vertex.unwrap_or(p.handle)
+        } else {
+            plain.unwrap_or_else(|| p.handle_for(&self.pass_formats))
         };
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
-            // `HAYT_MTL4_RT_LANE`: what it traces may still be being built beside the list.
-            if p.traces && crate::mac_switches::metal_rt_lane() {
-                s.rt_join();
-            }
             self.pass_rpipe = Some((rpipe, p.depth));
         }
         let mut r = p.raster;
@@ -2998,16 +3009,13 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        self.args_word = s.word_len();
-        for (stage, args, fixes) in &stages[..n_stages] {
-            match pulled {
-                Some((_, ring, _)) if *stage == RenderStage::Mesh => {
-                    s.args(RenderStage::Vertex, heaps, &ring.gpu.to_le_bytes());
-                }
-                _ => {
-                    s.args(*stage, heaps, args);
-                    s.fix_bytes(fixes);
-                }
+        for (i, (stage, args, fixes)) in stages[..n_stages].iter().enumerate() {
+            if i == 0 && let Some(q) = pull {
+                s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads);
+                s.fix_bytes(fixes);
+            } else {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
             }
         }
         self.stage_args = stages;
@@ -3017,7 +3025,7 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
-        Some((p, pulled.map(|(_, ring, record)| (ring, record))))
+        Some((p, pull.is_some()))
     }
 
     /// ActivateRays normally initializes this buffer before EvaluateRayRequests
@@ -3869,18 +3877,10 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_masked(this);
     with(this, |r| {
         r.counted.0 += 1;
-        let groups = (y == 1 && z == 1 && x <= 65_535).then_some(pull::Groups::Direct(x));
-        if let Some((p, pulled)) = r.bind_draw_with(None, groups, false).filter(|(p, _)| p.mesh) {
-            if let Some((ring, record)) = pulled {
-                r.pulled_draw(ring, record);
-                return;
-            }
+        if let Some((p, pulled)) = r.bind_mesh(y == 1 && z == 1).filter(|(p, _)| p.mesh) {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
-            if !r.capture_wire(p, &emit) {
+            if pulled || !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
-                if y == 1 && z == 1 {
-                    r.merge_draw(p, crate::mesh_run::Groups::Direct(x));
-                }
             }
         }
     });
@@ -4263,7 +4263,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
-        r.refresh_heap_structures(p);
+        r.refresh_heap_structures(p, true);
         r.initialize_probe_rays(p);
         if p.alias_before {
             r.current.stream.barrier_alias();
@@ -5700,7 +5700,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
-            self.refresh_heap_structures(p);
+            self.refresh_heap_structures(p, true);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
@@ -5834,17 +5834,11 @@ impl Recording {
             },
             _ => None,
         };
-        // A mesh draw of one record without a count may run as compute (its groups are read on
-        // the GPU).
-        let groups = (kind == 3 && counted.is_none() && max == 1).then_some(pull::Groups::Record(records_va));
         self.rect_draw = kind == 0 && geometry.is_some() && self.rectangles_by_vertices();
-        let bound = self.bind_draw_with(None, groups, false);
+        let pullable = kind == 3 && max == 1 && counted.is_none();
+        let bound = self.bind_mesh(pullable);
         let rects = std::mem::take(&mut self.rect_draw);
         let Some((p, pulled)) = bound else { return true };
-        if let Some((ring, record)) = pulled {
-            self.pulled_draw(ring, record);
-            return true;
-        }
         let what = match (kind, geometry, primitive, index) {
             _ if rects => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
@@ -5871,11 +5865,8 @@ impl Recording {
             }
         };
         emit(&mut self.current.stream);
-        if geometry.is_none() {
+        if geometry.is_none() && !pulled {
             self.capture_wire(p, &emit);
-        }
-        if kind == 3 && counted.is_none() && max == 1 {
-            self.merge_draw(p, crate::mesh_run::Groups::Record(records_va));
         }
         true
     }

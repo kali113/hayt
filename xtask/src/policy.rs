@@ -240,7 +240,199 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     {
         problems.push(format!("leaked local user path ({leak})"));
     }
+    if path.starts_with("apps/launcher/")
+        && path.ends_with(".swift")
+        && path != "apps/launcher/Icon.swift"
+        && let Ok(text) = std::str::from_utf8(content)
+    {
+        problems.extend(launcher_design_system_violations(path, text));
+    }
     problems
+}
+
+/// Strip Swift `//` line comments while preserving `//` inside double-quoted string literals.
+fn strip_swift_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn contains_ident_call(line: &str, ident_with_paren: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = line[start..].find(ident_with_paren) {
+        let idx = start + pos;
+        let boundary_ok = idx == 0 || {
+            let prev = bytes[idx - 1];
+            !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.')
+        };
+        if boundary_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_raw_state_macro(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = "@State";
+    let mut start = 0;
+    while let Some(pos) = line[start..].find(needle) {
+        let idx = start + pos;
+        let after = idx + needle.len();
+        let boundary_ok = after == bytes.len()
+            || bytes[after].is_ascii_whitespace()
+            || bytes[after] == b'(';
+        if boundary_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Enforces the Hayt launcher design system (`apps/launcher/Style.swift`) so future changes
+/// cannot drift back to ad-hoc `.link`/`.borderless` buttons, raw `Link()`, `NSPopUpButton`,
+/// non-segmented `Picker()`, scattered `Color(red:)` literals, `@State` macros, or hover-less
+/// custom `ButtonStyle` definitions.
+fn launcher_design_system_violations(path: &str, text: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_style_file = path == "apps/launcher/Style.swift";
+    let code_lines: Vec<&str> = text.lines().map(strip_swift_line_comment).collect();
+
+    for (idx, code) in code_lines.iter().enumerate() {
+        let line_no = idx + 1;
+        if contains_raw_state_macro(code) {
+            violations.push(format!(
+                "line {line_no}: raw @State macro breaks CLT-only builds on macOS 27; use @ViewState from apps/launcher/Style.swift"
+            ));
+        }
+        if code.contains(".buttonStyle(.link)")
+            || code.contains(".buttonStyle(.borderless)")
+            || code.contains(".buttonStyle(.bordered)")
+            || code.contains(".buttonStyle(.borderedProminent)")
+        {
+            violations.push(format!(
+                "line {line_no}: use Style.swift button styles (Primary, SecondaryCapsule, CompactPrimary, CompactSecondary, DestructiveCapsule, HeroPlayButton, ControlButton, ControlPrimary, ControlIconButton, SelectableChipButton, LauncherLink) instead of built-in .link/.borderless/.bordered/.borderedProminent"
+            ));
+        }
+        if !is_style_file && contains_ident_call(code, "Link(") {
+            violations.push(format!(
+                "line {line_no}: use LauncherExternalLink, HeroLinkPill, SidebarLink, or LauncherIconLink from apps/launcher/Style.swift instead of raw Link()"
+            ));
+        }
+        if code.contains("NSPopUpButton") {
+            violations.push(format!(
+                "line {line_no}: use HaytDropdown from apps/launcher/Style.swift instead of raw NSPopUpButton"
+            ));
+        }
+        if contains_ident_call(code, "Picker(") {
+            violations.push(format!(
+                "line {line_no}: use HaytDropdown (menus) or HaytSegmentedControl (segmented bars) from apps/launcher/Style.swift instead of raw SwiftUI Picker()"
+            ));
+        }
+        if code.contains(".textFieldStyle(.roundedBorder)") {
+            violations.push(format!(
+                "line {line_no}: use .haytTextField() from apps/launcher/Style.swift instead of .textFieldStyle(.roundedBorder)"
+            ));
+        }
+        if code.contains("DisclosureGroup") {
+            violations.push(format!(
+                "line {line_no}: use LauncherDisclosureButton or LauncherSectionDisclosure from apps/launcher/Style.swift instead of raw DisclosureGroup"
+            ));
+        }
+        if code.contains(".alert(") {
+            violations.push(format!(
+                "line {line_no}: use an inline themed InlineBanner confirmation instead of native .alert()"
+            ));
+        }
+        if !is_style_file && code.contains("Color(red:") {
+            violations.push(format!(
+                "line {line_no}: define palette colors in apps/launcher/Style.swift instead of hardcoding Color(red: ...)"
+            ));
+        }
+        if !is_style_file && code.contains(": ButtonStyle") {
+            violations.push(format!(
+                "line {line_no}: define custom ButtonStyle structs in apps/launcher/Style.swift (with .onHover and .pointerStyle(.link))"
+            ));
+        }
+    }
+
+    if is_style_file {
+        let mut idx = 0;
+        while idx < code_lines.len() {
+            let code = code_lines[idx];
+            if let Some(struct_pos) = code.find("struct ")
+                && let Some(bs_pos) = code.find(": ButtonStyle")
+                && struct_pos < bs_pos
+            {
+                let name = code[struct_pos + "struct ".len()..bs_pos].trim();
+                let start_line = idx + 1;
+                let mut depth: i32 = 0;
+                let mut seen_open = false;
+                let mut has_hover = false;
+                let mut has_pointer = false;
+                let mut j = idx;
+                while j < code_lines.len() {
+                    let l = code_lines[j];
+                    if l.contains(".onHover") {
+                        has_hover = true;
+                    }
+                    if l.contains(".pointerStyle(.link)") {
+                        has_pointer = true;
+                    }
+                    for ch in l.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            seen_open = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    if seen_open && depth <= 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if !has_hover || !has_pointer {
+                    violations.push(format!(
+                        "line {start_line}: ButtonStyle `{name}` in apps/launcher/Style.swift must include .onHover and .pointerStyle(.link)"
+                    ));
+                }
+                idx = j + 1;
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
+    violations
 }
 
 /// Detects personal home-directory paths (e.g. `/Users/alice/...`, `C:\Users\alice\...`)
@@ -481,5 +673,144 @@ mod tests {
         assert!(!check("runs/shot.png", b"not-even-binary").is_empty());
         assert!(!check("tools/bench/capture.jpg", b"not-even-binary").is_empty());
         assert!(check("docs/images/banner.svg", b"<svg></svg>").is_empty());
+    }
+
+    #[test]
+    fn enforces_launcher_design_system() {
+        // Raw @State macro is rejected, while @ViewState and @StateObject are allowed.
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"struct Foo: View {\n    @State private var open = false\n}\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "apps/launcher/Foo.swift",
+                b"struct Foo: View {\n    @ViewState private var open = false\n    @StateObject private var model = Model()\n    // @State is documented in comments only\n}\n"
+            )
+            .is_empty()
+        );
+
+        // Ad-hoc .buttonStyle(.link) and .buttonStyle(.borderless) are rejected.
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"Button(\"Go\") {}.buttonStyle(.link)\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"Button(\"Dismiss\") {}.buttonStyle(.borderless)\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "apps/launcher/Foo.swift",
+                b"Button(\"Dismiss\") {}.buttonStyle(LauncherLink(.subtle))\n"
+            )
+            .is_empty()
+        );
+
+        // Raw Link() is rejected outside Style.swift, while LauncherExternalLink and https:// URLs pass.
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"Link(\"Docs\", destination: URL(string: \"https://example.com\")!)\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "apps/launcher/Foo.swift",
+                b"LauncherExternalLink(title: \"Docs\", destination: URL(string: \"https://example.com\")!)\n"
+            )
+            .is_empty()
+        );
+
+        // Raw NSPopUpButton and any SwiftUI Picker() are rejected; HaytDropdown / HaytSegmentedControl pass.
+        assert!(
+            !check("apps/launcher/Foo.swift", b"let p = NSPopUpButton()\n").is_empty()
+        );
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"Picker(\"Mode\", selection: $m) {\n    Text(\"A\").tag(0)\n}\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"Picker(\"Mode\", selection: $m) {\n    Text(\"A\").tag(0)\n}\n.pickerStyle(.segmented)\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "apps/launcher/Foo.swift",
+                b"HaytSegmentedControl(items: [HaytSegment(value: 0, label: \"A\")], selection: $m)\n"
+            )
+            .is_empty()
+        );
+
+        // Built-in .bordered/.borderedProminent, .roundedBorder, DisclosureGroup, and .alert() are rejected.
+        assert!(
+            !check("apps/launcher/Foo.swift", b"Button(\"Run\") {}.buttonStyle(.bordered)\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"Button(\"Run\") {}.buttonStyle(.borderedProminent)\n").is_empty()
+        );
+        assert!(
+            check("apps/launcher/Foo.swift", b"Button(\"Run\") {}.buttonStyle(ControlButton())\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"TextField(\"Search\", text: $q).textFieldStyle(.roundedBorder)\n").is_empty()
+        );
+        assert!(
+            check("apps/launcher/Foo.swift", b"TextField(\"Search\", text: $q).haytTextField()\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"DisclosureGroup(isExpanded: $open) { Text(\"Hi\") } label: { Text(\"More\") }\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"Text(\"Hi\").alert(\"Sure?\", isPresented: $open) {}\n").is_empty()
+        );
+
+        // Hardcoded Color(red:) and ButtonStyle definitions must live in Style.swift.
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"let c = Color(red: 0.5, green: 0.2, blue: 0.1)\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check(
+                "apps/launcher/Foo.swift",
+                b"struct CustomBtn: ButtonStyle { func makeBody(configuration: Configuration) -> some View { EmptyView() } }\n"
+            )
+            .is_empty()
+        );
+
+        // Inside Style.swift, every ButtonStyle must include .onHover and .pointerStyle(.link).
+        assert!(
+            !check(
+                "apps/launcher/Style.swift",
+                b"struct Hoverless: ButtonStyle {\n    func makeBody(configuration: Configuration) -> some View {\n        configuration.label\n    }\n}\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                "apps/launcher/Style.swift",
+                b"struct GoodBtn: ButtonStyle {\n    func makeBody(configuration: Configuration) -> some View {\n        configuration.label.onHover { _ in }.pointerStyle(.link)\n    }\n}\n"
+            )
+            .is_empty()
+        );
     }
 }

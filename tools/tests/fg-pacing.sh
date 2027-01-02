@@ -322,10 +322,67 @@ static double run_variable_screen(int late)
     return 1e3 * sum / measured;
 }
 
+static void run_adaptive_scenario(double least, double fine, double native_fps, double want_min_avg, double want_max_avg, const char *label)
+{
+    FGPlan s = { .least = least, .fine = fine, .own = 1, .any = 1, .most = 3, .adaptive = 1 };
+    double dt = 1.0 / native_fps;
+    double gpu_work = 0.012;
+    double t = 1.0;
+    double last_real = t;
+    long sum_made = 0;
+    int measured = 0, max_made = 0;
+
+    for (int i = 0; i < 360; i++) {
+        int ask = plan_many(&s, t);
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, t, 0.0, 0, i == 0);
+        p.given = t + 0.001;
+        p.begun = t + 0.002;
+        p.ready = t + gpu_work;
+        plan_done(&s, &p);
+
+        int count = planned && p.row ? p.n : (planned ? 1 : 0);
+        double real_at = planned ? p.real : (p.ready + 0.004);
+        double real_shown = fmax(real_at, p.ready + 0.004);
+        if (fine > 0.0) real_shown = ceil(real_shown / fine) * fine;
+        if (planned && p.row) {
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready + 0.001;
+                double w = fmax(p.at[k], p.ready + 0.002);
+                if (fine > 0.0) w = ceil(w / fine) * fine;
+                p.was[k] = (w <= real_shown - least * 0.8) ? w : 0.0;
+            }
+            p.got[PLAN_MOST] = p.ready + 0.001;
+        } else {
+            p.got[0] = p.ready + 0.001;
+            p.shown_made = fmax(planned ? p.made : p.ready + 0.002, p.ready + 0.002);
+        }
+        p.shown_real = real_shown;
+        if (i >= 120) {
+            sum_made += count;
+            if (count > max_made) max_made = count;
+            measured++;
+            assert(real_shown - last_real < 3.0 * dt);
+        }
+        last_real = real_shown;
+        plan_shown(&s, &p);
+        t += dt;
+    }
+
+    assert(measured > 0);
+    double avg = (double)sum_made / (double)measured;
+    if (!(avg >= want_min_avg && avg <= want_max_avg)) {
+        fprintf(stderr, "fg-pacing FAIL %s: avg_made=%.2f (want [%.2f, %.2f]) max_made=%d\n", label, avg, want_min_avg, want_max_avg, max_made);
+        assert(0);
+    }
+    printf("fg-pacing: %s -> avg_made=%.2f max_made=%d ok\n", label, avg, max_made);
+}
+
 int main(void)
 {
-    // 60 Hz fixed: 30 fps (2x), 40 fps (no multi-frame pileup).
+    // 60 Hz fixed: 30 fps (2x), 35 fps (2x row-of-one fractional-t), 40 fps (no multi-frame pileup).
     run_scenario(1.0 / 60.0, 1.0 / 60.0, 30.0, 1, 0, 0);
+    run_scenario(1.0 / 60.0, 1.0 / 60.0, 35.0, 1, 0, 0);
     run_scenario(1.0 / 60.0, 1.0 / 60.0, 40.0, 2, 0, 0);
 
     // 120 Hz fixed and ProMotion (fine = 1/240) across 28..42 fps.
@@ -352,6 +409,16 @@ int main(void)
     const double calm = run_variable_screen(0), late = run_variable_screen(1);
     printf("fg-pacing: variable 40..60Hz @ 30fps: call to screen %.1fms, with late copies %.1fms\n", calm, late);
     assert(late < calm + 20.0);
+
+    // Target-Hz adaptive fractional Redstone FG (HAYT_FG_MULTIPLIER=auto) across ProMotion, VRR, and fixed 60 Hz.
+    run_adaptive_scenario(1.0 / 120.0, 1.0 / 240.0, 35.0, 1.80, 2.70, "adaptive 120Hz ProMotion @ 35fps");
+    run_adaptive_scenario(1.0 / 120.0, 1.0 / 240.0, 40.0, 1.60, 2.30, "adaptive 120Hz ProMotion @ 40fps");
+    run_adaptive_scenario(1.0 / 120.0, 1.0 / 240.0, 48.0, 1.00, 1.80, "adaptive 120Hz ProMotion @ 48fps");
+    run_adaptive_scenario(1.0 / 120.0, 0.0,         37.0, 1.60, 2.60, "adaptive 120Hz VRR @ 37fps");
+    run_adaptive_scenario(1.0 / 120.0, 0.0,         48.0, 0.95, 1.70, "adaptive 120Hz VRR @ 48fps");
+    run_adaptive_scenario(1.0 / 144.0, 0.0,         40.0, 2.00, 2.95, "adaptive 144Hz VRR @ 40fps");
+    run_adaptive_scenario(1.0 / 60.0,  1.0 / 60.0,  25.0, 0.95, 1.45, "adaptive 60Hz fixed @ 25fps");
+    run_adaptive_scenario(1.0 / 60.0,  1.0 / 60.0,  35.0, 0.50, 1.05, "adaptive 60Hz fixed @ 35fps");
     puts("fg-pacing: PASS");
     return 0;
 }

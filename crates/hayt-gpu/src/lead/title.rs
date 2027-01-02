@@ -127,6 +127,7 @@ unsafe fn point(site: usize, bytes: &[u8], to: usize) -> Result<(), &'static str
 pub(super) fn rate() -> i64 {
     static RATE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *RATE.get_or_init(|| {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut rate = 0i64;
         // SAFETY: an out value.
         #[cfg(windows)]
@@ -146,16 +147,17 @@ pub(super) fn now() -> i64 {
 }
 
 pub(super) fn passed_ns(read: u64) -> i128 {
-    let mut now = 0i64;
-    // SAFETY: an out value.
     #[cfg(windows)]
-    unsafe {
-        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now)
+    let now = {
+        let mut now = 0i64;
+        // SAFETY: an out value.
+        unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+        }
+        now
     };
     #[cfg(not(windows))]
-    {
-        now = read as i64;
-    }
+    let now = read as i64;
     (i128::from(now) - i128::from(read)) * 1_000_000_000 / i128::from(rate())
 }
 

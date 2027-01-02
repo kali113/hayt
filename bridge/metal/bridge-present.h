@@ -38,26 +38,37 @@ static NTSTATUS panel(void *p)
             a->ok = 1;
         } else if (a->op == 2 && a->slot == 0) {
             mfx_fg_init();
-            int want = a->value == 2 ? mfx_fg_env : a->value != 0;
+            int want = a->value == 2 ? (mfx_fg_env != 0) : (a->value != 0);
+            int fg_avail = mfx_fg_ok || mfx_redstone_ok;
             pthread_mutex_lock(&submit_lock);
-            int was = mfx_fg_enabled;
-            mfx_fg_enabled = want && mfx_fg_ok;
-            if (was != mfx_fg_enabled) {
+            int was = mfx_fg_enabled || mfx_redstone_enabled;
+            int next_rs = (want && mfx_redstone_ok) ? 1 : 0;
+            int next_mfx = (want && (next_rs || mfx_fg_ok)) ? 1 : 0;
+            mfx_redstone_enabled = next_rs;
+            mfx_fg_enabled = next_mfx;
+            int now_on = mfx_fg_enabled || mfx_redstone_enabled;
+            if (was != now_on) {
                 fg_present_stop(NO);
                 // A history starts over; turned off, the snapshots of the frame in hand are not used.
                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
+                atomic_store_explicit(&fg_pass_ready, 0, memory_order_release);
                 fg_need_reset = 1;
+                rs_need_history_reset = 1;
+                rs_work_prev_valid = 0;
                 fg_drop_projection();
-                if (!mfx_fg_enabled) {
+                if (!now_on) {
                     mtl4_fg_project_release();
                     fg_project_release();
+                    hud_note_rs_building(0);
                 }
-                fprintf(stderr, "hayt_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
+                fprintf(stderr, "hayt_metal: %s frame generation %s (the settings)\n",
+                        (now_on ? next_rs : (mfx_fg_env == 2)) ? "AMD Redstone" : "MetalFX",
+                        now_on ? "on" : "off");
             }
             pthread_mutex_unlock(&submit_lock);
-            a->value = mfx_fg_enabled;
-            a->ok = mfx_fg_ok;
+            a->value = now_on ? (next_rs ? 2 : 1) : 0;
+            a->ok = fg_avail;
         } else if (a->op == 2 && a->slot == 1) {
             fps_overlay_set(a->value == 2 ? fps_overlay_env() : a->value != 0);
             a->value = fps_overlay_enabled();
@@ -892,6 +903,7 @@ static NTSTATUS present(void *p)
                         snprintf(rs_why, sizeof rs_why, "HUD shader compilation failed");
                     fprintf(stderr, "hayt_metal: AMD Redstone unavailable on Metal 3 for %lux%lu (%s); falling back to MetalFX\n",
                             (unsigned long)out_w, (unsigned long)out_h, rs_why);
+                    mfx_redstone_ok = 0;
                     mfx_redstone_enabled = 0;
                 } else if (rs_st == 0) {
                     rs_handled = YES;
@@ -1028,6 +1040,7 @@ static NTSTATUS present(void *p)
                                 }
                                 if (made < 0) {
                                     fprintf(stderr, "hayt_metal: AMD Redstone failed on Metal 3 (%s); falling back to MetalFX\n", make_why);
+                                    mfx_redstone_ok = 0;
                                     mfx_redstone_enabled = 0;
                                     hud_note_rs_building(0);
                                     drawable_interp = nil;
@@ -1597,7 +1610,13 @@ static NTSTATUS present(void *p)
             struct fps_hud_uniform hud;
             int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
                 : ((mfx_fg_enabled && mfx_fg_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+            id<MTLTexture> hud_out = scaled ?: plane;
+            uint32_t hud_pw = plane ? (uint32_t)plane.width : 0u;
+            uint32_t hud_ph = plane ? (uint32_t)plane.height : 0u;
+            uint32_t hud_ow = hud_out ? (uint32_t)hud_out.width : 0u;
+            uint32_t hud_oh = hud_out ? (uint32_t)hud_out.height : 0u;
             id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil, a->pq != 0,
+                                                 hud_pw, hud_ph, hud_ow, hud_oh,
                                                  target.width, viewport.width, viewport.height);
             if (htex) {
                 fg_hud_last = hud;
@@ -1821,3 +1840,5 @@ static NTSTATUS resident(void *p)
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
+// 34: releases `count` handles from `handles` (array of u64) in chunked autorelease pools.
+struct release_batch_args { u64 handles; u64 count; };

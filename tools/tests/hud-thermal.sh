@@ -35,7 +35,8 @@ with open(sys.argv[2], "w", encoding="utf-8") as out:
     out.write("#include <math.h>\n")
     out.write("#include <stdio.h>\n")
     out.write("#include <stdlib.h>\n")
-    out.write("#include <string.h>\n\n")
+    out.write("#include <string.h>\n")
+    out.write("#include <strings.h>\n\n")
     out.write(present_src + "\n\n")
     out.write(thermal_and_raster + "\n")
 PYEOF
@@ -106,6 +107,22 @@ int main(void)
         int level = hud_read_thermal_level();
         check(level >= 0 && level <= 4, "live hud_read_thermal_level() in [0, 4]");
 
+        // 2a. Verify Row 1 FPS, presented ms, and muted base-FPS formatting
+        {
+            char f[16], m[16], r[16];
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), -1.0, -1.0);
+            check(strcmp(f, "--.-") == 0 && strcmp(m, "--.-") == 0 && r[0] == '\0', "startup placeholder metrics");
+
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), 38.8, -1.0);
+            check(strcmp(f, "38.8") == 0 && strcmp(m, "25.8") == 0 && r[0] == '\0', "native FPS and ms");
+
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), 25.0, 50.0);
+            check(strcmp(f, "50.0") == 0 && strcmp(m, "20.0") == 0 && strcmp(r, "(25 real)") == 0, "FG 2x presented ms and base FPS");
+
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), 29.8, 119.2);
+            check(strcmp(f, "119.2") == 0 && strcmp(m, "8.4") == 0 && strcmp(r, "(30 real)") == 0, "FG 4x presented ms and rounded base FPS");
+        }
+
         // 2b. Verify plain-language shader caching row formatting and big-batch ETA gating
         {
             char l[40], r[32];
@@ -126,6 +143,39 @@ int main(void)
             check(strcmp(r, "Saved") == 0, "done tail right label");
         }
 
+        // 2c. Verify exact resolution badge formatting (upscale vs 1:1 native vs fallback)
+        {
+            char res[36];
+            hud_format_resolution(res, sizeof(res), 1600, 900, 2560, 1440);
+            check(strcmp(res, "1600\xc3\x97" "900 \xe2\x86\x92 2560\xc3\x97" "1440") == 0, "1440p upscale res badge");
+
+            hud_format_resolution(res, sizeof(res), 1120, 624, 1920, 1080);
+            check(strcmp(res, "1120\xc3\x97" "624 \xe2\x86\x92 1920\xc3\x97" "1080") == 0, "1080p upscale res badge");
+
+            hud_format_resolution(res, sizeof(res), 2560, 1440, 2560, 1440);
+            check(strcmp(res, "2560\xc3\x97" "1440") == 0, "1:1 native omits arrow");
+
+            hud_format_resolution(res, sizeof(res), 0, 0, 1920, 1080);
+            check(strcmp(res, "1920\xc3\x97" "1080") == 0, "missing input falls back to output");
+
+            hud_format_resolution(res, sizeof(res), 0, 0, 0, 0);
+            check(res[0] == '\0', "zero dims stay empty");
+        }
+
+        // 2d. Verify runtime badge hides Mast default and keeps CROSSARCH / FEX visible
+        {
+            check(strcmp(hud_runtime_badge_for_env(1, NULL, NULL, NULL), "") == 0, "mast_host hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, "1", NULL, NULL), "") == 0, "HAYT_MAST=1 hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "mast", NULL), "") == 0, "translator=mast hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-mast", NULL), "") == 0, "translator=arm64-mast hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "crossarch", NULL), "CROSSARCH") == 0, "translator=crossarch shows badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-crossarch", NULL), "CROSSARCH") == 0, "translator=arm64-crossarch shows badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "fex", NULL), "FEX") == 0, "translator=fex shows badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-fex", NULL), "FEX") == 0, "translator=arm64-fex shows badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, NULL, "/tmp/wineprefix-arm64-play-crossarch"), "CROSSARCH") == 0, "prefix crossarch shows badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, NULL, "/tmp/wineprefix-arm64-play"), "FEX") == 0, "prefix arm64-play shows FEX badge");
+        }
+
         // 3. Rasterize HUD states at 2x Retina scale
         const char *out_dir = getenv("HAYT_HUD_TEST_OUT");
         if (out_dir && *out_dir) {
@@ -144,12 +194,16 @@ int main(void)
         s1.scale_half = 4;
         strcpy(s1.upscale_str, "MFX TEMP");
         s1.upscale_style = HUD_UPSCALE_STYLE_MFX;
+        hud_format_resolution(s1.res_str, sizeof(s1.res_str), 1600, 900, 2560, 1440);
         strcpy(s1.runtime_str, "CROSSARCH");
         test_state("hud-normal", &s1);
 
         struct hud_state s2 = s1;
-        strcpy(s2.fps_str, "73.7");
-        strcpy(s2.ms_str, "27.1");
+        hud_format_primary_metrics(
+            s2.fps_str, sizeof(s2.fps_str),
+            s2.ms_str, sizeof(s2.ms_str),
+            s2.real_fps_str, sizeof(s2.real_fps_str),
+            36.9, 73.7);
         strcpy(s2.cpu_str, "58%");
         strcpy(s2.ram_str, "16.8 GB");
         s2.fg_active = 1;
@@ -158,8 +212,12 @@ int main(void)
         s2.thermal_level = 2;
         strcpy(s2.upscale_str, "FSR4 LITE");
         s2.upscale_style = HUD_UPSCALE_STYLE_FSR4;
-        strcpy(s2.runtime_str, "MAST");
-        test_state("hud-mfx-fg-fsr4", &s2);
+        s2.runtime_str[0] = '\0';
+        uint32_t w_with_res = test_state("hud-mfx-fg-fsr4", &s2);
+        struct hud_state s2_no_res = s2;
+        s2_no_res.res_str[0] = '\0';
+        uint32_t w_no_res = test_state("hud-mfx-fg-fsr4-no-res", &s2_no_res);
+        check(w_with_res > w_no_res, "resolution badge widens pill beyond no-res width");
 
         struct hud_state s3 = s2;
         s3.fg_kind = HUD_FG_REDSTONE;
@@ -180,7 +238,8 @@ int main(void)
         s4.upscale_idle = 1;
         strcpy(s4.upscale_str, "MFX TEMP");
         s4.upscale_style = HUD_UPSCALE_STYLE_MFX;
-        strcpy(s4.runtime_str, "MAST");
+        hud_format_resolution(s4.res_str, sizeof(s4.res_str), 1600, 900, 2560, 1440);
+        s4.runtime_str[0] = '\0';
         test_state("hud-redstone-init", &s4);
 
         struct hud_state s5 = s2;
@@ -188,6 +247,7 @@ int main(void)
         s5.bar_permille = 680;
         strcpy(s5.upscale_str, "BILINEAR");
         s5.upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
+        hud_format_resolution(s5.res_str, sizeof(s5.res_str), 1120, 624, 1920, 1080);
         strcpy(s5.runtime_str, "FEX");
         hud_format_compiling_row(s5.pipe_left_str, sizeof(s5.pipe_left_str),
                                  s5.pipe_right_str, sizeof(s5.pipe_right_str), 42, 5.0);
@@ -212,6 +272,13 @@ int main(void)
         struct hud_state s8 = s2;
         strcpy(s8.snap_badge_str, "SNAP SAVED (6f)");
         test_state("hud-snap-toast", &s8);
+
+        struct hud_state s9 = s1;
+        strcpy(s9.upscale_str, "GAME");
+        s9.upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
+        hud_format_resolution(s9.res_str, sizeof(s9.res_str), 2560, 1440, 2560, 1440);
+        s9.runtime_str[0] = '\0';
+        test_state("hud-native-1to1", &s9);
 
         // 4. Compile live Metal shader library from PRESENT_SOURCE
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

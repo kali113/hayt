@@ -5,7 +5,7 @@ members = ["crates/*", "apps/hayt", "apps/hayt-cli", "xtask"]
 exclude = ["tests/fixtures", "third-party/fast-bcpack"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -60,6 +60,7 @@ opus-pure = "0.2.4"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hayt_pgo_gen)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

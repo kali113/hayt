@@ -206,6 +206,49 @@ int main(int argc, char **argv)
     sag("the sky alone", h, c, um(c, {0, 0, 1.1}, 1, 0.5), 0.6);
     Szene l = s; Cam o = c; o.pos.y = 120; o.pitch = -35 * G;
     sag("from above", l, o, um(o, {0, 0.3, 1.5}, 0.8, 0.2), 0.6);
+
+    // Deterministic checks for 6-DOF forward extrapolation (`rs_extrap_pose`, T + 0.5).
+    auto check_extrap = [&](const char *was, const Szene &sz, Cam now, V step, double yaw, double pitch, double roll, double tol) {
+        Cam prev = um(now, step, yaw, pitch, roll);
+        Cam future = um(now, step * -0.5, yaw * -0.5, pitch * -0.5, roll * -0.5);
+        const Axes ap = axes(prev), an = axes(now);
+        // Build exact ground-truth now -> before pose c
+        RsPose exact;
+        auto arow = [&](const Axes &a, int r) { return r == 0 ? a.r : r == 1 ? a.u : a.f; };
+        for (int i = 0; i < 3; i++) {
+            const V ai = arow(ap, i);
+            for (int j = 0; j < 3; j++) exact.r[3 * i + j] = float(dot(ai, arow(an, j)));
+            exact.t[i] = float(dot(now.pos - prev.pos, ai));
+        }
+        const RsPose ext = rs_extrap_pose(exact, 0.5f);
+        const float ty = tan(now.fov / 2), tx = ty * 16 / 9;
+        float M[16];
+        rs_matrix(ext, 1.0f / float(NAH), tx, ty, tx, ty, M);
+        vector<double> errs;
+        for (int r = 0; r < 24; r++) for (int cc = 0; cc < 40; cc++) {
+            const double x = (cc + 0.5) / 20 - 1, y = 1 - (r + 0.5) / 12;
+            V p, geht; double xf, yf, df;
+            if (strahl(sz, now, x, y, p, geht) && dot(geht, geht) == 0 && project(future, p, xf, yf, df) && fabs(xf) < 1.1 && fabs(yf) < 1.1) {
+                double x0, y0, d0; project(now, p, x0, y0, d0);
+                const double w = M[3] * x + M[7] * y + M[11] * d0 + M[15];
+                const double xe = (M[0] * x + M[4] * y + M[8] * d0 + M[12]) / w;
+                const double ye = (M[1] * x + M[5] * y + M[9] * d0 + M[13]) / w;
+                errs.push_back(hypot((xe - xf) * 960, (ye - yf) * 540));
+            }
+        }
+        sort(errs.begin(), errs.end());
+        double med = errs.empty() ? 999 : errs[errs.size() / 2];
+        double p95 = errs.empty() ? 999 : errs[errs.size() * 95 / 100];
+        const bool ok = !errs.empty() && p95 < tol;
+        schlecht += !ok;
+        printf("%-44s extrap T+0.5 median %.4f p95 %.4f px  %s\n", was, med, p95, ok ? "ok" : "BAD");
+    };
+    check_extrap("extrap pure yaw 2 deg", s, c, {0, 0, 0}, 2.0, 0.0, 0.0, 0.01);
+    check_extrap("extrap pure turn 2 deg (Euler)", s, c, {0, 0, 0}, 2.0, 0.3, 0.0, 0.10);
+    check_extrap("extrap drive 120 km/h", s, c, {0, 0, 1.1}, 0.0, 0.0, 0.0, 0.01);
+    check_extrap("extrap drive and turn (Euler)", s, c, {0.05, 0, 0.8}, 1.5, 0.1, 0.2, 0.10);
+    check_extrap("extrap bend with parallax (Euler)", a, c, {0.05, 0, 1.0}, 1.8, 0.0, 0.3, 0.12);
+
     printf("%d bad\n", schlecht);
     return schlecht != 0;
 }

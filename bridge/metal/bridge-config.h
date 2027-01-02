@@ -1,5 +1,5 @@
 // Typed resolved Metal bridge configuration matching crates/hayt-metal-proto/src/config.rs.
-// Passed once before Call::Init via Call::Configure (entry 31, ABI 44).
+// Passed once before Call::Init via Call::Configure (entry 31, ABI 45).
 // Verified byte-for-byte by tools/tests/bridge-abi-parity.sh.
 #pragma once
 
@@ -8,11 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HAYT_BRIDGE_ABI_VERSION 44u
+#define HAYT_BRIDGE_ABI_VERSION 45u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
 // Frame generation kind, Redstone math, multiplier, and pacing packed into reserved[0]
-// (ABI 44 unchanged; reserved[2] and reserved[3] are taken).
+// (ABI 45 unchanged; reserved[2] and reserved[3] are taken).
 #define HAYT_FG_KIND_MASK 0xffULL
 #define HAYT_FG_KIND_NONE 0ULL
 #define HAYT_FG_KIND_METALFX 1ULL
@@ -25,6 +25,7 @@
 #define HAYT_REDSTONE_MATH_SIMD32 3ULL
 #define HAYT_FG_MULTIPLIER_SHIFT 16u
 #define HAYT_FG_MULTIPLIER_MASK 0xffULL
+#define HAYT_FG_MULTIPLIER_AUTO 5ULL
 #define HAYT_FG_PACING_SHIFT 24u
 #define HAYT_FG_PACING_MASK 0xffULL
 #define HAYT_FG_PACING_AUTO 0ULL
@@ -76,7 +77,7 @@ struct hayt_bridge_config {
     uint64_t residency_detach;
     uint64_t no_app_nap;
     uint64_t visual_shot_enabled;
-    // ABI 44 keeps its 38 fields. Occupied slots (no struct change):
+    // ABI 45 keeps its 38 fields. Occupied slots (no struct change):
     //   reserved[2] = HAYT_MTL4_RT_M3 (0 off, 1/2 Metal 3 queue for ray structures)
     //   reserved[3] = HAYT_MTL4_RT_M3_LEAN (0/1 barrier elision between passes)
     uint64_t reserved[4];

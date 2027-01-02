@@ -15,8 +15,6 @@ mod wide;
 use std::path::PathBuf;
 
 pub use options::{DisableUpscaling, Options};
-#[cfg(windows)]
-pub use patches::grow_series_x_pages;
 
 /// Result of applying ultrawide / arbitrary-resolution patches to the title image.
 #[derive(Debug, Clone, PartialEq, Eq)]

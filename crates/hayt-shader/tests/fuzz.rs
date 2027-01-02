@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Capped, Rng, run};
-use hayt_shader::emit::{HostShader, Reach, StaticSampler, UserData, cache, trace};
+use hayt_shader::emit::{HostShader, StaticSampler, UserData, cache, trace};
 use hayt_shader::{Container, DxilProgram, HwStage, RootType, gfx10, native};
 
 #[global_allocator]
@@ -331,7 +331,6 @@ fn host_shader(rng: &mut Rng) -> HostShader {
         view_addresses: rng.one_in(2),
         heap: rng.one_in(2),
         heap_writes: rng.one_in(2),
-        reach: Reach { stores: rng.one_in(2), textures: rng.one_in(2) },
         view_marks: rng.one_in(2),
         host_reads: std::sync::Arc::new(
             (0..rng.below(3))

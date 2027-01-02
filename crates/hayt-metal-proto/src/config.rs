@@ -1,5 +1,5 @@
 //! Versioned, `#[repr(C)]` resolved Metal bridge configuration passed once at
-//! bridge init via `Call::Configure` (ABI 44).
+//! bridge init via `Call::Configure` (ABI 45).
 //!
 //! Every field is a 64-bit unsigned integer so Win64/ARM64EC and macOS ARM64
 //! SysV ABIs produce identical struct size and field offsets. Verified by
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
 /// Current Metal bridge ABI version (matches `ABI` in `bridge-preamble.h`).
-pub const BRIDGE_ABI_VERSION: u64 = 44;
+pub const BRIDGE_ABI_VERSION: u64 = 45;
 
 /// Current `BridgeConfig` struct schema version.
 pub const BRIDGE_CONFIG_VERSION: u64 = 1;
@@ -24,7 +24,7 @@ pub const FG_SPACING_OFF: u64 = 0;
 pub const FG_SPACING_ON: u64 = 1;
 pub const FG_SPACING_AUTO: u64 = 2;
 
-/// Frame generation backend encoded in `reserved[0]` low byte (ABI 44 unchanged;
+/// Frame generation backend encoded in `reserved[0]` low byte (ABI 45 unchanged;
 /// `reserved[2]` and `reserved[3]` are taken).
 pub const FG_KIND_MASK: u64 = 0xff;
 pub const FG_KIND_NONE: u64 = 0;
@@ -206,14 +206,14 @@ impl BridgeConfig {
             Some(_) => FG_SPACING_ON,
             None => FG_SPACING_AUTO,
         };
-        let fg_multiplier = match get("HAYT_FG_MULTIPLIER")
-            .map(str::trim)
-            .map(|s| s.strip_suffix(['x', 'X']).unwrap_or(s))
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            Some(3) => 3,
-            Some(4) => 4,
-            _ => 2,
+        let fg_multiplier = match get("HAYT_FG_MULTIPLIER").map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("auto") => 5,
+            Some(s) => match s.strip_suffix(['x', 'X']).unwrap_or(s).parse::<u64>().ok() {
+                Some(3) => 3,
+                Some(4) => 4,
+                _ => 2,
+            },
+            None => 2,
         };
         let fg_pacing = match get("HAYT_FG_PACING").map(str::trim) {
             Some(v)
@@ -290,7 +290,7 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            // ABI 44 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
+            // ABI 45 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
             // `reserved[3]` carries HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
             reserved: [
                 fg_packed,
@@ -308,11 +308,12 @@ impl BridgeConfig {
             | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
     }
 
-    /// Returns the packed frame generation multiplier (`2`, `3`, or `4`).
+    /// Returns the packed frame generation multiplier (`2`, `3`, `4`, or `5` for `auto`).
     pub fn fg_multiplier(&self) -> u64 {
         match (self.reserved[0] >> FG_MULTIPLIER_SHIFT) & FG_MULTIPLIER_MASK {
             3 => 3,
             4 => 4,
+            5 => 5,
             _ => 2,
         }
     }
@@ -429,12 +430,28 @@ mod tests {
     }
 
     #[test]
+    fn bridge_config_flags_match_case_insensitive_false_values() {
+        // `ResolvedConfig::get_bool` treats "false"/"off" in any ASCII case
+        // as off; the bridge's flags must agree.
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_HDR".to_owned(), "False".to_owned());
+        env.insert("HAYT_METALFX_FG".to_owned(), "Off".to_owned());
+        env.insert("HAYT_METAL4_CMD".to_owned(), "FALSE".to_owned());
+        env.insert("HAYT_MTL4_FX".to_owned(), "oFf".to_owned());
+        let cfg = BridgeConfig::from_env_map(&env);
+        assert_eq!(cfg.hdr_enabled, 0);
+        assert_eq!(cfg.fg_enabled, 0);
+        assert_eq!(cfg.metal4_cmd, 0);
+        assert_eq!(cfg.mtl4_fx, 0);
+    }
+
+    #[test]
     fn bridge_config_rt_m3_reserved_slots() {
-        // Defaults keep the slots after the frame generation kind empty.
+        // Defaults keep the ray slots empty (reserved[0] is the frame generation kind).
         let cfg = BridgeConfig::default();
-        assert_eq!(cfg.reserved[1..], [0; 3]);
+        assert_eq!(cfg.reserved, [0; 4]);
         let empty = BridgeConfig::from_env_map(&BTreeMap::new());
-        assert_eq!(empty.reserved[1..], [0; 3]);
+        assert_eq!(empty.reserved[1..], [0, 0, 0]);
 
         // HAYT_MTL4_RT_M3 maps into reserved[2], clamped to 0..=2.
         for (raw, want) in [("0", 0), ("1", 1), ("2", 2), ("7", 2)] {
@@ -453,22 +470,6 @@ mod tests {
             env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), raw.to_owned());
             assert_eq!(BridgeConfig::from_env_map(&env).reserved[3], 0, "lean for {raw:?}");
         }
-    }
-
-    #[test]
-    fn bridge_config_flags_match_case_insensitive_false_values() {
-        // `ResolvedConfig::get_bool` treats "false"/"off" in any ASCII case
-        // as off; the bridge's flags must agree.
-        let mut env = BTreeMap::new();
-        env.insert("HAYT_HDR".to_owned(), "False".to_owned());
-        env.insert("HAYT_METALFX_FG".to_owned(), "Off".to_owned());
-        env.insert("HAYT_METAL4_CMD".to_owned(), "FALSE".to_owned());
-        env.insert("HAYT_MTL4_FX".to_owned(), "oFf".to_owned());
-        let cfg = BridgeConfig::from_env_map(&env);
-        assert_eq!(cfg.hdr_enabled, 0);
-        assert_eq!(cfg.fg_enabled, 0);
-        assert_eq!(cfg.metal4_cmd, 0);
-        assert_eq!(cfg.mtl4_fx, 0);
     }
 
     #[test]
@@ -502,7 +503,7 @@ mod tests {
     fn bridge_config_fg_multiplier_and_pacing_survive_set_redstone_math() {
         let mut env = BTreeMap::new();
         env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
-        for (raw, expected) in [("2", 2), ("2x", 2), ("3", 3), ("3X", 3), ("4", 4), ("4x", 4), ("9", 2), ("bad", 2)] {
+        for (raw, expected) in [("2", 2), ("2x", 2), ("3", 3), ("3X", 3), ("4", 4), ("4x", 4), ("auto", 5), ("AUTO", 5), ("9", 2), ("bad", 2)] {
             env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
             let mut cfg = BridgeConfig::from_env_map(&env);
             cfg.set_redstone_math(REDSTONE_MATH_SIMD);

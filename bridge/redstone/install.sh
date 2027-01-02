@@ -32,7 +32,7 @@ else
     exit 1
 fi
 
-"$python_bin" -E -s -B - "$here" "$root" <<'PY'
+"$python_bin" -u -E -s -B - "$here" "$root" <<'PY'
 import json
 import os
 import shutil

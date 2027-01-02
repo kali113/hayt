@@ -18,8 +18,10 @@ extern "C" {
 void redstone_configure(uint64_t mode);
 // Whether reserved[0] asks for AMD Redstone.
 int redstone_asked(void);
-// Configured frame generation multiplier for Redstone (2, 3, or 4).
+// Configured frame generation multiplier for Redstone (2, 3, or 4; 4 when adaptive auto mode is active).
 int redstone_multiplier(void);
+// 1: target-Hz adaptive fractional Redstone FG (HAYT_FG_MULTIPLIER=auto).
+int redstone_adaptive(void);
 // Whether even pacing is enabled for Redstone (1 = on, 0 = off).
 int redstone_pacing_enabled(void);
 // Neural Engine mode: 0 = off, 1 = on, 2 = force (ignore pacing gate), 3 = worker (out-of-process arm64).
@@ -67,6 +69,9 @@ int redstone_times_ex(id<MTLCommandBuffer> commands, float t, id<MTLTexture> bef
                       id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, int from_neural, char *why, size_t room);
 int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
                    id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room);
+// 6-DOF positional late-warp extrapolation (now -> T + t_extra, 0-frame holdback):
+// returns 1 on success, 0 if skipped/fresh, -1 on failure (`why`).
+int redstone_extrapolate(id<MTLCommandBuffer> commands, const struct redstone_picture *picture, float t_extra, char *why, size_t room);
 // Async Neural Engine split API (act 0 -> net 0 -> act 1 -> net 1 -> act 2).
 struct redstone_ahead;
 int redstone_ahead(id<MTLCommandBuffer> commands, const struct redstone_picture *picture, struct redstone_ahead **ahead, char *why, size_t room);

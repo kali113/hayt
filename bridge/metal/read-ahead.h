@@ -1,6 +1,6 @@
 // Part of Hayt's ARM64 Metal bridge (read-ahead.h); included by bridge-resources.h.
 #pragma once
-// 35: macOS does not read ahead in an open file any more. For a file read slowly in order it fetches up to some 200 MB at
+// 36: macOS does not read ahead in an open file any more. For a file read slowly in order it fetches up to some 200 MB at
 // once; on a slow drive every other read waits seconds behind that. `F_RDAHEAD` marks the open file, which Wine's server,
 // this process and every duplicate of the descriptor share, so it is set once and holds for all later reads.
 //   `handle`: the Win32 handle; `name`: the file's own name (UTF-8), for a host without Wine's handles, where the open

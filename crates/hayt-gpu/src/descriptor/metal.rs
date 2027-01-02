@@ -344,7 +344,7 @@ fn with_buffer_cache<R>(
         if shard.stamp() != now {
             catch_up(shard);
         }
-        let (cached, _) = shard.get(&key)?;
+        let cached = shard.get(key)?;
         Some(f(cached))
     })
 }
@@ -2259,7 +2259,7 @@ impl MetalHeap {
                                         && !super::inline::is_placed_buffer(i, generation));
                                 if may_be_buffer
                                     && let Some(s) = shard
-                                    && let Some((cached, from_prev)) = s.get(&expected)
+                                    && let Some(cached) = s.get(expected)
                                     && self.write_cached_buffer_in_stripe(
                                         &mut stripe,
                                         idx,
@@ -2275,9 +2275,6 @@ impl MetalHeap {
                                         timed,
                                     )
                                 {
-                                    if from_prev {
-                                        buf_inserts.push((expected, gone_stamp, cached.clone()));
-                                    }
                                     local_buf_hits += 1;
                                     continue;
                                 }
@@ -7264,6 +7261,56 @@ mod tests {
         crate::metal::memory::unwrap(at as usize, 1 << 16);
         // SAFETY: our allocation, no longer wrapped.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// mac: a kept buffer entry is found by its record until its own wrap goes, and one made before a wrap went
+    /// is not kept.
+    #[test]
+    fn a_kept_buffer_entry_goes_with_its_own_wrap_and_a_late_one_is_not_kept() {
+        let entry = |wrap_id: u64, gpu: u64| CachedBufferView {
+            entry: Entry { gpu, view: 3, metadata: 256 },
+            null_view: 3,
+            wrap_id,
+            handle: 9,
+            named: (0x1000, 256),
+            typed_view: None,
+            words: [1, 2, 3, 4],
+            stride_val: 16,
+        };
+        let key = 0x7_dead_beef_u64 << 8;
+        // Other tests may unwrap memory meanwhile: try again then.
+        let mut found = None;
+        for _ in 0..16 {
+            let now = crate::metal::memory::gone_stamp();
+            insert_buffer_cache(&mut vec![(key, now, entry(42, 0xabc0))]);
+            found = with_buffer_cache(key, now, |c| {
+                (c.entry.gpu, c.words, c.stride_val, c.wrap_id, c.handle, c.named)
+            });
+            if crate::metal::memory::gone_stamp() == now {
+                break;
+            }
+        }
+        assert_eq!(found, Some((0xabc0, [1, 2, 3, 4], 16, 42, 9, (0x1000, 256))));
+        let other = key + 1;
+        let now = crate::metal::memory::gone_stamp();
+        insert_buffer_cache(&mut vec![(other, now.wrapping_sub(1), entry(42, 0xdef0))]);
+        assert!(with_buffer_cache(other, now, |_| ()).is_none(), "an entry made before a wrap went is not kept");
+
+        // Against a log of this test's own: one wrap goes, and only its entries with it.
+        let log = crate::kept_by_wrap::GoneWraps::new();
+        let mut shard = BufferShard::new(log.stamp());
+        shard.insert(1, entry(7, 0x100));
+        shard.insert(2, entry(8, 0x200));
+        log.went(&[7]);
+        assert!(shard.catch_up(&log));
+        assert!(shard.get(1).is_none(), "its wrap went");
+        assert!(matches!(shard.get(2), Some(v) if v.entry.gpu == 0x200));
+        // The same record made again, from another wrap.
+        shard.insert(1, entry(9, 0x300));
+        assert!(matches!(shard.get(1), Some(v) if v.entry.gpu == 0x300));
+        log.all_went();
+        assert!(!shard.catch_up(&log));
+        assert!(shard.get(1).is_none() && shard.get(2).is_none());
     }
 
     #[test]

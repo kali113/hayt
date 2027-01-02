@@ -94,6 +94,7 @@ typedef struct {
     int placed;                 // the last real one that was seen showed when it was to, but for whole pictures of the screen
     int bare;                   // so many of the title's in a row have no made one ahead of them: there is no room for one on the screen
     int any, row;               // a made picture can be of any time between the two real ones: so there are rows of one as well, where two pictures fill the screen. And for how many the last pair had a row (0: it had none)
+    int adaptive;               // target-Hz adaptive fractional pacing (HAYT_FG_MULTIPLIER=auto): fill display Hz even on VRR (fine == 0)
 } FGPlan;
 typedef struct {
     double called, held, ready; // the call, how long it waited for the window's pictures, and when the graphics chip was done
@@ -179,7 +180,7 @@ static double plan_steady(const FGPlan *s) { return s->brief < PLAN_BRIEF && pla
 // is so until there is room for little more than one. Only where the player wants fewer pictures than the screen shows their number has to be the same each time.
 #define PLAN_BEGINS 2.75        // pictures of the screen for one of the title's: where there is less there is no plan for one made picture either, and nobody learns how the screen is
 #define PLAN_LEAVES 2.6
-static int plan_fills(const FGPlan *s) { return s->fine > 0 && plan_free(s); }
+static int plan_fills(const FGPlan *s) { return (s->fine > 0 || s->adaptive) && plan_free(s); }
 // Whether the title leaves room on the screen for so many made pictures and its own, each standing for `stands` at the least (and for a picture of the screen's anyway).
 static int plan_fits(const FGPlan *s, int made, double stands)
 {
@@ -399,7 +400,7 @@ static int plan_pair(FGPlan *s, FGPair *p, double called, double held, int alone
     }
     s->bare = 0;
     if (!s->own && s->idle >= 8 && s->least > 0.012 && s->fine > s->least * 0.9 && took < 3.3 * s->least) { s->loose = called + 10; s->idle = 0; }
-    if (low < s->least + room || took < 2.75 * s->least || s->until || called < s->loose) { s->due = 0; return 0; }
+    if (low < s->least + room || took < (s->adaptive && s->own ? 2.0 : 2.75) * s->least || s->until || called < s->loose) { s->due = 0; return 0; }
     const double half = fmax(s->least, fmin(took * 0.5, low - room)), most = fmin(fmax(0, low - half - room), s->own ? PLAN_OWN : 1);
     const double soonest = (chip ? p->guess_chip : p->guess_call) + s->way;
     double due = s->due ? s->due + took : soonest;

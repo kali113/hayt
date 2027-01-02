@@ -713,6 +713,23 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    // And compute mesh-pull (`HAYT_METAL_MESH_PULL`, `_MORE=clip`, `_LEAN=reads,f16`, `_ONCE=1`); off, nothing.
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull");
+        h.update(&[u8::from(options.mesh_pull_clip)]);
+        if let Some(keep) = options.pull_keep {
+            h.update(&[1 + u8::from(keep.half), keep.count]);
+            h.update(&keep.masks[..usize::from(keep.count).min(keep.masks.len())]);
+        }
+        if options.mesh_pull_once {
+            h.update(b"once");
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the float shortcuts (`HAYT_FAST_MATH=1`); off, nothing.
     let key = if options.fast_math {
         let mut h = blake3::Hasher::new();
@@ -949,19 +966,6 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
-    let key = if options.mesh_pull {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        // (2: with clip distances.)
-        h.update(b"mesh pull 2");
-        if options.pull_unread != 0 {
-            h.update(b"unread");
-            h.update(&options.pull_unread.to_le_bytes());
-        }
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
     let key = if options.air_bounds_check {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -987,14 +991,6 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"hair order rog v1");
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
-    let key = if options.mesh_run {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"mesh run 1");
         *h.finalize().as_bytes()
     } else {
         key
@@ -1163,8 +1159,9 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         mesh_pull: false,
-        pull_unread: 0,
-        mesh_run: false,
+        mesh_pull_clip: false,
+        pull_keep: None,
+        mesh_pull_once: false,
         reflection_limit: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -2310,7 +2307,6 @@ mod tests {
             view_addresses: true,
             heap: true,
             heap_writes: true,
-            reach: Default::default(),
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),

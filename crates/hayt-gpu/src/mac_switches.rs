@@ -515,27 +515,23 @@ pub(crate) fn rect_vertex() -> bool {
     })
 }
 
-/// `HAYT_METAL_MESH_PULL`: the size in MiB of the scratch ring of mesh programs run as compute
-/// (`metal::mesh_pull`), which the run configuration sets by chip and memory; 0 turns the route
-/// off. The offline pre-build reads it too: it makes those pipelines ahead of play.
-pub(crate) fn mesh_pull_mib() -> u64 {
-    static MIB: OnceLock<u64> = OnceLock::new();
-    *MIB.get_or_init(|| {
-        let asked = std::env::var("HAYT_METAL_MESH_PULL").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-        // (The indices are 32-bit words and the records' places 32-bit bytes.)
-        asked.min(2048)
-    })
-}
-
 /// Known title shaders that rely on D3D12/console zero-on-out-of-bounds buffer reads:
 /// - Two irradiance-cache compute shaders reading a sentinel out-of-range probe index
 ///   (avoids uninitialized memory polluting indirect bounce light in night/shaded scenes).
 /// - Two separable blur pixel shaders reading variable tap counts past the view end.
-const AIR_BOUNDS_DEFAULT_HASHES: [&str; 4] = [
+/// - Six additional precaution compute shaders adapted from earlier GPL-3.0-or-later
+///   compatibility-layer projects (see `NOTICE`).
+const AIR_BOUNDS_DEFAULT_HASHES: [&str; 10] = [
+    "09b5889f51b2bf19",
     "24da8a76ee9d2bda",
+    "39f0e9aeb156a61c",
+    "3c689ab2500fde4d",
+    "4a1a6cda9de2974b",
     "655606bde02cfb00",
-    "fd67a8f1ed9dbd52",
     "99c77b686a2d332c",
+    "ab619d0b7b7684d2",
+    "b538852f58c99307",
+    "fd67a8f1ed9dbd52",
 ];
 
 /// Thirteen programs that draw particle effects (two vertex, eleven pixel) and read past the end
@@ -614,7 +610,7 @@ pub(crate) fn air_bounds_for(hash: &str) -> bool {
 }
 
 /// Whether Direct-AIR uses native hardware 64-bit typed texture `umax`/`umin`
-/// atomics instead of `locked_atomic64` spinloops (Apple 8+; Apple 8 has only these two on macOS).
+/// atomics instead of `locked_atomic64` spinloops (Apple 9+ only).
 /// Controlled by `HAYT_NATIVE_ATOMICS=1`; default on (`true`).
 pub(crate) fn native_atomics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -631,7 +627,7 @@ pub(crate) fn native_atomics() -> bool {
 
 /// Whether Direct-AIR uses TBDR raster order group 0 with per-texture fences
 /// for pixel-local 64-bit typed texture `umax`/`umin` atomics when
-/// `HAYT_NATIVE_ATOMICS=0` (Apple GPU family 7).
+/// `HAYT_NATIVE_ATOMICS=0` (Apple GPU families 7 and 8).
 pub(crate) fn hair_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -3414,11 +3410,21 @@ mod metal_rt_tests {
     #[test]
     fn air_bounds_for_parses_default_off_and_explicit_lists() {
         let def = super::parse_air_bounds_for(None);
-        assert_eq!(def.len(), 4);
-        assert!(def.contains("24da8a76ee9d2bda"));
-        assert!(def.contains("655606bde02cfb00"));
-        assert!(def.contains("fd67a8f1ed9dbd52"));
-        assert!(def.contains("99c77b686a2d332c"));
+        assert_eq!(def.len(), 10);
+        for hash in [
+            "09b5889f51b2bf19",
+            "24da8a76ee9d2bda",
+            "39f0e9aeb156a61c",
+            "3c689ab2500fde4d",
+            "4a1a6cda9de2974b",
+            "655606bde02cfb00",
+            "99c77b686a2d332c",
+            "ab619d0b7b7684d2",
+            "b538852f58c99307",
+            "fd67a8f1ed9dbd52",
+        ] {
+            assert!(def.contains(hash), "missing default bounds hash {hash}");
+        }
         assert_eq!(super::parse_air_bounds_for(Some(" 1 ")), def);
         assert!(super::parse_air_bounds_for(Some("0")).is_empty());
         assert!(super::parse_air_bounds_for(Some("off")).is_empty());
@@ -3443,7 +3449,7 @@ mod metal_rt_tests {
             .into_iter()
             .chain(AIR_BOUNDS_DEFAULT_HASHES.map(air_bounds_mark))
             .collect();
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), 23);
         for on in [None, Some(""), Some(" 1 ")] {
             assert!(super::air_bounds_built_in(on));
         }

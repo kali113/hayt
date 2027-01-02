@@ -926,13 +926,6 @@ pub fn run(
         matches!(console, Console::SeriesX),
         output_size,
     );
-    if grow_pro_heap {
-        let pages = hayt_game::gi_ultra::PRO_X_PAGES;
-        match hayt_ultrawide::grow_series_x_pages(image.base(), image.info().size_of_image as usize, pages) {
-            Ok(()) => println!("pro look       Series X page pool 710 -> {} MiB", pages >> 4),
-            Err(why) => println!("pro look       Series X page pool left as it is: {why}"),
-        }
-    }
     hayt_game::gi_ultra::install(
         image.base(),
         image.info().size_of_image as usize,

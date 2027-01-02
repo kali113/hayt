@@ -230,7 +230,6 @@ fn shader(l: lower::Lowered) -> super::HostShader {
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
-        reach: Default::default(),
         view_marks: l.view_marks,
         host_reads: Default::default(),
     }

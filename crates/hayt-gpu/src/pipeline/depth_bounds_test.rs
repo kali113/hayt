@@ -71,7 +71,6 @@ fn host_shader(stage: &'static str, hw_stage: hayt_shader::HwStage, bytes: &[u8]
             view_addresses: false,
             heap: false,
             heap_writes: false,
-            reach: Default::default(),
             view_marks: false,
             host_reads: Default::default(),
         },

@@ -50,6 +50,14 @@ ditto -x -k "$zip" unpacked
         apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
         apps/launcher/CommunityModel.swift tools/tests/CommunityTests.swift -o "$work/test-community"
     "$work/test-community"
+    swiftc -module-cache-path "$work/test-module-cache" apps/launcher/Bindings.swift \
+        apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+        apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$work/test-benchmark-report"
+    "$work/test-benchmark-report"
+    swiftc -module-cache-path "$work/test-module-cache" apps/launcher/Bindings.swift \
+        apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+        apps/launcher/TroubleshootModel.swift tools/tests/TroubleshootTests.swift -o "$work/test-troubleshoot"
+    "$work/test-troubleshoot"
 )
 shasum -a 256 "$zip" > "$zip.sha256"
 mv "$zip" "$zip.sha256" "$out/"

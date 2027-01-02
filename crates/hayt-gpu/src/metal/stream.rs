@@ -107,8 +107,10 @@ pub(crate) enum Kind {
     RtLane = 52,
     /// `HAYT_MTL4_RT_LANE`: waits for any structure work running beside the stream.
     RtJoin = 53,
+    /// `HAYT_METAL_MESH_PULL`: compute mesh-pull arguments preceding a pulled mesh draw ([`Stream::pull_args`]).
+    PullArgs = 54,
     /// The depth bounds test's range, 0..1 for none ([`Stream::depth_bounds`]).
-    DepthBounds = 54,
+    DepthBounds = 55,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -317,8 +319,6 @@ pub(crate) struct Stream {
     run_known: bool,
     /// Its allocations have the size of what is in them ([`Stream::finished`]).
     trimmed: bool,
-    /// Barriers recorded, for [`Stream::barriers`].
-    barriers: usize,
     /// Whether this structure call may mark its builds to run beside the list (`HAYT_MTL4_RT_LANE`).
     pub(crate) lanes: bool,
     /// Operand word index of the open narrow `RtLane` mark, if any.
@@ -329,10 +329,10 @@ pub(crate) struct Stream {
     wide_end: Option<(usize, usize)>,
     /// The next dispatch or indirect dispatch reads a structure (`Stream::next_traces`).
     traces: bool,
+    /// Word index of the header of the currently open `Kind::Pass`, if any.
+    pass_head: Option<usize>,
     /// The next dispatch may run ahead of waiting lane parts (`Stream::next_ahead`).
     ahead: bool,
-    /// `HAYT_METAL_MESH_PULL`: its passes with pulled mesh draws so far (`crate::pull_ring`).
-    pub(crate) pulls: crate::pull_ring::Order,
 }
 
 /// mac: the allocations of streams that went, for the next ones. A list's stream grows to hundreds of kilobytes, and
@@ -447,7 +447,6 @@ impl Stream {
             self.begin();
         }
         self.last_barrier = matches!(kind, Kind::Barrier) && operands.is_empty();
-        self.barriers += usize::from(matches!(kind, Kind::Barrier));
         // A held barrier with something recorded after it stays where it is.
         if let Some(at) = self.held.take()
             && self.words[at + 1] & 1 != 0
@@ -455,9 +454,17 @@ impl Stream {
         {
             self.run_clear();
         }
+        let head = self.words.len();
         match kind {
             Kind::Dispatch | Kind::Discard => {}
-            Kind::Pass | Kind::EndPass => self.run_clear(),
+            Kind::Pass => {
+                self.run_clear();
+                self.pass_head = Some(head);
+            }
+            Kind::EndPass => {
+                self.run_clear();
+                self.pass_head = None;
+            }
             Kind::Barrier => {
                 // One between dispatches (unscoped, or scoped from dispatches to dispatches).
                 if operands.first().is_none_or(|f| f & 1 != 0 && f & 16 != 0) {
@@ -625,6 +632,14 @@ impl Stream {
         self.traces = true;
     }
 
+    /// Marks the currently open `Kind::Pass` as tracing rays (`HAYT_MTL4_RT_LANE`),
+    /// so the Metal 4 command path waits on `rl_fence` before opening the render encoder.
+    pub(crate) fn mark_pass_traces(&mut self) {
+        if let Some(at) = self.pass_head {
+            self.words[at] |= Self::TRACES;
+        }
+    }
+
     /// Header flag of a dispatch that may run ahead of waiting lane parts.
     const AHEAD: u64 = 1 << 34;
 
@@ -761,14 +776,6 @@ impl Stream {
         const FLAGS: u64 = 0x0f | (0x0f << 4) | (1 << 8) | (1 << 9);
         barrier_census(std::panic::Location::caller(), Some(FLAGS));
         self.push(Kind::Barrier, &[FLAGS]);
-    }
-
-    /// A barrier as [`Stream::barrier`] makes it, with the marks of `bridge/metal/pull-overlap.h` in its `flags`
-    /// (`crate::pull_ring::Mark::flags`). The Metal 3 path takes it for a plain one.
-    #[track_caller]
-    pub(crate) fn barrier_pull(&mut self, flags: u64) {
-        barrier_census(std::panic::Location::caller(), Some(flags));
-        self.push(Kind::Barrier, &[flags]);
     }
 
     /// A scoped barrier ([`Stream::barrier_scoped`]) that is held while it is the last command: one the
@@ -1195,81 +1202,6 @@ impl Stream {
         );
     }
 
-    /// Where the next command starts.
-    pub(crate) fn word_len(&self) -> usize {
-        self.words.len()
-    }
-
-    /// Barriers recorded so far.
-    pub(crate) fn barriers(&self) -> usize {
-        self.barriers
-    }
-
-    /// Puts whole commands in the place of others: for each range of words (whole commands, in
-    /// rising order, none over another, all at or past `from`, where a command starts), the
-    /// commands of a stream; an empty range puts them ahead of the command there. What the
-    /// commands taken out named goes with them. Not while a barrier is held, and the last command
-    /// is not amended after it ([`Stream::fix_place`] and the like).
-    pub(crate) fn edit(&mut self, from: usize, edits: &[(std::ops::Range<usize>, Stream)]) {
-        debug_assert!(self.held.is_none());
-        let place = crate::mesh_run::Edits::new(edits.iter().map(|(r, s)| (r.clone(), s.words.len())).collect());
-        // What was recorded from `from` on is at the end of each list, in order.
-        let patches = self.patches.split_off(self.patches.partition_point(|p| p.0 < from));
-        let unit = patches.first().map_or(self.bytes.len(), |p| p.1);
-        let mut first = self.fixups.len();
-        while first > 0
-            && match self.fixups[first - 1].fix {
-                Fix::Place { handle: word, .. } | Fix::Gpu { word } => word >= from,
-                Fix::Bytes { unit: u, .. } | Fix::PairIndex { unit: u, .. } | Fix::WrapOffset { unit: u, .. } => u >= unit,
-            }
-        {
-            first -= 1;
-        }
-        let fixups = self.fixups.split_off(first);
-        let words = self.words.split_off(from);
-        let mut at = from;
-        let mut gone = std::collections::HashSet::new();
-        for (word, unit) in patches {
-            match place.word(word) {
-                Some(word) => self.patches.push((word, unit)),
-                None => {
-                    gone.insert(unit);
-                }
-            }
-        }
-        for f in fixups {
-            let fix = match f.fix {
-                Fix::Place { handle, offset } => place.word(handle).zip(place.word(offset)).map(|(handle, offset)| Fix::Place { handle, offset }),
-                Fix::Gpu { word } => place.word(word).map(|word| Fix::Gpu { word }),
-                Fix::Bytes { unit, .. } | Fix::PairIndex { unit, .. } | Fix::WrapOffset { unit, .. } => (!gone.contains(&unit)).then_some(f.fix),
-            };
-            self.fixups.extend(fix.map(|fix| Fixup { fix, ..f }));
-        }
-        self.wires.retain_mut(|w| place.word(w.0).map(|to| w.0 = to).is_some());
-        self.last_op = place.word(self.last_op).unwrap_or(self.last_op);
-        for (k, (range, new)) in edits.iter().enumerate() {
-            self.words.extend_from_slice(&words[at - from..range.start - from]);
-            debug_assert_eq!(self.words.len(), place.placed(k));
-            let mut out = range.start;
-            while out < range.end {
-                self.commands -= 1;
-                out += (words[out - from] >> 16 & 0xffff).max(1) as usize;
-            }
-            debug_assert_eq!(out, range.end, "a range of whole commands");
-            let (w, u) = (self.words.len(), self.bytes.len());
-            self.words.extend_from_slice(&new.words);
-            self.bytes.extend_from_slice(&new.bytes);
-            self.patches.extend(new.patches.iter().map(|&(word, unit)| (word + w, unit + u)));
-            self.fixups.extend(new.fixups.iter().map(|f| Fixup { fix: f.fix.moved(w, u), ..*f }));
-            self.commands += new.commands;
-            at = range.end;
-        }
-        self.words.extend_from_slice(&words[at - from..]);
-        // The next change relies on the order.
-        let tail = self.patches.partition_point(|p| p.0 < from);
-        self.patches[tail..].sort_unstable_by_key(|p| p.0);
-    }
-
     /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
     pub(crate) fn append(&mut self, other: &Stream) {
         if other.commands == 0 {
@@ -1293,6 +1225,9 @@ impl Stream {
         self.last_barrier = other.last_barrier;
         self.held = None;
         self.run_known = false;
+        if let Some(at) = other.pass_head {
+            self.pass_head = Some(at + w);
+        }
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
@@ -1300,6 +1235,40 @@ impl Stream {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 2, at));
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
+    }
+
+    /// `HAYT_METAL_MESH_PULL`: lowered compute form's root arguments, heaps,
+    /// byte offsets where the bridge patches record/ring GPU addresses, compute
+    /// pipeline handle, vertex stride, and threadgroup size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pull_args(
+        &mut self,
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        record_at: u64,
+        ring_at: u64,
+        compute: Handle,
+        stride: u64,
+        threads: [u64; 3],
+    ) {
+        let at = self.keep(arguments);
+        self.patches.push((self.words.len() + 1, at));
+        self.push(
+            Kind::PullArgs,
+            &[
+                0,
+                arguments.len() as u64,
+                heaps.0,
+                heaps.1,
+                record_at,
+                ring_at,
+                compute,
+                stride,
+                threads[0],
+                threads[1],
+                threads[2],
+            ],
+        );
     }
 
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,
@@ -1653,8 +1622,6 @@ impl Stream {
 mod tests {
     use super::*;
 
-    /// Commands put ahead of a pass and in the place of two draws: every command left keeps its
-    /// arguments and title addresses, the new ones have theirs, those taken out leave none.
     /// Every list's indirect commands carry a number of their own above `widest`: the bridge budgets by it.
     #[test]
     fn indirect_commands_name_their_streams_budget() {
@@ -1668,110 +1635,6 @@ mod tests {
         assert_ne!(first >> 32, other >> 32, "another list");
         assert_ne!(first >> 32, 0);
         assert_eq!((first as u32, other as u32), (7, 7));
-    }
-
-    #[test]
-    fn an_edit_keeps_every_command_its_addresses_and_fixups() {
-        let mut stream = Stream::default();
-        let draw = |s: &mut Stream, tag: u8| {
-            s.args(RenderStage::Mesh, (3, 4), &[tag; 16]);
-            s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000 * u64::from(tag), len: 4 }]);
-            s.indirect(Indirect::Mesh { threads: [32, 1, 1] }, (5, 64), 12, 1, None, 0);
-            s.fix_place(1, 2, 0x1000 * u64::from(tag) + 0x100, 12);
-        };
-        draw(&mut stream, 1);
-        let from = stream.word_len();
-        stream.render_pipeline(2, 0);
-        let a = stream.word_len();
-        draw(&mut stream, 2);
-        draw(&mut stream, 3);
-        let b = stream.word_len();
-        draw(&mut stream, 4);
-        let (mut ahead, mut merged) = (Stream::default(), Stream::default());
-        ahead.barrier();
-        ahead.dispatch(7, [1, 1, 1], (3, 4), &[5; 16], [1, 1, 1]);
-        ahead.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x5000, len: 4 }]);
-        draw(&mut merged, 6);
-        stream.edit(from, &[(from..from, ahead), (a..b, merged)]);
-        assert_eq!(stream.commands(), 2 + 2 + 1 + 2 + 2);
-        let (words, bytes) = stream.resolved(|va, _, _| (va + 1, va + 2, 0, va + 3, None)).expect("something moved");
-        let base = bytes.as_ptr() as u64;
-        let mut seen = Vec::new();
-        let mut at = 0;
-        while at < words.len() {
-            let (kind, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
-            let arguments = |word: usize| bytes[((words[at + word] - base) / 16) as usize];
-            seen.push(match kind {
-                13 => (13, arguments(2) as u8 as u64, (arguments(2) >> 64) as u64),
-                1 => (1, arguments(4) as u8 as u64, (arguments(4) >> 64) as u64),
-                21 => (21, words[at + 2], words[at + 3]),
-                _ => (kind, 0, 0),
-            });
-            at += len;
-        }
-        let drawn = |tag: u64| [(13, tag, 0x1000 * tag + 3), (21, 0x1000 * tag + 0x101, 0x1000 * tag + 0x102)];
-        let want = [&drawn(1)[..], &[(2, 0, 0), (1, 5, 0x5003), (7, 0, 0)], &drawn(6), &drawn(4)].concat();
-        assert_eq!(seen, want);
-        assert_eq!(stream.fixups.len(), 2 + 1 + 2 + 2);
-        // And again, further on: the order it relies on is still there.
-        let from = stream.word_len();
-        draw(&mut stream, 8);
-        stream.edit(from, &[(from..stream.word_len(), Stream::default())]);
-        assert_eq!((stream.word_len(), stream.fixups.len(), stream.commands()), (from, 7, 9));
-    }
-
-    /// One pass after another, each with work put ahead of it and a run drawn as one behind a draw
-    /// that stays (as `HAYT_METAL_MESH_PULL` and `HAYT_METAL_MERGE_DRAWS` leave them): every address
-    /// is that of its own command's arguments.
-    #[test]
-    fn edits_of_pass_after_pass_keep_their_own_addresses() {
-        let mut stream = Stream::default();
-        let draw = |s: &mut Stream, tag: u8| {
-            s.args(RenderStage::Mesh, (3, 4), &[tag; 16]);
-            s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000 * u64::from(tag), len: 4 }]);
-            s.draw_mesh([1, 1, 1], [32, 1, 1]);
-        };
-        let mut want = Vec::new();
-        for pass in 0..3u8 {
-            let tag = |k: u8| 10 * pass + k;
-            let from = stream.word_len();
-            stream.render_pipeline(2, 0);
-            draw(&mut stream, tag(1));
-            let a = stream.word_len();
-            draw(&mut stream, tag(2));
-            draw(&mut stream, tag(3));
-            let b = stream.word_len();
-            draw(&mut stream, tag(4));
-            stream.end_pass();
-            let (mut ahead, mut merged) = (Stream::default(), Stream::default());
-            ahead.barrier();
-            for k in [5, 6] {
-                let arguments = [tag(k); 16];
-                ahead.indirect(Indirect::Dispatch { pipeline: 7, threads: [3, 1, 1], heaps: (3, 4), arguments: &arguments }, (5, 64), 12, 1, None, 0);
-                ahead.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x1000 * u64::from(tag(k)), len: 4 }]);
-            }
-            ahead.barrier();
-            draw(&mut merged, tag(7));
-            stream.edit(from, &[(from..from, ahead), (a..b, merged)]);
-            want.extend([5, 6, 1, 7, 4].map(|k| (u64::from(tag(k)), 0x1000 * u64::from(tag(k)) + 3)));
-        }
-        let (words, bytes) = stream.resolved(|va, _, _| (va + 1, va + 2, 0, va + 3, None)).expect("something moved");
-        let base = bytes.as_ptr() as u64;
-        let (mut seen, mut at, mut commands) = (Vec::new(), 0, 0);
-        while at < words.len() {
-            let address = match words[at] & 0xffff {
-                k if k == Kind::Args as u64 => at + 2,
-                k if k == Kind::Indirect as u64 => at + 12,
-                _ => 0,
-            };
-            if address != 0 {
-                let arguments = bytes[((words[address] - base) / 16) as usize];
-                seen.push((u64::from(arguments as u8), (arguments >> 64) as u64));
-            }
-            at += (words[at] >> 16) as usize;
-            commands += 1;
-        }
-        assert_eq!((seen, commands), (want, stream.commands()));
     }
 
     #[test]
@@ -2118,6 +1981,29 @@ mod tests {
         s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
         s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
         assert_eq!([s.words()[0], s.words()[12]], [1 | 12 << 16 | 1 << 34, 1 | 12 << 16]);
+    }
+
+    #[test]
+    fn rt_lane_marks_open_pass_traces() {
+        let mut s = Stream::default();
+        s.mark_pass_traces();
+        assert!(s.is_empty());
+
+        s.pass(&[], None, None, (64, 64), 1, 1);
+        s.barrier();
+        s.mark_pass_traces();
+        let expected_pass = (Kind::Pass as u64) | (53 << 16) | (1 << 32);
+        assert_eq!(s.words()[0], expected_pass);
+        s.mark_pass_traces();
+        assert_eq!(s.words()[0], expected_pass, "idempotent");
+
+        s.end_pass();
+        s.mark_pass_traces();
+        assert_eq!(s.words()[0], expected_pass);
+
+        let second_at = s.words().len();
+        s.pass(&[], None, None, (64, 64), 1, 1);
+        assert_eq!(s.words()[second_at], (Kind::Pass as u64) | (53 << 16));
     }
 }
 

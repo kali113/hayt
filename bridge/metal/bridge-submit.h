@@ -157,6 +157,7 @@ static NTSTATUS submit(void *p)
 #endif
         const int profile_cpu = ct_on();
         int compute_dirty = 0, compute_need_barrier = 0, render_dirty = 0, render_need_barrier = 0, rect_expanded_next = 0;
+        int pull_vb = 0, pass_pulled_slot = -1;
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
@@ -242,10 +243,10 @@ static NTSTATUS submit(void *p)
 #endif
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_c_bind_mask = 7u; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
-    cur_rpipe = 0; cur_rdstate = ~0ull; cur_bounds = DEPTH_BOUNDS_OFF; memset(cur_rh, 0, sizeof(cur_rh)); cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
+    cur_rpipe = 0; cur_rdstate = ~0ull; cur_bounds = DEPTH_BOUNDS_OFF; memset(cur_rh, 0, sizeof(cur_rh)); cur_r_bind_mask[0] = cur_r_bind_mask[1] = cur_r_bind_mask[2] = cur_r_bind_mask[3] = 7u; memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; pull_vb = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
 #define END_COMPUTE if (compute) { if (compute_need_barrier && profile_cpu) atomic_fetch_add(&bar_skipped, 1); [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
+#define END_RENDER if (render) { if (pass_pulled_slot >= 0) { [render updateFence:pull_fences[pass_pulled_slot] afterStages:MTLRenderStageVertex]; pull_fence_armed[pass_pulled_slot] = 1; pass_pulled_slot = -1; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
     if (fg_pass_desc) { fg_pass_note_m3_pass(fg_pass_desc, fg_draw_writes, fg_draw_rev_z); fg_pass_desc = nil; fg_draw_writes = 0; fg_draw_rev_z = -1; } \
     render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
 #define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
@@ -345,10 +346,39 @@ static NTSTATUS submit(void *p)
             commit_timed(_pre_cb); \
             commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences]; \
         } while (0)
+#if defined(__aarch64__)
+#define M3_PULL_DRAW(doff) do { \
+    if ((doff) != ~0ull && pull_ring_buf && pull_head_buf) { \
+        if (!pull_vb) { \
+            [render setVertexBuffer:pull_head_buf offset:64 atIndex:2]; \
+            cur_rtlab[0] = 0; \
+            cur_rarg_kind[0] = 0; \
+            pull_vb = 1; \
+        } \
+        [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 \
+                          indexBuffer:pull_ring_buf indexBufferOffset:0 \
+                       indirectBuffer:scratch indirectBufferOffset:(doff) + 32]; \
+    } \
+} while (0)
+#else
+#define M3_PULL_DRAW(doff) do { \
+    if ((doff) != ~0ull && pull_ring_buf && pull_head_buf) { \
+        if (!pull_vb) { \
+            [render setVertexBuffer:pull_head_buf offset:64 atIndex:2]; \
+            cur_rtlab[0] = 0; \
+            pull_vb = 1; \
+        } \
+        [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 \
+                          indexBuffer:pull_ring_buf indexBufferOffset:0 \
+                       indirectBuffer:scratch indirectBufferOffset:(doff) + 32]; \
+    } \
+} while (0)
+#endif
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0, direct_count = 0;
+        u64 pargs = 0, dmesh = 0;
         int has_indirect_draws = 0, scan_drained = 0, just_drained = 0; // the next indirect dispatch is the first behind a K_DRAIN
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0, *rt_scratch_serial_slot = NULL;
@@ -362,6 +392,12 @@ static NTSTATUS submit(void *p)
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
+            } else if (k == K_PULL_ARGS && l == 12) {
+                pargs++;
+                tlab_bytes += ((w[i + 2] + 15) & ~15ull) + 64ull;
+                scratch_bytes += ((sizeof(struct pull_job) + 15) & ~15ull) + 64ull;
+            } else if (k == K_DRAW_MESH && l == 7) {
+                dmesh++;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
                 // Preserve ordinal slots for mixed streams, including direct dispatches.
@@ -409,9 +445,11 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
-        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0, dmesh_seen = 0;
+        u64 *pull_ind = (pargs > 0 && indirect > 0) ? calloc((size_t)indirect, sizeof(u64)) : NULL;
+        u64 *pull_dir = (pargs > 0 && dmesh > 0) ? calloc((size_t)dmesh, sizeof(u64)) : NULL;
         struct clamp_budget budgets = { 0 };
-        int need_scratch = indirect != direct_count;
+        int need_scratch = (indirect != direct_count) || (pargs > 0);
         if (profile_cpu && direct_count) {
             atomic_fetch_add(&scratch_saved, direct_count * (32 + sizeof(struct clamp_job)));
             if (!need_scratch) atomic_fetch_add(&scratch_skips, 1);
@@ -439,7 +477,7 @@ static NTSTATUS submit(void *p)
                 }
             }
             if (scratch) { clamp_cuts_note(scratch); memset(scratch.contents, 0, 16); }
-            clamped_at = calloc(indirect, sizeof(u64));
+            if (indirect > 0) clamped_at = calloc(indirect, sizeof(u64));
         }
         struct icb_sub icb;
         icb_begin(&icb, &icb_need, indirect, done_serial);
@@ -679,7 +717,7 @@ static NTSTATUS submit(void *p)
                     }
                     break;
                 }
-                const struct icb_draw *cmds = rect_expanded_next || occ.active || cur_bounds != DEPTH_BOUNDS_OFF ? NULL : icb_ready(&icb, k, cur_rpipe);
+                const struct icb_draw *cmds = rect_expanded_next || occ.active || cur_bounds != DEPTH_BOUNDS_OFF || (pull_ind && pull_ind[k]) ? NULL : icb_ready(&icb, k, cur_rpipe);
                 if (cmds) {
                     // The same pipeline in the form Metal wants here; it may stay bound, draws are the same with either.
                     [render setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)cmds->with];
@@ -694,6 +732,8 @@ static NTSTATUS submit(void *p)
                     else if (o[0] == 1)
                         [render drawIndexedPrimitives:(MTLPrimitiveType)o[8] indexType:o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                           indexBuffer:OBJ(o[10]) indexBufferOffset:o[11] indirectBuffer:scratch indirectBufferOffset:rec];
+                    else if (pull_ind && pull_ind[k])
+                        M3_PULL_DRAW(pull_ind[k]);
                     else
                         [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec
                                            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -1195,7 +1235,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
-                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
+                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -1415,7 +1455,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
-                                hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -1436,7 +1476,7 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     compute_dirty = 0;
-                    hud_note_upscaler(HUD_UP_BILINEAR);
+                    hud_note_upscaler(HUD_UP_BILINEAR, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                 }
                 break;
             }
@@ -1756,6 +1796,161 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+                // Hoist compute mesh-pull dispatches for this pass before opening render.
+                int pass1_pull_slot = -1;
+                if (pargs > 0 && scratch) {
+                    u64 n_pull = 0;
+                    const u64 *pending_pa = NULL;
+                    for (u64 i = at + len; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                        if (l == 0 || kk == K_END_PASS || kk == K_PASS) break;
+                        if (kk == K_PULL_ARGS && l == 12) pending_pa = w + i + 1;
+                        else if (kk == K_DRAW_MESH && l == 7 && pending_pa) { n_pull++; pending_pa = NULL; }
+                        else if (kk == K_INDIRECT && l == 17 && w[i + 1] == 3 && pending_pa) { n_pull++; pending_pa = NULL; }
+                        else if (kk == K_DRAW || kk == K_DRAW_INDEXED || kk == K_DRAW_MESH
+                                 || kk == K_DRAW_GEOMETRY || kk == K_INDIRECT || kk == K_RENDER_PIPELINE) {
+                            pending_pa = NULL;
+                        }
+                        i += l;
+                    }
+                    if (n_pull > 0) {
+                        id<MTLComputePipelineState> pp = pull_prep_pipeline();
+                        int pr = (pp != nil) && pull_ring_ready();
+                        if (!pr) {
+                            pending_pa = NULL;
+                            for (u64 i = at + len, k = indirect_seen, dm = dmesh_seen; i < a->words;) {
+                                u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                                if (l == 0 || kk == K_END_PASS || kk == K_PASS) break;
+                                if (kk == K_PULL_ARGS && l == 12) pending_pa = w + i + 1;
+                                else if (kk == K_DRAW_MESH && l == 7) {
+                                    if (pending_pa && pull_dir) pull_dir[dm] = ~0ull;
+                                    pending_pa = NULL; dm++;
+                                } else if (kk == K_INDIRECT && l == 17) {
+                                    if (w[i + 1] == 3 && pending_pa && pull_ind) pull_ind[k] = ~0ull;
+                                    pending_pa = NULL; k++;
+                                } else if (kk == K_DRAW || kk == K_DRAW_INDEXED
+                                           || kk == K_DRAW_GEOMETRY || kk == K_RENDER_PIPELINE) {
+                                    pending_pa = NULL;
+                                }
+                                i += l;
+                            }
+                        } else {
+                            int pslot = pull_ahead() ? (pull_slot_next++ & 1) : 0;
+                            u64 ring_sz = pull_ring_buf.length;
+                            uint32_t slot_base = pull_ahead() ? (uint32_t)(pslot ? (ring_sz / 2) : 0) : 0u;
+                            uint32_t slot_end = pull_ahead() ? (uint32_t)(slot_base + ring_sz / 2) : (uint32_t)ring_sz;
+                            u64 jobs_off = scratch_used;
+                            scratch_used += (n_pull * sizeof(struct pull_job) + 15) & ~15ull;
+                            struct pull_job *pjobs = (struct pull_job *)((uint8_t *)scratch.contents + jobs_off);
+                            struct pull_entry entries_stack[256];
+                            struct pull_entry *pentries = n_pull <= 256 ? entries_stack : malloc((size_t)n_pull * sizeof(struct pull_entry));
+                            u64 ji = 0;
+                            pending_pa = NULL;
+                            for (u64 i = at + len, k = indirect_seen, dm = dmesh_seen; i < a->words && ji < n_pull;) {
+                                u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                                if (l == 0 || kk == K_END_PASS || kk == K_PASS) break;
+                                if (kk == K_PULL_ARGS && l == 12) pending_pa = w + i + 1;
+                                else if (kk == K_DRAW_MESH && l == 7) {
+                                    if (pending_pa) {
+                                        const u64 *mo = w + i + 1;
+                                        u64 d_off = scratch_used;
+                                        scratch_used += 64ull;
+                                        pjobs[ji] = (struct pull_job){
+                                            .in_off = 0u,
+                                            .direct_groups = (mo[1] == 1 && mo[2] == 1) ? (uint32_t)mo[0] : 0u,
+                                            .out_off = (uint32_t)d_off,
+                                            .stride = (uint32_t)pending_pa[7],
+                                            .threads = (uint32_t)(pending_pa[8] * pending_pa[9] * pending_pa[10]),
+                                            ._pad = 0u,
+                                        };
+                                        if (pull_dir) pull_dir[dm] = d_off;
+                                        pentries[ji++] = (struct pull_entry){ pending_pa, d_off };
+                                        pending_pa = NULL;
+                                    }
+                                    dm++;
+                                } else if (kk == K_INDIRECT && l == 17) {
+                                    if (w[i + 1] == 3 && pending_pa) {
+                                        u64 d_off = scratch_used;
+                                        scratch_used += 64ull;
+                                        u64 in_off = clamped_at ? clamped_at[k] : 0;
+                                        pjobs[ji] = (struct pull_job){
+                                            .in_off = (uint32_t)in_off,
+                                            .direct_groups = 0u,
+                                            .out_off = (uint32_t)d_off,
+                                            .stride = (uint32_t)pending_pa[7],
+                                            .threads = (uint32_t)(pending_pa[8] * pending_pa[9] * pending_pa[10]),
+                                            ._pad = 0u,
+                                        };
+                                        if (pull_ind) pull_ind[k] = d_off;
+                                        pentries[ji++] = (struct pull_entry){ pending_pa, d_off };
+                                        pending_pa = NULL;
+                                    }
+                                    k++;
+                                } else if (kk == K_DRAW || kk == K_DRAW_INDEXED
+                                           || kk == K_DRAW_GEOMETRY || kk == K_RENDER_PIPELINE) {
+                                    pending_pa = NULL;
+                                }
+                                i += l;
+                            }
+                            if (ji > 0) {
+                                COMPUTE
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                compute_dirty = 0;
+                                struct pull_params prm = { (uint32_t)ji, slot_base, slot_end, 0u };
+                                [compute setComputePipelineState:pp];
+                                [compute setBuffer:scratch offset:jobs_off atIndex:0];
+                                [compute setBuffer:scratch offset:0 atIndex:1];
+                                [compute setBuffer:pull_head_buf offset:0 atIndex:2];
+                                [compute setBytes:&prm length:sizeof(prm) atIndex:3];
+                                [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                       threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                END_COMPUTE
+                                want_conc = pull_one_enc();
+                                COMPUTE
+                                if (pull_fence_armed[pslot]) {
+                                    [compute waitForFence:pull_fences[pslot]];
+                                }
+                                RESET_COMPUTE_CACHE();
+                                uint64_t ring_gpu = pull_ring_buf.gpuAddress;
+                                uint64_t sgpu = scratch.gpuAddress;
+                                uint8_t pbuf_stack[2048];
+                                for (u64 pi = 0; pi < ji; pi++) {
+                                    const u64 *pa = pentries[pi].pa;
+                                    u64 d_off = pentries[pi].out_off;
+                                    if (cur_cpipe != pa[6]) {
+                                        [compute setComputePipelineState:OBJ(pa[6])];
+                                        cur_cpipe = pa[6];
+                                        NSNumber *bm = objc_getAssociatedObject(OBJ(pa[6]), &direct_air_bind_key);
+                                        cur_c_bind_mask = bm ? (bm.unsignedIntValue & 7u) : 7u;
+                                    }
+                                    if ((cur_c_bind_mask & 1u) && pa[2] && cur_ch0 != pa[2]) {
+                                        [compute setBuffer:OBJ(pa[2]) offset:0 atIndex:0];
+                                        cur_ch0 = pa[2];
+                                    }
+                                    if ((cur_c_bind_mask & 2u) && pa[3] && cur_ch1 != pa[3]) {
+                                        [compute setBuffer:OBJ(pa[3]) offset:0 atIndex:1];
+                                        cur_ch1 = pa[3];
+                                    }
+                                    uint8_t *pbuf = pa[1] <= sizeof(pbuf_stack) ? pbuf_stack : malloc((size_t)pa[1]);
+                                    pull_patch_args(pbuf, (const void *)(uintptr_t)pa[0], pa[1],
+                                                    pa[4], sgpu + d_off, pa[5], ring_gpu);
+                                    bind_compute_args(compute, pbuf, pa[1], tlab, tlab_ptr,
+                                                      tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
+                                    if (pbuf != pbuf_stack) free(pbuf);
+                                    [compute dispatchThreadgroupsWithIndirectBuffer:scratch
+                                                               indirectBufferOffset:(d_off + 16)
+                                                              threadsPerThreadgroup:MTLSizeMake(pa[8], pa[9], pa[10])];
+                                }
+                                want_conc = 0;
+                                compute_dirty = 1;
+                                RESET_COMPUTE_CACHE();
+                                pass1_pull_slot = pslot;
+                            }
+                            if (pentries != entries_stack) free(pentries);
+                            pull_report();
+                        }
+                    }
+                }
                 END_COMPUTE
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
@@ -1837,6 +2032,7 @@ static NTSTATUS submit(void *p)
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                pass_pulled_slot = pass1_pull_slot;
                 { id<MTLBuffer> _rog = hayt_rog_anchor_get(); if (_rog) [render setFragmentBuffer:_rog offset:0 atIndex:5]; }
                 if (!skip_fence_wait) [render waitForFence:fence beforeStages:ALL_RENDER];
                 skip_fence_wait = 0;
@@ -2009,11 +2205,15 @@ static NTSTATUS submit(void *p)
                     [render setStencilFrontReferenceValue:(uint32_t)o[0] backReferenceValue:(uint32_t)o[1]];
                 }
                 break;
+            case K_PULL_ARGS:
+                if (len != 12 || !render) { ok = 0; break; }
+                break;
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
                 const void *bytes = (const void *)(uintptr_t)o[1];
                 u64 stage = o[0];
                 if (stage >= 4) { ok = 0; break; }
+                if (stage == 0) pull_vb = 0;
                 unsigned sm = cur_r_bind_mask[stage];
                 if (sm == 0) {
                     if (profile_cpu) atomic_fetch_add(&direct_air_binds_skipped, 1);
@@ -2305,6 +2505,13 @@ static NTSTATUS submit(void *p)
                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
                 FLUSH_RENDER_BARRIER();
                 render_dirty = 1;
+                {
+                    u64 dm = dmesh_seen++;
+                    if (pull_dir && pull_dir[dm]) {
+                        M3_PULL_DRAW(pull_dir[dm]);
+                        break;
+                    }
+                }
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
@@ -2406,6 +2613,12 @@ static NTSTATUS submit(void *p)
                 // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
                 MTLSize threads = tgs[o[0]];
+                // Use 8x8 (two full 32-wide SIMDs) for the 160x90 ambient_gather pass to avoid
+                // half-SIMD 8x2 groups and improve L1 locality on `cells` and `depth`.
+                if (o[0] == 3 && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+                    threads = MTLSizeMake(8, 8, 1);
+                    groups = MTLSizeMake(20, 12, 1);
+                }
                 if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
@@ -2751,7 +2964,10 @@ static NTSTATUS submit(void *p)
             skip_fence_wait = 0;
         }
         free(clamped_at);
+        free(pull_ind);
+        free(pull_dir);
         free(rect_offs);
+#undef M3_PULL_DRAW
 #undef GT_OWN
 #undef GT_OWNED
 #undef ENC_LABEL

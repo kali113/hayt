@@ -6,6 +6,15 @@
 #   OUTPUT_DIR/arm64-unix/hayt_metal.dylib
 #   OUTPUT_DIR/aarch64-windows/hayt_metal.dll (when ARM64EC_CC != none)
 #   OUTPUT_DIR/gpu-family
+#
+# Optional build-time PGO + ThinLTO workflow (off by default):
+#   1. Training build: set HAYT_BRIDGE_PGO_CFLAGS="-fprofile-instr-generate=<path>.profraw -DHAYT_PGO_GEN"
+#      (and pass --cfg hayt_pgo_gen in RUSTFLAGS when training Rust runtime crates).
+#      The -DHAYT_PGO_GEN / hayt_pgo_gen hooks flush profiles periodically so forced termination
+#      still produces usable .profraw files; omit them in production builds.
+#   2. Merge profiles: xcrun llvm-profdata merge -o <out>.profdata <inputs>.profraw
+#   3. Optimized build: set HAYT_BRIDGE_PGO_CFLAGS="-fprofile-instr-use=<out>.profdata -O3 -flto=thin"
+#      and rebuild without -DHAYT_PGO_GEN / --cfg hayt_pgo_gen.
 set -eu
 out="${1:-}"
 cc="${2:-none}"
@@ -51,7 +60,7 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 set -- -mmacosx-version-min=15.0
 redstone_obj="$tmp_dir/redstone-arm64.o"
-/usr/bin/clang++ -arch arm64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=15.0 \
+/usr/bin/clang++ -arch arm64 -std=c++17 -O2 ${HAYT_BRIDGE_PGO_CFLAGS:-} -fobjc-arc -mmacosx-version-min=15.0 \
     -I"$bridge" -x objective-c++ -c "$bridge/redstone-glue.h" -o "$redstone_obj"
 engine_dylib="$tmp_dir/redstone-engine.dylib"
 sh "$root/bridge/redstone/engine.sh" "$engine_dylib"
@@ -84,7 +93,7 @@ int main(void) {
 }
 PROBE
 
-/usr/bin/clang -include "$bridge/hayt-family.h" -arch arm64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -include "$bridge/hayt-family.h" -arch arm64 "$@" -O2 ${HAYT_BRIDGE_PGO_CFLAGS:-} -g -fobjc-arc -fvisibility=hidden \
     -iquote "$root/tools/metal/frame-replay" \
     -iquote "$bridge" \
     -Wall -Wno-unused-function -dynamiclib -Wl,-no_deduplicate -install_name @rpath/hayt_metal.so -o "$so_tmp" \

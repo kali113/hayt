@@ -596,10 +596,9 @@ precondition(abs(Int(px4[0]) - 64) <= 2 && abs(Int(px4[1]) - 128) <= 2 && abs(In
              "MS tid pixel got (\(px4[0]), \(px4[1]), \(px4[2]), \(px4[3])) exp (64, 128, 191, 0)")
 print("air-direct: gfx_ms_tid PASS (air.thread_position_in_grid on mesh, pixel=(\(px4[0]),\(px4[1]),\(px4[2]),\(px4[3])))")
 
-// 15 & 16. M7: native 64-bit RG32Uint & 32-bit R32Uint/texture_buffer/global atomics. Apple 8 (M2) has 64-bit min and
-// max on macOS, which is all these use; Apple 7 has none.
-if device.supportsFamily(.apple8) {
-    // 15. 2,048-thread contention across RG32Uint (umax/umin), R32Uint (add/cas), texture_buffer_1d (add), raw u64 (max/min), and RG32Uint 2D array and 3D (max/min).
+// 15 & 16. M7: native 64-bit RG32Uint & 32-bit R32Uint/texture_buffer/global atomics (Apple 9+ only).
+if device.supportsFamily(.apple9) {
+    // 15. 2,048-thread contention across RG32Uint (umax/umin), R32Uint (add/cas), texture_buffer_1d (add), and raw u64 (max).
     let m7CsLib = try loadLib("m7_tex_atomic64_contention.metallib")
     let m7CsPso = try device.makeComputePipelineState(function: m7CsLib.makeFunction(name: "main")!)
     let rgDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Uint, width: 4, height: 1, mipmapped: false)
@@ -623,38 +622,11 @@ if device.supportsFamily(.apple8) {
 
     let rawUav = device.makeBuffer(length: 16, options: .storageModeShared)!
     memset(rawUav.contents(), 0, 16)
-    rawUav.contents().storeBytes(of: UInt64.max, toByteOffset: 8, as: UInt64.self)
-
-    // Two slices of an array and two planes of a 3D texture: min in the first (starts at all ones), max in the second.
-    let deepTexs: [MTLTexture] = [MTLTextureType.type2DArray, .type3D].map { type in
-        let d = MTLTextureDescriptor()
-        d.textureType = type
-        d.pixelFormat = .rg32Uint
-        d.width = 1
-        d.height = 1
-        if type == .type3D { d.depth = 2 } else { d.arrayLength = 2 }
-        d.usage = [.shaderRead, .shaderWrite, .shaderAtomic]
-        d.storageMode = .shared
-        return device.makeTexture(descriptor: d)!
-    }
-    func deepPlace(_ t: MTLTexture, _ n: Int) -> (MTLRegion, Int) {
-        t.textureType == .type3D ? (MTLRegionMake3D(0, 0, n, 1, 1, 1), 0) : (MTLRegionMake2D(0, 0, 1, 1), n)
-    }
-    for t in deepTexs {
-        for n in 0..<2 {
-            var v: UInt64 = n == 0 ? UInt64.max : 0
-            let (region, slice) = deepPlace(t, n)
-            t.replace(region: region, mipmapLevel: 0, slice: slice, withBytes: &v, bytesPerRow: 8, bytesPerImage: 8)
-        }
-    }
 
     resetSplitHeap()
     splitHeap.contents().storeBytes(of: rgTex.gpuResourceID._impl, toByteOffset: texHeapOff, as: UInt64.self)
     splitHeap.contents().storeBytes(of: rTex.gpuResourceID._impl, toByteOffset: texHeapOff + 16, as: UInt64.self)
     splitHeap.contents().storeBytes(of: tbuf.gpuResourceID._impl, toByteOffset: texHeapOff + 32, as: UInt64.self)
-    for (n, t) in deepTexs.enumerated() {
-        splitHeap.contents().storeBytes(of: t.gpuResourceID._impl, toByteOffset: texHeapOff + 48 + n * 16, as: UInt64.self)
-    }
 
     let m7Top = device.makeBuffer(length: 8, options: .storageModeShared)!
     m7Top.contents().storeBytes(of: rawUav.gpuAddress, toByteOffset: 0, as: UInt64.self)
@@ -667,7 +639,6 @@ if device.supportsFamily(.apple8) {
     m7Enc.useResource(rgTex, usage: [.read, .write])
     m7Enc.useResource(rTex, usage: [.read, .write])
     m7Enc.useResource(tbuf, usage: [.read, .write])
-    for t in deepTexs { m7Enc.useResource(t, usage: [.read, .write]) }
     m7Enc.useResource(rawUav, usage: [.read, .write])
     m7Enc.dispatchThreadgroups(MTLSize(width: 64, height: 1, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -690,17 +661,7 @@ if device.supportsFamily(.apple8) {
     precondition(rOut[3] >= 1 && rOut[3] <= 2048, "m7 r32 cas got \(rOut[3]) exp 1..2048")
     precondition(tbOut == 2048, "m7 tbuf add got \(tbOut) exp 2048")
     precondition(rawOut == expMax, "m7 raw umax got \(String(rawOut, radix: 16)) exp \(String(expMax, radix: 16))")
-    let rawMin = rawUav.contents().load(fromByteOffset: 8, as: UInt64.self)
-    precondition(rawMin == expMin, "m7 raw umin got \(String(rawMin, radix: 16)) exp \(String(expMin, radix: 16))")
-    for t in deepTexs {
-        for (n, exp) in [expMin, expMax].enumerated() {
-            var got: UInt64 = 0
-            let (region, slice) = deepPlace(t, n)
-            t.getBytes(&got, bytesPerRow: 8, bytesPerImage: 8, from: region, mipmapLevel: 0, slice: slice)
-            precondition(got == exp, "m7 rg32 \(t.textureType == .type3D ? "3D" : "2D array") \(n == 0 ? "umin" : "umax") got \(String(got, radix: 16)) exp \(String(exp, radix: 16))")
-        }
-    }
-    print("air-direct: m7_tex_atomic64_contention PASS (\(device.name), 2048 threads: rg32 umax/umin in 2D, 2D array and 3D, r32 add/cas, tbuf add, raw umax/umin bit-exact)")
+    print("air-direct: m7_tex_atomic64_contention PASS (2048 threads: rg32 umax/umin, r32 add/cas, tbuf add, raw umax bit-exact)")
 
     // 16. Bindless fragment 64-bit RG32Uint atomic_max + helper-lane suppression on 1x1 triangle.
     let m7PsLib = try loadLib("m7_frag_tex_atomic64.metallib")
@@ -764,12 +725,7 @@ if device.supportsFamily(.apple8) {
         precondition(oneOut[idx] == 0, "m7 frag helper lane leaked to idx \(idx): \(String(oneOut[idx], radix: 16))")
     }
     print("air-direct: m7_frag_tex_atomic64 PASS (4x4 full + 1px helper-lane suppression bit-exact)")
-} else {
-    print("air-direct: m7 64-bit atomics SKIP (needs Apple 8+)")
-}
 
-// 17 to 19: M8 (Apple 9+ only).
-if device.supportsFamily(.apple9) {
     // 17. M8: !invariant.load + LICM + pre-clamped heap index (zero llvm.umin.i32).
     let m8LicmLib = try loadLib("m8_invariant_licm_noclamp.metallib")
     let m8LicmPso = try device.makeComputePipelineState(function: m8LicmLib.makeFunction(name: "main")!)

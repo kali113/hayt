@@ -27,7 +27,7 @@ test -f "$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 export BRIDGE_DYLIB="$TMP/metal-arm64/arm64-unix/hayt_metal.dylib"
 export BRIDGE_MAST_DYLIB="$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 
-step "Rust <-> Obj-C BridgeConfig ABI 44 parity"
+step "Rust <-> Obj-C BridgeConfig ABI 45 parity"
 sh tools/tests/bridge-abi-parity.sh
 
 step "CLI config resolver & doctor --json"
@@ -138,12 +138,14 @@ for test_script in \
     tools/tests/rt-index-batch.sh \
     tools/tests/rt-lane.sh \
     tools/tests/rt-lane-draw.sh \
+    tools/tests/rt-side.sh \
     tools/tests/fg-drawable.sh \
     tools/tests/fg-ui-bindings.sh \
     tools/tests/fg-guard-ui-split.sh \
     tools/tests/fg-ui-split.sh \
     tools/tests/hdr-shadows.sh \
     tools/tests/hud-thermal.sh \
+    tools/tests/release-batch.sh \
     tools/tests/thread-qos.sh \
     tools/tests/shadow-backoff.sh \
     tools/tests/tex-census.sh \
@@ -154,7 +156,6 @@ for test_script in \
     tools/tests/indirect-budget.sh \
     tools/tests/empty-draws.sh \
     tools/tests/rect-indirect.sh \
-    tools/tests/rt-side.sh \
     tools/tests/window-look.sh \
     tools/tests/drain-gpu-shared.sh \
     tools/tests/command-errors.sh \
@@ -194,8 +195,6 @@ for test_script in \
     tools/tests/icb-plan.sh \
     tools/tests/icb-draws.sh \
     tools/tests/heap-translate.sh \
-    tools/tests/mesh-pull.sh \
-    tools/tests/mesh-pull-overlap.sh \
     tools/tests/handoff-gate.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \
@@ -209,7 +208,8 @@ for test_script in \
     tools/tests/as-heap.sh \
     tools/tests/arm64ec-mem.sh \
     tools/tests/wine-longjmp-masks.sh \
-    tools/tests/wine-audio-timer.sh
+    tools/tests/wine-audio-timer.sh \
+    tools/tests/pgo-build.sh
 do
     step "$test_script"
     sh "$test_script"

@@ -47,19 +47,9 @@ pub(crate) mod lds_rounds;
 pub(crate) mod lds_waits;
 mod loops;
 mod mac;
-mod mesh;
-pub(crate) use mesh::pull_prep_program;
-#[cfg(test)]
-pub(crate) use mesh::{PULL_CLAIM_BYTES, pull_prep, pull_refused, pull_vertex};
-pub use mesh::{
-    PULL_CROWDED_AT, PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
-};
-mod mesh_run;
-pub(crate) use mesh_run::run_sum_program;
-#[cfg(test)]
-pub(crate) use mesh_run::{run_draw, run_sum};
-pub use mesh_run::{RUN_DIRECT, RUN_FIRST, RUN_GROUPS, RUN_GROUPS_MOST, RUN_MOST, RUN_SOURCE, RUN_SUM_CONSTANTS, RUN_USER};
+pub(super) mod mesh;
 mod nested_image;
+mod pull_once;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -151,8 +141,6 @@ pub(crate) struct Lowered {
     /// a table), and whether as unordered access views.
     pub heap: bool,
     pub heap_writes: bool,
-    /// `emit::HostShader::reach`.
-    pub reach: super::Reach,
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
     pub view_marks: bool,
@@ -466,12 +454,6 @@ fn halves_refusal(why: Why) -> bool {
 
 struct Lower<'a> {
     s: Shader,
-    /// Mac (`Options::mesh_pull`): this mesh thread's places in the scratch ring.
-    pull: Option<mesh::Pull>,
-    /// Mac (`Options::mesh_run`): this thread group's draw of a merged run, and the user data
-    /// read of it.
-    run: Option<mesh_run::RunDraw>,
-    run_users: BTreeMap<u32, V>,
     /// A linked pair's plan (`mesh::plan_merge`), for the registers at the end.
     keep: Option<&'a KeptOutputs>,
     /// Group-lockstep lowering plan for single-wave loops (`emit::lockstep`).
@@ -608,6 +590,10 @@ struct Lower<'a> {
     root_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh-pull: `(ring, vertex_byte, index_byte, first_vertex)` made in entry block.
+    pull: Option<(V, V, V, V)>,
+    /// Single-write primitive index tracking (`HAYT_METAL_PULL_ONCE=1`).
+    pull_once: Option<pull_once::Once>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -1341,9 +1327,6 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             flat: None,
-            pull: None,
-            run: None,
-            run_users: BTreeMap::new(),
             no_barrier,
             split_barriers,
             split_fenced,
@@ -1369,6 +1352,8 @@ impl<'a> Lower<'a> {
             loop_exits: HashMap::new(),
             round16: round16(p),
             mode16: Some(0),
+            pull: None,
+            pull_once: None,
         }
     }
 
@@ -1728,6 +1713,7 @@ impl<'a> Lower<'a> {
                 self.vals.insert(phi.value, val);
                 self.lane_slot_phis(b, i, phi.value);
             }
+            self.pull_once_enter(b, &preds);
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -1764,8 +1750,10 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             self.level = self.cur;
+            self.pull_once_leave(b);
             self.exit(b)?;
         }
+        self.pull_once_fill();
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data: Vec<_> = self.user_reads.values().copied().collect();
@@ -1834,10 +1822,6 @@ impl<'a> Lower<'a> {
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
-            reach: super::Reach {
-                stores: self.uav_handle || self.heap[1] || self.s.m.declares(|f| f.starts_with("atomic") || f.contains("Store")),
-                textures: self.s.m.declares(|f| f.starts_with("texture") || f.starts_with("sample") || f.starts_with("calculateLOD")),
-            },
             view_marks: self.s.view_writes.is_some(),
             used_native_tex_atomic64: self.s.used_native_tex_atomic64,
             used_hair_order: self.s.used_hair_order,
@@ -1945,16 +1929,26 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
                 let ud_dwords = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-                if self.pull.is_some() {
-                    // Mac (`Options::mesh_pull`): the mesh program ends as a compute program, its
-                    // outputs the vertex program's.
-                    let outputs = std::mem::take(&mut self.s.outputs);
-                    self.s.prims.clear();
+                if self.x.mac.mesh_pull && self.s.mesh.is_some() {
+                    let (_, stride) = mesh::pull_places(&self.s.outputs, self.x.mac.pull_keep.as_ref());
+                    let vertex = mesh::pull_vertex_program(
+                        &self.s.outputs,
+                        self.x.mac.pull_keep.as_ref(),
+                        self.x.mac.air_direct,
+                        self.x.mac.air_bounds_check,
+                    );
                     self.s.mesh = None;
-                    self.s.m.geometry_math = true;
-                    let (vertex, stride) = mesh::pull_vertex_program(&outputs, self.x.mac.pull_unread, self.x.mac.air_bounds_check);
-                    let compute = self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, false, None);
-                    super::with_pull_part(&compute, stride, &vertex)
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                    self.s.mesh_pull_precise = true;
+                    let compute = self.s.finish_with_air_full(
+                        ud_dwords,
+                        self.x.mac.air_direct,
+                        self.x.mac.air_bounds_check,
+                        self.x.mac.dual_source,
+                        None,
+                    );
+                    mesh::with_pull_part(&compute, stride, &vertex)
                 } else {
                     self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
                 }
@@ -2029,9 +2023,6 @@ impl<'a> Lower<'a> {
         let index = u.index;
         self.user_reads.insert(index, u);
         self.s.user_data = self.s.user_data.max(index + 1);
-        if self.mesh_run() {
-            return self.run_user(index);
-        }
         let h = match self.user_data {
             Some(h) => h,
             None => {

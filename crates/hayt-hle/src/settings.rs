@@ -68,6 +68,16 @@ fn display_mode_is_a_live_picture_option_the_launcher_can_override() {
 }
 
 #[test]
+fn redstone_frame_generation_status_is_reported_as_on() {
+    use hayt_metal_bridge::live::{self, Live};
+    live::answered(Live::FrameGeneration as u64, 2, true);
+    let status = ours_status(Target::FrameGeneration);
+    assert!(status.starts_with("On (AMD Redstone)"), "unexpected status: {status}");
+    live::answered(Live::FrameGeneration as u64, 0, true);
+    assert_eq!(ours_status(Target::FrameGeneration), "Off.");
+}
+
+#[test]
 fn preferred_display_is_kept_by_uuid_and_shown_by_name() {
     use crate::display_target::{Preference, Rect, Screen};
     let def = SETTINGS.iter().find(|s| s.key == "preferred_display").expect("preferred_display option");
@@ -160,7 +170,13 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     let raw = match def.target {
         Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
         Target::Upscaler => env("HAYT_FIDELITYFX_METALFX")?,
-        Target::FrameGeneration => env("HAYT_METALFX_FG")?,
+        Target::FrameGeneration => {
+            let raw = env("HAYT_METALFX_FG")?;
+            if raw == "2" || raw.eq_ignore_ascii_case("amd-redstone") || raw.eq_ignore_ascii_case("redstone") {
+                return Some("redstone".to_owned());
+            }
+            raw
+        }
         Target::FrameGenerationClean => env("HAYT_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("HAYT_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("HAYT_METAL_FPS_OVERLAY")?,
@@ -356,6 +372,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => match live::state(Live::FrameGeneration) {
             Some((_, false)) => "Not on this Mac: MetalFX frame interpolation needs macOS 26.".to_owned(),
             Some((1, true)) => "On: needs the temporal upscaler, and shows while the world is drawn.".to_owned(),
+            Some((2, true)) => "On (AMD Redstone): shows while the world is drawn.".to_owned(),
             Some((_, true)) => "Off.".to_owned(),
             None => String::new(),
         },

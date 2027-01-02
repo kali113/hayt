@@ -94,12 +94,12 @@ back to MetalFX temporal there). A run that uses it logs `hayt_metal: first FSR 
 
 | Mode | In Hayt.app | What runs |
 |---|---|---|
-| `lite` (default) | FSR 4 Lite | FSR 4.1.2 INT8 Lite |
+| `lite` | FSR 4 Lite | FSR 4.1.2 INT8 Lite (default on Apple 10+ / M5, and automatic fallback when `lite-rg` weights are missing) |
 | `lite-pixfix` | FSR 4 Lite + pixel fix | The same with the port's pixelization fix: a wider filter where history is rejected |
 | `full` | FSR 4.1.1 full model | The larger FSR 4.1.1 network with the port's fast pre and post math |
 | `full-exact` | FSR 4.1.1 full, exact math | The same network with exact math |
 | `full-lossy` | FSR 4.1.1 full, lossy | The 4.1.1 network with the port's lossy coefficients, which runs it on fewer frames |
-| `lite-rg` | FSR 4 Lite, reduced grid | The Lite network on the port's reduced grid (its Beta 3): a coarser grid every frame and the port's own final pass. Needs v4.7 or newer |
+| `lite-rg` (default on Apple 7–9) | FSR 4 Lite, reduced grid | The Lite network on the port's reduced grid (its Beta 3): a coarser grid every frame and the port's own final pass. Needs v4.7 or newer; falls back to `lite` if `build/rg_heads_lite_normal.bin` is absent |
 | `full-rg` | FSR 4.1.1 full, reduced grid | The 4.1.1 network on the reduced grid. Needs v4.7 or newer |
 
 With the port's v3.2 release, the first five passed `smoke.sh` and encoded the

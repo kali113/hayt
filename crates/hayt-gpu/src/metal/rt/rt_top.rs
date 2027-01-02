@@ -224,6 +224,7 @@ mod tests {
             id: 0xb000_0000 + n * 64,
             size: 0,
             submitted: std::sync::atomic::AtomicBool::new(true),
+            built_errors: AtomicU64::new(u64::MAX),
             mutated_epoch: AtomicU64::new(0),
         });
         std::mem::forget(object.clone());

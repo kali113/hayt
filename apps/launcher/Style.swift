@@ -13,6 +13,21 @@ let ibad = Color(red: 0.35, green: 0.72, blue: 0.94)
 let obsidian = Color(red: 0.045, green: 0.041, blue: 0.039)
 let basalt = Color(red: 0.084, green: 0.075, blue: 0.068)
 let basaltRaised = Color(red: 0.115, green: 0.102, blue: 0.092)
+let coralAlert = Color(red: 0.94, green: 0.36, blue: 0.30)
+let amberWarn = Color(red: 0.96, green: 0.82, blue: 0.28)
+
+// Centralized launcher typography scale so buttons, links, controls, and badges stay consistent.
+enum LauncherType {
+    static let cta: Font = .headline.weight(.semibold)
+    static let compactCTA: Font = .subheadline.weight(.semibold)
+    static let secondaryCTA: Font = .subheadline.weight(.medium)
+    static let heroCTA: Font = .subheadline.weight(.bold)
+    static let control: Font = .caption.weight(.medium)
+    static let controlSelected: Font = .caption.weight(.semibold)
+    static let inlineLink: Font = .caption.weight(.medium)
+    static let sectionHeader: Font = .caption.bold()
+    static let microBadge: Font = .system(size: 10, weight: .bold)
+}
 
 struct Panel<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -37,32 +52,1063 @@ struct Panel<Content: View>: View {
 
 struct Primary: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline.weight(.semibold))
-            .foregroundStyle(obsidian)
-            .padding(.horizontal, 22)
-            .frame(height: 40)
-            .background(
-                LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom),
-                in: Capsule()
-            )
-            .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
-            .shadow(color: spice.opacity(configuration.isPressed ? 0.10 : 0.22), radius: 12, x: 0, y: 4)
-            .opacity(configuration.isPressed ? 0.86 : 1)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.cta)
+                .foregroundStyle(obsidian)
+                .padding(.horizontal, 22)
+                .frame(height: 40)
+                .background(
+                    LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom),
+                    in: Capsule()
+                )
+                .overlay(Capsule().fill(Color.white.opacity(activeHover ? 0.11 : 0)))
+                .overlay(Capsule().stroke(.white.opacity(activeHover ? 0.46 : 0.22), lineWidth: 1))
+                .shadow(
+                    color: spice.opacity(configuration.isPressed ? 0.10 : (activeHover ? 0.42 : 0.22)),
+                    radius: activeHover ? 15 : 12,
+                    x: 0,
+                    y: 4
+                )
+                .opacity(isEnabled ? (configuration.isPressed ? 0.86 : 1.0) : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
     }
 }
 
 struct SecondaryCapsule: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.white.opacity(0.90))
-            .padding(.horizontal, 16)
-            .frame(height: 40)
-            .background(basaltRaised.opacity(configuration.isPressed ? 0.95 : 0.85), in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.secondaryCTA)
+                .foregroundStyle(activeHover ? .white : .white.opacity(0.90))
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+                .background(
+                    configuration.isPressed
+                        ? basaltRaised.opacity(0.98)
+                        : (activeHover ? Color(red: 0.165, green: 0.145, blue: 0.128) : basaltRaised.opacity(0.85)),
+                    in: Capsule()
+                )
+                .overlay(Capsule().stroke(activeHover ? spice.opacity(0.46) : .white.opacity(0.14), lineWidth: 1))
+                .shadow(color: activeHover ? spice.opacity(0.14) : .clear, radius: 8, x: 0, y: 2)
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct CompactPrimary: ButtonStyle {
+    enum Accent { case spice, ibad }
+    var accent: Accent = .spice
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, accent: accent)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let accent: Accent
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let top = accent == .ibad ? Color(red: 0.48, green: 0.82, blue: 0.98) : spiceGlow
+            let bottom = accent == .ibad ? ibad : spice
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.compactCTA)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(obsidian)
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .background(
+                    LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom),
+                    in: Capsule()
+                )
+                .overlay(Capsule().fill(Color.white.opacity(activeHover ? 0.11 : 0)))
+                .overlay(Capsule().stroke(.white.opacity(activeHover ? 0.50 : 0.28), lineWidth: 1))
+                .shadow(
+                    color: bottom.opacity(configuration.isPressed ? 0.12 : (activeHover ? 0.46 : 0.28)),
+                    radius: activeHover ? 13 : 10,
+                    x: 0,
+                    y: 3
+                )
+                .opacity(isEnabled ? (configuration.isPressed ? 0.86 : 1.0) : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct CompactSecondary: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.compactCTA)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(activeHover ? .white : .white.opacity(0.90))
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .background(
+                    configuration.isPressed
+                        ? basaltRaised.opacity(0.98)
+                        : (activeHover ? Color(red: 0.165, green: 0.145, blue: 0.128) : basaltRaised.opacity(0.85)),
+                    in: Capsule()
+                )
+                .overlay(Capsule().stroke(activeHover ? spice.opacity(0.46) : .white.opacity(0.16), lineWidth: 1))
+                .shadow(color: activeHover ? spice.opacity(0.14) : .clear, radius: 8, x: 0, y: 2)
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct DestructiveCapsule: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.compactCTA)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .frame(height: 36)
+                .background(
+                    coralAlert.opacity(configuration.isPressed ? 0.78 : (activeHover ? 1.0 : 0.92)),
+                    in: Capsule()
+                )
+                .overlay(Capsule().fill(Color.white.opacity(activeHover ? 0.10 : 0)))
+                .overlay(Capsule().stroke(.white.opacity(activeHover ? 0.40 : 0.18), lineWidth: 1))
+                .shadow(color: activeHover ? coralAlert.opacity(0.36) : .clear, radius: 12, x: 0, y: 3)
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct HeroPlayButton: ButtonStyle {
+    var gated: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, gated: gated)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let gated: Bool
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.heroCTA)
+                .foregroundStyle(gated ? (activeHover ? .white : .white.opacity(0.86)) : obsidian)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(
+                    gated
+                        ? LinearGradient(
+                            colors: [Color.white.opacity(activeHover ? 0.20 : 0.14), Color.white.opacity(activeHover ? 0.13 : 0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        : LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom),
+                    in: Capsule()
+                )
+                .overlay(Capsule().fill(Color.white.opacity(!gated && activeHover ? 0.11 : 0)))
+                .overlay(
+                    Capsule().stroke(
+                        gated
+                            ? (activeHover ? spice.opacity(0.42) : Color.white.opacity(0.16))
+                            : (activeHover ? Color.white.opacity(0.46) : Color.white.opacity(0.22)),
+                        lineWidth: 1
+                    )
+                )
+                .shadow(
+                    color: gated ? .clear : spice.opacity(configuration.isPressed ? 0.10 : (activeHover ? 0.42 : 0.22)),
+                    radius: activeHover ? 15 : 10,
+                    x: 0,
+                    y: 4
+                )
+                .opacity(isEnabled ? (configuration.isPressed ? 0.86 : 1.0) : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+enum LauncherLinkTone {
+    case accent
+    case utility
+    case subtle
+    case destructive
+
+    func foreground(hovered: Bool, isEnabled: Bool) -> Color {
+        guard isEnabled else { return .secondary }
+        switch self {
+        case .accent:
+            return hovered ? Color(red: 1.0, green: 0.90, blue: 0.72) : spiceGlow
+        case .utility:
+            return hovered ? spiceGlow : .white.opacity(0.80)
+        case .subtle:
+            return hovered ? .white.opacity(0.95) : .white.opacity(0.60)
+        case .destructive:
+            return hovered ? Color(red: 1.0, green: 0.56, blue: 0.50) : coralAlert
+        }
+    }
+
+    func background(hovered: Bool, isPressed: Bool, isEnabled: Bool) -> Color {
+        switch self {
+        case .accent:
+            return hovered && isEnabled ? spice.opacity(isPressed ? 0.22 : 0.14) : .clear
+        case .utility:
+            return hovered && isEnabled ? spice.opacity(isPressed ? 0.22 : 0.14) : Color.white.opacity(0.04)
+        case .subtle:
+            return hovered && isEnabled ? Color.white.opacity(isPressed ? 0.12 : 0.075) : .clear
+        case .destructive:
+            return hovered && isEnabled ? coralAlert.opacity(isPressed ? 0.24 : 0.15) : .clear
+        }
+    }
+
+    func border(hovered: Bool, isEnabled: Bool) -> Color {
+        switch self {
+        case .accent:
+            return hovered && isEnabled ? spice.opacity(0.34) : .clear
+        case .utility:
+            return hovered && isEnabled ? spice.opacity(0.34) : Color.white.opacity(0.11)
+        case .subtle:
+            return hovered && isEnabled ? Color.white.opacity(0.16) : .clear
+        case .destructive:
+            return hovered && isEnabled ? coralAlert.opacity(0.36) : .clear
+        }
+    }
+
+    var horizontalPadding: CGFloat {
+        self == .utility ? 8 : 6
+    }
+
+    var verticalPadding: CGFloat {
+        self == .utility ? 4 : 3
+    }
+}
+
+struct LauncherLink: ButtonStyle {
+    var tone: LauncherLinkTone = .accent
+    var font: Font = LauncherType.inlineLink
+
+    init(_ tone: LauncherLinkTone = .accent, font: Font = LauncherType.inlineLink) {
+        self.tone = tone
+        self.font = font
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        LinkBody(configuration: configuration, tone: tone, font: font)
+    }
+
+    private struct LinkBody: View {
+        let configuration: Configuration
+        let tone: LauncherLinkTone
+        let font: Font
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .font(font)
+                .lineLimit(1)
+                .foregroundStyle(tone.foreground(hovered: hovered, isEnabled: isEnabled))
+                .padding(.horizontal, tone.horizontalPadding)
+                .padding(.vertical, tone.verticalPadding)
+                .background(
+                    tone.background(hovered: hovered, isPressed: configuration.isPressed, isEnabled: isEnabled),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(tone.border(hovered: hovered, isEnabled: isEnabled), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.97 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct LauncherExternalLink: View {
+    let title: String
+    let destination: URL
+    var tone: LauncherLinkTone = .accent
+    var font: Font = LauncherType.inlineLink
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Link(destination: destination) {
+            Text(title)
+                .font(font)
+                .lineLimit(1)
+                .foregroundStyle(tone.foreground(hovered: hovered, isEnabled: true))
+                .padding(.horizontal, tone.horizontalPadding)
+                .padding(.vertical, tone.verticalPadding)
+                .background(
+                    tone.background(hovered: hovered, isPressed: false, isEnabled: true),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(tone.border(hovered: hovered, isEnabled: true), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
+    }
+}
+
+struct HeroLinkPill<Icon: View>: View {
+    let title: String
+    let destination: URL
+    let help: String
+    @ViewBuilder var icon: () -> Icon
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Link(destination: destination) {
+            HStack(spacing: 5) {
+                icon()
+                Text(title)
+            }
+            .font(LauncherType.microBadge)
+            .tracking(1.1)
+            .foregroundStyle(hovered ? .white : .white.opacity(0.84))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(
+                hovered ? spice.opacity(0.14) : obsidian.opacity(0.65),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(hovered ? spice.opacity(0.45) : .white.opacity(0.18), lineWidth: 1)
+            )
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
+        .help(help)
+    }
+}
+
+struct SidebarLink<Icon: View>: View {
+    let title: String
+    let destination: URL
+    let help: String
+    @ViewBuilder var icon: () -> Icon
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Link(destination: destination) {
+            HStack(spacing: 10) {
+                icon()
+                    .frame(width: 18)
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(hovered ? 0.96 : 0.78))
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(hovered ? 0.76 : 0.34))
+                    .offset(x: hovered ? 1.5 : 0, y: hovered ? -1.5 : 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+            .background(hovered ? Color.white.opacity(0.065) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
+        .help(help)
+    }
+}
+
+struct LauncherIconLink: View {
+    let systemImage: String
+    let destination: URL
+    let help: String
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Link(destination: destination) {
+            Image(systemName: systemImage)
+                .font(.callout)
+                .foregroundStyle(hovered ? spiceGlow : .white.opacity(0.65))
+                .padding(4)
+                .background(hovered ? spice.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(hovered ? spice.opacity(0.32) : .clear, lineWidth: 1))
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
+        .help(help)
+    }
+}
+
+struct LauncherDisclosureButton: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    var collapsedTitle: String? = nil
+    var expandedTitle: String? = nil
+
+    var body: some View {
+        let label = isExpanded ? (expandedTitle ?? title) : (collapsedTitle ?? title)
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(label)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    .animation(.easeInOut(duration: 0.16), value: isExpanded)
+            }
+        }
+        .buttonStyle(LauncherLink(.utility))
+    }
+}
+
+struct ControlButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.control)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(activeHover ? .white : .white.opacity(0.90))
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(
+                    configuration.isPressed
+                        ? basaltRaised.opacity(0.98)
+                        : (activeHover ? Color(red: 0.165, green: 0.145, blue: 0.128) : basaltRaised),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(activeHover ? spice.opacity(0.46) : Color.white.opacity(0.14), lineWidth: 1)
+                )
+                .shadow(color: activeHover ? spice.opacity(0.12) : .clear, radius: 6, x: 0, y: 2)
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct ControlPrimary: ButtonStyle {
+    enum Accent { case spice, ibad, destructive }
+    var accent: Accent = .spice
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, accent: accent)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let accent: Accent
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let top: Color = switch accent {
+            case .spice: spiceGlow
+            case .ibad: Color(red: 0.48, green: 0.82, blue: 0.98)
+            case .destructive: Color(red: 0.98, green: 0.46, blue: 0.40)
+            }
+            let bottom: Color = switch accent {
+            case .spice: spice
+            case .ibad: ibad
+            case .destructive: coralAlert
+            }
+            let fg: Color = accent == .destructive ? .white : obsidian
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.controlSelected)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(fg)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(
+                    LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .overlay(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(activeHover ? 0.11 : 0)))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(activeHover ? 0.46 : 0.24), lineWidth: 1))
+                .shadow(
+                    color: bottom.opacity(configuration.isPressed ? 0.10 : (activeHover ? 0.40 : 0.20)),
+                    radius: activeHover ? 10 : 7,
+                    x: 0,
+                    y: 2
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .opacity(isEnabled ? (configuration.isPressed ? 0.86 : 1.0) : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct ControlIconButton: ButtonStyle {
+    var size: CGFloat = 28
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, size: size)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(activeHover ? spiceGlow : .white.opacity(0.72))
+                .frame(width: size, height: size)
+                .background(
+                    activeHover ? spice.opacity(0.14) : basaltRaised.opacity(0.85),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(activeHover ? spice.opacity(0.42) : Color.white.opacity(0.12), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .opacity(isEnabled ? 1.0 : 0.40)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.95 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct SelectableChipButton: ButtonStyle {
+    var isSelected: Bool
+    var compact: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, isSelected: isSelected, compact: compact)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let isSelected: Bool
+        let compact: Bool
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            let hPad: CGFloat = compact ? 10 : 12
+            let vPad: CGFloat = compact ? 5 : 7
+            let shape = RoundedRectangle(cornerRadius: compact ? 8 : 8)
+            configuration.label
+                .font(compact ? LauncherType.controlSelected : LauncherType.controlSelected)
+                .lineLimit(1)
+                .foregroundStyle(isSelected ? obsidian : (activeHover ? .white : .white.opacity(0.84)))
+                .padding(.horizontal, hPad)
+                .padding(.vertical, vPad)
+                .background(
+                    isSelected
+                        ? AnyShapeStyle(LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom))
+                        : AnyShapeStyle(activeHover ? Color(red: 0.165, green: 0.145, blue: 0.128) : basaltRaised),
+                    in: shape
+                )
+                .overlay(shape.fill(Color.white.opacity(isSelected && activeHover ? 0.10 : 0)))
+                .overlay(
+                    shape.stroke(
+                        isSelected
+                            ? Color.white.opacity(activeHover ? 0.46 : 0.24)
+                            : (activeHover ? spice.opacity(0.46) : Color.white.opacity(0.12)),
+                        lineWidth: 1
+                    )
+                )
+                .shadow(color: isSelected && activeHover ? spice.opacity(0.28) : .clear, radius: 6, x: 0, y: 2)
+                .contentShape(shape)
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct HaytTextFieldChrome: ViewModifier {
+    var minHeight: CGFloat = 28
+    @ViewState private var hovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .font(.callout)
+            .foregroundStyle(isEnabled ? Color.white.opacity(0.94) : Color.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(minHeight: minHeight)
+            .background(
+                hovered && isEnabled ? Color(red: 0.145, green: 0.130, blue: 0.116) : basaltRaised,
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(hovered && isEnabled ? spice.opacity(0.38) : Color.white.opacity(0.13), lineWidth: 1)
+            )
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+            .onHover { hovered = $0 }
+    }
+}
+
+extension View {
+    func haytTextField(minHeight: CGFloat = 28) -> some View {
+        modifier(HaytTextFieldChrome(minHeight: minHeight))
+    }
+}
+
+struct HaytSegment<Value: Hashable>: Identifiable {
+    let value: Value
+    let label: String
+    var id: Value { value }
+}
+
+struct HaytSegmentedControl<Value: Hashable>: View {
+    let items: [HaytSegment<Value>]
+    @Binding var selection: Value
+    var accessibilityLabel: String = ""
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(items) { item in
+                SegmentButton(
+                    label: item.label,
+                    selected: selection == item.value,
+                    isEnabled: isEnabled
+                ) {
+                    if selection != item.value {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selection = item.value
+                        }
+                    }
+                }
+            }
+        }
+        .padding(3)
+        .background(basaltRaised, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.11), lineWidth: 1))
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private struct SegmentButton: View {
+        let label: String
+        let selected: Bool
+        let isEnabled: Bool
+        let action: () -> Void
+        @ViewState private var hovered = false
+
+        var body: some View {
+            Button(action: action) {
+                Text(label)
+                    .font(selected ? LauncherType.controlSelected : LauncherType.control)
+                    .lineLimit(1)
+                    .foregroundStyle(selected ? obsidian : (hovered && isEnabled ? .white : .white.opacity(0.76)))
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                    .background(
+                        selected
+                            ? AnyShapeStyle(LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom))
+                            : AnyShapeStyle(hovered && isEnabled ? Color.white.opacity(0.07) : Color.clear),
+                        in: RoundedRectangle(cornerRadius: 6.5)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6.5)
+                            .stroke(selected ? Color.white.opacity(0.24) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6.5))
+                    .animation(.easeInOut(duration: 0.14), value: hovered)
+            }
+            .buttonStyle(.plain)
+            .disabled(!isEnabled)
+            .onHover { hovered = $0 }
+            .pointerStyle(.link)
+        }
+    }
+}
+
+struct LauncherSectionDisclosure<Header: View, Content: View>: View {
+    @Binding var isExpanded: Bool
+    @ViewBuilder var header: () -> Header
+    @ViewBuilder var content: () -> Content
+    @ViewState private var hovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    header()
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(isExpanded || hovered ? spiceGlow : .white.opacity(0.58))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .animation(.easeInOut(duration: 0.16), value: isExpanded)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(hovered ? Color.white.opacity(0.055) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .pointerStyle(.link)
+
+            if isExpanded {
+                content()
+                    .padding(.top, 8)
+            }
+        }
+    }
+}
+
+struct DropdownChoice: Equatable {
+    let value: String?
+    let label: String
+    let disabled: Bool
+
+    init(_ value: String?, _ label: String, disabled: Bool = false) {
+        self.value = value
+        self.label = label
+        self.disabled = disabled
+    }
+}
+
+struct HaytDropdown: View {
+    let items: [DropdownChoice]
+    let selection: String?
+    var width: CGFloat = 215
+    var separatorAfterFirst: Bool = true
+    let accessibilityLabel: String
+    var disabledTooltip: String? = nil
+    let onSelect: (String?) -> Void
+
+    @ViewState private var isOpen = false
+    @ViewState private var hovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var effectiveItems: [DropdownChoice] {
+        var list = items
+        if let sel = selection, !list.contains(where: { $0.value == sel }) {
+            list.append(DropdownChoice(sel, sel))
+        }
+        return list
+    }
+
+    private var selectedLabel: String {
+        let list = effectiveItems
+        if let match = list.first(where: { $0.value == selection }) {
+            return match.label
+        }
+        return list.first?.label ?? ""
+    }
+
+    var body: some View {
+        let list = effectiveItems
+        let activeHover = hovered && isEnabled
+        Button {
+            if isEnabled {
+                isOpen.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(selectedLabel)
+                    .font(LauncherType.control)
+                    .foregroundStyle(isEnabled ? (activeHover || isOpen ? .white : .white.opacity(0.90)) : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(isEnabled ? (isOpen || activeHover ? spiceGlow : .white.opacity(0.62)) : .secondary.opacity(0.6))
+                    .rotationEffect(.degrees(isOpen ? 180 : 0))
+            }
+            .padding(.horizontal, 10)
+            .frame(width: width, height: 28)
+            .background(
+                isOpen
+                    ? Color(red: 0.165, green: 0.145, blue: 0.128)
+                    : (activeHover ? Color(red: 0.155, green: 0.138, blue: 0.122) : basaltRaised),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(
+                        isOpen
+                            ? spice.opacity(0.55)
+                            : (activeHover ? spice.opacity(0.42) : Color.white.opacity(0.12)),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .opacity(isEnabled ? 1.0 : 0.50)
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+            .animation(.easeInOut(duration: 0.16), value: isOpen)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
+        .help((!isEnabled ? disabledTooltip : nil) ?? selectedLabel)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(selectedLabel)
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            HaytDropdownPopover(
+                items: list,
+                selection: selection,
+                width: width,
+                separatorAfterFirst: separatorAfterFirst,
+                onSelect: { value in
+                    isOpen = false
+                    if value != selection {
+                        onSelect(value)
+                    }
+                }
+            )
+            .padding(8)
+            .background(basalt)
+            .presentationBackground(basalt)
+        }
+    }
+}
+
+private struct HaytDropdownPopover: View {
+    let items: [DropdownChoice]
+    let selection: String?
+    let width: CGFloat
+    let separatorAfterFirst: Bool
+    let onSelect: (String?) -> Void
+
+    @ViewState private var highlightedIndex: Int? = nil
+    @FocusState private var menuFocused: Bool
+
+    private func firstEnabledIndex() -> Int? {
+        items.firstIndex(where: { !$0.disabled })
+    }
+
+    private func moveHighlight(step: Int) {
+        guard !items.isEmpty else { return }
+        let start = highlightedIndex ?? items.firstIndex(where: { $0.value == selection && !$0.disabled }) ?? -1
+        for offset in 1...items.count {
+            let candidate = (start + step * offset + items.count * 2) % items.count
+            if !items[candidate].disabled {
+                highlightedIndex = candidate
+                return
+            }
+        }
+    }
+
+    var body: some View {
+        let rows = VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                if separatorAfterFirst && idx == 1 && items.first?.value == nil {
+                    Divider()
+                        .overlay(Color.white.opacity(0.08))
+                        .padding(.vertical, 2)
+                }
+                HaytDropdownRow(
+                    label: item.label,
+                    selected: item.value == selection,
+                    highlighted: highlightedIndex == idx,
+                    disabled: item.disabled,
+                    onHoverChanged: { inside in
+                        if inside && !item.disabled {
+                            highlightedIndex = idx
+                        } else if !inside && highlightedIndex == idx {
+                            highlightedIndex = nil
+                        }
+                    }
+                ) {
+                    onSelect(item.value)
+                }
+            }
+        }
+        .frame(minWidth: max(width, 185), maxWidth: max(width + 75, 290))
+
+        Group {
+            if items.count > 10 {
+                ScrollView {
+                    rows
+                }
+                .frame(maxHeight: 320)
+            } else {
+                rows
+            }
+        }
+        .focusable()
+        .focused($menuFocused)
+        .focusEffectDisabled()
+        .onAppear {
+            highlightedIndex = items.firstIndex(where: { $0.value == selection && !$0.disabled }) ?? firstEnabledIndex()
+            menuFocused = true
+        }
+        .onKeyPress(.downArrow) {
+            moveHighlight(step: 1)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveHighlight(step: -1)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            if let idx = highlightedIndex, items.indices.contains(idx), !items[idx].disabled {
+                onSelect(items[idx].value)
+                return .handled
+            }
+            return .ignored
+        }
+    }
+}
+
+private struct HaytDropdownRow: View {
+    let label: String
+    let selected: Bool
+    let highlighted: Bool
+    let disabled: Bool
+    let onHoverChanged: (Bool) -> Void
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(selected ? spiceGlow : .clear)
+                    .frame(width: 14)
+                Text(label)
+                    .font(selected ? LauncherType.controlSelected : LauncherType.control)
+                    .foregroundStyle(
+                        disabled
+                            ? Color.secondary.opacity(0.55)
+                            : (selected ? spiceGlow : Color.white.opacity(0.92))
+                    )
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                highlighted && !disabled
+                    ? spice.opacity(0.14)
+                    : (selected ? spice.opacity(0.08) : .clear),
+                in: RoundedRectangle(cornerRadius: 7)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7))
+            .animation(.easeInOut(duration: 0.14), value: highlighted)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { onHoverChanged($0) }
+        .pointerStyle(.link)
     }
 }
 

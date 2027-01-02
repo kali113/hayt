@@ -138,18 +138,20 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
-/// Root SRV of a mesh program run as compute: the draw's record in the scratch ring
-/// (`Options::mesh_pull`; past every title root parameter).
+/// Root SRV (`t247` in [`ROOT_CBV_SPACE`]) holding the per-draw mesh-pull
+/// record written by the Metal bridge before dispatch: dword 0 is the byte
+/// offset of the draw's first vertex in [`PULL_RING`], dword 1 is the byte
+/// offset of its first primitive's indices, and dword 2 is the draw's first
+/// vertex index from the start of [`PULL_RING`].
 pub const PULL_RECORD: u8 = 247;
-/// Root UAV of the same: the scratch ring (and the root SRV of its vertex program).
+/// Root UAV (compute) / SRV (vertex) `246` in [`ROOT_CBV_SPACE`] referencing
+/// the Metal bridge's mesh-pull scratch ring.
 pub const PULL_RING: u8 = 246;
-/// The container part with that vertex program.
-pub const PULL_PART: &[u8; 4] = b"VPUL";
-/// Bytes of one primitive's three indices in the ring.
+/// Byte size of one triangle's three 32-bit indices in [`PULL_RING`].
 pub const PULL_INDEX_BYTES: u32 = 12;
-/// The root SRV slot (`t245` in [`ROOT_CBV_SPACE`]) of the table of a run of merged mesh draws
-/// (`emit::Options::mesh_run`).
-pub const RUN_TABLE: u8 = 245;
+/// Container part FourCC holding the vertex-pull program inside a lowered
+/// compute mesh-pull container (`emit::pull_parts`).
+pub const PULL_PART: [u8; 4] = *b"VPUL";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits
@@ -393,6 +395,9 @@ pub(crate) struct Shader {
     /// Set when lowering emitted a TBDR raster-order-group 64-bit typed texture
     /// atomic (`air_direct` + `hair_order` + `!native_atomics`).
     pub used_hair_order: bool,
+    /// When `true`, emit this compute shader without fast-math binop flags so
+    /// lowered mesh-pull positions match vertex/mesh geometry stages exactly.
+    pub mesh_pull_precise: bool,
 }
 
 impl Shader {
@@ -468,6 +473,7 @@ impl Shader {
             own_reads: OWN_READS.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
             used_hair_order: false,
+            mesh_pull_precise: false,
         }
     }
 
@@ -973,8 +979,11 @@ impl Shader {
             }
         }
         // Mac (`Options::number_chains`): the chains as the lowering makes them,
-        // so that the clean-up finds what a table leaves unread.
+        // so that the clean-up finds what a table leaves unread. This and the
+        // rewrites below leave a mesh program run as compute as it is: its
+        // positions must match the mesh stage's.
         let chains = NUMBER_CHAINS.with(std::cell::Cell::get)
+            && !self.mesh_pull_precise
             && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none());
         if chains {
             self.m.tabulate_number_chains();
@@ -1005,6 +1014,7 @@ impl Shader {
         }
         // Mac (`Options::guard_chains`): guards that a branch on all their conditions settled.
         if GUARD_CHAINS.with(std::cell::Cell::get)
+            && !self.mesh_pull_precise
             && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none())
             && self.m.settle_guard_chains() != 0
             && passes != 0
@@ -1035,15 +1045,15 @@ impl Shader {
             self.m.join_reads(self.join_reads);
         }
         // Mac (`Options::light_descalar`): after the clean-up, which would undo it.
-        if self.light_descalar && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
+        if self.light_descalar && !self.mesh_pull_precise && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
             self.m.light_descalar();
         }
         // Mac (`Options::last_step`): after the clean-up, which makes the two values one of a kind.
-        if LAST_STEP.with(std::cell::Cell::get) && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none()) {
+        if LAST_STEP.with(std::cell::Cell::get) && !self.mesh_pull_precise && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none()) {
             self.m.last_step();
         }
         // Mac (`Options::root_powers`).
-        if ROOT_POWERS.with(std::cell::Cell::get) && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none()) {
+        if ROOT_POWERS.with(std::cell::Cell::get) && !self.mesh_pull_precise && (self.pixel || self.threads.is_some() && self.mesh.is_none() && self.gs.is_none()) {
             self.m.root_powers();
         }
         // The flags of what lowering made, as the module writes it: what only
@@ -1440,7 +1450,7 @@ impl Shader {
             if let Some(threads) = self.threads
                 && self.mesh.is_none()
             {
-                super::air::emit_compute_hair(&self.m, threads, &slots, air_bounds_check)
+                super::air::emit_compute_hair_opts(&self.m, threads, &slots, air_bounds_check, self.mesh_pull_precise)
             } else {
                 let stage = if self.mesh.is_some() {
                     super::air::metallib::StageKind::Mesh

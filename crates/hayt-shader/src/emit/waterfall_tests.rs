@@ -98,7 +98,6 @@ fn build(words: &[u32], buffers: bool, nonuniform_handles: u32) -> HostShader {
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
-        reach: Default::default(),
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
     };

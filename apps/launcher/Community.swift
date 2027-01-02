@@ -61,12 +61,12 @@ struct CommunityPresets: View {
                             s.settings = previous
                             undoSettings = nil
                             store.message = "Previous launch options restored."
-                        }.buttonStyle(.link)
+                        }.buttonStyle(LauncherLink(.accent))
                     }
                     Button("OK") {
                         store.message = nil
                         undoSettings = nil
-                    }.buttonStyle(.link)
+                    }.buttonStyle(LauncherLink(.accent))
                 }.padding(12).background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             mine
@@ -208,25 +208,29 @@ struct CommunityPresets: View {
             Panel {
                 Text("Save the current launch options").font(.headline)
                 HStack {
-                    TextField("Name, e.g. Quiet 720p for travel", text: $saveName).textFieldStyle(.roundedBorder)
+                    TextField("Name, e.g. Quiet 720p for travel", text: $saveName).haytTextField()
                     Button("Save") {
                         store.save(SavedConfig(name: saveName.trimmingCharacters(in: .whitespaces), from: s.settings))
                         saveName = ""
-                    }.disabled(saveName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    .buttonStyle(ControlPrimary(accent: .spice))
+                    .disabled(saveName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 Divider()
                 Text("Or paste a line of switches").font(.headline)
                 Text("Updates only the switches you paste and keeps your other settings intact. Accepts HAYT_* switches and prefixed switches from other launchers.")
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("RAYS='1' HAYT_OUTPUT='1920x1080' …", text: $importText, axis: .vertical)
-                    .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.system(.caption, design: .monospaced))
+                    .lineLimit(1...4)
+                    .haytTextField(minHeight: 34)
+                    .font(.system(.caption, design: .monospaced))
                 let importEmpty = importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 HStack(spacing: 8) {
                     Button("Merge into Current") { importSwitchLine(mergeNow: true) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(spice)
+                        .buttonStyle(ControlPrimary(accent: .spice))
                         .disabled(importEmpty || s.running)
                     Button("Save as Preset") { importSwitchLine(mergeNow: false) }
+                        .buttonStyle(ControlButton())
                         .disabled(importEmpty)
                 }
             }
@@ -303,7 +307,9 @@ struct CommunityPresets: View {
                     s.settings = c.apply(to: previous)
                     undoSettings = previous
                     store.message = "Applied “\(c.name)”. Your previous settings were backed up below."
-                }.disabled(s.running)
+                }
+                .buttonStyle(ControlPrimary(accent: .spice))
+                .disabled(s.running)
                 copyButton(id: c.id.uuidString, text: line).disabled(line.isEmpty)
                 Spacer()
                 Menu {
@@ -318,7 +324,7 @@ struct CommunityPresets: View {
             if renaming?.id == c.id {
                 HStack(spacing: 8) {
                     TextField("Preset name", text: $newName)
-                        .textFieldStyle(.roundedBorder)
+                        .haytTextField()
                     Button("Save") {
                         let trimmed = newName.trimmingCharacters(in: .whitespaces)
                         if !trimmed.isEmpty {
@@ -358,6 +364,7 @@ struct CommunityPresets: View {
             copiedID = id
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if copiedID == id { copiedID = nil } }
         }
+        .buttonStyle(ControlButton())
     }
 
     private func copy(_ text: String) {
@@ -391,9 +398,12 @@ private struct ConfigFiles: View {
                 Button { exportFile() } label: {
                     Label(configText("Export Configuration…", "导出配置…"), systemImage: "square.and.arrow.up")
                 }
+                .buttonStyle(ControlButton())
                 Button { importFile() } label: {
                     Label(configText("Import Configuration…", "导入配置…"), systemImage: "square.and.arrow.down")
-                }.disabled(s.running)
+                }
+                .buttonStyle(ControlButton())
+                .disabled(s.running)
                 if exported {
                     Label(configText("Exported", "已导出"), systemImage: "checkmark").foregroundStyle(ibad)
                 }
@@ -436,6 +446,7 @@ private struct ConfigFiles: View {
                 HStack {
                     Spacer()
                     Button(configText("Cancel", "取消"), role: .cancel) { pending = nil }
+                        .buttonStyle(SecondaryCapsule())
                         .keyboardShortcut(.cancelAction)
                     Button(configText("Apply Changes", "应用更改")) {
                         pending = nil

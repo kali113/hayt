@@ -61,12 +61,12 @@ pub enum Call {
     Configure = 31,
     WindowDisplay = 32,
     PinMemory = 33,
-    /// Always-on anti-lag (entry 34).
-    AntiLag = 34,
-    /// macOS does not read ahead in an open file (entry 35).
-    ReadAheadOff = 35,
-    /// Many handles released in one call (entry 36).
-    ReleaseMany = 36,
+    /// Many handles released in one call (entry 34).
+    ReleaseBatch = 34,
+    /// Always-on anti-lag (entry 35).
+    AntiLag = 35,
+    /// macOS does not read ahead in an open file (entry 36).
+    ReadAheadOff = 36,
     /// The heaps of streamed textures emptied one by one (entry 37).
     HeapEmpty = 37,
 }
@@ -86,7 +86,7 @@ pub struct HeapEmptyArgs {
     pub total_used: u64,
 }
 
-/// `anti_lag`'s (index 34, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is
+/// `anti_lag`'s (index 35, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is
 /// over. `apart` 0: there is none.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
@@ -519,6 +519,13 @@ pub struct ReleaseArgs {
     pub handle: u64,
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct ReleaseBatchArgs {
+    pub handles: u64,
+    pub count: u64,
+}
+
 /// Set in `InitArgs::flags`: keep binary archives read-only.
 pub const INIT_ARCHIVE_READONLY: u64 = 1;
 /// Set in `InitArgs::flags`: offline archive-only prebuild mode.
@@ -949,7 +956,7 @@ impl Bridge {
         (a.ok != 0).then_some(*a)
     }
 
-    /// Runs entry 35 (`read_ahead_off`): macOS no longer reads ahead in the open file `handle`, whose own name is
+    /// Runs entry 36 (`read_ahead_off`): macOS no longer reads ahead in the open file `handle`, whose own name is
     /// `name`. Loads the bridge if needed without initializing Metal. Whether the file was marked.
     pub fn read_ahead_off(handle: usize, name: &str) -> bool {
         #[repr(C)]
@@ -962,7 +969,7 @@ impl Bridge {
             return false;
         };
         let mut a = Args { handle: handle as u64, name: name.as_ptr() as u64, ok: 0 };
-        // SAFETY: `Args` matches entry 35 (`struct read_ahead_args`); `name` outlives the call.
+        // SAFETY: `Args` matches entry 36 (`struct read_ahead_args`); `name` outlives the call.
         unsafe { bridge.call(Call::ReadAheadOff, &mut a) };
         a.ok != 0
     }

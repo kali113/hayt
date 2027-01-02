@@ -56,6 +56,7 @@ struct DualSenseControls: View {
             }
             Spacer()
             Button("Configure…") { showing = true }
+                .buttonStyle(ControlButton())
                 .accessibilityLabel("Configure DualSense")
                 .sheet(isPresented: $showing) { DualSenseSettings(settings: $settings, seed: seed) }
         }
@@ -79,7 +80,7 @@ private struct DualSenseSettings: View {
                 Text("DualSense").font(.title2.bold())
                 Spacer()
                 Button("Reset DualSense") { reset = true }
-                    .buttonStyle(.link)
+                    .buttonStyle(LauncherLink(.accent))
                     .disabled(reset)
             }
             if reset {
@@ -106,7 +107,9 @@ private struct DualSenseSettings: View {
             HStack {
                 Text("Changes apply on the next launch.").foregroundStyle(.secondary)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Done") { dismiss() }
+                    .buttonStyle(Primary())
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20).frame(width: 720, height: 600)
@@ -136,7 +139,7 @@ struct PadPanel: View {
                 if settings.padValue("HAYT_HOST_PADS") == "0" {
                     Label("Return to Controls and turn on Game controllers.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
-                } else if settings.padValue("HAYT_DUALSENSE") == "1" && settings.padValue("HAYT_DUALSENSE_FEEDBACK") == "0" {
+                } else if settings.padNativeInputEnabled() && settings.padValue("HAYT_DUALSENSE_FEEDBACK") == "0" {
                     Label("Turn on Native feedback under Advanced → Input and prompts.", systemImage: "info.circle")
                 }
                 if let problem = settings.padProblem {
@@ -144,16 +147,15 @@ struct PadPanel: View {
                 }
             }.font(.callout).fixedSize(horizontal: false, vertical: true)
             group("Basic", settings.padBasics)
-            DisclosureGroup(isExpanded: $expanded) {
-                advanced.padding(.top, 12)
-            } label: {
+            LauncherSectionDisclosure(isExpanded: $expanded) {
                 HStack {
                     Text("Advanced").font(.headline)
                     Spacer()
                     Text("Driving, USB audio, radio and more").font(.callout).foregroundStyle(.secondary)
                 }
+            } content: {
+                advanced
             }
-            .tint(spice)
             Text("Saved F10 choices take priority. Choose Default in F10 to use the launcher setting.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -176,7 +178,7 @@ struct PadPanel: View {
                     TextField("RRGGBB", text: Binding(
                         get: { settings.values[PadOptions.rgb] ?? "" },
                         set: { settings.values[PadOptions.rgb] = $0.isEmpty ? nil : $0 }
-                    )).textFieldStyle(.roundedBorder).frame(width: 215)
+                    )).haytTextField().frame(width: 215)
                         .accessibilityLabel("Custom light color, six hexadecimal digits")
                         .accessibilityHint(colorHelp)
                         .disabled(colorReason != nil)
@@ -219,7 +221,7 @@ struct PadPanel: View {
                         }
                         .help(reason ?? option.id)
                         Spacer()
-                        FixedWidthPopUpButton(
+                        HaytDropdown(
                             items: [DropdownChoice(nil, settings.padDefault(option))]
                                 + option.choices.map { DropdownChoice($0.0, $0.1) },
                             selection: settings.values[option.id],

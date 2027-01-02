@@ -10,6 +10,9 @@ grep -q 'RtLane = 52,' "$root/crates/hayt-gpu/src/metal/stream.rs"
 grep -q 'RtJoin = 53,' "$root/crates/hayt-gpu/src/metal/stream.rs"
 grep -q 'K_RT_LANE = 52,' "$root/bridge/metal/bridge-pipelines.h"
 grep -q 'K_RT_JOIN = 53,' "$root/bridge/metal/bridge-pipelines.h"
+grep -q 'fn mark_pass_traces(' "$root/crates/hayt-gpu/src/metal/stream.rs"
+grep -q 'if ((header >> 32) & 1) { M4_LANE_JOIN();' "$root/bridge/metal/mtl4-cmd-submit.h"
+grep -q 'if ((nh >> 32) & 1) merged_traces = 1;' "$root/bridge/metal/mtl4-cmd-submit.h"
 
 cat > "$tmp/check.m" <<'OBJC'
 #import <Foundation/Foundation.h>

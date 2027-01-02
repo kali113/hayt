@@ -354,10 +354,6 @@ mod image_fuzz_tests;
 mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
-#[cfg(test)]
-mod mesh_pull_tests;
-#[cfg(test)]
-mod mesh_run_tests;
 mod mesh_size;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
@@ -403,14 +399,12 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use lower::{RUN_DIRECT, RUN_FIRST, RUN_GROUPS, RUN_GROUPS_MOST, RUN_MOST, RUN_SOURCE, RUN_SUM_CONSTANTS, RUN_USER};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, DESC_ENTRY_BYTES, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, RUN_TABLE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
-    PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
@@ -719,8 +713,6 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
-    /// What its code may reach, through whatever it takes its views from.
-    pub reach: Reach,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
@@ -736,52 +728,7 @@ pub struct HostShader {
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
 }
 
-/// What a program's code may reach ([`HostShader::reach`]): `false` where it certainly does not.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Reach {
-    /// It writes a buffer or a texture, whether through a table, the heap, a root view or title
-    /// memory (the page marks count too).
-    pub stores: bool,
-    /// It reads a texture. (Typed buffers are buffers.)
-    pub textures: bool,
-}
-
 impl HostShader {
-    /// Whether the host binds `other` as it binds this program: the arguments made for one are
-    /// the other's. (Everything but the code itself.)
-    pub fn binds_as(&self, other: &HostShader) -> bool {
-        let HostShader {
-            stage,
-            dxil: _,
-            user_data,
-            samplers,
-            static_samplers,
-            root_cbvs,
-            root_srvs,
-            root_uavs,
-            root_srv_bytes,
-            memory,
-            memory_writes,
-            view_addresses,
-            heap,
-            heap_writes,
-            reach: _,
-            view_marks,
-            host_reads,
-        } = self;
-        *stage == other.stage
-            && *user_data == other.user_data
-            && *samplers == other.samplers
-            && *static_samplers == other.static_samplers
-            && *root_cbvs == other.root_cbvs
-            && *root_srvs == other.root_srvs
-            && *root_uavs == other.root_uavs
-            && *root_srv_bytes == other.root_srv_bytes
-            && [*memory, *memory_writes, *view_addresses, *heap, *heap_writes, *view_marks]
-                == [other.memory, other.memory_writes, other.view_addresses, other.heap, other.heap_writes, other.view_marks]
-            && *host_reads == other.host_reads
-    }
-
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -868,15 +815,6 @@ pub struct UserData {
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
-    /// A mesh program emitted as a compute program that writes its vertices and
-    /// indices to a scratch ring, with the vertex program that reads them back
-    /// (in a part of the container, [`pull_split`]). The translation differs, so the shader cache
-    /// keys on it.
-    pub mesh_pull: bool,
-    /// With `mesh_pull`: the channels of a vertex the pixel program does not read, four bits a row
-    /// of the signature ([`pull_unread`]). They are not written to the ring, and the vertex program
-    /// gives 0 there. In the shader cache's key.
-    pub pull_unread: u128,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1301,21 +1239,16 @@ pub struct Options {
     /// Mirrors `HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`.
     pub air_bounds_graphics_only: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
-    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 8+).
+    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
     pub native_atomics: bool,
     /// Use TBDR raster order group 0 with per-texture fences for pixel-local
     /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
-    /// and `native_atomics` is off (Apple 7).
+    /// and `native_atomics` is off (Apple 7/8).
     pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
-    /// A mesh program for a run of up to [`RUN_MOST`] neighbouring mesh draws that differ only in
-    /// their user data, drawn as one: its thread groups take their draw's group number and user
-    /// data from the run's table, root SRV `t`[`RUN_TABLE`] (`lower::mesh_run`). Other stages
-    /// ignore it. The shader cache keys on it. Mac.
-    pub mesh_run: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1346,6 +1279,18 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Lower eligible mesh shaders as compute + vertex-pull (`VPUL` part) for
+    /// Apple GPU families 7–8 (opt-in; see NOTICE). Keys the shader cache.
+    pub mesh_pull: bool,
+    /// With [`Options::mesh_pull`]: allow `SV_ClipDistance` outputs in the
+    /// lowered compute + vertex-pull pair. Keys the shader cache.
+    pub mesh_pull_clip: bool,
+    /// With [`Options::mesh_pull`]: retain only the listed arbitrary vertex
+    /// output channels in [`PULL_RING`] (`HAYT_METAL_PULL_LEAN=reads,f16`).
+    pub pull_keep: Option<PullKeep>,
+    /// With [`Options::mesh_pull`]: emit each thread's primitive indices once
+    /// after its last reachable export (`HAYT_METAL_PULL_ONCE=1`). Keys the shader cache.
+    pub mesh_pull_once: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1456,12 +1401,6 @@ impl MeshOutputs {
     }
 }
 
-/// Mac: the program that adds up the groups of a run of merged mesh draws ([`Options::mesh_run`]), as a
-/// container with its Direct-AIR part; its constants are [`RUN_SUM_CONSTANTS`] dwords.
-pub fn mesh_run_sum(bounds_check: bool) -> Vec<u8> {
-    lower::run_sum_program(bounds_check)
-}
-
 /// The declared outputs of a translated mesh shader: the counts from its
 /// `PSV0` part, the elements from its `OSG1` and `PSG1`. None for other
 /// stages or a container without them. The parts list the elements by
@@ -1487,6 +1426,176 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
         }
     };
     Some(MeshOutputs::of(&elements(FourCC::OSG1)?, &elements(FourCC::PSG1)?, half(12), half(14)))
+}
+
+/// Extracts `(vertex_stride_bytes, vertex_container, compute_container)` from a
+/// lowered compute mesh-pull container (`PULL_PART`).
+pub fn pull_parts(dxil: &[u8]) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let (data, rest) = lower::mesh::take_part(dxil, &shader::PULL_PART)?;
+    let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    Some((stride, data[4..].to_vec(), rest))
+}
+
+/// Returns whether translated mesh shader `dxil` is eligible for compute mesh-pull.
+pub fn mesh_pullable(dxil: &[u8]) -> bool {
+    mesh_pullable_with(dxil, false)
+}
+
+/// Like [`mesh_pullable`], optionally allowing `SV_ClipDistance` outputs.
+pub fn mesh_pullable_with(dxil: &[u8], clip: bool) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    let elements = |fourcc| -> Option<Vec<container::SigElement>> {
+        match c.part(fourcc) {
+            Some(part) => signature(part.data).ok(),
+            None => Some(Vec::new()),
+        }
+    };
+    mesh_outputs(dxil).is_some()
+        && matches!(
+            (elements(FourCC::OSG1), elements(FourCC::PSG1)),
+            (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p, clip).is_none()
+        )
+}
+
+/// Per-output kept channel spans for `HAYT_METAL_PULL_LEAN=reads,f16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PullKeep {
+    pub count: u8,
+    pub masks: [u8; 32],
+    /// When true, console 16-bit float arbitrary outputs stay packed two per
+    /// 32-bit dword in [`PULL_RING`] and are widened by the vertex-pull shader.
+    pub half: bool,
+}
+
+/// Result of analyzing a paired pixel shader against a mesh-pull vertex program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullKept {
+    Lean(PullKeep),
+    Whole,
+    Refused(&'static str),
+}
+
+impl PullKept {
+    pub fn lean(self) -> Option<PullKeep> {
+        match self {
+            PullKept::Lean(keep) => Some(keep),
+            _ => None,
+        }
+    }
+}
+
+/// Computes which vertex output channels a paired pixel shader actually reads
+/// so the compute mesh-pull form can omit unread channels from [`PULL_RING`].
+pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
+    let Some(outputs) = Container::parse(vertex)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())
+    else {
+        return PullKept::Refused("vertex outputs unreadable");
+    };
+    if outputs.len() > 32 {
+        return PullKept::Refused("more than 32 vertex outputs");
+    }
+    let reads = match pixel {
+        None => lower::KeptOutputs::new(),
+        Some(ps) => {
+            let Ok(c) = Container::parse(ps) else {
+                return PullKept::Refused("pixel container unreadable");
+            };
+            let Some(isg) = c.part(FourCC::ISG1) else {
+                return PullKept::Refused("pixel input signature missing");
+            };
+            let Ok(inputs) = signature(isg.data) else {
+                return PullKept::Refused("pixel input signature unreadable");
+            };
+            if inputs.iter().any(|e| VERTEX_DELTAS.contains(&e.name.as_str())) {
+                return PullKept::Refused("pixel shader reads vertex deltas");
+            }
+            let Ok(reads) = pixel_input_reads(ps) else {
+                return PullKept::Refused("pixel input reads unreadable");
+            };
+            for inp in inputs.iter().filter(|e| e.kind == 0) {
+                let key = (inp.name.to_ascii_uppercase(), inp.index);
+                let used = reads.get(&key).copied().unwrap_or(0);
+                if used == 0 {
+                    continue;
+                }
+                let ok = outputs.iter().any(|o| {
+                    o.kind == 0
+                        && o.row == inp.row
+                        && o.name.eq_ignore_ascii_case(&inp.name)
+                        && o.index == inp.index
+                        && (used >> o.col) & ((1u8 << o.cols) - 1) != 0
+                });
+                if !ok {
+                    return PullKept::Refused("pixel input unmatched in vertex outputs");
+                }
+            }
+            reads
+        }
+    };
+    let mut keep = PullKeep {
+        count: outputs.len() as u8,
+        masks: [0; 32],
+        half: false,
+    };
+    let mut less = false;
+    for (k, e) in outputs.iter().enumerate() {
+        let all = lower::mesh::all_channels(e);
+        keep.masks[k] = if e.kind != 0 {
+            all
+        } else {
+            let read = reads
+                .get(&(e.name.to_ascii_uppercase(), e.index))
+                .copied()
+                .unwrap_or(0);
+            lower::mesh::kept_run((read >> e.col) & all)
+        };
+        less |= keep.masks[k] != all;
+    }
+    if less {
+        PullKept::Lean(keep)
+    } else {
+        PullKept::Whole
+    }
+}
+
+/// Returns a [`PullKeep`] retaining every channel of every vertex output in
+/// `vertex` (`half: false`), so `HAYT_METAL_PULL_LEAN=f16` can pack 16-bit
+/// outputs without pruning unread channels.
+pub fn pull_keep_all(vertex: &[u8]) -> Option<PullKeep> {
+    let outputs = Container::parse(vertex)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())?;
+    let count = u8::try_from(outputs.len()).ok().filter(|&n| n <= 32)?;
+    let mut masks = [0u8; 32];
+    for (k, e) in outputs.iter().enumerate() {
+        masks[k] = lower::mesh::all_channels(e);
+    }
+    Some(PullKeep {
+        count,
+        masks,
+        half: false,
+    })
+}
+
+/// Returns whether the raw console mesh container `raw_container` has at least
+/// one kept 16-bit float output that `PullKeep { half: true, ..*keep }` packs.
+/// Shaders with none stay on `half: false` so they share the `reads` cache key.
+pub fn pull_packs(raw_container: &[u8], keep: &PullKeep) -> bool {
+    let Some(outputs) = Container::parse(raw_container)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())
+    else {
+        return false;
+    };
+    let half = PullKeep { half: true, ..*keep };
+    lower::mesh::pull_places(&outputs, Some(&half))
+        .0
+        .iter()
+        .any(|p| p.is_some_and(|p| p.packed))
 }
 
 struct Prepared<'a> {
@@ -1597,80 +1706,6 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
-}
-
-pub use lower::{
-    PULL_CROWDED_AT, PULL_CURSOR_AT, PULL_DISPATCH_AT, PULL_DRAW_AT, PULL_OVERFLOWS_AT, PULL_PREP_CONSTANTS, PULL_RECORD_BYTES, PULL_RECORDS_AT,
-};
-
-/// The container of the program that claims a pulled draw's place in the ring (`lower::mesh`).
-pub fn mesh_pull_prep(bounds_check: bool) -> Vec<u8> {
-    lower::pull_prep_program(bounds_check)
-}
-
-/// Takes the vertex program out of a [`Options::mesh_pull`] translation (the cache keeps the
-/// two together): the bytes of a vertex and its container.
-pub fn pull_split(host: &mut HostShader) -> Option<(u32, Vec<u8>)> {
-    let (data, rest) = take_part(&host.dxil, PULL_PART)?;
-    host.dxil = rest;
-    let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
-    Some((stride, data[4..].to_vec()))
-}
-
-/// [`Options::pull_unread`] of a mesh program drawn with pixel program `pixel` (or with none), from
-/// both programs' translations: 0, every channel is written, where it is not plain that each thing
-/// the pixel program reads is one the mesh program names. After ZverDVD's
-/// `VICTORY_METAL_PULL_LEAN=reads` (GPL-3.0-or-later; see NOTICE).
-pub fn pull_unread(mesh: &[u8], pixel: Option<&[u8]>) -> u128 {
-    let list = |dxil: &[u8], part| {
-        let c = Container::parse(dxil).ok()?;
-        signature(c.part(part)?.data).ok()
-    };
-    let unread = || {
-        let outputs = list(mesh, FourCC::OSG1)?;
-        let named = |e: &container::SigElement| (e.name.to_ascii_uppercase(), e.index);
-        let arbitrary = || outputs.iter().filter(|e| e.kind == 0).filter_map(|e| Some((e, e.row.filter(|r| *r < 32)?)));
-        let mut read = 0u128;
-        if let Some(pixel) = pixel {
-            let inputs = list(pixel, FourCC::ISG1)?;
-            for (key, channels) in pixel_input_reads(pixel).ok()? {
-                let (_, row) = arbitrary().find(|(e, _)| named(e) == key)?;
-                read |= u128::from(channels & 15) << (4 * row);
-                // (And by place, should the two name one row apart.)
-                for row in inputs.iter().filter(|e| e.kind == 0 && named(e) == key).filter_map(|e| e.row.filter(|r| *r < 32)) {
-                    read |= u128::from(channels & 15) << (4 * row);
-                }
-            }
-        }
-        let written = arbitrary().fold(0u128, |all, (e, row)| all | u128::from(((1u8 << e.cols) - 1) << e.col) << (4 * row));
-        Some(written & !read)
-    };
-    unread().unwrap_or(0)
-}
-
-/// `container` with part [`PULL_PART`]: the stride and the vertex program's container.
-pub(crate) fn with_pull_part(container: &[u8], stride: u32, vertex: &[u8]) -> Vec<u8> {
-    let Ok(c) = crate::dxbc::Container::parse(container) else { return container.to_vec() };
-    let mut data = stride.to_le_bytes().to_vec();
-    data.extend_from_slice(vertex);
-    let mut parts: Vec<(&[u8; 4], &[u8])> = c.parts.iter().map(|p| (&p.fourcc.0, p.data)).collect();
-    parts.push((PULL_PART, &data));
-    container::build(&parts)
-}
-
-/// Part `fourcc` of `container` and the container without it.
-fn take_part(container: &[u8], fourcc: &[u8; 4]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let c = crate::dxbc::Container::parse(container).ok()?;
-    let data = c.parts.iter().find(|p| &p.fourcc.0 == fourcc)?.data.to_vec();
-    let parts: Vec<(&[u8; 4], &[u8])> = c.parts.iter().filter(|p| &p.fourcc.0 != fourcc).map(|p| (&p.fourcc.0, p.data)).collect();
-    Some((data, container::build(&parts)))
-}
-
-/// Whether a [`Options::mesh_pull`] translation writes nothing but the ring: a mesh program
-/// with writes of its own would run them ahead of the draws before it in the pass, so it stays
-/// on the mesh route.
-pub fn pull_only_writes_ring(host: &HostShader) -> bool {
-    !host.memory_writes && !host.heap_writes && host.root_uavs == [PULL_RING]
 }
 
 /// [`translate`] made as `options` say.
@@ -2338,18 +2373,19 @@ fn emit_form_with_fused(
             agx_fast_valu: options.agx_fast_valu,
             air_direct: options.air_direct,
             air_bounds_check: stage_air_bounds_check(options, native.stage),
-            mesh_pull: options.mesh_pull,
-            pull_unread: options.pull_unread,
             native_atomics,
             hair_order,
             dual_source: options.dual_source,
-            mesh_run: options.mesh_run,
             fused_geom,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            mesh_pull: options.mesh_pull,
+            mesh_pull_clip: options.mesh_pull_clip,
+            pull_keep: options.pull_keep,
+            mesh_pull_once: options.mesh_pull_once,
         },
     };
     let mut killed: Option<(structure::Structured, resource::Resources)> = None;
@@ -2411,7 +2447,6 @@ fn emit_form_with_fused(
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
-        reach: l.reach,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
     })
@@ -3088,7 +3123,6 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
-            reach: Default::default(),
             view_marks: false,
             host_reads: Default::default(),
         };
@@ -3108,7 +3142,6 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
-                reach: Default::default(),
                 view_marks: false,
                 host_reads: Default::default(),
             })

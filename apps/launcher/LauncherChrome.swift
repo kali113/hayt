@@ -1,21 +1,6 @@
 import AppKit
 import SwiftUI
 
-let coralAlert = Color(red: 0.94, green: 0.36, blue: 0.30)
-
-struct DestructiveCapsule: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .frame(height: 36)
-            .background(coralAlert.opacity(configuration.isPressed ? 0.78 : 0.92), in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
-    }
-}
-
 struct InlineBanner<Actions: View>: View {
     let title: String
     let message: String
@@ -44,151 +29,6 @@ struct InlineBanner<Actions: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(obsidian.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.42), lineWidth: 1))
-    }
-}
-
-struct DropdownChoice: Equatable {
-    let value: String?
-    let label: String
-    let disabled: Bool
-
-    init(_ value: String?, _ label: String, disabled: Bool = false) {
-        self.value = value
-        self.label = label
-        self.disabled = disabled
-    }
-}
-
-private final class FixedPopUpButton: NSPopUpButton {
-    var fixedWidth: CGFloat = 215
-
-    override var intrinsicContentSize: NSSize {
-        let base = super.intrinsicContentSize
-        return NSSize(width: fixedWidth, height: max(base.height, 26))
-    }
-}
-
-struct FixedWidthPopUpButton: NSViewRepresentable {
-    let items: [DropdownChoice]
-    let selection: String?
-    var width: CGFloat = 215
-    var separatorAfterFirst: Bool = true
-    let accessibilityLabel: String
-    var disabledTooltip: String? = nil
-    let onSelect: (String?) -> Void
-
-    final class Coordinator: NSObject {
-        var hasInitialized = false
-        var lastItems: [DropdownChoice] = []
-        var lastSelection: String?
-        var lastEnabled = true
-        var lastWidth: CGFloat = 215
-        var lastA11y = ""
-        var onSelect: (String?) -> Void
-
-        init(onSelect: @escaping (String?) -> Void) {
-            self.onSelect = onSelect
-        }
-
-        @objc func changed(_ sender: NSPopUpButton) {
-            let obj = sender.selectedItem?.representedObject
-            let newValue: String? = (obj is NSNull) ? nil : (obj as? String)
-            if !hasInitialized || newValue != lastSelection {
-                lastSelection = newValue
-                onSelect(newValue)
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onSelect: onSelect)
-    }
-
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let button = FixedPopUpButton(frame: NSRect(x: 0, y: 0, width: width, height: 26), pullsDown: false)
-        button.fixedWidth = width
-        button.autoenablesItems = false
-        button.lineBreakMode = .byTruncatingTail
-        if let cell = button.cell as? NSPopUpButtonCell {
-            cell.lineBreakMode = .byTruncatingTail
-            cell.truncatesLastVisibleLine = true
-        }
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.changed(_:))
-        return button
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
-        CGSize(width: width, height: max(nsView.intrinsicContentSize.height, 26))
-    }
-
-    func updateNSView(_ nsView: NSPopUpButton, context: Context) {
-        let coord = context.coordinator
-        coord.onSelect = onSelect
-
-        if let fixed = nsView as? FixedPopUpButton, fixed.fixedWidth != width {
-            fixed.fixedWidth = width
-            fixed.invalidateIntrinsicContentSize()
-        }
-
-        let effectiveEnabled = context.environment.isEnabled
-        var effectiveItems = items
-        if let sel = selection, !effectiveItems.contains(where: { $0.value == sel }) {
-            effectiveItems.append(DropdownChoice(sel, sel))
-        }
-
-        if !coord.hasInitialized || effectiveItems != coord.lastItems {
-            nsView.removeAllItems()
-            if nsView.menu == nil {
-                nsView.menu = NSMenu()
-            }
-            nsView.menu?.autoenablesItems = false
-            for (idx, item) in effectiveItems.enumerated() {
-                if separatorAfterFirst && idx == 1 && effectiveItems.first?.value == nil {
-                    nsView.menu?.addItem(.separator())
-                }
-                let menuItem = NSMenuItem(title: item.label, action: nil, keyEquivalent: "")
-                menuItem.representedObject = item.value ?? NSNull()
-                menuItem.isEnabled = !item.disabled
-                nsView.menu?.addItem(menuItem)
-            }
-            coord.lastItems = effectiveItems
-        }
-
-        let match = nsView.itemArray.first { item in
-            guard !item.isSeparatorItem else { return false }
-            if let sel = selection {
-                return (item.representedObject as? String) == sel
-            }
-            return item.representedObject is NSNull
-        }
-        if let match {
-            nsView.select(match)
-        } else if let first = nsView.itemArray.first(where: { !$0.isSeparatorItem }) {
-            nsView.select(first)
-        }
-
-        if !coord.hasInitialized || coord.lastEnabled != effectiveEnabled {
-            nsView.isEnabled = effectiveEnabled
-            coord.lastEnabled = effectiveEnabled
-        }
-
-        let selectedLabel = nsView.selectedItem?.title ?? effectiveItems.first?.label
-        let tip = (!effectiveEnabled ? disabledTooltip : nil) ?? selectedLabel
-        if nsView.toolTip != tip {
-            nsView.toolTip = tip
-        }
-
-        if !coord.hasInitialized || coord.lastA11y != accessibilityLabel {
-            nsView.setAccessibilityLabel(accessibilityLabel)
-            coord.lastA11y = accessibilityLabel
-        }
-
-        coord.lastSelection = selection
-        coord.lastWidth = width
-        coord.hasInitialized = true
     }
 }
 
@@ -244,10 +84,7 @@ struct MemoryFitCard: View {
                         Button("Unlock in Advanced…") {
                             onOpenAdvanced()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .foregroundStyle(.white.opacity(0.84))
-                        .fixedSize()
+                        .buttonStyle(ControlButton())
                     }
                     if let fallbackID = warning.fallbackProfileID,
                        let buttonTitle = warning.fallbackButtonTitle,
@@ -255,10 +92,7 @@ struct MemoryFitCard: View {
                         Button(buttonTitle) {
                             onSwitchProfile(fallbackID)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(warnTint)
-                        .controlSize(.small)
-                        .fixedSize()
+                        .buttonStyle(ControlPrimary(accent: warnTint == coralAlert ? .destructive : .spice))
                     }
                 }
             }
@@ -279,9 +113,7 @@ struct MemoryFitCard: View {
                     Button("Switch to Series S") {
                         onSwitchProfile(staticSeriesSFallback)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
+                    .buttonStyle(ControlButton())
                 }
             }
             .padding(.horizontal, alertsOnly ? 12 : 0)
@@ -309,10 +141,7 @@ struct MemoryFitCard: View {
                     Button(hwAdvisory.buttonTitle) {
                         onSwitchProfile(hwAdvisory.targetProfileID)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(spice)
-                    .controlSize(.small)
-                    .fixedSize()
+                    .buttonStyle(ControlPrimary(accent: .spice))
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
@@ -406,7 +235,8 @@ struct MemoryFitCard: View {
                         }
                         Spacer()
                         if let lastPeakRAMGB, lastPeakRAMGB > 0 {
-                            TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                            TelemetryChip(text: String(format: "Last peak (CPU+GPU): %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                                .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime) from your last session — normally higher than the GPU-only estimate above.")
                         }
                         if !compact {
                             TelemetryChip(text: "Apple \(config.host.gpu_family)", tint: ibad)
@@ -478,26 +308,37 @@ struct MemoryFitCard: View {
                                         .foregroundStyle(spiceGlow)
                                 }
                             }
+                            Text("Estimate covers Metal GPU memory against your Mac’s GPU limit. Live Process RAM and Last peak (CPU+GPU) track total Hayt process memory (guest CPU RAM + Metal GPU + runtime), and Activity Monitor also includes macOS and other open apps.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 2)
                         }
                     }
-                    HStack(spacing: 10) {
-                        Text(config.manifest)
-                            .font(.caption2.monospaced())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Config summary (for bug reports)")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(copiedManifest ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(config.manifest, forType: .string)
-                            copiedManifest = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
+                        HStack(spacing: 10) {
+                            Text(config.manifest)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(copiedManifest ? "Copied" : "Copy config summary") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(config.manifest, forType: .string)
+                                copiedManifest = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
+                            }
+                            .buttonStyle(ControlButton())
+                            .help("Copies a sanitized one-line summary of your active settings to paste into a GitHub issue or Discord.")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
                 }
         }
         if compact {
@@ -623,7 +464,8 @@ struct HeaderMemoryBar: View {
                     }
                     Spacer(minLength: 4)
                     if let lastPeakRAMGB, lastPeakRAMGB > 0 {
-                        TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: String(format: "Last peak (CPU+GPU): %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                            .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime) from your last session — normally higher than the GPU-only estimate above.")
                     }
                 }
             }
@@ -738,7 +580,7 @@ struct MemoryRangeBar: View {
             tick.addLine(to: CGPoint(x: budgetX, y: h + 1))
             ctx.stroke(tick, with: .color(.white.opacity(0.9)), lineWidth: 1.8)
         }
-        .accessibilityLabel("Estimated memory \(estimate.rangeLabel)")
+        .accessibilityLabel("Estimated GPU memory \(estimate.rangeLabel)")
     }
 }
 
@@ -864,8 +706,7 @@ struct PresetStrip: View {
                         Spacer(minLength: 6)
                         if !unifiedCard, let onSelectCustom {
                             Button("Customize →") { onSelectCustom() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                                .buttonStyle(LauncherLink(.accent))
                                 .fixedSize()
                         }
                     } else if overrideCount > 0 {
@@ -880,13 +721,11 @@ struct PresetStrip: View {
                         Button("Clear") {
                             s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                         .fixedSize()
                         if !unifiedCard, let onSelectCustom {
                             Button("Edit in Graphics →") { onSelectCustom() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                                .buttonStyle(LauncherLink(.accent))
                                 .fixedSize()
                         }
                     } else {
@@ -900,8 +739,7 @@ struct PresetStrip: View {
                         Spacer(minLength: 6)
                         if !unifiedCard, let onSelectCustom {
                             Button("Open Graphics →") { onSelectCustom() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                                .buttonStyle(LauncherLink(.accent))
                                 .fixedSize()
                         }
                     }
@@ -966,8 +804,7 @@ struct PresetStrip: View {
                         Button("Clear preset overrides") {
                             s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                     } else if s.customPresetSelected {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Custom settings")
@@ -981,8 +818,7 @@ struct PresetStrip: View {
                         Button("Back to \(basePresetTitle)") {
                             s.customPresetSelected = false
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                     } else {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Custom settings")
@@ -1023,8 +859,16 @@ struct PresetStrip: View {
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
             let fg: String
             if rawFg == "redstone" {
-                let base = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
-                fg = aneOn ? "\(base) · ANE" : base
+                let extrapOn = ["1", "on", "true", "yes"].contains((cfg.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased())
+                if extrapOn {
+                    fg = "Redstone · Extrap"
+                } else {
+                    let multLower = rawMult.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let base = multLower == "auto"
+                        ? "Redstone Auto"
+                        : ((multLower == "3" || multLower == "4") ? "Redstone \(multLower)×" : "Redstone")
+                    fg = aneOn ? "\(base) · ANE" : base
+                }
             } else {
                 fg = rawFg == "1" ? "On" : "Off"
             }
@@ -1081,6 +925,7 @@ struct PresetStrip: View {
                 hoveredID = id
             }
         }
+        .pointerStyle(.link)
     }
 }
 
@@ -1103,27 +948,27 @@ struct QuickPerformanceBar: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
                 if fgPaused {
-                    FixedWidthPopUpButton(
+                    HaytDropdown(
                         items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
                         selection: nil,
-                        width: 138,
+                        width: 176,
                         separatorAfterFirst: false,
                         accessibilityLabel: "Frame generation"
                     ) { _ in }
-                    .frame(width: 138)
+                    .frame(width: 176)
                     .disabled(true)
                     .help("Frame generation pauses automatically below 60 FPS.")
                 } else {
-                    FixedWidthPopUpButton(
+                    HaytDropdown(
                         items: fgChoices,
                         selection: s.settings.values["HAYT_METALFX_FG"],
-                        width: 138,
+                        width: 176,
                         separatorAfterFirst: true,
                         accessibilityLabel: "Frame generation"
                     ) { selection in
                         s.settings.values["HAYT_METALFX_FG"] = selection
                     }
-                    .frame(width: 138)
+                    .frame(width: 176)
                     .disabled(s.running)
                     .help("Choose AMD Redstone, MetalFX, or Off. Pauses automatically when FPS cap is below 60.")
                 }
@@ -1135,16 +980,16 @@ struct QuickPerformanceBar: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .fixedSize()
-            FixedWidthPopUpButton(
+            HaytDropdown(
                 items: capChoices,
                 selection: s.settings.values["HAYT_FPS_CAP"],
-                width: 108,
+                width: 134,
                 separatorAfterFirst: true,
                 accessibilityLabel: "Frame-rate limit"
             ) { selection in
                 s.settings.values["HAYT_FPS_CAP"] = selection
             }
-            .frame(width: 108)
+            .frame(width: 134)
             .disabled(s.running)
             .help("Caps your frame rate for steadier pacing. Game default keeps 30 FPS native; Uncapped unlocks up to 240 FPS.")
         }
@@ -1157,7 +1002,7 @@ struct QuickPerformanceBar: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .fixedSize()
-            FixedWidthPopUpButton(
+            HaytDropdown(
                 items: skipChoices,
                 selection: s.settings.values["HAYT_SKIP_MOVIES"],
                 width: 108,
@@ -1202,6 +1047,10 @@ struct QuickPerformanceBar: View {
                 if native >= 240 { return "Auto (Uncapped)" }
                 let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                if fgOn && rawFg == "redstone"
+                    && (env["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                    return "Auto (Match Hz)"
+                }
                 let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
                 return "Auto (\(native * mult) FPS)"
             }
@@ -1217,8 +1066,7 @@ struct QuickPerformanceBar: View {
             DropdownChoice("all", "All movies"),
         ]
         let moreLink = Button("More in Graphics →") { onMoreGraphics() }
-            .buttonStyle(.link)
-            .font(.caption)
+            .buttonStyle(LauncherLink(.accent))
             .fixedSize()
 
         let row = ViewThatFits(in: .horizontal) {
@@ -1328,11 +1176,10 @@ struct OptionSection: View {
                                 s.settings.resetSection(list)
                                 s.refreshEffectiveConfig(immediate: true)
                             }
-                            .buttonStyle(.link)
-                            .font(.caption)
+                            .buttonStyle(LauncherLink(.accent))
                         }
                     }
-                    .frame(minHeight: 20)
+                    .frame(minHeight: 26)
                     .padding(.top, 6)
                 }
 
@@ -1374,18 +1221,28 @@ struct OptionRow: View {
     ]
 
     private var rtEffective: Bool {
-        let raw = (s.settings.values["RAYS"] ?? s.effectiveConfig?.env["HAYT_RAYS"] ?? "0").lowercased()
+        let raw = (s.settings.values["RAYS"] ?? s.settings.extra["HAYT_RAYS"] ?? s.baselineValue(for: "RAYS") ?? "0").lowercased()
         return ["1", "hw", "hybrid", "compute"].contains(raw)
     }
 
     private var proLookEffective: Bool {
-        let raw = s.settings.values["HAYT_PRO_LOOK"] ?? s.effectiveConfig?.env["HAYT_PRO_LOOK"]
+        let raw = s.settings.values["HAYT_PRO_LOOK"] ?? s.settings.extra["HAYT_PRO_LOOK"] ?? s.baselineValue(for: "HAYT_PRO_LOOK")
         return raw == "1"
     }
 
     private var fpsOverlayEffective: Bool {
-        let raw = s.settings.values["HAYT_METAL_FPS_OVERLAY"] ?? s.effectiveConfig?.env["HAYT_METAL_FPS_OVERLAY"]
+        let raw = s.settings.values["HAYT_METAL_FPS_OVERLAY"] ?? s.settings.extra["HAYT_METAL_FPS_OVERLAY"] ?? s.baselineValue(for: "HAYT_METAL_FPS_OVERLAY")
         return raw == "1"
+    }
+
+    private var consoleIsSeriesXEffective: Bool {
+        if let saved = s.settings.values["HAYT_CONSOLE"]?.lowercased(), !saved.isEmpty {
+            return saved == "series-x"
+        }
+        if let base = s.baselineValue(for: "HAYT_CONSOLE")?.lowercased(), !base.isEmpty {
+            return base == "series-x"
+        }
+        return s.settings.effectiveIsSeriesX(effective: s.baselineConfig ?? s.effectiveConfig)
     }
 
     private var hdrBlocked: Bool {
@@ -1451,7 +1308,10 @@ struct OptionRow: View {
                 return "Locked at \(cap) FPS natively."
             }
             if opt.id == "HAYT_FG_MULTIPLIER" {
-                let sel = s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2"
+                let sel = (s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if sel == "auto" {
+                    return "Adapts between 1×, 2×, and 3× generated frames dynamically to fill your \(s.maxDisplayHz) Hz display without stalling when native frame rate shifts."
+                }
                 if sel == "3" || sel == "4" {
                     if s.maxDisplayHz < 100 {
                         return "Your display is \(s.maxDisplayHz) Hz — 3× and 4× are designed for 120 Hz displays and automatically stay at 2× above 30 base FPS."
@@ -1500,10 +1360,9 @@ struct OptionRow: View {
                             showDetail.toggle()
                         } label: {
                             Image(systemName: "questionmark.circle")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.caption2.weight(.semibold))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ControlIconButton(size: 20))
                         .help("More about \(opt.name)")
                         .popover(isPresented: $showDetail, arrowEdge: .trailing) {
                             VStack(alignment: .leading, spacing: 8) {
@@ -1516,6 +1375,8 @@ struct OptionRow: View {
                             }
                             .frame(width: 320, alignment: .leading)
                             .padding(14)
+                            .background(basalt)
+                            .presentationBackground(basalt)
                         }
                     }
                     if let contextLabel {
@@ -1523,12 +1384,8 @@ struct OptionRow: View {
                             onJump?()
                         } label: {
                             Text(contextLabel)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(basaltRaised, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(LauncherLink(.utility))
                     }
                 }
                 if !hint.isEmpty {
@@ -1542,9 +1399,9 @@ struct OptionRow: View {
                         onInstallFSR()
                     } label: {
                         Label(s.fsrNeedsUpdate ? "Update FSR 4 to v5.3…" : "Install FSR 4…", systemImage: "arrow.down.circle")
-                            .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(LauncherLink(.accent))
+                    .padding(.leading, -6)
                     .padding(.top, 1)
                 }
                 if opt.id == "HAYT_METALFX_FG" && Settings.frameGeneration && !s.redstoneInstalled, let onInstallRedstone {
@@ -1552,9 +1409,9 @@ struct OptionRow: View {
                         onInstallRedstone()
                     } label: {
                         Label("Install AMD Redstone…", systemImage: "arrow.down.circle")
-                            .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(LauncherLink(.accent))
+                    .padding(.leading, -6)
                     .padding(.top, 1)
                 }
             }
@@ -1572,10 +1429,8 @@ struct OptionRow: View {
                         s.refreshEffectiveConfig(immediate: true)
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ControlIconButton(size: 26))
                     .help("Reset \(opt.name) to default")
                 }
 
@@ -1616,8 +1471,7 @@ struct OptionRow: View {
         }()
         let isOn: Bool = {
             if let saved = parseBool(s.settings.values[opt.id]) { return saved }
-            if opt.id == "HAYT_FULL_REFLECTIONS" { return proLookEffective && rtEffective }
-            if let eff = parseBool(s.effectiveConfig?.env[opt.id]) { return eff }
+            if let rawExtra = parseBool(s.settings.extra[opt.id]) { return rawExtra }
             return baselineIsOn
         }()
         let isDefault = s.settings.values[opt.id] == nil
@@ -1641,48 +1495,57 @@ struct OptionRow: View {
     @ViewBuilder
     private var segmentedControl: some View {
         if opt.id == "HAYT_CONSOLE" {
-            let effective = s.settings.values[opt.id] ?? (s.settings.effectiveIsSeriesX(effective: s.effectiveConfig) ? "series-x" : "series-s")
             let baselineVal = s.baselineValue(for: opt.id)?.lowercased()
-            Picker(opt.name, selection: Binding<String>(
-                get: { effective },
-                set: { newVal in
-                    s.settings.values[opt.id] = (baselineVal == newVal) ? nil : newVal
-                    if let size = s.settings.values["HAYT_OUTPUT"], !s.settings.supportsOutput(size, effective: s.effectiveConfig) {
-                        s.settings.values["HAYT_OUTPUT"] = nil
+                ?? (s.settings.effectiveIsSeriesX(effective: s.baselineConfig ?? s.effectiveConfig) ? "series-x" : "series-s")
+            let effective = s.settings.values[opt.id] ?? baselineVal
+            HaytSegmentedControl(
+                items: [
+                    HaytSegment(value: "series-s", label: "Series S"),
+                    HaytSegment(value: "series-x", label: "Series X"),
+                ],
+                selection: Binding<String>(
+                    get: { effective },
+                    set: { newVal in
+                        s.settings.values[opt.id] = (baselineVal == newVal) ? nil : newVal
+                        if let size = s.settings.values["HAYT_OUTPUT"], !s.settings.supportsOutput(size, effective: s.effectiveConfig) {
+                            s.settings.values["HAYT_OUTPUT"] = nil
+                        }
                     }
-                }
-            )) {
-                Text("Series S").tag("series-s")
-                Text("Series X").tag("series-x")
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+                ),
+                accessibilityLabel: opt.name
+            )
             .frame(width: 215)
         } else if opt.id == "HAYT_METAL_ASPECT_16_9" {
-            Picker(opt.name, selection: Binding<String?>(
-                get: { s.settings.values[opt.id] },
-                set: { s.settings.values[opt.id] = $0 }
-            )) {
-                Text("Fit 16:9").tag(nil as String?)
-                Text("Stretch").tag(Optional("0"))
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            HaytSegmentedControl(
+                items: [
+                    HaytSegment(value: "fit", label: "Fit 16:9"),
+                    HaytSegment(value: "0", label: "Stretch"),
+                ],
+                selection: Binding<String>(
+                    get: { s.settings.values[opt.id] == "0" ? "0" : "fit" },
+                    set: { newVal in
+                        s.settings.values[opt.id] = (newVal == "0") ? "0" : nil
+                    }
+                ),
+                accessibilityLabel: opt.name
+            )
             .frame(width: 215)
         } else if opt.id == "HAYT_SERIES_S_POOLS" {
-            let baselineVal = s.baselineValue(for: opt.id) == "fit" ? "fit" : "0"
-            let effective = s.settings.values[opt.id] ?? (s.effectiveConfig?.env[opt.id] == "fit" ? "fit" : "0")
-            Picker(opt.name, selection: Binding<String>(
-                get: { effective },
-                set: { newVal in
-                    s.settings.values[opt.id] = (newVal == baselineVal) ? nil : newVal
-                }
-            )) {
-                Text("Fit").tag("fit")
-                Text("Game").tag("0")
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            let defaultVal = consoleIsSeriesXEffective ? "0" : "fit"
+            let effective = s.settings.values[opt.id] ?? defaultVal
+            HaytSegmentedControl(
+                items: [
+                    HaytSegment(value: "fit", label: "Fit"),
+                    HaytSegment(value: "0", label: "Game"),
+                ],
+                selection: Binding<String>(
+                    get: { effective },
+                    set: { newVal in
+                        s.settings.values[opt.id] = (newVal == defaultVal) ? nil : newVal
+                    }
+                ),
+                accessibilityLabel: opt.name
+            )
             .frame(width: 215)
         } else {
             pickerControl
@@ -1704,11 +1567,7 @@ struct OptionRow: View {
                 Button("Quality") {
                     s.settings.values[opt.id] = isQuality ? nil : "quality"
                 }
-                .buttonStyle(.plain)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isQuality ? obsidian : .white.opacity(0.8))
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(isQuality ? spice : basaltRaised, in: Capsule())
+                .buttonStyle(SelectableChipButton(isSelected: isQuality, compact: true))
                 Slider(
                     value: Binding(
                         get: { numericPct },
@@ -1818,7 +1677,7 @@ struct OptionRow: View {
             }
         }
 
-        return FixedWidthPopUpButton(
+        return HaytDropdown(
             items: dropdownItems,
             selection: currentSelection,
             width: 215,
@@ -1838,7 +1697,7 @@ struct OptionRow: View {
         if opt.id == "HAYT_TITLE_FIELD_global_illumination_quality" && proLookEffective && rtEffective {
             return "Default (Pro: High)"
         }
-        guard let cfg = s.effectiveConfig else { return opt.defaultLabel }
+        guard let cfg = s.baselineConfig ?? s.effectiveConfig else { return opt.defaultLabel }
         switch opt.id {
         case "HAYT_PROFILE":
             let console = cfg.env["HAYT_CONSOLE"]?.lowercased() == "series-x" ? "Series X" : "Series S"
@@ -1874,6 +1733,10 @@ struct OptionRow: View {
                 let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 if fgOn {
+                    if rawFg == "redstone"
+                        && (cfg.env["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                        return "Auto (Match Hz · Auto FG)"
+                    }
                     let mult = rawFg == "redstone" ? (Int(cfg.env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2
                     return "Auto (\(native * mult) FPS · \(mult)× FG)"
                 }
@@ -1887,6 +1750,8 @@ struct OptionRow: View {
             case "2", "force": return "Auto (ANE Force)"
             default: return "Auto (Off · GPU)"
             }
+        case "HAYT_FG_EXTRAPOLATE":
+            return ["1", "on", "true", "yes"].contains((cfg.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased()) ? "Auto (On)" : "Auto (Off)"
         case "RAYS":
             let raw = (cfg.env["HAYT_RAYS"] ?? "0").lowercased()
             return ["1", "hw"].contains(raw) ? "Auto (Hardware rays)" : "Auto (No rays)"
@@ -1904,18 +1769,22 @@ struct StickyLaunchBar: View {
     @Binding var showActionsMenu: Bool
     var isOnPlayPage: Bool = false
     let onPrimaryAction: () -> Void
+    @ViewState private var hoveredPrimary = false
+    @ViewState private var hoveredMenu = false
 
     var body: some View {
         let mastBlocked = !s.running && !s.needsSetup && s.mastUpgradeBlocksPlay
         let fsrBlocked = !s.running && !s.needsSetup && !mastBlocked && s.fsrUpdateBlocksPlay
         let updateBlocked = mastBlocked || fsrBlocked
         let memBlocked = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
+        let pgoBlocked = !s.running && !s.settingUp && !s.needsSetup && s.isPgoBuilding
         let setupBlocked = s.needsSetup && !s.settingUp && isOnPlayPage && !s.setupPrerequisitesReady
-        let gated = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
+        let gated = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && !pgoBlocked && s.prewarmState.showsStatusCard
         let cancelQueued = gated && s.launchAfterPrewarm
-        let showSplitMenu = !s.needsSetup && !s.settingUp
-        let muted = memBlocked || (gated && !cancelQueued) || setupBlocked
+        let showSplitMenu = !s.needsSetup && !s.settingUp && !pgoBlocked
+        let muted = memBlocked || pgoBlocked || (gated && !cancelQueued) || setupBlocked
         let statusColor: Color = s.running ? spice
+            : pgoBlocked ? spiceGlow
             : (s.needsSetup || updateBlocked) ? .orange
             : s.settings.exe.isEmpty ? .secondary
             : memBlocked ? coralAlert
@@ -1924,6 +1793,7 @@ struct StickyLaunchBar: View {
         let statusLabel: String = {
             if s.settingUp { return "Setting up Hayt…" }
             if s.running { return s.status }
+            if pgoBlocked { return s.pgoState.stickyBarTitle ?? "Tuning engine…" }
             if s.needsSetup { return "Setup needed" }
             if mastBlocked { return "Mast \(Settings.recommendedMastVersion) update required" }
             if fsrBlocked { return "FSR 4 v5.3 update required" }
@@ -1961,6 +1831,9 @@ struct StickyLaunchBar: View {
             if s.running && s.launchPhase.isPreparing {
                 return s.launchPhase.detail
             }
+            if pgoBlocked {
+                return s.pgoState.stickyBarSubtitle ?? "Play unlocks automatically when rebuild finishes"
+            }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
             }
@@ -1969,7 +1842,13 @@ struct StickyLaunchBar: View {
                 case .coldPending:
                     return "Starting soon so launch is smooth — new areas or effects may still stutter once on first visit."
                 case .warming(let prog):
-                    let detail = prog?.detailLine ?? "Scanning shader pack…"
+                    let detail = prog?.detailLine ?? (s.prewarmMode == "pipelines" ? "Scanning shaders & pipelines…" : "Scanning shader pack…")
+                    if s.prewarmMode == "pipelines" {
+                        return "\(detail) · building GPU pipelines upfront for smoother first launch"
+                    }
+                    if s.prepareAllPipelinesAfterPrewarm {
+                        return "\(detail) · preparing all pipelines next"
+                    }
                     return "\(detail) · new areas may stutter once, then stay smooth"
                 case .failed(let msg):
                     return msg
@@ -1979,9 +1858,14 @@ struct StickyLaunchBar: View {
             }
             return s.settings.recipeSummary(effective: s.effectiveConfig, fsrInstalled: s.fsrInstalled, redstoneInstalled: s.redstoneInstalled)
         }()
+        let isPgoReverting: Bool = {
+            if case .reverting = s.pgoState { return true }
+            return false
+        }()
         let buttonTitle: String = s.settingUp
             ? "View log"
-            : s.running ? "View session"
+            : s.running ? "View logs"
+            : pgoBlocked ? (isPgoReverting ? "Restoring…" : "Tuning…")
             : s.needsSetup ? s.setupActionTitle
             : mastBlocked ? "Upgrade Mast"
             : fsrBlocked ? "Update FSR 4"
@@ -1992,6 +1876,7 @@ struct StickyLaunchBar: View {
         let buttonIcon: String = s.settingUp
             ? "text.alignleft"
             : s.running ? "waveform"
+            : pgoBlocked ? "wrench.and.screwdriver.fill"
             : (s.needsSetup || updateBlocked) ? "arrow.down.circle.fill"
             : s.settings.exe.isEmpty ? "folder.fill"
             : memBlocked ? "exclamationmark.octagon.fill"
@@ -2042,7 +1927,13 @@ struct StickyLaunchBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                if pgoBlocked, let frac = s.pgoState.progressFraction {
+                    ProgressView(value: frac)
+                        .progressViewStyle(.linear)
+                        .tint(spice)
+                        .frame(maxWidth: 260)
+                        .padding(.top, 2)
+                } else if s.running && !s.settingUp && s.launchPhase.isPreparing {
                     if let frac = s.launchPhase.progressFraction {
                         ProgressView(value: frac)
                             .progressViewStyle(.linear)
@@ -2059,32 +1950,36 @@ struct StickyLaunchBar: View {
                 }
             }
             Spacer()
-            if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
+            if pgoBlocked {
+                Button("Cancel") {
+                    s.cancelPgoTask()
+                }
+                .buttonStyle(ControlButton())
+            } else if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
                 switch s.prewarmState {
                 case .coldPending:
                     Button("Prepare now") {
                         s.startBackgroundPrewarm(fullSpeed: true)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(ControlButton())
                 case .warming:
                     if !s.launchAfterPrewarm {
                         Button("Cancel") {
                             s.cancelBackgroundPrewarm(resetToIdle: true)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(ControlButton())
                     }
                 case .failed:
                     Button("Retry") {
-                        s.startBackgroundPrewarm(fullSpeed: true)
+                        s.startBackgroundPrewarm(fullSpeed: true, mode: s.prewarmMode)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(ControlButton())
                 case .checking, .warm, .idle:
                     EmptyView()
                 }
             }
+            let primaryDisabled = memBlocked || setupBlocked || pgoBlocked
+            let anyHovered = (hoveredPrimary && !primaryDisabled) || hoveredMenu
             HStack(spacing: 0) {
                 Button(action: onPrimaryAction) {
                     HStack(spacing: 7) {
@@ -2095,10 +1990,22 @@ struct StickyLaunchBar: View {
                     .foregroundStyle(primaryFG)
                     .padding(.horizontal, 18)
                     .frame(height: 36)
+                    .background(
+                        hoveredPrimary && !primaryDisabled
+                            ? Color.white.opacity((muted || cancelQueued) ? 0.08 : 0.13)
+                            : .clear
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(memBlocked || setupBlocked)
-                .help(cancelQueued ? "Cancel automatic launch once shader prep finishes." : "")
+                .disabled(primaryDisabled)
+                .onHover { hoveredPrimary = $0 }
+                .pointerStyle(.link)
+                .help(
+                    pgoBlocked
+                        ? "Play is paused while Hayt rebuilds its engine files."
+                        : (cancelQueued ? "Cancel automatic launch once shader prep finishes." : "")
+                )
 
                 if showSplitMenu {
                     Rectangle()
@@ -2115,15 +2022,35 @@ struct StickyLaunchBar: View {
                             .foregroundStyle(primaryFG)
                             .rotationEffect(.degrees(showActionsMenu ? 180 : 0))
                             .frame(width: 32, height: 36)
+                            .background(
+                                hoveredMenu
+                                    ? Color.white.opacity((muted || cancelQueued) ? 0.10 : 0.14)
+                                    : .clear
+                            )
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onHover { hoveredMenu = $0 }
+                    .pointerStyle(.link)
                     .accessibilityLabel("More launch actions")
                 }
             }
-            .background(primaryBG, in: Capsule())
-            .overlay(Capsule().stroke(borderColor, lineWidth: 1))
-            .shadow(color: (muted || cancelQueued) ? .clear : spice.opacity(0.18), radius: 10, x: 0, y: 3)
+            .background(primaryBG)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(
+                    anyHovered ? ((muted || cancelQueued) ? spice.opacity(0.45) : Color.white.opacity(0.46)) : borderColor,
+                    lineWidth: 1
+                )
+            )
+            .shadow(
+                color: (muted || cancelQueued) ? .clear : spice.opacity(anyHovered ? 0.36 : 0.18),
+                radius: anyHovered ? 13 : 10,
+                x: 0,
+                y: 3
+            )
+            .animation(.easeInOut(duration: 0.14), value: hoveredPrimary)
+            .animation(.easeInOut(duration: 0.14), value: hoveredMenu)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 11)
@@ -2254,10 +2181,12 @@ private struct FlyoutActionRow: View {
             .padding(.vertical, 7)
             .background(hovered && !disabled ? spice.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
+            .animation(.easeInOut(duration: 0.14), value: hovered)
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .onHover { hovered = $0 }
+        .pointerStyle(.link)
     }
 }
 
@@ -2285,7 +2214,7 @@ struct SearchResultsView: View {
                 Text("\(totalCount) result\(totalCount == 1 ? "" : "s") for “\(query)”")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Button("Clear search", action: onClear).buttonStyle(.link)
+                Button("Clear search", action: onClear).buttonStyle(LauncherLink(.accent))
             }
             if totalCount == 0 {
                 Panel {

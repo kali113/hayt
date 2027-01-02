@@ -100,7 +100,7 @@ cases = [
     ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=base,fanless=1", "series-s", "1280x720", "1", "0", "base", True, "0.5", "0.5", "0.7"),
     ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=base,fanless=0", "series-s", "1920x1080", "1", "0", "base", False, "0.5", "0.5", "0.7"),
     ("gpu=apple9,ram=24,macos=27,runtime=mast,tier=pro,fanless=0", "series-s", "1920x1080", "1", "0", "pro", False, "0.5", "0.5", "0.7"),
-    ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=pro,fanless=0", "series-x", "1920x1080", "1", "0", "pro", False, "0.5", "0.5", "0.7"),
+    ("gpu=apple10,ram=24,macos=27,runtime=mast,tier=pro,fanless=0", "series-x", "1920x1080", "1", "1", "pro", False, "0.5", "0.5", "0.7"),
     ("gpu=apple9,ram=64,macos=27,runtime=mast,tier=max,fanless=0", "series-x", "2560x1440", "1", "1", "max", False, "1.0", "1.0", "1.0"),
 ]
 for host, exp_console, exp_out, exp_rays, exp_v4k, exp_tier, exp_fanless, exp_crowd, exp_traffic, exp_draw in cases:

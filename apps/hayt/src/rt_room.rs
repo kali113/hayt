@@ -48,8 +48,14 @@ fn corners(level: u32, own: u32) -> u32 {
 }
 
 /// The pool's instruction with room for the larger buffers, `code` the 14 bytes at [`POOL`] (other patches may have made
-/// the pool larger already); none if it is as large as Series X has it.
+/// the pool larger already); none if it is as large as Series X has it, or if `hayt_game::gi_ultra` has made Series X's
+/// own larger (seven `nop`s in place of Series S's count: there is none to raise).
 fn pool(code: &[u8]) -> Result<Option<[u8; 5]>, &'static str> {
+    if let [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xBE, x0, x1, x2, x3, ..] = *code
+        && u32::from_le_bytes([x0, x1, x2, x3]) >= POOL_LARGE
+    {
+        return Ok(None);
+    }
     let [0xB8, p0, p1, p2, p3, 0xBE, x0, x1, x2, x3, 0x48, 0x0F, 0x45, 0xF0] = *code else {
         return Err("the page pool is not made as expected");
     };
@@ -165,6 +171,16 @@ mod tests {
         assert_eq!(pages(POOL_LARGE), Ok(None));
         assert!(pages(0x1000).is_err());
         assert!(pool(&[0x90; 14]).is_err(), "another patch rewrote it");
+        // As `hayt_game::gi_ultra` leaves it with Series X's pool made larger.
+        let moved = |x: u32| {
+            let mut c = [0x90; 14];
+            c[7] = 0xBE;
+            c[8..12].copy_from_slice(&x.to_le_bytes());
+            c[12..].copy_from_slice(&[0x48, 0x89]);
+            pool(&c)
+        };
+        assert_eq!(moved(0x4000), Ok(None));
+        assert!(moved(0x1000).is_err());
         assert!(pool(&code(POOL_STOCK, 0x1000)).is_err());
     }
 }

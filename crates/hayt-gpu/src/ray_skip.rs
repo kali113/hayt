@@ -102,8 +102,62 @@ pub(crate) const RESOLVE: u8 = 1;
 pub(crate) const ACTIVATE: u8 = 2;
 /// The local lights' shadow rays.
 pub(crate) const SHADOW: u8 = 4;
+/// Dead ray-chain compute passes whose light is replaced by the ambient stand-in (`rays=0`).
+pub(crate) const CHAIN: u8 = 8;
 /// The parts, in the order the counts below keep them.
-const PARTS: [u8; 3] = [RESOLVE, ACTIVATE, SHADOW];
+const PARTS: [u8; 4] = [RESOLVE, ACTIVATE, SHADOW, CHAIN];
+
+/// Sorted 16-hex BLAKE3 container prefixes of the 32 dead ray-chain compute programs
+/// skipped by `HAYT_RAY_SKIP=chain` (adapted from earlier GPL-3.0-or-later projects;
+/// see `NOTICE`). Excludes the 19 phone-screen light-cache programs, the 7 glass programs,
+/// and indirect-counter clears (`da2fdff4709c3189`, `b0dacb40e18deaeb`).
+const CHAIN_HASHES: [&str; 32] = [
+    "0b66319d2ec8ee68",
+    "14264103296aa43a",
+    "1b6fe0fd2e81c2dc",
+    "27eda70a9b51b1b7",
+    "2fe078146e7045ff",
+    "321cc098721d9ca3",
+    "3506a565e0d3a428",
+    "3592426e3e9142d8",
+    "3a3c2b3f2364d207",
+    "4a1a6cda9de2974b",
+    "5a51983c7d66607b",
+    "5ed77e9e8f084dea",
+    "6200a2bc2cf0e9e8",
+    "68c2568ad0d4f2eb",
+    "715da27a0501263f",
+    "75b2d419d73bf6e6",
+    "76c35de1c2444e67",
+    "7ec32976ba4a1227",
+    "81560230fcde2b0a",
+    "8463df89f38deca1",
+    "93fb87bdc7295d2b",
+    "a119712dc08b0171",
+    "ad20c49d82b0501b",
+    "b2efa9e53e9aa087",
+    "ba8d7e9186d13c60",
+    "bf59ac28a62312e6",
+    "cf7a9d328289d2a8",
+    "cfd83392ec9ae408",
+    "dd300c5b7ad5fad2",
+    "e947e7be26d05c57",
+    "f607780aa8e502d0",
+    "fb351395fc26d2d8",
+];
+
+fn is_chain_hash(hash: &str) -> bool {
+    let lower = hash.to_ascii_lowercase();
+    CHAIN_HASHES.binary_search(&lower.as_str()).is_ok()
+}
+
+fn is_standin_anchor(container: &[u8]) -> bool {
+    crate::ambient_set::role_of(container) != 0
+        || crate::ambient_estimate_set::role_of(container) != 0
+        || container
+            .windows(crate::alpha_light_set::PROGRAM.len())
+            .any(|w| w == crate::alpha_light_set::PROGRAM)
+}
 
 /// The parts left out when `HAYT_RAY_SKIP` is unset or empty: the screen
 /// probes' activation and the shadow rays, the two whose work on a
@@ -134,6 +188,7 @@ fn parts(value: Option<&str>) -> (u8, bool) {
             "resolve" => RESOLVE,
             "activate" => ACTIVATE,
             "shadow" => SHADOW,
+            "chain" => CHAIN,
             _ => return (0, false),
         };
     }
@@ -154,7 +209,7 @@ pub(crate) fn on() -> u8 {
         if !understood {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
-                "HAYT_RAY_SKIP takes 0, 1, resolve, activate or shadow: nothing is left out"
+                "HAYT_RAY_SKIP takes 0, 1, resolve, activate, shadow or chain: nothing is left out"
             );
         }
         on
@@ -208,7 +263,8 @@ fn what(parts: u8) -> Option<String> {
         .map(|p| match p {
             RESOLVE => "CS_RaytracingResolve (the shading of reflection hits, one program per material)",
             ACTIVATE => "CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)",
-            _ => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
+            SHADOW => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
+            _ => "dead ray-chain compute passes (32 programs replaced by the ambient stand-in)",
         })
         .collect();
     if what.is_empty() {
@@ -271,7 +327,12 @@ fn kind_of(container: &[u8]) -> u8 {
 static PROGRAMS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
 
 /// Programs known so far, by part ([`PARTS`]).
-static KNOWN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static KNOWN: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 /// The title passed the shader container `container` of `stage` for the
 /// first time, `hash` as logged: remembered if a part that is on leaves
@@ -281,7 +342,11 @@ pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
     if on == 0 || stage != "compute" {
         return;
     }
-    let kind = kind_of(container) & on;
+    let mut kind = kind_of(container);
+    if (on & CHAIN) != 0 && !is_standin_anchor(container) && is_chain_hash(hash) {
+        kind |= CHAIN;
+    }
+    kind &= on;
     if kind == 0 {
         return;
     }
@@ -305,6 +370,7 @@ fn name(part: u8) -> &'static str {
     match part {
         ACTIVATE => "CS_ScreenProbes_ActivateRays",
         SHADOW => "CS_RaytraceShadows_Mixed or CS_TraceShadowRays",
+        CHAIN => "ray-chain compute pass (32-shader stand-in skip list)",
         _ => "CS_RaytracingResolve",
     }
 }
@@ -357,8 +423,18 @@ fn names_on() -> bool {
 /// `HAYT_RAY_SKIP` knows, run and left out, said every 2,000 of them (the
 /// Metal backend has no frame line that says it).
 pub(crate) fn count(kind: u8, left: bool) {
-    static RAN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    static LEFT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static RAN: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static LEFT: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
     static ALL: AtomicU64 = AtomicU64::new(0);
     if !names_on() {
         return;
@@ -367,13 +443,18 @@ pub(crate) fn count(kind: u8, left: bool) {
         if left { &LEFT[i] } else { &RAN[i] }.fetch_add(1, Ordering::Relaxed);
     }
     if ALL.fetch_add(1, Ordering::Relaxed) % 2000 == 1999 {
-        let n = |a: &[AtomicU64; 3]| a.each_ref().map(|n| n.load(Ordering::Relaxed));
-        tracing::info!(ran = ?n(&RAN), left_out = ?n(&LEFT), "ray pass dispatches so far [resolve, activate, shadow]");
+        let n = |a: &[AtomicU64; 4]| a.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(ran = ?n(&RAN), left_out = ?n(&LEFT), "ray pass dispatches so far [resolve, activate, shadow, chain]");
     }
 }
 
 /// Dispatches left out since the last [`log`], by part.
-static LEFT_OUT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static LEFT_OUT: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 /// A dispatch of a pipeline of `kind` was left out: counted with its
 /// first part.
@@ -385,14 +466,21 @@ pub(crate) fn left_out(kind: u8) {
 
 /// The line logged with the frame line, `left` dispatches left out over
 /// `frames` frames and `known` programs seen, by part.
-fn frame_line(left: [u64; 3], frames: f64, known: [u64; 3]) -> String {
-    let [resolve, activate, shadow] = left.map(|n| n as f64 / frames.max(1.0));
-    format!(
+fn frame_line(left: [u64; 4], frames: f64, known: [u64; 4]) -> String {
+    let [resolve, activate, shadow, chain] = left.map(|n| n as f64 / frames.max(1.0));
+    let mut line = format!(
         "ray passes left out while the BVH builder is held back (HAYT_RAY_SKIP): \
          {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays and \
          {shadow:.1} shadow-ray dispatches/frame; programs known {}, {} and {}",
         known[0], known[1], known[2]
-    )
+    );
+    if left[3] > 0 || known[3] > 0 {
+        line.push_str(&format!(
+            "; ray-chain {chain:.1} dispatches/frame (known {})",
+            known[3]
+        ));
+    }
+    line
 }
 
 /// With the frame line, over `frames` frames: the dispatches left out.
@@ -579,7 +667,55 @@ mod tests {
         assert!(!start_line(ACTIVATE).unwrap().contains("RaytracingResolve"));
         let shadow = start_line(SHADOW).unwrap();
         assert!(shadow.contains("shadow rays") && !shadow.contains("Resolve"), "{shadow}");
-        let line = frame_line([3_160, 10, 25], 10.0, [278, 1, 2]);
+        let line = frame_line([3_160, 10, 25, 0], 10.0, [278, 1, 2, 0]);
         assert!(line.contains(" 316.0 CS_RaytracingResolve, 1.0 CS_ScreenProbes_ActivateRays and 2.5 shadow-ray dispatches/frame; programs known 278, 1 and 2"), "{line}");
+        assert!(!line.contains("ray-chain"), "{line}");
+        let with_chain = frame_line([3_160, 10, 25, 120], 10.0, [278, 1, 2, 32]);
+        assert!(with_chain.contains("; ray-chain 12.0 dispatches/frame (known 32)"), "{with_chain}");
+    }
+
+    #[test]
+    fn chain_list_is_sorted_unique_and_excludes_counter_clears() {
+        assert_eq!(CHAIN_HASHES.len(), 32);
+        for w in CHAIN_HASHES.windows(2) {
+            assert!(w[0] < w[1], "CHAIN_HASHES out of order or duplicated: {} vs {}", w[0], w[1]);
+        }
+        for h in CHAIN_HASHES {
+            assert_eq!(h.len(), 16, "bad length: {h}");
+            assert!(
+                h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "non-lowercase-hex hash: {h}"
+            );
+            assert!(is_chain_hash(&h.to_ascii_uppercase()), "case-insensitive lookup failed for {h}");
+        }
+        assert!(!is_chain_hash("da2fdff4709c3189"));
+        assert!(!is_chain_hash("b0dacb40e18deaeb"));
+    }
+
+    #[test]
+    fn parts_recognizes_chain_and_standin_anchors_are_protected() {
+        assert_eq!(parts(Some("chain")), (CHAIN, true));
+        assert_eq!(parts(Some("activate,shadow,chain")), (ACTIVATE | SHADOW | CHAIN, true));
+        assert_eq!(
+            parts(Some("resolve,activate,shadow,chain")),
+            (RESOLVE | ACTIVATE | SHADOW | CHAIN, true)
+        );
+        assert_eq!(parts(Some("1")), (RESOLVE | ACTIVATE, true));
+        use crate::ambient_set::{PROGRAM, REFLECTED, SKY};
+        for name in [PROGRAM, REFLECTED, SKY] {
+            assert!(is_standin_anchor(name), "{}", String::from_utf8_lossy(name));
+        }
+        use crate::ambient_estimate_set as estimate;
+        for name in [
+            estimate::RADIANCE_PROGRAM,
+            estimate::AIR_PROGRAM,
+            estimate::REFLECT_FILL_PROGRAM,
+            estimate::WATER_FALLBACK_PROGRAM,
+            estimate::ALPHA_FALLBACK_PROGRAM,
+        ] {
+            assert!(is_standin_anchor(name), "{}", String::from_utf8_lossy(name));
+        }
+        assert!(is_standin_anchor(crate::alpha_light_set::PROGRAM));
+        assert!(!is_standin_anchor(b"CS_SomeUnrelatedRayPass_Wrapped"));
     }
 }

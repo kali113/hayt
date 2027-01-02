@@ -32,6 +32,7 @@ struct Controls: View {
                     Text("Button mappings").font(.headline)
                     Spacer()
                     Button("View and edit…") { editing = true }
+                        .buttonStyle(ControlButton())
                         .sheet(isPresented: $editing, onDismiss: reload) { BindingEditor(settings: settings) }
                 }
                 if !custom.isEmpty {
@@ -43,6 +44,7 @@ struct Controls: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button("Reset keys…") { confirmReset = true }
+                            .buttonStyle(ControlButton())
                             .disabled(confirmReset)
                     }
                     if confirmReset {
@@ -112,16 +114,25 @@ private struct BindingEditor: View {
             Text(label(key))
             Spacer()
             if controller {
-                Picker(label(key), selection: selection) {
-                    ForEach(map.buttons, id: \.self) { Text(Self.symbols[$0] ?? $0).tag($0) }
-                    Text("Unbound").tag("NONE")
-                }.labelsHidden().frame(width: 175)
+                let buttonItems = map.buttons.map { DropdownChoice($0, Self.symbols[$0] ?? $0) }
+                    + [DropdownChoice("NONE", "Unbound")]
+                HaytDropdown(
+                    items: buttonItems,
+                    selection: model?.values[key] ?? "",
+                    width: 175,
+                    separatorAfterFirst: false,
+                    accessibilityLabel: label(key)
+                ) { newVal in
+                    if let newVal { model?.values[key] = newVal }
+                }
+                .frame(width: 175)
             } else {
                 if !map.valid(key) { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
-                TextField("Keys", text: selection).textFieldStyle(.roundedBorder).frame(width: 175)
+                TextField("Keys", text: selection).haytTextField().frame(width: 175)
                     .accessibilityLabel(label(key))
             }
             Button { model?.values[key] = map.defaults[key] } label: { Image(systemName: "arrow.counterclockwise") }
+                .buttonStyle(ControlIconButton(size: 26))
                 .help("Restore " + (map.defaults[key] ?? "")).disabled(Bindings.same(map.values[key], map.defaults[key]))
         }
     }
@@ -130,15 +141,20 @@ private struct BindingEditor: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Button mappings").font(.title2.bold())
             if let map = model {
-                Picker("Device", selection: $controller) {
-                    Text("Keyboard & mouse").tag(false)
-                    Text("Controller").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().onChange(of: controller) { search = "" }
+                HaytSegmentedControl(
+                    items: [
+                        HaytSegment(value: false, label: "Keyboard & mouse"),
+                        HaytSegment(value: true, label: "Controller"),
+                    ],
+                    selection: $controller,
+                    accessibilityLabel: "Device"
+                )
+                .onChange(of: controller) { search = "" }
                 Text(controller
                      ? "Choose what each physical button sends to the game. All connected pads share this layout. Prompts show the game button."
                      : "Use the PC layout. Separate keys with commas or type NONE to unbind. MOUSE1, MOUSE2 and MOUSE3 mean left, right and middle click.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                TextField("Filter actions or buttons", text: $search).textFieldStyle(.roundedBorder)
+                TextField("Filter actions or buttons", text: $search).haytTextField()
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(map.actions.filter { $0.hasPrefix("pad_") == controller }, id: \.self) { key in
@@ -161,16 +177,23 @@ private struct BindingEditor: View {
                 if let map = model {
                     Button("Reset all") {
                         for key in map.actions where key.hasPrefix("pad_") == controller { model?.values[key] = map.defaults[key] }
-                    }.help(controller ? "Put every controller button back to its default" : "Put every key back to its default")
+                    }
+                    .buttonStyle(ControlButton())
+                    .help(controller ? "Put every controller button back to its default" : "Put every key back to its default")
                         .disabled(map.actions.allSatisfy { $0.hasPrefix("pad_") != controller || Bindings.same(map.values[$0], map.defaults[$0]) })
                 }
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }
+                    .buttonStyle(SecondaryCapsule())
+                    .keyboardShortcut(.cancelAction)
                 if let map = model {
                     Button("Save") {
                         do { try map.save(); dismiss() }
                         catch CocoaError.fileWriteFileExists { error = "The file changed. Reopen the editor to reload it." }
                         catch { self.error = error.localizedDescription }
-                    }.keyboardShortcut(.defaultAction).disabled(map.changed.isEmpty || !map.changed.allSatisfy(map.valid))
+                    }
+                    .buttonStyle(Primary())
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(map.changed.isEmpty || !map.changed.allSatisfy(map.valid))
                 }
             }
         }.padding(24).frame(width: 560, height: 550).onAppear {

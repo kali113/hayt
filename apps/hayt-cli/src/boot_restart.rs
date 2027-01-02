@@ -239,7 +239,7 @@ mod tests {
                     .current_dir(self.dir.path());
                 let log = self.log();
                 let (status, _) =
-                    crate::run_child_with_session_log(&mut cmd, "hayt-run: test", Some(&log), false, Some(&self.restart), "test")
+                    crate::run_child_with_session_log(&mut cmd, "hayt-run: test", &[], Some(&log), false, Some(&self.restart), "test")
                         .unwrap();
                 (status, std::fs::read_to_string(count).unwrap().lines().count() as u32)
             }

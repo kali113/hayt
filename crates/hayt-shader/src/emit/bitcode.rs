@@ -314,10 +314,6 @@ pub(crate) struct Module {
     /// Optional LLVM 3.7 `FastMathMap` flags emitted on floating-point `Op::Bin`
     /// records (`0` = strict IEEE-754; `0x19` = `UnsafeAlgebra | NoSignedZeros | AllowReciprocal`).
     pub fast_math_flags: u64,
-    /// The AIR form takes a geometry stage's float rules (no `contract` or `reassoc`) though it
-    /// is a compute program: a mesh program run as compute (`Options::mesh_pull`), whose
-    /// positions must match the mesh stage's bit for bit.
-    pub geometry_math: bool,
     /// Handles of the host's own tables (the page table of title memory, the view-stride table): the host
     /// writes them between frames and no shader stores into what is loaded through these handles, so a load
     /// through one reads the same wherever it stands ([`opt::TABLES`]).
@@ -336,10 +332,6 @@ pub(crate) struct Module {
 }
 
 impl Module {
-    /// Whether it declares an operation (`dx.op.` left out) that `is` names, called or not.
-    pub(super) fn declares(&self, is: impl Fn(&str) -> bool) -> bool {
-        self.funcs.iter().filter_map(|f| f.name.strip_prefix("dx.op.")).any(is)
-    }
     pub(super) fn air_types(&self) -> &[TypeDef] { &self.types }
     pub(super) fn air_consts(&self) -> &[(Ty, Const)] { &self.consts }
     pub(super) fn air_globals(&self) -> &[Global] { &self.globals }
@@ -347,7 +339,6 @@ impl Module {
     pub(super) fn air_insts(&self) -> &[Inst] { &self.insts }
     pub(super) fn air_blocks(&self) -> &[Block] { &self.blocks }
     pub(super) fn air_fast_math(&self) -> u64 { self.fast_math_flags }
-    pub(super) fn air_geometry_math(&self) -> bool { self.geometry_math }
     pub(super) fn air_plan(&self) -> Plan { self.plan() }
     pub(super) fn air_inst_used(&self, plan: &Plan) -> Vec<bool> {
         let mut used = vec![false; self.insts.len()];

@@ -6,9 +6,13 @@
 //! Off unless `HAYT_CHARACTER_GRAPH=1`, and then only with `HAYT_GPU=metal` on the supported build: the phase has to
 //! hold exactly one call of the network's function, which is all that is changed.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+#[cfg(windows)]
+use std::sync::atomic::Ordering::Relaxed;
 
-use hayt_gpu::character_graph::{self as fused, JOBS, Job, Key, Model, Outcome, Range, Slot, Way, count};
+#[cfg(windows)]
+use hayt_gpu::character_graph as fused;
+use hayt_gpu::character_graph::{JOBS, Job, Key, Model, Outcome, Range, Slot, Way, count};
 
 /// The phase, how much of it is looked through for the call, and the function called.
 const PHASE: usize = 0xd3_ac60;

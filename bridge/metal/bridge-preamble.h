@@ -110,6 +110,7 @@ static id<MTLFence> fence;
 // HAYT_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
 static int mfx_redstone_enabled;
+static int mfx_redstone_ok;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
@@ -303,6 +304,7 @@ static _Atomic u64 rt_index_batches_n, rt_index_jobs_batched;
 static _Atomic u64 rt_index_packed_batches_n, rt_index_packed_jobs_batched, rt_index_pass0_scalar_n;
 static _Atomic int rl_due;
 static _Atomic u64 rl_n[4]; // encoders beside, marked parts, waits, empty spacers
+static _Atomic u64 rt_side_waits; // intra-encoder barriers from HAYT_M4_RT_SIDE
 static void say_memory(const char *when)
 {
     int nt = 0, nm = 0, nr = 0, nb = 0;
@@ -361,6 +363,11 @@ static void say_memory(const char *when)
                 "hayt_metal: rt lane (total): encoders=%llu parts=%llu waits=%llu empty=%llu\n",
                 (unsigned long long)rl_enc, (unsigned long long)rl_parts,
                 (unsigned long long)rl_waits, (unsigned long long)rl_empty_n);
+    }
+    u64 rsw = atomic_load(&rt_side_waits);
+    if (rsw) {
+        fprintf(stderr, "hayt_metal: rt fresh-build side barriers: waits=%llu\n",
+                (unsigned long long)rsw);
     }
 }
 

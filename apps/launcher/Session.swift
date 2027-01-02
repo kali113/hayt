@@ -107,6 +107,7 @@ final class Session: ObservableObject {
         }
     }
 
+    @Published var dismissedPreflightSignature: String? = nil
     private var saveWorkItem: DispatchWorkItem?
     private var resolveWorkItem: DispatchWorkItem?
     private var resolveGeneration = 0
@@ -325,7 +326,13 @@ final class Session: ObservableObject {
     @Published var benchmarkModeActive = false
     @Published var liveBenchmark: LiveBenchmarkStatus?
     @Published var benchmarkReport: BenchmarkReportParseResult?
+    @Published var matchedBaseline: BaselineSnapshot?
     @Published var benchmarkReportDismissed = false
+    @Published var currentSessionExperimentReported = false
+    @Published var currentSessionExperimentFeedback: ExperimentFeedback? = nil
+    @Published var currentSessionMetalWatchSubmitted = false
+    private var baselineComparisonActive = false
+    private var pendingExperimentReport: BenchmarkReport?
     @Published var lastDiagnosis: DiagnosisReportDTO?
     @Published var lastSessionExitCode: Int? = nil
     @Published var diagnosisDismissed = false
@@ -345,13 +352,21 @@ final class Session: ObservableObject {
     @Published var buildMeta: BuildMeta
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
+    @Published var pastSessions: [PastSessionRecord] = []
+    @Published var pastSessionsScanning = false
+    @Published var pastSessionNotice: String? = nil
+    private var dismissedPastLogPaths: [String] = []
     @Published var acknowledgedShaderHashes: [String] = []
     @Published var experimentCardDismissed = false
+    @Published var preparedAllPipelinesFingerprints: [String] = []
+    @Published var preparePipelinesHintDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
     @Published var prewarmMode = "auto"
+    @Published var prepareAllPipelinesAfterPrewarm = false
     @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
+    @Published var pgoState: PgoTuningState = .unavailable
     @Published var dmg: URL?
     @Published var arm64Dmg: URL?
     @Published var arm64Loader: URL?
@@ -367,11 +382,17 @@ final class Session: ObservableObject {
     private var prewarmTask: Process?
     private var prewarmTimer: Timer?
     private var prewarmCancelTimer: Timer?
+    private var sigtermSource: DispatchSourceSignal?
     private var prewarmGeneration = 0
     private var lastPrewarmFingerprint: String?
     private var activePrewarmFingerprint: String?
     private var prewarmLogTail = ""
     private var prewarmLineBuffer = ""
+    private var pgoTask: Process?
+    private var pgoCancelTimer: Timer?
+    private var pgoGeneration = 0
+    private var pgoLineBuffer = ""
+    private var pgoLogTail = ""
 
     private var metalWatchSubmittedDefaultsKey: String {
         profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey"
@@ -381,12 +402,28 @@ final class Session: ObservableObject {
         profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey"
     }
 
+    private var dismissedPastLogPathsDefaultsKey: String {
+        "hayt.dismissedPastLogPaths"
+    }
+
+    var unsubmittedPastSessionCount: Int {
+        pastSessions.filter { !$0.submittedToMetalWatch }.count
+    }
+
     private var acknowledgedShaderHashesDefaultsKey: String {
         profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes"
     }
 
     private var experimentCardDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).experimentCardDismissed" : "hayt.experimentCardDismissed"
+    }
+
+    private var preparedAllPipelinesDefaultsKey: String {
+        profile.isolated ? "\(profile.key).preparedAllPipelines" : "hayt.preparedAllPipelines"
+    }
+
+    private var preparePipelinesDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).preparePipelinesHintDismissed" : "hayt.preparePipelinesHintDismissed"
     }
 
     var isApple7Or8: Bool {
@@ -405,9 +442,15 @@ final class Session: ObservableObject {
             fallbackApple7Or8: Settings.isApple7Or8,
             ramGB: ramGB,
             macosMajor: macosMajor,
-            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig)
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig),
+            maxDisplayHz: Displays.maxDisplayHz,
+            redstoneActive: settings.isRedstoneActive(redstoneInstalled: redstoneInstalled),
+            fsrInstalled: fsrInstalled,
+            fsrReducedGrid: fsrReducedGrid
         )
     }
+
+    var isPgoBuilding: Bool { pgoState.isBuilding }
 
     var showsExperimentCard: Bool {
         ExperimentCatalog.shouldShowCard(
@@ -417,7 +460,8 @@ final class Session: ObservableObject {
             settingUp: settingUp,
             hasExe: !settings.exe.isEmpty,
             anyActive: settings.anyExperimentActive,
-            dismissed: experimentCardDismissed
+            dismissed: experimentCardDismissed,
+            pgoActiveOrBusy: pgoState.keepsCardVisible
         )
     }
 
@@ -427,6 +471,14 @@ final class Session: ObservableObject {
         } else {
             settings.setMeshPullTestEnabled(false)
         }
+    }
+
+    func selectBoundsTestStepOrOff(_ step: Settings.BoundsTestStep?) {
+        settings.selectBoundsTestStep(step)
+    }
+
+    func selectNoFenceStepOrOff(_ step: Settings.NoFenceStep?) {
+        settings.selectNoFenceStep(step)
     }
 
     func setExperiment(_ id: ExperimentID, enabled: Bool) {
@@ -445,6 +497,76 @@ final class Session: ObservableObject {
     func dismissExperimentCard() {
         experimentCardDismissed = true
         defaults.set(true, forKey: experimentCardDismissedDefaultsKey)
+    }
+
+    var hasPreparedAllPipelinesForCurrentConfig: Bool {
+        !settings.exe.isEmpty && preparedAllPipelinesFingerprints.contains(currentPrewarmFingerprint())
+    }
+
+    var isWarmingBaseShaders: Bool {
+        prewarmState.isWarming && prewarmMode != "pipelines"
+    }
+
+    var showsPreparePipelinesPrompt: Bool {
+        PreparePipelinesPrompt.shouldShow(
+            needsSetup: needsSetup,
+            settingUp: settingUp,
+            running: running,
+            updateBlocked: mastUpgradeBlocksPlay || fsrUpdateBlocksPlay,
+            memBlocked: isMemoryHardBlocked,
+            hasExe: !settings.exe.isEmpty,
+            prewarmDisabled: settings.prewarmDisabled,
+            prewarmState: prewarmState,
+            prewarmMode: prewarmMode,
+            alreadyPrepared: hasPreparedAllPipelinesForCurrentConfig,
+            dismissed: preparePipelinesHintDismissed
+        )
+    }
+
+    var preparePipelinesTimeEstimate: String {
+        let ramGB = effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        return PreparePipelinesPrompt.timeEstimate(ramGB: ramGB, baseWarm: prewarmState == .warm || isWarmingBaseShaders)
+    }
+
+    func requestPrepareAllPipelines() {
+        if isWarmingBaseShaders {
+            prepareAllPipelinesAfterPrewarm = true
+        } else {
+            prepareAllPipelinesAfterPrewarm = false
+            startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+        }
+    }
+
+    func cancelQueuedPrepareAllPipelines() {
+        prepareAllPipelinesAfterPrewarm = false
+    }
+
+    func dismissPreparePipelinesHint() {
+        prepareAllPipelinesAfterPrewarm = false
+        preparePipelinesHintDismissed = true
+        defaults.set(true, forKey: preparePipelinesDismissedDefaultsKey)
+    }
+
+    func recordPreparedAllPipelines(fingerprint: String) {
+        guard !fingerprint.isEmpty else { return }
+        preparedAllPipelinesFingerprints.removeAll { $0 == fingerprint }
+        preparedAllPipelinesFingerprints.append(fingerprint)
+        if preparedAllPipelinesFingerprints.count > 16 {
+            preparedAllPipelinesFingerprints.removeFirst(preparedAllPipelinesFingerprints.count - 16)
+        }
+        defaults.set(preparedAllPipelinesFingerprints, forKey: preparedAllPipelinesDefaultsKey)
+    }
+
+    func clearPreparedAllPipelines(fingerprint: String? = nil) {
+        if let fingerprint {
+            let before = preparedAllPipelinesFingerprints.count
+            preparedAllPipelinesFingerprints.removeAll { $0 == fingerprint }
+            guard preparedAllPipelinesFingerprints.count != before else { return }
+        } else {
+            guard !preparedAllPipelinesFingerprints.isEmpty else { return }
+            preparedAllPipelinesFingerprints.removeAll()
+        }
+        defaults.set(preparedAllPipelinesFingerprints, forKey: preparedAllPipelinesDefaultsKey)
     }
 
     var activeShaderCacheKey: String {
@@ -474,9 +596,29 @@ final class Session: ObservableObject {
 
     func fixPreflightSettings() {
         guard let cfg = effectiveConfig else { return }
-        if settings.applyPreflightFix(for: cfg) > 0 {
+        let plan = settings.preflightFixPlan(for: cfg)
+        let clearedSaved = settings.applyPreflightFix(for: cfg)
+        var clearedShell = 0
+        for key in plan.shellKeys {
+            unsetenv(key)
+            clearedShell += 1
+        }
+        if clearedSaved > 0 || clearedShell > 0 {
+            dismissedPreflightSignature = nil
             refreshEffectiveConfig(immediate: true)
         }
+    }
+
+    func resetPreflightToAuto() {
+        selectPreset("default", clearSavedCustom: true)
+        settings.extra.removeAll()
+        settings.profile = ""
+        dismissedPreflightSignature = nil
+        refreshEffectiveConfig(immediate: true)
+    }
+
+    func dismissPreflightNotes(signature: String) {
+        dismissedPreflightSignature = signature
     }
 
     var currentMetalWatchKey: String {
@@ -486,6 +628,49 @@ final class Session: ObservableObject {
     var readyBenchmarkReport: BenchmarkReport? {
         if case .ready(let report) = benchmarkReport { return report }
         return nil
+    }
+
+    var postSessionCTAState: PostSessionCTAState? {
+        guard let report = readyBenchmarkReport else { return nil }
+        let hasIssue = currentSessionExperimentFeedback?.visuals == .minorGlitches
+            || currentSessionExperimentFeedback?.visuals == .broken
+            || currentSessionExperimentFeedback?.stability == .crashed
+        return PostSessionCTAState(
+            showExperimentStep: report.hasActiveExperiments,
+            experimentReported: currentSessionExperimentReported,
+            metalWatchSubmitted: currentSessionMetalWatchSubmitted,
+            isNetImprovement: report.isNetImprovement(against: matchedBaseline),
+            hasIssueFeedback: hasIssue
+        )
+    }
+
+    var showsHelpImproveResultsInCard: Bool {
+        showsMetalWatchPostSessionBanner && (readyBenchmarkReport?.hasActiveExperiments == true)
+    }
+
+    var showsStandaloneMetalWatchBanner: Bool {
+        showsMetalWatchPostSessionBanner && (readyBenchmarkReport?.hasActiveExperiments == false)
+    }
+
+    var currentExperimentRecoveryAdvice: ExperimentRecoveryAdvice? {
+        guard let report = readyBenchmarkReport, report.hasActiveExperiments else { return nil }
+        let comp = matchedBaseline.flatMap { report.compare(against: $0) }
+        return ExperimentRecoveryAdvice.evaluate(
+            report: report,
+            comparison: comp,
+            exitCode: lastSessionExitCode,
+            feedback: currentSessionExperimentFeedback,
+            currentMeshPull: settings.meshPullStep
+        )
+    }
+
+    var showsEarlyExperimentCrashRecovery: Bool {
+        !running && !settingUp && readyBenchmarkReport == nil && (lastSessionExitCode ?? 0) != 0 && settings.anyExperimentActive
+    }
+
+    func markCurrentExperimentReported(feedback: ExperimentFeedback? = nil) {
+        currentSessionExperimentFeedback = feedback
+        currentSessionExperimentReported = true
     }
 
     var showsMetalWatchPostSessionBanner: Bool {
@@ -571,6 +756,7 @@ final class Session: ObservableObject {
                 guard let self else { return }
                 if result.ok {
                     self.cacheResetNotice = result.message
+                    self.clearPreparedAllPipelines()
                     self.lastPrewarmFingerprint = nil
                     self.evaluatePrewarmIfNeeded()
                 } else {
@@ -638,6 +824,148 @@ final class Session: ObservableObject {
         let key = currentMetalWatchKey
         metalWatchSubmittedKey = key
         defaults.set(key, forKey: metalWatchSubmittedDefaultsKey)
+        let matchCandidate = PastSessionRecord(
+            id: UUID().uuidString,
+            recordedAt: Date(),
+            source: .launcherHistory,
+            sourcePath: nil,
+            submittedToMetalWatch: true,
+            submittedAt: Date(),
+            report: report
+        )
+        let target = pastSessions.first { $0.dedupFingerprint == matchCandidate.dedupFingerprint } ?? matchCandidate
+        SessionHistoryStore.markSubmitted(target)
+        if let cur = readyBenchmarkReport {
+            let curFP = PastSessionRecord(
+                id: "",
+                recordedAt: Date(),
+                source: .launcherHistory,
+                sourcePath: nil,
+                submittedToMetalWatch: false,
+                submittedAt: nil,
+                report: cur
+            ).dedupFingerprint
+            if curFP == matchCandidate.dedupFingerprint {
+                currentSessionMetalWatchSubmitted = true
+            }
+        }
+        refreshPastSessions()
+    }
+
+    func refreshPastSessions() {
+        guard !pastSessionsScanning else { return }
+        pastSessionsScanning = true
+        let dismissed = Set(dismissedPastLogPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        let currentBuild = buildMeta
+        let benchLogsDir = logs
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let hw = BenchmarkHardware.current()
+            let found = PastSessionDiscovery.discover(
+                benchLogsDir: benchLogsDir,
+                hardware: hw,
+                build: currentBuild,
+                dismissedPaths: dismissed
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pastSessions = found
+                self.pastSessionsScanning = false
+            }
+        }
+    }
+
+    func importPastLog() {
+        pastSessionNotice = nil
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import Log"
+        panel.message = "Choose a Hayt session .log file or a hayt bench run folder containing hayt.log."
+        var types: [UTType] = [.plainText, .folder]
+        if let logType = UTType(filenameExtension: "log") {
+            types.insert(logType, at: 0)
+        }
+        panel.allowedContentTypes = types
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        let currentBuild = buildMeta
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let hw = BenchmarkHardware.current()
+            let result = PastSessionDiscovery.parseFromLogFile(
+                url: url,
+                hardware: hw,
+                build: currentBuild,
+                source: .imported
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let rec):
+                    if let path = rec.sourcePath {
+                        let norm = URL(fileURLWithPath: path).standardizedFileURL.path
+                        if self.dismissedPastLogPaths.contains(norm) {
+                            self.dismissedPastLogPaths.removeAll { $0 == norm }
+                            self.defaults.set(self.dismissedPastLogPaths, forKey: self.dismissedPastLogPathsDefaultsKey)
+                        }
+                    }
+                    let saved = SessionHistoryStore.record(
+                        report: rec.report,
+                        source: .imported,
+                        sourcePath: rec.sourcePath,
+                        now: rec.recordedAt
+                    )
+                    let fps = String(format: "%.2f med FPS", saved.report.fpsMedian)
+                    self.pastSessionNotice = "Imported \(url.lastPathComponent) (\(fps))."
+                    self.refreshPastSessions()
+                case .failure(let err):
+                    self.error = "Could not import log.\n\n\(err.message)"
+                }
+            }
+        }
+    }
+
+    func markPastSessionSubmitted(_ record: PastSessionRecord) {
+        SessionHistoryStore.markSubmitted(record)
+        if let idx = pastSessions.firstIndex(where: { $0.id == record.id }) {
+            pastSessions[idx].submittedToMetalWatch = true
+            pastSessions[idx].submittedAt = Date()
+        }
+        let key = record.report.submissionKey
+        if key == currentMetalWatchKey {
+            metalWatchSubmittedKey = key
+            defaults.set(key, forKey: metalWatchSubmittedDefaultsKey)
+        }
+        if let cur = readyBenchmarkReport {
+            let curFP = PastSessionRecord(
+                id: "",
+                recordedAt: Date(),
+                source: .launcherHistory,
+                sourcePath: nil,
+                submittedToMetalWatch: false,
+                submittedAt: nil,
+                report: cur
+            ).dedupFingerprint
+            if curFP == record.dedupFingerprint {
+                currentSessionMetalWatchSubmitted = true
+            }
+        }
+        refreshPastSessions()
+    }
+
+    func removePastSession(_ record: PastSessionRecord) {
+        SessionHistoryStore.remove(id: record.id)
+        if let path = record.sourcePath,
+           record.source == .benchLogs || record.source == .cliLastSession {
+            let norm = URL(fileURLWithPath: path).standardizedFileURL.path
+            if !dismissedPastLogPaths.contains(norm) {
+                dismissedPastLogPaths.append(norm)
+                if dismissedPastLogPaths.count > 100 {
+                    dismissedPastLogPaths.removeFirst(dismissedPastLogPaths.count - 100)
+                }
+                defaults.set(dismissedPastLogPaths, forKey: dismissedPastLogPathsDefaultsKey)
+            }
+        }
+        pastSessions.removeAll { $0.id == record.id }
     }
 
     func dismissMetalWatchCallout() {
@@ -663,8 +991,11 @@ final class Session: ObservableObject {
         lastSessionPeakRAMGB = storedPeak > 0 ? storedPeak : nil
         metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
         metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
+        dismissedPastLogPaths = defaults.stringArray(forKey: "hayt.dismissedPastLogPaths") ?? []
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
         experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
+        preparedAllPipelinesFingerprints = defaults.stringArray(forKey: preparedAllPipelinesDefaultsKey) ?? []
+        preparePipelinesHintDismissed = defaults.bool(forKey: preparePipelinesDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let detected = BuildMeta.detect(root: root)
             DispatchQueue.main.async {
@@ -677,6 +1008,20 @@ final class Session: ObservableObject {
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         refreshEffectiveConfig(immediate: true)
         refreshWorkarounds()
+        refreshPastSessions()
+        refreshPgoStatus()
+        installSigtermHandler()
+    }
+
+    private func installSigtermHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.cleanUp()
+            Darwin.exit(0)
+        }
+        source.resume()
+        sigtermSource = source
     }
 
     struct PendingSaveImport: Identifiable {
@@ -871,8 +1216,13 @@ final class Session: ObservableObject {
     }
 
     func cleanUp() {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         flushSettingsSave()
         cancelBackgroundPrewarm()
+        if isPgoBuilding {
+            cancelPgoTask()
+        }
         memoryRefreshTimer?.invalidate()
         memoryRefreshTimer = nil
         if temporary, !running, let log { try? fm.removeItem(at: log) }
@@ -946,6 +1296,7 @@ final class Session: ObservableObject {
                 if result?.warm == true {
                     self.prewarmState = .warm
                 } else {
+                    self.clearPreparedAllPipelines(fingerprint: fingerprint)
                     self.scheduleAutoPrewarm(gen: gen, seconds: 5)
                 }
             }
@@ -1029,8 +1380,19 @@ final class Session: ObservableObject {
                 self.prewarmCancelTimer = nil
                 if proc.terminationStatus == 0 {
                     if let finishedFP, finishedFP != self.currentPrewarmFingerprint() {
+                        self.prepareAllPipelinesAfterPrewarm = false
                         self.lastPrewarmFingerprint = nil
                         self.evaluatePrewarmIfNeeded()
+                        return
+                    }
+                    if self.prewarmMode == "pipelines" {
+                        self.prepareAllPipelinesAfterPrewarm = false
+                        self.recordPreparedAllPipelines(fingerprint: finishedFP ?? self.currentPrewarmFingerprint())
+                    } else if self.prepareAllPipelinesAfterPrewarm {
+                        let shouldLaunch = self.launchAfterPrewarm
+                        self.prepareAllPipelinesAfterPrewarm = false
+                        self.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+                        self.launchAfterPrewarm = shouldLaunch
                         return
                     }
                     self.prewarmState = .warm
@@ -1039,6 +1401,7 @@ final class Session: ObservableObject {
                         self.start()
                     }
                 } else if proc.terminationReason == .exit {
+                    self.prepareAllPipelinesAfterPrewarm = false
                     self.launchAfterPrewarm = false
                     let tail = self.prewarmLogTail.trimmingCharacters(in: .whitespacesAndNewlines)
                     let msg = tail.isEmpty
@@ -1053,6 +1416,7 @@ final class Session: ObservableObject {
             prewarmTask = p
             activePrewarmFingerprint = startedFP
         } catch {
+            prepareAllPipelinesAfterPrewarm = false
             launchAfterPrewarm = false
             activePrewarmFingerprint = nil
             prewarmState = .failed("Could not start shader prep: \(error.localizedDescription)")
@@ -1146,26 +1510,158 @@ final class Session: ObservableObject {
         activePrewarmFingerprint = nil
         prewarmGeneration += 1
         launchAfterPrewarm = false
+        prepareAllPipelinesAfterPrewarm = false
         if resetToIdle {
             prewarmState = .idle
         }
         if let p = prewarmTask {
             prewarmTask = nil
             if p.isRunning {
-                let pkill = Process()
-                pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                pkill.arguments = ["-TERM", "-P", String(p.processIdentifier)]
-                pkill.standardOutput = FileHandle.nullDevice
-                pkill.standardError = FileHandle.nullDevice
-                try? pkill.run()
-                pkill.waitUntilExit()
-                p.terminate()
+                Self.terminateProcessTree(rootPid: p.processIdentifier)
+                if p.isRunning {
+                    p.terminate()
+                }
             }
         }
     }
 
+    func refreshPgoStatus() {
+        guard !isPgoBuilding else { return }
+        let targetRoot = root
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let next = Settings.probePgoStatus(root: targetRoot)
+            DispatchQueue.main.async {
+                guard let self, !self.isPgoBuilding else { return }
+                self.pgoState = next
+            }
+        }
+    }
+
+    func startPgoTrain() {
+        runPgoAction("train", initialState: .buildingTrain(label: "Checking developer tools", fraction: 0.03))
+    }
+
+    func startPgoFinish() {
+        runPgoAction("finish", initialState: .buildingOptimized(label: "Combining recorded session data", fraction: 0.05))
+    }
+
+    func startPgoRevert() {
+        runPgoAction("revert", initialState: .reverting(label: "Rebuilding standard runtime", fraction: 0.05))
+    }
+
+    func cancelPgoTask() {
+        pgoCancelTimer?.invalidate()
+        pgoCancelTimer = nil
+        pgoGeneration += 1
+        if let p = pgoTask {
+            pgoTask = nil
+            if p.isRunning {
+                let rootPid = p.processIdentifier
+                DispatchQueue.global(qos: .userInitiated).async {
+                    Self.terminateProcessTree(rootPid: rootPid)
+                    if p.isRunning {
+                        p.terminate()
+                    }
+                    Thread.sleep(forTimeInterval: 0.4)
+                    if p.isRunning {
+                        _ = Darwin.kill(rootPid, SIGKILL)
+                    }
+                }
+            }
+        }
+        pgoState = .idle
+        refreshPgoStatus()
+    }
+
+    private func runPgoAction(_ action: String, initialState: PgoTuningState) {
+        guard !running && !settingUp && !isPgoBuilding else { return }
+        cancelBackgroundPrewarm()
+        pgoGeneration += 1
+        let gen = pgoGeneration
+        pgoLineBuffer = ""
+        pgoLogTail = ""
+        pgoState = initialState
+        let p = Settings.pgoProcess(root: root, action: action)
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let chunk = String(decoding: data, as: UTF8.self)
+            DispatchQueue.main.async {
+                guard let self, self.pgoGeneration == gen else { return }
+                self.consumePgoChunk(chunk, action: action)
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                guard let self, self.pgoGeneration == gen else { return }
+                self.pgoTask = nil
+                self.pgoCancelTimer?.invalidate()
+                self.pgoCancelTimer = nil
+                if !self.pgoLineBuffer.isEmpty {
+                    self.consumePgoLine(self.pgoLineBuffer, action: action)
+                    self.pgoLineBuffer = ""
+                }
+                if proc.terminationStatus == 0 {
+                    self.pgoState = .idle
+                    self.refreshInstallState(invalidateCache: true)
+                    self.refreshPgoStatus()
+                } else {
+                    let msg = self.lastMeaningfulPgoLine() ?? "Engine tuning failed (exit \(proc.terminationStatus))."
+                    self.pgoState = .failed(message: msg, canRevert: action != "revert")
+                }
+            }
+        }
+        do {
+            try p.run()
+            pgoTask = p
+        } catch {
+            pgoState = .failed(message: error.localizedDescription, canRevert: false)
+        }
+    }
+
+    private func consumePgoChunk(_ chunk: String, action: String) {
+        pgoLogTail.append(chunk)
+        if pgoLogTail.count > 4000 {
+            pgoLogTail = String(pgoLogTail.suffix(4000))
+        }
+        pgoLineBuffer.append(chunk)
+        while let range = pgoLineBuffer.rangeOfCharacter(from: .newlines) {
+            let line = String(pgoLineBuffer[..<range.lowerBound])
+            pgoLineBuffer.removeSubrange(..<range.upperBound)
+            consumePgoLine(line, action: action)
+        }
+    }
+
+    private func consumePgoLine(_ line: String, action: String) {
+        guard let prog = PgoProgressLine.parse(line) else { return }
+        switch action {
+        case "train":
+            pgoState = .buildingTrain(label: prog.label, fraction: prog.fraction)
+        case "finish":
+            pgoState = .buildingOptimized(label: prog.label, fraction: prog.fraction)
+        case "revert":
+            pgoState = .reverting(label: prog.label, fraction: prog.fraction)
+        default:
+            break
+        }
+    }
+
+    private func lastMeaningfulPgoLine() -> String? {
+        for raw in pgoLogTail.split(whereSeparator: \.isNewline).reversed() {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("HAYT_PGO_PROGRESS ") { continue }
+            return line
+        }
+        return nil
+    }
+
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         if mastUpgradeBlocksPlay {
@@ -1191,8 +1687,32 @@ final class Session: ObservableObject {
         start(benchmarkMode: true)
     }
 
+    func startBaselineComparison() {
+        guard !running && !isPgoBuilding else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if mastUpgradeBlocksPlay {
+            error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
+            return
+        }
+        if fsrUpdateBlocksPlay {
+            error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
+            return
+        }
+        if isMemoryHardBlocked {
+            error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
+            return
+        }
+        pendingExperimentReport = readyBenchmarkReport.flatMap { $0.hasActiveExperiments ? $0 : nil }
+        baselineComparisonActive = true
+        run(settings.process(root: root, bypassExperiments: true),
+            setup: false,
+            benchmarkMode: false,
+            isGameplaySession: true)
+    }
+
     func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
@@ -1207,7 +1727,7 @@ final class Session: ObservableObject {
         if candidate?.id == "disable-active-experiments" {
             settings.disableAllExperiments()
         } else if candidate?.id == "disable-mesh-pull" {
-            settings.turnMeshPullOff()
+            settings.setMeshPullTestEnabled(false)
         }
         if isMemoryHardBlocked && options.profileOverride != "16gb-safe" && options.extraOverrides["HAYT_RAYS"] != "0" {
             error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
@@ -1225,20 +1745,20 @@ final class Session: ObservableObject {
     }
 
     func setup() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         let kind: SetupKind = activeTranslator == "mast" ? .mast : .arm64
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: kind)
     }
 
     /// Automatic Mast Framework + bridge + runtime installer (Play / System page).
     func installMast() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.mastSetupProcess(root: root), setup: true, setupKind: .mast)
     }
 
     /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
     func upgradeMast() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
     }
 
@@ -1274,8 +1794,8 @@ final class Session: ObservableObject {
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, openError in
-            DispatchQueue.main.async { [weak self] in
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] _, openError in
+            DispatchQueue.main.async {
                 if let openError {
                     self?.error = "Saved Hayt folder. Quit and reopen Hayt.app to finish (\(openError.localizedDescription))."
                 } else {
@@ -1287,25 +1807,29 @@ final class Session: ObservableObject {
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.fsrProcess(root: root), setup: true, setupKind: .fsr)
     }
 
     /// The optional AMD Redstone ML frame generation installer, from the System page.
     func installRedstone() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.redstoneProcess(root: root), setup: true, setupKind: .redstone)
     }
 
     /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
     func installARM64() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true, setupKind: .arm64)
     }
 
     private func run(_ p: Process, setup: Bool, setupKind: SetupKind? = nil, benchmarkMode: Bool = false, isGameplaySession: Bool = false) {
         cancelBackgroundPrewarm()
         cleanUp()
+        if isGameplaySession && pgoState == .recording {
+            try? fm.createDirectory(atPath: "/tmp/hayt-pgo/bridge", withIntermediateDirectories: true)
+            try? fm.createDirectory(atPath: "/tmp/hayt-pgo/native", withIntermediateDirectories: true)
+        }
         do {
             temporary = !setup && !settings.keepLog
             let dir = temporary ? fm.temporaryDirectory : logs
@@ -1324,7 +1848,11 @@ final class Session: ObservableObject {
             }
             if isGameplaySession {
                 benchmarkReport = nil
+                matchedBaseline = nil
                 benchmarkReportDismissed = false
+                currentSessionExperimentReported = false
+                currentSessionExperimentFeedback = nil
+                currentSessionMetalWatchSubmitted = false
                 lastDiagnosis = nil
                 lastSessionExitCode = nil
                 diagnosisDismissed = false
@@ -1333,6 +1861,7 @@ final class Session: ObservableObject {
                 snapArmed = false
             }
             let wasSnapArmed = isGameplaySession && snapArmed
+            let wasBaselineComparison = isGameplaySession && baselineComparisonActive
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -1348,6 +1877,7 @@ final class Session: ObservableObject {
                     self.refresh()
                     let wasCancelled = self.launchCancelledByUser
                     self.launchCancelledByUser = false
+                    self.baselineComparisonActive = false
                     if !wasCancelled, isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
                         self.acknowledgeFirstRunShaderNote()
                         let finalSnapshot = sampler.finish(rootPid: nil)
@@ -1359,14 +1889,44 @@ final class Session: ObservableObject {
                         let fullLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? self.output
                         let detectedBuild = BuildMeta.detect(root: root)
                         self.buildMeta = detectedBuild
-                        self.benchmarkReport = BenchmarkReport.parse(
+                        let parsed = BenchmarkReport.parse(
                             logText: fullLog,
                             telemetry: finalSnapshot,
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
                             benchmarkModeLaunch: self.benchmarkModeActive,
-                            launchedExperiments: self.settings.activeExperimentTags
+                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags
                         )
+                        if case .ready(let report) = parsed {
+                            SessionHistoryStore.record(
+                                report: report,
+                                source: .launcherHistory,
+                                sourcePath: self.temporary ? nil : logURL.path
+                            )
+                            self.refreshPastSessions()
+                            if !report.hasActiveExperiments {
+                                let priorBaseline = BaselineStore.matching(for: report)
+                                let saved = BaselineStore.record(report)
+                                if let expReport = self.pendingExperimentReport,
+                                   let snap = saved ?? BaselineStore.matching(for: expReport),
+                                   snap.matchKey == expReport.baselineMatchKey {
+                                    self.benchmarkReport = .ready(expReport)
+                                    self.matchedBaseline = snap
+                                } else {
+                                    self.benchmarkReport = parsed
+                                    self.matchedBaseline = priorBaseline
+                                }
+                                self.pendingExperimentReport = nil
+                            } else {
+                                self.benchmarkReport = parsed
+                                self.matchedBaseline = BaselineStore.matching(for: report)
+                                self.pendingExperimentReport = nil
+                            }
+                        } else {
+                            self.benchmarkReport = parsed
+                            self.matchedBaseline = nil
+                            self.pendingExperimentReport = nil
+                        }
                         self.benchmarkReportDismissed = false
                         let diagProfile = self.settings.selectedProfile
                         let diagOverrides = self.settings.launchEnvironment(fsrInstalled: self.fsrInstalled)
@@ -1401,6 +1961,7 @@ final class Session: ObservableObject {
                     self.setupKind = nil
                     self.setupProgress = nil
                     self.refreshWorkarounds()
+                    self.refreshPgoStatus()
                     self.refreshInstallState(invalidateCache: true) { [weak self] in
                         guard let self else { return }
                         if setup && proc.terminationStatus == 0 {

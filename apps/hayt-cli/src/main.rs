@@ -65,15 +65,18 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation mode: on (metalfx), redstone, redstone/3x, redstone/4x, or off.
+        /// Frame generation mode: on (metalfx), redstone, redstone/auto, redstone/3x, redstone/4x, or off.
         #[arg(long)]
         fg: Option<String>,
-        /// Redstone frame generation multiplier: 2, 3, or 4 (also accepts 2x, 3x, 4x).
+        /// Redstone frame generation multiplier: 2, 3, 4, or auto (also accepts 2x, 3x, 4x; auto adapts 1-3x to match display Hz).
         #[arg(long)]
         fg_multiplier: Option<String>,
         /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
         #[arg(long)]
         fg_ane: Option<String>,
+        /// Low-latency 6-DOF Redstone frame extrapolation (0-frame holdback, experimental): on or off.
+        #[arg(long)]
+        fg_extrapolate: Option<String>,
         /// Target displayed frame-rate cap (10-240, uncapped, or off). Hayt coordinates frame generation automatically.
         #[arg(long, alias = "fps-cap")]
         fps: Option<String>,
@@ -485,11 +488,12 @@ fn parse_fg_flag(raw: &str) -> Result<(&'static str, Option<&'static str>)> {
         "0" | "off" | "false" | "no" => Ok(("0", None)),
         "1" | "on" | "true" | "yes" | "metalfx" => Ok(("1", None)),
         "redstone" => Ok(("redstone", None)),
+        "redstone/auto" => Ok(("redstone", Some("auto"))),
         "redstone/2" | "redstone/2x" => Ok(("redstone", Some("2"))),
         "redstone/3" | "redstone/3x" => Ok(("redstone", Some("3"))),
         "redstone/4" | "redstone/4x" => Ok(("redstone", Some("4"))),
         other => bail!(
-            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/2x, redstone/3x, redstone/4x, or off)"
+            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/auto, redstone/2x, redstone/3x, redstone/4x, or off)"
         ),
     }
 }
@@ -500,7 +504,8 @@ fn parse_fg_multiplier_flag(raw: &str) -> Result<&'static str> {
         "2" => Ok("2"),
         "3" => Ok("3"),
         "4" => Ok("4"),
-        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, or 4)"),
+        "auto" => Ok("auto"),
+        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, 4, or auto)"),
     }
 }
 
@@ -886,6 +891,7 @@ type CapturedLog = Option<(PathBuf, bool)>;
 fn run_child_with_session_log(
     cmd: &mut Command,
     manifest_line: &str,
+    extra_header_lines: &[String],
     explicit_log: Option<&Path>,
     capture_rolling: bool,
     restart: Option<&boot_restart::BootRestart>,
@@ -894,7 +900,7 @@ fn run_child_with_session_log(
     for n in 0.. {
         let restart = restart.filter(|_| n < boot_restart::MOST);
         let (status, captured) =
-            run_child_once(cmd, manifest_line, explicit_log, capture_rolling, restart, context_label)?;
+            run_child_once(cmd, manifest_line, extra_header_lines, explicit_log, capture_rolling, restart, context_label)?;
         if let Some(status) = status {
             return Ok((status, captured));
         }
@@ -913,6 +919,7 @@ fn run_child_with_session_log(
 fn run_child_once(
     cmd: &mut Command,
     manifest_line: &str,
+    extra_header_lines: &[String],
     explicit_log: Option<&Path>,
     capture_rolling: bool,
     restart: Option<&boot_restart::BootRestart>,
@@ -931,6 +938,9 @@ fn run_child_once(
         }
         let mut file = std::fs::File::create(log_path)?;
         let _ = writeln!(file, "{manifest_line}");
+        for line in extra_header_lines {
+            let _ = writeln!(file, "{line}");
+        }
         let _ = file.flush();
         let err_file = file.try_clone()?;
         cmd.stdout(file).stderr(err_file);
@@ -949,6 +959,9 @@ fn run_child_once(
         && let Ok(mut file) = std::fs::File::create(&rolling_path)
     {
         let _ = writeln!(file, "{manifest_line}");
+        for line in extra_header_lines {
+            let _ = writeln!(file, "{line}");
+        }
         let _ = file.flush();
         let shared = Arc::new(Mutex::new(file));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2384,18 +2397,83 @@ fn sync_mast_cache_out(container: &Path, host_cache: &Path) -> usize {
     synced
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SavesSyncOutcome {
+    saves_dir: Option<PathBuf>,
+    notices: Vec<String>,
+}
+
+fn parse_saves_sync_output(stdout: &[u8], stderr: &[u8]) -> SavesSyncOutcome {
+    let stdout_s = String::from_utf8_lossy(stdout);
+    let trimmed = stdout_s.trim();
+    let saves_dir = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    let notices = String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    SavesSyncOutcome { saves_dir, notices }
+}
+
+fn format_saves_session_lines(
+    outcome: &SavesSyncOutcome,
+    guest_saves_dir: Option<&str>,
+) -> Vec<String> {
+    let mut lines = outcome.notices.clone();
+    if let Some(dir) = &outcome.saves_dir {
+        if let Some(guest) = guest_saves_dir {
+            lines.push(format!("saves folder: {} (mirrored to {guest})", dir.display()));
+        } else {
+            lines.push(format!("saves folder: {}", dir.display()));
+        }
+    }
+    lines
+}
+
+fn format_doctor_arm64ec_runtime(built: bool, mast_only: bool) -> &'static str {
+    if built {
+        "ok"
+    } else if mast_only {
+        "not built (not needed with Mast)"
+    } else {
+        "not built (auto-built on `hayt run`)"
+    }
+}
+
+fn format_doctor_metal_bridge(
+    so_ok: bool,
+    dll_ok: bool,
+    mast_ok: bool,
+    mast_native_ok: bool,
+    mast_only: bool,
+) -> String {
+    let suffix = if !dll_ok && mast_only {
+        " (dll not needed with Mast)"
+    } else {
+        ""
+    };
+    format!(
+        "so={} dll={} mast={} mast_native={}{suffix}",
+        if so_ok { "ok" } else { "missing" },
+        if dll_ok { "ok" } else { "missing" },
+        if mast_ok { "ok" } else { "missing" },
+        if mast_native_ok { "ok" } else { "missing" },
+    )
+}
+
 fn sync_mast_saves(
     repo_root: &Path,
     resolved: &ResolvedConfig,
     container: &Path,
     action: &str,
-) -> Option<PathBuf> {
+) -> SavesSyncOutcome {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
-        return None;
+        return SavesSyncOutcome::default();
     }
     let script = repo_root.join("tools/macos/saves-folder.sh");
     if !script.is_file() {
-        return None;
+        return SavesSyncOutcome::default();
     }
     let mast_saves = container.join("hayt/saves");
     match Command::new("sh")
@@ -2405,52 +2483,42 @@ fn sync_mast_saves(
         .current_dir(repo_root)
         .output()
     {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if path.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(path))
-            }
-        }
+        Ok(out) if out.status.success() => parse_saves_sync_output(&out.stdout, &out.stderr),
         Ok(out) => {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             eprintln!(
                 "hayt: warning: saves-folder.sh {action} failed ({}): {msg}",
                 out.status
             );
-            None
+            SavesSyncOutcome::default()
         }
         Err(err) => {
             eprintln!("hayt: warning: could not run saves-folder.sh {action}: {err}");
-            None
+            SavesSyncOutcome::default()
         }
     }
 }
 
-fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> Option<PathBuf> {
+fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> SavesSyncOutcome {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
-        return None;
+        return SavesSyncOutcome::default();
     }
     let script = repo_root.join("tools/macos/saves-folder.sh");
     if !script.is_file() {
-        return None;
+        return SavesSyncOutcome::default();
     }
-    let out = Command::new("sh")
+    let Ok(out) = Command::new("sh")
         .arg(&script)
         .arg("prepare")
         .current_dir(repo_root)
         .output()
-        .ok()?;
+    else {
+        return SavesSyncOutcome::default();
+    };
     if !out.status.success() {
-        return None;
+        return SavesSyncOutcome::default();
     }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
+    parse_saves_sync_output(&out.stdout, &out.stderr)
 }
 
 fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
@@ -2596,20 +2664,24 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     println!(
         "  shaders:         Direct-AIR 2.7 (built-in, no MSC required)"
     );
+    let mast_only = mast.is_some() && mast_external_bridges_ok && wine.is_none();
     println!(
         "  arm64ec runtime: {}",
-        if rt_exe.is_file() { "ok" } else { "not built (auto-built on `hayt run`)" }
+        format_doctor_arm64ec_runtime(rt_exe.is_file(), mast_only)
     );
     println!(
         "  x86_64 runtime:  {}",
         if x64_rt_exe.is_file() { "ok" } else { "not built (auto-built on `hayt run --runtime mast`)" }
     );
     println!(
-        "  metal bridge:    so={} dll={} mast={} mast_native={}",
-        if bridge_so.is_file() { "ok" } else { "missing" },
-        if bridge_dll.is_file() { "ok" } else { "missing" },
-        if mast_plug.is_file() { "ok" } else { "missing" },
-        if mast_native_plug.is_file() { "ok" } else { "missing" }
+        "  metal bridge:    {}",
+        format_doctor_metal_bridge(
+            bridge_so.is_file(),
+            bridge_dll.is_file(),
+            mast_plug.is_file(),
+            mast_native_plug.is_file(),
+            mast_only,
+        )
     );
     println!(
         "  fsr4 runtime:    {}",
@@ -3667,6 +3739,7 @@ fn main() -> Result<ExitCode> {
             fg,
             fg_multiplier,
             fg_ane,
+            fg_extrapolate,
             fps,
             hdr,
             runtime,
@@ -3769,6 +3842,12 @@ fn main() -> Result<ExitCode> {
             if let Some(v) = fg_ane {
                 let ane = parse_fg_ane_flag(&v)?;
                 kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
+            }
+            if let Some(v) = fg_extrapolate {
+                kv.insert(
+                    "HAYT_FG_EXTRAPOLATE".to_owned(),
+                    parse_on_off("fg-extrapolate", &v)?.to_owned(),
+                );
             }
             if let Some(v) = fps {
                 let cap = parse_fps_cap_flag(&v)?;
@@ -4030,8 +4109,15 @@ fn main() -> Result<ExitCode> {
                     );
                 }
                 let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
+                let mut extra_header_lines = Vec::new();
                 if let Some(container) = &mast_container {
-                    sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    let saves_in =
+                        sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    for notice in &saves_in.notices {
+                        eprintln!("{notice}");
+                    }
+                    extra_header_lines =
+                        format_saves_session_lines(&saves_in, Some(r"C:\hayt\saves"));
                     if let Some(cache) = explicit_cache.as_deref() {
                         sync_mast_cache_in(Path::new(cache), container);
                     }
@@ -4068,6 +4154,7 @@ fn main() -> Result<ExitCode> {
                 let (status, captured) = run_child_with_session_log(
                     &mut cmd,
                     &manifest_line,
+                    &extra_header_lines,
                     log.as_deref(),
                     capture_rolling,
                     None,
@@ -4081,8 +4168,11 @@ fn main() -> Result<ExitCode> {
                     if let Some(cache) = explicit_cache.as_deref() {
                         sync_mast_cache_out(container, Path::new(cache));
                     }
-                    let saves_root =
+                    let saves_out =
                         sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                    for notice in &saves_out.notices {
+                        eprintln!("{notice}");
+                    }
                     for (_, clog) in collect_recent_mast_crash_logs(container, mast_started_at) {
                         if let Ok(t) = std::fs::read_to_string(&clog) {
                             mast_crash_tail.push_str(&t);
@@ -4091,7 +4181,7 @@ fn main() -> Result<ExitCode> {
                     }
                     report_mast_crash_logs(
                         container,
-                        saves_root.as_deref(),
+                        saves_out.saves_dir.as_deref(),
                         mast_started_at,
                         log.as_deref(),
                     );
@@ -4225,8 +4315,13 @@ fn main() -> Result<ExitCode> {
             if cache_dir.starts_with('/') {
                 cmd.env("HAYT_CACHE_DIR", to_wine_path(Path::new(cache_dir)));
             }
-            if let Some(saves_dir) = prepare_saves_folder(&repo_root, &resolved) {
-                let wine_saves = to_wine_path(&saves_dir);
+            let saves_in = prepare_saves_folder(&repo_root, &resolved);
+            for notice in &saves_in.notices {
+                eprintln!("{notice}");
+            }
+            let extra_header_lines = format_saves_session_lines(&saves_in, None);
+            if let Some(saves_dir) = &saves_in.saves_dir {
+                let wine_saves = to_wine_path(saves_dir);
                 cmd.env("HAYT_DATA_DIR", &wine_saves);
                 if std::env::var("HAYT_CONTROLS_FILE")
                     .map(|v| v.trim().is_empty())
@@ -4242,6 +4337,7 @@ fn main() -> Result<ExitCode> {
             let (status, captured) = run_child_with_session_log(
                 &mut cmd,
                 &manifest_line,
+                &extra_header_lines,
                 log.as_deref(),
                 capture_rolling,
                 restart.as_ref(),
@@ -4546,16 +4642,53 @@ mod tests {
             } if mode == "redstone/4x" && mult == "4x"
         ));
 
+        let parsed_auto =
+            Cli::try_parse_from(["hayt", "run", "--fg", "redstone/auto", "/tmp/game.exe"])
+                .expect("parse run --fg redstone/auto");
+        assert!(matches!(
+            parsed_auto.command,
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone/auto"
+        ));
+        let parsed_mult_auto = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-multiplier",
+            "auto",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-multiplier auto");
+        assert!(matches!(
+            parsed_mult_auto.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_multiplier: Some(ref mult),
+                ..
+            } if mode == "redstone" && mult == "auto"
+        ));
+
         assert_eq!(parse_fg_flag("off").unwrap(), ("0", None));
         assert_eq!(parse_fg_flag("metalfx").unwrap(), ("1", None));
         assert_eq!(parse_fg_flag("redstone").unwrap(), ("redstone", None));
+        assert_eq!(parse_fg_flag("redstone/auto").unwrap(), ("redstone", Some("auto")));
+        assert_eq!(parse_fg_flag("redstone/AUTO").unwrap(), ("redstone", Some("auto")));
         assert_eq!(parse_fg_flag("redstone/2").unwrap(), ("redstone", Some("2")));
         assert_eq!(parse_fg_flag("redstone/2x").unwrap(), ("redstone", Some("2")));
         assert_eq!(parse_fg_flag("redstone/3x").unwrap(), ("redstone", Some("3")));
         assert_eq!(parse_fg_flag("redstone/4X").unwrap(), ("redstone", Some("4")));
         assert!(parse_fg_flag("metalfx/3x").is_err());
 
-        for (raw, want) in [("2", "2"), ("2x", "2"), ("3", "3"), ("3X", "3"), ("4", "4"), ("4x", "4")] {
+        for (raw, want) in [
+            ("2", "2"),
+            ("2x", "2"),
+            ("3", "3"),
+            ("3X", "3"),
+            ("4", "4"),
+            ("4x", "4"),
+            ("auto", "auto"),
+            ("AUTO", "auto"),
+        ] {
             assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_multiplier_flag("5x").is_err());
@@ -4616,6 +4749,45 @@ mod tests {
             assert_eq!(parse_fg_ane_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_ane_flag("invalid").is_err());
+
+        let parsed_extrap_on = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-extrapolate",
+            "on",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-extrapolate on");
+        assert!(matches!(
+            parsed_extrap_on.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_extrapolate: Some(ref extrap),
+                ..
+            } if mode == "redstone" && extrap == "on"
+        ));
+        let parsed_extrap_off = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-extrapolate",
+            "off",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-extrapolate off");
+        assert!(matches!(
+            parsed_extrap_off.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_extrapolate: Some(ref extrap),
+                ..
+            } if mode == "redstone" && extrap == "off"
+        ));
+        assert_eq!(parse_on_off("fg-extrapolate", "on").unwrap(), "1");
+        assert_eq!(parse_on_off("fg-extrapolate", "off").unwrap(), "0");
     }
 
     #[test]
@@ -6083,6 +6255,65 @@ TeamIdentifier=ABCDE12345
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         assert_eq!(freed, 0);
         assert!(not_target.join("wine-arm64-build/obj.o").is_file());
+    }
+
+    #[test]
+    fn doctor_formats_optional_wine_items_for_mast_only() {
+        assert_eq!(
+            format_doctor_arm64ec_runtime(false, true),
+            "not built (not needed with Mast)"
+        );
+        assert_eq!(
+            format_doctor_arm64ec_runtime(false, false),
+            "not built (auto-built on `hayt run`)"
+        );
+        assert_eq!(format_doctor_arm64ec_runtime(true, true), "ok");
+        assert_eq!(format_doctor_arm64ec_runtime(true, false), "ok");
+
+        assert_eq!(
+            format_doctor_metal_bridge(true, false, true, true, true),
+            "so=ok dll=missing mast=ok mast_native=ok (dll not needed with Mast)"
+        );
+        assert_eq!(
+            format_doctor_metal_bridge(true, true, true, true, true),
+            "so=ok dll=ok mast=ok mast_native=ok"
+        );
+        assert_eq!(
+            format_doctor_metal_bridge(true, false, true, true, false),
+            "so=ok dll=missing mast=ok mast_native=ok"
+        );
+    }
+
+    #[test]
+    fn saves_sync_output_parses_dir_and_formats_session_lines() {
+        let parsed = parse_saves_sync_output(
+            b"/tmp/hayt-saves\n",
+            b"\nsaves folder: brought in the saves of /tmp/prev-saves (left in place as they were)\n  \n",
+        );
+        assert_eq!(parsed.saves_dir, Some(PathBuf::from("/tmp/hayt-saves")));
+        assert_eq!(
+            parsed.notices,
+            vec!["saves folder: brought in the saves of /tmp/prev-saves (left in place as they were)"]
+        );
+
+        assert_eq!(
+            format_saves_session_lines(&parsed, Some(r"C:\hayt\saves")),
+            vec![
+                "saves folder: brought in the saves of /tmp/prev-saves (left in place as they were)",
+                r"saves folder: /tmp/hayt-saves (mirrored to C:\hayt\saves)",
+            ]
+        );
+        assert_eq!(
+            format_saves_session_lines(&parsed, None),
+            vec![
+                "saves folder: brought in the saves of /tmp/prev-saves (left in place as they were)",
+                "saves folder: /tmp/hayt-saves",
+            ]
+        );
+
+        let empty = parse_saves_sync_output(b"", b"");
+        assert_eq!(empty, SavesSyncOutcome::default());
+        assert!(format_saves_session_lines(&empty, Some(r"C:\hayt\saves")).is_empty());
     }
 }
 

@@ -316,22 +316,16 @@ pub(crate) struct Mac {
     /// Emit explicit per-access heap buffer bounds checks in Direct-AIR when
     /// `HAYT_METAL_BOUNDS` is enabled; `false` matches `HAYT_METAL_BOUNDS=0` on Apple 9/10.
     pub air_bounds_check: bool,
-    /// A mesh program as compute (`emit::Options::mesh_pull`).
-    pub mesh_pull: bool,
-    /// The channels of its vertex it does not write (`emit::Options::pull_unread`).
-    pub pull_unread: u128,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
-    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 8+).
+    /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     pub native_atomics: bool,
     /// Use TBDR raster order group 0 with per-texture fences for pixel-local
     /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
-    /// and `native_atomics` is off (Apple 7).
+    /// and `native_atomics` is off (Apple 7/8).
     pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
-    /// A mesh program for a run of merged draws (`emit::Options::mesh_run`).
-    pub mesh_run: bool,
     /// Optional fused Direct-AIR geometry expansion (not part of shader cache key).
     pub fused_geom: Option<super::super::air::FusedGeom>,
     pub reflection_limit: Option<u32>,
@@ -350,6 +344,15 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// Lower eligible mesh shaders as compute + vertex-pull (`VPUL` part) for
+    /// Apple GPU families 7–8 without dedicated mesh hardware (opt-in; see NOTICE).
+    pub mesh_pull: bool,
+    /// Allow `SV_ClipDistance` outputs in lowered compute mesh-pull forms.
+    pub mesh_pull_clip: bool,
+    /// Optional mask of vertex channels retained in the mesh-pull scratch ring.
+    pub pull_keep: Option<crate::emit::PullKeep>,
+    /// Emit each mesh thread's primitive indices once after its last export.
+    pub mesh_pull_once: bool,
 }
 
 thread_local! {

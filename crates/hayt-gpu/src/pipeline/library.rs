@@ -631,6 +631,10 @@ const METAL_PREBUILT_TAG_VARS: &[&str] = &[
     "HAYT_METAL_CONTENTION_RELIEF",
     "HAYT_METAL_ARCHIVE_WRITE",
     "HAYT_AIR_DIRECT",
+    "HAYT_METAL_MESH_PULL",
+    "HAYT_METAL_MESH_PULL_MORE",
+    "HAYT_METAL_PULL_LEAN",
+    "HAYT_METAL_PULL_ONCE",
 ];
 
 fn metal_prebuilt_tag_for(
@@ -663,11 +667,6 @@ fn metal_prebuilt_tag_for(
         !t.is_empty() && t != "0"
     }) {
         h.update(b"\0rect-vertex-1");
-    }
-    // Mesh programs' compute forms (`HAYT_METAL_MESH_PULL`) are pre-built with them: a list made
-    // without them does not hold (2: with clip distances and linked pairs; 3: without the outputs no pixel program reads). The ring's size changes no program.
-    if env_lookup("HAYT_METAL_MESH_PULL").is_some_and(|v| v.trim().parse::<u64>().is_ok_and(|mib| mib != 0)) {
-        h.update(b"\0mesh-pull-3");
     }
     if let Some(v) = env_lookup("HAYT_NOFENCE") {
         let t = v.trim();
@@ -2219,14 +2218,6 @@ mod metal_prebuilt_tests {
         let mut rect_on = base_env.clone();
         rect_on.insert("HAYT_METAL_RECT_VERTEX", "1");
         assert_ne!(t0, tag(&rect_on, "27A100", Some(true), false), "rect-vertex=1 must bust tag");
-        let mesh_pull = |mib| {
-            let mut env = base_env.clone();
-            env.insert("HAYT_METAL_MESH_PULL", mib);
-            tag(&env, "27A100", Some(true), false)
-        };
-        assert_eq!(t0, mesh_pull("0"), "mesh-pull=0 must keep baseline tag");
-        assert_ne!(t0, mesh_pull("384"), "mesh programs' compute forms must bust tag");
-        assert_eq!(mesh_pull("384"), mesh_pull("512"), "the ring's size changes no pipeline");
         let mut nf_off = base_env.clone();
         nf_off.insert("HAYT_NOFENCE", "0");
         assert_eq!(t0, tag(&nf_off, "27A100", Some(true), false), "nofence=0 must keep baseline tag");

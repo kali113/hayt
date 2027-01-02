@@ -27,7 +27,7 @@ while (( $# > 0 )); do
     --all) setup_mode="all" ;;
     -h|--help)
       print "Usage: ./setup.sh [--auto | --mast | --wine | --all]"
-      print "  --auto  (default) Auto-install official signed Mast Framework 1.0.3+, bridges, runtime & CLI (~2 min, zero signing)"
+      print "  --auto  (default) Auto-install official signed Mast Framework 1.0.40+, bridges, runtime & CLI (~2 min, zero signing)"
       print "  --mast  Auto-install signed Mast Framework, bridges, runtime & CLI (~2 min)"
       print "  --wine  Build optional Native ARM64 Wine 12 + CrossArch/FEX runtime (~20 min)"
       print "  --all   Install Mast Framework and also build Native ARM64 Wine 12"
@@ -39,7 +39,7 @@ while (( $# > 0 )); do
 done
 
 if [[ $setup_mode == auto ]]; then
-  say "auto-installing official signed Mast Framework 1.0.3+ (zero signing required; pass --wine for Native ARM64 Wine)"
+  say "auto-installing official signed Mast Framework 1.0.40+ (zero signing required; pass --wine for Native ARM64 Wine)"
   setup_mode="mast"
 fi
 

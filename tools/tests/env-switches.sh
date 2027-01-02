@@ -31,6 +31,8 @@ WIRE_OVERLAY_KNEE
 BY_VALUE = {"METAL_MTL4_COMPILER": "mtl4-pipeline.h"}
 # Handed to a function that compares with "1"; those functions have tests of their own.
 VALUED += "DUALSENSE_EARLY_BRAKE DUALSENSE_BRAKE_RETRY METAL_RT_INDEX_BATCH".split()
+# A number, and opt-ins of the M1/M2 path and the ray lanes that compare with "1" where they are read.
+VALUED += "M4_RT_SIDE METAL_MESH_PULL_AHEAD METAL_MESH_PULL_MB METAL_PULL_ONE_ENC MTL4_RT_M3_LEAN".split()
 VALUED = {"HAYT_" + k for k in VALUED}
 BY_VALUE = {"HAYT_" + k: f for k, f in BY_VALUE.items()}
 

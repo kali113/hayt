@@ -1528,7 +1528,7 @@ impl<'a> LowerCtx<'a> {
 
     /// Lowers non-fetch 64-bit unsigned `min`/`max` (`atom_op` 6/7) on 2D `RG32Uint` UAV
     /// textures in a fragment shader using TBDR raster order group 0 anchored by `rog_anchor`
-    /// (`buffer(5)`), replacing software spinlocks on Apple GPU family 7.
+    /// (`buffer(5)`), replacing software spinlocks on Apple GPU families 7 and 8.
     pub(super) fn lower_tex_atomic_u64_rog(
         &mut self,
         ab: &mut usize,

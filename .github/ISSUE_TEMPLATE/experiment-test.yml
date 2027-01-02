@@ -1,0 +1,61 @@
+name: Speed Boost Experiment Test
+description: Report results from Hayt.app's Speed Boost Tests card (text-only metrics, zero game files).
+title: "[Experiment Test] "
+labels:
+  - experiment
+  - benchmark
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit text-only metrics from **Hayt.app → Speed Boost Tests** (zero game files, executables, or hashes).
+        Screenshots are only needed if you are reporting a visual glitch.
+
+  - type: dropdown
+    id: visuals
+    attributes:
+      label: Visuals
+      description: Did the scene look right with the active experiment flags?
+      options:
+        - "Clean — no visual glitches"
+        - "Minor glitches (flicker, pop-in, or small artifacts)"
+        - "Broken — major artifacts or missing geometry"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stability
+    attributes:
+      label: Stability
+      description: How did the session run?
+      options:
+        - "Crash-free & smooth"
+        - "Crash-free with stutters or hitches"
+        - "Crashed, hung, or GPU reset"
+    validations:
+      required: true
+
+  - type: input
+    id: source_card
+    attributes:
+      label: Submitted from
+      description: Auto-filled by Hayt.app's Speed Boost Tests card.
+      placeholder: Hayt.app Speed Boost Tests
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Optional — scene, time of day, or anything unusual you noticed.
+    validations:
+      required: false
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Hayt Session Report & Baseline Comparison
+      description: Auto-filled by Hayt.app (text only). Include the hayt-run manifest line.
+    validations:
+      required: true

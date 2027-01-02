@@ -56,7 +56,7 @@ struct CommunityTests {
         // Disabled choices can still have old values in Settings, but cannot be set by a file.
         var dormant = local
         dormant.values["HAYT_METALFX_FG_CLEAN"] = "1"
-        dormant.values[upscaler.id] = "fsr4-lite"
+        dormant.values[upscaler.id] = Settings.defaultFsrChoice
         try ConfigFile.export(dormant, to: file)
         let active = try preview(ConfigFile.read(file))
         precondition(active.changes.isEmpty)
@@ -70,7 +70,7 @@ struct CommunityTests {
             .union(["HAYT_PRIVATE", "HAYT_DIAGNOSTICS", "HAYT_SETTINGS_MENU", "extra", "folder", "profile", "keepLog"]) {
             fails { _ = try patch("\"RAYS\":\"0\",\"\(key)\":null") }
         }
-        for bad in [#""HAYT_FIDELITYFX_METALFX":"fsr4-lite""#, #""RAYS":"0","RAYS":"1""#,
+        for bad in [#""HAYT_FIDELITYFX_METALFX":"fsr4-unknown""#, #""RAYS":"0","RAYS":"1""#,
                     #""RAYS":"$(touch malicious)""#, #""RAYS":1"#, #""HAYT_OUTPUT":"4000x1""#,
                     #""HAYT_OUTPUT":"3840x2160""#, #""HAYT_METALFX_FG_CLEAN":"1""#,
                     #""HAYT_FIDELITYFX_METALFX":"fsr4-full-rg""#] {
@@ -208,10 +208,15 @@ struct CommunityTests {
         precondition(applied.values["HAYT_DEPTH_OF_FIELD"] == nil && applied.extra["HAYT_SOMETHING_OLD"] == nil,
                      "the old launch options must go")
         precondition(applied.values["RAYS"] == "1" && applied.values["HAYT_OUTPUT"] == "1920x1080")
-        precondition(applied.values[upscaler.id] == nil && applied.values[renderQuality.id] == nil, "defaults stay unset")
+        let expectedLite = Settings.defaultFsrChoice == "fsr4-lite" ? nil : "fsr4-lite"
+        precondition(applied.values[upscaler.id] == expectedLite && applied.values[renderQuality.id] == nil,
+                     "explicit lite must stay explicit when chip default differs")
         precondition(applied.extra.isEmpty, "unexpected custom switches: \(applied.extra)")
         let env = applied.environment
         precondition(env["HAYT_FSR4"] == "412" && env["HAYT_FSR4_MODE"] == "lite" && env[upscaler.id] == "temporal")
+
+        let appliedDefault = ConfigMapping.apply(["HAYT_FSR4": "1"], to: mine)
+        precondition(appliedDefault.values[upscaler.id] == nil, "bare HAYT_FSR4=1 must use chip default")
 
         // FSR 4 off becomes MetalFX temporal; unknown switches become Advanced overrides; controls are ignored.
         let off = ConfigMapping.apply(any16.switches.merging(["HAYT_PROMPTS": "xbox"]) { $1 }, to: Settings())
@@ -293,9 +298,15 @@ struct CommunityTests {
         precondition(modsCount == 1 && mergedMods.extra["HAYT_MODS"] == "1" && mergedMods.values["RAYS"] == "1",
                      "merging HAYT_MODS must enable mods without wiping graphics overrides")
 
-        let (mergedDefaultFsr, fsrCount) = ConfigMapping.merge(["HAYT_FSR4": "1", "HAYT_FSR4_MODE": "lite"], into: mergeBase)
+        let defaultMode = String(Settings.defaultFsrChoice.dropFirst(5))
+        let (mergedDefaultFsr, fsrCount) = ConfigMapping.merge(["HAYT_FSR4": "1", "HAYT_FSR4_MODE": defaultMode], into: mergeBase)
         precondition(fsrCount == 2 && mergedDefaultFsr.values[upscaler.id] == nil,
-                     "merging default fsr4-lite must clear previous fsr4-full override")
+                     "merging chip default FSR 4 mode must clear previous fsr4-full override")
+        if Settings.defaultFsrChoice != "fsr4-lite" {
+            let (mergedLite, liteCount) = ConfigMapping.merge(["HAYT_FSR4": "1", "HAYT_FSR4_MODE": "lite"], into: mergeBase)
+            precondition(liteCount == 2 && mergedLite.values[upscaler.id] == "fsr4-lite",
+                         "merging explicit fsr4-lite must preserve lite when chip default is \(Settings.defaultFsrChoice)")
+        }
 
         let (mergedIgnored, ignoredCount) = ConfigMapping.merge(["HAYT_PROMPTS": "xbox", "HAYT_GAME_DIR": "/tmp/evil"], into: mergeBase)
         precondition(ignoredCount == 0

@@ -35,6 +35,7 @@ struct mtl4_trail_entry {
     uint32_t pipe_n;
     uint32_t total_pipes;
     uint32_t draws;
+    uint32_t indirects;
     uint32_t dispatches;
     uint32_t rt_ops;
 };
@@ -216,8 +217,8 @@ static void mtl4_trail_print_entry(const char *tag, const struct mtl4_trail_entr
         snprintf(pbuf + pos, sizeof(pbuf) - pos, ",+%u", e->total_pipes - e->pipe_n);
     }
     fprintf(stderr,
-            "hayt_metal: mtl4 trail (%s): serial=%llu gpu_mark=%llu ev=%llu draws=%u dispatches=%u rt=%u pipes=[%s]\n",
-            tag ?: "?", e->serial, gpu_mark, ev_val, e->draws, e->dispatches, e->rt_ops, pbuf);
+            "hayt_metal: mtl4 trail (%s): serial=%llu gpu_mark=%llu ev=%llu draws=%u indirects=%u dispatches=%u rt=%u pipes=[%s]\n",
+            tag ?: "?", e->serial, gpu_mark, ev_val, e->draws, e->indirects, e->dispatches, e->rt_ops, pbuf);
 }
 
 static void mtl4_log_trail(const char *reason, u64 fault_serial)

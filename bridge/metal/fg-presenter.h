@@ -661,10 +661,10 @@ static void fg_present_thirds(HaytFGPresent *job, unsigned made, double dt, BOOL
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
 
-static void fg_present_row(HaytFGPresent *job, int made_count, const double *made_at,
-                           const double *made_last, double real_at, double fallback_hold,
-                           FGPair pair, void (^on_made_shown)(void),
-                           void (^on_pair_done)(const FGPair *))
+static void fg_present_row_ordered(HaytFGPresent *job, int made_count, const double *made_at,
+                                   const double *made_last, double real_at, double fallback_hold,
+                                   BOOL real_first, FGPair pair, void (^on_made_shown)(void),
+                                   void (^on_pair_done)(const FGPair *))
 {
     __block FGPair done_pair = pair;
     __block os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
@@ -695,6 +695,32 @@ static void fg_present_row(HaytFGPresent *job, int made_count, const double *mad
         if (fire && on_pair_done) on_pair_done(&snap);
     };
 
+    void (^show_real)(void) = ^{
+        if (fg_present_wait(job, FG_PRESENT_REAL)) {
+            os_unfair_lock_lock(&done_lock);
+            if (done_pair.ready <= 0.0 && job->gpu_ready_s > 0.0) {
+                done_pair.given = job->gpu_given_s;
+                done_pair.begun = job->gpu_begun_s;
+                done_pair.ready = job->gpu_ready_s;
+            }
+            os_unfair_lock_unlock(&done_lock);
+            __block double got_real = 0.0;
+            double hold = (!real_first && real_at <= 0.0 && shown_made > 0) ? fallback_hold : 0.0;
+            BOOL real_committed = fg_present_show_at(job, FG_PRESENT_REAL, hold, real_at, 0.0, ^(double pt) {
+                os_unfair_lock_lock(&done_lock);
+                done_pair.shown_real = pt;
+                done_pair.got[PLAN_MOST] = got_real;
+                os_unfair_lock_unlock(&done_lock);
+                finish_one();
+            }, &got_real);
+            if (!real_committed) finish_one();
+        } else {
+            finish_one();
+        }
+    };
+
+    if (real_first) show_real();
+
     for (int i = 0; i < n_made; i++) {
         unsigned img = fg_present_made_slot((unsigned)i);
         if (!fg_present_wait(job, img)) continue;
@@ -708,7 +734,8 @@ static void fg_present_row(HaytFGPresent *job, int made_count, const double *mad
         os_unfair_lock_unlock(&done_lock);
         double got_s = 0.0;
         int idx = i;
-        BOOL committed = fg_present_show_at(job, img, 0.0, at_copy[i], last_copy[i], ^(double pt) {
+        double made_hold = (real_first && at_copy[i] <= 0.0) ? fallback_hold : 0.0;
+        BOOL committed = fg_present_show_at(job, img, made_hold, at_copy[i], last_copy[i], ^(double pt) {
             os_unfair_lock_lock(&done_lock);
             if (idx < PLAN_MOST) done_pair.was[idx] = pt;
             if (idx == 0) done_pair.shown_made = pt;
@@ -728,28 +755,17 @@ static void fg_present_row(HaytFGPresent *job, int made_count, const double *mad
     for (int i = 0; i < n_made && i < PLAN_MOST; i++) done_pair.got[i] = got_vals[i];
     os_unfair_lock_unlock(&done_lock);
 
-    if (fg_present_wait(job, FG_PRESENT_REAL)) {
-        os_unfair_lock_lock(&done_lock);
-        if (done_pair.ready <= 0.0 && job->gpu_ready_s > 0.0) {
-            done_pair.given = job->gpu_given_s;
-            done_pair.begun = job->gpu_begun_s;
-            done_pair.ready = job->gpu_ready_s;
-        }
-        os_unfair_lock_unlock(&done_lock);
-        __block double got_real = 0.0;
-        double hold = (real_at <= 0.0 && shown_made > 0) ? fallback_hold : 0.0;
-        BOOL real_committed = fg_present_show_at(job, FG_PRESENT_REAL, hold, real_at, 0.0, ^(double pt) {
-            os_unfair_lock_lock(&done_lock);
-            done_pair.shown_real = pt;
-            done_pair.got[PLAN_MOST] = got_real;
-            os_unfair_lock_unlock(&done_lock);
-            finish_one();
-        }, &got_real);
-        if (!real_committed) finish_one();
-    } else {
-        finish_one();
-    }
+    if (!real_first) show_real();
     dispatch_group_leave(job->users); // Worker may no longer add copies.
+}
+
+static void fg_present_row(HaytFGPresent *job, int made_count, const double *made_at,
+                           const double *made_last, double real_at, double fallback_hold,
+                           FGPair pair, void (^on_made_shown)(void),
+                           void (^on_pair_done)(const FGPair *))
+{
+    fg_present_row_ordered(job, made_count, made_at, made_last, real_at, fallback_hold, NO,
+                           pair, on_made_shown, on_pair_done);
 }
 
 static void fg_present_producer_done(HaytFGPresent *job)

@@ -468,8 +468,8 @@ fn act_on(s: &mut State, act: u32) {
         if s.opts[o].def.target == Target::TestSpeaker {
             if hayt_metal_bridge::dualsense::test_speaker() {
                 s.menu.note = Some("Test started. Listen for two rising notes on the controller.".into());
-            } else if hayt_metal_bridge::dualsense::speaker_status() == 4 {
-                s.menu.note = Some("Speaker busy. Wait a moment and try again.".into());
+            } else {
+                s.menu.note = Some(speaker_test_note(hayt_metal_bridge::dualsense::speaker_status()).into());
             }
         } else {
             if s.opts[o].def.target == Target::PreferredDisplay {
@@ -544,6 +544,16 @@ fn row(band: Band, spans: Vec<Span>) -> Row {
 
 fn rule() -> Row {
     row(Band::Rule, Vec::new())
+}
+
+fn speaker_test_note(status: u32) -> &'static str {
+    match status {
+        4 => "Speaker busy. Wait a moment and try again.",
+        1 => "Controller speaker is off or muted. Turn it on and raise volume.",
+        3 => "Unplug any headset from the controller jack and try again.",
+        2 => "Chime needs a wired USB DualSense (Bluetooth not supported yet).",
+        _ => "Controller speaker is not ready.",
+    }
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -730,6 +740,18 @@ fn show_bindings(s: &State, mut rows: Vec<Row>) {
 mod page_tests {
     use super::*;
     use crate::settings::{Opt, options::SETTINGS, parse};
+
+    #[test]
+    fn speaker_test_notes_cover_bluetooth_and_fit_menu_width() {
+        for status in [0u32, 1, 2, 3, 4, 99] {
+            let note = speaker_test_note(status);
+            assert!(note.is_ascii() && !note.is_empty());
+            assert!(wrap(note, (COLUMNS - 2) as usize).len() == 1, "note wrapped for status {status}: {note}");
+        }
+        assert!(speaker_test_note(2).contains("wired USB"));
+        assert!(speaker_test_note(2).contains("Bluetooth"));
+        assert!(speaker_test_note(4).contains("busy"));
+    }
 
     #[test]
     fn silent_usb_hint_fits_and_clears_on_recovery() {

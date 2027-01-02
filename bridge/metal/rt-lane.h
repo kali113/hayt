@@ -3,8 +3,8 @@
 // On the Metal 4 command path, acceleration-structure builds, updates, and copies
 // marked with K_RT_LANE run in a compute encoder that updates `rl_fence` instead
 // of `mtl4_fence`, allowing subsequent non-tracing encoders to overlap them.
-// Any dispatch/indirect dispatch flagged with header bit 32, K_RT_JOIN, K_RT_VIEW,
-// K_DRAIN, unmarked structure work, or the next lane encoder waits on `rl_fence`.
+// Any dispatch/indirect dispatch or K_PASS flagged with header bit 32 (including merged passes),
+// K_RT_JOIN, K_RT_VIEW, K_DRAIN, unmarked structure work, or the next lane encoder waits on `rl_fence`.
 //
 // Modes:
 //   0 / unset: disabled; structures build in stream order.
