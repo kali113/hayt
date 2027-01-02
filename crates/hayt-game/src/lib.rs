@@ -35,6 +35,7 @@ pub mod subrender;
 #[cfg(windows)]
 pub mod subrender_hooks;
 pub mod tables;
+pub mod title_faults;
 pub mod title_fixes;
 pub mod title_guards;
 #[cfg(any(windows, test))]

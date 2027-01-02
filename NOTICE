@@ -1017,6 +1017,12 @@ track files, or saves. You need your own legally obtained copy. Hayt is not
 affiliated with, endorsed by, or sponsored by any game developer, publisher,
 or platform holder. All trademarks belong to their owners.
 
+Fixes of the title's own faults adapted from Tequila 2.0.0
+(github.com/recompdev/tequila, GPL-3.0-or-later), in
+crates/hayt-game/src/title_faults.rs. Tequila names where each came from:
+Mandy (the missing part, the bone race), Hustler AMD (the bone race), OreoFR
+and Coroq (the doors), and EngineHook (the light cache and the save).
+
 ----------------------------------------------------------------------
 AMD FidelityFX SDK 1.1.4 (optical flow)
 
