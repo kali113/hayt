@@ -2160,6 +2160,11 @@ impl Prebuild {
         Some((self, [listed, back]))
     }
 
+    /// The line a run writes down for it when it uses it ([`recipe`]).
+    pub fn recipe(&self) -> String {
+        recipe::write(&self.key(), &self.shaders, self.graphics.as_deref())
+    }
+
     /// Its shaders and state as a diagnostics build logs them.
     pub fn describe(&self) -> String {
         let state = self.graphics.as_ref().map(|g| g.describe()).unwrap_or_default();

@@ -414,14 +414,14 @@ static NTSTATUS make_pipeline(void *p)
                     __block u64 dirty_after = 0;
                     // Apple 10+ compute-miss admission gate (first measured on
                     // one 48 GiB M5 Pro).
-                    // A compute miss must fit the compute serializer pool before
-                    // competing with other kinds for the shared service permits.
+                    // At most four compute misses compete with the other kinds for
+                    // the shared service permits.
                     // Leave archive hits, prebuild and transient retries intact.
                     static dispatch_semaphore_t compute_admission;
                     static dispatch_once_t admission_once;
                     dispatch_once(&admission_once, ^{
                         if (gpu_family >= 1010 && !prebuild_mode() && mtl4_serializers[ARCHIVE_KIND_COMPUTE][0]) {
-                            compute_admission = dispatch_semaphore_create(mtl4_slot_count);
+                            compute_admission = dispatch_semaphore_create(mtl4_slot_count < 4 ? mtl4_slot_count : 4);
                         }
                     });
                     if (compute_admission) dispatch_semaphore_wait(compute_admission, DISPATCH_TIME_FOREVER);

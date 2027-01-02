@@ -6,6 +6,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/sysctl.h>
 #include "compile-gate.h"
+#include "compiler-slots.h"
 
 struct converted_fn {
     __strong id<MTLFunction> fn;
@@ -314,20 +315,8 @@ static long compiler_xpc_default_jobs(long ncpu, u64 mem_bytes, u64 ws_bytes, in
 static int mtl4_acquire_slot_wrlock(int kind)
 {
     int n = mtl4_slot_count > 0 ? mtl4_slot_count : 1;
-    int first = (n > 1) ? (int)(atomic_fetch_add_explicit(&mtl4_rr[kind], 1, memory_order_relaxed) % (uint32_t)n) : 0;
-    if (n > 1) {
-        for (int i = 0; i < n; i++) {
-            int s = (first + i) % n;
-            if (atomic_load_explicit(&mtl4_slot_flush_queued[kind][s], memory_order_acquire)) continue;
-            if (pthread_rwlock_trywrlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
-        }
-        for (int i = 0; i < n; i++) {
-            int s = (first + i) % n;
-            if (pthread_rwlock_trywrlock(&mtl4_slot_rwlock[kind][s]) == 0) return s;
-        }
-    }
-    pthread_rwlock_wrlock(&mtl4_slot_rwlock[kind][first]);
-    return first;
+    unsigned first = (n > 1) ? (unsigned)atomic_fetch_add_explicit(&mtl4_rr[kind], 1, memory_order_relaxed) : 0;
+    return compiler_slot_take(mtl4_slot_rwlock[kind], mtl4_slot_flush_queued[kind], n, first);
 }
 
 static int init_mtl4_compilers(int with_serializers)
@@ -348,7 +337,8 @@ static int init_mtl4_compilers(int with_serializers)
         }
         if (prebuild_slots_n < 1) prebuild_slots_n = 1;
         if (prebuild_slots_n > MTL4_SLOTS) prebuild_slots_n = MTL4_SLOTS;
-        int slots = !with_serializers ? 1 : (prebuild_mode() ? (int)prebuild_slots_n : (low_mem ? 2 : 4));
+        int slots = !with_serializers ? 1 : (prebuild_mode() ? (int)prebuild_slots_n
+            : compiler_slots_in_play(low_mem, compiler_xpc_default_jobs(ncpu, mem, ws, 0), MTL4_SLOTS));
         if (slots > MTL4_SLOTS) slots = MTL4_SLOTS;
         for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
             atomic_store(&mtl4_active_slot[kind], 0);

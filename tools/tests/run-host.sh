@@ -187,6 +187,7 @@ for test_script in \
     tools/tests/barrier-chains.sh \
     tools/tests/slot-room.sh \
     tools/tests/compile-gate.sh \
+    tools/tests/compiler-slots.sh \
     tools/tests/compile-retry.sh \
     tools/tests/heap-compact.sh \
     tools/tests/draw-runs.sh \

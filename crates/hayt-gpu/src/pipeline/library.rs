@@ -72,12 +72,15 @@ pub(crate) fn earlier_caches() -> &'static [PathBuf] {
     })
 }
 
-/// The text of `file` in this cache's pipeline folder, then in each earlier cache's.
+/// The text of `file` in this cache's pipeline folder (empty if there is none), then in each earlier cache's.
 fn texts(file: &'static str) -> impl Iterator<Item = String> {
-    let earlier = earlier_caches().iter().map(|c| c.join("pipelines"));
-    DIR.get().cloned().into_iter().chain(earlier).filter_map(move |d| {
-        crate::read_file(&d.join(file)).ok().and_then(|b| String::from_utf8(b).ok())
-    })
+    texts_in(DIR.get().map(PathBuf::as_path), earlier_caches(), file)
+}
+
+fn texts_in<'a>(own: Option<&'a std::path::Path>, earlier: &'a [PathBuf], file: &'static str) -> impl Iterator<Item = String> + 'a {
+    let read = move |d: &std::path::Path| crate::read_file(&d.join(file)).ok().and_then(|b| String::from_utf8(b).ok());
+    let own = own.and_then(read).unwrap_or_default();
+    std::iter::once(own).chain(earlier.iter().filter_map(move |c| read(&c.join("pipelines"))))
 }
 
 /// Host pipelines created, loaded from the library, and title pipelines
@@ -1623,6 +1626,19 @@ mod list_tests {
         assert_eq!(used.list(), ["c"]);
         assert!(!Used::read_lists(lists(&["a", "a"])).1);
         assert!(!Used::read_lists(lists(&[])).1);
+    }
+
+    /// A build that has no list yet is told that the earlier ones' is news, so that it writes one.
+    #[test]
+    fn a_new_build_without_a_list_takes_the_earlier_one_as_news() {
+        let base = std::env::temp_dir().join(format!("hayt-earlier-lists-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("old/pipelines")).expect("a folder");
+        std::fs::write(base.join("old/pipelines").join(EARLY_FILE), "a\nb").expect("a list");
+        let earlier = [base.join("none"), base.join("old")];
+        let (used, more) = Used::read_lists(texts_in(Some(&base.join("new/pipelines")), &earlier, EARLY_FILE));
+        assert!(more);
+        assert_eq!(used.list(), ["a", "b"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

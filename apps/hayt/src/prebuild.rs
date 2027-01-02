@@ -600,7 +600,8 @@ fn run_in(paths: &[PathBuf], threads: usize, recent: bool) -> Result<bool> {
         );
     }
     let jobs = select_jobs(compute.len(), graphics.len(), compute_only);
-    // Diagnostics, `HAYT_PREBUILD_KEYS=<file>`: make nothing, list each
+    // Diagnostics, `HAYT_PREBUILD_KEYS=<file>`: make nothing, write each record's line as a run that used it would
+    // (`<file>` with the ending `.recipes`), list each
     // record's key (what a run lists pipelines by) with its shaders and
     // state as a run's `HAYT_PIPELINE_LOG` has them, or why it is
     // skipped; and the records each source named states for.
@@ -630,6 +631,7 @@ fn run_in(paths: &[PathBuf], threads: usize, recent: bool) -> Result<bool> {
         pipeline::prepare_metal_prebuild();
     }
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let recipe_lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // The pack's keys among those of recipes, and its records earlier runs drew with.
     let in_recipes: HashSet<&str> = recipes.iter().map(|r| r.key.as_str()).collect();
     let in_pack = Mutex::new(HashSet::new());
@@ -641,6 +643,7 @@ fn run_in(paths: &[PathBuf], threads: usize, recent: bool) -> Result<bool> {
     let first_targets = Mutex::new(HashSet::new());
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
+            lock(&recipe_lines).push(p.recipe());
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()));
             if metal
                 && let Job::Graphics(i) = job
@@ -709,6 +712,7 @@ fn run_in(paths: &[PathBuf], threads: usize, recent: bool) -> Result<bool> {
     let unlisted = recipes.len() - in_pack.len();
     let first_targets = first_targets.into_inner().map_or(0, |keys| keys.len());
     if let Some(file) = keys_only {
+        std::fs::write(Path::new(&file).with_extension("recipes"), lock(&recipe_lines).join("\n"))?;
         std::fs::write(file, lock(&lines).join("\n"))?;
         return Ok(true);
     }
