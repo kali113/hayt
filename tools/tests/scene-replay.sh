@@ -17,6 +17,13 @@ if [ -z "${BRIDGE_DYLIB:-}" ]; then
     BRIDGE_DYLIB="$TMP/bridge/arm64-unix/hayt_metal.dylib"
 fi
 
+# Real programs, translated by this checkout (AIR_DUMP_DIR: where they are already).
+if [ -z "${AIR_DUMP_DIR:-}" ]; then
+    AIR_DUMP_DIR="$TMP/air"
+    mkdir -p "$AIR_DUMP_DIR"
+    (cd "$ROOT" && HAYT_AIR_DUMP_DIR="$AIR_DUMP_DIR" cargo test -p hayt-shader --locked --lib emit::air::lower::tests::air_direct_dump_fixture -- --ignored --exact > "$TMP/air.log" 2>&1) || { tail -20 "$TMP/air.log"; exit 1; }
+fi
+
 {
     cat <<'HDR'
 #import <Foundation/Foundation.h>
@@ -32,7 +39,7 @@ fi
 #include <unistd.h>
 typedef uint64_t u64;
 HDR
-    sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p; /^struct view_args /p; /^struct buffer_view_args /p; /^struct wrap_args /p; /^struct release_args /p; /^struct present_args /p; /^struct sampler_args /p; /^struct rt_desc /p; /^struct structure_args /p' \
+    sed -n '/^#define HAYT_BRIDGE_ABI_VERSION /p; /^#define ABI /p; /^struct init_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p; /^struct view_args /p; /^struct buffer_view_args /p; /^struct wrap_args /p; /^struct release_args /p; /^struct present_args /p; /^struct sampler_args /p; /^struct rt_desc /p; /^struct structure_args /p; /^struct pipeline_args /p; /^struct depth_args /p; /^struct vertex_input /p; /^struct graphics_args {/,/^};/p' \
         "$ROOT"/bridge/metal/bridge-*.h
     cat <<'OBJC'
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "scene: line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
@@ -61,6 +68,39 @@ static struct texture_args texture(MTLTextureType type, MTLPixelFormat f, u64 w,
     calls[9](&a);
     CHECK(a.ok == 1);
     return a;
+}
+// A program as the runtime hands it over: its library in an envelope with its entry's name.
+static NSData *program(const char *name, const char *notes)
+{
+    NSData *library = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s/%s.metallib", getenv("AIR_DUMP_DIR"), name]];
+    CHECK(library);
+    uint32_t h[4] = { 0x52494148u, 4, (uint32_t)strlen(notes), (uint32_t)library.length };
+    NSMutableData *d = [NSMutableData dataWithBytes:h length:16];
+    [d appendBytes:"main" length:4];
+    [d appendBytes:notes length:strlen(notes)];
+    [d appendData:library];
+    return d;
+}
+static u64 compute(const char *name)
+{
+    NSData *d = program(name, "{\"tg_size\":[1,1,1]}");
+    struct pipeline_args a = { .dxil = (u64)(uintptr_t)d.bytes, .len = d.length };
+    calls[6](&a);
+    if (a.ok != 1) fprintf(stderr, "scene: %s: %s\n", name, a.err);
+    CHECK(a.ok == 1);
+    return a.handle;
+}
+static u64 graphics(const char *first, const char *pixel, int mesh, MTLPixelFormat color, MTLPixelFormat depth, u64 threads[3])
+{
+    NSData *f = program(first, mesh ? "{\"num_threads\":[1,1,1]}" : "{}"), *p = program(pixel, "{}");
+    struct graphics_args a = { .kind = mesh ? 2 : 1, .first = (u64)(uintptr_t)f.bytes, .first_len = f.length, .fragment = (u64)(uintptr_t)p.bytes, .fragment_len = p.length,
+                               .depth = depth, .stencil = depth, .samples = 1, .topology = 3 };
+    a.colors[0] = color; a.blend[0] = 15ull << 27;
+    calls[12](&a);
+    if (a.ok != 1) fprintf(stderr, "scene: %s: %s\n", first, a.err);
+    CHECK(a.ok == 1);
+    if (threads) memcpy(threads, a.threads, 24);
+    return a.handle;
 }
 static void release(u64 h) { struct release_args a = { h }; calls[5](&a); }
 static u64 f2(float a, float b) { uint32_t x, y; memcpy(&x, &a, 4); memcpy(&y, &b, 4); return x | (u64)y << 32; }
@@ -127,6 +167,24 @@ int main(int argc, char **argv)
         calls[10](&sampler);
         CHECK(view.ok && typed.ok && sampler.ok);
 
+        // Programs, and what they read through heaps: a texture and a sampler by their ids, buffers by their addresses.
+        u64 reads = compute("tier2_tex_smp_dims"), group[3], draws = graphics("gfx_vs", "gfx_ps", 0, MTLPixelFormatRGBA8Unorm, MTLPixelFormatDepth32Float_Stencil8, NULL),
+            meshes = graphics("gfx_ms", "gfx_ps", 1, MTLPixelFormatRGBA8Unorm, MTLPixelFormatDepth32Float_Stencil8, group);
+        struct depth_args under = { .compare = MTLCompareFunctionAlways, .write = 1 };
+        calls[13](&under);
+        CHECK(under.ok);
+        struct texture_args seen = texture(MTLTextureType2D, MTLPixelFormatRGBA32Float, 16, 8, 1, 1, 1, 1, MTLTextureUsageShaderRead, MTLStorageModePrivate);
+        struct new_buffer_args heap = buffer(33554432 + 65536), samplers = buffer(65536), results = buffer(65536), records = buffer(65536);
+        *(u64 *)(uintptr_t)(heap.cpu + 33554432) = seen.resource_id;
+        *(u64 *)(uintptr_t)samplers.cpu = sampler.resource_id;
+        for (int i = 0; i < 128; i++) memcpy(title + 14 * M + i * 16, (float[]){ 0.25f, 0.75f, 0.5f, 1 }, 16);
+        OP(17, a.handle, 14 * M, 256, 2048, seen.handle, 0, 0, 0, 0, 0, 16, 8, 1);
+        memcpy((void *)(uintptr_t)records.cpu, (uint32_t[]){ 1, 1, 1 }, 12);                       // a dispatch,
+        memcpy((void *)(uintptr_t)(records.cpu + 64), (uint32_t[]){ 3, 1, 3, 0 }, 16);              // a draw,
+        memcpy((void *)(uintptr_t)(records.cpu + 128), (uint32_t[]){ 3, 1, 0, 0, 0 }, 20);          // an indexed draw,
+        memcpy((void *)(uintptr_t)(records.cpu + 192), (uint32_t[]){ 1, 1, 1 }, 12);                // a mesh dispatch,
+        memcpy((void *)(uintptr_t)(records.cpu + 256), (uint16_t[]){ 0, 1, 2 }, 6);                 // and the indices
+
         // Before the capture: every kind of contents, and two ray structures under a third.
         for (u64 slice = 0; slice < 3; slice++) for (u64 l = 0; l < 4; l++) OP(17, a.handle, 8 * M + slice * 65536 * 16 + l * 65536 * 4, (512 >> l) * 4, (512ull >> l) * (512 >> l), mips.handle, l, slice, 0, 0, 0, 512 >> l, 512 >> l, 1);
         OP(17, a.handle, 12 * M, 128, 8192, solid.handle, 0, 0, 0, 0, 0, 64, 64, 64);
@@ -169,8 +227,38 @@ int main(int argc, char **argv)
             OP(3, c.handle, M, own.handle, 65536, 65536);
             OP(4, b.handle, 30 * M + (u64)f * 4096, 4096, 0x5a);
             barrier();
-            OP(18, color.handle, 0, 0, 0, 0, 0, 1280, 720, 1, b.handle, 26 * M, 1280 * 4, 1280 * 720 * 4);
-            submit();
+            {   // what the encoder is told by address lies on the stack and is gone by the next frame
+                u64 top_level[4] = { results.gpu + (u64)f * 256, samplers.gpu, results.gpu + (u64)f * 256 + 128, samplers.gpu }, none[2] = { 0, 0 };
+                OP(1, reads, heap.handle, samplers.handle, (u64)(uintptr_t)top_level, 16, 1, 1, 1, 1, 1, 1);
+                barrier();
+                OP(21, 2, records.handle, 0, 12, 1, 0, 0, 1, reads, heap.handle, samplers.handle, (u64)(uintptr_t)(top_level + 2), 16, 1, 1, 1);
+                barrier();
+                u64 o[52] = {0};
+                o[0] = color.handle; o[40] = deep.handle; o[44] = deep.handle; o[48] = 1280; o[49] = 720; o[50] = o[51] = 1;
+                op(5, o, 52);
+                OP(7, draws, under.handle);
+                OP(8, 0, 0, 0, 0, 0, 0, 0);
+                OP(12, 1, 1);
+                OP(11, f2(1, 1), f2(1, 1));
+                OP(55, 0x3f80000000000000ull);
+                for (u64 stage = 0; stage < 2; stage++) OP(13, stage, (u64)(uintptr_t)none, 16, heap.handle, samplers.handle);
+                for (u64 i = 0; i < 6; i++) {
+                    OP(9, 1, f2(100 + 200 * i, 50 + 10 * f), f2(180, 150), f2(0, 1));
+                    OP(10, 1, (100 + 200 * i) | (u64)(50 + 10 * f) << 32, 150 | 130ull << 32);
+                    if (i == 0) OP(14, 3, 3, 3, 1, 0);
+                    if (i == 1) OP(15, 3, 3, 0, records.handle, 256, 1, 0, 0);
+                    if (i == 2) OP(21, 0, records.handle, 64, 16, 1, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0);
+                    if (i == 3) OP(21, 1, records.handle, 128, 20, 1, 0, 0, 1, 3, 0, records.handle, 256, 0, 0, 0, 0);
+                    if (i == 4) { OP(7, meshes, under.handle); OP(13, 2, (u64)(uintptr_t)none, 16, heap.handle, samplers.handle); OP(16, 1, 1, 1, 1, 1, 1); }
+                    if (i == 5) OP(21, 3, records.handle, 192, 12, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0);
+                }
+                s[n++] = 6ull | 1ull << 16;
+                barrier();
+                OP(18, color.handle, 0, 0, 0, 0, 0, 1280, 720, 1, b.handle, 26 * M, 1280 * 4, 1280 * 720 * 4);
+                submit();
+                if (f == 1) { wait_all(); const float *got = (const float *)(uintptr_t)results.cpu; CHECK(got[0] == 0.25f && got[1] == 0.75f && got[32] == 0.25f);
+                    for (int i = 0; i < 6; i++) { const uint8_t *px = (const uint8_t *)title + 50 * M + ((52 + 10 * f) * 1280 + 102 + 200 * i) * 4; if (px[0] != 64) { fprintf(stderr, "scene: draw %d: %d %d %d\n", i, px[0], px[1], px[2]); exit(1); } } }
+            }
             if (!(f & 1)) wait_all();
             ((float *)(title + 40 * M))[f * 9] += 1;
             in[1].m[10] = t;
@@ -203,7 +291,7 @@ int main(int argc, char **argv)
 OBJC
 } > "$TMP/scene.m"
 /usr/bin/clang -arch arm64 -O1 -fobjc-arc -Wall -Wno-unused-function "$TMP/scene.m" -framework Foundation -framework Metal -o "$TMP/scene"
-export SCENE_CACHE="$TMP/cache" HAYT_SCENE_CAPTURE_DIR="$TMP/captures"
+export AIR_DUMP_DIR SCENE_CACHE="$TMP/cache" HAYT_SCENE_CAPTURE_DIR="$TMP/captures"
 mkdir -p "$TMP/cache"
 run() { HAYT_METAL4_CMD=1 HAYT_METAL_RT=1 "$@" "$TMP/scene" "$BRIDGE_DYLIB" > "$TMP/scene.log" 2>&1 || { tail -30 "$TMP/scene.log"; exit 1; }; }
 tool="$ROOT/tools/macos/scene-replay.sh"
