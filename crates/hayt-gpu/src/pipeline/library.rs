@@ -60,6 +60,26 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// Caches of other builds of Hayt on this Mac, most recently used first. Under Mast every build has a container, and so
+/// a cache folder, of its own: without these a new build knew nothing of what earlier sessions drew with. Told by the
+/// launcher of a pre-build (`HAYT_EARLIER_CACHES`, host paths separated by colons). The first may be the folder every
+/// build shares ([`share_used`]); the others are only read.
+pub(crate) fn earlier_caches() -> &'static [PathBuf] {
+    static EARLIER: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    EARLIER.get_or_init(|| {
+        let list = std::env::var("HAYT_EARLIER_CACHES").unwrap_or_default();
+        list.split(':').filter(|d| d.starts_with('/')).map(PathBuf::from).collect()
+    })
+}
+
+/// The text of `file` in this cache's pipeline folder, then in each earlier cache's.
+fn texts(file: &'static str) -> impl Iterator<Item = String> {
+    let earlier = earlier_caches().iter().map(|c| c.join("pipelines"));
+    DIR.get().cloned().into_iter().chain(earlier).filter_map(move |d| {
+        crate::read_file(&d.join(file)).ok().and_then(|b| String::from_utf8(b).ok())
+    })
+}
+
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
@@ -798,17 +818,25 @@ fn with_metal_prebuilt<R>(f: impl FnOnce(&mut MetalPrebuilt) -> R) -> R {
         let loaded_with_bridge = bridge_info.is_some();
         let compiler_mtl4 = bridge_info.map(|(_, _, m4)| m4);
         let bridge_stats = bridge_info.map(|(enabled, shards, _)| (enabled, shards));
-        let tag = metal_prebuilt_tag(compiler_mtl4);
+        let mut tag = metal_prebuilt_tag(compiler_mtl4);
+        // A check that opens no device cannot know which compiler it would have: what the list says then.
+        if bridge_info.is_none() {
+            let listed: Vec<String> = texts(METAL_PREBUILT_FILE).filter_map(|t| Some(t.lines().next()?.to_owned())).collect();
+            let either = [true, false].map(|m4| metal_prebuilt_tag(Some(m4)));
+            tag = either.into_iter().find(|t| listed.contains(t)).unwrap_or(tag);
+        }
         let force = std::env::var("HAYT_PREWARM_FORCE").as_deref() == Ok("1");
         let no_cache = metal_no_cache_active();
         let presence = crate::metal::archive_presence(compiler_mtl4);
         let (trust_compute, trust_graphics) =
             metal_prebuilt_trust(force, no_cache, bridge_stats, presence);
-        let (compute_keys, graphics_keys) = DIR
-            .get()
-            .and_then(|d| crate::read_file(&d.join(METAL_PREBUILT_FILE)).ok())
-            .map(|b| parse_metal_prebuilt_list(&b, &tag, trust_compute, trust_graphics))
-            .unwrap_or_default();
+        // The archives are shared by every build, so an earlier build's list holds here too if its tag does.
+        let (mut compute_keys, mut graphics_keys) = (HashSet::new(), HashSet::new());
+        for text in texts(METAL_PREBUILT_FILE) {
+            let (compute, graphics) = parse_metal_prebuilt_list(text.as_bytes(), &tag, trust_compute, trust_graphics);
+            compute_keys.extend(compute);
+            graphics_keys.extend(graphics);
+        }
         MetalPrebuilt {
             tag,
             compute_keys,
@@ -821,16 +849,35 @@ fn with_metal_prebuilt<R>(f: impl FnOnce(&mut MetalPrebuilt) -> R) -> R {
 }
 
 fn save_metal_prebuilt_in(dir: &std::path::Path) {
+    save_metal_prebuilt_text(dir, metal_prebuilt_text());
+}
+
+/// The list of what the pre-build has made so far, if it changed since it was last asked for.
+fn metal_prebuilt_text() -> Option<String> {
     if metal_no_cache_active() {
+        return None;
+    }
+    with_metal_prebuilt(|m| {
+        std::mem::take(&mut m.changed)
+            .then(|| format_metal_prebuilt_list(&m.tag, &m.compute_keys, &m.graphics_keys))
+    })
+}
+
+/// Writes out what a pre-build still running has made so far, by `flush`, and then lists it: an interrupted pre-build
+/// keeps its work. Listed is what was made before the flush began; what is made meanwhile may not be in it.
+/// `flush` says whether everything made before it is on disk.
+pub(crate) fn checkpoint_metal_prebuild(flush: impl FnOnce() -> bool) {
+    let text = metal_prebuilt_text();
+    if !flush() {
+        with_metal_prebuilt(|m| m.changed = true);
         return;
     }
-    let payload = with_metal_prebuilt(|m| {
-        if !m.changed {
-            return None;
-        }
-        m.changed = false;
-        Some(format_metal_prebuilt_list(&m.tag, &m.compute_keys, &m.graphics_keys))
-    });
+    if let Some(dir) = DIR.get() {
+        save_metal_prebuilt_text(dir, text);
+    }
+}
+
+fn save_metal_prebuilt_text(dir: &std::path::Path, payload: Option<String>) {
     if let Some(text) = payload {
         let _ = crate::make_dir(dir)
             .and_then(|()| write_atomically(&dir.join(METAL_PREBUILT_FILE), &[text.as_bytes()]));
@@ -1059,6 +1106,7 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    save_recipes();
     #[cfg(not(windows))]
     {
         // Only persist prebuilt-metal-pipelines.txt on explicit post-flush saves (`now == true`)
@@ -1377,6 +1425,22 @@ impl Used {
         }
     }
 
+    /// Several lists as one, the keys of the first before those only a later one has; and whether a list after the
+    /// first had any.
+    fn read_lists(lists: impl Iterator<Item = String>) -> (Used, bool) {
+        let mut used = Used::default();
+        let mut first = None;
+        for list in lists {
+            for key in list.lines().filter(|l| !l.is_empty()) {
+                let place = used.before.len();
+                used.before.entry(key.to_owned()).or_insert(place);
+            }
+            first.get_or_insert(used.before.len());
+        }
+        let more = first.is_some_and(|n| used.before.len() > n);
+        (used, more)
+    }
+
     /// The list to keep: this run's keys, then earlier runs' others, most
     /// recent first, at most `EARLY_MAX` (the oldest go once it is full).
     fn list(&self) -> Vec<String> {
@@ -1404,15 +1468,10 @@ static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| {
-                crate::read_file(&d.join(EARLY_FILE))
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-            })
-            .unwrap_or_default();
-        let read = Used::read(&listed);
+        let (read, more) = Used::read_lists(texts(EARLY_FILE));
+        if more && !earlier_caches().is_empty() {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
         tracing::info!(
             pipelines = read.before.len(),
             "title pipelines to start early"
@@ -1428,6 +1487,34 @@ pub(crate) fn keep_early_list() {
     drop(used());
 }
 
+/// The keys earlier runs drew with.
+pub(crate) fn used_keys() -> Vec<String> {
+    used().as_ref().map(|u| u.before.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// Writes what earlier runs drew with, of every build, to `cache` too, the folder all builds share: a build's own
+/// cache may be deleted with it.
+pub(crate) fn share_used(cache: &std::path::Path) {
+    let dir = cache.join("pipelines");
+    let list = used().as_ref().map(Used::list).unwrap_or_default();
+    if list.is_empty() {
+        return;
+    }
+    let mut recipes = HashMap::new();
+    for text in texts(RECIPE_FILE) {
+        for (key, line) in text.lines().filter_map(whole_recipe).filter(|(key, _)| wanted_early(key)) {
+            recipes.entry(key.to_owned()).or_insert_with(|| line.to_owned());
+        }
+    }
+    let lines: Vec<String> = list.iter().filter_map(|key| recipes.remove(key)).collect();
+    let written = crate::make_dir(&dir)
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[list.join("\n").as_bytes()]))
+        .and_then(|()| write_atomically(&dir.join(RECIPE_FILE), &[lines.join("\n").as_bytes()]));
+    if let Err(e) = written {
+        tracing::warn!(error = %e, "used pipelines not shared with other builds");
+    }
+}
+
 /// Whether the title pipeline with `key` was drawn with in an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|u| u.before.contains_key(key))
@@ -1441,6 +1528,114 @@ pub(crate) fn note_used(key: &str) {
         .insert(key.to_owned())
     {
         USED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What the used pipelines are made of ([`super::recipe`]), one line each, only ever added to.
+const RECIPE_FILE: &str = "used-recipes.txt";
+/// Lines the file holds at most (about 6 MB).
+const RECIPE_MAX: usize = 2 * EARLY_MAX;
+
+/// The keys the recipe file has or will have, and the lines still to be written.
+#[derive(Default)]
+struct Recipes {
+    known: HashSet<String>,
+    unsaved: Vec<String>,
+}
+
+static RECIPES: Mutex<Option<Recipes>> = Mutex::new(None);
+
+fn recipe_file() -> Option<PathBuf> {
+    DIR.get().map(|d| d.join(RECIPE_FILE))
+}
+
+fn with_recipes<R>(f: impl FnOnce(&mut Recipes) -> R) -> R {
+    let mut recipes = RECIPES.lock().unwrap_or_else(|e| e.into_inner());
+    f(recipes.get_or_insert_with(|| {
+        let text = recipe_file().and_then(|f| crate::read_file(&f).ok()).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        Recipes { known: text.lines().filter_map(whole_recipe).map(|(key, _)| key.to_owned()).collect(), unsaved: Vec::new() }
+    }))
+}
+
+/// A line of the recipe file and its key, if the line was written to its end.
+fn whole_recipe(line: &str) -> Option<(&str, &str)> {
+    let whole = line.ends_with(" -") || line.len() > 9 && line.as_bytes()[line.len() - 9] == b'=';
+    Some((line.get(..32)?, line)).filter(|_| whole)
+}
+
+/// Keeps what the used pipeline `key` is made of, if it is not kept yet.
+pub(crate) fn note_recipe(key: &str, line: impl FnOnce() -> String) {
+    with_recipes(|r| {
+        if r.known.len() < RECIPE_MAX && r.known.insert(key.to_owned()) {
+            r.unsaved.push(line());
+        }
+    });
+}
+
+/// Adds the lines kept since the last save to the file.
+fn save_recipes() {
+    let lines = with_recipes(|r| std::mem::take(&mut r.unsaved));
+    let Some(file) = recipe_file().filter(|_| !lines.is_empty()) else {
+        return;
+    };
+    // In one write that starts a new line: one cut short by the end of the process damages no other.
+    let text = format!("\n{}", lines.join("\n"));
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    if let Err(e) = written {
+        tracing::warn!(error = %e, "used pipelines' parts not saved");
+    }
+}
+
+/// The recipes of the pipelines earlier runs drew with, this cache's and the earlier caches'; those only an earlier
+/// cache has are added to this one.
+pub(crate) fn used_recipes() -> Vec<super::recipe::Recipe> {
+    let mut all = HashMap::new();
+    for text in texts(RECIPE_FILE) {
+        for (key, line) in text.lines().filter_map(whole_recipe) {
+            if wanted_early(key) && !all.contains_key(key) {
+                note_recipe(key, || line.to_owned());
+                all.extend(super::recipe::read_all(line));
+            }
+        }
+    }
+    save_recipes();
+    all.into_values().collect()
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// A new build's empty list takes over what earlier builds' sessions used, its own keys first.
+    #[test]
+    fn earlier_builds_lists_follow_this_ones() {
+        let lists = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        let (used, more) = Used::read_lists(lists(&["b\na", "c\na\n\nd"]));
+        assert!(more);
+        assert_eq!(used.list(), ["b", "a", "c", "d"]);
+        let (used, more) = Used::read_lists(lists(&["", "c"]));
+        assert!(more);
+        assert_eq!(used.list(), ["c"]);
+        assert!(!Used::read_lists(lists(&["a", "a"])).1);
+        assert!(!Used::read_lists(lists(&[])).1);
+    }
+
+    #[test]
+    fn a_recipe_line_cut_short_is_written_again() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let compute = format!("{key} compute:aa -");
+        let graphics = format!("{key} vertex:aa,pixel:bb 1.2.;3.=01234567");
+        for line in [&compute, &graphics] {
+            assert_eq!(whole_recipe(line), Some((key, line.as_str())));
+            for cut in 0..line.len() {
+                assert_eq!(whole_recipe(&line[..cut]), None, "{cut} of {line}");
+            }
+        }
     }
 }
 

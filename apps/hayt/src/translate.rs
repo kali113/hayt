@@ -593,6 +593,52 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     Some(dir.join(format!("warm-v3-{}.done", key.finalize().to_hex())))
 }
 
+/// A stamp's name, which stands for the title's files and the settings.
+fn stamp_name(stamp: &Option<PathBuf>) -> String {
+    stamp.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Takes over the translations an earlier build of Hayt left in its own cache, if its translator was this one (the
+/// folder `dir` is named after it) and this build has none yet. Cloned where the volume can, so they take no room
+/// twice. All or nothing: copied beside `dir` and then renamed.
+fn adopt_translations(dir: &Path) {
+    let Some((name, parent)) = dir.file_name().zip(dir.parent()) else { return };
+    if dir.exists() {
+        return;
+    }
+    for earlier in hayt_gpu::pipeline::earlier_caches() {
+        let from = earlier.join("shaders").join(name);
+        if !from.is_dir() || from == dir {
+            continue;
+        }
+        let beside = parent.join(format!("adopted.tmp-{}", std::process::id()));
+        let copied = copy_tree(&from, &beside).and_then(|()| std::fs::rename(&beside, dir));
+        match copied {
+            Ok(()) => println!("Translated shaders taken over from an earlier build of Hayt"),
+            Err(e) => {
+                eprintln!("translated shaders of an earlier build not taken over: {e}");
+                let _ = std::fs::remove_dir_all(&beside);
+            }
+        }
+        return;
+    }
+}
+
+/// Copies the files and folders of `from` to `to` (`std::fs::copy` clones on APFS).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        match entry.file_type()? {
+            t if t.is_dir() => copy_tree(&entry.path(), &target)?,
+            t if t.is_file() => _ = std::fs::copy(entry.path(), target)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn metal_prewarm_expected(metal: bool) -> bool {
     metal
@@ -635,7 +681,13 @@ pub fn check_warm(paths: Vec<PathBuf>) -> Result<bool> {
     }
     let early_file = config.cache_dir.join("pipelines").join("early-pipelines.txt");
     let has_early = early_file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-    let (warm, reason, _) = is_cache_warm(&shaders_dir, &paths, metal);
+    let (mut warm, mut reason, stamp) = is_cache_warm(&shaders_dir, &paths, metal);
+    if warm && metal_prewarm_expected(metal) {
+        hayt_gpu::pipeline::use_pipeline_cache(config.cache_dir.join("pipelines"));
+        if !crate::prebuild::missing_used(&config.cache_dir, &stamp_name(&stamp)).is_empty() {
+            (warm, reason) = (false, "used-pipelines-missing");
+        }
+    }
     println!(
         "{{\"warm\":{warm},\"mode\":\"auto\",\"reason\":\"{reason}\",\"has_early_pipelines\":{has_early}}}"
     );
@@ -660,6 +712,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         hayt_gpu::use_metal_cache(config.cache_subdir("metal")?);
         hayt_gpu::pipeline::use_pipeline_cache(config.cache_subdir("pipelines")?);
     }
+    adopt_translations(&hayt_gpu::shader_cache::cache_bucket_dir(shaders.clone()));
     let Some(dir) = hayt_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
     };
@@ -668,6 +721,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let stamp = if mode != "recent" {
         let (warm_now, _, stamp) = is_cache_warm(&dir, &paths, metal);
         if mode == "auto" && !pipelines && warm_now {
+            // Translated, but are the pipelines there? Another build of Hayt, or the last session, may have used some
+            // this cache has not ready.
+            if metal_prewarm_expected(metal) {
+                crate::prebuild::run_used(&paths, thread_count(jobs), &stamp_name(&stamp))?;
+            }
             if emit_progress {
                 eprintln!("hayt-prewarm: stage=done warm=1");
             }
@@ -683,11 +741,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     // shader pack completion marker alone, even on a cold cache.
     if pipelines && mode == "recent" {
         anyhow::ensure!(metal, "recent pipelines require Metal");
-        return crate::prebuild::run(&paths, threads, true);
+        return crate::prebuild::run(&paths, threads, true, &stamp_name(&warm_stamp(&dir, &paths)));
     }
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("HAYT_PREBUILD_KEYS").is_some() {
-        return crate::prebuild::run(&paths, threads, false);
+        return crate::prebuild::run(&paths, threads, false, &stamp_name(&stamp));
     }
     // On native Metal, also warm Stage-2 Metal IR (`.ir` cache) for standalone
     // VS/MS/PS shaders and compile standalone compute PSOs into the Metal archive
@@ -697,6 +755,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         hayt_gpu::pipeline::enable_prebuild_mode();
         hayt_gpu::pipeline::prepare_metal_prebuild();
     }
+    // Every compute program of the pack is most of this pass's time, and a session uses under half of them. Where it
+    // is known which ones, those are made below and the title can start; the others are for a whole pre-build.
+    let all_compute = warm_metal && hayt_gpu::pipeline::used_keys().is_empty();
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let skipped: Mutex<BTreeMap<String, (usize, String)>> = Mutex::new(BTreeMap::new());
@@ -704,6 +765,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let counts = [const { AtomicUsize::new(0) }; 3];
     // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
     let metal_counts = [const { AtomicUsize::new(0) }; 4];
+    let mut shader_files = Vec::new();
     for root in &paths {
         for entry in crate::discovery::files(root) {
             if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
@@ -755,6 +817,13 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     && let Ok(ref host) = done
                                 {
                                     match host.stage {
+                                        HwStage::Cs if !all_compute => {
+                                            if hayt_gpu::pipeline::Prebuild::warm_shader_ir("compute", container).is_ok() {
+                                                metal_counts[0].fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                                metal_counts[3].fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
                                         HwStage::Cs => {
                                             let p = hayt_gpu::pipeline::Prebuild::compute(container);
                                             if hayt_gpu::pipeline::prebuilt_for_kind(&p.key(), true) {
@@ -832,8 +901,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     },
                 );
             });
+            if discovered.load(Ordering::Relaxed) > 0 {
+                shader_files.push(path.to_path_buf());
+            }
         }
     }
+    crate::prebuild::keep_shader_files(&config.cache_dir, &stamp_name(&stamp), &shader_files);
     let [cached, translated, refused] = counts.map(AtomicUsize::into_inner);
     let skipped = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
     let bytes: u64 = walkdir::WalkDir::new(&dir)
@@ -872,18 +945,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
     }
     if pipelines {
-        crate::prebuild::run(&paths, threads, false)?;
-    } else if mode == "auto" && metal {
-        let early_file = config.cache_subdir("pipelines")?.join("early-pipelines.txt");
-        if early_file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-            if emit_progress {
-                eprintln!(
-                    "hayt-prewarm: stage=pipelines done=0 total=0 pct=0 elapsed_s={}",
-                    started.elapsed().as_secs()
-                );
-            }
-            crate::prebuild::run(&paths, threads, true)?;
-        }
+        crate::prebuild::run(&paths, threads, false, &stamp_name(&stamp))?;
+    } else if mode == "auto" && metal_prewarm_expected(metal) {
+        crate::prebuild::run_used(&paths, threads, &stamp_name(&stamp))?;
     }
     if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
         std::fs::write(path, b"ok")?;

@@ -19,7 +19,7 @@
 //! Apple family.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -94,6 +94,8 @@ enum Job {
     Compute(usize),
     /// A graphics record drawing into its first target alone ([`Prebuild::first_target_only`]).
     FirstTarget(usize),
+    /// A pipeline an earlier run drew with and wrote down ([`pipeline::used_recipes`]).
+    Used(usize),
 }
 
 /// `HAYT_PREBUILD_COMPUTE_ONLY=1`: opt-in mode that restricts prebuild to
@@ -129,17 +131,220 @@ fn job_lpt_weight(
                 .sum(),
             true,
         ),
+        // The title was seen to need it: before everything else.
+        Job::Used(_) => (usize::MAX, true),
     }
 }
 
-/// Orders `todo` so early-used pipelines (`later == false`) always run first,
+/// Orders `todo` so early-used pipelines (the lowest `later`) always run first,
 /// and within each priority bucket heaviest pipelines run first (LPT) to
 /// minimize worker tail latency.
-fn sort_todo_lpt(todo: &mut [(bool, Job)], weight: impl Fn(Job) -> (usize, bool)) {
+fn sort_todo_lpt<P: Ord + Copy>(todo: &mut [(P, Job)], weight: impl Fn(Job) -> (usize, bool)) {
     todo.sort_by_key(|&(later, job)| (later, std::cmp::Reverse(weight(job)), job));
 }
 
-pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
+/// Pipelines in each priority bucket after the used ones'.
+const BUCKET: usize = 1000;
+
+/// The priority buckets of a whole pre-build, which a run may interrupt at any time: 0 for the pipelines an earlier
+/// run drew with (`later` false), then the others by how near their record is to one of those, and last those no
+/// record stands for. Neighbours in the pack are made for the same things: with one session's list to go by, the
+/// nearest 6,000 of 26,000 records held two thirds of the graphics pipelines another session used besides.
+fn buckets(todo: Vec<(bool, Job)>, used: &[Job]) -> Vec<(usize, Job)> {
+    let place = |job: Job| match job {
+        Job::Compute(i) => Some((0, i)),
+        Job::Graphics(i) => Some((1, i)),
+        Job::FirstTarget(_) | Job::Used(_) => None,
+    };
+    let mut near = [Vec::new(), Vec::new()];
+    for (kind, i) in used.iter().filter_map(|&job| place(job)) {
+        near[kind].push(i);
+    }
+    near.iter_mut().for_each(|list| list.sort_unstable());
+    let distance = |job: Job| {
+        let Some((kind, i)) = place(job) else { return usize::MAX };
+        let at = near[kind].partition_point(|&u| u < i);
+        let around = near[kind][at.saturating_sub(1)..].iter().take(2);
+        around.map(|u| u.abs_diff(i)).min().unwrap_or(usize::MAX - 1)
+    };
+    let (mut later, first): (Vec<_>, Vec<_>) = todo.into_iter().partition(|&(later, _)| later);
+    later.sort_by_cached_key(|&(_, job)| (distance(job), job));
+    let later = later.into_iter().enumerate().map(|(n, (_, job))| (1 + n / BUCKET, job));
+    first.into_iter().map(|(_, job)| (0, job)).chain(later).collect()
+}
+
+/// Every key an earlier run drew with that a pre-build could still make. Those nothing says how to make (no record of
+/// the pack has them, and the run was of a Hayt that did not write them down) are remembered under `stamp`, the files'
+/// and settings' mark, so that the files are not read again for them at every start.
+const NOT_FOUND_FILE: &str = "used-not-found.txt";
+
+pub fn missing_used(cache: &Path, stamp: &str) -> HashSet<String> {
+    let gone = std::fs::read_to_string(cache.join("pipelines").join(NOT_FOUND_FILE)).unwrap_or_default();
+    let mut lines = gone.lines();
+    let gone: HashSet<&str> = if lines.next() == Some(stamp) { lines.collect() } else { HashSet::new() };
+    pipeline::used_keys()
+        .into_iter()
+        .filter(|key| !gone.contains(key.as_str()))
+        .filter(|key| ![false, true].into_iter().any(|compute| pipeline::prebuilt_for_kind(key, compute)))
+        .collect()
+}
+
+/// Makes what earlier runs drew with and this cache has not ready, and nothing else. Usually nothing is to do, and
+/// the title's files are not looked at. `stamp` names the files and settings.
+pub fn run_used(paths: &[PathBuf], threads: usize, stamp: &str) -> Result<()> {
+    let cfg = hayt_core::Config::load()?;
+    pipeline::enable_prebuild_mode();
+    hayt_gpu::use_metal_cache(cfg.cache_subdir("metal")?);
+    pipeline::use_pipeline_cache(cfg.cache_subdir("pipelines")?);
+    pipeline::prepare_metal_prebuild();
+    if let Some(shared) = std::env::var_os("HAYT_SHARED_CACHE").filter(|d| !d.is_empty()) {
+        pipeline::share_used(Path::new(&shared));
+    }
+    let known = pipeline::used_keys().len();
+    if known == 0 {
+        println!("Used pipelines: no earlier session of any version of Hayt is known, so none can be made ahead by use");
+        return Ok(());
+    }
+    let missing = missing_used(&cfg.cache_dir, stamp);
+    if missing.is_empty() {
+        println!("Used pipelines: all of {known} that can be made ahead are ready");
+        pipeline::save_pipeline_cache();
+        return Ok(());
+    }
+    println!("Used pipelines: {} of {known} are not ready yet", missing.len());
+    let recipes: Vec<_> = pipeline::used_recipes().into_iter().filter(|r| missing.contains(&r.key)).collect();
+    let kept = |r: &pipeline::recipe::Recipe| Prebuild::from_recipe(r, |_| None);
+    if recipes.len() == missing.len() && recipes.iter().all(|r| kept(r).is_some()) {
+        let todo: Vec<Job> = (0..recipes.len()).map(Job::Used).collect();
+        let skipped = Skipped::default();
+        make_all(&todo, threads, Path::new("used pipelines"), Instant::now(), &skipped, &|job| match job {
+            Job::Used(i) => kept(&recipes[i]).ok_or_else(|| "its shaders are gone".to_owned()),
+            _ => Err("no such record".to_owned()),
+        });
+        return finish_metal(todo.len(), 0, todo.len(), &skipped);
+    }
+    run(paths, threads, true, stamp)?;
+    let gone = missing_used(&cfg.cache_dir, stamp);
+    let mut text = format!("{stamp}\n");
+    gone.iter().for_each(|key| text.extend([key, "\n"]));
+    std::fs::write(cfg.cache_subdir("pipelines")?.join(NOT_FOUND_FILE), text)?;
+    Ok(())
+}
+
+/// Why pipelines were not made, and how many for each reason.
+type Skipped = Mutex<BTreeMap<String, usize>>;
+
+/// Makes `todo` in its order on `threads` threads, and puts what is made on disk as it goes: a pre-build is cut short
+/// whenever the title starts. Counts what was not made in `skipped`.
+fn make_all(
+    todo: &[Job],
+    threads: usize,
+    what: &Path,
+    started: Instant,
+    skipped: &Skipped,
+    prepare: &(dyn Fn(Job) -> Result<Prebuild, String> + Sync),
+) {
+    const CHECKPOINT: std::time::Duration = std::time::Duration::from_secs(60);
+    let next = AtomicUsize::new(0);
+    let resolved = AtomicUsize::new(0);
+    let over = (Mutex::new(false), std::sync::Condvar::new());
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads.min(todo.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        match prepare(job).and_then(|p| p.make()) {
+                            Ok(()) => _ = resolved.fetch_add(1, Ordering::Relaxed),
+                            Err(why) => *lock(skipped).entry(why).or_default() += 1,
+                        }
+                    }
+                })
+            })
+            .collect();
+        s.spawn(|| {
+            let mut held = lock(&over.0);
+            loop {
+                held = over.1.wait_timeout(held, CHECKPOINT).unwrap_or_else(|e| e.into_inner()).0;
+                if *held {
+                    return;
+                }
+                pipeline::checkpoint_metal_prebuild();
+            }
+        });
+        crate::translate::report(what, todo.len(), "pipelines to make", &next, started, &workers, || {
+            format!("; {} Metal states resolved", resolved.load(Ordering::Relaxed))
+        });
+        *lock(&over.0) = true;
+        over.1.notify_all();
+    });
+}
+
+/// Writes out a Metal pre-build of `todo` pipelines beside `listed` made before, of `total`, and says what came of it.
+fn finish_metal(todo: usize, listed: usize, total: usize, skipped: &Skipped) -> Result<()> {
+    let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
+        .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
+    let shards_loaded = pipeline::metal_archive_shards_loaded();
+    let skipped = lock(skipped);
+    let done = todo.saturating_sub(skipped.values().sum()) + listed;
+    let skipped_n = total.saturating_sub(done);
+    let before = if listed > 0 { format!(" ({listed} already cached)") } else { String::new() };
+    println!(
+        "Metal pipelines: {done} of {total} resolved{before}, {skipped_n} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}"
+    );
+    if let Some(summary) = pipeline::metal_archive_summary() {
+        println!("metal_archive    {summary}");
+    }
+    for (why, n) in skipped.iter() {
+        println!("  {n:>7}  skipped: {why}");
+    }
+    anyhow::ensure!(
+        metal_archive_usable(saved, hits, added, failed, listed, shards_loaded),
+        "no usable Metal archive persisted"
+    );
+    // Only persist prebuilt-metal-pipelines.txt after the Metal binary archive
+    // flush succeeded and passed usability checks.
+    pipeline::save_pipeline_cache();
+    Ok(())
+}
+
+/// The title's files that hold shaders, as the last pass over all of them found, under that pass's `stamp`. The title's
+/// folder is some 200 GB, of which they are a few.
+const SHADER_FILES: &str = "shader-files.txt";
+
+/// Keeps `files` for the pre-builds of the same files and settings.
+pub fn keep_shader_files(cache: &Path, stamp: &str, files: &[PathBuf]) {
+    let names: Option<Vec<&str>> = files.iter().map(|f| f.to_str().filter(|f| !f.contains('\n'))).collect();
+    if let Some(names) = names.filter(|n| !n.is_empty() && !stamp.is_empty()) {
+        let _ = std::fs::write(cache.join("pipelines").join(SHADER_FILES), format!("{stamp}\n{}", names.join("\n")));
+    }
+}
+
+fn kept_shader_files(cache: &Path, stamp: &str) -> Option<Vec<PathBuf>> {
+    let text = std::fs::read_to_string(cache.join("pipelines").join(SHADER_FILES)).ok()?;
+    let mut lines = text.lines();
+    if stamp.is_empty() || lines.next() != Some(stamp) {
+        return None;
+    }
+    let files: Vec<PathBuf> = lines.map(PathBuf::from).collect();
+    (!files.is_empty() && files.iter().all(|f| f.is_file())).then_some(files)
+}
+
+/// Makes the pack's pipelines and those earlier runs wrote down, the used ones first; with `recent` the used ones
+/// alone. `stamp` names the files and settings.
+pub fn run(paths: &[PathBuf], threads: usize, recent: bool, stamp: &str) -> Result<()> {
+    if let Some(files) = kept_shader_files(&hayt_core::Config::load()?.cache_dir, stamp)
+        && run_in(&files, threads, recent)?
+    {
+        return Ok(());
+    }
+    if !run_in(paths, threads, recent)? {
+        println!("pipelines    no shader pack among the files: nothing to pre-build");
+    }
+    Ok(())
+}
+
+/// [`run`] over `paths`; false if no shader pack is among them.
+fn run_in(paths: &[PathBuf], threads: usize, recent: bool) -> Result<bool> {
     let started = Instant::now();
     let metal = std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
     let cfg = hayt_core::Config::load()?;
@@ -200,8 +405,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || sgd5::is_sgd5(d))
         .find_map(|(p, d)| Some((p, shaderpack::find(d)?)));
     let Some((pack_path, pack)) = found else {
-        println!("pipelines    no shader pack among the files: nothing to pre-build");
-        return Ok(());
+        return Ok(false);
     };
     let pack = shaderpack::Pack::parse(&pack).map_err(anyhow::Error::msg)?;
     let graphics: Vec<shaderpack::Graphics> = pack.graphics().collect();
@@ -251,6 +455,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     // with, which the pack's programs start with too. Each worker fills a
     // thread-local index with zero lock contention and merges once at exit.
     let programs = Mutex::new(ProgramIndex { prefer_engine, ..ProgramIndex::default() });
+    // Where the containers are that the used pipelines name by their full hash.
+    let recipes = if metal { pipeline::used_recipes() } else { Vec::new() };
+    let wanted: HashSet<[u8; 32]> = recipes.iter().flat_map(|r| r.programs.iter().map(|(_, hash)| *hash)).collect();
+    let by_hash: Mutex<HashMap<[u8; 32], (usize, usize)>> = Mutex::new(HashMap::new());
     for (f, list) in sources.iter().enumerate() {
         let next = AtomicUsize::new(0);
         let hashes = &engine_hashes[f];
@@ -268,6 +476,13 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
                             Source::Packed(record) => hashes.get(&record.offset).map_or(&[], Vec::as_slice),
                             Source::Raw { .. } => &[],
                         };
+                        if !wanted.is_empty()
+                            && let Some(own) = own_size(&bytes)
+                            && let hash = *blake3::hash(own).as_bytes()
+                            && wanted.contains(&hash)
+                        {
+                            lock(&by_hash).insert(hash, (f, i));
+                        }
                         for (id, stage) in program_ids(&bytes) {
                             local.insert(id, (f, i, stage), engine_hashes);
                         }
@@ -278,6 +493,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         });
     }
     let programs = programs.into_inner().unwrap_or_else(|e| e.into_inner());
+    let by_hash = by_hash.into_inner().unwrap_or_else(|e| e.into_inner());
     let named = Named::find(&pack, &databases);
     eprintln!(
         "{}: shader pack, {} graphics and {} compute pipelines; states named: {} depth-stencil, {} rasteriser, {} blend",
@@ -291,15 +507,20 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
 
     let container = |code: &[u8], hash, stages: &[HwStage]| -> Option<(Vec<u8>, HwStage)> {
         let (f, i, stage) = programs.get(shaderpack::program_id(code)?, hash, stages)?;
-        let bytes = sources[f][i].bytes()?;
-        // As the title passes it: the container's own size.
-        let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
-        Some((bytes.get(..size)?.to_vec(), stage))
+        Some((own_size(&sources[f][i].bytes()?)?.to_vec(), stage))
+    };
+    let container_of_hash = |hash: &[u8; 32]| {
+        let &(f, i) = by_hash.get(hash)?;
+        Some(own_size(&sources[f][i].bytes()?)?.to_vec())
     };
     // A job's pipeline, or why it has none.
     let prepare = |job: Job| -> Result<Prebuild, String> {
         let g = match job {
             Job::Graphics(i) | Job::FirstTarget(i) => &graphics[i],
+            Job::Used(i) => {
+                return Prebuild::from_recipe(&recipes[i], container_of_hash)
+                    .ok_or_else(|| "a used pipeline's shaders are gone".to_owned());
+            }
             Job::Compute(i) => {
                 let record = &compute[i];
                 if let Some((cs, _)) = container(record.stage.program, Some(record.shader_hash), &[HwStage::Cs]) {
@@ -353,6 +574,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             None => format!("{stage_name} ?"),
         };
         let names = match job {
+            Job::Used(i) => vec![recipes[i].key.clone()],
             Job::Compute(i) => vec![label("compute", compute[i].stage.program, Some(compute[i].shader_hash), &[HwStage::Cs])],
             Job::Graphics(i) | Job::FirstTarget(i) => {
                 let g = &graphics[i];
@@ -399,7 +621,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             println!("  {kind:<14} {source:<12} {n:>6} records");
         }
     }
-    let skipped: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+    let skipped = Skipped::default();
     let skip = |why: String| *lock(&skipped).entry(why).or_default() += 1;
     // First every record's key, which needs no translation: what a
     // pre-build put in the library is skipped, what an earlier run drew
@@ -408,6 +630,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         pipeline::prepare_metal_prebuild();
     }
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // The pack's keys among those of recipes, and its records earlier runs drew with.
+    let in_recipes: HashSet<&str> = recipes.iter().map(|r| r.key.as_str()).collect();
+    let in_pack = Mutex::new(HashSet::new());
+    let used = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     let selected = Mutex::new(HashSet::new());
     let listed = AtomicUsize::new(0);
@@ -415,7 +641,14 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     let first_targets = Mutex::new(HashSet::new());
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
-            lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
+            lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()));
+            if metal
+                && let Job::Graphics(i) = job
+                && let Some((p, keys)) = p.first_target_only()
+            {
+                let mut lines = lock(&lines);
+                lines.extend(keys.iter().map(|key| format!("{key}\t{:?}\t{}", Job::FirstTarget(i), p.describe())));
+            }
         }
         Ok(p) => {
             let key = p.key();
@@ -434,6 +667,12 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
                 }
             }
             let early = pipeline::wanted_early(&key);
+            if early {
+                lock(&used).push(job);
+            }
+            if in_recipes.contains(key.as_str()) {
+                lock(&in_pack).insert(key.clone());
+            }
             if recent && !early {
                 return;
             }
@@ -454,13 +693,26 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             skip(why);
         }
     });
-    let listed = listed.into_inner();
+    let mut listed = listed.into_inner();
+    let used = used.into_inner().unwrap_or_else(|e| e.into_inner());
+    // What the title drew with and the pack has no record of.
+    let in_pack = in_pack.into_inner().unwrap_or_else(|e| e.into_inner());
+    if keys_only.is_none() && !compute_only {
+        for (i, recipe) in recipes.iter().enumerate().filter(|(_, r)| !in_pack.contains(&r.key)) {
+            if pipeline::prebuilt_for_kind(&recipe.key, recipe.is_compute()) {
+                listed += 1;
+            } else {
+                lock(&todo).push((false, Job::Used(i)));
+            }
+        }
+    }
+    let unlisted = recipes.len() - in_pack.len();
     let first_targets = first_targets.into_inner().map_or(0, |keys| keys.len());
     if let Some(file) = keys_only {
         std::fs::write(file, lock(&lines).join("\n"))?;
-        return Ok(());
+        return Ok(true);
     }
-    let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
+    let todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
     if recent {
         let unmatched: usize = lock(&skipped).values().sum();
         println!(
@@ -476,17 +728,22 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             } else {
                 println!("No matching history. Play once with this cache before preparing recent pipelines.");
             }
-            return Ok(());
+            return Ok(true);
         }
     } else if metal && todo.is_empty() && listed > 0 {
         println!("Metal pipelines: all {listed} pipelines already cached");
-        return Ok(());
+        return Ok(true);
     }
+    let mut todo = buckets(todo, &used);
     sort_todo_lpt(&mut todo, |job| job_lpt_weight(job, &compute, &graphics));
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
+    if metal {
+        make_all(&todo, threads, pack_path, started, &skipped, &prepare);
+        let total = if recent { todo.len() + listed } else { jobs.len() + first_targets + unlisted };
+        return finish_metal(todo.len(), listed, total, &skipped).map(|()| true);
+    }
 
     let next = AtomicUsize::new(0);
-    let resolved = AtomicUsize::new(0);
     let (made0, loaded0) = pipeline::pipeline_counts();
     let counts = || {
         let (made, loaded) = pipeline::pipeline_counts();
@@ -499,8 +756,6 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
                     while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if let Err(why) = prepare(job).and_then(|p| p.make()) {
                             skip(why);
-                        } else if metal {
-                            resolved.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 })
@@ -508,44 +763,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             .collect();
         let (n, what) = (todo.len(), "pipelines to make");
         crate::translate::report(pack_path, n, what, &next, started, &workers, || {
-            if metal {
-                return format!("; {} Metal states resolved", resolved.load(Ordering::Relaxed));
-            }
             let (made, loaded) = counts();
             format!("; {made} made, {loaded} found in the library")
         });
     });
-    if metal {
-        let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
-            .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
-        let shards_loaded = pipeline::metal_archive_shards_loaded();
-        let done = resolved.into_inner() + listed;
-        let total = if recent { todo.len() + listed } else { jobs.len() + first_targets };
-        let skipped_n = total.saturating_sub(done);
-        if listed > 0 {
-            println!(
-                "Metal pipelines: {done} of {total} resolved ({listed} already cached), {skipped_n} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}"
-            );
-        } else {
-            println!(
-                "Metal pipelines: {done} of {total} resolved, {skipped_n} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}"
-            );
-        }
-        if let Some(summary) = pipeline::metal_archive_summary() {
-            println!("metal_archive    {summary}");
-        }
-        for (why, n) in lock(&skipped).iter() {
-            println!("  {n:>7}  skipped: {why}");
-        }
-        anyhow::ensure!(
-            metal_archive_usable(saved, hits, added, failed, listed, shards_loaded),
-            "no usable Metal archive persisted"
-        );
-        // Only persist prebuilt-metal-pipelines.txt after the Metal binary archive
-        // flush succeeded and passed usability checks.
-        pipeline::save_pipeline_cache();
-        return Ok(());
-    }
     pipeline::save_pipeline_cache();
     let (made, loaded) = counts();
     println!(
@@ -557,7 +778,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     for (why, n) in lock(&skipped).iter() {
         println!("  {n:>7}  skipped: {why}");
     }
-    Ok(())
+    Ok(true)
 }
 
 fn unnamed_state(error: Unnamed) -> String {
@@ -597,6 +818,12 @@ fn pack_compute(record: &shaderpack::Compute<'_>) -> Result<Prebuild, String> {
         return Err("pack compute program uses a wave halt".into());
     }
     Ok(Prebuild::compute(&cs))
+}
+
+/// A container's own bytes, as the title passes it, of a source that may run on after it.
+fn own_size(bytes: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
+    bytes.get(..size)
 }
 
 /// The hash instructions each native program of a container starts with.
@@ -726,6 +953,43 @@ mod tests {
         );
         let compute_only = select_jobs(2, 3, true);
         assert_eq!(compute_only, vec![Job::Compute(0), Job::Compute(1)]);
+    }
+
+    #[test]
+    fn the_shader_files_found_are_kept_for_the_same_files_and_settings() {
+        let dir = std::env::temp_dir().join(format!("hayt-shader-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pipelines")).expect("a folder");
+        let file = dir.join("archive");
+        std::fs::write(&file, b"x").expect("a file");
+        keep_shader_files(&dir, "stamp", std::slice::from_ref(&file));
+        assert_eq!(kept_shader_files(&dir, "stamp"), Some(vec![file.clone()]));
+        assert_eq!(kept_shader_files(&dir, "another"), None);
+        assert_eq!(kept_shader_files(&dir, ""), None);
+        std::fs::remove_file(&file).expect("removed");
+        assert_eq!(kept_shader_files(&dir, "stamp"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cut short, a pre-build has made what the title was seen to need, then what stands beside it in the pack.
+    #[test]
+    fn what_was_used_comes_first_then_its_neighbours_in_the_pack() {
+        let used = [Job::Graphics(5000), Job::Compute(10)];
+        let mut todo = vec![(false, Job::Used(0)), (false, Job::Graphics(5000)), (true, Job::FirstTarget(5001))];
+        todo.extend((0..8000).filter(|i| *i != 5000).map(|i| (true, Job::Graphics(i))));
+        let got = buckets(todo, &used);
+        assert_eq!(got.len(), 8002);
+        let bucket = |job| got.iter().find(|(_, j)| *j == job).map(|(b, _)| *b);
+        assert_eq!(bucket(Job::Used(0)), Some(0));
+        assert_eq!(bucket(Job::Graphics(5000)), Some(0));
+        for near in [4501, 4999, 5001, 5499] {
+            assert_eq!(bucket(Job::Graphics(near)), Some(1), "{near}");
+        }
+        assert!(bucket(Job::Graphics(0)) > bucket(Job::Graphics(7000)));
+        assert_eq!(bucket(Job::FirstTarget(5001)), got.iter().map(|(b, _)| *b).max());
+        // Nothing used yet: still every pipeline once.
+        let all = buckets((0..3000).map(|i| (true, Job::Compute(i))).collect(), &[]);
+        assert_eq!(all.len(), 3000);
+        assert!(all.iter().all(|(b, _)| (1..=3).contains(b)));
     }
 
     #[test]

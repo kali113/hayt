@@ -1560,9 +1560,41 @@ fn configure_mast_native_prewarm_cache(
             host_cache.display()
         );
     }
+    // Every build of Hayt has a container, and so a cache, of its own: what earlier builds' sessions drew with, and
+    // their translations, are in theirs, and in a folder all builds share.
+    if is_default && let Some(shared) = default_host_cache_dir().map(|d| d.join("used")) {
+        let others = container.parent().map(|root| earlier_mast_caches(root, &container)).unwrap_or_default();
+        let caches: Vec<String> = std::iter::once(&shared)
+            .chain(&others)
+            .filter_map(|p| p.to_str().filter(|p| !p.contains(':')).map(str::to_owned))
+            .collect();
+        cmd.env("HAYT_EARLIER_CACHES", caches.join(":"));
+        if !check {
+            cmd.env("HAYT_SHARED_CACHE", shared);
+        }
+    }
     // `translate --cache` checks the asset policy before creating cache directories.
     cmd.env("HAYT_CACHE_DIR", host_cache);
     Ok(None)
+}
+
+/// The caches other builds of Hayt have in Mast's containers beside `own`, most recently used first. Only read.
+fn earlier_mast_caches(containers_root: &Path, own: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(containers_root) else {
+        return Vec::new();
+    };
+    let mut caches: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|container| container != own)
+        .filter_map(|container| {
+            let cache = container.join("hayt/cache");
+            let used = cache.join("pipelines/early-pipelines.txt");
+            let changed = used.metadata().or_else(|_| cache.join("shaders").metadata()).ok()?.modified().ok()?;
+            Some((changed, cache))
+        })
+        .collect();
+    caches.sort_by(|a, b| b.cmp(a));
+    caches.into_iter().map(|(_, cache)| cache).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5635,6 +5667,25 @@ TeamIdentifier=ABCDE12345
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(root.join("bridge/metal/bridge-config.h"), "// abi\n").unwrap();
         assert!(runtime_needs_rebuild(root, &bin));
+    }
+
+    #[test]
+    fn earlier_builds_caches_are_found_newest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("own");
+        for (name, file, age) in [("own", "pipelines/early-pipelines.txt", 0), ("old", "pipelines/early-pipelines.txt", 90), ("new", "pipelines/early-pipelines.txt", 5), ("translated", "shaders/x", 30)] {
+            let path = tmp.path().join(name).join("hayt/cache").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"k").unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age * 60);
+            let dated = if name == "translated" { path.parent().unwrap() } else { &path };
+            std::fs::File::open(dated).unwrap().set_modified(at).unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join("another-program/files")).unwrap();
+        let found: Vec<_> = earlier_mast_caches(tmp.path(), &own);
+        let want: Vec<_> = ["new", "translated", "old"].iter().map(|n| tmp.path().join(n).join("hayt/cache")).collect();
+        assert_eq!(found, want);
+        assert!(earlier_mast_caches(&tmp.path().join("none"), &own).is_empty());
     }
 
     #[test]

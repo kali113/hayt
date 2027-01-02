@@ -329,6 +329,164 @@ impl GraphicsState {
         )
     }
 
+    /// Every number of the state in a fixed order, each as 32 bits: read from `self`, or put back into it by what
+    /// `f` leaves there. The input elements are not among them ([`GraphicsState::to_line`]).
+    fn numbers(&mut self, f: &mut dyn FnMut(&mut u32)) {
+        macro_rules! each {
+            ($($at:expr),* $(,)?) => {$({
+                let mut bits = $at as u32;
+                f(&mut bits);
+                $at = bits as _;
+            })*};
+        }
+        let float = |v: &mut f32, f: &mut dyn FnMut(&mut u32)| {
+            let mut bits = v.to_bits();
+            f(&mut bits);
+            *v = f32::from_bits(bits);
+        };
+        let flag = |v: &mut bool, f: &mut dyn FnMut(&mut u32)| {
+            let mut bits = u32::from(*v);
+            f(&mut bits);
+            *v = bits != 0;
+        };
+        let b = &mut self.blend;
+        each!(b.AlphaToCoverageEnable.0, b.IndependentBlendEnable.0);
+        for t in &mut b.RenderTarget {
+            each!(
+                t.BlendEnable.0, t.LogicOpEnable.0, t.SrcBlend.0, t.DestBlend.0, t.BlendOp.0, t.SrcBlendAlpha.0,
+                t.DestBlendAlpha.0, t.BlendOpAlpha.0, t.LogicOp.0, t.RenderTargetWriteMask,
+            );
+        }
+        each!(self.sample_mask);
+        let r = &mut self.rasterizer;
+        each!(r.FillMode.0, r.CullMode.0, r.FrontCounterClockwise.0, r.DepthBias);
+        float(&mut r.DepthBiasClamp, f);
+        float(&mut r.SlopeScaledDepthBias, f);
+        each!(
+            r.DepthClipEnable.0, r.MultisampleEnable.0, r.AntialiasedLineEnable.0, r.ForcedSampleCount,
+            r.ConservativeRaster.0,
+        );
+        let d = &mut self.depth;
+        each!(
+            d.DepthEnable.0, d.DepthWriteMask.0, d.DepthFunc.0, d.StencilEnable.0, d.StencilReadMask,
+            d.StencilWriteMask,
+        );
+        for s in [&mut d.FrontFace, &mut d.BackFace] {
+            each!(s.StencilFailOp.0, s.StencilDepthFailOp.0, s.StencilPassOp.0, s.StencilFunc.0);
+        }
+        flag(&mut self.depth_bounds, f);
+        flag(&mut self.d16_stencil, f);
+        each!(self.strip_cut.0, self.topology.0);
+        for t in &mut self.targets.RTFormats {
+            each!(t.0);
+        }
+        each!(self.targets.NumRenderTargets, self.depth_format.0, self.samples.Count, self.samples.Quality);
+    }
+
+    /// The state as one line of text without spaces ([`super::recipe`]): its numbers in hexadecimal, then each input
+    /// element's numbers and its name's bytes, then a sum over all of it. The sum covers what the key does not tell
+    /// apart.
+    pub(crate) fn to_line(&self) -> String {
+        use std::fmt::Write;
+        let mut copy = GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            d16_stencil: self.d16_stencil,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        };
+        let mut line = String::new();
+        copy.numbers(&mut |n| {
+            let _ = write!(line, "{n:x}.");
+        });
+        for (e, name) in self.inputs.iter().zip(&self.names) {
+            let _ = write!(
+                line,
+                ";{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.",
+                e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+            );
+            for byte in name.as_bytes() {
+                let _ = write!(line, "{byte:02x}");
+            }
+        }
+        let sum = &blake3::hash(line.as_bytes()).to_hex()[..8];
+        format!("{line}={sum}")
+    }
+
+    /// The state [`GraphicsState::to_line`] wrote; `None` for anything else.
+    pub(crate) fn from_line(line: &str) -> Option<GraphicsState> {
+        let (text, sum) = line.split_once('=')?;
+        if blake3::hash(text.as_bytes()).to_hex()[..8] != *sum {
+            return None;
+        }
+        let mut parts = text.split(';');
+        let number = |t: &str| u32::from_str_radix(t, 16).ok();
+        let mut numbers = parts.next()?.strip_suffix('.')?.split('.').map(number).collect::<Option<Vec<_>>>()?.into_iter();
+        let mut state = GraphicsState::default();
+        let mut whole = true;
+        state.numbers(&mut |n| match numbers.next() {
+            Some(read) => *n = read,
+            None => whole = false,
+        });
+        if !whole || numbers.next().is_some() {
+            return None;
+        }
+        for element in parts {
+            let fields: Vec<&str> = element.split('.').collect();
+            let [index, format, slot, offset, class, rate, name] = fields[..] else { return None };
+            let name = (0..name.len() / 2)
+                .map(|i| u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()?;
+            let name = CString::new(name).ok()?;
+            state.inputs.push(D3D12_INPUT_ELEMENT_DESC {
+                // The name's bytes stay where they are when the string moves.
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: number(index)?,
+                Format: DXGI_FORMAT(number(format)? as i32),
+                InputSlot: number(slot)?,
+                AlignedByteOffset: number(offset)?,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(number(class)? as i32),
+                InstanceDataStepRate: number(rate)?,
+            });
+            state.names.push(name);
+        }
+        Some(state)
+    }
+
+    /// A state whose numbers all differ from each other and from the defaults, with two input elements.
+    #[cfg(test)]
+    pub(crate) fn for_test_all_different() -> GraphicsState {
+        let mut state = GraphicsState::default();
+        let mut next = 2;
+        // Bytes stay bytes: the numbers stay below 256.
+        state.numbers(&mut |n| {
+            next += 1;
+            *n = next;
+        });
+        for (i, name) in [c"POSITION", c"TEXCOORD"].into_iter().enumerate() {
+            let name = name.to_owned();
+            state.inputs.push(D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: 200 + i as u32,
+                Format: DXGI_FORMAT(210 + i as i32),
+                InputSlot: 220 + i as u32,
+                AlignedByteOffset: u32::MAX - i as u32,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(1),
+                InstanceDataStepRate: 230 + i as u32,
+            });
+            state.names.push(name);
+        }
+        state
+    }
+
     #[cfg(windows)]
     fn depth_with_bounds(&self, host: &crate::host::Host) -> Option<D3D12_DEPTH_STENCIL_DESC1> {
         if !self.depth_bounds {

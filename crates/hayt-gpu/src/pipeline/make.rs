@@ -385,6 +385,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        super::library::note_recipe(&p.key, || super::recipe::write(&p.key, &p.shaders, p.graphics.as_deref()));
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
     }

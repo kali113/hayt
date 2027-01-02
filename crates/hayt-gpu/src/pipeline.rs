@@ -148,6 +148,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader
 }
 
+/// [`SPILL_DIR`]'s name in a cache folder.
+#[cfg(any(windows, target_os = "macos"))]
+const SPILL_FOLDER: &str = "shader-containers";
+
 /// Folder for shader containers kept on disk until translated
 /// (`HAYT_SPILL_SHADERS=1`): the title passes tens of thousands of
 /// distinct containers and draws with a few hundred, and holding them all
@@ -1977,6 +1981,8 @@ pub(crate) mod layout;
 pub(crate) mod metal;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod library;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod recipe;
 #[cfg(any(windows, target_os = "macos", test))]
 mod mesh_limit;
 #[cfg(any(windows, test))]
@@ -2038,7 +2044,7 @@ pub(crate) fn prebuild_mode() -> bool {
 #[cfg(any(windows, target_os = "macos"))]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     if std::env::var_os("HAYT_SPILL_SHADERS").is_some_and(|v| v != "0") {
-        let spill = dir.with_file_name("shader-containers");
+        let spill = dir.with_file_name(SPILL_FOLDER);
         if crate::make_dir(&spill).is_ok() {
             tracing::info!(dir = %spill.display(), "shader containers kept on disk until translated");
             if SPILL_DIR.set(spill).is_ok() {
@@ -2105,6 +2111,18 @@ impl Prebuild {
             shaders,
             graphics: Some(Box::new(graphics)),
         }
+    }
+
+    /// The pipeline a run wrote down when it used it, its containers from `container` (by full BLAKE3) or from those
+    /// runs kept on disk; `None` if one is gone.
+    pub fn from_recipe(recipe: &recipe::Recipe, container: impl Fn(&[u8; 32]) -> Option<Vec<u8>>) -> Option<Prebuild> {
+        let kept = |hash: &[u8; 32]| {
+            let earlier = library::earlier_caches().iter().map(|c| c.join(SPILL_FOLDER));
+            let mut dirs = SPILL_DIR.get().cloned().into_iter().chain(earlier);
+            dirs.find_map(|dir| crate::read_file(&spill_path(&dir, hash)).ok())
+        };
+        let (shaders, graphics) = recipe.parts(|hash| container(hash).or_else(|| kept(hash)))?;
+        Some(Prebuild { shaders, graphics })
     }
 
     /// The compute pipeline of a container.
@@ -2666,6 +2684,39 @@ mod format_tests {
         assert!(!super::reads_formats(&code(&[0xE030_2000, 0x8002_0400, end])));
         assert!(!super::reads_formats(&code(&[end])));
     }
+}
+
+/// Puts what a native offline pass has made so far on disk while it goes on.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn checkpoint_metal_prebuild() {
+    library::checkpoint_metal_prebuild(|| {
+        // `saved` and the write failures of [`finish_metal_prebuild`].
+        crate::metal::made().is_some_and(|device| matches!(device.flush_archive(), [_, _, 0, 1]))
+    });
+}
+
+/// The pipelines earlier runs drew with, as they wrote them down ([`Prebuild::from_recipe`]).
+#[cfg(any(windows, target_os = "macos"))]
+pub fn used_recipes() -> Vec<recipe::Recipe> {
+    library::used_recipes()
+}
+
+/// The keys of the pipelines earlier runs drew with.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn used_keys() -> Vec<String> {
+    library::used_keys()
+}
+
+/// Keeps the pipelines earlier runs drew with in `cache` too, which every build of Hayt reads.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn share_used(cache: &std::path::Path) {
+    library::share_used(cache);
+}
+
+/// Caches other builds of Hayt left on this Mac, most recently used first.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn earlier_caches() -> &'static [std::path::PathBuf] {
+    library::earlier_caches()
 }
 
 /// Finish a native offline pass without creating a device on other backends.
