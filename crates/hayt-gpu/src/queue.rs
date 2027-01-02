@@ -208,11 +208,9 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         crate::metal::queue::signal(this, fence, value);
         return S_OK;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = this;
-        crate::fence::set(fence, value);
-    }
+    // No Metal backend asked for (tests): nothing runs, so the fence moves at once.
+    let _ = this;
+    crate::fence::set(fence, value);
     S_OK
 }
 /// The queue's later work waits until the fence reaches `value`.
