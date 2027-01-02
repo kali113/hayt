@@ -305,7 +305,6 @@ pub unsafe fn install(base: usize, size: usize) {
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
     let guards: [(&str, Place); 40] = [
-    let guards: [(&str, Place); 38] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
