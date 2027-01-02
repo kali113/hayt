@@ -19,10 +19,20 @@ impl Part {
     }
 }
 
+/// From word `word` of a submission on, its commands belong to piece `node` (0: Hayt's own).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) word: u32,
+    pub(crate) node: u32,
+}
+
 pub(super) struct Packet {
     flat: Vec<u64>,
     parts: Option<Vec<Part>>,
     size: usize,
+    /// Whose work the words are (`crate::queue_overlap`), beside them: from which word on, which piece.
+    marks: Vec<Mark>,
 }
 
 impl Packet {
@@ -35,7 +45,17 @@ impl Packet {
             flat: Vec::new(),
             parts: deferred.then(Vec::new),
             size: 0,
+            marks: Vec::new(),
         }
+    }
+
+    /// What is added next belongs to piece `node`.
+    pub(super) fn belongs_to(&mut self, node: u32) {
+        self.marks.push(Mark { word: self.size as u32, node });
+    }
+
+    pub(super) fn marks(&self) -> &[Mark] {
+        &self.marks
     }
 
     pub(super) fn len(&self) -> usize {
@@ -83,7 +103,10 @@ impl Packet {
     }
 
     pub(super) fn prepend(mut self, mut upload: Stream) -> Self {
-        self.size += upload.sealed().len();
+        let ahead = upload.sealed().len();
+        self.size += ahead;
+        self.marks.iter_mut().for_each(|m| m.word += ahead as u32);
+        self.marks.insert(0, Mark { word: 0, node: 0 });
         if let Some(parts) = &mut self.parts {
             parts.insert(0, Part::Sealed(Box::new(upload)));
         } else {
@@ -97,6 +120,8 @@ impl Packet {
 
     pub(super) fn join(&mut self, next: Self) {
         self.barrier();
+        let ahead = self.size as u32;
+        self.marks.extend(next.marks.iter().map(|m| Mark { word: m.word + ahead, ..*m }));
         self.size += next.size;
         match (&mut self.parts, next.parts) {
             (Some(parts), Some(more)) => {
@@ -182,6 +207,46 @@ mod tests {
                 packet.join(next);
                 assert_eq!(packet.len(), expected.len());
                 assert_eq!(packet.payload(&mut scratch), expected);
+            }
+        }
+    }
+
+    /// The marks say whose words are whose through every way a packet grows, and the words are those without marks.
+    #[test]
+    fn marks_follow_their_words_and_leave_them_alone() {
+        let mut scratch = Vec::new();
+        for first in [false, true] {
+            for second in [false, true] {
+                let build = |marked: bool| {
+                    let mark = |p: &mut Packet, node| {
+                        if marked {
+                            p.belongs_to(node);
+                        }
+                    };
+                    let mut packet = Packet::new(first);
+                    mark(&mut packet, 5);
+                    packet.resolved(vec![31, 32]);
+                    mark(&mut packet, 6);
+                    packet.barrier();
+                    packet.resolved(vec![33]);
+                    let mut upload = Stream::default();
+                    upload.fill(9, 0, 8, 2);
+                    let mut packet = packet.prepend(upload);
+                    let mut next = Packet::new(second);
+                    mark(&mut next, 7);
+                    next.resolved(vec![34]);
+                    packet.join(next);
+                    packet
+                };
+                let words = build(false).payload(&mut scratch).to_vec();
+                let marked = build(true);
+                assert_eq!(marked.payload(&mut scratch), words);
+                let whose = |word: u64| {
+                    let at = words.iter().position(|&w| w == word).unwrap() as u32;
+                    marked.marks().iter().rev().find(|m| m.word <= at).unwrap().node
+                };
+                assert_eq!([31, 32, 33, 34].map(whose), [5, 5, 6, 7]);
+                assert_eq!(marked.marks()[0], Mark { word: 0, node: 0 }, "the upload is Hayt's own");
             }
         }
     }

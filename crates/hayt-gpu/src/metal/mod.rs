@@ -1070,6 +1070,15 @@ impl Metal {
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
+    /// Entry 38, for [`crate::queue_overlap::live`] (measuring only).
+    ///
+    /// # Safety
+    /// The addresses in `a` are valid for what its `op` does with them.
+    pub(crate) unsafe fn queue_overlap(&self, a: &mut bridge::QueueOverlapArgs) {
+        // SAFETY: the entry's struct, and the caller's word for the rest.
+        unsafe { self.bridge.call(Call::QueueOverlap, a) };
+    }
+
     /// The last serial the GPU finished (monotonic across `COMPLETED` and `wait`).
     pub(crate) fn completed(&self) -> u64 {
         COMPLETED.load(Ordering::Acquire).max(DONE_HIGH_WATER.load(Ordering::Acquire))

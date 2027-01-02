@@ -34,10 +34,12 @@ then means:
                    run beside
   real       compute-queue and graphics-queue work that did run at the same time
   mixed      encoders with work of both kinds of queue; split by the number of commands, so less exact
-  own        Hayt's own work between the title's, in none of the numbers above
+  own rest   Hayt's own work between the title's, and time of its submissions with no encoder running (pauses, another
+             program's turn on the GPU); in no number above
   pieces     pieces of lists in a frame
 then counts for the ten seconds: encoders with no time, pieces with no time, waits met by something other than the
-title's GPU work (its CPU, or a write from long ago), times lost on the way.
+title's GPU work (its CPU, or a write from long ago), times lost on the way, frames left out of the line as a piece of
+them has no time.
 F lines: single frames. Second, run gfx cmp two beside atonce chain render cing up gwait cwait none.
 ";
 
@@ -47,7 +49,7 @@ fn spread(f: &Frame) -> [u64; 7] {
     [run, f.queue[0], f.queue[1], run - f.timed.beside.min(run), f.timed.beside, f.at_once.beside, f.chain]
 }
 
-fn means(f: &Frame) -> [u64; 9] {
+fn means(f: &Frame) -> [u64; 10] {
     [
         f.graphics_kind[RENDER],
         f.graphics_kind[COMPUTE],
@@ -58,6 +60,7 @@ fn means(f: &Frame) -> [u64; 9] {
         f.really_beside,
         f.shared,
         f.own,
+        f.rest,
     ]
 }
 
@@ -102,12 +105,15 @@ impl Report {
         self.window = now;
         let frames = std::mem::take(&mut self.frames);
         let lost = std::mem::take(&mut self.lost);
-        // A menu or a loading screen that gave the GPU nothing says nothing.
-        let frames: Vec<Frame> = frames.into_iter().filter(|f| f.serial() > 0 || f.missing > 0).collect();
-        if frames.is_empty() {
-            return None;
-        }
+        let count = |of: fn(&Frame) -> u32| frames.iter().map(|f| u64::from(of(f))).sum::<u64>();
+        let counts = [count(|f| f.untimed), count(|f| f.missing), count(|f| f.outside)];
+        // A menu or a loading screen that gave the GPU nothing says nothing; a frame with a piece that has no time
+        // would only look short.
+        let (frames, out): (Vec<Frame>, Vec<Frame>) = frames.into_iter().filter(|f| f.serial() > 0 || f.missing > 0).partition(|f| f.missing == 0);
         let second = (now - self.started) as f64 / 1e9;
+        if frames.is_empty() {
+            return (!out.is_empty()).then(|| self.room(format!("W {second:.0} 0 leftout {}\n", out.len())));
+        }
         let mut text = format!("W {second:.0} {}", frames.len());
         let n = frames.len();
         let names = ["run", "gfx", "cmp", "two", "beside", "atonce", "chain"];
@@ -117,18 +123,12 @@ impl Report {
             let mean = ms(all.iter().sum::<u64>()) / n as f64;
             let _ = write!(text, " {name} {mean:.2}/{:.2}/{:.2}", ms(all[n / 2]), ms(all[(n * 95).div_ceil(100) - 1]));
         }
-        for (i, name) in ["render", "cing", "up", "gwait", "cwait", "none", "real", "mixed", "own"].iter().enumerate() {
+        for (i, name) in ["render", "cing", "up", "gwait", "cwait", "none", "real", "mixed", "own", "rest"].iter().enumerate() {
             let _ = write!(text, " {name} {:.2}", ms(frames.iter().map(|f| means(f)[i]).sum()) / n as f64);
         }
-        let count = |of: fn(&Frame) -> u32| frames.iter().map(|f| u64::from(of(f))).sum::<u64>();
-        let _ = writeln!(
-            text,
-            " pieces {:.0} notime {}/{} outside {} lost {lost}",
-            count(|f| f.pieces) as f64 / n as f64,
-            count(|f| f.untimed),
-            count(|f| f.missing),
-            count(|f| f.outside),
-        );
+        let pieces = frames.iter().map(|f| f64::from(f.pieces)).sum::<f64>() / n as f64;
+        let [untimed, missing, outside] = counts;
+        let _ = writeln!(text, " pieces {pieces:.0} notime {untimed}/{missing} outside {outside} lost {lost} leftout {}", out.len());
         for f in frames.iter().step_by(n.div_ceil(SHOWN)) {
             if self.shown >= SHOWN_IN_ALL {
                 break;
@@ -140,12 +140,17 @@ impl Report {
             }
             text.push('\n');
         }
+        Some(self.room(text))
+    }
+
+    /// `text`, or that the file is full.
+    fn room(&mut self, mut text: String) -> String {
         if self.bytes + text.len() > MOST {
             self.full = true;
             text = "The file is full: nothing more is written in this run.\n".into();
         }
         self.bytes += text.len();
-        Some(text)
+        text
     }
 }
 
@@ -178,9 +183,22 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("W 10 100 run 18.95/19.00/23.40 gfx 14.95/15.00/19.40 cmp 4.00/4.00/4.00 two 15.95/"), "{}", lines[0]);
         assert!(lines[0].contains(" beside 3.00/3.00/3.00 atonce 3.50/3.50/3.50 chain 11.00/"), "{}", lines[0]);
-        assert!(lines[0].ends_with(" cwait 1.00 none 0.00 real 0.00 mixed 0.00 own 0.00 pieces 40 notime 0/0 outside 0 lost 0"), "{}", lines[0]);
+        assert!(lines[0].ends_with(" cwait 1.00 none 0.00 real 0.00 mixed 0.00 own 0.00 rest 0.00 pieces 40 notime 0/0 outside 0 lost 0 leftout 0"), "{}", lines[0]);
         assert_eq!(lines[1], "F 10 14.00 10.00 4.00 11.00 3.00 3.50 11.00 6.50 3.00 0.50 0.00 1.00 0.00");
         assert_eq!(r.lines(2 * WINDOW_NS + 5), None, "no frame, no line");
+    }
+
+    /// A frame with a piece that has no time would only look short.
+    #[test]
+    fn frames_without_all_their_times_are_counted_apart() {
+        let (mut r, _) = Report::new("x", 0, 0);
+        (0..8).for_each(|n| r.add(frame(n)));
+        (0..3).for_each(|_| r.add(Frame { missing: 2, ..Frame::default() }));
+        let text = r.lines(WINDOW_NS).unwrap();
+        assert!(text.starts_with("W 10 8 run 14.35/"), "{text}");
+        assert!(text.contains(" notime 0/6 ") && text.contains(" leftout 3\n"), "{text}");
+        r.add(Frame { missing: 1, ..Frame::default() });
+        assert_eq!(r.lines(2 * WINDOW_NS).unwrap(), "W 20 0 leftout 1\n");
     }
 
     #[test]

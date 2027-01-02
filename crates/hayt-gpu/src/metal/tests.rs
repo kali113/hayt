@@ -1523,6 +1523,179 @@ fn work_held_behind_a_title_store_runs_soon_with_no_call() {
     }
 }
 
+/// A frame's work on a graphics queue and two compute queues, as a title submits it.
+struct ThreeQueues {
+    m: &'static Metal,
+    targets: [Handle; 3],
+    buffer: Handle,
+    words: Memory,
+}
+
+impl ThreeQueues {
+    const SIDE: u32 = 4096;
+
+    fn new(m: &'static Metal) -> Self {
+        let target = |_| {
+            let side = u64::from(Self::SIDE);
+            let args = TextureArgs { kind: texture::kind::TWO, format: 70, width: side, height: side, usage: 7, storage: 2, ..Default::default() };
+            m.texture(args).expect("target").handle
+        };
+        let buffer = m.new_buffer(64 << 20).expect("buffer").handle;
+        ThreeQueues { m, targets: std::array::from_fn(target), buffer, words: Memory::new(1 << 16) }
+    }
+
+    fn draw(&self, s: &mut Stream, n: usize) {
+        for i in 0..n {
+            s.barrier();
+            s.clear_rect(self.targets[i % 3], (0, 0, 1), 0, [0, 0, Self::SIDE, Self::SIDE], [0; 4]);
+        }
+        s.barrier();
+    }
+
+    fn compute(&self, s: &mut Stream, n: usize) {
+        for i in 0..n {
+            s.clear_uav(0, self.buffer, 0, (64 << 20) / 4, 0, [i as u32; 4]);
+            s.barrier();
+        }
+    }
+
+    /// Drawing, then a compute list that waits for it, more drawing beside it, a list that waits for nothing, and
+    /// drawing that waits for the first compute list. Returns once that one is through.
+    fn frame(&self, f: u64) {
+        use crate::queue_overlap::Lane;
+        let (graphics, first, second) = (0x1000, 0x2000, 0x3000);
+        let (drawn, computed) = (self.words.at as u64, self.words.at as u64 + 64);
+        let hold = |lane, queue, waits: &[u64], write: Option<u64>, record: &dyn Fn(&mut Stream)| {
+            let mut s = crate::list::metal::Segment::default();
+            s.waits = waits
+                .iter()
+                .map(|&address| crate::hold::ValueWait { address, bytes: 8, comparison: 7, reference: f, mask: u64::MAX })
+                .collect();
+            s.after = write.iter().map(|&at| (at, crate::queue::Written::Value(f), 8)).collect();
+            record(&mut s.stream);
+            s.stream.sealed();
+            queue::hold_on(lane, queue, std::sync::Arc::new(s));
+        };
+        hold(Lane::Compute, first, &[drawn], Some(computed), &|s| self.compute(s, 2));
+        hold(Lane::Graphics, graphics, &[], Some(drawn), &|s| self.draw(s, 4));
+        hold(Lane::Graphics, graphics, &[], None, &|s| self.draw(s, 6));
+        hold(Lane::Compute, second, &[], None, &|s| self.compute(s, 1));
+        hold(Lane::Graphics, graphics, &[computed], None, &|s| {
+            self.compute(s, 1);
+            self.draw(s, 2);
+        });
+        wait_for_word(computed, f);
+    }
+}
+
+impl Drop for ThreeQueues {
+    fn drop(&mut self) {
+        self.targets.into_iter().chain([self.buffer]).for_each(|h| self.m.release(h));
+    }
+}
+
+/// The thread of `crate::queue_overlap::live` over 21 seconds. By hand, under Wine and under Mast, each with
+/// CFFIXED_USER_HOME naming a folder of its own: the file is then under it, in Library/Logs/Hayt.
+/// HAYT_MTL4_QUEUE_RECOVERY=0: with it on, this loop without a present has its queue replaced after about 480
+/// submissions, with or without the counter, and the GPU then does nothing more.
+#[test]
+#[ignore = "21 s, and writes the file to its fixed place"]
+fn the_queue_overlap_file_grows_every_ten_seconds() {
+    use crate::queue_overlap::live;
+    let Some(m) = bridge("the_queue_overlap_file_grows_every_ten_seconds") else { return };
+    let work = ThreeQueues::new(m);
+    live::start();
+    let begun = Instant::now();
+    let mut f = 0;
+    while begun.elapsed() < Duration::from_secs(21) {
+        f += 1;
+        work.frame(f);
+        live::FRAMES.store(f, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("{f} frames");
+}
+
+/// Work of a graphics queue and of two compute queues, through the way a title's takes: the GPU runs it one piece
+/// behind the other, and `crate::queue_overlap` says how long each took and what could have run side by side. In a
+/// process of its own, as other tests submit work too.
+#[test]
+fn work_of_three_queues_runs_one_behind_the_other_and_is_timed() {
+    use crate::queue_overlap::{live, report::Report};
+    const NAME: &str = "work_of_three_queues_runs_one_behind_the_other_and_is_timed";
+    const CHILD: &str = "HAYT_TEST_QUEUE_OVERLAP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test = format!("metal::tests::{NAME}");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", &test, "--nocapture"])
+            .output()
+            .unwrap();
+        println!("{}", String::from_utf8_lossy(&child.stdout));
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    let about = match live::about(m) {
+        Ok(about) => about,
+        Err(about) => {
+            println!("SKIPPED {NAME}: no Metal 4 command path ({about})");
+            return;
+        }
+    };
+    let work = ThreeQueues::new(m);
+    let errors = m.errors();
+    let mut collector = live::Collector::new();
+    let (mut report, top) = Report::new(&about, 0, 0);
+    let mut frames = Vec::new();
+    const FRAMES: u64 = 40;
+    for f in 1..=FRAMES {
+        work.frame(f);
+        live::FRAMES.store(f, Ordering::Relaxed);
+        let (done, lost) = collector.take(m);
+        assert_eq!(lost, 0);
+        frames.extend(done);
+    }
+    let begun = Instant::now();
+    while frames.len() < FRAMES as usize - 1 {
+        assert!(begun.elapsed() < Duration::from_secs(10), "{} frames came out", frames.len());
+        std::thread::sleep(Duration::from_millis(5));
+        frames.extend(collector.take(m).0);
+    }
+    assert_eq!(m.errors(), errors);
+    let ms = |ns: u64| ns as f64 / 1e6;
+    for f in &frames {
+        let all = (f.queue, f.timed, f.at_once);
+        assert_eq!((f.pieces, f.untimed, f.missing, f.outside), (5, 0, 0, 0), "{f:?}");
+        assert!(f.queue.iter().all(|&t| t > 10_000) && f.graphics_kind[1] > 0 && f.graphics_kind[0] > 0, "{all:?}");
+        assert_eq!(f.graphics_kind.iter().sum::<u64>(), f.queue[0]);
+        // What the title's queues would allow, and what happens: nothing at the same time.
+        assert!(f.at_once.beside > 0 && f.chain < f.serial(), "{all:?}");
+        for s in [f.timed, f.at_once] {
+            let sum = s.beside + s.graphics_waited + s.compute_waited + s.nothing;
+            assert!(sum.abs_diff(f.queue[1]) < 1000, "{all:?}");
+        }
+        assert_eq!(f.really_beside, 0, "work of two queues ran at the same time: {f:?}");
+        report.add(*f);
+    }
+    let middle = frames[frames.len() / 2];
+    // The encoders make up the submissions, but for a pause now and then (another program's turn on the GPU).
+    let mut rest: Vec<u64> = frames.iter().map(|f| f.rest).collect();
+    rest.sort_unstable();
+    assert!(rest[rest.len() / 2] < 100_000, "{rest:?}");
+    println!("one frame: graphics {:.3} ms, compute {:.3} ms, beside {:.3} ms, {middle:?}", ms(middle.queue[0]), ms(middle.queue[1]), ms(middle.timed.beside));
+    // The file, in a folder of this test.
+    let lines = report.lines(10_000_000_000).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    // (Under Mast a folder of the test has no name for the library.)
+    let Some(path) = super::unix_path(folder.path()).filter(|p| p.starts_with('/')) else { return };
+    assert_eq!(live::open(m, Some(&std::ffi::CString::new(path).unwrap())), Some(0));
+    assert!(live::write(m, &top) && live::write(m, &lines));
+    let text = std::fs::read_to_string(folder.path().join("queue-overlap.txt")).unwrap();
+    assert_eq!(text, format!("{top}{lines}"));
+    println!("{text}");
+}
+
 // The upscales of the FidelityFX stand-in (`HAYT_FIDELITYFX_METALFX`).
 #[cfg(hayt_dxc_metal)]
 #[test]

@@ -22,8 +22,9 @@ use crate::list::metal::Segment;
 use crate::metal_completion::{CompletionState, publish_or_abort};
 use crate::object::This;
 use crate::queue::Written;
+use crate::queue_overlap::{Lane, live};
 
-mod packets;
+pub(crate) mod packets;
 use packets::Packet;
 
 /// Opt-in `HAYT_CPU_WRITE_DRAIN=1` (off by default): track and drain/cancel
@@ -162,23 +163,26 @@ impl OwedWrite {
 /// [`PENDING`] (or dropped).
 struct HeldSegment {
     segment: Arc<Segment>,
+    /// Its number for `crate::queue_overlap` (measuring only).
+    node: u32,
     held_cpu_id: u64,
     cpu_cancel: Option<Arc<CpuWriteCancel>>,
 }
 
 impl HeldSegment {
-    fn new(segment: Arc<Segment>) -> Self {
+    fn new(queue: usize, lane: Lane, segment: Arc<Segment>) -> Self {
+        let node = live::submitted(queue, lane, &segment);
         if !cpu_write_drain_on() {
-            return Self { segment, held_cpu_id: 0, cpu_cancel: None };
+            return Self { segment, node, held_cpu_id: 0, cpu_cancel: None };
         }
         let mut ranges = Vec::new();
         segment.cpu_write_ranges(&mut ranges);
         if ranges.is_empty() {
-            Self { segment, held_cpu_id: 0, cpu_cancel: None }
+            Self { segment, node, held_cpu_id: 0, cpu_cancel: None }
         } else {
             let cancel = Arc::new(CpuWriteCancel::new());
             let held_cpu_id = record_held_cpu_writes(ranges, Arc::clone(&cancel));
-            Self { segment, held_cpu_id, cpu_cancel: Some(cancel) }
+            Self { segment, node, held_cpu_id, cpu_cancel: Some(cancel) }
         }
     }
 
@@ -1184,6 +1188,8 @@ fn pump(s: &mut State) -> u32 {
         // `HAYT_METAL_PUMP_WRAP_CACHE`; dropped before `_building`.
         let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (mut hs, need_barrier) in items {
+            live::ran(hs.node);
+            batch_words.belongs_to(hs.node);
             let held_id = hs.take_held_cpu_id();
             if held_id != 0 {
                 held_ids.push(held_id);
@@ -1552,11 +1558,12 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     upload_viewed();
     complete();
+    let lane = live::lane(crate::queue::kind(queue as usize));
     let mut s = state();
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
             let waits = segment.waits.clone();
-            s.held.push(queue as usize, Item::Segment(HeldSegment::new(segment), waits));
+            s.held.push(queue as usize, Item::Segment(HeldSegment::new(queue as usize, lane, segment), waits));
         }
     }
     pump(&mut s);
@@ -1744,6 +1751,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     workers();
     complete();
     let mut s = state();
+    live::signal(queue as usize, fence as usize, value);
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
@@ -1756,6 +1764,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
 
 /// A queue's fence `Wait`: the queue's later work waits for the value.
 pub(crate) fn wait(queue: This, fence: This, value: u64) {
+    live::fence_wait(queue as usize, fence as usize, value);
     if crate::fence::value(fence) >= value {
         return;
     }
@@ -1782,10 +1791,16 @@ pub(crate) fn run_ready_if_free() {
 /// Tests: `segment` held on `queue` behind its waits, then a pump.
 #[cfg(test)]
 pub(crate) fn hold(queue: usize, segment: Arc<Segment>) {
+    hold_on(Lane::Graphics, queue, segment);
+}
+
+/// Tests: [`hold`] on a queue of `lane`.
+#[cfg(test)]
+pub(crate) fn hold_on(lane: Lane, queue: usize, segment: Arc<Segment>) {
     workers();
     let mut s = state();
     let waits = segment.waits.clone();
-    s.held.push(queue, Item::Segment(HeldSegment::new(segment), waits));
+    s.held.push(queue, Item::Segment(HeldSegment::new(queue, lane, segment), waits));
     pump(&mut s);
 }
 
@@ -1946,7 +1961,11 @@ fn workers() {
                             continue;
                         }
                         bring_again(m);
+                        let numbered = live::sending(m, words.marks());
                         let res = m.submit_words(words.payload(&mut scratch), stood(joined));
+                        if res.is_err() {
+                            live::failed(numbered);
+                        }
                         if scratch.capacity() > 128 * 1024 {
                             scratch = Vec::new();
                         }
@@ -1984,7 +2003,11 @@ fn workers() {
                     }
                     SubmitJob::Uploads { seq, mut stream, staging, .. } => {
                         bring_again(m);
+                        let numbered = live::sending(m, &[]);
                         let res = m.submit_words(stream.sealed(), stood(joined));
+                        if res.is_err() {
+                            live::failed(numbered);
+                        }
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -2266,7 +2289,7 @@ mod tests {
         if std::env::var_os("HAYT_CPU_WRITE_DRAIN").is_none() {
             assert!(!cpu_write_drain_on());
             let seg = Arc::new(Segment::default());
-            let hs = HeldSegment::new(seg);
+            let hs = HeldSegment::new(1, Lane::Graphics, seg);
             assert_eq!(hs.held_cpu_id, 0);
             assert!(hs.cpu_cancel.is_none());
         }

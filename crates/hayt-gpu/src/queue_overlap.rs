@@ -53,6 +53,8 @@ pub(crate) enum Event {
     Ran(Node),
     /// Host submission `id` was encoded with these pieces in it.
     Sent { id: u32, nodes: Vec<Node> },
+    /// It did not reach the GPU.
+    Failed(u32),
     Signal { queue: usize, fence: usize, value: u64 },
     FenceWait { queue: usize, fence: usize, value: u64 },
 }
@@ -266,6 +268,8 @@ pub(crate) struct Frame {
     pub(crate) shared: u64,
     /// Hayt's own work in the same submissions, in none of the above.
     pub(crate) own: u64,
+    /// What Metal says the submissions took, less all encoders' times: nothing known about it.
+    pub(crate) rest: u64,
     pub(crate) pieces: u32,
     /// Encoders without a time, pieces that never got a time, waits whose writer is not the title's GPU work.
     pub(crate) untimed: u32,
@@ -305,15 +309,18 @@ struct Piece {
 struct Submission {
     nodes: Vec<Node>,
     rows: Vec<Row>,
+    /// When its command buffers ended and began.
+    whole: Vec<(u64, u64)>,
     /// Command buffers that came back, and how many there are (known with the last).
     back: u32,
     of: u32,
+    failed: bool,
     /// Since when it is missed.
     since: Option<u64>,
 }
 
 impl Submission {
-    fn whole(&self) -> bool {
+    fn complete(&self) -> bool {
         self.of > 0 && self.back >= self.of
     }
 }
@@ -340,6 +347,8 @@ pub(crate) struct Book {
     fences: HashMap<usize, Vec<(usize, u64)>>,
     /// Every moment before this is counted: of encoders that overlap, the one that ends first has it.
     counted: u64,
+    /// The same for the command buffers as a whole.
+    buffers: u64,
     lanes: Lanes,
     /// Placed frames, the first still without the one behind it.
     placed: VecDeque<(Frame, Vec<Placed>)>,
@@ -374,6 +383,7 @@ impl Book {
             }
             Event::Ran(node) => self.ran(node),
             Event::Sent { id, nodes } => self.submissions.entry(id).or_default().nodes = nodes,
+            Event::Failed(id) => self.submissions.entry(id).or_default().failed = true,
             Event::Signal { queue, fence, value } => {
                 self.signals.push_back((fence, value, self.last.get(&queue).copied()));
                 if self.signals.len() > KEPT {
@@ -415,6 +425,7 @@ impl Book {
             if row.kind == BUFFER {
                 s.back += 1;
                 s.of = s.of.max(row.ops);
+                s.whole.push((row.end, row.start));
             } else {
                 s.rows.push(*row);
             }
@@ -424,11 +435,14 @@ impl Book {
     /// Counts the times of the submissions that are back, in their order; one that does not come back in time is given up.
     fn settle(&mut self, now: u64) {
         // Hayt's own submissions (0) come without an order of their own.
-        let mut rows = self.submissions.remove(&0).map(|s| s.rows).unwrap_or_default();
-        while let Some(mut first) = self.submissions.first_entry() {
-            let s = first.get_mut();
-            let whole = s.whole();
-            if !whole && now.saturating_sub(*s.since.get_or_insert(now)) < PATIENCE {
+        let (mut rows, mut whole_buffers) = self.submissions.remove(&0).map(|s| (s.rows, s.whole)).unwrap_or_default();
+        for s in self.submissions.values_mut().filter(|s| !s.complete()) {
+            s.since.get_or_insert(now);
+        }
+        while let Some(first) = self.submissions.first_entry() {
+            let s = first.get();
+            let whole = s.complete();
+            if !whole && !s.failed && s.since.is_none_or(|since| now.saturating_sub(since) < PATIENCE) {
                 break;
             }
             let s = first.remove();
@@ -439,9 +453,16 @@ impl Book {
                 }
             }
             rows.extend(s.rows);
+            whole_buffers.extend(s.whole);
         }
         let mut encoders: Vec<&[Row]> = rows.chunk_by(|a, b| a.encoder == b.encoder && a.submission == b.submission).collect();
         encoders.sort_by_key(|e| e[0].end);
+        whole_buffers.sort_unstable();
+        let (mut whole, mut known) = (0, 0);
+        for (end, start) in whole_buffers {
+            whole += end.saturating_sub(start.max(self.buffers));
+            self.buffers = self.buffers.max(end);
+        }
         let mut ran: [Vec<(u64, u64)>; 2] = Default::default();
         for e in encoders {
             let (start, end) = (e[0].start, e[0].end);
@@ -467,6 +488,7 @@ impl Book {
             }
             let mut left = end.saturating_sub(start.max(self.counted));
             self.counted = self.counted.max(end);
+            known += left;
             let mut ops: u64 = e.iter().map(|r| u64::from(r.ops.max(1))).sum();
             for r in e {
                 let n = u64::from(r.ops.max(1));
@@ -483,6 +505,7 @@ impl Book {
             }
         }
         self.loose.really_beside += together(&mut ran);
+        self.loose.rest += whole.saturating_sub(known);
     }
 
     /// The frames up to `presented` whose times are here (or that waited long enough for them), in their order; each

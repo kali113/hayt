@@ -9,6 +9,16 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HAYT_HELPER_DXC");
     println!("cargo:rerun-if-env-changed=DXC_EXE");
     println!("cargo:rerun-if-changed=src/indirect-clamp.hlsl");
+    // The commit, for the head of the file of `src/queue_overlap/live.rs`.
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).output().ok().filter(|o| o.status.success())?;
+        String::from_utf8(out.stdout).ok().map(|s| s.trim().to_owned())
+    };
+    println!("cargo:rerun-if-changed=build.rs");
+    if let Some(log) = git(&["rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]).filter(|p| std::path::Path::new(p).is_file()) {
+        println!("cargo:rerun-if-changed={log}");
+    }
+    println!("cargo:rustc-env=HAYT_QUEUE_OVERLAP_COMMIT={}", git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_default());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

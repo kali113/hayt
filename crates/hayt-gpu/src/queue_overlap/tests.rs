@@ -132,11 +132,12 @@ impl Title {
             self.book.event(Event::Ran(n.0));
         }
         self.book.event(Event::Sent { id, nodes: nodes.iter().map(|n| n.0).collect() });
+        let start = self.clock;
         for &(node, kind, ns) in nodes {
             self.time(id, &[(node, 1)], kind, self.clock, self.clock + ns);
             self.clock += ns;
         }
-        self.over(id, 1);
+        self.book.rows(&[Row { start, end: self.clock, submission: id, kind: BUFFER, ops: 1, ..Row::default() }]);
     }
 
     fn time(&mut self, id: u32, nodes: &[(Node, u32)], kind: usize, start: u64, end: u64) {
@@ -237,11 +238,11 @@ fn overlapping_encoders_count_every_moment_once() {
     t.time(1, &[(0, 3)], COMPUTE, 90, 100);
     t.time(1, &[(1, 1)], RENDER, 100, 120);
     t.time(1, &[(2, 1)], RENDER, 105, 130);
-    t.over(1, 1);
+    t.book.rows(&[Row { start: 88, end: 133, submission: 1, kind: BUFFER, ops: 1, ..Row::default() }]);
     t.submit(3, G, 2, &[], &[]);
     t.run(2, &[(3, RENDER, 1)]);
     let f = t.frames(2)[0];
-    assert_eq!((f.serial(), f.own), (30, 10));
+    assert_eq!((f.serial(), f.own, f.rest), (30, 10, 5));
 }
 
 /// Compute of two queues in one encoder: its one time is split by commands, and said to be.
@@ -325,6 +326,25 @@ fn times_that_never_come_are_counted_not_hidden() {
     assert!(t.book.close(2, 0).is_empty());
     let f = t.book.close(2, 10_000_000_000)[0];
     assert_eq!((f.number, f.serial(), f.untimed, f.missing), (1, 10, 1, 1));
+}
+
+/// Submissions that are lost together are given up together: the frames behind them have their times.
+#[test]
+fn many_lost_submissions_are_waited_for_once() {
+    let mut t = Title::new();
+    for f in 1..=10u32 {
+        t.submit(f, G, f.into(), &[], &[]);
+        t.book.event(Event::Ran(f));
+        t.book.event(Event::Sent { id: f, nodes: vec![f] });
+    }
+    for f in 11..=13u32 {
+        t.submit(f, G, f.into(), &[], &[]);
+        t.run(f, &[(f, RENDER, 10)]);
+    }
+    assert!(t.book.close(13, 0).is_empty());
+    let f = t.book.close(13, 7_000_000_000);
+    assert_eq!(f.iter().map(|f| f.missing).collect::<Vec<_>>(), [vec![1; 10], vec![0; 2]].concat());
+    assert_eq!(f[11].serial(), 10);
 }
 
 /// An hour of frames leaves nothing behind.

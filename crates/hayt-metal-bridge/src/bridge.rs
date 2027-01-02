@@ -69,6 +69,28 @@ pub enum Call {
     ReadAheadOff = 36,
     /// The heaps of streamed textures emptied one by one (entry 37).
     HeapEmpty = 37,
+    /// How long each encoder took and whose work was in it (entry 38, measuring only).
+    QueueOverlap = 38,
+}
+
+/// `queue_overlap`'s (entry 38, `bridge/metal/queue-overlap.h` says what the fields hold by `op`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct QueueOverlapArgs {
+    pub op: u64,
+    pub at: u64,
+    pub count: u64,
+    pub id: u64,
+    pub now: u64,
+    pub lost: u64,
+    pub ok: u64,
+    pub text: [u8; 256],
+}
+
+impl QueueOverlapArgs {
+    pub fn new(op: u64, at: u64, count: u64) -> Self {
+        QueueOverlapArgs { op, at, count, id: 0, now: 0, lost: 0, ok: 0, text: [0; 256] }
+    }
 }
 
 /// `heap_empty`'s (entry 37, `bridge/metal/heap-empty.h` says what the fields hold by `op`).
