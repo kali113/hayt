@@ -430,8 +430,7 @@ fork are GPL-3.0-or-later. See LICENSE.
   missing from a package folder, adapted from WinMac
   (https://github.com/sahib453/WinMac, commit ab99128 by Coderunner07,
   GPL-3.0-or-later).
-- crates/hayt-ultrawide/src/patches.rs (`grow_series_x_pages`) and
-  crates/hayt-game/src/gi_ultra.rs (`PRO_X_PAGES`): a larger page pool for the
+- crates/hayt-game/src/gi_ultra.rs (`PRO_X_PAGES`): a larger page pool for the
   Pro graphics on Series X, adapted from WinMac
   (https://github.com/sahib453/WinMac, commit 848f0d6 by gauner1986,
   GPL-3.0-or-later), changed for Hayt's larger render-target heap.

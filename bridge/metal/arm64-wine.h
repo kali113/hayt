@@ -73,6 +73,8 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         const void *s_rarg_ptr[4]; memcpy(s_rarg_ptr, cur_rarg_ptr, sizeof(s_rarg_ptr)); \
         struct saved_vb s_vb[25]; memcpy(s_vb, cur_vb, sizeof(s_vb)); \
         int s_rect_expanded = rect_expanded_next; \
+        int s_pulled_slot = pass_pulled_slot; \
+        pass_pulled_slot = -1; \
         /* A query going on is counted in two parts, one in each encoder. */ \
         if (occ.active) { \
             [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; \
@@ -127,6 +129,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         pass_h = so[49]; \
         cur_pass_o = so; \
         rect_expanded_next = s_rect_expanded; \
+        pass_pulled_slot = s_pulled_slot; \
         if (s_rpipe) { [render setRenderPipelineState:OBJ(s_rpipe)]; cur_rpipe = s_rpipe; } \
         if (s_rdstate != ~0ull) { [render setDepthStencilState:s_rdstate ? OBJ(s_rdstate) : default_depth]; cur_rdstate = s_rdstate; } \
         if (s_bounds != cur_bounds) depth_bounds_set(render, &cur_bounds, s_bounds, s_rdstate && s_rdstate != ~0ull ? OBJ(s_rdstate) : default_depth); \
