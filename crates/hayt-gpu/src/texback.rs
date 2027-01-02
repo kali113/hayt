@@ -499,15 +499,6 @@ pub(crate) struct Target {
     ticket: Arc<Ticket>,
 }
 
-#[cfg(windows)]
-impl Target {
-
-
-    /// Whether its memory is still the texture's.
-    pub(crate) fn valid(&self) -> bool {
-        self.ticket.valid()
-    }
-}
 
 /// What a list copies of a [`Target`] when it closes: the read-back buffer
 /// and its mapping, where each subresource lies in it, and where its texels
@@ -542,20 +533,6 @@ static FREE: Mutex<Free> = Mutex::new(Free(Vec::new()));
 #[cfg(windows)]
 const KEPT: usize = 32;
 
-/// A read-back buffer of `bytes` and its mapping: a free one, or new.
-#[cfg(windows)]
-fn read_back_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, usize)> {
-    {
-        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = free.0.iter().position(|f| f.0 == bytes) {
-            let (_, buffer, data) = free.0.swap_remove(i);
-            return Some((buffer, data));
-        }
-    }
-    let (buffer, data) = host.readback_buffer(bytes)?;
-    crate::host::name(&buffer, || format!("texture copy-back {bytes:#x}"));
-    Some((buffer, data as usize))
-}
 
 #[cfg(windows)]
 impl Drop for Back {
@@ -571,80 +548,6 @@ impl Drop for Back {
     }
 }
 
-/// Records into open list `list` the copy of `target`'s host texture (in
-/// the copy-source state) into a read-back buffer: what lands once the
-/// list has run ([`land_all`]).
-#[cfg(windows)]
-pub(crate) fn record(list: &crate::host::HostList, target: Target) -> Option<Back> {
-    if !target.valid() {
-        count(STALE, 1);
-        return None;
-    }
-    let host = crate::host::host()?;
-    let texture = &target.copy.texture;
-    // SAFETY: a live texture, held by the target.
-    let desc = unsafe { texture.GetDesc() };
-    let (mips, slices) = (u32::from(desc.MipLevels.max(1)), u32::from(desc.DepthOrArraySize.max(1)));
-    if (mips, slices) != (target.layout.desc.mips, target.layout.slices) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(?desc, layout = ?target.layout.desc, "a texture copied back has other mips or slices on the host: not copied");
-        });
-        return None;
-    }
-    let n = (mips * slices) as usize;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
-    let mut total = 0u64;
-    // SAFETY: outputs for `n` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &desc,
-            0,
-            n as u32,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        );
-    }
-    if total == 0 || total == u64::MAX {
-        return None;
-    }
-    let (buffer, data) = read_back_buffer(host, total)?;
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| {
-        format!(
-            "texture copy-back of {:#x} ({}x{} f{}, {n} subresources) into a read-back buffer of {total} bytes",
-            target.ticket.owner, desc.Width, desc.Height, desc.Format.0
-        )
-    });
-    for (i, footprint) in footprints.iter().enumerate() {
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
-        };
-        // SAFETY: an open list; the texture is in the copy-source state and
-        // the buffer, a read-back one, in the copy destination state.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-    }
-    count(RECORDED, 1);
-    let subs = footprints
-        .iter()
-        .zip(&rows)
-        .map(|(f, &rows)| Sub { offset: f.Offset, pitch: f.Footprint.RowPitch, rows, depth: f.Footprint.Depth })
-        .collect();
-    Some(Back { buffer: Some(buffer), data, bytes: total, subs, mips, layout: target.layout, ticket: target.ticket })
-}
 
 /// Which of copies `keys` (texture, title address; in the order their lists
 /// ran) land: the last of each texture's. The lists have all run, so the

@@ -1948,36 +1948,7 @@ pub(crate) fn metal_bc_casts(wine: impl FnOnce() -> bool) -> bool {
     })
 }
 
-/// Whether a list's buffer barriers take the UAV writes since the last one
-/// into its widened history in place (`crate::host::widened_in_place`):
-/// the old way copies the whole history and the new
-/// writes into a list made for `crate::widened::sync` at every barrier that
-/// has widened RGB32 views to refresh (about 90,000 writes and 2 MB in
-/// hackgods' world frames, 50 to 90 ms a frame of growing and freeing heap
-/// blocks), and makes the list of a barrier's expanded writes again each
-/// time. In place, the buffers stay with the list, and keep their room from
-/// one use to the next. The same writes reach `sync` in the same order.
-/// Only with `HAYT_WIDENED_IN_PLACE=1`, read once (at the first barrier).
-///
-/// This is side A of `HAYT_AB` (`crate::ab`); a host list reads its
-/// title list's side from its reset to its close ([`widened_in_place_at`]).
-pub(crate) fn widened_in_place() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = in_place_rule(std::env::var("HAYT_WIDENED_IN_PLACE").ok().as_deref());
-        if on {
-            tracing::info!(
-                "HAYT_WIDENED_IN_PLACE=1: buffer barriers take new UAV writes into the widened history without copying it"
-            );
-        }
-        on
-    })
-}
 
-/// mac: [`widened_in_place`] on `HAYT_AB` side `b` (`crate::ab`).
-pub(crate) fn widened_in_place_at(b: bool) -> bool {
-    crate::ab::flag_at("HAYT_WIDENED_IN_PLACE", b, widened_in_place(), |v| in_place_rule(Some(v)))
-}
 
 /// Whether a write snapshot keeps only
 /// the bytes each declared GPU write newly covers
@@ -2077,10 +2048,6 @@ fn bc_casts_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// `HAYT_WIDENED_IN_PLACE`'s rule: on only for `1`.
-fn in_place_rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
 
 /// What a heap sync does with a slot it finds rewritten with a view of a
 /// placed texture (`HAYT_PLACED_AT_ONCE`, notes/flicker.md). Without it

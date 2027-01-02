@@ -256,41 +256,8 @@ pub(crate) fn with_writes() -> bool {
 }
 
 
-/// Why the submission left was finished while the next was prepared.
-#[derive(Clone, Copy)]
-pub(in crate::host) enum Why {
-    /// The GPU had run it.
-    Done,
-    /// The eviction pass was due (it gives up what the last submission used).
-    Evict,
-    /// Unordered views were made again.
-    Remake,
-    /// The heap sync, without the rounds ahead.
-    Heaps,
-    /// The texture uploads, with its upload list on the GPU.
-    Uploads,
-    /// A title copy or move.
-    Copy,
-    /// A step of ours.
-    Host,
-    /// A declaration of what shaders write.
-    Write,
-    /// A title-memory program's tables.
-    Memory,
-    /// A fill from title memory it may write.
-    Fill,
-    /// Refreshes of what it may write.
-    Flush,
-    /// The next one goes to the GPU.
-    Give,
-    /// A view heap was made (`Host::quiet`): it stood the GPU.
-    Quiet,
-}
 
-const WHYS: usize = 13;
 
-/// By [`Why`]: finishes, and the microseconds each waited for the GPU.
-static FINISHED_BY: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 
 
 static FOOTPRINTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -510,25 +477,6 @@ impl Footprint {
     }
 }
 
-impl Host {
-
-
-
-
-
-    /// [`Host::quiet`] on the thread that prepares the next submission: a
-    /// view heap is to be made and filled, and the submission left may
-    /// still run: the GPU is waited for first. Under
-    /// the submission lock.
-    pub(in crate::host) fn stand_beside(&self) {
-        if VALUE.load(Acquire) != 0 {
-            FINISHED_BY[Why::Quiet as usize].fetch_add(1, Relaxed);
-            self.stand();
-        }
-    }
-
-
-}
 
 
 

@@ -24,15 +24,6 @@ pub(crate) struct Paged<T> {
 }
 
 impl<T> Paged<T> {
-    /// `len` empty slots, with no page made.
-    pub(crate) fn new(len: usize) -> Self {
-        Self {
-            pages: std::iter::repeat_with(|| None)
-                .take(len.div_ceil(PAGE))
-                .collect(),
-            len,
-        }
-    }
 
     /// The slots there are (mac: for `super::slots`' tests).
     #[cfg(test)]

@@ -48,26 +48,8 @@ const BITMAP_BITS: usize = (CAPACITY + 1) * BLOCK;
 const BITMAP_WORDS: usize = BITMAP_BITS / 32;
 /// Maximum number of dirty-page bitmaps kept in [`BITMAP_POOL`].
 const BITMAP_POOL_CAP: usize = 64;
-/// The key of our own view heap ([`heap`]) among the title's.
-pub(crate) const OURS: usize = usize::MAX;
 
-/// The GPU addresses of a native page table and a list's native page
-/// bitmap ([`Native`], [`NativeMarks`]).
-pub(crate) type NativeMap = (u64, u64);
 
-/// A list's use of title memory with a view heap bound.
-pub(crate) struct Map {
-    /// The heap's page table's host GPU address (the root SRV).
-    pub(crate) table: u64,
-    /// The list's page bitmap's host GPU address (the root UAV).
-    pub(crate) dirty: u64,
-    /// The native page table's and bitmap's GPU addresses ([`Native`]),
-    /// for native argument buffers (`HAYT_METAL_ARGS=1`).
-    pub(crate) native: Option<NativeMap>,
-    /// Ranges that go back byte for byte instead (root UAVs, see
-    /// [`Map::precise`]).
-    precise: Arc<Mutex<Vec<(u64, u64)>>>,
-}
 
 
 /// What a heap's page table names: the copies, the level-1 index of each
@@ -374,14 +356,6 @@ pub(crate) fn drop_withheld(address: usize, len: usize) {
 
 
 
-/// Our view heap for lists that bind none of the title's (dynamic slots
-/// only).
-pub(crate) fn heap() -> Option<&'static crate::descriptor::host::HostHeap> {
-    static HEAP: std::sync::OnceLock<Option<crate::descriptor::host::HostHeap>> =
-        std::sync::OnceLock::new();
-    HEAP.get_or_init(|| crate::descriptor::host::HostHeap::new(false, 0))
-        .as_ref()
-}
 
 
 /// The page table of view heap `key`, as the last submission using it

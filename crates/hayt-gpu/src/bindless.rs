@@ -1060,11 +1060,6 @@ static UPLOADED: AtomicU64 = AtomicU64::new(0);
 /// Every view heap's registry.
 static HEAPS: Mutex<Vec<std::sync::Weak<Viewed>>> = Mutex::new(Vec::new());
 
-pub(crate) fn register(viewed: &Arc<Viewed>) {
-    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    heaps.retain(|h| h.strong_count() > 0);
-    heaps.push(Arc::downgrade(viewed));
-}
 
 /// The title released `resource`: slots viewing it as a texture view
 /// nothing to upload any more (its memory may be gone).

@@ -95,11 +95,6 @@ pub(crate) fn release_ref(this: This) -> u32 {
     release(this)
 }
 
-/// An object's reference count.
-pub(crate) fn refs(this: This) -> u32 {
-    // SAFETY: `this` is one of our objects.
-    unsafe { &*this }.refs.load(Ordering::Acquire)
-}
 
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.

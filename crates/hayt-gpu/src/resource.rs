@@ -1033,10 +1033,6 @@ impl HostTexture {
         crate::texture::flags_title_written(self.flags)
     }
 
-    /// `state` without the bits its flags forbid (`crate::host::legal_state`).
-    pub(crate) fn legal_state(&self, state: u32) -> u32 {
-        crate::host::legal_for(self.flags, state)
-    }
 
     /// The title used it now: a list of the title's names it, or a shader
     /// read a heap slot viewing it (`crate::descriptor::make_read`).
@@ -1101,13 +1097,6 @@ impl HostTexture {
         self.heap_writable.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A list uses it: counted the first time (diagnostics of how much of
-    /// the host textures' memory the GPU ever touches).
-    pub(crate) fn note_used(&self) {
-        if !self.used.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            USED.fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
 }
 
 /// Bytes of host textures some list used (while they live).

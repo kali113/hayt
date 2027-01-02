@@ -25,31 +25,18 @@
 //! one texture.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicU8;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
 
-use crate::host::{HostList, host, transition, uav_barrier};
+use crate::host::host;
 use crate::object::This;
 use crate::resource::HostTexture;
 
-/// Which side holds the newer contents.
-pub(crate) const BOTH: u8 = 0;
 pub(crate) const DEPTH: u8 = 1;
-pub(crate) const TWIN: u8 = 2;
 
-const RENDER_TARGET: u32 = 0x4;
-const UNORDERED_ACCESS: u32 = 0x8;
-const DEPTH_WRITE: u32 = 0x10;
-const COPY_DEST: u32 = 0x400;
-const COPY_SOURCE: u32 = 0x800;
-const RESOLVE_DEST: u32 = 0x1000;
 
-/// Copies between a depth texture and its twin since the last frame-rate
-/// line (either way, within lists and at submission).
-pub(crate) static COPIES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct Twin {
     /// The colour texture of each plane the depth texture has (depth, then
@@ -94,27 +81,6 @@ pub(crate) struct Use {
     depth: Arc<HostTexture>,
 }
 
-/// `HAYT_DEPTH_NO_TWIN=1`: the copy between a
-/// depth texture and its twin that a list owes only because it cannot know
-/// which side the lists before it left newer is the submission's, which
-/// knows and copies nothing when neither side is stale. The twin itself stays: the host makes no unordered
-/// view of a depth-stencil resource, in any format.
-///
-/// Off by default: the copies a list makes itself are as they were, one per
-/// use that needs the other side.
-fn no_twin() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("HAYT_DEPTH_NO_TWIN").is_some_and(|v| v != "0");
-        if on {
-            tracing::info!(
-                "HAYT_DEPTH_NO_TWIN: nothing is copied between a depth texture and its twin \
-                 while neither side is stale"
-            );
-        }
-        on
-    })
-}
 
 /// The twin's plane formats for a console depth format (resource or
 /// view format): 16- or 32-bit depth, then 8-bit stencil if it has one.
@@ -342,241 +308,17 @@ fn integer(format: u32) -> bool {
     matches!(format, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
 }
 
-/// Before a use in `list` of the depth texture `depth` (with `twin`) in
-/// host state `wanted`: the side the use needs is brought up to date (a
-/// copy recorded now, or by the list's prelude for its first use). For
-/// unordered access the twin's planes are moved there and true returned:
-/// the depth texture itself is not used.
-pub(crate) fn route(list: &HostList, depth: &Arc<HostTexture>, twin: &Twin, wanted: u32) -> bool {
-    let side = if wanted & UNORDERED_ACCESS != 0 { TWIN } else { DEPTH };
-    let writes = side == TWIN || wanted & (DEPTH_WRITE | RENDER_TARGET | COPY_DEST | RESOLVE_DEST) != 0;
-    if let Some(to_depth) = list.twin_use(depth, side, writes)
-        && twin.copy(&list.list, depth, to_depth, &mut |t, w| list.move_texture(t, w))
-    {
-        list.need_rebind();
-    }
-    if side == DEPTH {
-        return false;
-    }
-    let barriers: Vec<_> = twin.planes.iter().filter_map(|p| list.move_texture(p, UNORDERED_ACCESS)).collect();
-    if !barriers.is_empty() {
-        // SAFETY: an open list and live textures.
-        unsafe { list.list.ResourceBarrier(&barriers) };
-    }
-    true
-}
-
-impl Use {
-    pub(crate) fn new(depth: &Arc<HostTexture>, side: u8, writes: bool) -> Self {
-        Use { first: side, late: None, last: writes.then_some(side), depth: depth.clone() }
-    }
-
-    /// A later use in the list needing `side`: whether a copy must be
-    /// recorded first (true: into the depth texture).
-    pub(crate) fn again(&mut self, side: u8, writes: bool) -> Option<bool> {
-        again(self.first, &mut self.late, &mut self.last, side, writes, no_twin())
-    }
-}
-
-/// [`Use::again`] on its first side, the side it owes the prelude, the side
-/// it left newer, and whether a copy the list cannot decide is the prelude's
-/// ([`no_twin`]).
-fn again(
-    first: u8,
-    late: &mut Option<u8>,
-    last: &mut Option<u8>,
-    side: u8,
-    writes: bool,
-    lazy: bool,
-) -> Option<bool> {
-    // Unchanged since the list's start: only the first use's side is
-    // known to be current there.
-    let current = match *last {
-        None => first == side,
-        Some(newer) => newer == BOTH || newer == side,
-    };
-    let mut copy = (!current).then_some(side == DEPTH);
-    if copy.is_some() && last.is_none() && lazy {
-        // Nothing written in the list yet, so `side` is as the list found
-        // it: the prelude knows which side the lists before left newer, and
-        // copies nothing when `side` is that one.
-        *late = late.or(Some(side));
-        copy = None;
-    }
-    if copy.is_some() {
-        *last = Some(BOTH);
-    }
-    if writes {
-        *last = Some(side);
-    }
-    copy
-}
 
 
 
-/// Moves a texture to a state for a copy: the barrier, if any.
-pub(crate) type Mover<'a> = dyn FnMut(&Arc<HostTexture>, u32) -> Option<D3D12_RESOURCE_BARRIER> + 'a;
 
-impl Twin {
-    /// Records into `l` the copy of the newer side into the other: from
-    /// the twin into `depth` (`to_depth`) or back. `mv` moves textures to
-    /// the copy states (tracked by the list, or from their real states in
-    /// a prelude). True if it ran our conversion, which replaces the
-    /// list's compute root signature and pipeline.
-    pub(crate) fn copy(&self, l: &ID3D12GraphicsCommandList, depth: &Arc<HostTexture>, to_depth: bool, mv: &mut Mover) -> bool {
-        let (src, dst) = if to_depth { (COPY_SOURCE, COPY_DEST) } else { (COPY_DEST, COPY_SOURCE) };
-        let mut barriers: Vec<_> = self.planes.iter().filter_map(|p| mv(p, src)).collect();
-        barriers.extend(mv(depth, dst));
-        let at = |r: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the copy does not release.
-            pResource: unsafe { std::mem::transmute_copy(r) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-        };
-        let placed = |f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&self.scratch) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
-        };
-        let converts = self.routes.iter().any(|r| r.depth.is_some());
-        let state = |from, to| transition(&self.scratch, D3D12_RESOURCE_STATES(from), D3D12_RESOURCE_STATES(to));
-        let mut converted = false;
-        // SAFETY: an open list; live resources in the states named (the
-        // scratch buffer starts common: its first copy promotes it).
-        unsafe {
-            if !barriers.is_empty() {
-                l.ResourceBarrier(&barriers);
-            }
-            for r in &self.routes {
-                let plane = &self.planes[r.plane].texture;
-                if to_depth {
-                    l.CopyTextureRegion(&placed(r.twin), 0, 0, 0, &at(plane, r.twin_sub), None);
-                } else {
-                    l.CopyTextureRegion(&placed(r.depth.unwrap_or(r.twin)), 0, 0, 0, &at(&depth.texture, r.depth_sub), None);
-                }
-            }
-            if converts && let Some(c) = converter() {
-                l.ResourceBarrier(&[state(COPY_DEST as i32, UNORDERED_ACCESS as i32)]);
-                l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
-                l.SetComputeRootUnorderedAccessView(1, self.scratch.GetGPUVirtualAddress());
-                l.SetComputeRootUnorderedAccessView(2, self.scratch.GetGPUVirtualAddress());
-                for r in &self.routes {
-                    let Some(d) = r.depth else { continue };
-                    let (t, d) = (r.twin.Footprint, d);
-                    let constants = [t.Width, t.Height, t.RowPitch, r.twin.Offset as u32, d.Footprint.RowPitch, d.Offset as u32, u32::from(to_depth), 0];
-                    l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                    l.Dispatch(t.Width.div_ceil(2).div_ceil(64), t.Height, 1);
-                }
-                l.ResourceBarrier(&[uav_barrier(), state(UNORDERED_ACCESS as i32, COPY_SOURCE as i32)]);
-                converted = true;
-            } else {
-                l.ResourceBarrier(&[state(COPY_DEST as i32, COPY_SOURCE as i32)]);
-            }
-            for r in &self.routes {
-                let plane = &self.planes[r.plane].texture;
-                if to_depth {
-                    l.CopyTextureRegion(&at(&depth.texture, r.depth_sub), 0, 0, 0, &placed(r.depth.unwrap_or(r.twin)), None);
-                } else {
-                    l.CopyTextureRegion(&at(plane, r.twin_sub), 0, 0, 0, &placed(r.twin), None);
-                }
-            }
-            l.ResourceBarrier(&[state(COPY_SOURCE as i32, 0)]);
-        }
-        COPIES.fetch_add(1, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            // The bytes of the twin's planes the copy moves (the depth
-            // texture's side may be half as big: 16-bit depth).
-            let bytes: u64 = self
-                .routes
-                .iter()
-                .map(|r| {
-                    u64::from(r.twin.Footprint.RowPitch)
-                        * u64::from(r.twin.Footprint.Height)
-                        * u64::from(r.twin.Footprint.Depth)
-                })
-                .sum();
-            let (copies, moved) = if to_depth {
-                (C::TwinToDepth, C::TwinToDepthBytes)
-            } else {
-                (C::TwinToTwin, C::TwinToTwinBytes)
-            };
-            add(copies, 1);
-            add(moved, bytes);
-        }
-        converted
-    }
-}
 
-/// 16-bit depth (unorm, two per dword) to the host's 32-bit float depth
-/// plane and back, in the scratch buffer: `u` becomes `u` times
-/// `0x37800080` (the title's 1/65535; its tiled-lighting draws rasterise
-/// that very float and test it EQUAL), and a float back the nearest `u`.
-/// The scratch buffer is bound twice, read through `words` and written
-/// through `buf`, because Wine's HLSL compiler (vkd3d-shader) loads only
-/// from structured buffers and stores only to raw ones. The reads and the
-/// writes are in different parts of it.
-const SOURCE: &str = r#"
-cbuffer C : register(b0) { uint width; uint height; uint pitch16; uint at16; uint pitch32; uint at32; uint toDepth; uint unused; };
-RWStructuredBuffer<uint> words : register(u0);
-RWByteAddressBuffer buf : register(u1);
-uint depth(uint u) { return asuint((float)u * asfloat(0x37800080)); }
-uint u16(uint d) { return (uint)(saturate(asfloat(d)) * 65535.0 + 0.5); }
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint x = id.x * 2;
-    uint y = id.y;
-    if (x >= width || y >= height) return;
-    uint a = at16 + y * pitch16 + x * 2;
-    uint b = at32 + y * pitch32 + x * 4;
-    bool two = x + 1 < width;
-    if (toDepth != 0) {
-        uint pair = words[a / 4];
-        buf.Store(b, depth(pair & 0xffff));
-        if (two) buf.Store(b + 4, depth(pair >> 16));
-    } else {
-        uint lo = u16(words[b / 4]);
-        uint hi = two ? u16(words[b / 4 + 1]) : 0;
-        buf.Store(a, lo | hi << 16);
-    }
-}
-"#;
 
-struct Converter {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-}
 
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Converter {}
-// SAFETY: as above.
-unsafe impl Sync for Converter {}
 
-fn converter() -> Option<&'static Converter> {
-    static MADE: std::sync::OnceLock<Option<Converter>> = std::sync::OnceLock::new();
-    MADE.get_or_init(|| match compile() {
-        Ok(c) => Some(c),
-        Err(e) => {
-            tracing::warn!(error = %e, "no depth conversion: 16-bit depth written through unordered views does not reach the depth texture");
-            None
-        }
-    })
-    .as_ref()
-}
 
-fn compile() -> windows::core::Result<Converter> {
-    use crate::compute::Param;
-    let params = [
-        Param::Constants { register: 0, count: 8 },
-        Param::Uav { register: 0 },
-        Param::Uav { register: 1 },
-    ];
-    let (root, pso) = crate::compute::pipeline(SOURCE, s!("depth"), 0, &params)?;
-    Ok(Converter { root, pso })
-}
+
+
 
 #[cfg(test)]
 mod tests {

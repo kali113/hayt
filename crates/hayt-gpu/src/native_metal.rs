@@ -1476,40 +1476,7 @@ pub(crate) mod census {
     const RASTER_LISTS: usize = 10;
     const DRAW_LISTS: usize = 11;
 
-    /// A list's Metal render passes as they would be cut, beside the D3D12
-    /// path (docs/metal/RENDER_PATH.md): a pass holds the draws between two
-    /// target changes, a dispatch or a clear of one of its targets ends it,
-    /// and a clear before a pass's first draw becomes its load action when
-    /// it clears one of the pass's targets, or a pass of its own otherwise.
-    #[derive(Default)]
-    pub(crate) struct PassPlan {
-        /// The targets set: render targets, then depth (title resources).
-        targets: Vec<usize>,
-        /// A pass with draws is open on `targets`.
-        open: bool,
-        draws: u64,
-        /// Resources cleared since the last pass began.
-        cleared: Vec<usize>,
-        /// Counted since the list was opened, added to the census when
-        /// it is closed.
-        counts: [u64; 12],
-    }
 
-    impl PassPlan {
-
-
-
-
-
-        /// What [`close`](Self::close) would add to the census (tests).
-        #[cfg(test)]
-        pub(crate) fn counts(mut self) -> [u64; 12] {
-            self.end();
-            self.flush(AT_CLOSE);
-            self.counts
-        }
-
-    }
 
     /// Indirect executions by kind (draw, indexed draw, dispatch, mesh
     /// dispatch): calls, records at most (the max counts), calls with a
@@ -1526,12 +1493,6 @@ pub(crate) mod census {
     /// each): runs, calls in them, and runs of 1, 2-7, 8-63, 64 or more.
     static RUNS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-    /// A list's indirect calls since its last barrier: what one
-    /// `Cmd::ClampIndirectRun` would clamp before them.
-    #[derive(Default)]
-    pub(crate) struct IndirectRuns {
-        calls: u64,
-    }
 
 
 
@@ -1773,9 +1734,6 @@ pub(crate) mod census {
 /// D3D12.
 pub(crate) mod recorder {
 
-    /// A title buffer copy or move with a range outside the registry
-    /// (the others are `Cmd::CopyBuffers`).
-    pub(crate) const COPY: u32 = 1 << 4;
 
 
 
@@ -1819,12 +1777,6 @@ pub(crate) mod recorder {
 
 
 
-    /// Whether it runs (`HAYT_METAL_RECORD=1`, bridge on). The switch
-    /// is read first, so lists never connect to the bridge through it.
-    pub(crate) fn on() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| crate::switch::on("HAYT_METAL_RECORD") && super::on())
-    }
 
 
 
@@ -1876,11 +1828,6 @@ pub(crate) mod mirror {
     /// Bytes of one table entry.
     pub(crate) const ENTRY: usize = 24;
 
-    /// Whether heaps are mirrored (`HAYT_METAL_MIRROR=1`, bridge on).
-    pub(crate) fn enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| super::on() && crate::switch::on("HAYT_METAL_MIRROR"))
-    }
 
     /// Entries written: with a buffer address, and zero (null, texture,
     /// typed buffer, or a buffer outside the registry).
@@ -1937,46 +1884,6 @@ pub(crate) mod mirror {
 
 
     impl Mirror {
-        /// Memory for `slots` entries, made into a canonical buffer; `None`
-        /// when mirroring is off or the memory or buffer cannot be made.
-        pub(crate) fn new(slots: u32) -> Option<Mirror> {
-            use windows_sys::Win32::System::Memory::{
-                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-            };
-            if !enabled() {
-                return None;
-            }
-            tracing::info!(slots, "native Metal: mirror heap");
-            let len = (slots as usize * ENTRY).next_multiple_of(64 << 10);
-            // SAFETY: a plain allocation, checked.
-            let base = unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    len,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                )
-            } as usize;
-            if base == 0 {
-                tracing::warn!(len, "native Metal: mirror heap memory refused");
-                return None;
-            }
-            super::private_committed(base, len);
-            let Some((r, gpu)) = super::resolve(base, len) else {
-                tracing::warn!(len, error = ?super::with_client(|c| c.shared().error()).flatten(), "native Metal: mirror heap has no buffer");
-                super::private_released(base);
-                return None;
-            };
-            Some(Mirror {
-                base,
-                len,
-                gpu,
-                buffer: (r.buffer, r.offset),
-                native: Default::default(),
-                pending: Default::default(),
-                textures: (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
-            })
-        }
 
         /// Completes the typed entries still waiting for their texture
         /// buffer views: one round trip for all the asks since the last
@@ -2050,28 +1957,7 @@ pub(crate) mod mirror {
 
 
 
-        /// The host heap's title and dynamic slots end at `first`; native-only
-        /// slots may go up to `end` (exclusive), taken from the top.
-        pub(crate) fn native_slots(&self, first: u32, end: u32) {
-            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
-            n.host = first;
-            n.low = end.min((self.len / ENTRY) as u32).max(first);
-        }
 
-        /// The host takes its view pairs up to slot `upto` (exclusive): true,
-        /// and the native slots stay above, unless they already reach there.
-        pub(crate) fn reserve_host(&self, upto: u32) -> bool {
-            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
-            if n.low == 0 {
-                // `native_slots` not called: no native slots.
-                return true;
-            }
-            if upto > n.low {
-                return false;
-            }
-            n.host = n.host.max(upto);
-            true
-        }
     }
 
     impl Drop for Mirror {

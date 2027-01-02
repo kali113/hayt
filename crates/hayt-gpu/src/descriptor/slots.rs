@@ -107,16 +107,6 @@ pub(crate) struct Made {
 }
 
 impl Made {
-    /// `count` slots made from no record, behind one lock or (`split`)
-    /// [`SLOT_LOCKS`].
-    pub(crate) fn new(count: usize, split: bool) -> Self {
-        let locks = if split { SLOT_LOCKS } else { 1 };
-        Made {
-            keys: (0..count).map(|_| AtomicU64::new(0)).collect(),
-            locks: (0..locks).map(|_| Mutex::new(())).collect(),
-            shift: 32 - locks.trailing_zeros(),
-        }
-    }
 
     /// Whether slots have locks of their own.
     pub(crate) fn split(&self) -> bool {
@@ -207,25 +197,6 @@ pub(crate) struct Pieces<T> {
 }
 
 impl<T> Pieces<T> {
-    /// `len` empty slots in one piece or (`split`) [`KEPT_PIECES`].
-    pub(crate) fn new(len: usize, split: bool) -> Self {
-        let n = if split { KEPT_PIECES } else { 1 };
-        let pages = len.div_ceil(PAGE);
-        let pieces = (0..n)
-            .map(|p| {
-                // The table's pages this piece holds, the table's last
-                // (which may be short) as this piece's last.
-                let own = (pages + n - 1 - p) / n;
-                let last = pages.checked_sub(1).filter(|last| last % n == p);
-                let slots = match last {
-                    Some(last) => (own - 1) * PAGE + (len - last * PAGE),
-                    None => own * PAGE,
-                };
-                Mutex::new(Paged::new(slots))
-            })
-            .collect();
-        Pieces { pieces, len }
-    }
 
     /// Whether the slots are in pieces with a lock each.
     pub(crate) fn split(&self) -> bool {

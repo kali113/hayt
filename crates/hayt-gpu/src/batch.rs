@@ -29,23 +29,6 @@ pub(crate) struct Entry {
     pub(crate) to: u32,
 }
 
-impl Entry {
-    /// Its words in the table.
-    pub(crate) fn words(&self) -> [u32; ENTRY] {
-        [
-            self.kind,
-            self.stride,
-            self.records,
-            self.flags,
-            self.from.0,
-            self.from.1,
-            self.count.0,
-            self.count.1,
-            self.to,
-            0,
-        ]
-    }
-}
 
 
 /// The clamps of one batch, in the order they are walked (the order their
@@ -56,21 +39,6 @@ pub(crate) struct Table {
     pub(crate) sources: Vec<u64>,
 }
 
-impl Table {
-
-    /// The table as the program reads it.
-    pub(crate) fn words(&self) -> Vec<u32> {
-        self.entries.iter().flat_map(Entry::words).collect()
-    }
-
-    /// The buffers bound for the program, the unused ones as the first
-    /// (a root view has to be set). `None` for an empty table.
-    pub(crate) fn bound(&self) -> Option<[u64; SOURCES]> {
-        let mut bound = [*self.sources.first()?; SOURCES];
-        bound[..self.sources.len()].copy_from_slice(&self.sources);
-        Some(bound)
-    }
-}
 
 /// A model of the clamp's programs, word for word what
 /// `indirect::WORDS_SOURCE` and `indirect::BATCH_SOURCE` do to memory, for

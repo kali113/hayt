@@ -38,16 +38,10 @@
 //! per dispatch, one-dimensional mesh dispatches, the budget) cut
 //! legitimate work beyond them; raise them if the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::host::{HostList, host,  uav_barrier};
 
-const SOURCE: &str = include_str!("indirect-clamp.hlsl");
 
 /// mac: `HAYT_DISPATCH_BATCH`, the clamps of a run of indirect
 /// dispatches batched in the title's own host list.
@@ -74,46 +68,9 @@ pub(crate) fn widest() -> u32 {
     })
 }
 
-struct Clamp {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    /// Built from [`WORDS_SOURCE`], which also reads the budget as words
-    /// through root view 5 (the other views are those of [`SOURCE`]).
-    words: bool,
-}
 
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Clamp {}
-// SAFETY: as above.
-unsafe impl Sync for Clamp {}
 
-fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-                None
-            }
-        })
-        .as_ref()
-}
 
-fn make() -> windows::core::Result<Clamp> {
-    #[cfg(hayt_dxc_clamp)]
-    match precompiled() {
-        Ok(clamp) => {
-            tracing::info!("argument clamp: using precompiled 64-thread shader");
-            return Ok(clamp);
-        }
-        Err(e) => tracing::warn!(error = %e, "precompiled argument clamp unavailable"),
-    }
-    make_fxc().or_else(|e| {
-        tracing::info!(error = %e, "argument clamp: building the one-thread form");
-        make_words()
-    })
-}
 
 /// The clamp compiled by DXC at build time. D3DMetal finds a shader by the
 /// `HASH` part of its container, and DXC leaves that and the container
@@ -130,322 +87,17 @@ fn precompiled() -> windows::core::Result<Clamp> {
     from_bytes(&bytes)
 }
 
-/// The clamp for Wine's HLSL compiler (vkd3d-shader), which has no `Load`
-/// on `RWByteAddressBuffer`, no stores to indexed group-shared memory and
-/// no `[RootSignature]`: [`SOURCE`]'s clamp, read through structured views
-/// of the same buffers, and one thread charging the records in order
-/// instead of a group of 64. The results are the same.
-const WORDS_SOURCE: &str = r#"
-cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint counted; uint widest; };
-StructuredBuffer<uint> argWords : register(t0);
-RWByteAddressBuffer budget : register(u1);
-RWByteAddressBuffer dest : register(u0);
-StructuredBuffer<uint> countWords : register(t1);
-RWStructuredBuffer<uint> budgetWords : register(u2);
-static const uint BUDGET = 1u << 27;
-static const uint GROUPS = 1u << 20;
-uint3 load3(uint at) { return uint3(argWords[at / 4], argWords[at / 4 + 1], argWords[at / 4 + 2]); }
-uint clamped(uint at) {
-    uint cost;
-    if (kind <= 1) {
-        uint count = min(argWords[at / 4], 1u << 24);
-        uint instances = min(argWords[at / 4 + 1], (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        dest.Store2(at, uint2(count, instances));
-        if (kind == 1) {
-            dest.Store3(at + 8, uint3(argWords[at / 4 + 2], argWords[at / 4 + 3], argWords[at / 4 + 4]));
-        } else {
-            dest.Store2(at + 8, uint2(argWords[at / 4 + 2], argWords[at / 4 + 3]));
-        }
-    } else if (kind == 2) {
-        uint3 g = load3(at);
-        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
-        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 64;
-        dest.Store3(at, g);
-    } else {
-        uint3 g = load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128;
-        dest.Store3(at, g);
-    }
-    return cost;
-}
-[numthreads(1, 1, 1)]
-void main() {
-    uint left = BUDGET - min(budgetWords[0], BUDGET);
-    uint walked = records;
-    if (counted != 0) {
-        walked = min(records, countWords[0]);
-    }
-    for (uint record = 0; record < walked; record++) {
-        uint at = record * stride;
-        uint cost = clamped(at);
-        if (cost > left) {
-            // The first record that does not fit takes what is left, so
-            // those after it run empty too.
-            dest.Store(at, 0);
-            left = 0;
-        } else {
-            left -= cost;
-        }
-    }
-    budget.Store(0, BUDGET - left);
-}
-"#;
 
-/// Many clamps in one dispatch ([`Batch`]): [`WORDS_SOURCE`]'s clamp, one
-/// thread walking a table of clamps in order, each as one dispatch of it
-/// would (the same records, results and budget). A clamp's records and its
-/// count are in one of four buffers by offset; its clamped records go to
-/// one buffer by offset. Written for Wine's compiler, as that source is
-/// (words read through structured views, stored through byte-address
-/// ones, one return a function); `crate::batch::model` is this in Rust.
-const BATCH_SOURCE: &str = r#"
-cbuffer Batch : register(b0) { uint entries; uint widest; };
-StructuredBuffer<uint> s0 : register(t0);
-StructuredBuffer<uint> s1 : register(t1);
-StructuredBuffer<uint> s2 : register(t2);
-StructuredBuffer<uint> s3 : register(t3);
-// Per clamp, ENTRY words: kind, stride, records, flags (1: under a count),
-// the buffer and byte offset of its records, of its count, and the byte
-// offset of its clamped records in `dest`.
-StructuredBuffer<uint> table : register(t4);
-RWByteAddressBuffer dest : register(u0);
-// The budget, read as words and written as bytes.
-RWByteAddressBuffer budget : register(u1);
-RWStructuredBuffer<uint> budgetWords : register(u2);
-static const uint ENTRY = 10;
-static const uint BUDGET = 1u << 27;
-static const uint GROUPS = 1u << 20;
-uint word(uint slot, uint at) {
-    uint w;
-    if (slot == 0) {
-        w = s0[at / 4];
-    } else if (slot == 1) {
-        w = s1[at / 4];
-    } else if (slot == 2) {
-        w = s2[at / 4];
-    } else {
-        w = s3[at / 4];
-    }
-    return w;
-}
-uint3 load3(uint slot, uint at) { return uint3(word(slot, at), word(slot, at + 4), word(slot, at + 8)); }
-uint clamped(uint kind, uint slot, uint at, uint put) {
-    uint cost;
-    if (kind <= 1) {
-        uint count = min(word(slot, at), 1u << 24);
-        uint instances = min(word(slot, at + 4), (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        dest.Store2(put, uint2(count, instances));
-        if (kind == 1) {
-            dest.Store3(put + 8, load3(slot, at + 8));
-        } else {
-            dest.Store2(put + 8, uint2(word(slot, at + 8), word(slot, at + 12)));
-        }
-    } else if (kind == 2) {
-        uint3 g = load3(slot, at);
-        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
-        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 64;
-        dest.Store3(put, g);
-    } else {
-        uint3 g = load3(slot, at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128;
-        dest.Store3(put, g);
-    }
-    return cost;
-}
-[numthreads(1, 1, 1)]
-void main() {
-    uint left = BUDGET - min(budgetWords[0], BUDGET);
-    for (uint e = 0; e < entries; e++) {
-        uint kind = table[e * ENTRY];
-        uint stride = table[e * ENTRY + 1];
-        uint records = table[e * ENTRY + 2];
-        uint flags = table[e * ENTRY + 3];
-        uint slot = table[e * ENTRY + 4];
-        uint from = table[e * ENTRY + 5];
-        uint countSlot = table[e * ENTRY + 6];
-        uint countAt = table[e * ENTRY + 7];
-        uint to = table[e * ENTRY + 8];
-        uint walked = records;
-        if ((flags & 1) != 0) {
-            walked = min(records, word(countSlot, countAt));
-        }
-        for (uint record = 0; record < walked; record++) {
-            uint at = from + record * stride;
-            uint put = to + record * stride;
-            uint cost = clamped(kind, slot, at, put);
-            if (cost > left) {
-                // The first record that does not fit takes what is left, so
-                // those after it run empty too.
-                dest.Store(put, 0);
-                left = 0;
-            } else {
-                left -= cost;
-            }
-        }
-    }
-    budget.Store(0, BUDGET - left);
-}
-"#;
 const _: () = assert!(crate::batch::ENTRY == 10 && crate::batch::SOURCES == 4);
 
-/// The pipeline that runs a batch of clamps. Root parameters: the count of
-/// clamps and [`widest`] (constants), the four buffers of records, the
-/// table (shader resource views), the clamped records' buffer and the
-/// budget twice (unordered access).
-struct Batch {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-}
-
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Batch {}
-// SAFETY: as above.
-unsafe impl Sync for Batch {}
-
-/// The batch pipeline, made once; `None` if it does not build: every
-/// clamp is then recorded alone.
-fn batch() -> Option<&'static Batch> {
-    use crate::compute::Param;
-    static BATCH: std::sync::OnceLock<Option<Batch>> = std::sync::OnceLock::new();
-    BATCH
-        .get_or_init(|| {
-            let params = [
-                Param::Constants { register: 0, count: 2 },
-                Param::Srv { register: 0, space: 0 },
-                Param::Srv { register: 1, space: 0 },
-                Param::Srv { register: 2, space: 0 },
-                Param::Srv { register: 3, space: 0 },
-                Param::Srv { register: 4, space: 0 },
-                Param::Uav { register: 0 },
-                Param::Uav { register: 1 },
-                Param::Uav { register: 2 },
-            ];
-            match crate::compute::pipeline(BATCH_SOURCE, s!("clamps"), 0, &params) {
-                Ok((root, pso)) => Some(Batch { root, pso }),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no batches of argument clamps: each is recorded alone");
-                    None
-                }
-            }
-        })
-        .as_ref()
-}
-
-fn make_words() -> windows::core::Result<Clamp> {
-    use crate::compute::Param;
-    let params = [
-        Param::Constants { register: 0, count: 5 },
-        Param::Srv { register: 0, space: 0 },
-        Param::Uav { register: 1 },
-        Param::Uav { register: 0 },
-        Param::Srv { register: 1, space: 0 },
-        Param::Uav { register: 2 },
-    ];
-    let (root, pso) = crate::compute::pipeline(WORDS_SOURCE, s!("clamp"), 0, &params)?;
-    Ok(Clamp { root, pso, words: true })
-}
-
-fn make_fxc() -> windows::core::Result<Clamp> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the compiler owns the blob until this call returns.
-    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) };
-    from_bytes(bytes)
-}
-
-fn from_bytes(bytes: &[u8]) -> windows::core::Result<Clamp> {
-    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    // SAFETY: D3D12 validates the bytecode and its embedded root signature.
-    unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        // By the name the one-thread form gets from `compute::pipeline`:
-        // what a frame replay knows the clamp by (`--skip-clamps`).
-        crate::host::name(&pso, || "hayt: clamp".to_owned());
-        Ok(Clamp { root, pso, words: false })
-    }
-}
 
 
 
-/// Records the clamp's dispatch: the records at `gpu`, under the count at
-/// `count` if any, clamped into the memory at host address `dest`, in
-/// unordered access.
-///
-/// # Safety
-/// `l` is open; `budget`, `gpu`, `count` and `dest` are addresses in live
-/// buffers the list holds.
-unsafe fn run(
-    l: &ID3D12GraphicsCommandList,
-    c: &Clamp,
-    budget: u64,
-    (gpu, count): (u64, Option<u64>),
-    (kind, stride, records): (u32, u32, u32),
-    dest: u64,
-) {
-    let constants = [kind, stride, records, u32::from(count.is_some()), widest()];
-    // SAFETY: the caller's; our root signature and pipeline.
-    unsafe {
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, gpu);
-        l.SetComputeRootUnorderedAccessView(2, budget);
-        l.SetComputeRootUnorderedAccessView(3, dest);
-        // Set even when not read: a root view has to be set.
-        l.SetComputeRootShaderResourceView(4, count.unwrap_or(gpu));
-        if c.words {
-            l.SetComputeRootUnorderedAccessView(5, budget);
-        }
-        // One group walks every record (up to the count).
-        l.Dispatch(records.min(1), 1, 1);
-    }
-    DISPATCHES.fetch_add(1, Ordering::Relaxed);
-}
+
+
+
+
+
 
 
 
@@ -464,73 +116,10 @@ pub(crate) struct Pending {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pending {}
 
-impl Pending {
-
-    /// Records the batch's dispatch in `clamps`, after an unordered-access
-    /// barrier for the title's argument passes and the clamps before it.
-    fn record(self, clamps: &HostList) {
-        let (Some(b), Some(c), Some(sources)) = (batch(), clamp(), self.table.bound()) else {
-            return;
-        };
-        // SAFETY: a live buffer.
-        let dest = unsafe { self.dest.GetGPUVirtualAddress() };
-        // A batch of one is the clamp alone.
-        if let [e] = &self.table.entries[..] {
-            let at = |(slot, offset): (u32, u32)| sources[slot as usize] + u64::from(offset);
-            let count = (e.flags & 1 != 0).then(|| at(e.count));
-            // SAFETY: an open list; our buffers (the destination in
-            // unordered access) and title buffers' copies the list holds.
-            unsafe {
-                clamps.list.ResourceBarrier(&[uav_barrier()]);
-                run(&clamps.list, c, self.budget, (at(e.from), count), (e.kind, e.stride, e.records), dest + u64::from(e.to));
-            }
-            return;
-        }
-        let words = self.table.words();
-        let Some((table, data)) = clamps.scratch(words.len() as u64 * 4) else {
-            tracing::warn!("argument clamps: no room for a batch's table; its draws read what their buffer held");
-            return;
-        };
-        let constants = [self.table.entries.len() as u32, widest()];
-        let l = &clamps.list;
-        // SAFETY: upload memory of the list's, as long as the table; an
-        // open list; our root signature, pipeline and buffers (the
-        // destination in unordered access) and title buffers' copies the
-        // list holds.
-        unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), data.cast::<u32>(), words.len());
-            l.ResourceBarrier(&[uav_barrier()]);
-            l.SetComputeRootSignature(&b.root);
-            l.SetPipelineState(&b.pso);
-            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            for (i, source) in sources.iter().enumerate() {
-                l.SetComputeRootShaderResourceView(1 + i as u32, *source);
-            }
-            l.SetComputeRootShaderResourceView(5, table);
-            l.SetComputeRootUnorderedAccessView(6, dest);
-            l.SetComputeRootUnorderedAccessView(7, self.budget);
-            l.SetComputeRootUnorderedAccessView(8, self.budget);
-            l.Dispatch(1, 1, 1);
-        }
-        DISPATCHES.fetch_add(1, Ordering::Relaxed);
-        BATCHES.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Records the clamps batched in `clamps` that are not yet: where their
-/// run ends ([`HostList::clamp_end`]), before a clamp recorded alone, or
-/// where `clamps` closes.
-pub(crate) fn flush(clamps: &HostList) {
-    let pending = clamps.clamp_batch.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(p) = pending {
-        p.record(clamps);
-    }
-}
-
-static BATCHES: AtomicU64 = AtomicU64::new(0);
 
 
-static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+
 
 
 

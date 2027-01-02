@@ -104,36 +104,8 @@ impl Key {
 /// Draws by key, in one frame.
 type Counts = HashMap<Key, u64>;
 
-/// A title list's counts since it last handed them over, and what it looked
-/// up last.
-#[derive(Default)]
-pub(crate) struct Tally {
-    frame: u64,
-    counts: HashMap<Key, u32>,
-    /// The last pipeline and its upscaler ([`Key::upscaler`]).
-    pipeline: Option<(usize, u8)>,
-    /// The last (first render target, depth target) and the target size.
-    targets: Option<((usize, usize), (u32, u32))>,
-}
-
-impl Tally {
 
 
-
-    fn hand_over(&mut self) {
-        if self.counts.is_empty() {
-            return;
-        }
-        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        window.add(self.frame, self.counts.drain());
-    }
-}
-
-impl Drop for Tally {
-    fn drop(&mut self) {
-        self.hand_over();
-    }
-}
 
 /// The frames not written yet.
 #[derive(Default)]
@@ -150,16 +122,6 @@ impl Window {
         Self { frames: BTreeMap::new(), written: 0, late: 0, since: None }
     }
 
-    fn add(&mut self, frame: u64, counts: impl Iterator<Item = (Key, u32)>) {
-        if frame <= self.written && self.written != 0 {
-            self.late += counts.map(|(_, n)| u64::from(n)).sum::<u64>();
-            return;
-        }
-        let into = self.frames.entry(frame).or_default();
-        for (key, n) in counts {
-            *into.entry(key).or_default() += u64::from(n);
-        }
-    }
 
     /// The frames up to `last`, taken out, and the late draws since the
     /// last call.

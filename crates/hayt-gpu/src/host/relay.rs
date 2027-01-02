@@ -284,11 +284,6 @@ pub(crate) fn in_air() -> bool {
     AIR.load(Acquire)
 }
 
-/// The host fence value of the last flight in the air, if any (the GPU
-/// alone: `Host::quiet`).
-pub(crate) fn last_value() -> Option<u64> {
-    line().flights.back().map(|f| f.value)
-}
 
 
 /// The first flight whose look is not done: its number and fence value.

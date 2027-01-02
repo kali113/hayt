@@ -210,7 +210,7 @@ fn settle_before(by: By, next: &[&HostList]) -> bool {
     drop(host.submissions(by, next));
     #[cfg(test)]
     drop(shared);
-    take_done().into_iter().for_each(crate::list::recycle);
+    drop(take_done());
     true
 }
 
@@ -398,37 +398,6 @@ impl Host {
     }
 
 
-    /// [`Host::quiet`]'s part: the host GPU has run the submission left to
-    /// it, which stays to be finished. Under the submission lock.
-    pub(super) fn stand(&self) {
-        // mac (`super::relay`): the GPU has run every flight in the air.
-        if super::relay::on()
-            && let Some(value) = super::relay::last_value()
-        {
-            let waited = self.wait_left(value, false).as_micros() as u64;
-            WAITED_US[By::Quiet as usize].fetch_add(waited, Relaxed);
-            FINISHES[By::Quiet as usize].fetch_add(1, Relaxed);
-            return;
-        }
-        if VALUE.load(Acquire) == 0 {
-            return;
-        }
-        let left = || LEFT.lock().unwrap_or_else(|e| e.into_inner());
-        let value = left()
-            .as_ref()
-            .filter(|l| l.signalled && !l.stood)
-            .map(|l| l.value);
-        if let Some(value) = value {
-            let waited = self.wait_left(value, false).as_micros() as u64;
-            // The same one: it is only finished under the lock we hold.
-            if let Some(left) = left().as_mut() {
-                left.stood = true;
-            }
-            WAITED_US[By::Quiet as usize].fetch_add(waited, Relaxed);
-            FINISHES[By::Quiet as usize].fetch_add(1, Relaxed);
-            SUBMISSION_US[1].fetch_add(waited, Relaxed);
-        }
-    }
 
     /// While the submission left to the host GPU still runs: brings up to
     /// date the buffer copies `next` (the lists that run next) will ask
@@ -720,7 +689,7 @@ fn relay_settle(why: super::lander::Why) -> bool {
     };
     #[cfg(test)]
     drop(shared);
-    take_done().into_iter().for_each(crate::list::recycle);
+    drop(take_done());
     waited
 }
 

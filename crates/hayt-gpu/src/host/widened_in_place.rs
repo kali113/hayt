@@ -14,38 +14,10 @@
 
 use super::HostList;
 
-/// Room a list's widened buffers keep at their close at least, in writes
-/// (24 bytes each), so that small lists never give theirs back.
-const KEEP_MIN: usize = 1 << 12;
 
-/// Empties a widened buffer at its list's close, keeping the room for the
-/// next use (the world's lists need about the same each frame) but not more
-/// than twice what this use needed, `used`: a peak is not kept for good.
-fn empty_kept<T>(v: &mut Vec<T>, used: usize) {
-    v.clear();
-    let keep = used.max(KEEP_MIN).next_power_of_two();
-    if v.capacity() > 2 * keep {
-        v.shrink_to(keep);
-    }
-}
 
 impl HostList {
 
-    /// Empties the widened history and new writes at the list's close,
-    /// keeping their room (with the switch).
-    pub(super) fn empty_widened(&self) {
-        let mut history = self
-            .widened_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let used = history.len();
-        empty_kept(&mut history, used);
-        drop(history);
-        empty_kept(
-            &mut self.widened_new.lock().unwrap_or_else(|e| e.into_inner()),
-            used,
-        );
-    }
 
     /// The widened history (address, bytes per write), where the history
     /// and the buffer of writes not widened yet are, and whether anything

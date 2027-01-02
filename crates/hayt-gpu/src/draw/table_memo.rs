@@ -31,7 +31,6 @@
 //! line would read it.
 
 
-use hayt_shader::ResourceType;
 
 
 
@@ -59,58 +58,11 @@ impl Drop for ModeHere {
     }
 }
 
-/// FNV-1a over the key's words.
-#[derive(Default)]
-pub(super) struct Fnv(u64);
 
-impl std::hash::Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
 
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
 
-    fn write_u64(&mut self, i: u64) {
-        let h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
-        self.0 = (h ^ i).wrapping_mul(0x0000_0100_0000_01b3);
-    }
 
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
 
-/// What a remembered entry depended on beyond the list's epochs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Seen {
-    /// A buffer view, constants or a sampler: the host copies made so far.
-    Buffers(u64),
-    /// A title texture and its host copy (a placed texture's, `placed`).
-    Texture { resource: usize, copy: usize, placed: bool },
-}
-
-#[derive(Clone, Copy)]
-struct Remembered {
-    bytes: [u64; 4],
-    epoch: u64,
-    seen: Seen,
-}
-
-/// A list's remembered entries: (title slot, kind).
-#[derive(Default)]
-pub(super) struct Memo(std::collections::HashMap<(u64, ResourceType), Remembered, std::hash::BuildHasherDefault<Fnv>>);
-
-impl Memo {
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
 
 
 

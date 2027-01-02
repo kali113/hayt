@@ -129,9 +129,6 @@ pub fn run(
         }
     }
     let cfg = hayt_core::Config::load()?;
-    // Before the import registry is first used: it holds the module only
-    // when the host's FidelityFX serves.
-    hayt_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = hayt_loader::prepare(&original)?;
     let prompt_mode = prompt_mode(|key| std::env::var(key).ok());

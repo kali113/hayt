@@ -92,14 +92,6 @@ struct Ran {
     traced: bool,
 }
 
-/// Submissions held off ([`Host::quiet`]).
-pub(crate) struct Quiet<'a> {
-    // Dropped in this order: the mark, the lock, then the test lock.
-    _holding: Holding,
-    _held: std::sync::MutexGuard<'a, u64>,
-    #[cfg(test)]
-    _shared: unwaited::Shared,
-}
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -1188,12 +1180,7 @@ pub(crate) mod tests {
     }
 }
 
-/// mac: list epochs (`HAYT_TABLE_MEMO`): never the same twice.
-static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn next_epoch() -> u64 {
-    NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
-}
 
 type WidenedWrite = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
 
@@ -1401,8 +1388,6 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     }
 }
 
-/// The id of the next host list (see [`HostList::is_node`]).
-static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The name a host list gets with device-removed data on.
 fn list_name(id: u64) -> String {
@@ -1465,8 +1450,6 @@ struct Scratch {
 // SAFETY: the chunk pointers are persistent mappings of upload buffers.
 unsafe impl Send for Scratch {}
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
-const FIRST_SCRATCH_CHUNK: u64 = 64 << 10;
 
 struct ScratchChunk {
     buffer: ID3D12Resource,
@@ -1702,76 +1685,6 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording.
-    pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        // SAFETY: plain object creation.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
-            let prelude_allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let prelude: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &prelude_allocator,
-                None,
-            )?;
-            prelude.Close()?;
-            let id = NEXT_LIST.fetch_add(1, Ordering::Relaxed);
-            name(&list, || list_name(id));
-            Ok(HostList {
-                allocator,
-                depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
-                list,
-                epoch: next_epoch().into(),
-                deferred_epoch: next_epoch().into(),
-                deferred: Mutex::default(),
-                scratch: Mutex::default(),
-                states: Mutex::default(),
-                twins: Mutex::default(),
-                rebind: false.into(),
-                widened_writes: Mutex::default(),
-                widened_pending: Mutex::default(),
-                widened_new: Mutex::default(),
-                widened_sources: Mutex::default(),
-                widened_ready: Mutex::default(),
-                widened_states: Mutex::default(),
-                ours: false.into(),
-                memory_writer: false.into(),
-                prelude: (prelude_allocator, prelude),
-                pipelines: Mutex::default(),
-                memory_programs: Mutex::default(),
-                id,
-                budget: OnceLock::new(),
-                budget_from: Mutex::new(None),
-                arguments: Mutex::new(None),
-                writes: Default::default(),
-                orders: Default::default(),
-                dispatches: Default::default(),
-                native_blockers: Default::default(),
-                native_kinds: Default::default(),
-                native_ops: Default::default(),
-                hoisted: Mutex::default(),
-                clamp_batch: Mutex::new(None),
-                dispatch_batch: Mutex::default(),
-                ab: false.into(),
-                #[cfg(feature = "diagnostics")]
-                notes: Mutex::default(),
-                #[cfg(feature = "diagnostics")]
-                targets: Mutex::default(),
-                #[cfg(feature = "diagnostics")]
-                stamps: OnceLock::new(),
-            })
-        }
-    }
 
     /// Waits until the host fence reaches `value`. The event is only a
     /// wake-up: the fence's completed value decides. Under D3DMetal a
@@ -1913,37 +1826,6 @@ impl Host {
         Ok(())
     }
 
-    /// Holds other threads' submissions off until dropped, around the making
-    /// of a shader-visible host view heap and its fill with null views
-    /// (millions of descriptor copies). Under Wine on D3DMetal, lists other
-    /// threads submitted during such a fill lost their views: their
-    /// shaders' writes were dropped and their reads gave zeros, whatever
-    /// heap the lists bound. Nothing on a thread
-    /// that holds the submission lock already, nor off Wine.
-    pub(crate) fn quiet(&self) -> Option<Quiet<'_>> {
-        if !crate::under_wine() {
-            return None;
-        }
-        if HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
-            // mac: with flights the submission left may still run while
-            // the next one is prepared under the lock: the GPU first.
-            if unwaited::flights::on() {
-                self.stand_beside();
-            }
-            return None;
-        }
-        #[cfg(test)]
-        let _shared = unwaited::shared();
-        let held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        // A submission the host GPU was not waited for has run too.
-        self.stand();
-        Some(Quiet {
-            _holding: Holding::enter(),
-            _held: held,
-            #[cfg(test)]
-            _shared,
-        })
-    }
 
 
 
@@ -2548,18 +2430,7 @@ impl Host {
 }
 
 impl HostList {
-    /// mac: the `HAYT_AB` side (`crate::ab`; false: A) the switches read
-    /// while it records: its title list's, from that list's reset, which
-    /// it takes when it becomes the list's current one (`crate::list`).
-    /// Lists of ours: always A.
-    pub(crate) fn ab(&self) -> bool {
-        self.ab.load(Ordering::Relaxed)
-    }
 
-    /// mac: [`HostList::ab`] from now on.
-    pub(crate) fn set_ab(&self, b: bool) {
-        self.ab.store(b, Ordering::Relaxed);
-    }
 
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -2710,208 +2581,20 @@ impl HostList {
             || node_is_list(None, ansi.as_deref(), &pointers, &name)
     }
 
-    pub(crate) fn close(&self) {
-        crate::indirect::flush(self);
-        self.clamp_done();
-        crate::indirect::dispatch_batch::close(self);
-        self.textures_back();
-        #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
-            let count =
-                (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list
-                    .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
-            }
-        }
-        self.widen_close();
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
-        }
-    }
-
-    /// Only after the list's last submission finished (every one is waited
-    /// for).
-    pub(crate) fn reset(&self) {
-        *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_new.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_ready.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.memory_programs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        #[cfg(feature = "diagnostics")]
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        #[cfg(feature = "diagnostics")]
-        self.targets.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.trim_scratch();
-        self.writes.store(0, Ordering::Relaxed);
-        self.orders.store(0, Ordering::Relaxed);
-        self.dispatches.store(0, Ordering::Relaxed);
-        self.native_blockers.store(0, Ordering::Relaxed);
-        self.native_kinds.store(0, Ordering::Relaxed);
-        self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.own_budget();
-        {
-            let mut hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
-            (hoisted.used, hoisted.at, hoisted.readable) = (0, 0, false);
-        }
-        *self.clamp_batch.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        crate::indirect::dispatch_batch::reset(self);
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
-        self.changed_deferred();
-    }
-
-    /// mac (`HAYT_TABLE_MEMO`): what a remembered texture entry depends
-    /// on in the list changed.
-    pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
-    }
-
-    /// mac: the list's sets of refreshes and slots asked were cleared.
-    fn changed_deferred(&self) {
-        let next = next_epoch();
-        self.deferred_epoch.store(next, Ordering::Relaxed);
-        self.epoch.store(next, Ordering::Relaxed);
-    }
 
 
 
 
-    /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
-    /// The list's first use of a texture records nothing: its prelude brings
-    /// the texture there at submission.
-    /// A depth texture with a writable twin (`crate::twin`) has the side
-    /// the use needs brought up to date first; unordered access moves the
-    /// twin, not the depth texture (nothing returned).
-    pub(crate) fn transition(
-        &self,
-        resource: crate::object::This,
-        wanted: u32,
-    ) -> Option<(ID3D12Resource, u32)> {
-        // One host texture for the whole move (`crate::resource::evict` may
-        // give it up meanwhile; this list then holds it).
-        let copy = crate::resource::host_copy(resource)?;
-        // Unordered access through the twin skips `track` below.
-        copy.note_state(wanted);
-        if let Some(Some(twin)) = copy.twin.get()
-            && crate::twin::route(self, &copy, twin, wanted)
-        {
-            return None;
-        }
-        let wanted = copy.legal_state(wanted);
-        // Cloned (two calls into the host) only for a barrier.
-        self.track(&copy, wanted)
-            .map(|before| (copy.texture.clone(), before))
-    }
-
-    /// The list's state for host texture `copy` becomes `wanted` (a legal
-    /// one): the state it leaves, if that is a change. Nothing for the
-    /// list's first use (its prelude moves the texture there).
-    fn track(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> Option<u32> {
-        copy.note_state(wanted);
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                copy.note_used();
-                if !self.ours.load(Ordering::Relaxed) {
-                    copy.stamp();
-                }
-                v.insert((wanted, wanted, copy.clone()));
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
-                    self.changed_something();
-                }
-                (before != wanted).then_some(before)
-            }
-        }
-    }
 
 
 
-    /// [`HostList::transition`] for a host texture of ours (a twin's
-    /// plane), without twins: the barrier to record, if one is needed.
-    pub(crate) fn move_texture(
-        &self,
-        copy: &std::sync::Arc<crate::resource::HostTexture>,
-        wanted: u32,
-    ) -> Option<D3D12_RESOURCE_BARRIER> {
-        let wanted = copy.legal_state(wanted);
-        let before = self.track(copy, wanted)?;
-        Some(transition(
-            &copy.texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(wanted as i32),
-        ))
-    }
-
-    /// A use of the depth texture `depth` (with a twin) needing `side`
-    /// (`crate::twin::DEPTH` or `TWIN`): whether a copy must be recorded
-    /// now (true: into the depth texture). The list's first use is the
-    /// prelude's to prepare.
-    pub(crate) fn twin_use(
-        &self,
-        depth: &std::sync::Arc<crate::resource::HostTexture>,
-        side: u8,
-        writes: bool,
-    ) -> Option<bool> {
-        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        match twins.entry(std::sync::Arc::as_ptr(depth) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(crate::twin::Use::new(depth, side, writes));
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let copy = o.get_mut().again(side, writes);
-                if copy.is_some() || writes {
-                    self.changed_something();
-                }
-                copy
-            }
-        }
-    }
 
 
-    /// As the list closes: the textures its shaders wrote that are copied
-    /// back go into read-back buffers (`crate::texback::record`).
-    fn textures_back(&self) {
-        const COPY_SOURCE: u32 = 0x800;
-        let wanted = std::mem::take(&mut self.deferred().back_wanted);
-        for target in wanted {
-            if target.valid()
-                && let Some(barrier) = self.move_texture(&target.copy, COPY_SOURCE)
-            {
-                // SAFETY: an open list; the barrier names a live texture.
-                unsafe { self.list.ResourceBarrier(&[barrier]) };
-            }
-            if let Some(back) = crate::texback::record(self, target) {
-                // The native draw replay has no texture readback operation.
-                self.block_native(crate::native_metal::recorder::COPY);
-                self.deferred().texture_backs.push(std::sync::Arc::new(back));
-            }
-        }
-    }
+
+
+
+
+
 
 
 
@@ -2922,10 +2605,6 @@ impl HostList {
     }
 
 
-    /// A copy of ours replaced the compute root signature and pipeline.
-    pub(crate) fn need_rebind(&self) {
-        self.rebind.store(true, Ordering::Relaxed);
-    }
 
 
 
@@ -2936,29 +2615,6 @@ impl HostList {
 
 
 
-    /// Returns widened buffers to common so the CPU can refresh them before
-    /// the next submission.
-    fn widen_close(&self) {
-        // mac: with `HAYT_WIDENED_IN_PLACE=1` the buffers keep their room
-        // for the list's next use, but not a peak's.
-        if crate::mac_switches::widened_in_place_at(self.ab()) {
-            self.empty_widened();
-        } else {
-            self.widened_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            self.widened_new.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        self.widened_pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.widened_ready.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let states = std::mem::take(&mut *self.widened_states.lock().unwrap_or_else(|e| e.into_inner()));
-        for (_, (buffer, before)) in states {
-            if before != D3D12_RESOURCE_STATE_COMMON {
-                // SAFETY: an open list and a live widened buffer.
-                unsafe {
-                    self.list.ResourceBarrier(&[transition(&buffer, before, D3D12_RESOURCE_STATE_COMMON)]);
-                }
-            }
-        }
-    }
 
 
     /// Notes what the command about to be recorded does, as a marker
@@ -3057,11 +2713,6 @@ impl HostList {
         out
     }
 
-    /// Runs `work` once the list has run (each submission), before its
-    /// bottom-of-pipe writes.
-    pub(crate) fn defer_after(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().after.push(Box::new(work));
-    }
 
 
 
@@ -3072,80 +2723,11 @@ impl HostList {
 
 
 
-    /// `len` bytes of upload memory (256-byte aligned) until the list is
-    /// reset: the host GPU address and the CPU pointer.
-    pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (_, _, gpu, data) = self.scratch_in(len, 256)?;
-        Some((gpu, data))
-    }
-
-    /// `len` bytes of upload memory at a multiple of `align` (a power of
-    /// two) until the list is reset: the buffer, the offset in it, the host
-    /// GPU address and the CPU pointer.
-    fn scratch_in(&self, len: u64, align: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
-        let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).checked_next_multiple_of(256)?;
-        if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            self.deferred().uploads.push(buffer.clone());
-            return Some((buffer, 0, gpu, data));
-        }
-        while let Some(chunk) = s.chunks.get(s.current) {
-            if len <= chunk.capacity - s.used.next_multiple_of(align).min(chunk.capacity) {
-                break;
-            }
-            (s.current, s.used) = (s.current + 1, 0);
-        }
-        if s.current == s.chunks.len() {
-            let next = s.chunks.last().map_or(FIRST_SCRATCH_CHUNK, |c| 2 * c.capacity);
-            let capacity = len.next_multiple_of(FIRST_SCRATCH_CHUNK).max(next).min(SCRATCH_CHUNK);
-            let (buffer, data) = host.upload_buffer(capacity)?;
-            name(&buffer, || format!("list scratch {capacity:#x}"));
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            #[cfg(feature = "diagnostics")]
-            tracing::debug!(target: "hayt_gpu::scratch", list = ?std::ptr::from_ref(self),
-                chunk = s.current, requested = len, capacity, "allocated list scratch");
-            s.chunks.push(ScratchChunk { buffer, mapped: data as usize, gpu, capacity });
-            s.used = 0;
-        }
-        let chunk = &s.chunks[s.current];
-        let at = s.used.next_multiple_of(align);
-        let data = (chunk.mapped + at as usize) as *mut u8;
-        let result = (chunk.buffer.clone(), at, chunk.gpu + at, data);
-        s.used = at + len;
-        Some(result)
-    }
-
-    /// Starts the next cycle of scratch at the first chunk and gives up
-    /// the chunks past the one after the last cycle's last (only after the
-    /// list's last submission finished, when the GPU no longer reads them).
-    /// A list so keeps what its last cycle needed, and a cycle a little
-    /// larger does not allocate again, but a rare peak is not kept for good.
-    fn trim_scratch(&self) {
-        let spent = {
-            let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let kept = (s.current + 2).min(s.chunks.len());
-            let spent = s.chunks.split_off(kept);
-            (s.current, s.used) = (0, 0);
-            spent
-        };
-        // Each release is a kernel call, as in [`release_later`].
-        if !spent.is_empty() {
-            release_later(Box::new(spent));
-        }
-    }
 
 
 
-    /// The list's indirect executions charge its own budget (again).
-    pub(crate) fn own_budget(&self) {
-        *self.budget_from.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+
+
 
     /// mac: the list's own budget word as it is now, if this recording
     /// zeroed and charged it (not one it shares with the list before it,
@@ -3174,11 +2756,6 @@ impl HostList {
 
 
 
-    pub(crate) fn block_native(&self, bits: u32) {
-        if crate::native_metal::recorder::on() {
-            self.native_blockers.fetch_or(bits, Ordering::Relaxed);
-        }
-    }
 
 
 
@@ -3191,37 +2768,7 @@ impl HostList {
 
 
 
-    /// Where `clamps` ends: the clamped arguments it wrote for this list
-    /// become readable as indirect arguments.
-    pub(crate) fn clamp_end(&self, clamps: &HostList) {
-        // The batch of clamps first: then its writes are made readable.
-        crate::indirect::flush(clamps);
-        let mut hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
-        if hoisted.used == 0 || hoisted.readable {
-            return;
-        }
-        hoisted.readable = true;
-        let barriers: Vec<_> = hoisted.all[..hoisted.used]
-            .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
-            .collect();
-        // SAFETY: an open list and live buffers.
-        unsafe { clamps.list.ResourceBarrier(&barriers) };
-    }
 
-    /// Where this list ends: its hoisted arguments back to common.
-    fn clamp_done(&self) {
-        let hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
-        if !hoisted.readable {
-            return;
-        }
-        let barriers: Vec<_> = hoisted.all[..hoisted.used]
-            .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
-            .collect();
-        // SAFETY: an open list and live buffers.
-        unsafe { self.list.ResourceBarrier(&barriers) };
-    }
 
 
 
@@ -3817,10 +3364,6 @@ impl Host {
         self.mapped_buffer(size, false)
     }
 
-    /// A buffer in the readback heap, mapped, in the copy-destination state.
-    pub(crate) fn readback_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.mapped_buffer(size, true)
-    }
 
     /// A mapped buffer of `size` bytes: upload memory, or (`readback`)
     /// readback memory in the copy-destination state.

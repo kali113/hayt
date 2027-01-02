@@ -45,7 +45,6 @@
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::batch::SOURCES;
-use crate::host::{HostList,  transition};
 
 
 
@@ -87,31 +86,6 @@ unsafe impl Send for Batches {}
 
 
 
-/// Where `list` closes: no run goes on, and its buffers of clamped records
-/// go back to common.
-pub(crate) fn close(list: &HostList) {
-    let mut b = list.dispatch_batch.lock().unwrap_or_else(|e| e.into_inner());
-    b.open = None;
-    if b.used == 0 {
-        return;
-    }
-    let barriers: Vec<_> = b.buffers[..b.used]
-        .iter()
-        .map(|buffer| transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
-        .collect();
-    // SAFETY: an open list and live buffers, each left in indirect
-    // argument by its last batch.
-    unsafe { list.list.ResourceBarrier(&barriers) };
-    // Moved back: a later close (none is expected) records nothing.
-    b.used = 0;
-    b.at = 0;
-}
 
-/// Where `list` is reset: nothing of its batches is in use.
-pub(crate) fn reset(list: &HostList) {
-    let mut b = list.dispatch_batch.lock().unwrap_or_else(|e| e.into_inner());
-    (b.used, b.at, b.open) = (0, 0, None);
-    b.recent.clear();
-}
 
 

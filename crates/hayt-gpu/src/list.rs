@@ -115,17 +115,6 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<std::sync::Arc<Upload>>>,
-    /// The host lists the calls record into, in order: one, and one more
-    /// for every wait the title records after commands ([`wait`]). Shared
-    /// with the queues that hold them until their waits hold
-    /// (`crate::hold`), so they outlive a list the title releases first.
-    #[cfg(windows)]
-    hosts: std::sync::Mutex<Vec<std::sync::Arc<crate::host::HostList>>>,
-    /// Which of them the calls record into.
-    #[cfg(windows)]
-    segment: std::sync::atomic::AtomicUsize,
-    #[cfg(windows)]
-    state: std::sync::Mutex<crate::draw::State>,
     /// mac: the `HAYT_AB` side (`crate::ab`) taken at creation and at
     /// each reset, which every host list it records into takes
     /// (`crate::host::HostList::ab`): a list is recorded on one side.
@@ -139,40 +128,6 @@ struct List {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-#[cfg(windows)]
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
-}
-
-/// The host list a title list's calls record into (its current segment),
-/// if there is a host GPU.
-#[cfg(windows)]
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    if this.is_null() {
-        return None;
-    }
-    // SAFETY: the title passes one of our lists.
-    let list = unsafe { &*this.cast::<List>() };
-    let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
-    let hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
-    let current: *const crate::host::HostList = std::sync::Arc::as_ptr(hosts.get(k)?);
-    // SAFETY: the list holds this host list until it is reset or released
-    // (an `Arc` does not move it), and the title records into a list from
-    // one thread at a time.
-    Some(unsafe { &*current })
-}
-
-
-
-/// Lists reset or released while a queue still held some of their host
-/// lists: D3D12 lets a list be reset as soon as it is submitted (Grand
-/// Theft Auto VI does, 0-21 times a world frame).
-static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 
 
@@ -182,13 +137,10 @@ static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 
 
-/// Ends the run whose clamps go to the host list before the current one,
-/// if any: that list closes. Before anything that ends the current host
-/// list, or counts who holds the list's host lists.
-#[cfg(windows)]
-fn end_hoist(this: This) {
-    with_state(this, |list, s| s.end_hoist(list));
-}
+
+
+
+
 
 
 
@@ -201,48 +153,11 @@ fn end_hoist(this: This) {
 fn take_side(list: &List) {
     let b = crate::ab::side();
     list.ab.store(b, std::sync::atomic::Ordering::Relaxed);
-    if let Some(first) = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).first() {
-        first.set_ab(b);
-    }
 }
 
 
-/// Host lists [`restart`] left to a queue, back once they ran: the next
-/// ones it hands out (a host list and its allocators are not free to make;
-/// The title resets up to 21 lists a frame while they are held).
-#[cfg(windows)]
-static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
 
-/// A host list a queue has run: one no title list holds any more is reset
-/// and kept for [`restart`].
-#[cfg(windows)]
-pub(crate) fn recycle(list: std::sync::Arc<crate::host::HostList>) {
-    const KEPT: usize = 64;
-    if let Ok(list) = std::sync::Arc::try_unwrap(list) {
-        list.reset();
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.len() < KEPT {
-            spare.push(list);
-        }
-    }
-}
 
-/// What a title list owned that the host list a queue still holds, if any,
-/// may read: its upload memory (list 0x4a0) and its draw state's dynamic
-/// descriptor slots and title-memory page table. Freed once that host list
-/// (the list's last held one, so the last to run) is gone.
-#[cfg(windows)]
-fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<std::sync::Arc<Upload>>, state: crate::draw::State) {
-    struct Kept(#[allow(dead_code)] Vec<std::sync::Arc<Upload>>, #[allow(dead_code)] crate::draw::State);
-    // SAFETY: only dropped, with the host list, after it has run.
-    unsafe impl Send for Kept {}
-    if let Some(held) = to {
-        let kept = Kept(uploads, state);
-        held.defer_after(move || {
-            let _ = &kept;
-        });
-    }
-}
 
 pub(crate) extern "system" fn create_allocator(
     _: This,
@@ -323,27 +238,6 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        hosts: std::sync::Mutex::new(
-            crate::host::host()
-                .and_then(|h| match h.new_list() {
-                    Ok(list) => Some(std::sync::Arc::new(list)),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "no host command list");
-                        None
-                    }
-                })
-                .into_iter()
-                .collect(),
-        ),
-        #[cfg(windows)]
-        segment: Default::default(),
-        #[cfg(windows)]
-        state: {
-            let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
-        },
-        #[cfg(windows)]
         ab: false.into(),
         #[cfg(windows)]
         metal: metal::MetalSlot::new(pipeline),
@@ -377,22 +271,6 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
-    // A queue may still hold some of its host lists; they are its own, and
-    // the last of them takes what the list owned.
-    #[cfg(windows)]
-    if !this.is_null() && object::refs(this) == 1 {
-        end_hoist(this);
-        // SAFETY: the title passes one of our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
-        if held.is_some() {
-            EARLY_RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::debug!("a list released while a queue still holds part of it: that part runs on its own");
-            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-            leave(held, uploads, state);
-        }
-    }
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -438,17 +316,6 @@ fn read_only_transition(b: &Barrier) -> bool {
 }
 
 
-/// Moves a title texture's host copy to `state` in the list, if needed.
-#[cfg(windows)]
-pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(&texture, state);
-        let barrier = crate::host::transition(&texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-    }
-}
 
 
 
