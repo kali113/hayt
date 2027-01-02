@@ -165,9 +165,14 @@ pub(crate) extern "system" fn schedule(
 /// what comes after it may be sent sooner. The second word counts the early sends.
 pub static EARLY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// `as_main`: upstream's way, no group is sent early (`crate::switch_in_play`).
+fn early_word(as_main: bool) -> u32 {
+    u32::from(!as_main)
+}
+
 /// The frame's first submission has come. Every [`EARLY_LOG`] frames: how many groups went early.
 pub(crate) fn first_submission() {
-    EARLY[0].store(1, Ordering::Relaxed);
+    EARLY[0].store(early_word(crate::switch_in_play::as_main(crate::switch_in_play::HAND)), Ordering::Relaxed);
     static FRAMES: AtomicU32 = AtomicU32::new(0);
     static TOLD: AtomicU32 = AtomicU32::new(0);
     if (FRAMES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(EARLY_LOG) {

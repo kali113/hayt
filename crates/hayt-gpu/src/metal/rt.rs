@@ -2276,6 +2276,14 @@ fn size_reuse() -> bool {
 const DEFAULT_REFRESH_EVERY: u32 = 16;
 
 fn refresh_interval() -> u32 {
+    refresh_every(crate::switch_in_play::as_main(crate::switch_in_play::REFIT))
+}
+
+/// `as_main`: upstream's way, no rebuilds (`crate::switch_in_play`).
+fn refresh_every(as_main: bool) -> u32 {
+    if as_main {
+        return 0;
+    }
     if test_switch(1) {
         return u32::from(test_switch(8));
     }
@@ -2288,7 +2296,12 @@ fn refresh_interval() -> u32 {
 /// Non-opaque geometries (word 8 == 0, e.g. foliage/hair/fences) are clean-built
 /// instead to avoid severe traversal cliffs after repeated refits.
 fn blas_allows_refit(words: &[RtGeometry]) -> bool {
-    words.iter().all(|w| w[8] != 0)
+    refits(words, crate::switch_in_play::as_main(crate::switch_in_play::REFIT))
+}
+
+/// `as_main`: upstream's way, all of them (`crate::switch_in_play`).
+fn refits(words: &[RtGeometry], as_main: bool) -> bool {
+    as_main || words.iter().all(|w| w[8] != 0)
 }
 
 /// Spread the first rebuild over the interval, then rebuild every N eligible
@@ -2739,6 +2752,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let refit = eligible && !refresh;
         let updates = if eligible { previous.wrapping_add(1) } else { 0 };
         if job.flags & 0x20 != 0 {
+            crate::switch_in_play::count(&crate::switch_in_play::UPDATES);
             if refit {
                 STAGE3[0].fetch_add(1, Ordering::Relaxed);
             } else if refresh {
@@ -4109,6 +4123,10 @@ mod tests {
         assert_eq!(refresh_interval(), 16);
         let due_count = (0..16u32).filter(|&prev| refresh_due(0x1000, prev, DEFAULT_REFRESH_EVERY)).count();
         assert_eq!(due_count, 1, "periodic clean rebuild triggers once every 16 updates");
+        // As upstream's main has it: every set is updated in place, and none is ever rebuilt.
+        assert!(refits(&[non_opaque], true) && refits(&[opaque, non_opaque], true) && !refits(&[non_opaque], false));
+        assert_eq!((refresh_every(true), refresh_every(false)), (0, 16));
+        assert!((0..64u32).all(|previous| !refresh_due(0x1000, previous, refresh_every(true))));
     }
 
     #[test]

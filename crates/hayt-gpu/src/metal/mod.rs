@@ -1541,6 +1541,7 @@ impl Metal {
     /// height) when known, in Hayt's window. `pq`: the plane is the title's
     /// HDR10 picture (`HAYT_HDR`), shown as it is on the HDR10 layer.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
+        crate::switch_in_play::live::behind(frame);
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;

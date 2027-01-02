@@ -2843,10 +2843,13 @@ impl Recording {
             }
         }
         self.rect_draw = rect;
-        // (A viewport of 16:9 leaves the passes as they are.)
         let film = quad
-            && self.viewports.first().is_some_and(|v| v[2] * 5.0 > v[3] * 9.0)
             && matches!(p.stages.as_slice(), [(vs, _), (ps, Visibility::Pixel)] if crate::video_aspect::film_program(&vs.hash, &ps.hash));
+        if film {
+            crate::switch_in_play::count(&crate::switch_in_play::FILMS);
+        }
+        // (A viewport of 16:9 leaves the passes as they are.)
+        let film = film && self.viewports.first().is_some_and(|v| v[2] * 5.0 > v[3] * 9.0);
         let mut region = None;
         if !self.pass(film, &mut region) {
             self.rect_draw = false;
@@ -4188,6 +4191,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         }
     });
     crate::frame_budget::temporal(desc.input_size, desc.output_size);
+    crate::switch_in_play::count(&crate::switch_in_play::UPSCALES);
     true
 }
 

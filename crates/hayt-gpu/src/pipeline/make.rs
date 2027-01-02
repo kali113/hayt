@@ -398,6 +398,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+            crate::switch_in_play::count(&crate::switch_in_play::SKIPS);
         }
     }
     p.made.get()?.as_ref()

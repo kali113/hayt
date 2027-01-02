@@ -972,6 +972,11 @@ extern "system" fn present(
         frame,
         if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
     );
+    // mac: the next frame may go another way (`crate::switch_in_play`).
+    #[cfg(windows)]
+    if crate::metal::on() {
+        crate::switch_in_play::live::presented(frame);
+    }
     // mac: the auto-exposure's step (`HAYT_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
     // mac: `HAYT_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.

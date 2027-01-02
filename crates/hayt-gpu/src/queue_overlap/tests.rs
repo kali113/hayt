@@ -143,7 +143,7 @@ impl Title {
     fn time(&mut self, id: u32, nodes: &[(Node, u32)], kind: usize, start: u64, end: u64) {
         self.encoder += 1;
         for &(node, ops) in nodes {
-            self.book.rows(&[Row { start, end, submission: id, encoder: self.encoder, node, kind: kind as u32, ops, spare: 0 }]);
+            self.book.rows(&[Row { start, end, submission: id, encoder: self.encoder, node, kind: kind as u32, ops, pipe: 0 }]);
         }
     }
 

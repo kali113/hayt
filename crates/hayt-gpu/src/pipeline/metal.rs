@@ -1037,6 +1037,8 @@ impl MetalPipeline {
                     if names_handles() || encoder_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
+                    #[cfg(windows)]
+                    crate::switch_in_play::live::program(p.handle, &shaders[0].hash);
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
                     let alias_before = reads_counts_elsewhere(&shaders[0].hash);
                     Some(count_made(0, MetalPipeline {

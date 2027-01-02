@@ -153,6 +153,8 @@ pub mod lead;
 mod hold;
 // mac: how much of the title's compute work could run beside its graphics work (measuring only).
 mod queue_overlap;
+// mac: which of our ways costs the GPU time main does not take, switched while the title runs (measuring only).
+mod switch_in_play;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

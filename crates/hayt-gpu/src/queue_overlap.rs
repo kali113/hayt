@@ -5,7 +5,9 @@
 //! for memory values, its bottom-of-pipe writes, its fence Signals and Waits, when) and how long each piece took on
 //! the GPU, and works out the same pieces with graphics and compute on a lane of their own. Nothing here changes what
 //! is submitted. `live` feeds it and writes the text file; this part is plain arithmetic and runs on every host.
-#![cfg_attr(not(windows), allow(dead_code))]
+//!
+//! In this branch its own file is off: `crate::switch_in_play` takes the times and writes another one.
+#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -17,6 +19,16 @@ pub(crate) mod report;
 
 /// A piece of a title's list as it was submitted (a list is cut where it waits); 0: Hayt's own work.
 pub(crate) type Node = u32;
+
+/// The number of a piece on `lane`, the `n`th (from 1 on).
+pub(crate) fn node(n: u32, lane: Lane) -> Node {
+    n << 1 | lane as u32
+}
+
+/// The lane of a piece; `None`: Hayt's own work.
+pub(crate) fn lane_of(node: Node) -> Option<Lane> {
+    (node != 0).then_some(if node & 1 == 0 { Lane::Graphics } else { Lane::Compute })
+}
 
 /// Where a queue's work goes: the graphics queue on one lane, every other queue on the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +44,8 @@ pub(crate) const RENDER: usize = 1;
 pub(crate) const UPSCALE: usize = 2;
 /// A row that ends a command buffer: `ops` is how many its submission had (0: more follow).
 pub(crate) const BUFFER: u32 = 15;
+/// A compute encoder with ray structures in it.
+pub(crate) const RAYS: u32 = 3;
 
 /// What the title did, in the order it happened.
 #[derive(Clone, Debug)]
@@ -71,7 +85,8 @@ pub(crate) struct Row {
     pub(crate) node: Node,
     pub(crate) kind: u32,
     pub(crate) ops: u32,
-    pub(crate) spare: u32,
+    /// What its commands were: 0 none of the title's dispatches, 1 ray structures, else a compute pipeline's number.
+    pub(crate) pipe: u32,
 }
 
 /// A piece with its measured time, ready to be placed.
@@ -497,7 +512,7 @@ impl Book {
                 ops -= n;
                 match self.pieces.get_mut(&r.node) {
                     Some(p) => {
-                        p.time[(r.kind as usize).min(KINDS - 1)] += part;
+                        p.time[if r.kind == RAYS { COMPUTE } else { (r.kind as usize).min(KINDS - 1) }] += part;
                         p.shared += if lanes == [true; 2] { part } else { 0 };
                     }
                     None => self.loose.own += part,

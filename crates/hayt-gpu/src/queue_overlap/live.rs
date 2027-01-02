@@ -14,8 +14,10 @@ use crate::metal::Metal;
 use crate::metal::queue::packets::Mark;
 use crate::queue::Written;
 
-/// Cleared where the library gives no times (no Metal 4 command path): nothing is noted then.
-static ON: AtomicBool = AtomicBool::new(true);
+/// Cleared where the library gives no times (no Metal 4 command path): no work is numbered then.
+pub(crate) static ON: AtomicBool = AtomicBool::new(true);
+/// Whether what the title submits is noted for the book: in tests alone, as `crate::switch_in_play` needs none of it.
+const BOOK: bool = cfg!(test);
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 static NODES: AtomicU32 = AtomicU32::new(1);
 static SUBMISSIONS: AtomicU32 = AtomicU32::new(1);
@@ -30,7 +32,7 @@ fn clock() -> u64 {
 }
 
 fn note(event: Event) {
-    if ON.load(Ordering::Relaxed) {
+    if BOOK && ON.load(Ordering::Relaxed) {
         let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
         if events.len() < EVENTS_MOST {
             events.push(event);
@@ -46,11 +48,14 @@ pub(crate) fn lane(kind: u32) -> Lane {
 /// The title submitted `segment` to `queue`: its number.
 pub(crate) fn submitted(queue: usize, lane: Lane, segment: &Segment) -> Node {
     #[cfg(not(test))]
-    start();
+    crate::switch_in_play::live::start();
     if !ON.load(Ordering::Relaxed) {
         return 0;
     }
-    let node = NODES.fetch_add(1, Ordering::Relaxed);
+    let node = super::node(NODES.fetch_add(1, Ordering::Relaxed), lane);
+    if !BOOK {
+        return node;
+    }
     note(Event::Submitted {
         node,
         queue,
@@ -96,9 +101,12 @@ pub(crate) fn sending(m: &Metal, marks: &[Mark]) -> u32 {
         return 0;
     }
     let id = SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
-    let mut nodes: Vec<Node> = marks.iter().map(|m| m.node).filter(|&n| n != 0).collect();
-    nodes.dedup();
-    note(Event::Sent { id, nodes });
+    crate::switch_in_play::live::sent(id);
+    if BOOK {
+        let mut nodes: Vec<Node> = marks.iter().map(|m| m.node).filter(|&n| n != 0).collect();
+        nodes.dedup();
+        note(Event::Sent { id, nodes });
+    }
     let mut a = QueueOverlapArgs { id: u64::from(id), ..QueueOverlapArgs::new(0, marks.as_ptr() as u64, marks.len() as u64) };
     // SAFETY: the entry's struct; the library reads the marks only while it encodes the submission that follows.
     unsafe { m.queue_overlap(&mut a) };
@@ -106,6 +114,7 @@ pub(crate) fn sending(m: &Metal, marks: &[Mark]) -> u32 {
 }
 
 pub(crate) fn failed(id: u32) {
+    crate::switch_in_play::live::failed(id);
     note(Event::Failed(id));
 }
 
@@ -179,7 +188,7 @@ pub(crate) fn write(m: &Metal, lines: &str) -> bool {
     a.ok != 0
 }
 
-/// Starts the thread, with the title's first submission (a test takes the numbers itself).
+/// Starts the thread. Nothing but a test does in this branch.
 pub(crate) fn start() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -221,7 +230,7 @@ pub(crate) fn start() {
 }
 
 /// Hayt's version, with the commit it was built from where the build knew it.
-fn version() -> String {
+pub(crate) fn version() -> String {
     let version = env!("CARGO_PKG_VERSION");
     match option_env!("HAYT_QUEUE_OVERLAP_COMMIT") {
         Some(commit) if !commit.is_empty() => format!("{version} ({commit})"),
