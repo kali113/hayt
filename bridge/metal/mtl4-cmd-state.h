@@ -71,18 +71,8 @@ enum { MTL4_RT_SIZE_BUF_BYTES = 65536 };
 
 static int mtl4_cmd_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
-#ifdef HAYT_BRIDGE_CONFIG_VERSION
-        if (g_bridge_cfg_set) {
-            on = g_bridge_cfg.metal4_cmd != 0 ? 1 : 0;
-        } else
-#endif
-        {
-            on = (hayt_env_is_1("HAYT_METAL4_CMD")) ? 1 : 0;
-        }
-    }
-    return on;
+    // The only command path on this line (HAYT_METAL4_CMD=0 would leave nothing to submit on).
+    return 1;
 }
 
 static int mtl4_cmd_active(void)
