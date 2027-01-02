@@ -326,6 +326,14 @@ grep -q ": 0 of [1-9][0-9]* changed pages, 0 of [1-9][0-9]* pieces of textures, 
 test -s "$TMP/picture.png"
 say "the same pictures and the same memory"
 
+# As the key does it: from one present to the second after it.
+export HAYT_SCENE_CAPTURE_DIR="$TMP/key"
+run env HAYT_SCENE_CAPTURE_AT=p12
+grep -q "scene captured: .* 2 frames, 4 submissions" "$TMP/scene.log" || { cat "$TMP/scene.log"; exit 1; }
+sh "$tool" last --bridge "$BRIDGE_DYLIB" --loops 2 > "$TMP/key.log" 2>&1 || { cat "$TMP/key.log"; exit 1; }
+[ "$(grep -c ', the captured one$' "$TMP/key.log")" = 2 ] || { cat "$TMP/key.log"; exit 1; }
+say "two whole frames by the key"
+
 # The upscaler keeps pictures of its own that a capture does not hold: it runs, its first picture may differ.
 export HAYT_SCENE_CAPTURE_DIR="$TMP/upscaled"
 SCENE_UPSCALE=1; export SCENE_UPSCALE

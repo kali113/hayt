@@ -100,13 +100,14 @@ static uint32_t sc_memory_of(u64 at, u64 length, struct sc_memory *out)
     uint32_t n = 0;
     while (start < end) {
         mach_vm_address_t region = start; mach_vm_size_t size = 0; natural_t depth = 64;
-        vm_region_submap_info_data_64_t info; mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        // (The short answer: the long one counts the region's pages, 60 us for a region of a GiB.)
+        vm_region_submap_short_info_data_64_t info; mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
         int known = n + 1 < SC_RUNS
             && mach_vm_region_recurse(mach_task_self(), &region, &size, &depth, (vm_region_recurse_info_t)&info, &count) == KERN_SUCCESS
-            && region <= start && info.object_id_full;
+            && region <= start && info.object_id;
         u64 stop = known && region + size < end ? region + size : end;
         // (Memory with no number shares nothing: one of its own.)
-        out[n++] = known ? (struct sc_memory){ stop - start, info.object_id_full, info.offset + (start - region) }
+        out[n++] = known ? (struct sc_memory){ stop - start, (u64)(uint32_t)info.object_id, info.offset + (start - region) }
                          : (struct sc_memory){ stop - start, ~atomic_fetch_add(&unknown, 1), 0 };
         start = stop;
     }
@@ -743,7 +744,7 @@ static void sc_finish(void)
 // --- In front of the entries ------------------------------------------------------------------------------------------
 
 // HAYT_SCENE_CAPTURE_AT=<first>:<count>[:<every>]: these submissions of a program that need present nothing, and the same
-// again every so many (tests).
+// again every so many; =p<n>: as if the key were pressed at present n (tests).
 static u64 sc_asked(u64 number, u64 *count)
 {
     static u64 f, c, e;
@@ -842,12 +843,17 @@ static NTSTATUS sc_present(void *p)
 {
     struct present_args *a = p;
     if (!sc_on()) return present_ct(p);
+    static _Atomic u64 presents;
+    static long long press = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ const char *v = getenv("HAYT_SCENE_CAPTURE_AT"); if (v && v[0] == 'p') press = atoll(v + 1); });
+    if (press >= 0 && atomic_fetch_add(&presents, 1) == (u64)press) atomic_store(&sc_key, 1);
     const u64 words = atomic_exchange_explicit(&sc_words, 0, memory_order_relaxed);
     if (atomic_load(&sc_state) == SC_IDLE) {
         const int key = atomic_exchange(&sc_key, 0);
         if (key || sc_good_moment(a, words)) {
             sc_by_hand = key;
-            sc_frames_left = 3;
+            sc_frames_left = 2;      // (two looks at all shared memory for each submission: a second or two a frame)
             if (key || sc_room(0)) atomic_store(&sc_state, SC_ARMED);
         }
         return present_ct(p);
