@@ -35,7 +35,9 @@ struct qo_mark { uint32_t word, node; };        // from this word on it is the w
 struct qo_args { uint64_t op, at, count, id, now, lost, ok; char text[256]; };
 enum { QO_BUFFER = 15 };
 
-enum { QO_ENCODERS = 1024, QO_SHARES = 2048, QO_HEAPS = 40, QO_ROWS = 65536 };
+// A process gets 32 counter heaps of at most 4096 marks (Apple 10, macOS 27), and others want some too: a few heaps,
+// each cut into places for several command buffers.
+enum { QO_ENCODERS = 512, QO_SHARES = 2048, QO_HEAPS = 9, QO_CUTS = 4, QO_PLACES = QO_HEAPS * QO_CUTS, QO_ROWS = 65536 };
 static os_unfair_lock qo_lock = OS_UNFAIR_LOCK_INIT;
 static struct qo_row *qo_ring;
 static uint64_t qo_in, qo_out, qo_lost;
@@ -67,7 +69,7 @@ static int qo_works(uint64_t kind)
 
 // What is noted for one command buffer.
 struct qo_buffer {
-    int heap;                                   // its counter heap in qo_heaps, -1: none was free
+    int place;                                  // where its marks go, -1: no place was free
     int encoders, shares, open, pending;        // open: the encoder commands go to now, -1: none
     uint32_t submission, node;                  // node: the piece of the command at hand
     uint64_t over;                              // encoders past QO_ENCODERS
@@ -117,7 +119,7 @@ static int qo_open(struct qo_buffer *b, uint32_t kind)
     b->encoder[b->open].lane = 0;
     b->encoder[b->open].until = -1;
     b->encoder[b->open].opener = b->node;
-    return b->heap < 0 ? -1 : b->open;
+    return b->place < 0 ? -1 : b->open;
 }
 
 static int qo_close(struct qo_buffer *b)
@@ -127,7 +129,7 @@ static int qo_close(struct qo_buffer *b)
     // An encoder a command begins and ends by itself.
     if (b->pending && (!b->shares || b->share[b->shares - 1].encoder != (uint32_t)e)) qo_share(b, e, b->node);
     b->open = -1;
-    return b->heap < 0 ? -1 : e;
+    return b->place < 0 ? -1 : e;
 }
 
 static void qo_blind(struct qo_buffer *b) { if (b && b->open >= 0) b->encoder[b->open].blind = 1; }
@@ -186,10 +188,12 @@ static void qo_rows(const struct qo_buffer *b, const uint64_t *ticks, double ns_
     uint64_t *t = calloc(2 * (size_t)b->encoders + 1, sizeof(*t));
     if (!rows || !t) { free(rows); free(t); return; }
     for (int e = 0; ticks && e < b->encoders; e++) {
-        const uint64_t from = ticks[2 * e], to = ticks[2 * e + 1];
-        if (!from || from == ~0ull || to == ~0ull || to < from) continue;
-        t[2 * e] = (uint64_t)((double)from * ns_per_tick);
-        t[2 * e + 1] = (uint64_t)((double)to * ns_per_tick);
+        // A mark the GPU did not write is an old one of another command buffer: it lies outside of this one. (Making
+        // the places invalid in between would say so too, but it also wiped marks next to them that were under way.)
+        const uint64_t from = (uint64_t)((double)ticks[2 * e] * ns_per_tick), to = (uint64_t)((double)ticks[2 * e + 1] * ns_per_tick);
+        if (from + 20000 < began || to > ended + 20000 || to < from) continue;
+        t[2 * e] = from;
+        t[2 * e + 1] = to;
     }
     if (ticks) qo_times(b, t, began, ended);
     const uint32_t first = atomic_fetch_add(&qo_number, (uint32_t)b->encoders + 1);
@@ -213,29 +217,33 @@ static void qo_rows(const struct qo_buffer *b, const uint64_t *ticks, double ns_
 #ifndef QO_TEST
 #if HAYT_HAVE_MTL4
 static __strong id qo_heaps[QO_HEAPS];
-static int qo_free[QO_HEAPS], qo_free_n, qo_made;
+static int qo_free[QO_PLACES], qo_free_n, qo_made;
+#define QO_HEAP(b) ((id<MTL4CounterHeap>)qo_heaps[(b)->place / QO_CUTS])
+#define QO_AT(b, i) ((NSUInteger)((b)->place % QO_CUTS * 2 * QO_ENCODERS + (i)))
 
 static struct qo_buffer *qo_begin(uint32_t submission) API_AVAILABLE(macos(26.0))
 {
     struct qo_buffer *b = malloc(sizeof(*b));
     if (!b) return NULL;
-    b->heap = -1;
+    b->place = -1;
     b->encoders = b->shares = b->pending = 0;
     b->open = -1;
     b->submission = submission;
     b->node = 0;
     b->over = 0;
     os_unfair_lock_lock(&qo_lock);
-    if (qo_free_n) b->heap = qo_free[--qo_free_n];
-    else if (qo_made < QO_HEAPS) b->heap = qo_made++;
+    if (qo_free_n) b->place = qo_free[--qo_free_n];
+    else if (qo_made < QO_PLACES) b->place = qo_made++;
     os_unfair_lock_unlock(&qo_lock);
-    if (b->heap >= 0 && !qo_heaps[b->heap]) {
+    if (b->place >= 0 && !qo_heaps[b->place / QO_CUTS]) {
         MTL4CounterHeapDescriptor *d = [MTL4CounterHeapDescriptor new];
         d.type = MTL4CounterHeapTypeTimestamp;
-        d.count = 2 * QO_ENCODERS;
-        qo_heaps[b->heap] = [device newCounterHeapWithDescriptor:d error:nil];
-        if (!qo_heaps[b->heap]) b->heap = -1;       // its place stays empty: no second try for every submission
-        else [(id<MTL4CounterHeap>)qo_heaps[b->heap] invalidateCounterRange:NSMakeRange(0, 2 * QO_ENCODERS)];
+        d.count = 2 * QO_ENCODERS * QO_CUTS;
+        NSError *error = nil;                       // the driver writes to it unasked: nil in its place is a crash
+        id<MTL4CounterHeap> heap = [device newCounterHeapWithDescriptor:d error:&error];
+        [heap invalidateCounterRange:NSMakeRange(0, d.count)];
+        qo_heaps[b->place / QO_CUTS] = heap;
+        if (!heap) b->place = -1;                   // not given back: no second try for every submission
     }
     return b;
 }
@@ -251,10 +259,9 @@ static struct qo_buffer *qo_begin_next(const struct qo_buffer *b, uint32_t submi
 static void qo_give_back(struct qo_buffer *b) API_AVAILABLE(macos(26.0))
 {
     if (!b) return;
-    if (b->heap >= 0) {
-        if (b->encoders) [(id<MTL4CounterHeap>)qo_heaps[b->heap] invalidateCounterRange:NSMakeRange(0, 2 * (NSUInteger)b->encoders)];
+    if (b->place >= 0) {
         os_unfair_lock_lock(&qo_lock);
-        qo_free[qo_free_n++] = b->heap;
+        qo_free[qo_free_n++] = b->place;
         os_unfair_lock_unlock(&qo_lock);
     }
     free(b);
@@ -266,28 +273,27 @@ static void qo_over(struct qo_buffer *b, uint32_t of, double began, double ended
     if (!b) return;
     static double ns_per_tick;
     if (ns_per_tick == 0) { const uint64_t f = [device queryTimestampFrequency]; ns_per_tick = f ? 1e9 / (double)f : 1; }
-    NSData *d = b->heap >= 0 && b->encoders ? [(id<MTL4CounterHeap>)qo_heaps[b->heap] resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)b->encoders)] : nil;
+    NSData *d = b->place >= 0 && b->encoders ? [QO_HEAP(b) resolveCounterRange:NSMakeRange(QO_AT(b, 0), 2 * (NSUInteger)b->encoders)] : nil;
     qo_rows(b, d.length >= (NSUInteger)b->encoders * 16 ? d.bytes : NULL, ns_per_tick, of,
             (uint64_t)(began * 1e9), (uint64_t)(ended * 1e9));
     qo_give_back(b);
 }
 
-#define QO_HEAP(b) ((id<MTL4CounterHeap>)qo_heaps[(b)->heap])
 #define QO_OPEN_C(b, e) do { \
     const int _q = qo_open(b, 0); \
-    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:QO_HEAP(b) atIndex:(NSUInteger)(2 * _q)]; \
+    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:QO_HEAP(b) atIndex:QO_AT(b, 2 * _q)]; \
 } while (0)
 #define QO_CLOSE_C(b, e) do { \
     const int _q = qo_close(b); \
-    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:QO_HEAP(b) atIndex:(NSUInteger)(2 * _q + 1)]; \
+    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:QO_HEAP(b) atIndex:QO_AT(b, 2 * _q + 1)]; \
 } while (0)
 #define QO_OPEN_R(b, e) do { \
     const int _q = qo_open(b, 1); \
-    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:QO_HEAP(b) atIndex:(NSUInteger)(2 * _q)]; \
+    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:QO_HEAP(b) atIndex:QO_AT(b, 2 * _q)]; \
 } while (0)
 #define QO_CLOSE_R(b, e) do { \
     const int _q = qo_close(b); \
-    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:QO_HEAP(b) atIndex:(NSUInteger)(2 * _q + 1)]; \
+    if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:QO_HEAP(b) atIndex:QO_AT(b, 2 * _q + 1)]; \
 } while (0)
 #endif // HAYT_HAVE_MTL4
 

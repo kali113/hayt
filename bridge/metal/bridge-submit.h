@@ -62,6 +62,7 @@ static void draw_runs_note(const u64 *w, u64 words)
 #if HAYT_HAVE_MTL4
 #include "rt-lane.h"
 #endif
+#include "queue-overlap.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"

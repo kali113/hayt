@@ -155,6 +155,24 @@ int main(int argc, char **argv)
             }
             CHECK(shared == 1, "the encoder of pieces 4 and 5");
             CHECK(!take(), "rows came twice");
+            // Many in flight, each of them in six command buffers: all find a place for their marks.
+            u64 last = 0;
+            for (int i = 0; i < 40; i++) {
+                for (int k = 0; k < 6; k++) { piece((uint32_t)(20 + k)); fill(0, BYTES, (u64)k); if (k < 5) { s[n++] = 42ull | (2ull << 16); s[n++] = 0; } }
+                last = submit((uint32_t)(100 + i));
+            }
+            CHECK(done(last), "the GPU did not finish");
+            u64 timed = 0, untimed = 0, ends = 0;
+            for (int i = 0; i < 2000 && ends < 40; i++, usleep(1000)) {
+                count = take();
+                for (u64 k = 0; k < count; k++) {
+                    if (rows[k].kind == 15) ends += rows[k].ops == 6;
+                    else if (rows[k].start) timed++;
+                    else untimed++;
+                }
+            }
+            printf("  240 command buffers: %llu with times, %llu without\n", timed, untimed);
+            CHECK(ends == 40 && timed + untimed == 240 && timed == 240, "%llu submissions came back, %llu command buffers without times", ends, untimed);
 
             // The file.
             struct qo_args f = { .op = 3, .at = (u64)(uintptr_t)argv[2], .count = 10 };
