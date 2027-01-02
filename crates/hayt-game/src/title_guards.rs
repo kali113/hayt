@@ -55,12 +55,14 @@
 //!   end nothing checks ([`release_lists`]).
 //! - Shelf goods: not counted as moving in every frame by the ray-traced light
 //!   ([`drawn_steps`]).
+//! - Aiming: no extra range of what is drawn ([`aim_range`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
 //! `HAYT_TITLE_GUARDS=0` leaves all of them out.
 
 mod asm;
+mod aim_range;
 mod child_entities;
 mod collider_tables;
 mod collisions;
@@ -302,7 +304,8 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 39] = [
+    let guards: [(&str, Place); 40] = [
+    let guards: [(&str, Place); 38] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -342,6 +345,7 @@ pub unsafe fn install(base: usize, size: usize) {
         ("mixer clears", mixer_clears::place),
         ("lists of records given back", release_lists::place),
         ("shelf goods", drawn_steps::place),
+        ("range while aiming", aim_range::place),
     ];
     let count = guards.len();
     let mut placed = 0;
