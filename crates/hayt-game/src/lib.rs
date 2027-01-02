@@ -12,6 +12,7 @@ pub mod cityhash;
 pub mod early_submit;
 pub mod gi_ultra;
 pub mod handle_table;
+pub mod high_fps;
 pub mod hooks;
 // The title functions of mip streaming that name memory (`HAYT_MIPS_ON_CARD`).
 pub mod mips;
