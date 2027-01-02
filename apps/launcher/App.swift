@@ -1209,6 +1209,11 @@ struct Launcher: View {
                                             text: "Queued after shaders",
                                             tint: ibad
                                         )
+                                    } else if s.restRunning {
+                                        TelemetryChip(
+                                            text: s.restProgress.map { "Going on quietly · \($0.pct)%" } ?? "Going on quietly",
+                                            tint: ibad
+                                        )
                                     } else {
                                         TelemetryChip(
                                             text: "Optional · \(s.preparePipelinesTimeEstimate)",
@@ -1219,7 +1224,9 @@ struct Launcher: View {
                                 Text(
                                     s.prepareAllPipelinesAfterPrewarm
                                         ? "Will start automatically as soon as base shaders finish."
-                                        : "Builds GPU pipelines upfront to prevent missing water, surfaces, and first-launch pop-in."
+                                        : s.restRunning
+                                            ? RestPreparation.statusText(s.restProgress)
+                                            : "Builds GPU pipelines upfront to prevent missing water, surfaces, and first-launch pop-in."
                                 )
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.74))
@@ -1236,7 +1243,7 @@ struct Launcher: View {
                                     s.requestPrepareAllPipelines()
                                 } label: {
                                     Label(
-                                        s.isWarmingBaseShaders ? "Queue after shaders" : "Prepare now",
+                                        s.isWarmingBaseShaders ? "Queue after shaders" : s.restRunning ? "Full speed" : "Prepare now",
                                         systemImage: "cpu"
                                     )
                                 }

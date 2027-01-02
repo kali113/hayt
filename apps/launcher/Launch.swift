@@ -1081,6 +1081,26 @@ enum PreparePipelinesPrompt {
     }
 }
 
+/// The pipelines no session has used yet, made quietly while the launcher is open and the title is not running. Play
+/// never waits for it: what it has made so far is kept when it is stopped.
+enum RestPreparation {
+    static func shouldRun(ready: Bool, running: Bool, blocked: Bool, prewarmDisabled: Bool, alreadyPrepared: Bool, lowPower: Bool, freeBytes: Int64?) -> Bool {
+        guard ready, !running, !blocked, !prewarmDisabled, !alreadyPrepared, !lowPower else { return false }
+        // All of them take about 3 GB; a nearly full disk is left alone.
+        return (freeBytes ?? 0) >= 15 << 30
+    }
+
+    /// A third of the cores, so that the Mac stays usable and cool.
+    static func jobs(cores: Int) -> Int { min(8, max(2, cores / 3)) }
+
+    static func statusText(_ progress: PrewarmProgress?) -> String {
+        guard let progress, progress.stage == "pipelines", progress.total > 0 else {
+            return "Getting places you haven't visited ready. You can play at any time."
+        }
+        return "Getting places you haven't visited ready: \(progress.done.formatted()) of \(progress.total.formatted()) effects. You can play at any time."
+    }
+}
+
 struct Settings: Codable {
     var exe = ""
     var folder = ""

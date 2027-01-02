@@ -318,7 +318,9 @@ final class Session: ObservableObject {
         defer { importing = false }
         settings = confirmed.settings
     }
-    @Published var running = false
+    @Published var running = false {
+        didSet { if running != oldValue { updateRestPreparation() } }
+    }
     @Published var settingUp = false
     @Published var setupKind: SetupKind?
     @Published var setupProgress: SetupProgress?
@@ -360,7 +362,13 @@ final class Session: ObservableObject {
     @Published var experimentCardDismissed = false
     @Published var preparedAllPipelinesFingerprints: [String] = []
     @Published var preparePipelinesHintDismissed = false
-    @Published var prewarmState: PrewarmGateState = .idle
+    @Published var prewarmState: PrewarmGateState = .idle {
+        didSet { if prewarmState != oldValue { updateRestPreparation() } }
+    }
+    /// The quiet preparation of everything else is under way (`RestPreparation`), and how far it is.
+    @Published var restRunning = false
+    @Published var restProgress: PrewarmProgress?
+    private var restTask: Process?
     @Published var prewarmMode = "auto"
     @Published var prepareAllPipelinesAfterPrewarm = false
     @Published var prewarmHasEarlyPipelines = false
@@ -1423,6 +1431,71 @@ final class Session: ObservableObject {
         }
     }
 
+    /// Starts the quiet preparation when nothing else is to do, and stops it when something is.
+    private func updateRestPreparation() {
+        let volume = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard RestPreparation.shouldRun(
+            ready: prewarmState == .warm,
+            running: running || settingUp,
+            blocked: needsSetup || mastUpgradeBlocksPlay || fsrUpdateBlocksPlay || isMemoryHardBlocked || settings.exe.isEmpty,
+            prewarmDisabled: settings.prewarmDisabled,
+            alreadyPrepared: hasPreparedAllPipelinesForCurrentConfig,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            freeBytes: volume?.volumeAvailableCapacityForImportantUsage
+        ) else {
+            stopRestPreparation()
+            return
+        }
+        guard restTask == nil else { return }
+        let fingerprint = currentPrewarmFingerprint()
+        let p = settings.prewarmProcess(root: root, mode: "pipelines", backgroundJobs: RestPreparation.jobs(cores: ProcessInfo.processInfo.activeProcessorCount))
+        p.qualityOfService = .utility
+        let output = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = output
+        p.standardInput = FileHandle.nullDevice
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+            guard let progress = lines.compactMap({ PrewarmProgress.parse(line: String($0)) }).last else { return }
+            DispatchQueue.main.async {
+                guard let self, self.restTask === p else { return }
+                self.restProgress = progress
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            output.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                guard let self, self.restTask === proc else { return }
+                self.restTask = nil
+                self.restRunning = false
+                self.restProgress = nil
+                // A failure is not shown: the title runs without, and the next start of the launcher tries again.
+                if proc.terminationReason == .exit, proc.terminationStatus == 0 {
+                    self.recordPreparedAllPipelines(fingerprint: fingerprint)
+                }
+            }
+        }
+        do {
+            try p.run()
+            restTask = p
+            restRunning = true
+        } catch {
+            restTask = nil
+        }
+    }
+
+    private func stopRestPreparation() {
+        guard let p = restTask else { return }
+        restTask = nil
+        restRunning = false
+        restProgress = nil
+        if p.isRunning {
+            Self.terminateProcessTree(rootPid: p.processIdentifier)
+        }
+    }
+
     private func consumePrewarmChunk(_ chunk: String) {
         prewarmLogTail = String((prewarmLogTail + chunk).suffix(600))
         prewarmLineBuffer += chunk
@@ -1503,6 +1576,7 @@ final class Session: ObservableObject {
     }
 
     func cancelBackgroundPrewarm(resetToIdle: Bool = false) {
+        stopRestPreparation()
         prewarmTimer?.invalidate()
         prewarmTimer = nil
         prewarmCancelTimer?.invalidate()

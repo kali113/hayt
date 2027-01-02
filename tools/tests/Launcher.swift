@@ -1531,6 +1531,24 @@ struct LauncherTests {
         precondition(!dsInheritedOff.padActive("HAYT_DUALSENSE_NOTCH", parent: ["HAYT_DUALSENSE": "0"]))
         precondition(dsInheritedOff.padDefault(PadOptions.byKey["HAYT_DUALSENSE"]!, parent: ["HAYT_DUALSENSE": "0"]) == "Inherited · Off")
 
+        // The quiet preparation runs only when the base is ready and nothing else wants the Mac.
+        let rest = { (ready: Bool, running: Bool, blocked: Bool, off: Bool, done: Bool, low: Bool, free: Int64?) in
+            RestPreparation.shouldRun(ready: ready, running: running, blocked: blocked, prewarmDisabled: off, alreadyPrepared: done, lowPower: low, freeBytes: free)
+        }
+        precondition(rest(true, false, false, false, false, false, 100 << 30))
+        precondition(!rest(false, false, false, false, false, false, 100 << 30))
+        precondition(!rest(true, true, false, false, false, false, 100 << 30))
+        precondition(!rest(true, false, true, false, false, false, 100 << 30))
+        precondition(!rest(true, false, false, true, false, false, 100 << 30))
+        precondition(!rest(true, false, false, false, true, false, 100 << 30))
+        precondition(!rest(true, false, false, false, false, true, 100 << 30))
+        precondition(!rest(true, false, false, false, false, false, 10 << 30))
+        precondition(!rest(true, false, false, false, false, false, nil))
+        precondition([1, 8, 12, 18, 32].map(RestPreparation.jobs) == [2, 2, 4, 6, 8])
+        let restLine = RestPreparation.statusText(PrewarmProgress.parse(line: "hayt-prewarm: stage=pipelines done=519 total=900 pct=57 elapsed_s=9"))
+        precondition(restLine.contains("519 of 900"))
+        precondition(!RestPreparation.statusText(nil).contains(" of "))
+
         // 31. Play hero PreparePipelinesPrompt visibility & RAM/warmness timing estimates
         for visibleState in [
             PrewarmGateState.idle,
