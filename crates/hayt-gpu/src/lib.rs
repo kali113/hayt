@@ -151,6 +151,8 @@ pub mod lamps;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod lead;
 mod hold;
+// mac: how much of the title's compute work could run beside its graphics work (measuring only).
+mod queue_overlap;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
