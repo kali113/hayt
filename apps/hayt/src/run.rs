@@ -850,6 +850,10 @@ pub fn run(
     // (`HAYT_RAIN_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::title_fixes::install(image.base()) };
+    // Crashes, a freeze and lost saves of the title's own (`HAYT_HIT_FIX` and
+    // the others in `title_faults`; on by default).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { hayt_game::title_faults::install(image.base()) };
     // Opt-in: less contention on the title's lock, job queue and frame allocator (`HAYT_SPIN_FIXES=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::spin_fixes::install(image.base()) };
