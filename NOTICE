@@ -82,6 +82,10 @@ Adapted code
   by page in the fullest step they fit in, and empty steps kept, adapted from
   Silica (https://github.com/Silica01/Silica, commits 1072166 and dcd823e,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/aim_range.rs: no extra selection range
+  while aiming, adapted from Tequila (https://github.com/recompdev/tequila,
+  GPL-3.0-or-later), which has it from Rum (commit 37a5c331a0) and PengVIn
+  (commit d6752affce), changed for Hayt.
 - apps/hayt/src/steady_areas.rs: places the title's scripts name now and then
   stay named in between, adapted from Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
