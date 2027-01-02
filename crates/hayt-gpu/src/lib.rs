@@ -29,10 +29,10 @@ mod ambient;
 #[cfg(windows)]
 mod ambient_estimate;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ambient_estimate_set;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod ambient_set;
 #[cfg(windows)]
 mod alias;
@@ -40,7 +40,7 @@ mod alias;
 #[cfg(windows)]
 mod alpha_light;
 // Plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod alpha_light_set;
 // mac: stage 2's GPU side (`HAYT_ALIAS_PHYSICAL=gpu`).
 #[cfg(windows)]
