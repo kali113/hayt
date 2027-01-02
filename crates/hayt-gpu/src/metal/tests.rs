@@ -1696,6 +1696,69 @@ fn work_of_three_queues_runs_one_behind_the_other_and_is_timed() {
     println!("{text}");
 }
 
+/// The whole of `crate::switch_in_play` with made-up frames and short turns: what ours costs more than one variant is
+/// found and put in the file, and nothing is claimed of a variant that costs the same. By hand, with
+/// HAYT_MTL4_QUEUE_RECOVERY=0 in the environment Wine is started with (as
+/// [`the_queue_overlap_file_grows_every_ten_seconds`]).
+#[test]
+#[ignore = "15 s, and needs HAYT_MTL4_QUEUE_RECOVERY=0 from outside"]
+fn the_switch_in_play_finds_what_ours_costs_more() {
+    use crate::switch_in_play::{Facts, LANE, SERIAL, Timing, live};
+    const NAME: &str = "the_switch_in_play_finds_what_ours_costs_more";
+    let Some(m) = bridge(NAME) else { return };
+    if let Err(about) = crate::queue_overlap::live::about(m) {
+        println!("SKIPPED {NAME}: no Metal 4 command path ({about})");
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let Some(path) = super::unix_path(folder.path()).filter(|p| p.starts_with('/')) else {
+        println!("SKIPPED {NAME}: the library has no name for a folder here");
+        return;
+    };
+    let path: &'static std::ffi::CStr = Box::leak(std::ffi::CString::new(path).unwrap().into_boxed_c_str());
+    let work = ThreeQueues::new(m);
+    let errors = m.errors();
+    let ms = 1_000_000;
+    let timing = Timing { turn: 320 * ms, settle: 60 * ms, first: 200 * ms, again: 100 * ms, away: 60 * ms, least: 100 * ms, frames: 5 };
+    live::run(timing, Some(path));
+    let file = folder.path().join("switch-in-play.txt");
+    let begun = Instant::now();
+    let (mut f, mut bits, mut seen, mut text) = (0, 0, std::collections::BTreeSet::new(), String::new());
+    while begun.elapsed() < Duration::from_secs(40) {
+        f += 1;
+        // A cost of its own with every frame that does not go as main has it.
+        let extra = if bits & SERIAL == 0 { 8 } else { 0 };
+        let mut s = crate::list::metal::Segment::default();
+        s.after = vec![(work.words.at as u64 + 128, crate::queue::Written::Value(f), 8)];
+        work.compute(&mut s.stream, 2 + extra);
+        work.draw(&mut s.stream, 3);
+        s.stream.sealed();
+        queue::hold(0x1000, std::sync::Arc::new(s));
+        wait_for_word(work.words.at as u64 + 128, f);
+        // A break in the middle, as a menu is.
+        let menu = (4000..4500).contains(&(begun.elapsed().as_millis() as u64));
+        let facts = Facts { upscaled: !menu, draws: 3000, rays: true, updates: 9, ..Facts::default() };
+        bits = live::presented_as(f, facts);
+        seen.insert(bits);
+        if f % 64 == 0 {
+            text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.contains("compute program:\n   COSTS") && text.contains("- 100 %") {
+                break;
+            }
+        }
+    }
+    println!("{f} frames, {:.1} s\n{text}", begun.elapsed().as_secs_f64());
+    assert_eq!(m.errors(), errors);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, SERIAL, 2, LANE, 8, 31]);
+    let verdict = |v: &str| text.split(v).nth(1).and_then(|t| t.lines().nth(1)).unwrap_or("").trim().to_owned();
+    assert!(verdict("1. A barrier").starts_with("COSTS"), "{text}");
+    assert!(verdict("5. All of these").starts_with("COSTS"), "{text}");
+    for same in ["2. Ray", "3. Ray", "4. Lists"] {
+        assert!(!verdict(same).starts_with("COSTS") || verdict(same).starts_with("COSTS 0."), "{same}: {text}");
+    }
+    assert!(text.contains("menu or loading: ") && !text.contains(" 0 counted"), "{text}");
+}
+
 // The upscales of the FidelityFX stand-in (`HAYT_FIDELITYFX_METALFX`).
 #[cfg(hayt_dxc_metal)]
 #[test]
