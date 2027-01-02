@@ -220,7 +220,7 @@ int main(void)
     al_settle();
     is(had && !al_state.needs && al_state.nr == nr && !al_sums[0].n && !al_sums[1].n, "a picture after a gap is not counted");
 
-    // A picture handed over in many small groups (HAYT_EARLY_SUBMIT) is known whole up to AL_PARTS, each part by its own number; one part more and it is not
+    // A picture handed over in many small groups is known whole up to AL_PARTS, each part by its own number; one part more and it is not
     memset(al_ring, 0, sizeof al_ring);
     al_presents(1, 700);
     al_takes(0);

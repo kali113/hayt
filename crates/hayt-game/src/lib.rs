@@ -9,7 +9,6 @@
 #[path = "../../hayt-loader/src/order_probe.rs"]
 mod order_probe;
 pub mod cityhash;
-pub mod early_submit;
 pub mod gi_ultra;
 pub mod handle_table;
 pub mod high_fps;

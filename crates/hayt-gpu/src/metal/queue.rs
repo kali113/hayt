@@ -1679,9 +1679,6 @@ fn upload_viewed() {
     static UPLOADS: crate::frame::FrameUploads = crate::frame::FrameUploads::new();
     let frame = crate::frame::current();
     UPLOADS.run(frame, |full| {
-        if full {
-            crate::frame::first_submission();
-        }
         queue_uploads(frame, full);
     });
 }

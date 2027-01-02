@@ -994,7 +994,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_NO_APP_NAP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BUFFER_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_SERIAL_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "pipeline", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_SERIAL_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BARRIER_AFTER_PIPES", category: SettingCategory::EngineBaseline, default_value: "d511f57ab09c0a90,a1f6cdf8874960a9", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BARRIER_FILTER", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SCOPED_BARRIERS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1316,8 +1316,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TEXTURE_RECORDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_STALE_JOBS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_EMPTY_READS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    // Experiment, not run in the game: sends the title's finished lists in smaller groups (`hayt_game::early_submit`).
-    SettingSpec { key: "HAYT_EARLY_SUBMIT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_INSTANCE_LIST_GUARD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TITLE_GUARDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FIRST_LEVEL", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2604,10 +2602,6 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // Redstone's two networks go to the Neural Engine (out of process). Dropped again further down without
         // Redstone frame generation.
         set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy("apple10-redstone-neural"));
-        // Ray structures are built beside the drawing that follows them (bridge/metal/rt-lane.h). Not measured by us.
-        if h.gpu_family == 10 && h.macos_major >= 26 {
-            set(&mut entries, "HAYT_MTL4_RT_LANE", "1", ValueSource::HardwarePolicy("apple10-rt-lane"));
-        }
     }
 
     // Only Apple 11 (M6) promises that SIMD groups waiting on each other get on (Apple's feature tables, October 2026):
@@ -4273,7 +4267,6 @@ mod tests {
                             "HAYT_EMPTY_READS",
                             "HAYT_TITLE_GUARDS",
                             "HAYT_INSTANCE_LIST_GUARD",
-                            "HAYT_EARLY_SUBMIT",
                             "HAYT_METAL_OCCLUSION",
                             "HAYT_CHARACTER_GRAPH",
                             "HAYT_METAL_TILE_KINDS",
@@ -5356,24 +5349,23 @@ mod tests {
         assert_eq!(redstone_math_for_host(11), 1);
     }
 
-    /// Compute encoders overlap within one pipeline and the bridge orders a
-    /// change of pipeline itself, rather than every dispatch serialized or
-    /// left to the title's barriers alone (which white-screened frames
-    /// without a targeted barrier after the exposure clear).
+    /// The title's own barriers order its compute work, with one more after each program of
+    /// `HAYT_METAL_BARRIER_AFTER_PIPES`. A barrier at every change of pipeline keeps the GPU from running
+    /// dispatches side by side that the title lets overlap.
     #[test]
-    fn serial_compute_defaults_to_pipeline_mode() {
+    fn compute_is_ordered_by_the_titles_barriers() {
         for gpu_family in [7u32, 8, 9, 10] {
             let r = resolve(&ResolveInput {
                 host: HostCaps { gpu_family, ..HostCaps::default() },
                 ..Default::default()
             });
-            assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "pipeline", "family {gpu_family}");
+            assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "0", "family {gpu_family}");
         }
         // An explicit choice still wins.
         let mut env = BTreeMap::new();
-        env.insert("HAYT_METAL_SERIAL_COMPUTE".to_owned(), "0".to_owned());
+        env.insert("HAYT_METAL_SERIAL_COMPUTE".to_owned(), "pipeline".to_owned());
         let r = resolve(&ResolveInput { host: HostCaps::default(), explicit_env: env, ..Default::default() });
-        assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "0");
+        assert_eq!(r.get("HAYT_METAL_SERIAL_COMPUTE"), "pipeline");
     }
 
     /// The exposure histogram's clear and the distant lit windows' culling
@@ -6455,7 +6447,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_gets_neural_redstone_and_the_rt_lane() {
+    fn m5_gets_neural_redstone_and_builds_rays_in_order() {
         let resolve_for = |gpu_family, macos_major, fg: &str| {
             let host = HostCaps { gpu_family, ram_gb: 64, macos_major, redstone_installed: true, ..HostCaps::default() };
             let env = BTreeMap::from([("HAYT_METALFX_FG".to_owned(), fg.to_owned())]);
@@ -6463,10 +6455,8 @@ mod tests {
         };
         let m5 = resolve_for(10, 26, "redstone");
         assert_eq!(m5.get("HAYT_REDSTONE_NEURAL"), "3");
-        assert_eq!(m5.get("HAYT_MTL4_RT_LANE"), "1");
+        assert_eq!(m5.get("HAYT_MTL4_RT_LANE"), "");
         assert_eq!(resolve_for(10, 26, "1").get("HAYT_REDSTONE_NEURAL"), "0");
-        assert_eq!(resolve_for(10, 15, "redstone").get("HAYT_MTL4_RT_LANE"), "");
-        assert_eq!(resolve_for(9, 26, "redstone").get("HAYT_MTL4_RT_LANE"), "");
     }
 
     #[test]

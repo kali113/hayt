@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -160,26 +160,6 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// What the title's early sends go by (`hayt_game::early_submit`): whether the frame's first submission has
-/// come, which brings all viewed textures up to date once a frame. It keeps its usual moment so, and only
-/// what comes after it may be sent sooner. The second word counts the early sends.
-pub static EARLY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-
-/// The frame's first submission has come. Every [`EARLY_LOG`] frames: how many groups went early.
-pub(crate) fn first_submission() {
-    EARLY[0].store(1, Ordering::Relaxed);
-    static FRAMES: AtomicU32 = AtomicU32::new(0);
-    static TOLD: AtomicU32 = AtomicU32::new(0);
-    if (FRAMES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(EARLY_LOG) {
-        let sent = EARLY[1].load(Ordering::Relaxed);
-        let more = sent.wrapping_sub(TOLD.swap(sent, Ordering::Relaxed));
-        if more != 0 {
-            tracing::info!("early submit: {:.1} groups of lists a frame sent early", f64::from(more) / f64::from(EARLY_LOG));
-        }
-    }
-}
-const EARLY_LOG: u32 = 1800;
-
 /// Who brings the viewed textures up to date before a submission (`metal::queue`).
 #[cfg(any(windows, test))]
 pub(crate) struct FrameUploads {
@@ -325,8 +305,6 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
-        // The new frame's first submission is still to come.
-        EARLY[0].store(0, Ordering::Relaxed);
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         crate::anti_lag::begins(frame);
