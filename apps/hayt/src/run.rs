@@ -854,6 +854,10 @@ pub fn run(
     // the others in `title_faults`; on by default).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::title_faults::install(image.base()) };
+    // Rain drops, fades and the rate told to scripts above 30 frames a second
+    // (`HAYT_DROP_FADE_FIX` and the others in `high_fps`; on by default).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { hayt_game::high_fps::install(image.base()) };
     // Opt-in: less contention on the title's lock, job queue and frame allocator (`HAYT_SPIN_FIXES=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::spin_fixes::install(image.base()) };

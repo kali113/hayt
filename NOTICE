@@ -223,6 +223,11 @@ Fixes of the title's own faults adapted from Tequila 2.0.0
 crates/hayt-game/src/title_faults.rs. Tequila names where each came from:
 Mandy (the missing part, the bone race), Hustler AMD (the bone race), OreoFR
 and Coroq (the doors), and EngineHook (the light cache and the save).
+High frame rate fixes adapted from Tequila 2.0.0
+(github.com/recompdev/tequila, GPL-3.0-or-later), in
+crates/hayt-game/src/high_fps.rs: rain drops and fades, whose places and method
+Tequila has from EngineHook (GPL-3.0-or-later), and the rate told to scripts,
+from Coroq (GPL-3.0-or-later).
 
 ----------------------------------------------------------------------
 AMD FidelityFX SDK 1.1.4 (optical flow)
