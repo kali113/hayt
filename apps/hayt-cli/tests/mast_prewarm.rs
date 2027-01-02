@@ -42,6 +42,8 @@ set -eu
 [ "$1" = translate ] && [ "$2" = --cache ] || exit 1
 printf 'native cache=%s\n' "${HAYT_CACHE_DIR-}"
 printf 'native metal cache=%s\n' "${HAYT_METAL_CACHE-}"
+printf 'native earlier caches=%s\n' "${HAYT_EARLIER_CACHES-}"
+printf 'native shared cache=%s\n' "${HAYT_SHARED_CACHE-}"
 printf 'native action=%s\n' "$3"
 "#,
         );
@@ -251,6 +253,27 @@ fn mast_native_prewarm_does_not_use_unrelated_container_when_inspect_fails() {
         &unrelated.join("hayt/cache"),
         true,
     );
+}
+
+/// Every build has a container of its own: a new one is told where the earlier ones' caches are, and only a real
+/// pass, not a check, where to write what all share.
+#[test]
+fn mast_native_prewarm_is_told_of_earlier_builds_caches() {
+    let fixture = Fixture::new();
+    let earlier = fixture.container.with_file_name("earlier-build").join("hayt/cache");
+    write_file(&earlier.join("pipelines/early-pipelines.txt"), "key");
+    let shared = fixture.temp.path().join("cache/hayt/cache/used");
+    for check in [true, false] {
+        let stdout = success(fixture.prewarm("mast", None, check).output().unwrap());
+        let caches = format!("native earlier caches={}:{}\n", shared.display(), earlier.display());
+        assert!(stdout.contains(&caches), "{stdout}");
+        let told = if check { String::new() } else { shared.display().to_string() };
+        assert!(stdout.contains(&format!("native shared cache={told}\n")), "{stdout}");
+    }
+    assert_eq!(fs::read_to_string(earlier.join("pipelines/early-pipelines.txt")).unwrap(), "key");
+    // A cache the user named is used as it is.
+    let stdout = success(fixture.prewarm("mast", fixture.temp.path().join("own").to_str(), false).output().unwrap());
+    assert!(stdout.contains("native earlier caches=\n"), "{stdout}");
 }
 
 #[test]

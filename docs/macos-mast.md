@@ -49,6 +49,7 @@ Mast maps drives differently than Wine (there is no `Z:` drive):
 | `E:` | Game folder passed via `mast run --in <game_dir>`; guest exe launched as `E:\<exe_name>` (or relative path if `HAYT_GAME_DIR` points to an ancestor directory) |
 | `C:\hayt\saves` | Persistent saves and `controls.ini` inside the Mast container (automatically imported by `tools/macos/saves-folder.sh`) |
 | `C:\hayt\cache` | Shader translation cache inside the Mast container (aligned with `hayt prewarm` when the Mast container exists) |
+| `~/.cache/hayt/cache/used` | The pipelines sessions of any build used, which `hayt prewarm` makes ahead: each build has a container of its own |
 | `HAYT_METAL_CACHE` | Host POSIX cache directory shared by `hayt prewarm` and `hayt run --runtime mast` (defaults to `$XDG_CACHE_HOME/hayt/cache` or `~/.cache/hayt/cache`) |
 
 POSIX paths in `HAYT_TITLE_PROFILE`, `HAYT_SHADERS_DIR`, or `HAYT_SHADER_REPLACE_DIR` are automatically rewritten to `E:\...` when inside the game folder (`HAYT_TITLE_PROFILE` outside the game folder is staged to `C:\hayt\title-profile.toml`).
