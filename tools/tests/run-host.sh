@@ -194,6 +194,7 @@ for test_script in \
     tools/tests/depth-bounds.sh \
     tools/tests/icb-plan.sh \
     tools/tests/icb-draws.sh \
+    tools/tests/queue-overlap.sh \
     tools/tests/heap-translate.sh \
     tools/tests/handoff-gate.sh \
     tools/tests/redstone-net.sh \
