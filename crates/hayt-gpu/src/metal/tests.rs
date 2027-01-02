@@ -1699,7 +1699,9 @@ fn work_of_three_queues_runs_one_behind_the_other_and_is_timed() {
 /// The whole of `crate::switch_in_play` with made-up frames and short turns: what ours costs more than one variant is
 /// found and put in the file, and nothing is claimed of a variant that costs the same. By hand, with
 /// HAYT_MTL4_QUEUE_RECOVERY=0 in the environment Wine is started with (as
-/// [`the_queue_overlap_file_grows_every_ten_seconds`]).
+/// [`the_queue_overlap_file_grows_every_ten_seconds`]). Under Mast, where a folder of the test has no name for the
+/// library, with HAYT_TEST_SWITCH_IN_PLAY_FIXED=1 and CFFIXED_USER_HOME naming a folder of its own: the file is then under
+/// it, in Library/Logs/Hayt, and is for a person to read.
 #[test]
 #[ignore = "15 s, and needs HAYT_MTL4_QUEUE_RECOVERY=0 from outside"]
 fn the_switch_in_play_finds_what_ours_costs_more() {
@@ -1711,20 +1713,23 @@ fn the_switch_in_play_finds_what_ours_costs_more() {
         return;
     }
     let folder = tempfile::tempdir().unwrap();
-    let Some(path) = super::unix_path(folder.path()).filter(|p| p.starts_with('/')) else {
+    let fixed = std::env::var_os("HAYT_TEST_SWITCH_IN_PLAY_FIXED").is_some();
+    let path: Option<&'static std::ffi::CStr> = super::unix_path(folder.path())
+        .filter(|p| !fixed && p.starts_with('/'))
+        .map(|p| &*Box::leak(std::ffi::CString::new(p).unwrap().into_boxed_c_str()));
+    if path.is_none() && !fixed {
         println!("SKIPPED {NAME}: the library has no name for a folder here");
         return;
-    };
-    let path: &'static std::ffi::CStr = Box::leak(std::ffi::CString::new(path).unwrap().into_boxed_c_str());
+    }
     let work = ThreeQueues::new(m);
     let errors = m.errors();
     let ms = 1_000_000;
     let timing = Timing { turn: 320 * ms, settle: 60 * ms, first: 200 * ms, again: 100 * ms, away: 60 * ms, least: 100 * ms, frames: 5 };
-    live::run(timing, Some(path));
+    live::run(timing, path);
     let file = folder.path().join("switch-in-play.txt");
     let begun = Instant::now();
     let (mut f, mut bits, mut seen, mut text) = (0, 0, std::collections::BTreeSet::new(), String::new());
-    while begun.elapsed() < Duration::from_secs(40) {
+    while begun.elapsed() < Duration::from_secs(if fixed { 22 } else { 40 }) {
         f += 1;
         // A cost of its own with every frame that does not go as main has it.
         let extra = if bits & SERIAL == 0 { 8 } else { 0 };
@@ -1750,6 +1755,9 @@ fn the_switch_in_play_finds_what_ours_costs_more() {
     println!("{f} frames, {:.1} s\n{text}", begun.elapsed().as_secs_f64());
     assert_eq!(m.errors(), errors);
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, SERIAL, 2, LANE, 8, 31]);
+    if fixed {
+        return;
+    }
     let verdict = |v: &str| text.split(v).nth(1).and_then(|t| t.lines().nth(1)).unwrap_or("").trim().to_owned();
     assert!(verdict("1. A barrier").starts_with("COSTS"), "{text}");
     assert!(verdict("5. All of these").starts_with("COSTS"), "{text}");
