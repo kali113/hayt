@@ -126,8 +126,11 @@ mod tests {
     fn goes_only_into_the_code_it_was_written_for() {
         use crate::title_guards::testing::Image;
         let image = Image::new(&[]);
+        for c in changes(0).unwrap() {
+            image.write(c.at, &[0x90; OPERATION]);
+        }
         // SAFETY: the test's own image, of which nothing runs.
-        assert!(unsafe { place(image.title()) }.is_err(), "none of the code is there");
+        assert!(unsafe { place(image.title()) }.is_err(), "other code is there");
         for c in changes(0).unwrap() {
             image.write(c.at, &c.old);
         }
