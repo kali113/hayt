@@ -159,6 +159,9 @@ int main(int argc, char **argv)
             big = texture(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 8192, 4096, 1, 1, 1, 1, rt, MTLStorageModePrivate),
             mips = texture(MTLTextureType2DArray, MTLPixelFormatBC7_RGBAUnorm, 512, 512, 1, 3, 4, 1, MTLTextureUsageShaderRead, MTLStorageModePrivate),
             solid = texture(MTLTextureType3D, MTLPixelFormatR16Float, 64, 64, 64, 1, 1, 1, rw, MTLStorageModePrivate);
+        struct texture_args wide = texture(MTLTextureType2D, MTLPixelFormatRGBA16Float, 1920, 1080, 1, 1, 1, 1, rw, MTLStorageModePrivate),
+            shown = texture(MTLTextureType2D, MTLPixelFormatRGBA16Float, 1920, 1080, 1, 1, 1, 1, rw, MTLStorageModePrivate),
+            motion = texture(MTLTextureType2D, MTLPixelFormatRG16Float, 1280, 720, 1, 1, 1, 1, rw, MTLStorageModePrivate);
         struct view_args view = { .texture = color.handle, .format = MTLPixelFormatRGBA8Unorm_sRGB, .type = MTLTextureType2D, .levels = 1, .slices = 1, .swizzle = 2 | 3 << 8 | 4 << 16 | 5 << 24 };
         calls[14](&view);
         struct buffer_view_args typed = { .buffer = a.handle, .offset = 65536, .width = 4096, .format = MTLPixelFormatRGBA32Float, .bytes_per_texel = 16 };
@@ -242,6 +245,8 @@ int main(int argc, char **argv)
                 OP(11, f2(1, 1), f2(1, 1));
                 OP(55, 0x3f80000000000000ull);
                 for (u64 stage = 0; stage < 2; stage++) OP(13, stage, (u64)(uintptr_t)none, 16, heap.handle, samplers.handle);
+                OP(22, 1, 0, a.handle, 0, 16);
+                OP(47, results.handle, 1000);
                 for (u64 i = 0; i < 6; i++) {
                     OP(9, 1, f2(100 + 200 * i, 50 + 10 * f), f2(180, 150), f2(0, 1));
                     OP(10, 1, (100 + 200 * i) | (u64)(50 + 10 * f) << 32, 150 | 130ull << 32);
@@ -252,7 +257,12 @@ int main(int argc, char **argv)
                     if (i == 4) { OP(7, meshes, under.handle); OP(13, 2, (u64)(uintptr_t)none, 16, heap.handle, samplers.handle); OP(16, 1, 1, 1, 1, 1, 1); }
                     if (i == 5) OP(21, 3, records.handle, 192, 12, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0);
                 }
+                OP(48, results.handle, 1000);
                 s[n++] = 6ull | 1ull << 16;
+                barrier();
+                OP(49, results.handle, 0, 1000, 1, results.handle, 60000);
+                OP(49, results.handle, 1, 1000, 1, results.handle, 60008);
+                OP(46, big.handle, ~0ull, 1);
                 barrier();
                 OP(18, color.handle, 0, 0, 0, 0, 0, 1280, 720, 1, b.handle, 26 * M, 1280 * 4, 1280 * 720 * 4);
                 submit();
@@ -272,12 +282,16 @@ int main(int argc, char **argv)
             OP(30, top.handle, 0x101, sizes[1].scratch, pooled.handle, 0, pooled.handle, 4096, 2);
             OP(35, low[f & 1].handle, pooled.handle, 8192);
             OP(3, fresh.handle, 0, small.handle, 0, 256);
+            OP(42, 0);
+            OP(27, color.handle, wide.handle, 1280, 720, 1920, 1080);
+            if (getenv("SCENE_UPSCALE")) OP(28, color.handle, deep.handle, motion.handle, 0, 0, shown.handle, 1280 | 720ull << 32, 1920 | 1080ull << 32, 1280 | 720ull << 32, f2(0.25f, -0.25f), f2(1, 1), f2(1, 0), 0, f2(0.1f, 1000), 0);
+            barrier();
             OP(20, color.handle, 0, 0, 0, 0, 0, 640, 360, 1, big.handle, 0, 0, 64 * (u64)f, 0, 0);
             OP(43, many.handle, 0, 0, color.handle, 0, 0);
             rect(color.handle, 200, 200, 500, 300 + (uint32_t)f, 1 - t);
             submit();
             wait_all();
-            struct present_args pa = { .frame = (u64)f, .texture = color.handle };
+            struct present_args pa = { .frame = (u64)f, .texture = getenv("SCENE_UPSCALE") ? shown.handle : (f & 1) ? wide.handle : color.handle };
             calls[3](&pa);
             usleep(100);
             printf("frame %d: %.3f ms\n", f, (gpu_ns - spent) / 1e6);
@@ -311,3 +325,41 @@ cat "$TMP/replay.log"
 grep -q ": 0 of [1-9][0-9]* changed pages, 0 of [1-9][0-9]* pieces of textures, 0 of [1-9][0-9]* of ray structures differ" "$TMP/replay.log" || { say "not the same memory"; exit 1; }
 test -s "$TMP/picture.png"
 say "the same pictures and the same memory"
+
+# The upscaler keeps pictures of its own that a capture does not hold: it runs, its first picture may differ.
+export HAYT_SCENE_CAPTURE_DIR="$TMP/upscaled"
+SCENE_UPSCALE=1; export SCENE_UPSCALE
+run env HAYT_SCENE_CAPTURE_AT=41:6
+unset SCENE_UPSCALE
+sh "$tool" last --bridge "$BRIDGE_DYLIB" --loops 3 > "$TMP/upscale.log" 2>&1 || { cat "$TMP/upscale.log"; exit 1; }
+grep -E "picture|memory at|all:" "$TMP/upscale.log"
+say "the upscaler runs"
+
+# One build against itself, then against one that does each copy between textures many times over.
+[ "${SLOWER:-1}" = 1 ] || exit 0
+export HAYT_SCENE_CAPTURE_DIR="$TMP/captures"
+mkdir -p "$TMP/slow/bridge" "$TMP/slow/tools"
+for part in "$ROOT"/bridge/*; do cp -R "$part" "$TMP/slow/bridge/"; done
+cp -R "$ROOT/tools/metal" "$ROOT/tools/macos" "$TMP/slow/tools/"
+python3 - "$TMP/slow/bridge/metal/mtl4-cmd-submit.h" "${SLOWER_BY:-240}" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+at = text.index("case K_COPY_TEXTURE: {")
+call = re.compile(r"\[ce4 copyFromTexture:.*?\];", re.S).search(text, at)
+text = text[:call.start()] + "for (int again = 0; again < " + sys.argv[2] + "; again++) { [ce4 barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionNone]; " + call.group(0) + " }" + text[call.end():]
+open(sys.argv[1], "w").write(text)
+PY
+sh "$TMP/slow/tools/macos/build-metal-bridge.sh" "$TMP/slower" none > "$TMP/slow.log" 2>&1 || { tail -20 "$TMP/slow.log"; exit 1; }
+sh "$tool" "$one" --bridge "$BRIDGE_DYLIB" --against "$BRIDGE_DYLIB" --loops "${LOOPS:-30}" > "$TMP/same.log" 2>&1 || { cat "$TMP/same.log"; exit 1; }
+sh "$tool" "$one" --bridge "$BRIDGE_DYLIB" --against "$TMP/slower" --loops "${LOOPS:-30}" > "$TMP/slower.log" 2>&1 || { cat "$TMP/slower.log"; exit 1; }
+# What the slower build takes when nothing is captured or replayed.
+live() { awk '/^frame/ && $2 + 0 >= 10 { print $3 }' "$TMP/scene.log" | sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
+run env; fast=$(live)
+was=$BRIDGE_DYLIB; BRIDGE_DYLIB="$TMP/slower/arm64-unix/hayt_metal.dylib"; run env; slow=$(live); BRIDGE_DYLIB=$was
+echo "live, the middle of 30 frames: $fast ms, slower build $slow ms a frame"
+grep -hE "^all|^frame|pictures of" "$TMP/same.log" "$TMP/slower.log"
+grep -q "pictures of A and B: the same" "$TMP/slower.log" || { say "the slower build draws something else"; exit 1; }
+found=$(awk '/^frame 1/ { sub(/.*B - A /, ""); print $1 + 0 }' "$TMP/slower.log")
+awk -v live="$(echo "$slow $fast" | awk '{ print $1 - $2 }')" -v found="$found" 'BEGIN { exit !(found > 0.5 && found > live * 0.6 && found < live * 1.5) }' \
+    || { say "a slower build was not found ($found ms)"; exit 1; }
+say "a slower build is found"

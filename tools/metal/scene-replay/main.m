@@ -706,6 +706,8 @@ static void side_open(struct side *s, int index)
             for (u64 q = at + 1; q < at + len && q < b->words; q++) {
                 u64 v = w[q] > 0xffff ? table_get(&g_objects, w[q]) : 0;
                 if (!v && w[q] > 0xffff) v = table_get(&s->states, w[q]);
+                if (!v && w[q] && (scene_handle_operands(kind) >> (q - at - 1) & 1) && q - at - 1 < 64)
+                    DIE("submission %zu: a command of kind %llu names an object that is not in the capture (operand %llu)", i, kind, q - at - 1);
                 out[k] = v ? v : w[q]; from[k++] = q;
             }
             at += MAX(len, 1ull);
@@ -858,9 +860,9 @@ static void run(struct side *s, double *ms, int look, NSString *png)
             struct { u64 serial, timeout, done, room[4]; } w = { a.serial, 30000, 0, {0} };
             s->call[8](&w);
             if (w.done < a.serial) DIE("%s: submission %zu did not end", s->name, sub);
-            for (int k = 0; k < 1000 && atomic_load(&s->gpu_ns) == before; k++) usleep(20);
+            u64 spent = scene_gpu_time(&s->gpu_ns, before);
             if (atomic_load(&s->errors) != errors) fprintf(stderr, "scene-replay: %s: the GPU reported an error in submission %zu\n", s->name, sub);
-            if (ms) ms[sub] = (atomic_load(&s->gpu_ns) - before) / 1e6;
+            if (ms) ms[sub] = spent / 1e6;
             sub++;
         } else if (kind == SR_PRESENT && look) {
             const struct scene_present *p = REC(scene_present, at);

@@ -102,6 +102,21 @@ static inline scene_codec scene_codec_named(const char *name)
     return lib ? (scene_codec)dlsym(lib, name) : (scene_codec)0;
 }
 
+// The GPU's time of a submission that has ended: handlers add to `word` one command buffer after another (a submission can
+// be several), each a little after its end. So until it has moved and then stood still for a while.
+static inline uint64_t scene_gpu_time(const _Atomic uint64_t *word, uint64_t before)
+{
+    uint64_t seen = __c11_atomic_load(word, __ATOMIC_SEQ_CST), still = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t start = still;
+    for (;;) {
+        struct timespec nap = { 0, 20000 };
+        nanosleep(&nap, NULL);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), v = __c11_atomic_load(word, __ATOMIC_SEQ_CST);
+        if (v != seen) { seen = v; still = now; }
+        if (v != before ? now - still > 400000ull : now - start > 20000000ull) return v - before;
+    }
+}
+
 // A command is one word, kind | words << 16 (itself counted), and its operands. Some operands are processor addresses of
 // bytes the encoder copies: the operand that points, with the length in the one behind it. -1: none.
 static inline int scene_pointer_operand(uint64_t kind)
@@ -113,6 +128,27 @@ static inline int scene_pointer_operand(uint64_t kind)
     case 24: return 7;   // K_AMBIENT
     case 54: return 0;   // K_PULL_ARGS
     default: return -1;
+    }
+}
+
+// Operands that name an object of ours or none, as bits, for the commonest commands: a replay that does not know one of
+// these stops ahead of the encoder, which would take the number for an object.
+static inline uint64_t scene_handle_operands(uint64_t kind)
+{
+    switch (kind) {
+    case 1: return 1 | 1 << 1 | 1 << 2;                                              // K_DISPATCH
+    case 3: return 1 | 1 << 2;                                                       // K_COPY
+    case 4: return 1;                                                                // K_FILL
+    case 5: return 1 | 1 << 5 | 1 << 10 | 1 << 15 | 1 << 20 | 1 << 25 | 1 << 30 | 1ull << 35 | 1ull << 40 | 1ull << 44;   // K_PASS
+    case 7: return 1 | 1 << 1;                                                       // K_RENDER_PIPELINE
+    case 13: return 1 << 3 | 1 << 4;                                                 // K_ARGS
+    case 15: return 1 << 3;                                                          // K_DRAW_INDEXED
+    case 17: return 1 | 1 << 4;                                                      // K_UPLOAD
+    case 18: return 1 | 1 << 9;                                                      // K_DOWNLOAD
+    case 20: return 1 | 1 << 9;                                                      // K_COPY_TEXTURE
+    case 21: return 1 << 1 | 1 << 5;                                                 // K_INDIRECT
+    case 29: case 30: return 1;                                                      // K_BUILD_BOTTOM, K_BUILD_TOP
+    default: return 0;
     }
 }
 

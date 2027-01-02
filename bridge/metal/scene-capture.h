@@ -812,8 +812,7 @@ static NTSTATUS sc_submit(void *p)
         u64 before = gpu_word ? atomic_load(gpu_word) : 0;
         r = submit_ct(p);
         sc_wait_idle();
-        for (int i = 0; gpu_word && i < 1000 && atomic_load(gpu_word) == before; i++) usleep(20);   // (set by a handler, a little later)
-        s.gpu_ns = gpu_word ? atomic_load(gpu_word) - before : 0;
+        s.gpu_ns = gpu_word ? scene_gpu_time(gpu_word, before) : 0;
         os_unfair_lock_lock(&sc_log_lock);
         [sc_log replaceBytesInRange:NSMakeRange(where, 8) withBytes:&s.gpu_ns];
         os_unfair_lock_unlock(&sc_log_lock);
