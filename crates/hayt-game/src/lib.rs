@@ -29,6 +29,7 @@ pub mod sgd5;
 pub mod shaderpack;
 pub mod spin_fixes;
 pub mod subrender;
+pub mod sun_shadows;
 #[cfg(windows)]
 pub mod subrender_hooks;
 pub mod tables;

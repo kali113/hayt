@@ -858,6 +858,10 @@ pub fn run(
     // (`HAYT_DROP_FADE_FIX` and the others in `high_fps`; on by default).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::high_fps::install(image.base()) };
+    // Sun shadows for every pixel where the title skips every second one
+    // (`HAYT_SUN_SHADOW_CHEQUERED=1` leaves the title's).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { hayt_game::sun_shadows::install(image.base()) };
     // Opt-in: less contention on the title's lock, job queue and frame allocator (`HAYT_SPIN_FIXES=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { hayt_game::spin_fixes::install(image.base()) };
