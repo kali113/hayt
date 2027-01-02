@@ -140,38 +140,3 @@ static BOOL shadowEligible(const uint64_t *args, id<MTLBuffer> heap)
         !texs[input*2+1] && !texs[(input+1)*2+1];
 }
 
-static id<MTLBuffer> shadowEncodeRoute(id<MTLCommandBuffer> commands, id<MTLComputeCommandEncoder> encoder,
-                                       id<MTLBuffer> heap, uint32_t vertical)
-{
-    id<MTLBuffer> route=[commands.device newBufferWithLength:32 options:MTLResourceStorageModeShared];
-    if (!route || !shadowPipeline) return nil;
-    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status!=MTLCommandBufferStatusCompleted) return;
-        uint32_t reason=((const uint32_t *)route.contents)[3];
-        if (reason>3) return;
-        shadowFeedback(vertical,reason);
-        if (reason==2) {
-            // Name the textures that were refused: the first few distinct sizes on each axis.
-            const uint32_t *seen=(const uint32_t *)route.contents+4;
-            static _Atomic uint64_t last[2];
-            static _Atomic unsigned said[2];
-            uint64_t key=((uint64_t)seen[0]<<32|seen[1])^((uint64_t)seen[2]<<56);
-            if (atomic_exchange(&last[vertical],key)!=key && atomic_fetch_add(&said[vertical],1)<16)
-                fprintf(stderr,"shadow26: %s extent input=%ux%u mips=%u output=%ux%u slot=%u\n",vertical?"vertical":"horizontal",
-                        seen[0]>>16,seen[0]&65535,seen[2],seen[1]>>16,seen[1]&65535,seen[3]);
-        }
-        unsigned index=reason ? reason+1 : vertical;
-        uint64_t count=atomic_fetch_add(&shadowCounts[index],1)+1;
-        const char *names[]={"horizontal","vertical","params","extent","filter"};
-        if (!(count&(count-1))) fprintf(stderr,"shadow26: %s=%llu\n",names[index],count);
-    }];
-    MTLSize threads=MTLSizeMake(8,8,1);
-    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];
-    [encoder setComputePipelineState:shadowPipeline];
-    [encoder setBuffer:route offset:0 atIndex:3];
-    [encoder setBytes:&vertical length:4 atIndex:4];
-    [encoder setBuffer:heap offset:HAYT_TEX_HEAP_BYTE_OFFSET atIndex:5];
-    [encoder setBuffer:heap offset:HAYT_TEX_HEAP_BYTE_OFFSET atIndex:6];
-    [encoder dispatchThreadgroups:MTLSizeMake(vertical?32:16,vertical?16:32,1) threadsPerThreadgroup:threads];
-    return route;
-}

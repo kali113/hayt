@@ -174,22 +174,6 @@ static void hold_until_handled(id object)
     os_unfair_lock_unlock(&held_lock);
 }
 
-// From the completed handler of `serial`'s command buffer.
-static void held_drain(u64 serial)
-{
-    atomic_store(&m3_handled, serial);
-    NSArray *dead = nil; // deallocated outside the lock
-    os_unfair_lock_lock(&held_lock);
-    NSUInteger n = 0;
-    while (n < held_serials.count && held_serials[n].unsignedLongLongValue <= serial) n++;
-    if (n) {
-        dead = [held_objects subarrayWithRange:NSMakeRange(0, n)];
-        [held_objects removeObjectsInRange:NSMakeRange(0, n)];
-        [held_serials removeObjectsInRange:NSMakeRange(0, n)];
-    }
-    os_unfair_lock_unlock(&held_lock);
-    (void)dead;
-}
 // HAYT_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
@@ -240,21 +224,6 @@ static int tl_on(void)
     static int on = -1;
     if (on < 0) on = hayt_env_on("HAYT_METAL_TIMELINE");
     return on;
-}
-static void tl_dump(void)
-{
-    unsigned n = tl_head < 40 ? tl_head : 40, first = tl_head - n;
-    double t0 = tl_ring[first % 64].commit;
-    for (unsigned i = 0; i < n; i++) {
-        struct tl_ev *e = &tl_ring[(first + i) % 64];
-        double prev = i ? tl_ring[(first + i - 1) % 64].commit : t0 - 1;
-        for (unsigned k = 0; k < 32 && k < tl_phead; k++) {
-            double pt = tl_pres[k];
-            if (pt > prev && pt <= e->commit) fprintf(stderr, "hayt_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
-        }
-        fprintf(stderr, "hayt_metal: timeline s%llu commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f | %u compute enc %u dispatches, %u passes %u draws\n", e->serial,
-                (e->commit - t0) * 1e3, (e->gs - t0) * 1e3, (e->ge - t0) * 1e3, (e->ge - e->gs) * 1e3, (e->hdl - t0) * 1e3, e->ne_c, e->nd, e->ne_r, e->ndraw);
-    }
 }
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.

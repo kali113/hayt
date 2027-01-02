@@ -22,29 +22,6 @@ static void sync_arm64_metal_view(void *mv_ptr)
     }
 }
 
-// On native arm64 Metal, `memoryBarrierWithScope:afterStages:beforeStages:` with
-// `MTLRenderStageFragment` in `afterStages` fails API validation and drops
-// fragment UAV ordering. Detect passes containing an in-pass barrier followed by
-// more commands so the pass can be split across a fence instead.
-static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
-{
-    while (pos < words) {
-        u64 h = w[pos], l = (h >> 16) & 0xffff, k = h & 0xffff;
-        if (l == 0 || pos + l > words || k == K_END_PASS || k == K_PASS) return 0;
-        if (k == K_BARRIER) {
-            u64 nxt = pos + l;
-            while (nxt < words && (w[nxt] & 0xffff) == K_BARRIER) {
-                u64 nl = (w[nxt] >> 16) & 0xffff;
-                if (!nl || nxt + nl > words) break;
-                nxt += nl;
-            }
-            if (nxt < words && (w[nxt] & 0xffff) != K_END_PASS && (w[nxt] & 0xffff) != K_PASS)
-                return 1;
-        }
-        pos += l;
-    }
-    return 0;
-}
 
 #define HAYT_ARM64_SPLIT_RENDER_PASS() do { \
     u64 nxt = at + len; \

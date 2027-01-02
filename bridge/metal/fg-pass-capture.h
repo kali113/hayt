@@ -170,31 +170,6 @@ static void fg_pass_note_targets_raw(
     atomic_store_explicit(&fg_pass_ready, !fg_temporal_seen && fg_pass_find_targets(nil) != NULL, memory_order_release);
 }
 
-static void fg_pass_note_m3_pass(MTLRenderPassDescriptor *pass, unsigned writes, int reverse_z)
-{
-    if (!pass) return;
-    id<MTLTexture> colors[8] = {nil};
-    NSUInteger lvls[8] = {0}, slcs[8] = {0};
-    MTLLoadAction loads[8] = {MTLLoadActionDontCare};
-    MTLStoreAction stores[8] = {MTLStoreActionDontCare};
-    NSUInteger w = pass.renderTargetWidth, h = pass.renderTargetHeight;
-    for (int i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *ca = pass.colorAttachments[i];
-        colors[i] = ca.texture;
-        lvls[i] = ca.level;
-        slcs[i] = ca.slice;
-        loads[i] = ca.loadAction;
-        stores[i] = ca.storeAction;
-        if (colors[i] && (!w || !h)) { w = colors[i].width; h = colors[i].height; }
-    }
-    MTLRenderPassDepthAttachmentDescriptor *da = pass.depthAttachment;
-    id<MTLTexture> dtex = da.texture;
-    if (dtex && (!w || !h)) { w = dtex.width; h = dtex.height; }
-    fg_pass_note_targets_raw(
-        colors, lvls, slcs, loads, stores,
-        dtex, da.level, da.slice, da.loadAction, da.storeAction, da.clearDepth,
-        w, h, pass.renderTargetArrayLength, writes, reverse_z);
-}
 
 #if HAYT_HAVE_MTL4
 static void fg_pass_note_m4_pass(

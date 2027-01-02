@@ -327,14 +327,6 @@ static MTLBlitOption depth_plane_option(id<MTLTexture> t)
 static u64 conc_handles[64];
 static int conc_n;
 static os_unfair_lock conc_lock = OS_UNFAIR_LOCK_INIT;
-static int conc_pipe(u64 handle)
-{
-    int found = 0;
-    os_unfair_lock_lock(&conc_lock);
-    for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) found = 1;
-    os_unfair_lock_unlock(&conc_lock);
-    return found;
-}
 static void conc_drop(u64 handle)
 {
     if (!conc_n) return;
@@ -1592,25 +1584,6 @@ static void mfx_prewarm(void)
     mfx_prepare(key, remembered);
 }
 
-// Measured on M5 Pro only. Prepare the other balanced-path tier while
-// gameplay continues.
-static void mfx_next_size(struct mfx_temporal_key key)
-{
-    const char *budget = getenv("HAYT_FRAME_BUDGET");
-    const char *hint = getenv("HAYT_METALFX_PREWARM");
-    int adaptive = budget && !strcmp(budget, "adaptive") && key.out_w == 1920 && key.out_h == 1080;
-    // Launch at balanced even if the previous session ended at half size.
-    if (!adaptive || key.in_w != 960 || key.in_h != 544) mfx_remember(key);
-    if (!adaptive || (hint && !strcmp(hint, "0"))) return;
-    if (key.in_w == 1120 && key.in_h == 624) {
-        key.in_w = 960;
-        key.in_h = 544;
-    } else if (key.in_w == 960 && key.in_h == 544) {
-        key.in_w = 1120;
-        key.in_h = 624;
-    } else return;
-    mfx_prepare(key, 0);
-}
 
 static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
 {
@@ -2127,19 +2100,6 @@ static int single_draws(const struct clamp_job *j, u64 n)
     return 1;
 }
 
-// Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
-static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
-{
-    id<MTLComputePipelineState> p = clamp_batch_pipeline();
-    if (!p || !scratch || !n_jobs) return;
-    const int one = clamp_draws_made && single_draws((const struct clamp_job *)((const uint8_t *)scratch.contents + jobs_off), n_jobs);
-    [compute setComputePipelineState:one ? clamp_draws_made : p];
-    [compute setBuffer:scratch offset:jobs_off atIndex:0];
-    [compute setBuffer:scratch offset:0 atIndex:1];
-    [compute setBuffer:scratch offset:0 atIndex:2];
-    if (one) [compute dispatchThreads:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    else [compute dispatchThreadgroups:MTLSizeMake(n_jobs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-}
 
 // Lean draw metadata read by fused mesh stages at buffer 5 (16 bytes).
 struct draw_info {
@@ -2172,27 +2132,6 @@ static int error_encoders(void)
     static int on = -1;
     if (on < 0) { on = hayt_env_on("HAYT_METAL_ERROR_ENCODERS"); }
     return on;
-}
-static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSString *, NSString *> *notes)
-{
-    NSError *e = done.error;
-    if (!should_report_error(e)) return;
-    say_memory("a GPU error");
-    fprintf(stderr, "hayt_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
-            e.localizedDescription.UTF8String ?: "?");
-    if (!error_encoders() || e.code == 1) return;
-    NSArray<id<MTLCommandBufferEncoderInfo>> *infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
-    u64 states[5] = {0};
-    for (id<MTLCommandBufferEncoderInfo> info in infos) {
-        MTLCommandEncoderErrorState st = info.errorState;
-        if ((u64)st < 5) states[st]++;
-        if (st != MTLCommandEncoderErrorStateFaulted && st != MTLCommandEncoderErrorStateAffected) continue;
-        NSString *note = notes[info.label];
-        fprintf(stderr, "hayt_metal: command buffer %llu: encoder %s %s%s%s\n", serial, info.label.UTF8String ?: "(no label)",
-                st == MTLCommandEncoderErrorStateFaulted ? "FAULTED" : "affected", note ? ": " : "", note ? note.UTF8String : "");
-    }
-    fprintf(stderr, "hayt_metal: command buffer %llu: %lu encoders: %llu unknown, %llu completed, %llu affected, %llu pending, %llu faulted\n",
-            serial, (unsigned long)infos.count, states[0], states[1], states[2], states[3], states[4]);
 }
 
 // HAYT_METAL_RT: Metal acceleration structures beside the console's (crates/hayt-gpu/src/metal/rt.rs). Unlike
@@ -2684,19 +2623,6 @@ static int gt_env_level(void)
     }
     return lvl;
 }
-static int gt_enabled(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        on = 0;
-        if (gt_env_level() > 0 && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
-            for (id<MTLCounterSet> cs in device.counterSets)
-                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
-        }
-        fprintf(stderr, "hayt_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (HAYT_METAL_GPU_TIMES unset or not supported)");
-    }
-    return on;
-}
 static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
     int clock_set; u64 cpu0, gpu0; double ns_per_tick;
@@ -2837,12 +2763,6 @@ static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, i
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
     }
     os_unfair_lock_unlock(&gt_lock);
-}
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
-{
-    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
-    if (!data || data.length < 16 * (NSUInteger)n) return;
-    gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 0);
 }
 
 static int bindings_enabled(void)

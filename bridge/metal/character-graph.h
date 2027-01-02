@@ -244,19 +244,3 @@ static id<MTLComputePipelineState> character_graph_pipeline(int which)
     return made[which];
 }
 
-// Runs `jobs` characters. 0 without the kernels: nothing ran, and the results are not written.
-static int character_graph_run(id<MTLComputeCommandEncoder> compute, const u64 *o, int jobs)
-{
-    if (!character_graph_pipeline(0)) return 0;
-    for (int which = 0; which < 2; which++) {
-        [compute setComputePipelineState:character_graph_pipeline(which)];
-        if (which == 0) [compute setThreadgroupMemoryLength:CHARACTER_GRAPH_CELLS * sizeof(uint16_t) atIndex:0];
-        for (int i = 0; i < jobs; i++) {
-            const u64 *job = o + i * CHARACTER_GRAPH_WORDS;
-            [compute setBytes:job length:CHARACTER_GRAPH_WORDS * sizeof(u64) atIndex:0];
-            [compute dispatchThreadgroups:character_graph_groups(job, which) threadsPerThreadgroup:character_graph_threads[which]];
-        }
-        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
-    return 1;
-}

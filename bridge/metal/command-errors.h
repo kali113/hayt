@@ -10,15 +10,6 @@ static int access_revoked(NSError *error)
            [error.domain isEqualToString:MTLCommandBufferErrorDomain];
 }
 
-// Rejected submissions can arrive before a later fault from in-flight work.
-// Keep their log limit separate so that fault still gets encoder diagnostics.
-static int should_report_error(NSError *error)
-{
-    static _Atomic unsigned long long discarded, rejected, other;
-    if (error.code == 1) return atomic_fetch_add(&discarded, 1) < 4;
-    if (access_revoked(error)) return atomic_fetch_add(&rejected, 1) < 4;
-    return atomic_fetch_add(&other, 1) < 10;
-}
 
 static _Atomic int present_revoked;
 

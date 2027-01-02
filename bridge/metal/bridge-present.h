@@ -417,21 +417,6 @@ static BOOL replay_request(unsigned long long frame)
 
 static _Atomic u64 motion_window;
 
-static u64 motion_request(id<MTLTexture> depthTexture, id<MTLTexture> motionTexture)
-{
-    static dispatch_once_t once;
-    static u64 wanted;
-    static BOOL taken;
-    dispatch_once(&once, ^{ wanted = capture_frame_number("HAYT_COMPUTE_AT"); });
-    if (!wanted || taken || atomic_load(&motion_window) != wanted) return 0;
-    MTLPixelFormat depth = depthTexture.pixelFormat, motion = motionTexture.pixelFormat;
-    if (depth != MTLPixelFormatR32Float && depth != MTLPixelFormatDepth32Float &&
-        depth != MTLPixelFormatDepth32Float_Stencil8) return 0;
-    if (motion != MTLPixelFormatRG16Float && motion != MTLPixelFormatRG32Float &&
-        motion != MTLPixelFormatRGBA16Float) return 0;
-    taken = YES;
-    return wanted;
-}
 
 // Discord Rich Presence over Discord's local IPC Unix socket (ported from BareMetalVI).
 // Off by default; set HAYT_DISCORD_RPC=1 to enable.
