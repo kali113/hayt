@@ -363,3 +363,26 @@ fn the_book_forgets_what_is_done() {
     assert!(t.book.submissions.is_empty());
     assert!(t.book.lanes.ended.len() < 20 && t.book.placed.len() < 3);
 }
+
+/// What the counter's own thread has to do for a frame of 300 pieces on five queues.
+#[test]
+#[ignore = "release-mode CPU timing"]
+fn a_large_frame_is_worked_out_quickly() {
+    let mut t = Title::new();
+    let begun = std::time::Instant::now();
+    for f in 1..=600u64 {
+        let first = f as Node * 300;
+        let pieces: Vec<(Node, usize, u64)> = (0..300)
+            .map(|i| if i % 3 == 0 { (first + i, COMPUTE, 20) } else { (first + i, RENDER, 40) })
+            .collect();
+        for (i, &(n, kind, _)) in pieces.iter().enumerate() {
+            let i = i as u64;
+            let queue = if kind == COMPUTE { C1 + (i as usize / 3) % 4 } else { G };
+            let waits = if i > 2 { vec![wait(0x1000 + (i - 2) * 8, f)] } else { Vec::new() };
+            t.submit(n, queue, f, &waits, &[(0x1000 + i * 8, f)]);
+        }
+        t.run(f as u32, &pieces);
+        t.frames(f);
+    }
+    println!("{:.0} us a frame", begun.elapsed().as_micros() as f64 / 600.0);
+}
