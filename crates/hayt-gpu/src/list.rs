@@ -167,18 +167,6 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(unsafe { &*current })
 }
 
-/// A title list's host lists, in order: what a submission of it runs.
-#[cfg(windows)]
-pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists.
-    let list = unsafe { &*this.cast::<List>() };
-    let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
-    let hosts = list.hosts.lock().unwrap_or_else(|e| e.into_inner());
-    hosts.iter().take(k + 1).cloned().collect()
-}
 
 /// Waits recorded after commands: the title list goes on in a new host
 /// list, which runs once the wait holds.
@@ -189,35 +177,17 @@ static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 /// Theft Auto VI does, 0-21 times a world frame).
 static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Cuts and early resets since the last call (the frame line).
-pub(crate) fn take_cuts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (CUTS.swap(0, Relaxed), EARLY_RESETS.swap(0, Relaxed))
-}
 
 /// Title lists cut at a copy that changes what their earlier commands read
 /// (`HAYT_COPY_ORDER=split`, [`copy_into`]).
 static COPY_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Those cuts since the last call (the frame line).
-pub(crate) fn take_copy_cuts() -> u64 {
-    COPY_CUTS.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
 
-/// Cuts for hoisted clamps since the last call (the frame line).
-pub(crate) fn take_hoists() -> u64 {
-    HOISTS.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
 
 /// Runs of indirect draws whose clamps went to the host list before
 /// ([`hoist`]): each cut the title list once more.
 static HOISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Of those cuts since the last call, the ones made at an indirect
-/// dispatch (the frame line).
-pub(crate) fn take_dispatch_hoists() -> u64 {
-    DISPATCH_HOISTS.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
 static DISPATCH_HOISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Before an indirect draw (`crate::indirect::hoisting_at`): unless the clamps
@@ -2123,10 +2093,6 @@ extern "system" fn execute_indirect(
     }
 }
 
-/// Indirect executions dropped since the last call.
-pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

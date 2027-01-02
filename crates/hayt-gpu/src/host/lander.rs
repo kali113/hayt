@@ -178,29 +178,6 @@ pub(crate) enum Why {
 }
 
 const WHYS: usize = 19;
-/// The reasons R1 has (the line without the relay names only these).
-const R1_WHYS: usize = 9;
-const NAMES: [&str; WHYS] = [
-    "refresh",
-    "title copy or fill",
-    "texture",
-    "the next hand-over",
-    "a synchronous submission or read-back",
-    "a Signal or wait that settles",
-    "a present",
-    "a write declared on a copy it writes",
-    "other",
-    "a title copy into what a flight reads",
-    "a title copy or fill that only reads what a flight may write",
-    "a title list still in the air",
-    "a look for the shared marks",
-    "the cap on lists in the air",
-    "texture uploads",
-    "title-memory tables",
-    "eviction or views made again",
-    "a value wait no flight's write meets",
-    "a copy-order split's later part",
-];
 
 /// Since the last line: waits and their nanoseconds, by [`Why`].
 static WAITS: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
@@ -213,26 +190,12 @@ static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const LANDINGS: usize = 0;
 const LANDING_NS: usize = 1;
 const LOOK_NS: usize = 2;
-const CUT: usize = 3;
-const COMPARED: usize = 4;
-const DIFFERING: usize = 5;
 const INLINE: usize = 6;
 const OUTSIDE: usize = 7;
-/// Verify, of the pages differing at the hand-over: marked pages the
-/// landing wrote back; pages seen differing at an earlier hand-over with the
-/// same bytes on both sides; pages with bytes the tracker does not track.
-const DIFF_WRITTEN: usize = 8;
-const DIFF_SEEN: usize = 9;
-const DIFF_UNTRACKED: usize = 10;
 /// Verify, at the landing's end (before the title is told): marked pages
 /// compared, differing; and the verify time on the submitting thread.
 const END_COMPARED: usize = 11;
 const END_DIFFERING: usize = 12;
-const VERIFY_NS: usize = 13;
-/// Verify: pages on memory the tracker does not track, compared apart.
-const UNTRACKED_COMPARED: usize = 14;
-/// Verify's differing pages over the run (tests and the warning).
-static DIFFERING_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// Copies with their ranges (from, to) at title addresses.
 type ByCopy = Vec<(Arc<Shadow>, Vec<(usize, usize)>)>;
@@ -271,11 +234,6 @@ struct Checked {
     end: Mutex<HashMap<(usize, usize), (u64, u64)>>,
 }
 
-impl Checked {
-    fn is_marked(&self, copy: &Arc<Shadow>, page: usize) -> bool {
-        self.marked.get(&(Arc::as_ptr(copy) as usize)).is_some_and(|p| p.binary_search(&page).is_ok())
-    }
-}
 
 struct State {
     landing: Option<Landing>,
@@ -553,32 +511,7 @@ pub(crate) fn tell(behind: Vec<(usize, u64, Instant)>, mut set: impl FnMut(usize
     }
 }
 
-/// A title Signal while N lands and its Signals are not told yet: put
-/// behind it (true), the fence held by the caller. False: set it at once.
-pub(crate) fn signal_behind(fence: usize, value: u64) -> bool {
-    if mode() == Mode::Relay {
-        return super::relay::signal_behind(fence, value);
-    }
-    if !LANDING.load(Acquire) {
-        return false;
-    }
-    let mut s = state();
-    match s.landing.as_mut().and_then(|l| l.signals.as_mut()) {
-        Some(signals) => {
-            signals.push((fence, value, Instant::now()));
-            true
-        }
-        None => false,
-    }
-}
 
-/// Whether a landing is in progress.
-pub(crate) fn landing() -> bool {
-    if mode() == Mode::Relay {
-        return super::relay::in_air();
-    }
-    LANDING.load(Acquire)
-}
 
 /// mac (R2): a wait for `why` since `started`, counted.
 pub(crate) fn count(why: Why, started: Instant) {
@@ -586,20 +519,7 @@ pub(crate) fn count(why: Why, started: Instant) {
     WAITED_NS[why as usize].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
 }
 
-/// mac (R2): a refresh cut around what flights write, counted.
-pub(crate) fn count_cut() {
-    STATS[CUT].fetch_add(1, Relaxed);
-}
 
-/// The wait a batch's refresh asked for ([`Refresh::Later`]), at its
-/// flush ([`at_flush`]): the landing (R1), or the flights it concerned (R2).
-fn wait_refresh() {
-    if mode() == Mode::Relay {
-        super::relay::wait_upto(Why::Refresh, super::relay::take_refresh_upto());
-        return;
-    }
-    wait(Why::Refresh);
-}
 
 /// Waits until no landing is in progress, counted for `why`. Whether it
 /// waited. Never on the lander's thread.
@@ -641,142 +561,10 @@ pub(crate) fn range(why: Why, from: usize, len: usize) {
     }
 }
 
-/// Textures about to be brought up to date (title memory start, bytes):
-/// waits if N's write set touches any of them.
-pub(crate) fn textures(mut ranges: impl Iterator<Item = (usize, usize)>) {
-    if mode() == Mode::Relay {
-        return super::relay::textures(ranges);
-    }
-    if !LANDING.load(Acquire) {
-        return;
-    }
-    let hit = state()
-        .landing
-        .as_ref()
-        .is_some_and(|l| ranges.any(|(at, n)| touches(&l.written, at, at.saturating_add(n))));
-    if hit {
-        wait(Why::Texture);
-    }
-}
 
-/// A write declared on `copy` (`Shadow::writing`): waits if N writes it.
-/// The number its pending range is counted for (`Shadow::writing_by`): 0
-/// but with the relay, which numbers the submission being prepared.
-pub(crate) fn declare(copy: &Arc<Shadow>, address: usize, len: usize, marked: bool) -> u64 {
-    match mode() {
-        Mode::Relay => return super::relay::declare(copy, marked),
-        Mode::VerifyRelay => super::relay::verify_declare(copy, address, len, marked),
-        _ => {}
-    }
-    if !LANDING.load(Acquire) {
-        return 0;
-    }
-    let hit = state().landing.as_ref().is_some_and(|l| l.index.contains_key(&(Arc::as_ptr(copy) as usize)));
-    if hit {
-        wait(Why::Declare);
-    }
-    0
-}
 
-/// What a refresh of `[address, address + len)` of `copy` may do while N
-/// lands.
-pub(crate) enum Refresh {
-    /// As asked (no landing, or nothing of N's there).
-    All,
-    /// Only these parts (address, bytes): the rest is N's, left alone.
-    Parts(Vec<(usize, usize)>),
-    /// After the landing ([`wait`] with [`Why::Refresh`]).
-    Later,
-}
 
-/// [`Refresh`] for a refresh while N lands. Left alone: what lies in N's
-/// ranges of this very copy, if it is tracked, not aliased, and the title
-/// wrote no page of it since the copy took it (the copy holds what N
-/// wrote, title memory not yet). Anything else of N's there: later.
-pub(crate) fn refresh(copy: &Arc<Shadow>, address: usize, len: usize) -> Refresh {
-    if mode() == Mode::Relay {
-        return super::relay::refresh(copy, address, len);
-    }
-    if !LANDING.load(Acquire) {
-        return Refresh::All;
-    }
-    let s = state();
-    let Some(l) = s.landing.as_ref() else {
-        return Refresh::All;
-    };
-    let (from, to) = (address, address.saturating_add(len));
-    if !touches(&l.written, from, to) {
-        return Refresh::All;
-    }
-    let own = l.index.get(&(Arc::as_ptr(copy) as usize)).map(|&i| &l.copies[i].1[..]);
-    let (Some(own), Some(t)) = (own, copy.tracker().filter(|_| !copy.is_aliased())) else {
-        return Refresh::Later;
-    };
-    let mut parts = Vec::new();
-    let mut at = from;
-    let first = l.written.partition_point(|r| r.1 <= from);
-    for &(a, b) in l.written[first..].iter().take_while(|r| r.0 < to) {
-        let (a, b) = (a.max(from), b.min(to));
-        if !covers(own, a, b) || !t.unchanged(a, b) || !t.untracked(a, b).is_empty() {
-            return Refresh::Later;
-        }
-        if at < a {
-            parts.push((at, a - at));
-        }
-        at = b;
-    }
-    if at < to {
-        parts.push((at, to - at));
-    }
-    STATS[CUT].fetch_add(1, Relaxed);
-    Refresh::Parts(parts)
-}
 
-/// mac: a batch's refreshes as its flush is about to run them (`work`):
-/// what the landing (R1) or a flight in the air (R2) may write is decided
-/// here, where the refresh runs, not when it was asked for (`Batch::add`):
-/// a title write to a page the GPU wrote between the two would else be
-/// missed (`notes/lander.md`, "Verify differences", the risk found). Left
-/// alone: what [`refresh`] leaves alone now; if any of it must wait, the
-/// landing (the flights concerned) ends first and it is decided again.
-/// Aliased copies as asked (shaders write title memory itself). What a
-/// title thread writes after this decision is for the next submission (its
-/// page stays changed), as in the plain finish.
-pub(crate) fn at_flush(work: Vec<(Arc<Shadow>, crate::ranges::Ranges)>) -> Vec<(Arc<Shadow>, crate::ranges::Ranges)> {
-    loop {
-        if !landing() {
-            return work;
-        }
-        let mut cut: Vec<Option<crate::ranges::Ranges>> = Vec::with_capacity(work.len());
-        let mut later = false;
-        for (copy, ranges) in &work {
-            if copy.is_aliased() {
-                cut.push(None);
-                continue;
-            }
-            let mut kept = crate::ranges::Ranges::default();
-            for (a, b) in ranges.iter() {
-                match refresh(copy, a, b - a) {
-                    Refresh::All => kept.insert(a, b, 0),
-                    Refresh::Parts(parts) => {
-                        for (at, n) in parts {
-                            kept.insert(at, at + n, 0);
-                        }
-                    }
-                    Refresh::Later => later = true,
-                }
-            }
-            cut.push(Some(kept));
-        }
-        if !later {
-            if mode() == Mode::Relay {
-                super::relay::take_refresh_upto();
-            }
-            return work.into_iter().zip(cut).map(|((copy, asked), kept)| (copy, kept.unwrap_or(asked))).collect();
-        }
-        wait_refresh();
-    }
-}
 
 /// The copy's bytes of `[at, end)` (title addresses): cut to the copy
 /// `[start, start_end)`, as `Shadow::host_bytes` cuts them. The title bytes
@@ -787,23 +575,6 @@ fn cut(start: usize, start_end: usize, at: usize, end: usize) -> Option<(usize, 
     (a < b).then_some((a, b))
 }
 
-/// What a compare found (verify).
-#[derive(Default, Debug, PartialEq, Eq)]
-struct Found {
-    compared: u64,
-    differing: u64,
-    /// Of `differing`: marked pages the landing wrote back.
-    written: u64,
-    /// Of `differing`: seen differing at an earlier compare, both sides as then.
-    seen: u64,
-    /// Pages with bytes the tracker does not track (the title writes them
-    /// unseen): compared apart, not in `compared` or `differing`.
-    untracked: u64,
-    untracked_differing: u64,
-    /// As the first runs (29 November) counted: the title read at the start
-    /// of the page or range, the copy's bytes at the copy's start.
-    as_first: u64,
-}
 
 /// Verify, at the landing's end on the lander's thread, before the title
 /// is told: the marked pages it wrote back must equal title memory where
@@ -847,176 +618,9 @@ pub(crate) fn verify_at_end() {
     END_NS.with(|n| n.set(n.get() + started.elapsed().as_nanos() as u64));
 }
 
-/// Verify, at a hand-over after a landing: on the pages of the landing's
-/// ranges that go back, where the title has not written since, the copy
-/// must equal title memory (both paths leave them so). Counts the pages
-/// that differ.
-pub(crate) fn verify_at_give() {
-    if mode() != Mode::Verify {
-        return;
-    }
-    let Some(check) = state().landed.take() else {
-        return;
-    };
-    let started = Instant::now();
-    let found = compare(&check, true);
-    STATS[COMPARED].fetch_add(found.compared, Relaxed);
-    STATS[DIFFERING].fetch_add(found.differing, Relaxed);
-    STATS[DIFF_WRITTEN].fetch_add(found.written, Relaxed);
-    STATS[DIFF_SEEN].fetch_add(found.seen, Relaxed);
-    STATS[DIFF_UNTRACKED].fetch_add(found.untracked_differing, Relaxed);
-    STATS[UNTRACKED_COMPARED].fetch_add(found.untracked, Relaxed);
-    AS_FIRST.fetch_add(found.as_first, Relaxed);
-    STATS[VERIFY_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    let differing = found.differing;
-    if differing > 0 && DIFFERING_ALL.fetch_add(differing, Relaxed) == 0 {
-        tracing::warn!(
-            differing,
-            compared = found.compared,
-            "HAYT_LANDER=verify: pages a landing wrote differ from their copy"
-        );
-    }
-}
 
-/// Verify since the last line: pages differing as the first runs counted them.
-static AS_FIRST: AtomicU64 = AtomicU64::new(0);
 
-/// Verify: pages seen differing, by (copy, first byte): the digests of both
-/// sides then, how often, and the frame first seen in.
-#[allow(clippy::type_complexity)]
-static SEEN: Mutex<Option<HashMap<(usize, usize), (u64, u64, u32, u64)>>> = Mutex::new(None);
 
-/// Verify's compare of `check` with title memory (see [`verify_at_give`]);
-/// `details`: the first differing pages of a frame are named in lines of
-/// their own.
-fn compare(check: &Checked, details: bool) -> Found {
-    let page = crate::watch::PAGE;
-    let mut title = vec![0u8; page];
-    let mut first = vec![0u8; page];
-    let mut found = Found::default();
-    let end = std::mem::take(&mut *check.end.lock().unwrap_or_else(|e| e.into_inner()));
-    for (copy, ranges) in &check.ranges {
-        let Some(t) = copy.tracker() else { continue };
-        let (start, len) = copy.range();
-        let (start, start_end) = (start as usize, (start + len) as usize);
-        for &(from, to) in ranges {
-            let mut at = from;
-            while at < to {
-                let here = at;
-                at = ((here / page + 1) * page).min(to);
-                let Some((a, b)) = cut(start, start_end, here, at) else { continue };
-                let host = copy.host_bytes(a, b);
-                let title = &mut title[..host.len()];
-                if !t.unchanged(a, b) || !crate::host::read_into(a as *const u8, title) {
-                    continue;
-                }
-                // Still unchanged after the read: no title write raced it.
-                let differs = *host != *title && t.unchanged(a, b);
-                // As the first runs read it: title memory from `here`.
-                let as_first = if here < a {
-                    let first = &mut first[..host.len()];
-                    crate::host::read_into(here as *const u8, first) && *host != *first
-                } else {
-                    differs
-                };
-                found.as_first += u64::from(as_first);
-                let untracked: usize = t.untracked(a, b).iter().map(|r| r.1 - r.0).sum();
-                if untracked > 0 {
-                    found.untracked += 1;
-                    found.untracked_differing += u64::from(differs);
-                    if !differs {
-                        continue;
-                    }
-                } else {
-                    found.compared += 1;
-                    if differs {
-                        found.differing += 1;
-                    }
-                }
-                if !differs && !as_first {
-                    continue;
-                }
-                let digest = crate::copy_back_race::digest;
-                let (dh, dt) = (digest(host), digest(title));
-                let key = (Arc::as_ptr(copy) as usize, a);
-                let frame = crate::queue::presented();
-                let before = differs.then(|| {
-                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                    let seen = seen.get_or_insert_with(HashMap::new);
-                    let before = seen.get(&key).copied();
-                    if seen.len() < 1 << 14 || before.is_some() {
-                        let (n, since) = before.map_or((0, frame), |s| (s.2, s.3));
-                        seen.insert(key, (dh, dt, n + 1, since));
-                    }
-                    before
-                });
-                let same = before.flatten().is_some_and(|s| s.0 == dh && s.1 == dt);
-                let marked = check.is_marked(copy, here / page * page);
-                if differs && untracked == 0 {
-                    found.written += u64::from(marked);
-                    found.seen += u64::from(same);
-                }
-                if details && detail_allowed(frame) {
-                    let at_end = match end.get(&key) {
-                        None => "not read (not a marked page, or the title had written it)".to_owned(),
-                        Some(&(eh, et)) => format!(
-                            "{}; since then title memory {}, the copy {}",
-                            if eh == et { "equal" } else { "differing" },
-                            if et == dt { "the same" } else { "changed" },
-                            if eh == dh { "the same" } else { "changed" },
-                        ),
-                    };
-                    let off = host.iter().zip(title.iter()).position(|(h, t)| h != t);
-                    let bytes = |s: &[u8], o: usize| {
-                        s[o..(o + 8).min(s.len())].iter().map(|b| format!("{b:02x}")).collect::<String>()
-                    };
-                    let (protected, busy, open, holders, aliases) = crate::watch::page_state(a / page);
-                    let what = if differs {
-                        "differs"
-                    } else {
-                        "differs only as the first runs read it (title memory from the page's start, the copy \
-                         from its own start)"
-                    };
-                    tracing::info!(
-                        "HAYT_LANDER=verify: a page {what}: copy {start:#x}+{len:#x} (views marked {}), bytes \
-                         [{a:#x}, {b:#x}) of page {:#x}{}; {}; {} bytes differ, the first at +{:#x}: copy {} title {}; \
-                         untracked bytes {untracked}; guards: read-only {protected}, a write under way {busy}, left \
-                         open {open}, {holders} trackers, {aliases} other addresses; {}; at the landing's end {at_end}; \
-                         the landing: frame {} (now {frame}), {} lists, programs using title memory {}, {} declared \
-                         ranges, {} marked pages of this copy",
-                        copy.marked(),
-                        here / page * page,
-                        if here < a { " (the copy starts inside it)" } else { "" },
-                        if marked {
-                            "a marked page (the landing wrote it back)"
-                        } else {
-                            "in a declared range only (the landing's marked copy-back did not write it)"
-                        },
-                        host.iter().zip(title.iter()).filter(|(h, t)| h != t).count(),
-                        off.unwrap_or(0),
-                        bytes(host, off.unwrap_or(0)),
-                        bytes(&title[..], off.unwrap_or(0)),
-                        match before.flatten() {
-                            None => "not seen differing before".to_owned(),
-                            Some(s) => format!(
-                                "seen differing {} times before since frame {}, {}",
-                                s.2,
-                                s.3,
-                                if same { "both sides as then" } else { "not as then" }
-                            ),
-                        },
-                        check.frame,
-                        check.lists,
-                        check.memory,
-                        check.declared,
-                        check.marked.get(&(Arc::as_ptr(copy) as usize)).map_or(0, Vec::len),
-                    );
-                }
-            }
-        }
-    }
-    found
-}
 
 /// Tests: verify's compare of `copy`'s marked page at `page` (a whole
 /// 64 KiB page) with title memory: (pages differing, differing as the first
@@ -1036,20 +640,6 @@ pub(crate) fn compare_marked_page(copy: &Arc<Shadow>, page: usize) -> (u64, u64)
     (found.differing, found.as_first)
 }
 
-/// Verify's detail lines: at most 6 a frame and 600 a run.
-fn detail_allowed(frame: u64) -> bool {
-    static AT: Mutex<(u64, u32, u32)> = Mutex::new((u64::MAX, 0, 0));
-    let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
-    if at.0 != frame {
-        *at = (frame, 0, at.2);
-    }
-    if at.1 >= 6 || at.2 >= 600 {
-        return false;
-    }
-    at.1 += 1;
-    at.2 += 1;
-    true
-}
 
 /// Waits for `why` so far, not taken by the line (tests).
 #[cfg(test)]
@@ -1063,71 +653,7 @@ pub(crate) fn differing() -> u64 {
     DIFFERING_ALL.load(Relaxed)
 }
 
-/// The `lander:` line (ms a frame), with the switch on; else nothing.
-pub(crate) fn log(frames: f64) {
-    if mode() == Mode::VerifyRelay {
-        let outside = STATS[OUTSIDE].swap(0, Relaxed) as f64 / frames.max(1.0);
-        tracing::info!("{}", super::relay::verify_line(frames, outside) + &super::relay::textures_ahead::verify_part(frames));
-        return;
-    }
-    if !on() {
-        return;
-    }
-    tracing::info!("{}", line(frames));
-}
 
-fn line(frames: f64) -> String {
-    let f = frames.max(1.0);
-    let ms = |ns: u64| ns as f64 / 1e6 / f;
-    let take = |a: &AtomicU64| a.swap(0, Relaxed);
-    let stats: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
-    let mut waits = String::new();
-    let (mut n_all, mut ns_all) = (0, 0);
-    let relay = mode() == Mode::Relay;
-    for (i, name) in NAMES.iter().enumerate().take(if relay { WHYS } else { R1_WHYS }) {
-        let (n, ns) = (take(&WAITS[i]), take(&WAITED_NS[i]));
-        n_all += n;
-        ns_all += ns;
-        waits.push_str(&format!("{}{name} {:.1} in {:.1} ms", if i == 0 { "" } else { ", " }, n as f64 / f, ms(ns)));
-    }
-    let verify = if mode() == Mode::Verify {
-        let n = |i: usize| stats[i] as f64 / f;
-        format!(
-            "; verify: {:.0} pages compared, {:.0} differing (must be 0; {:.1} of them marked pages the landing \
-             wrote back, {:.1} seen differing before with both sides as then), {:.1} differing as the first runs \
-             counted (title memory read from the page's start where the copy starts inside it), {:.1} pages on \
-             memory the tracker does not track compared apart and {:.1} of them differing (not counted), in \
-             {:.1} ms on the submitting thread; at the landings' ends {:.0} marked pages compared, {:.1} differing",
-            n(COMPARED),
-            n(DIFFERING),
-            n(DIFF_WRITTEN),
-            n(DIFF_SEEN),
-            AS_FIRST.swap(0, Relaxed) as f64 / f,
-            n(UNTRACKED_COMPARED),
-            n(DIFF_UNTRACKED),
-            ms(stats[VERIFY_NS]),
-            n(END_COMPARED),
-            n(END_DIFFERING),
-        )
-    } else {
-        String::new()
-    };
-    let verify = if relay { verify + &super::relay::line_part(frames) } else { verify };
-    format!(
-        "lander (HAYT_LANDER) per frame: {:.1} landings, landing {:.1} ms on its thread, the look {:.1} ms \
-         on the finishing thread, {:.1} refreshes cut around a landing, {:.1} landed inline, {:.1} pages landed \
-         outside the write set (title memory by page table, must be 0); waits for a landing {:.1} in {:.1} ms: \
-         {waits}{verify}",
-        stats[LANDINGS] as f64 / f,
-        ms(stats[LANDING_NS]),
-        ms(stats[LOOK_NS]),
-        stats[CUT] as f64 / f,
-        stats[INLINE] as f64 / f,
-        stats[OUTSIDE] as f64 / f,
-        n_all as f64 / f,
-        ms(ns_all),
-    )
-}
 
 #[cfg(test)]
 mod tests {

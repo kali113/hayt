@@ -82,13 +82,6 @@ pub(crate) enum FormatBlock {
 }
 
 const BLOCKS: usize = 5;
-const BLOCK_NAMES: [&str; BLOCKS] = [
-    "a buffer in a root table the title did not set",
-    "a table outside the bound heaps",
-    "a heap with no mirror",
-    "a typed view with no texture buffer view",
-    "a typed view with no buffer in the registry",
-];
 
 /// Binds of shaders with format accesses: all, cleared; of the cleared those
 /// of shaders that index the heap themselves (their other views are named by
@@ -113,20 +106,6 @@ pub(crate) fn format_bind(found: Result<usize, FormatBlock>, bindless: bool) {
     }
 }
 
-/// The census line of the per-bind check.
-pub(crate) fn line() -> String {
-    let n: Vec<u64> = BINDS.iter().map(|c| c.load(Relaxed)).collect();
-    let by = BLOCK_NAMES
-        .iter()
-        .zip(&BLOCKED)
-        .map(|(name, c)| format!("{name} {}", c.load(Relaxed)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "native Metal format-read binds (per-bind check, HAYT_METAL_TYPED): {} draws and dispatches of shaders with format accesses, {} cleared ({} typed views served in them; {} of them are of shaders that index the heap themselves, whose other views are not checked); stopped by: {by}",
-        n[0], n[1], n[3], n[2]
-    )
-}
 
 #[cfg(test)]
 mod tests {

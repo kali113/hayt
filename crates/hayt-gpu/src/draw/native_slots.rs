@@ -56,19 +56,6 @@ pub(crate) enum Cause {
 }
 
 const CAUSES: usize = 11;
-const CAUSE_NAMES: [&str; CAUSES] = [
-    "root parameter not set",
-    "root parameter not a table",
-    "sampler table made afresh",
-    "no heap bound",
-    "table in a heap not bound",
-    "table in no registered heap",
-    "slot past its heap's end",
-    "heap without a host heap",
-    "heap without a mirror",
-    "sampler without a native sampler",
-    "texture without a native texture",
-];
 
 impl Cause {
     /// The class the recorder counts it in.
@@ -249,55 +236,6 @@ impl State {
     }
 }
 
-/// The census line: stopped binds and failing slots by cause.
-pub(crate) fn report() {
-    let load = |a: &AtomicU64| a.load(Relaxed);
-    let by = |f: &dyn Fn(usize) -> String| {
-        (0..CAUSES)
-            .map(f)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let binds = by(&|i| {
-        let (plain, bindless) = (load(&BINDS[i][0]), load(&BINDS[i][1]));
-        if plain + bindless == 0 {
-            return String::new();
-        }
-        format!(
-            "{} {} ({} of them bindless)",
-            CAUSE_NAMES[i],
-            plain + bindless,
-            bindless
-        )
-    });
-    let slots = by(&|i| {
-        let (views, samplers) = (load(&SLOTS[i][0]), load(&SLOTS[i][1]));
-        if views + samplers == 0 {
-            return String::new();
-        }
-        format!(
-            "{} {} ({} samplers)",
-            CAUSE_NAMES[i],
-            views + samplers,
-            samplers
-        )
-    });
-    tracing::info!(
-        "native Metal texture binds by cause: {} immediate samplers left to the static sampler table; stages checked: {} served ({} of them bindless), {} stopped ({} bindless); stopped binds, by their first failing slot: {binds}; failing slots in stopped binds: {slots}; slots past their heap's end by 1-8 / 9-64 / 65-1024 / more: {} / {} / {} / {}; stages with tables made afresh: {}, of them served {}",
-        load(&IMMEDIATE),
-        load(&STAGES[1][0]) + load(&STAGES[1][1]),
-        load(&STAGES[1][1]),
-        load(&STAGES[0][0]) + load(&STAGES[0][1]),
-        load(&STAGES[0][1]),
-        load(&PAST[0]),
-        load(&PAST[1]),
-        load(&PAST[2]),
-        load(&PAST[3]),
-        load(&FRESH[0]),
-        load(&FRESH[1])
-    );
-}
 
 #[cfg(test)]
 mod tests {

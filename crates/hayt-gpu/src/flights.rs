@@ -139,39 +139,6 @@ pub(crate) fn asked(clean: bool, beside: Option<&Landing>, at: usize, len: usize
     !clean || beside.is_some_and(|l| l.tells(at, len))
 }
 
-/// What the `bytes` (1 to 8) at `address` will hold once `writes` are made
-/// in their order (each: where, the value it stores if that is known now,
-/// how many of its low bytes it stores, 4 or 8, little-endian):
-///
-/// - `None`: no write reaches those bytes, memory decides;
-/// - `Some(Some(value))`: the last write that reaches them stores all of
-///   them, and its value is known;
-/// - `Some(None)`: a write reaches them that cannot be told now (a time
-///   stamp, or one that stores only a part of them and leaves the rest to
-///   memory or to an earlier write).
-pub(crate) fn after_writes(writes: &[(usize, Option<u64>, usize)], address: usize, bytes: usize) -> Option<Option<u64>> {
-    let end = address.checked_add(bytes)?;
-    if bytes == 0 || bytes > 8 {
-        return None;
-    }
-    let mut seen = None;
-    for &(at, value, n) in writes {
-        let Some(stop) = at.checked_add(n) else { continue };
-        if stop <= address || end <= at {
-            continue;
-        }
-        seen = Some(match value {
-            Some(v) if at <= address && end <= stop => {
-                // The low `n` bytes of `v`, then the ones asked for.
-                let stored = if n >= 8 { v } else { v & ((1u64 << (8 * n)) - 1) };
-                let shifted = stored >> (8 * (address - at));
-                Some(if bytes >= 8 { shifted } else { shifted & ((1u64 << (8 * bytes)) - 1) })
-            }
-            _ => None,
-        });
-    }
-    seen
-}
 
 /// mac: the names `HAYT_FLIGHTS_WITH=<list>` takes, each building on the
 /// ones before it (`notes/overlap-stages-design.md` §6), but `uploads`
@@ -187,56 +154,8 @@ const NEEDS: [u32; 8] = [0, 0b1, 0b11, 0b111, 0b1111, 0b1_1111, 0b1, 0b1];
 /// refused beside `uploads` (one rule for the texture uploads at a time).
 const EXCLUDES: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 1 << 6];
 
-/// mac: `HAYT_FLIGHTS_WITH=alias,uploads2` (E2c of
-/// `notes/overlap-stages-design.md`): how the texture upload check of a
-/// submission prepared beside the one left reads a texture, from what its
-/// tracker says now and where its title memory is. Unlike E2b's rule
-/// ([`UploadReach`]), nothing is asked of what the one left may write:
-/// what it does write is known once it is finished, from the trackers its
-/// landing told (each byte of title memory it changes is either written in
-/// place through an aliased region, or written at its landing by the CPU,
-/// and every landing write marks the trackers over it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Beside {
-    /// Unchanged since its last upload: nothing to read now; brought up
-    /// after the finish if its tracker was told of a change meanwhile.
-    Unchanged,
-    /// Changed, in memory the GPU never writes in place (host copies, which
-    /// the one left changes only at its landing, after the finish): read
-    /// now, and again after the finish if its tracker was told meanwhile.
-    Now,
-    /// To be read once, after the finish (the list notes its states now).
-    Later(Kept),
-}
 
-/// Why [`Beside::Later`]: indices for the counts too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kept {
-    /// Changed, and a page of it (or another address of one) is in an
-    /// aliased region, which the one left's shaders may be writing in place
-    /// while it is read (a torn read, or a write no tracker is told of:
-    /// read it after them).
-    InPlace = 0,
-    /// Not tracked, or tracked only in part (the rest read whole at every
-    /// refresh): no tracker would tell whether the one left's landing wrote
-    /// it, so it is read once, after that.
-    Untracked = 1,
-}
 
-/// The rule of [`Beside`]: `changed` is what the texture's tracker says
-/// (always for one not `tracked`), `in_place` whether a page of its memory
-/// is in an aliased region.
-pub(crate) fn beside(changed: bool, tracked: bool, in_place: bool) -> Beside {
-    if !tracked {
-        Beside::Later(Kept::Untracked)
-    } else if !changed {
-        Beside::Unchanged
-    } else if in_place {
-        Beside::Later(Kept::InPlace)
-    } else {
-        Beside::Now
-    }
-}
 
 /// mac (E2c, `uploads2`): asks for clean host copies made while the
 /// submission left runs whose landing may tell them (`asked`), set aside
@@ -254,10 +173,6 @@ impl<T> Default for Stash<T> {
 }
 
 impl<T> Stash<T> {
-    /// Sets an ask aside.
-    pub(crate) fn keep(&mut self, ask: T) {
-        self.0.push(ask);
-    }
 
     /// Whether none is set aside.
     pub(crate) fn is_empty(&self) -> bool {
@@ -269,12 +184,6 @@ impl<T> Stash<T> {
         self.0.len()
     }
 
-    /// Once the one left is finished: the asks whose copy is no longer
-    /// `clean`, in the order they were made; the rest are dropped. Empty
-    /// after.
-    pub(crate) fn told(&mut self, clean: impl Fn(&T) -> bool) -> Vec<T> {
-        std::mem::take(&mut self.0).into_iter().filter(|ask| !clean(ask)).collect()
-    }
 }
 
 /// mac: `HAYT_FLIGHTS_WITH=alias,uploads` (E2b of
@@ -302,37 +211,7 @@ pub(crate) struct UploadReach {
     pub(crate) others: Spans,
 }
 
-/// The reasons [`UploadReach::meets`] gives, as indices.
-pub(crate) const MET_EVERY: usize = 0;
-pub(crate) const MET_DECLARED: usize = 1;
-pub(crate) const MET_HEAPS: usize = 2;
-pub(crate) const MET_OTHER: usize = 3;
 
-impl UploadReach {
-    /// Whether a texture over title memory `[at, at + len)` (what its
-    /// refresh may read) is to be read only once the one left is finished,
-    /// and why ([`MET_EVERY`] to [`MET_OTHER`]); none for an empty range.
-    pub(crate) fn meets(&self, at: usize, len: usize) -> Option<usize> {
-        if len == 0 {
-            None
-        } else if self.every {
-            Some(MET_EVERY)
-        } else if self.declared.touches(at, len) {
-            Some(MET_DECLARED)
-        } else if self.heaps.touches(at, len) {
-            Some(MET_HEAPS)
-        } else if self.others.touches(at, len) {
-            Some(MET_OTHER)
-        } else {
-            None
-        }
-    }
-
-    /// Whether it may write nothing at all (no texture meets it).
-    pub(crate) fn nothing(&self) -> bool {
-        !self.every && self.declared.is_empty() && self.heaps.is_empty()
-    }
-}
 
 impl Spans {
     /// [`Spans::add`] of `[from, to)` widened to whole pages of `page`
@@ -593,32 +472,7 @@ pub(crate) mod threads {
         }
     }
 
-    /// What [`take`] found.
-    pub(crate) struct Taken {
-        /// Per thread with anything, those that ended included: its id and
-        /// the microseconds inside, held, lock.
-        pub(crate) threads: Vec<(u64, [u64; 3])>,
-        /// The threads past the rows together, if they counted anything:
-        /// how many (there now, or there and ended since the last take) and
-        /// their microseconds.
-        pub(crate) shared: Option<(usize, [u64; 3])>,
-    }
 
-    /// Since the last take (then zero).
-    pub(crate) fn take() -> Taken {
-        let mut rows = rows();
-        let mut threads = std::mem::take(&mut rows.ended);
-        for (row, id) in rows.ids.iter().enumerate() {
-            let Some(id) = *id else { continue };
-            let us = US[row].each_ref().map(|u| u.swap(0, Relaxed));
-            if us != [0; 3] {
-                threads.push((id, us));
-            }
-        }
-        let us = US[SHARED].each_ref().map(|u| u.swap(0, Relaxed));
-        let many = rows.shared_now + std::mem::take(&mut rows.shared_ended);
-        Taken { threads, shared: (us != [0; 3]).then_some((many.max(1), us)) }
-    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,6 @@
 //! does on the CPU, the barrier lists put before a segment that joined
 //! through the piece's writes or Signals, and the frame line's part.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::*;
 
@@ -17,146 +16,13 @@ pub(super) struct BarrierList {
     _allocator: ID3D12CommandAllocator,
 }
 
-impl BarrierList {
-    fn new(host: &Host) -> windows::core::Result<Self> {
-        // SAFETY: plain object creation; the list records one barrier.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList =
-                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            list.ResourceBarrier(&[uav_barrier()]);
-            list.Close()?;
-            name(&list, || "joined piece UAV barrier".into());
-            Ok(Self { list, _allocator: allocator })
-        }
-    }
-}
 
-impl Host {
-    /// The barrier lists for `needed` barriers, made on first use (as many
-    /// as the most a submission asked for). Under the submission lock.
-    /// `None` (with a warning, once) if they cannot be made: the piece then
-    /// runs without them.
-    pub(super) fn joined_barriers(&self, needed: usize) -> Vec<Option<ID3D12CommandList>> {
-        if needed == 0 {
-            return Vec::new();
-        }
-        let mut pool = self.joined_barriers.lock().unwrap_or_else(|e| e.into_inner());
-        while pool.len() < needed {
-            match BarrierList::new(self) {
-                Ok(made) => pool.push(made),
-                Err(error) => {
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| tracing::warn!(%error, "no UAV barrier list for joined pieces"));
-                    break;
-                }
-            }
-        }
-        pool.iter().take(needed).map(|b| b.list.cast().ok()).collect()
-    }
-}
 
-impl HostList {
-    /// What its bottom-of-pipe writes leave where `wait` reads, by the last
-    /// of them that reaches its bytes: `None` if none does; whether the wait
-    /// holds if that one stores all its bytes as a known value (`None` in
-    /// it for a timestamp, part of the bytes, or a comparison we do not
-    /// know).
-    pub(crate) fn leaves(&self, wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
-        let d = self.deferred();
-        let &(at, what, bytes) = d.writes.iter().rev().find(|&&(at, _, n)| wait.reads(at as u64, n as u64))?;
-        Some(match what {
-            crate::queue::Written::Value(v) if at as u64 == wait.address && bytes >= usize::from(wait.bytes) => {
-                wait.holds_for(v)
-            }
-            _ => None,
-        })
-    }
 
-    /// What it does on the CPU when its submission is prepared and
-    /// finished, for joining (`crate::hold::joined::may_join`).
-    pub(crate) fn join_flags(&self) -> crate::hold::joined::JoinFlags {
-        let d = self.deferred();
-        let mut f = crate::hold::joined::JoinFlags {
-            after: !d.after.is_empty(),
-            lands: !d.lands.is_empty() || !d.texture_backs.is_empty(),
-            ..Default::default()
-        };
-        for step in &d.copies {
-            match step {
-                Step::Copy(..) | Step::Move(..) => {
-                    f.title_copy = true;
-                    f.cpu_read = true;
-                }
-                Step::Fill(..) => f.cpu_read = true,
-                &Step::Own(_, _, bytes) => f.cpu_read |= bytes > 0,
-                Step::GpuWrite(..) => f.gpu_write = true,
-                Step::Texture(..) | Step::Heap(_) => f.uploads = true,
-                Step::Refresh(..) | Step::Slot(..) | Step::Host(_) | Step::Memory(_) => {}
-            }
-        }
-        f
-    }
-}
 
-/// A joined piece as the host submissions it runs in ([`copy_order_parts`]),
-/// each with its segments' barriers (none before a part's first: the part
-/// before has run and been finished).
-pub(crate) fn copy_order_parts(
-    segments: Vec<(std::sync::Arc<HostList>, bool)>,
-) -> Vec<(Vec<std::sync::Arc<HostList>>, Vec<bool>)> {
-    let (lists, barriers): (Vec<_>, Vec<bool>) = segments.into_iter().unzip();
-    let mut at = 0;
-    super::copy_order_parts(lists)
-        .into_iter()
-        .map(|part| {
-            let mut b = barriers[at..at + part.len()].to_vec();
-            at += part.len();
-            if let Some(first) = b.first_mut() {
-                *first = false;
-            }
-            (part, b)
-        })
-        .collect()
-}
 
-/// Since the last frame line: pieces the queues gave and their segments;
-/// with the switch, segments that joined another queue's piece, waits met
-/// by the piece's writes, fence waits met by its Signals, pieces given
-/// early, barrier lists run; host submissions the pieces ran in.
-static JOINED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// Counts a pump (`crate::queue`).
-pub(crate) fn count(p: &crate::hold::Pumped) {
-    for (i, n) in [p.pieces, p.segments, p.crossed, p.met_by_piece, p.fences_by_piece, p.splits].into_iter().enumerate() {
-        JOINED[i].fetch_add(u64::from(n), Relaxed);
-    }
-}
 
-/// Counts what a piece ran in: host submissions, barrier lists.
-pub(crate) fn count_run(submissions: usize, barriers: usize) {
-    JOINED[7].fetch_add(submissions as u64, Relaxed);
-    JOINED[6].fetch_add(barriers as u64, Relaxed);
-}
-
-/// The frame line's part for the queues' pieces (`frames` since the last
-/// one), always: with `HAYT_COALESCE_PIECES=1` also what joining did.
-pub(super) fn frame_line(frames: f64) -> String {
-    let [pieces, segments, crossed, met, fences, splits, barriers, submissions] =
-        JOINED.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
-    let mut line = format!(
-        "; queue pieces: {pieces:.1}/frame of {segments:.1} segments, in {submissions:.1} host submissions"
-    );
-    if crate::hold::joined::on() {
-        line += &format!(
-            " (HAYT_COALESCE_PIECES: {crossed:.1} segments joined another queue's piece, {met:.1} waits met by the \
-             piece's writes and {fences:.1} fence waits by its Signals, {barriers:.1} barriers; {splits:.1} pieces \
-             given early for the order of their CPU work or the cap of {})",
-            crate::hold::joined::cap()
-        );
-    }
-    line
-}
 
 #[cfg(test)]
 mod tests {

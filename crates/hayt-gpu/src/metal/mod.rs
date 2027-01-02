@@ -60,9 +60,8 @@ use std::time::Duration;
 #[cfg(all(test, windows, hayt_dxc_metal))]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, ReleaseBatchArgs,
-    VmDetachArgs, VmRemapArgs,
-};
+    Bridge, Call,  InitArgs, PipelineArgs, ReleaseArgs, ReleaseBatchArgs,
+    VmDetachArgs, VmRemapArgs};
 #[cfg(windows)]
 use bridge::{
     AntiLagArgs, DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
@@ -787,19 +786,6 @@ impl Metal {
         a.ok != 0
     }
 
-    /// Queries macOS host memory counters (`hw.memsize`, `kern.memorystatus_level`,
-    /// `vm.compressor_bytes_used`, `vm.swapusage`) via native `sysctlbyname`.
-    pub(crate) fn host_memory(&self) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
-        let mut a = HostMemoryArgs::default();
-        // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::HostMemory, &mut a) };
-        (a.ok != 0).then_some((
-            a.total,
-            a.level,
-            (a.has_compressor != 0).then_some(a.compressor),
-            (a.has_swap != 0).then_some(a.swap),
-        ))
-    }
 
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.

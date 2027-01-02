@@ -47,46 +47,9 @@ pub(crate) fn on() -> bool {
     true
 }
 
-/// The parts of preparing, in the order they run in `Host::run`.
-#[derive(Clone, Copy)]
-pub(crate) enum Part {
-    /// From `started` to past `crate::resource::evict_unused`.
-    Evict,
-    /// Unordered views made again (`crate::descriptor::remake_unordered`).
-    Remake,
-    /// The heap sync before the submission (`crate::descriptor::sync_heaps`).
-    HeapSync,
-    /// The upload list: textures gathered, read and recorded
-    /// (`crate::bindless::uploads_after`).
-    Uploads,
-    /// The lists' preludes (`HostList::prelude`).
-    Preludes,
-    /// The refreshes left after the lists' steps (`Batch::flush`).
-    Flush,
-    /// `Batch::count_zero_copy`.
-    ZeroCopy,
-    /// The give: the one beside finished (flights) up to `prepared`.
-    Give,
-}
 const PARTS: usize = 8;
-const PART_NAMES: [&str; PARTS] =
-    ["evict", "remake", "heap sync", "uploads", "preludes", "refresh flush", "zero-copy count", "give"];
 
-/// A list's deferred steps (`HostList::run_deferred`), by kind.
-#[derive(Clone, Copy)]
-pub(crate) enum Step {
-    Heap,
-    Memory,
-    Slot,
-    Refresh,
-    Host,
-    GpuWrite,
-    Copy,
-    Texture,
-}
 const STEPS: usize = 8;
-const STEP_NAMES: [&str; STEPS] =
-    ["heap", "memory", "slot", "refresh", "host", "gpu writes", "title copies", "textures"];
 
 /// Who called `crate::texture::in_parallel_by`, whose wait for the texture
 /// workers is timed.
@@ -104,8 +67,6 @@ pub(crate) enum Parallel {
     Marked,
 }
 const PARALLEL: usize = 5;
-const PARALLEL_NAMES: [&str; PARALLEL] =
-    ["refresh batches", "textures", "placed slots", "copy-back", "marked copy-back"];
 
 /// What the submission lock's holder does ([`hold`]).
 #[derive(Clone, Copy)]
@@ -126,8 +87,6 @@ pub(crate) enum Holder {
     Prewarm,
 }
 const HOLDERS: usize = 7;
-const HOLDER_NAMES: [&str; HOLDERS] =
-    ["other", "preparing", "giving", "GPU wait", "round ahead", "finish", "prewarm"];
 
 /// The thread that waited for the guard lock ([`guard_wait`]).
 #[derive(Clone, Copy)]
@@ -142,14 +101,7 @@ pub(crate) enum Role {
     Other,
 }
 const ROLES: usize = 4;
-const ROLE_NAMES: [&str; ROLES] = ["write faults", "texture workers", "submission-lock holder", "other"];
 
-// Where each total is in [`TOTALS`]. First those of preparing, which the
-// preparing thread keeps until its submission's [`commit`].
-/// Preparing: `prepared - started`, the time finishing the one beside in it.
-const SPAN: usize = 0;
-/// Of it, finishing the one beside (flights): not in the frame line's preparing.
-const ASIDE: usize = 1;
 const PART0: usize = 2;
 const STEP0: usize = PART0 + PARTS;
 /// Of the uploads, `crate::texture::refresh_all`.
@@ -181,8 +133,6 @@ const LOCK_OTHER: usize = LOCK0 + HOLDERS;
 /// Guard lock waits by thread (thread time).
 const GUARD0: usize = LOCK_OTHER + 1;
 const TOTALS_LEN: usize = GUARD0 + ROLES;
-/// Totals that are counts, not nanoseconds.
-const COUNTS: [usize; 3] = [POOL_IN_N, ROUND_TAILS_N, POOL_OUT_N];
 
 /// Since the last line, nanoseconds (or counts, [`COUNTS`]).
 static TOTALS: [AtomicU64; TOTALS_LEN] = [const { AtomicU64::new(0) }; TOTALS_LEN];
@@ -228,95 +178,12 @@ pub(crate) fn now() -> Option<Instant> {
     on().then(Instant::now)
 }
 
-/// A submission's preparing starts at `started` on this thread: what follows
-/// is kept for its [`commit`]. The start of the first [`lap`].
-pub(crate) fn open(started: Instant) -> Option<Instant> {
-    if !on() {
-        return None;
-    }
-    KEEP.with(|k| {
-        k.open.set(true);
-        k.totals.iter().for_each(|t| t.set(0));
-    });
-    Some(started)
-}
 
-/// `part` ran from `at` until now; `at` moves to now (the next part's start).
-pub(crate) fn lap(at: &mut Option<Instant>, part: Part) {
-    if let Some(from) = at {
-        let now = Instant::now();
-        keep(PART0 + part as usize, nanos(now - *from));
-        *from = now;
-    }
-}
 
-/// `part` ran from `at` until now.
-pub(crate) fn since(at: Option<Instant>, part: Part) {
-    if let Some(from) = at {
-        keep(PART0 + part as usize, nanos(from.elapsed()));
-    }
-}
 
-/// The last part, [`Part::Give`], ended at `prepared`: the submission's
-/// preparing (`span`, `aside` of it finishing the one beside) and its parts
-/// go to the totals together.
-pub(crate) fn commit(at: Option<Instant>, prepared: Instant, span: Duration, aside: Duration) {
-    if !on() {
-        return;
-    }
-    KEEP.with(|k| {
-        if let Some(from) = at {
-            let i = PART0 + Part::Give as usize;
-            k.totals[i].set(k.totals[i].get() + nanos(prepared.saturating_duration_since(from)));
-        }
-        k.open.set(false);
-        k.totals[SPAN].set(nanos(span));
-        k.totals[ASIDE].set(nanos(aside));
-        for (i, t) in k.totals.iter().enumerate() {
-            total(i, t.replace(0));
-        }
-    });
-}
 
-/// A list's steps, each timed from its start to the next one's start (the
-/// last to [`Steps::end`]): no clock read of its own but the end's.
-pub(crate) struct Steps {
-    last: Option<(Instant, Step)>,
-    sums: [u64; STEPS],
-}
 
-impl Steps {
-    pub(crate) fn new() -> Steps {
-        Steps { last: None, sums: [0; STEPS] }
-    }
 
-    /// A step of kind `step` starts at `started` (the previous one ends).
-    pub(crate) fn step(&mut self, started: Instant, step: Step) {
-        if let Some((from, kind)) = self.last.replace((started, step)) {
-            self.sums[kind as usize] += nanos(started.saturating_duration_since(from));
-        }
-    }
-
-    /// The last step ended: into this thread's preparing (nothing outside one).
-    pub(crate) fn end(mut self) {
-        if !on() {
-            return;
-        }
-        if let Some((from, kind)) = self.last.take() {
-            self.sums[kind as usize] += nanos(from.elapsed());
-        }
-        for (i, &n) in self.sums.iter().enumerate() {
-            keep(STEP0 + i, n);
-        }
-    }
-}
-
-/// `crate::texture::refresh_all` ran from `at` (in preparing only).
-pub(crate) fn textures(at: Option<Instant>) {
-    if let Some(from) = at {
-        keep(TEXTURES, nanos(from.elapsed()));
-    }
-}
 
 /// A caller asleep in `crate::texture::in_parallel_by` since `at`.
 pub(crate) fn asleep(by: Parallel, at: Option<Instant>) {
@@ -342,12 +209,6 @@ pub(crate) fn pool_wait(at: Option<Instant>) {
     }
 }
 
-/// `Host::run`'s unwaited path: from `prepared` until now (`Host::leave` next).
-pub(crate) fn before_giving(prepared: Instant) {
-    if on() {
-        total(BEFORE_GIVING, nanos(prepared.elapsed()));
-    }
-}
 
 /// `Host::finish` from `at` to its copying back (`copying`).
 pub(crate) fn finish_head(at: Option<Instant>, copying: Instant) {
@@ -374,14 +235,6 @@ pub(crate) fn hold(what: Holder) -> Hold {
     Hold(on().then(|| HOLDER.swap(what as u8, Relaxed)))
 }
 
-impl Hold {
-    /// The holder does `what` now (until this is dropped).
-    pub(crate) fn set(&self, what: Holder) {
-        if self.0.is_some() {
-            HOLDER.store(what as u8, Relaxed);
-        }
-    }
-}
 
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -444,86 +297,11 @@ impl Drop for Round {
     }
 }
 
-/// The totals since the last call, per frame over `frames` (ms, or counts).
-fn take(frames: f64) -> [f64; TOTALS_LEN] {
-    let frames = frames.max(1.0);
-    std::array::from_fn(|i| {
-        let n = TOTALS[i].swap(0, Relaxed) as f64;
-        if COUNTS.contains(&i) { n / frames } else { n / 1e6 / frames }
-    })
-}
 
-/// Tenths, as the line prints them.
-fn tenths(ms: f64) -> i64 {
-    (ms * 10.0).round() as i64
-}
 
-fn ms(t: i64) -> String {
-    format!("{}{}.{}", if t < 0 { "-" } else { "" }, t.abs() / 10, t.abs() % 10)
-}
 
-/// `name value, ...` of `values` (ms) in tenths, and their sum in tenths.
-fn named(names: &[&str], values: &[f64]) -> (String, i64) {
-    let t: Vec<i64> = values.iter().map(|&v| tenths(v)).collect();
-    let text = names.iter().zip(&t).map(|(n, &t)| format!("{n} {}", ms(t))).collect::<Vec<_>>().join(", ");
-    (text, t.iter().sum())
-}
 
-/// The line, from per-frame totals ([`take`]). The account is made of the
-/// printed tenths: preparing is exactly the sum of its printed parts and
-/// "not accounted", and the steps the sum of their kinds.
-fn line(v: &[f64; TOTALS_LEN]) -> String {
-    let preparing = tenths(v[SPAN]);
-    let (steps, steps_t) = named(&STEP_NAMES, &v[STEP0..STEP0 + STEPS]);
-    let part = |p: Part| tenths(v[PART0 + p as usize]);
-    let parts = [Part::Evict, Part::Remake, Part::HeapSync, Part::Uploads];
-    let tail = [Part::Preludes, Part::Flush, Part::ZeroCopy, Part::Give];
-    let head: Vec<String> = parts.iter().map(|&p| format!("{} {}", PART_NAMES[p as usize], ms(part(p)))).collect();
-    let rest: Vec<String> = tail.iter().map(|&p| format!("{} {}", PART_NAMES[p as usize], ms(part(p)))).collect();
-    let summed: i64 = parts.iter().chain(&tail).map(|&p| part(p)).sum::<i64>() + steps_t;
-    let (asleep_in, asleep_in_t) = named(&PARALLEL_NAMES, &v[ASLEEP_IN0..ASLEEP_IN0 + PARALLEL]);
-    let (asleep_out, asleep_out_t) = named(&PARALLEL_NAMES, &v[ASLEEP_OUT0..ASLEEP_OUT0 + PARALLEL]);
-    let (locks, locks_t) = named(&HOLDER_NAMES, &v[LOCK0..LOCK0 + HOLDERS]);
-    let (guards, guards_t) = named(&ROLE_NAMES, &v[GUARD0..GUARD0 + ROLES]);
-    format!(
-        "serial path (ms/frame, wall time on the thread that runs it, summed over threads): preparing {} = {} \
-         (of it texture refreshes {}) + steps {} ({steps}) + {} + not accounted {}; in preparing, finishing the \
-         one beside {} (not in the frame line's preparing), asleep for the texture workers {} ({asleep_in}), for \
-         the heap sync threads {} in {:.1} waits/frame; beside preparing: before giving {}, finish before its \
-         copying back {} and after it {}, rounds ahead after the GPU finished {} in {:.1} tails/frame, asleep for \
-         the texture workers {} ({asleep_out}), for the heap sync threads {} in {:.1} waits/frame; submission lock \
-         waits to prepare, by what its holder did as they began, {} ({locks}), other waits for it {}; guard lock \
-         waits by thread, thread time, {} ({guards})",
-        ms(preparing),
-        head.join(" + "),
-        ms(tenths(v[TEXTURES])),
-        ms(steps_t),
-        rest.join(" + "),
-        ms(preparing - summed),
-        ms(tenths(v[ASIDE])),
-        ms(asleep_in_t),
-        ms(tenths(v[POOL_IN])),
-        v[POOL_IN_N],
-        ms(tenths(v[BEFORE_GIVING])),
-        ms(tenths(v[FINISH_HEAD])),
-        ms(tenths(v[FINISH_TAIL])),
-        ms(tenths(v[ROUND_TAIL])),
-        v[ROUND_TAILS_N],
-        ms(asleep_out_t),
-        ms(tenths(v[POOL_OUT])),
-        v[POOL_OUT_N],
-        ms(locks_t),
-        ms(tenths(v[LOCK_OTHER])),
-        ms(guards_t),
-    )
-}
 
-/// With the frame line (`frames` since the last one).
-pub(crate) fn log(frames: f64) {
-    if on() {
-        tracing::info!("{}", line(&take(frames)));
-    }
-}
 
 #[cfg(test)]
 mod tests {

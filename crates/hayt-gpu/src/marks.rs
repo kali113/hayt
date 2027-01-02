@@ -152,102 +152,10 @@ pub(crate) struct HostDraw {
     pub(crate) dynamic: Vec<(u32, u64)>,
 }
 
-/// What [`work_out`] asks of the title at a submission.
-pub(crate) trait Title {
-    /// The title range (address, bytes) of the buffer view heap `heap`
-    /// holds in slot `index`; None for anything else.
-    fn heap_range(&mut self, heap: usize, index: u32) -> Option<(u64, u64)>;
-    /// The title-memory dword at `address`; None where it cannot be read.
-    fn dword(&mut self, address: u64) -> Option<u32>;
-    /// The view-stride table dword shaders will read for slot `index` of
-    /// heap `heap` (0 for a slot of no buffer view).
-    fn stride_word(&mut self, heap: usize, index: u32) -> Option<u32>;
-}
 
-/// The heap slots `draw`'s programs give with `title`'s memory now, into
-/// `out`; returns how many programs could not be worked out (a view or
-/// memory not there: their reads are not marked).
-pub(crate) fn work_out(draw: &HostDraw, title: &mut dyn Title, out: &mut Vec<u32>) -> usize {
-    use hayt_shader::emit::host_slot::{Load, run_with};
-    let mut failed = 0;
-    for program in draw.programs.iter() {
-        let mut memory = |load: Load| match load {
-            Load::Root { param, offset } => {
-                let &(_, base) = draw.roots.iter().find(|r| r.0 == param)?;
-                title.dword(base.checked_add(u64::from(offset))?)
-            }
-            Load::Heap { index, offset } => {
-                if let Some(&(_, base)) = draw.dynamic.iter().find(|d| d.0 == index) {
-                    return title.dword(base.checked_add(u64::from(offset))?);
-                }
-                let (base, bytes) = title.heap_range(draw.heap, index)?;
-                // Past the view's end the shader reads 0.
-                if u64::from(offset) + 4 > bytes {
-                    return Some(0);
-                }
-                title.dword(base + u64::from(offset))
-            }
-            Load::Stride { offset } => title.stride_word(draw.heap, offset / 4),
-        };
-        match run_with(program, &draw.user, &mut memory) {
-            Some(slot) if slot < hayt_shader::emit::HEAP_VIEWS => out.push(slot),
-            Some(_) => {}
-            None => failed += 1,
-        }
-    }
-    failed
-}
 
-/// mac (prep115): the title at a submission, for [`work_out`]: heap views
-/// through the registered heaps' records, memory through the kernel (a
-/// page that is not readable answers nothing): 64 KiB pieces read once,
-/// and where one has a page that is not readable, its 4 KiB pages.
-#[cfg(windows)]
-#[derive(Default)]
-pub(crate) struct TitleMemory {
-    pieces: std::collections::HashMap<u64, Option<Box<[u8]>>>,
-    pages: std::collections::HashMap<u64, Option<Box<[u8]>>>,
-    ranges: std::collections::HashMap<(usize, u32), Option<(u64, u64)>>,
-    strides: std::collections::HashMap<(usize, u32), Option<u32>>,
-}
 
-/// `len` bytes of title memory at `at`, if all are readable.
-#[cfg(windows)]
-fn read_title(at: u64, len: usize) -> Option<Box<[u8]>> {
-    let mut buf = vec![0u8; len].into_boxed_slice();
-    crate::host::read_into(at as usize as *const u8, &mut buf).then_some(buf)
-}
 
-#[cfg(windows)]
-impl Title for TitleMemory {
-    fn heap_range(&mut self, heap: usize, index: u32) -> Option<(u64, u64)> {
-        *self
-            .ranges
-            .entry((heap, index))
-            .or_insert_with(|| crate::descriptor::title_buffer_range(heap, index))
-    }
-
-    fn stride_word(&mut self, heap: usize, index: u32) -> Option<u32> {
-        *self
-            .strides
-            .entry((heap, index))
-            .or_insert_with(|| crate::descriptor::title_stride_word(heap, index))
-    }
-
-    fn dword(&mut self, address: u64) -> Option<u32> {
-        if address % 4 != 0 || address == 0 {
-            return None;
-        }
-        let word = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-        let piece = address & !0xFFFF;
-        if let Some(b) = self.pieces.entry(piece).or_insert_with(|| read_title(piece, 0x1_0000)) {
-            return Some(word(&b[..], (address - piece) as usize));
-        }
-        let page = address & !0xFFF;
-        let b = self.pages.entry(page).or_insert_with(|| read_title(page, 0x1000)).as_ref()?;
-        Some(word(&b[..], (address - page) as usize))
-    }
-}
 
 /// The slots the host marked as read for submissions since the last
 /// [`take_for_reads`] and since the last [`take_since`].
@@ -257,24 +165,10 @@ static HANDED: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new())
 /// handed over, verify checks (submissions), slots shaders marked in the
 /// verify bits, of them not worked out by the host.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-const LISTS: usize = 0;
-const SLOTS: usize = 1;
 const CHECKS: usize = 2;
 const VERIFY_MARKED: usize = 3;
 const MISSED: usize = 4;
-/// Draws worked out at a submission, programs of them that could not be,
-/// and the microseconds the submitting thread spent on them.
-const DRAWS: usize = 5;
-const FAILED: usize = 6;
-const MICROS: usize = 7;
 
-/// A submission's lists' draws whose marks read title memory were worked
-/// out ([`work_out`]): `draws` of them, `failed` programs not, in `micros`.
-pub(crate) fn worked(draws: usize, failed: usize, micros: u64) {
-    COUNTS[DRAWS].fetch_add(draws as u64, Relaxed);
-    COUNTS[FAILED].fetch_add(failed as u64, Relaxed);
-    COUNTS[MICROS].fetch_add(micros, Relaxed);
-}
 
 /// Per heap slot, under `verify`: the presented frame plus one of the last
 /// submission whose lists the host marked it for (0: never).
@@ -283,46 +177,18 @@ fn worked_out() -> &'static [AtomicU32] {
     AT.get_or_init(|| (0..hayt_shader::emit::HEAP_VIEWS).map(|_| AtomicU32::new(0)).collect())
 }
 
-/// A submission's list marked `slots` as read by the host
-/// (`crate::host::HostList::host_reads`): after the submission's eviction
-/// pass, before it runs.
-pub(crate) fn submitted(slots: &[u32]) {
-    COUNTS[LISTS].fetch_add(1, Relaxed);
-    if slots.is_empty() {
-        return;
-    }
-    COUNTS[SLOTS].fetch_add(slots.len() as u64, Relaxed);
-    if read_marks() == ReadMarks::Verify {
-        let at = stored(frame());
-        let table = worked_out();
-        for &s in slots {
-            table[s as usize].store(at, Relaxed);
-        }
-    }
-    let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
-    handed.0.extend_from_slice(slots);
-    handed.1.extend_from_slice(slots);
-}
 
 /// The slots handed over since the last call, for `crate::shadow::take_reads`.
 pub(crate) fn take_for_reads() -> Vec<u32> {
     std::mem::take(&mut HANDED.lock().unwrap_or_else(|e| e.into_inner()).0)
 }
 
-/// The slots handed over since the last call, for `crate::shadow::reads_since`.
-pub(crate) fn take_since() -> Vec<u32> {
-    std::mem::take(&mut HANDED.lock().unwrap_or_else(|e| e.into_inner()).1)
-}
 
 /// The presented frame.
 fn frame() -> u64 {
     crate::queue::presented()
 }
 
-/// A frame as [`worked_out`] keeps it: plus one, so 0 is "never".
-fn stored(frame: u64) -> u32 {
-    frame.saturating_add(1).min(u64::from(u32::MAX)) as u32
-}
 
 /// Under `verify`, after a submission: `bits`, the verify read marks
 /// (`hayt_shader::emit::VIEW_READS_VERIFY`, one bit a heap slot), are

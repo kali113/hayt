@@ -191,14 +191,6 @@ pub(crate) fn guarded(at: usize, pages: usize) {
     add(at, Count::Guarded, pages as u64);
 }
 
-/// A refresh of the range at `at` that copied `bytes` in `us`.
-pub(crate) fn refreshed(at: usize, bytes: usize, us: u64) {
-    if !on() {
-        return;
-    }
-    add(at, Count::Refreshed, bytes as u64);
-    add(at, Count::RefreshUs, us);
-}
 
 /// One read of `bytes` of title memory at `at` into a copy, of `us`.
 pub(crate) fn copied(at: usize, bytes: usize, us: u64) {

@@ -29,7 +29,6 @@ const NUMBERS: usize = 0x38;
 const ASKS: Site = Site { at: 0x83_FC6C, bytes: &[0xBA, 0x09, 0x00, 0x00, 0x00, 0x41, 0xB0, 0x01] };
 /// The call that sets it.
 const CLEAR: Site = Site { at: 0x83_FC7B, bytes: &[0xE8, 0x00, 0xBD, 0x83, 0xFF] };
-const SET: usize = 0x7_B980;
 /// In the setting, the byte's case: `mov [rcx+80Dh], r8b`, which the message
 /// that the clear is done reaches with 0.
 const STORE: Site = Site { at: 0x7_B99D, bytes: &[0x44, 0x88, 0x81, 0x0D, 0x08, 0x00, 0x00] };

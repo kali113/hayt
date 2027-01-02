@@ -32,7 +32,7 @@
 //! shortcut: a table names copies in at most [`CAPACITY`] 256 MiB regions;
 //! past that, the smallest copies read as missing (logged once).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use hayt_formats::pagetable::{self, BLOCK, CAPACITY, LEVEL1};
@@ -375,92 +375,6 @@ impl Native {
         })
     }
 
-    /// Names the registry runs under host copies `copies` (start, bytes).
-    /// Only while no submission runs, as the host's.
-    fn rewrite(&mut self, heap: &HostHeap, copies: &[(u64, u64)]) {
-        use crate::native_metal::args::MEMORY;
-        use std::sync::atomic::Ordering::Relaxed;
-        let t = std::time::Instant::now();
-        let (now, changes) = crate::native_metal::changes_since(self.seen);
-        if now != self.seen {
-            self.retries = 3;
-        }
-        self.retries = self.retries.saturating_sub(1);
-        match changes {
-            // Too many changes to tell which copies they touch.
-            None => self.walked.clear(),
-            Some(changes) if self.seen != u64::MAX => self.walked.retain(|&(start, len), w| {
-                let end = start.saturating_add(len) as usize;
-                w.refused == 0
-                    && !changes
-                        .iter()
-                        .any(|&(at, n)| at < end && at.saturating_add(n) > start as usize)
-            }),
-            Some(_) => self.walked.clear(),
-        }
-        self.seen = now;
-        let live: HashSet<(u64, u64)> = copies.iter().copied().collect();
-        self.walked.retain(|k, _| live.contains(k));
-        let mut spans = Vec::new();
-        for &(start, len) in copies {
-            self.walked.entry((start, len)).or_insert_with(|| {
-                MEMORY[8].fetch_add(1, Relaxed);
-                let mut runs = Vec::new();
-                spans.clear();
-                crate::native_metal::runs_over(start as usize, len as usize, &mut runs, &mut spans);
-                let (mut unmapped, mut refused) = (0, 0);
-                for &(_, len, no_address) in &spans {
-                    if no_address {
-                        refused += len;
-                    } else {
-                        unmapped += len;
-                    }
-                }
-                Walked {
-                    runs,
-                    unmapped,
-                    refused,
-                }
-            });
-        }
-        let (mut runs, mut unmapped, mut refused_bytes) = (Vec::new(), 0, 0);
-        for w in self.walked.values() {
-            runs.extend_from_slice(&w.runs);
-            unmapped += w.unmapped;
-            refused_bytes += w.refused;
-        }
-        let walked = std::time::Instant::now();
-        MEMORY[6].fetch_add((walked - t).as_micros() as u64, Relaxed);
-        runs.sort_unstable();
-        runs.dedup();
-        let (mut ranges, mut pairs) = (
-            Vec::with_capacity(runs.len()),
-            Vec::with_capacity(runs.len()),
-        );
-        let mut refused = 0;
-        for (start, len, gpu) in runs {
-            match heap.native_run_pair(start, len, gpu).flatten() {
-                Some(pair) => {
-                    ranges.push((start as u64, len as u64));
-                    pairs.push(pair);
-                }
-                None => refused += 1,
-            }
-        }
-        let built = self
-            .scratch
-            .build(&ranges, &pairs, self.null, &mut self.out);
-        self.table.write_all(built.dwords);
-        MEMORY[0].fetch_add(1, Relaxed);
-        MEMORY[1].fetch_add(ranges.len() as u64, Relaxed);
-        MEMORY[2].fetch_add(refused, Relaxed);
-        if refused_bytes == 0 {
-            self.retries = 0;
-        }
-        MEMORY[3].fetch_add(unmapped as u64, Relaxed);
-        MEMORY[4].fetch_add(refused_bytes as u64, Relaxed);
-        MEMORY[7].fetch_add(walked.elapsed().as_micros() as u64, Relaxed);
-    }
 }
 
 // SAFETY: `data` is the persistent mapping of `table`, written only under
@@ -474,11 +388,6 @@ fn shared() -> std::sync::MutexGuard<'static, Vec<(usize, Shared)>> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How many page tables there are: each one's layout holds every copy it
-/// names ([`crate::shadow::release_idle`] counts on it).
-pub(crate) fn tables() -> usize {
-    shared().len()
-}
 
 /// View heap `key` was released: its page table goes with it (lists that
 /// name it hold the table), and a heap made later at its address starts
@@ -622,73 +531,7 @@ pub(crate) fn drop_withheld(address: usize, len: usize) {
     }
 }
 
-/// At a frame's end: what the frame withheld leaves the host copies, so
-/// that results computed from memory with no copy (garbage record arrays
-/// and node pointers of the BVH builder) do not feed later frames whose
-/// writes go back (a box16 node's f16 bounds over a title object, run
-/// textures9). Each copy holding such memory takes it from title memory at
-/// its next refresh, through its tracker.
-fn retake_dropped() {
-    let dropped = std::mem::take(&mut *DROPPED.lock().unwrap_or_else(|e| e.into_inner()));
-    for (address, len) in dropped {
-        crate::watch::retake(address, len);
-    }
-}
 
-/// Logs what title memory did since the last call, if anything: a line per
-/// presented frame while shaders use it.
-pub(crate) fn log_frame() {
-    FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    retake_dropped();
-    let s = stats(std::mem::take);
-    if s.uses.is_empty() && s.written + s.withheld + s.withheld_bytes + s.missed_pages + s.missed_regions == 0 {
-        return;
-    }
-    let mut uses: Vec<(&String, &u64)> = s.uses.iter().collect();
-    uses.sort_by(|a, b| b.1.cmp(a.1));
-    let uses: Vec<String> = uses.iter().take(32).map(|(p, n)| format!("{n} {p}")).collect();
-    let missed: Vec<String> = s.first_missed.iter().map(|a| format!("{a:#x}")).collect();
-    if pointer_pages::on() {
-        let [pages, regions, left] = pointer_pages::take();
-        let (over_budget, held_mb) = pointer_pages::take_over();
-        let unallocated = pointer_pages::take_unallocated();
-        tracing::info!(
-            pages,
-            regions,
-            left,
-            over_budget,
-            held_mb,
-            unallocated,
-            "title memory reached by pointers this frame (HAYT_POINTER_PAGES): copies asked for missed pages and regions, and misses left with none (not committed)"
-        );
-    }
-    // mac: with `HAYT_AB` only (`crate::ab`): the frame's side and number.
-    let ab = crate::ab::label().map_or(String::new(), |side| format!("; ab={side} frame={}", crate::queue::presented()));
-    // mac: with `HAYT_NULL_PAGE=1` (or `HAYT_POINTER_PAGES=2`) only.
-    let null = if pointer_pages::null_page_free() {
-        let (reads, spared) = pointer_pages::take_null();
-        format!(
-            ", {reads} reads of the null page let pass (no miss) and {:.1} MB of views no longer kept for them",
-            spared as f64 / 1e6
-        )
-    } else {
-        String::new()
-    };
-    tracing::info!(
-        "title memory this frame: {} draws/dispatches ({}), {} page tables, {} pages \
-         copied back, {} withheld and {:.1} MB of views kept (their list read memory with no copy), missed {} pages \
-         and {} 256 MiB regions with no copy (first: {}){null}{ab}",
-        s.uses.values().sum::<u64>(),
-        uses.join(", "),
-        s.tables,
-        s.written,
-        s.withheld,
-        s.withheld_bytes as f64 / 1e6,
-        s.missed_pages,
-        s.missed_regions,
-        missed.join(" ")
-    );
-}
 
 /// Our view heap for lists that bind none of the title's (dynamic slots
 /// only).
@@ -725,82 +568,6 @@ impl Shared {
         })
     }
 
-    /// Names every host copy there is now (`now`: their generation): view
-    /// pairs made for new copies, those of copies gone made null and given
-    /// back, the table rewritten. Only while no submission runs (the GPU
-    /// reads the table and the views).
-    fn rewrite(&mut self, heap: &HostHeap, now: u64) {
-        let copies = crate::shadow::all();
-        let live: HashSet<usize> = copies.iter().map(|c| Arc::as_ptr(c) as usize).collect();
-        self.pairs.retain(|copy, &mut slot| {
-            let keep = live.contains(copy);
-            if !keep {
-                heap.raw_pair_at(slot, None, 0, 0);
-                heap.free_pair(slot);
-            }
-            keep
-        });
-        let (mut named, mut slots) = (Vec::with_capacity(copies.len()), Vec::with_capacity(copies.len()));
-        for c in copies {
-            let key = Arc::as_ptr(&c) as usize;
-            let slot = match self.pairs.get(&key) {
-                Some(&slot) => slot,
-                None => {
-                    let Some(slot) = heap.pair() else {
-                        static ONCE: std::sync::Once = std::sync::Once::new();
-                        ONCE.call_once(|| tracing::warn!("no descriptor slots for a title memory copy's views: it reads as missing"));
-                        continue;
-                    };
-                    // mac: a view of a piece starts at its base in the buffer.
-                    heap.raw_pair_at(
-                        slot,
-                        Some(&c.buffer),
-                        c.base(),
-                        c.range().1.next_multiple_of(4),
-                    );
-                    self.pairs.insert(key, slot);
-                    slot
-                }
-            };
-            // mac: `HAYT_ALIAS_PHYSICAL=verify`: the pair `=gpu` would
-            // make of the view in the copy's place.
-            let (start, len) = c.range();
-            crate::alias_verify::check(crate::alias_verify::Bind::PageTable, &c, start, len);
-            named.push(c);
-            slots.push(slot);
-        }
-        let ranges: Vec<(u64, u64)> = named.iter().map(|c| c.range()).collect();
-        // The last table's blocks and owners, built back into if no list
-        // still reads them (a reader clones the layout, under the lock
-        // this holds); their buffers are kept between rewrites.
-        let spent = std::mem::take(&mut self.layout);
-        let mut out = match Arc::try_unwrap(spent) {
-            Ok(Layout { blocks, owner, .. }) => pagetable::Outputs { blocks, owners: owner },
-            Err(_) => pagetable::Outputs::default(),
-        };
-        let built = self.scratch.build(&ranges, &slots, self.null, &mut out);
-        // SAFETY: the mapping has room for `CAPACITY` blocks, which the
-        // builder keeps to; no submission runs.
-        unsafe { std::ptr::copy_nonoverlapping(built.dwords.as_ptr(), self.data as *mut u32, built.dwords.len()) };
-        tracing::debug!(copies = ranges.len(), blocks = built.blocks.len() - 1, "title memory page table");
-        let full = built.full;
-        if let Some(n) = &mut self.native {
-            n.rewrite(heap, &ranges);
-        }
-        if full {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(CAPACITY, "title memory copies in more 256 MiB regions than a page table has room for: the rest read as missing"));
-        }
-        self.generation = now;
-        self.layout = Arc::new(Layout {
-            bits: named.iter().map(|c| c.dirty_bit()).collect(),
-            copies: named,
-            blocks: out.blocks,
-            owner: out.owners,
-            reach: std::sync::OnceLock::new(),
-        });
-        stats(|s| s.tables += 1);
-    }
 }
 
 /// The page table of view heap `key`, as the last submission using it
@@ -813,79 +580,8 @@ fn layout(key: usize) -> Arc<Layout> {
         .unwrap_or_default()
 }
 
-/// At submission, for a list using title memory with view heap `key`
-/// bound: the heap's page table names every host copy there is, each
-/// brought up to date (`add` takes a copy's range, once per submission
-/// until a step writes title memory).
-pub(crate) fn prepare(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let layout = with_heap(key, |heap| {
-        let mut shared = shared();
-        let host = std::ptr::from_ref(heap) as usize;
-        let (_, s) = shared.iter_mut().find(|(k, s)| *k == key && s.host == host)?;
-        let now = crate::shadow::generation();
-        if s.generation != now {
-            s.rewrite(heap, now);
-        } else if let Some(n) = &mut s.native
-            && (n.seen != crate::native_metal::registry_changes() || n.retries > 0)
-        {
-            // The same copies over runs that changed (pages mapped or
-            // unmapped), or with runs whose address had not come yet: the
-            // native table alone is written again.
-            let ranges: Vec<(u64, u64)> = s.layout.copies.iter().map(|c| c.range()).collect();
-            n.rewrite(heap, &ranges);
-            crate::native_metal::args::MEMORY[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        Some(s.layout.clone())
-    })
-    .flatten();
-    // Copies the title has not written since they took it are passed by
-    // without touching them (the table names every copy, ~4,700 in the world).
-    for l in layout.iter() {
-        for (c, bit) in l.copies.iter().zip(&l.bits) {
-            if !crate::watch::clean_bit(*bit) {
-                let (start, len) = c.range();
-                add(c, start as usize, len as usize);
-            }
-        }
-    }
-}
 
-/// Past this many ranges, [`reach`] joins across the smallest gaps.
-const REACH_MOST: usize = 4096;
 
-/// mac (`HAYT_LANDER=2`, `crate::host::relay`; 30 November): what the
-/// programs of a list using view heap `key`'s page table can write in title
-/// memory, as the table stands (a flight's plan at its hand-over; the table
-/// is rewritten in place only once no flight with such programs is in the
-/// air, `relay::memory_tables`): the copies it names, in whole 64 KiB pages
-/// (an address reaches memory only through the table, and memory no copy
-/// holds takes no writes), joined; past [`REACH_MOST`] ranges across the
-/// smallest gaps. Made once per table. `None`: the heap has no table.
-pub(crate) fn reach(key: usize) -> Option<Arc<Vec<(usize, usize)>>> {
-    let shared = shared();
-    let (_, s) = shared.iter().find(|(k, _)| *k == key)?;
-    let layout = &s.layout;
-    Some(
-        layout
-            .reach
-            .get_or_init(|| {
-                let page = crate::watch::PAGE;
-                let mut reach: Vec<(usize, usize)> = layout
-                    .copies
-                    .iter()
-                    .map(|c| {
-                        let (start, len) = c.range();
-                        let (from, to) = (start as usize, (start + len) as usize);
-                        (from / page * page, to.div_ceil(page).saturating_mul(page))
-                    })
-                    .collect();
-                crate::host::lander::join(&mut reach, std::iter::empty());
-                crate::host::relay::join_most(&mut reach, REACH_MOST);
-                Arc::new(reach)
-            })
-            .clone(),
-    )
-}
 
 /// [`prepare`]'s copies for a refresh ahead of the list's submission
 /// (`crate::host::unwaited`): those the page table of heap `key` named when

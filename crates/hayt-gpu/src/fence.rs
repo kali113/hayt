@@ -147,33 +147,13 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
 /// title's own waits).
 static WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 
-/// Events set since the last call and how long they waited, summed.
-pub(crate) fn take_waited() -> (u64, std::time::Duration) {
-    let n = WAITED.0.swap(0, Ordering::Relaxed);
-    (n, std::time::Duration::from_micros(WAITED.1.swap(0, Ordering::Relaxed)))
-}
 
-/// mac: whether an event of the title's waits for the fence to reach
-/// `value` or less (E5's counter, `crate::host::unwaited::flights::two`).
-#[cfg(windows)]
-pub(crate) fn awaited(this: This, value: u64) -> bool {
-    fence(this)
-        .waiters
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(wanted, _, _)| wanted <= value)
-}
 
 /// A fence's value.
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 
-/// Where a fence's value lives in memory (titles read it there too).
-pub(crate) fn address(this: This) -> u64 {
-    gpu_address(this)
-}
 
 /// Keeps a fence alive while a queue holds a Signal of it, until
 /// [`let_go`].

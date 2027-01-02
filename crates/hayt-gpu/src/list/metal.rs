@@ -4810,17 +4810,6 @@ pub(crate) fn barrier_group_counts() -> [u64; 5] {
     std::array::from_fn(|i| GROUP_COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
-/// The textures `groups` name, each once, how many texture and buffer records there are, and whether
-/// any record requires GPU synchronization (`need_barrier`). `Err` (why, for the log) for a call that
-/// may be about anything: a global group or a kind unknown here, a record with no resource, more than is read.
-///
-/// # Safety
-/// Each group's `records` is null or `count` records of its kind.
-unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2], bool, u64), &'static str> {
-    // SAFETY: forwarded from caller.
-    let (textures, _events, records, need_barrier, scope) = unsafe { group_texture_events(groups) }?;
-    Ok((textures, records, need_barrier, scope))
-}
 
 unsafe fn group_texture_events(
     groups: &[BarrierGroup],

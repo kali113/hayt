@@ -37,13 +37,6 @@ pub(in crate::host) enum Written {
 }
 
 impl Written {
-    /// Whether the copy at `at` (`Arc::as_ptr`) is one of them.
-    pub(in crate::host) fn contains(&self, at: usize) -> bool {
-        match self {
-            Written::Walked(set) => set.contains(&at),
-            Written::Kept(part) => part.copies.iter().any(|c| c.contains(at)),
-        }
-    }
 
     /// The copies, sorted, once each (verify).
     fn sorted(&self) -> Vec<usize> {
@@ -434,80 +427,6 @@ fn verify(left: &Left) -> Footprint {
     walked
 }
 
-/// The flights line's parts of the footprints (`frames` since the last
-/// one), after "footprints worked out n/frame in m ms": the walk's clocks,
-/// the fast ones', the comparisons.
-pub(super) fn line(frames: f64) -> String {
-    let w: [u64; 9 + PARTS] = std::array::from_fn(|i| WALKS[i].swap(0, Relaxed));
-    let f: [u64; 13] = std::array::from_fn(|i| FAST[i].swap(0, Relaxed));
-    let c: [u64; 8] = std::array::from_fn(|i| CHECKS[i].swap(0, Relaxed));
-    let left_ms = LEFT_NS.swap(0, Relaxed) as f64 / 1e6 / frames;
-    let ms = |ns: u64| ns as f64 / 1e6 / frames;
-    let per = |n: u64, of: u64| if of == 0 { 0.0 } else { n as f64 / of as f64 };
-    let mut out = format!(" (waiting for the one left's lock {left_ms:.2} ms");
-    if w[0] > 0 {
-        out += &format!(
-            "; walked {walks:.1}/frame: the heaps {heaps_ms:.2} ms, {heaps:.1} heaps' entries a footprint of \
-             {distinct:.1} heaps, {hulls:.0} hulls an entry, {unordered:.0} of them unordered, {copies:.0} copies; the \
-             join {join_ms:.2} ms, {spans:.0} spans; their other addresses {others_ms:.2} ms, {pages:.0} pages; kept \
-             memory {kept_ms:.2} ms; E2b's reach {upload_ms:.2} ms; {every:.1}/frame with title-memory programs",
-            walks = w[0] as f64 / frames,
-            heaps_ms = ms(w[9 + HEAPS]),
-            heaps = per(w[1], w[0]),
-            distinct = per(w[2], w[0]),
-            hulls = per(w[3], w[1]),
-            unordered = per(w[4], w[1]),
-            copies = per(w[5], w[0]),
-            join_ms = ms(w[9 + JOIN]),
-            spans = per(w[6], w[0]),
-            others_ms = ms(w[9 + OTHERS]),
-            pages = per(w[7], w[0]),
-            kept_ms = ms(w[9 + KEPT]),
-            upload_ms = ms(w[9 + UPLOAD]),
-            every = w[8] as f64 / frames,
-        );
-    }
-    if f[F_FOOTPRINTS] > 0 {
-        out += &format!(
-            "; HAYT_FLIGHTS_FOOTPRINT fast {fast:.1}/frame ({every:.1} with title-memory programs, nothing worked \
-             out): the heap part {heaps_ms:.2} ms, kept whole {whole:.1}/frame, made again {again:.1}/frame (heaps' \
-             copies the census's last answer {kept:.1}, made anew from its list {made:.1}, walked {walked:.1}); the \
-             declared part with its other addresses {declared_ms:.2} ms; unions {unions_ms:.2} ms; kept memory \
-             {kept_ms:.2} ms; E2b's reach {upload_ms:.2} ms",
-            fast = f[F_FOOTPRINTS] as f64 / frames,
-            every = f[F_EVERY] as f64 / frames,
-            heaps_ms = ms(f[F_HEAPS_NS]),
-            whole = f[F_WHOLE] as f64 / frames,
-            again = f[F_AGAIN] as f64 / frames,
-            kept = f[F_HEAP_KEPT] as f64 / frames,
-            made = f[F_HEAP_MADE] as f64 / frames,
-            walked = f[F_HEAP_WALKED] as f64 / frames,
-            declared_ms = ms(f[F_DECLARED_NS]),
-            unions_ms = ms(f[F_UNIONS_NS]),
-            kept_ms = ms(f[F_KEPT_NS]),
-            upload_ms = ms(f[F_UPLOAD_NS]),
-        );
-    }
-    if c[C_COMPARED] + c[C_RACED] > 0 {
-        let differ: u64 = c[C_DIFFER..C_DIFFER + 4].iter().sum();
-        out += &format!(
-            "; verify: {compared:.1}/frame compared, differences {differ} since the last line (title-memory programs \
-             {e}, spans {s}, other addresses {o}, copies {k}; {all} in all; 0 if the fast rule holds), {raced:.1}/frame \
-             not compared as a census's copies or a link moved between the two; the fast ones {fast_ms:.2} ms, the \
-             walks {walk_ms:.2} ms",
-            compared = c[C_COMPARED] as f64 / frames,
-            e = c[C_DIFFER],
-            s = c[C_DIFFER + 1],
-            o = c[C_DIFFER + 2],
-            k = c[C_DIFFER + 3],
-            all = DIFFERENCES.load(Relaxed),
-            raced = c[C_RACED] as f64 / frames,
-            fast_ms = ms(c[C_FAST_NS]),
-            walk_ms = ms(c[C_WALK_NS]),
-        );
-    }
-    out + ")"
-}
 
 /// Fast footprints, heap parts kept whole, and differences found so far
 /// (tests).

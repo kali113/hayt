@@ -195,7 +195,6 @@ const PIECE_VIEWS: usize = 7;
 const MIXED: usize = 8;
 const SECTION_DROPS: usize = 9;
 const PIECE_DROPS: usize = 10;
-const SINCE_START: usize = 11;
 // Since the start: pieces made and fallen back; views of sections, of
 // pieces, of pieces with a page at two or more addresses (as flushed);
 // copies kept for ranges in a piece (across its end, a fallen piece,
@@ -807,16 +806,6 @@ fn release(hold: &Hold) {
     }
 }
 
-/// Before a submission's lists go to `queue`: the tile changes since the
-/// last, and the sink zeroed. On the submitting thread, with the GPU idle
-/// (`Host::run` has finished the submission before). With canonical views
-/// (`=gpu`, whose piece views hold their tiles) lazily: only the changes of
-/// tiles live piece views reach, so a title map or unmap no view reaches
-/// costs the GPU nothing (the kernel's submit time grew with the tile
-/// traffic, run 10:00:44).
-pub(crate) fn flush(queue: &ID3D12CommandQueue) {
-    flush_with(queue, false);
-}
 
 /// [`flush`]; `whole`: every change, lazy or not (tests).
 fn flush_with(queue: &ID3D12CommandQueue, whole: bool) {
@@ -1257,48 +1246,6 @@ pub(crate) fn piece_at(at: usize) -> Option<std::ops::Range<usize>> {
     st.plan.piece(id)
 }
 
-/// For the physical pages line: the counts since its last, and since the
-/// start.
-pub(crate) fn take_counts() -> crate::physical_runs::GpuCounts {
-    let mut n = [0u64; 18];
-    for (i, c) in COUNTS.iter().enumerate() {
-        n[i] = if i < SINCE_START {
-            c.swap(0, Relaxed)
-        } else {
-            c.load(Relaxed)
-        };
-    }
-    crate::physical_runs::GpuCounts {
-        fresh: n[FRESH],
-        remapped: n[FRESH + 1],
-        sunk: n[FRESH + 2],
-        calls: n[FRESH + 3],
-        us: n[US],
-        section_views: n[SECTION_VIEWS],
-        section_bytes: n[SECTION_BYTES],
-        piece_views: n[PIECE_VIEWS],
-        mixed: n[MIXED],
-        section_drops: n[SECTION_DROPS],
-        piece_drops: n[PIECE_DROPS],
-        pieces: n[MADE],
-        fallen: n[FALLEN],
-        section_total: n[SECTION_TOTAL],
-        piece_total: n[PIECE_TOTAL],
-        shared: n[SHARED],
-        kept: n[KEPT],
-        mixed_total: n[MIXED_TOTAL],
-        sections_only: !pieces(),
-        one_range: one_range(),
-        rule: std::array::from_fn(|i| {
-            if i < RULE_SINCE_START {
-                RULE[i].swap(0, Relaxed)
-            } else {
-                RULE[i].load(Relaxed)
-            }
-        }),
-        copy_pages: state().copies.len() as u64,
-    }
-}
 
 /// Live views holding heap tile `(heap, tile)`: of sections, of pieces.
 #[cfg(test)]

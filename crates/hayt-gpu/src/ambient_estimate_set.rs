@@ -271,9 +271,6 @@ pub(crate) const PY: u32 = 90;
 /// the floor's light, and the pooled 16x9 coarse cells' light and places)
 /// and of the points' (three `float4` a point).
 pub(crate) const CELL_BYTES: u64 = (2 * CELLS as u64 + 2 + 2 * CCELLS as u64) * 16;
-/// Where the floor's light is among the cells' `float4`s (after the cells'
-/// light, the slow mean and the cells' places).
-pub(crate) const FLOOR_AT: u32 = 2 * CELLS + 1;
 pub(crate) const POINT_BYTES: u64 = PX as u64 * PY as u64 * 48;
 
 /// The share of the way the slow mean goes at every keeping, while it does
@@ -1036,89 +1033,9 @@ pub(crate) fn start_line(
     )
 }
 
-fn luminance(c: [f32; 3]) -> f32 {
-    c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
-}
 
-/// What the buffers show of the estimate, for the frame line.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Seen {
-    /// The slow mean of the light around.
-    pub(crate) mean: [f32; 3],
-    /// The floor's light.
-    pub(crate) floor: [f32; 3],
-    /// The points' luminance: mean, least and most.
-    pub(crate) points: [f32; 3],
-    /// The mean luminance written (each point's share of the estimate, or
-    /// the floor where that is more), and the part of the points under the
-    /// floor.
-    pub(crate) written: f32,
-    pub(crate) under: f32,
-}
 
-/// What the points' light (each point's red, green and blue means) comes
-/// to with the estimate's `share` over a floor of luminance `floor`: the
-/// mean, the least and the most luminance of the points, the mean
-/// luminance written and the part of the points under the floor. Points
-/// that are not a number are left out.
-pub(crate) fn over_the_picture(points: impl Iterator<Item = [f32; 3]>, share: f32, floor: f32) -> ([f32; 3], f32, f32) {
-    let (mut sum, mut least, mut most, mut n) = (0.0f64, f32::INFINITY, 0.0f32, 0u32);
-    let (mut written, mut under) = (0.0f64, 0u32);
-    for l in points.map(luminance).filter(|l| l.is_finite()) {
-        sum += f64::from(l);
-        least = least.min(l);
-        most = most.max(l);
-        written += f64::from((l * share).max(floor));
-        under += u32::from(l * share < floor);
-        n += 1;
-    }
-    if n == 0 {
-        return ([0.0; 3], 0.0, 0.0);
-    }
-    let per = |v: f64| (v / f64::from(n)) as f32;
-    ([per(sum), least, most], per(written), per(f64::from(under)))
-}
 
-/// The line logged with the frame line: the slow mean of the light around,
-/// the floor and the points' luminance (`seen`; `None`: nothing kept yet),
-/// and the keepings and raisings recorded a frame.
-pub(crate) fn frame_line(
-    share: f32,
-    floor: f32,
-    seen: Option<Seen>,
-    per_frame: [f64; 4],
-    probe: Option<usize>,
-) -> String {
-    let [keeps, raises, airs, holds] = per_frame;
-    let probe = match probe {
-        Some(step) => format!(
-            "; probe (HAYT_AMBIENT_PROBE) step {step} of {}: these frames were recorded without {}",
-            PROBE.len(),
-            PROBE[step % PROBE.len()].1
-        ),
-        None => String::new(),
-    };
-    let what = match seen {
-        Some(Seen { mean: [r, g, b], floor: least_light, points: [mean, least, most], written, under }) => format!(
-            "the light around (slow mean) is {r:.4} {g:.4} {b:.4}, luminance {:.4}; the picture's \
-             {PX}x{PY} points hold a luminance of {mean:.4} on average (least {least:.4}, most \
-             {most:.4}); the floor (HAYT_AMBIENT_FLOOR={floor}) is {:.4}, and {:.0}% of the points \
-             are under it; texels are written about {written:.4} (the share {share} of the \
-             estimate, or the floor; the constant stand-in writes its level)",
-            luminance([r, g, b]),
-            luminance(least_light),
-            under * 100.0,
-        ),
-        None => format!(
-            "nothing kept yet: no dispatch of {} seen, the title's own light stays",
-            String::from_utf8_lossy(RADIANCE_PROGRAM)
-        ),
-    };
-    format!(
-        "ambient estimate (HAYT_AMBIENT=estimate): {what}; {keeps:.1} keepings, {raises:.1} \
-         raisings, {holds:.1} holds of reflections and {airs:.1} bounds of the air/frame{probe}"
-    )
-}
 
 /// The passes' arithmetic on the CPU, as [`SOURCE`] has it: what the tests
 /// here and the GPU tests of `crate::ambient_estimate` compare with.

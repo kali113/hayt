@@ -251,13 +251,6 @@ pub(crate) fn at_once() {
     HELD[2].fetch_add(1, Relaxed);
 }
 
-/// The counts since the last call, each divided by `frames`: updates held,
-/// lock takes for them, census lock takes saved (one a held update before),
-/// updates entered at once beside a pass.
-pub(crate) fn take_held(frames: f64) -> [f64; 4] {
-    let [held, takes, once] = std::array::from_fn(|i| HELD[i].swap(0, Relaxed));
-    [held, takes, held.saturating_sub(takes), once].map(|n| n as f64 / frames)
-}
 
 /// For each of a barrier's events (`Some(heap)` for a heap-writing draw,
 /// none for a write of its own): whether it is the last of its heap's.

@@ -7,8 +7,6 @@
 //! fits the final picture into the requested size, with or without an overlay.
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Result, s};
 
 /// Whether the pass runs: `HAYT_PRESENT_COMPOSITE=1` or `=0` says so;
 /// unset, on for a Series S, whose picture is plane 1 under a 1920x1080
@@ -30,89 +28,9 @@ fn wanted_by(value: Option<&str>, console: crate::console::Console, hdr: bool) -
     }
 }
 
-/// Fit the final presentation texture inside a requested host size, keeping
-/// its aspect ratio. Guest render targets and upscaler inputs keep their sizes.
-fn fit_output(width: u32, height: u32, limit: (u32, u32)) -> (u32, u32) {
-    if width <= limit.0 && height <= limit.1 {
-        return (width, height);
-    }
-    let (w, h) = (u64::from(width), u64::from(height));
-    let (mw, mh) = (u64::from(limit.0), u64::from(limit.1));
-    if mw * h <= mh * w {
-        (limit.0, (h * mw / w).max(1) as u32)
-    } else {
-        ((w * mh / h).max(1) as u32, limit.1)
-    }
-}
 
-pub(crate) fn output_size(width: u32, height: u32) -> (u32, u32) {
-    static LIMIT: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
-    let limit = LIMIT.get_or_init(|| {
-        let value = std::env::var("HAYT_PRESENT_MAX").ok()?;
-        let size = value.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-            .filter(|&(w, h)| w > 0 && h > 0);
-        if size.is_none() {
-            tracing::warn!(%value, "invalid HAYT_PRESENT_MAX (expected positive WIDTHxHEIGHT)");
-        }
-        size
-    });
-    limit.map_or((width, height), |limit| fit_output(width, height, limit))
-}
 
-/// Choose a back-buffer size that fits both the title's render size and the
-/// actual client area, while matching the client area's aspect ratio. The
-/// compositor places the title image inside this canvas with black bars when
-/// the monitor and title have different proportions.
-pub(crate) fn output_size_for_target(source: (u32, u32), target: (u32, u32)) -> (u32, u32) {
-    let source_output = output_size(source.0, source.1);
-    let source_ratio = u64::from(source.0) * u64::from(target.1);
-    let target_ratio = u64::from(target.0) * u64::from(source.1);
-    let difference = source_ratio.abs_diff(target_ratio);
-    // Border and DPI rounding can shift a window's client ratio slightly.
-    // Keep those ordinary 16:9 windows on the direct-copy path.
-    if difference.saturating_mul(100) <= source_ratio.max(target_ratio) {
-        return source_output;
-    }
-    let limit = (
-        source_output.0.min(target.0),
-        source_output.1.min(target.1),
-    );
-    fit_output(target.0, target.1, limit)
-}
 
-const SOURCE: &str = r#"
-cbuffer C : register(b0) { uint width; uint height; uint overWidth; uint overHeight; uint outWidth; uint outHeight; };
-Texture2D<float4> picture : register(t0);
-Texture2D<float4> overlay : register(t1);
-RWTexture2D<float4> result : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= outWidth || id.y >= outHeight) return;
-    uint fitWidth;
-    uint fitHeight;
-    if (outWidth * height <= outHeight * width) {
-        fitWidth = outWidth;
-        fitHeight = max(1, height * outWidth / width);
-    } else {
-        fitHeight = outHeight;
-        fitWidth = max(1, width * outHeight / height);
-    }
-    uint2 origin = (uint2(outWidth, outHeight) - uint2(fitWidth, fitHeight)) / 2;
-    if (id.x < origin.x || id.y < origin.y || id.x >= origin.x + fitWidth || id.y >= origin.y + fitHeight) {
-        result[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-    uint2 local = id.xy - origin;
-    uint2 pixel = min((2 * local + 1) * uint2(width, height) / (2 * uint2(fitWidth, fitHeight)), uint2(width - 1, height - 1));
-    float4 p = picture.Load(int3(pixel, 0));
-    if (overWidth == 0) {
-        result[id.xy] = p;
-        return;
-    }
-    float4 o = overlay.Load(int3(pixel.x * overWidth / width, pixel.y * overHeight / height, 0));
-    result[id.xy] = float4(lerp(p.rgb, o.rgb, o.a), 1.0);
-}
-"#;
 
 /// The pass's pipeline and its shader-visible heap of three views
 /// (picture, overlay, result). Presents run one at a time, under the
@@ -124,167 +42,9 @@ pub(crate) struct Compositor {
     step: u32,
 }
 
-impl Compositor {
-    pub(crate) fn new(device: &ID3D12Device) -> Result<Self> {
-        use crate::compute::{Param, srv, uav};
-        let ranges = [srv(0, 2), uav(0, 1)];
-        let params = [
-            Param::Table(&ranges),
-            Param::Constants {
-                register: 0,
-                count: 6,
-            },
-        ];
-        let (root, pso) = crate::compute::pipeline(SOURCE, s!("composite"), 0, &params)?;
-        // SAFETY: plain object creation.
-        unsafe {
-            let heap = heap(device)?;
-            let step =
-                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            Ok(Self {
-                root,
-                pso,
-                heap,
-                step,
-            })
-        }
-    }
 
-    /// Records the pass. The picture and optional overlay must be in a non-pixel
-    /// shader resource state and the output-sized `result` (in `format`) in
-    /// the unordered access state; they stay so.
-    pub(crate) fn record(
-        &self,
-        device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList,
-        picture: (&ID3D12Resource, DXGI_FORMAT),
-        overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
-        result: &ID3D12Resource,
-        format: DXGI_FORMAT,
-    ) {
-        self.record_in(&self.heap, device, list, picture, overlay, result, format);
-    }
 
-    /// mac (`HAYT_LANDER=2`, the present sent ahead, 30 November):
-    /// [`Compositor::record`] with its three views in `heap` ([`heap`]), so
-    /// that a pass can be recorded while an earlier one, with its views in
-    /// another heap, may still run.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_in(
-        &self,
-        heap: &ID3D12DescriptorHeap,
-        device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList,
-        picture: (&ID3D12Resource, DXGI_FORMAT),
-        overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
-        result: &ID3D12Resource,
-        format: DXGI_FORMAT,
-    ) {
-        // SAFETY: live resources and a heap of three views.
-        unsafe {
-            let at = heap.GetCPUDescriptorHandleForHeapStart();
-            let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: at.ptr + (i * self.step) as usize,
-            };
-            for (i, (texture, format)) in [picture, overlay.unwrap_or(picture)].into_iter().enumerate() {
-                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_SRV {
-                            MipLevels: 1,
-                            ..Default::default()
-                        },
-                    },
-                };
-                device.CreateShaderResourceView(texture, Some(&view), slot(i as u32));
-            }
-            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            device.CreateUnorderedAccessView(result, None, Some(&view), slot(2));
-            let p = picture.0.GetDesc();
-            let out = result.GetDesc();
-            let (ow, oh) = overlay.map_or((0, 0), |(texture, _)| {
-                let d = texture.GetDesc();
-                (d.Width as u32, d.Height)
-            });
-            let constants = [p.Width as u32, p.Height, ow, oh, out.Width as u32, out.Height];
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
-            list.SetComputeRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
-            list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
-            list.SetComputeRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-            list.Dispatch((out.Width as u32).div_ceil(8), out.Height.div_ceil(8), 1);
-        }
-    }
-}
 
-/// A shader-visible heap for the pass's three views.
-pub(crate) fn heap(device: &ID3D12Device) -> Result<ID3D12DescriptorHeap> {
-    // SAFETY: plain object creation.
-    unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 3,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            ..Default::default()
-        })
-    }
-}
-
-/// An output-sized texture the pass writes, in `format`.
-pub(crate) fn result_texture(
-    device: &ID3D12Device,
-    width: u64,
-    height: u32,
-    format: DXGI_FORMAT,
-) -> Result<ID3D12Resource> {
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation.
-    unsafe {
-        device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            D3D12_HEAP_FLAG_NONE,
-            &D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: width,
-                Height: height,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            },
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            None,
-            &mut texture,
-        )?;
-    }
-    texture.ok_or_else(windows::core::Error::empty)
-}
-
-/// The format the pass writes and the swap chain shows for a picture whose
-/// swap format is `format`: typed stores to BGRA are optional in D3D12, so
-/// BGRA becomes RGBA (the shader reads and writes colors by name, so the
-/// picture keeps its colors).
-pub(crate) fn result_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
-    if format == DXGI_FORMAT_B8G8R8A8_UNORM {
-        DXGI_FORMAT_R8G8B8A8_UNORM
-    } else {
-        format
-    }
-}
 
 #[cfg(test)]
 mod tests {

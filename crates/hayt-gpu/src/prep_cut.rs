@@ -94,10 +94,6 @@ fn mode(which: usize) -> Mode {
     })
 }
 
-/// `HAYT_PREP_FLUSH`: refresh flushes in two phases.
-pub(crate) fn flush() -> bool {
-    mode(0) != Mode::Off
-}
 
 /// `HAYT_PREP_NULLS`: slots whose record is no view keep their view.
 pub(crate) fn nulls() -> Mode {
@@ -159,96 +155,9 @@ pub(crate) fn add(c: C, n: u64) {
     }
 }
 
-/// Nanoseconds since `at`, added to `c`.
-pub(crate) fn since(c: C, at: std::time::Instant) {
-    add(c, at.elapsed().as_nanos() as u64);
-}
 
-/// The line from the counts `n` since the last one, over `frames` frames.
-fn line(modes: [Mode; 3], n: &[u64; N], frames: f64) -> String {
-    let f = |c: C| n[c as usize] as f64 / frames.max(1.0);
-    let ms = |c: C| f(c) / 1e6;
-    let mut out = format!(
-        "prep cut (HAYT_PREP_FLUSH={}, HAYT_PREP_NULLS={}, HAYT_PREP_GATHER={})",
-        name(modes[0]),
-        name(modes[1]),
-        name(modes[2])
-    );
-    if modes[0] != Mode::Off {
-        out.push_str(&format!(
-            ": refresh flushes in two phases {:.1} a frame, {:.0} ranges of copies with changed pages taken in {:.1} \
-             holds of the guard lock ({:.0} whole pages asked by the copies, {:.0} once joined), taking {:.1} ms and \
-             copying {:.1} ms by the clock, {:.0} copies of which {:.0} on the submitting thread",
-            f(C::Flushes),
-            f(C::Takes),
-            f(C::Holds),
-            f(C::PagesAsked),
-            f(C::PagesJoined),
-            ms(C::TakeNs),
-            ms(C::CopyNs),
-            f(C::Copies),
-            f(C::CopiesHere),
-        ));
-    }
-    if modes[1] != Mode::Off {
-        out.push_str(&format!(
-            "; heap syncs: {:.0} slots a frame whose record is no view any more kept their view, {:.0} made null as \
-             before (their view marks shader writes)",
-            f(C::Left),
-            f(C::LeftWrites),
-        ));
-        if modes[1] == Mode::Verify {
-            out.push_str(&format!(
-                ", {:.1} kept ones read by shaders through the heap afterwards (0 if the rule holds)",
-                f(C::LeftRead)
-            ));
-        }
-    }
-    if modes[2] != Mode::Off {
-        out.push_str(&format!(
-            "; upload list: {:.1} walks of the heaps' textures a frame ({:.2} ms), {:.1} reuses ({:.2} ms)",
-            f(C::Walks),
-            ms(C::WalkNs),
-            f(C::Reuses),
-            ms(C::ReuseNs),
-        ));
-        if modes[2] == Mode::Verify {
-            out.push_str(&format!(
-                ", {:.1} reuses a frame differed from the walk ({:.1} textures; 0 if the rule holds)",
-                f(C::Differed),
-                f(C::DifferedTextures)
-            ));
-        }
-    }
-    out
-}
 
-/// The line, every few seconds beside the `serial path` one; nothing while
-/// all three switches are off.
-pub(crate) fn log(frames: f64) {
-    let modes = [mode(0), mode(1), mode(2)];
-    if modes == [Mode::Off; 3] {
-        return;
-    }
-    let n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    tracing::info!("{}", line(modes, &n, frames));
-}
 
-/// A flush's second phase on one thread: items taken in turn from `next`
-/// until `n` (the submitting thread and the workers share one counter, so
-/// the submitting thread works instead of waiting); runs `run` on each and
-/// returns how many this thread ran.
-pub(crate) fn take_turns(next: &std::sync::atomic::AtomicUsize, n: usize, run: &(dyn Fn(usize) + Sync)) -> usize {
-    let mut ran = 0;
-    loop {
-        let i = next.fetch_add(1, Relaxed);
-        if i >= n {
-            return ran;
-        }
-        run(i);
-        ran += 1;
-    }
-}
 
 /// Upload list (`HAYT_PREP_GATHER`): a generation that changes whenever
 /// what a walk of the heaps' textures finds can change other than through
@@ -260,9 +169,6 @@ pub(crate) fn textures_changed() {
     TEXTURES.fetch_add(1, Relaxed);
 }
 
-pub(crate) fn textures_generation() -> u64 {
-    TEXTURES.load(Relaxed)
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

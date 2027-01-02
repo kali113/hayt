@@ -33,27 +33,7 @@ use std::sync::OnceLock;
 
 use super::{Held, Item, Pumped, ValueWait, World};
 
-/// Whether the pump joins pieces across queues (`HAYT_COALESCE_PIECES=1`;
-/// off unless set, read once).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = rule(std::env::var("HAYT_COALESCE_PIECES").ok().as_deref());
-        if on {
-            tracing::info!(
-                cap = cap(),
-                "HAYT_COALESCE_PIECES=1: ready heads of every queue join one host submission, and a wait the \
-                 piece's own bottom-of-pipe writes or Signals meet joins it behind a barrier"
-            );
-        }
-        on
-    })
-}
 
-/// `HAYT_COALESCE_PIECES`'s rule: on only for `1`.
-fn rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
 
 /// The most host lists a piece is joined to across queues
 /// (`HAYT_JOIN_LISTS`, default 64; one queue's heads in a
@@ -67,54 +47,8 @@ fn cap_rule(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(64)
 }
 
-/// What a segment does on the CPU when its submission is prepared and
-/// finished, as far as joining it to work of another queue goes
-/// (batch flags, with this line's steps).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct JoinFlags {
-    /// Copies into title memory while prepared (`Step::Copy`, `Move`).
-    pub(crate) title_copy: bool,
-    /// Reads of title memory while prepared (`Copy`, `Move`, `Fill`, an
-    /// `Own` step with a range).
-    pub(crate) cpu_read: bool,
-    /// Shader writes declared into host copies, copied back once run
-    /// (`Step::GpuWrite`).
-    pub(crate) gpu_write: bool,
-    /// Work for after it has run (`defer_after`).
-    pub(crate) after: bool,
-    /// mac: title memory its work for after writes from what the GPU made
-    /// (textures read back into buffers, textures copied back): a later
-    /// list's refresh, made while prepared, would not see it.
-    pub(crate) lands: bool,
-    /// Uploads made before every list of the submission: textures read
-    /// through tables (`Step::Texture`) and, mac, view heaps' textures
-    /// (`Step::Heap`).
-    pub(crate) uploads: bool,
-}
 
-impl JoinFlags {
-    pub(crate) fn merge(self, o: Self) -> Self {
-        Self {
-            title_copy: self.title_copy || o.title_copy,
-            cpu_read: self.cpu_read || o.cpu_read,
-            gpu_write: self.gpu_write || o.gpu_write,
-            after: self.after || o.after,
-            lands: self.lands || o.lands,
-            uploads: self.uploads || o.uploads,
-        }
-    }
-}
 
-/// Whether a segment (`next`) may join a piece whose segments together do
-/// `piece`, keeping the order their submissions would have had: the
-/// uploads are made before any list's copies, and every list's CPU work
-/// before the GPU runs any, the copy-back and the work for after once all
-/// have run (plus `lands`).
-pub(crate) fn may_join(piece: JoinFlags, next: JoinFlags) -> bool {
-    !((piece.title_copy || piece.after) && next.uploads)
-        && !((piece.gpu_write || piece.after) && next.cpu_read)
-        && !piece.lands
-}
 
 /// What a head's waits say, against the piece gathered so far and memory.
 enum Verdict {

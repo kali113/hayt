@@ -187,37 +187,7 @@ pub(crate) fn count_history(in_place: bool, writes: usize) {
     total.fetch_add(bytes as u64, Relaxed);
 }
 
-/// mac: with the frame line (`frames` since the last one), once widened
-/// views exist or with `HAYT_WIDENED_IN_PLACE=1`: the live widened views
-/// and the list histories copied for [`sync`], or taken without a copy.
-pub(crate) fn log(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let in_place = crate::mac_switches::widened_in_place_at(crate::ab::side());
-    if !in_place && !crate::shadow::WIDENED_ANY.load(Relaxed) {
-        return;
-    }
-    let [[copies, copied], [kept, saved]] = HISTORY
-        .each_ref()
-        .map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
-    tracing::info!(
-        "{}",
-        line(
-            crate::shadow::widened_all().len(),
-            in_place,
-            [copies, copied / 1e6, kept, saved / 1e6]
-        )
-    );
-}
 
-/// [`log`]'s line: live views, the switch, then per frame the histories
-/// copied and their MB, those taken in place and the MB that saved.
-fn line(views: usize, in_place: bool, [copies, copied_mb, kept, saved_mb]: [f64; 4]) -> String {
-    let switch = if in_place { "1" } else { "off" };
-    format!(
-        "widened RGB32 views: {views} live; barrier history copies {copies:.1}/frame ({copied_mb:.2} MB), \
-         skipped {kept:.1}/frame ({saved_mb:.2} MB saved) (HAYT_WIDENED_IN_PLACE={switch})"
-    )
-}
 
 /// mac: whether a widened patch moves its sources to the copy-source state
 /// around its copies and back: only with

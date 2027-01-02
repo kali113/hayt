@@ -50,15 +50,6 @@ impl<T> Paged<T> {
             .as_ref()
     }
 
-    /// The slots that hold something, in order, with their indices: the
-    /// pages made are walked, the others skipped.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
-        self.pages.iter().enumerate().flat_map(|(p, page)| {
-            page.iter()
-                .flat_map(|slots| slots.iter().enumerate())
-                .filter_map(move |(i, slot)| slot.as_ref().map(|t| (p * PAGE + i, t)))
-        })
-    }
 
     /// Slot `index`, to write; none past the end. Its page is made only if
     /// `make` (the write is of something): with no page the slot is empty,

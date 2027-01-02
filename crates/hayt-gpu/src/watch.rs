@@ -2974,16 +2974,6 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
 /// writes we make, a landing's copy-back and tells, remaps).
 static TEXTURE_MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// mac (E2c of flights, `HAYT_FLIGHTS_WITH=alias,uploads2`):
-/// [`TEXTURE_MARKS`] now. Read at an upload check and again once the
-/// submission left is finished: the same count means no texture's tracker
-/// was marked in between, so none of the check's textures was told of a
-/// change (a texture's tracker is marked only here; a refresh of ours that
-/// could not stage what it took puts it back, `Tracked::retry`, for the
-/// next check, as without flights).
-pub(crate) fn texture_marks() -> u64 {
-    TEXTURE_MARKS.load(Ordering::Acquire)
-}
 
 /// At each presented frame (diagnostics): counts the tracked pages written
 /// in it, and those written the frame before too.
@@ -3064,20 +3054,6 @@ fn held_open(at: usize, len: usize) -> Writing {
     Writing { first, last }
 }
 
-/// mac (`HAYT_LANDER=verify`'s detail lines, `crate::host::lander`): what
-/// the guards hold of page `page` (a page number): read-only, a write the
-/// guards do not see under way, left open (`HAYT_HOT_OPEN`), the trackers
-/// holding it, the pages known to show the same memory.
-pub(crate) fn page_state(page: usize) -> (bool, bool, bool, usize, usize) {
-    let g = guards_read();
-    (
-        g.protected.contains(&page),
-        g.busy.iter().any(|&(a, b)| (a..b).contains(&page)),
-        g.open.contains_key(&page),
-        g.holders.get(&page).map_or(0, Vec::len),
-        g.alias_of.get(&page).map_or(0, Vec::len),
-    )
-}
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.

@@ -28,16 +28,6 @@ const MOST_LINES: u64 = 4;
 /// Views named per list of the line.
 const MOST_VIEWS: usize = 4;
 
-/// [`super::Plan::censuses`] from `Host::relay_plan`'s slots and heaps.
-pub(crate) fn censuses(slots: Censuses, heaps: Vec<Arc<Viewed>>) -> Censuses {
-    let mut out = slots;
-    for h in heaps {
-        if !out.iter().any(|(v, _)| Arc::ptr_eq(v, &h)) {
-            out.push((h, Vec::new()));
-        }
-    }
-    out
-}
 
 /// One census view near the page: census, slot, title range, whether a
 /// list reads the slot, and the nearest slot a list reads (distance).

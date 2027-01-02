@@ -129,10 +129,6 @@ pub(crate) fn note(site: Site, a: u32, b: u32, base: u64, size: u64) {
     note_with(site, a, b, base, size, 0);
 }
 
-/// Counts one call that took `us` microseconds.
-pub(crate) fn note_us(site: Site, a: u32, b: u32, us: u64) {
-    note_with(site, a, b, 0, 0, us);
-}
 
 fn note_with(site: Site, a: u32, b: u32, base: u64, size: u64, us: u64) {
     if !on() {

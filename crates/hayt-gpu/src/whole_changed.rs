@@ -63,26 +63,6 @@ pub(crate) fn note(copy: &[u8], read: impl FnOnce(&mut [u8]) -> bool) {
     });
 }
 
-/// Logs the counts since the last line, a frame's worth each; nothing
-/// without the switch.
-pub(crate) fn log(frames: f64) {
-    if !on() {
-        return;
-    }
-    let [copies, bytes, k4, k64, unread] = TALLY
-        .each_ref()
-        .map(|t| t.swap(0, Relaxed) as f64 / frames.max(1.0));
-    let share = |n: f64| if bytes > 0.0 { 100.0 * n / bytes } else { 0.0 };
-    tracing::info!(
-        "whole copies: {copies:.0} a frame of {:.1} MB; changed since their last copy {:.1} MB in 4 KiB blocks ({:.0}%), {:.1} MB in 64 KiB blocks ({:.0}%); {:.1} MB not readable",
-        bytes / 1e6,
-        k4 / 1e6,
-        share(k4),
-        k64 / 1e6,
-        share(k64),
-        unread / 1e6,
-    );
-}
 
 #[cfg(test)]
 mod tests {

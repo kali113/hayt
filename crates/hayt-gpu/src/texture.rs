@@ -29,8 +29,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
-use rayon::slice::ParallelSliceMut;
+use rayon::iter::{ IntoParallelIterator, ParallelIterator};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
@@ -171,73 +170,13 @@ fn spans(layout: &hayt_formats::texture::Layout, count: u32, mips: u32) -> Vec<(
         .unwrap_or_default()
 }
 
-/// Staging buffers for detiles to reuse, by size: the menu movie rewrites
-/// the same textures every frame, and a fresh 12.7 MB of upload buffers a
-/// frame cost ~5 ms (run textures8). Uploads run only inside
-/// `Host::execute`, which waits for each submission, so the buffers of one
-/// submission are free from the next on.
-struct Buffers {
-    /// (bytes, buffer, mapping), oldest first.
-    free: std::collections::VecDeque<(u64, ID3D12Resource, usize)>,
-    free_bytes: u64,
-    /// Taken by the submissions of each upload slot ([`upload_slot`]), the
-    /// last of them prepared there.
-    used: [Vec<(u64, ID3D12Resource, usize)>; UPLOAD_SLOTS],
-    /// The bytes of buffers submissions needed lately.
-    lately: crate::recent::Peak,
-}
 
-// SAFETY: the mappings are persistent mappings of the upload buffers.
-unsafe impl Send for Buffers {}
 
-static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
-    free: std::collections::VecDeque::new(),
-    free_bytes: 0,
-    used: [const { Vec::new() }; UPLOAD_SLOTS],
-    lately: crate::recent::Peak::new(),
-});
 
-/// mac: the upload slots (lists and staging pools; two with flights'
-/// `alias`, up to all with the relay's `HAYT_RELAY_UPLOADS`).
-pub(crate) const UPLOAD_SLOTS: usize = 4;
 
-/// mac: the upload slot whose staging the uploads being made take
-/// ([`recycle_in`]), and the slot the next uploads take. Always 0 but with
-/// flights' `alias` (`HAYT_FLIGHTS_WITH=alias`), where a submission
-/// prepared while the one before still runs on the GPU takes the slot that
-/// one's upload list and staging are not in: the two are used in turn,
-/// each by the next submission that records uploads (`crate::bindless`);
-/// and with the relay's `HAYT_RELAY_UPLOADS`, where its slots are used
-/// in turn so (`crate::host::relay::uploads`).
-static SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static NEXT_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The upload slot the next uploads take.
-pub(crate) fn upload_slot() -> usize {
-    if let n @ 1.. = crate::host::relay::uploads::slots() {
-        NEXT_SLOT.load(std::sync::atomic::Ordering::Relaxed) % n
-    } else if crate::host::unwaited::flights::with_alias() {
-        NEXT_SLOT.load(std::sync::atomic::Ordering::Relaxed)
-    } else {
-        0
-    }
-}
 
-/// The uploads of `slot` went to the GPU: the next take the other.
-pub(crate) fn slot_given(slot: usize) {
-    if let n @ 1.. = crate::host::relay::uploads::slots() {
-        NEXT_SLOT.store((slot + 1) % n, std::sync::atomic::Ordering::Relaxed);
-    } else if crate::host::unwaited::flights::with_alias() {
-        NEXT_SLOT.store(slot ^ 1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
 
-/// Free staging buffers kept at least, and at most: between them, what any
-/// submission needed lately. A big texture that changes again has its
-/// buffer back, not a new committed one (~50 ms per 128 MiB if the 5 ms per
-/// 12.7 MB above is linear); a peak does not stay for good.
-const KEPT_BYTES: u64 = 64 << 20;
-const KEPT_BYTES_MAX: u64 = 256 << 20;
 
 /// Called before a submission's uploads: the buffers of the last one are
 /// free again (the oldest dropped past what any submission needed lately,
@@ -252,129 +191,13 @@ pub(crate) fn recycle() {
     recycle_in(0);
 }
 
-/// [`recycle`] for the uploads of upload slot `slot` ([`upload_slot`]): the
-/// buffers and chunks of the last submission that recorded uploads there,
-/// which has run, are free again, and the slot's staging is taken from now.
-pub(crate) fn recycle_in(slot: usize) {
-    SLOT.store(slot, std::sync::atomic::Ordering::Relaxed);
-    let now = std::time::Instant::now();
-    let mut big = SCRATCH_BIG.lock().unwrap_or_else(|e| e.into_inner());
-    let freed = big.trim(now);
-    drop(big);
-    drop(freed);
-    {
-        let mut c = CHUNKS[slot].lock().unwrap_or_else(|e| e.into_inner());
-        let c = &mut *c;
-        let needed = c.current + usize::from(c.used > 0);
-        let kept = c.lately.begin(now, needed).min(CHUNKS_KEPT);
-        (c.current, c.used) = (0, 0);
-        c.all.truncate(kept);
-    }
-    let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    let b = &mut *b;
-    let needed: u64 = b.used[slot].iter().map(|e| e.0).sum();
-    let kept = (b.lately.begin(now, needed as usize) as u64).clamp(KEPT_BYTES, KEPT_BYTES_MAX);
-    for e in b.used[slot].drain(..) {
-        b.free_bytes += e.0;
-        b.free.push_back(e);
-    }
-    while b.free_bytes > kept
-        && let Some((n, ..)) = b.free.pop_front()
-    {
-        b.free_bytes -= n;
-    }
-}
 
-/// A free staging buffer of `size` bytes, or a new one.
-/// Sizes are taken in powers of two (at least 64 KiB), so a buffer serves
-/// textures of other sizes too: a new shot's textures came in new sizes and
-/// made buffers 10 % of the submitting thread (run evict5).
-fn staging_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let class = size.max(1 << 16).next_power_of_two();
-    let taken = {
-        let mut b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-        let i = b.free.iter().position(|e| e.0 == class);
-        i.and_then(|i| b.free.remove(i)).inspect(|_| b.free_bytes -= class)
-    };
-    // Made without the pool's lock (refreshes run on several threads).
-    let e = match taken {
-        Some(e) => e,
-        None => {
-            let (buffer, data) = host()?.upload_buffer(class)?;
-            crate::host::name(&buffer, || "texture staging".into());
-            (class, buffer, data as usize)
-        }
-    };
-    let made = (e.1.clone(), e.2 as *mut u8);
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).used[SLOT.load(std::sync::atomic::Ordering::Relaxed)].push(e);
-    Some(made)
-}
 
-/// Staging space carved from large upload buffers, front to back: most
-/// textures take a part of one instead of a buffer of their own (making
-/// upload buffers was 10 % of the submitting thread in a new shot, run
-/// evict5). Rewound at each submission ([`recycle`]): the last one has run.
-struct Chunks {
-    /// (buffer, mapping), [`CHUNK`] bytes each.
-    all: Vec<(ID3D12Resource, usize)>,
-    /// The chunk being carved and the bytes taken from it.
-    current: usize,
-    used: u64,
-    /// The chunks submissions needed lately.
-    lately: crate::recent::Peak,
-}
 
-// SAFETY: the mappings are persistent mappings of the upload buffers.
-unsafe impl Send for Chunks {}
 
-/// mac: one pool per upload slot ([`upload_slot`]; the second is used only
-/// with flights' `alias`).
-static CHUNKS: [Mutex<Chunks>; UPLOAD_SLOTS] = [const {
-    Mutex::new(Chunks {
-        all: Vec::new(),
-        current: 0,
-        used: 0,
-        lately: crate::recent::Peak::new(),
-    })
-}; UPLOAD_SLOTS];
 
-const CHUNK: u64 = 32 << 20;
 
-/// mac (`HAYT_RELAY_UPLOADS`'s line): the staging bytes the upload slots
-/// hold now, chunks and buffers (in use or free).
-pub(crate) fn staging_held() -> u64 {
-    let chunks: usize = CHUNKS.iter().map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).all.len()).sum();
-    let b = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    chunks as u64 * CHUNK + b.free_bytes + b.used.iter().flatten().map(|e| e.0).sum::<u64>()
-}
-/// Chunks kept between submissions at most (more are made while one needs
-/// them).
-const CHUNKS_KEPT: usize = 16;
 
-/// `size` bytes of staging space: a buffer, the offset of the space in it
-/// (a multiple of 512, as texture copies need) and its mapping there.
-/// Space larger than a chunk is a buffer of its own ([`staging_buffer`]).
-fn staging_space(size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-    if size > CHUNK {
-        return staging_buffer(size).map(|(b, data)| (b, 0, data));
-    }
-    let mut c = CHUNKS[SLOT.load(std::sync::atomic::Ordering::Relaxed)].lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some((buffer, data)) = c.all.get(c.current) {
-            let at = c.used.next_multiple_of(512);
-            if at + size <= CHUNK {
-                let made = (buffer.clone(), at, (*data + at as usize) as *mut u8);
-                c.used = at + size;
-                return Some(made);
-            }
-            (c.current, c.used) = (c.current + 1, 0);
-            continue;
-        }
-        let (buffer, data) = host()?.upload_buffer(CHUNK)?;
-        crate::host::name(&buffer, || "texture staging chunk".into());
-        c.all.push((buffer, data as usize));
-    }
-}
 
 // SAFETY: the title memory is only read, under `last`'s lock.
 unsafe impl Send for Staging {}
@@ -550,97 +373,10 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     list.defer_texture(staging, copy);
 }
 
-/// Records into `list` the copy of `buffer` (laid out as `staging` says)
-/// into host texture `copy`. Returns the barrier that leaves it readable by
-/// shaders, for the caller to record with the others after every copy: one
-/// barrier per texture between the copies kept the GPU from overlapping
-/// them (new shots copy hundreds of textures, run evict6).
-#[must_use]
-pub(crate) fn record_upload(
-    list: &HostList,
-    copy: &Arc<crate::resource::HostTexture>,
-    staging: &Staging,
-    (buffer, at, subresources): &Upload,
-) -> Option<D3D12_RESOURCE_BARRIER> {
-    if let Some(b) = list.move_texture(copy, COPY_DEST) {
-        // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[b]) };
-    }
-    record_copies(list, copy, staging, (buffer, *at), subresources);
-    list.move_texture(copy, SHADER_RESOURCE)
-}
 
-/// The states [`record_upload`] moves a host texture through.
-const COPY_DEST: u32 = 0x400;
-const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
-/// mac: [`record_upload`] for a texture whose upload is recorded later
-/// (`crate::bindless`, E2b of flights): `list` notes now that it takes the
-/// texture as a copy destination and leaves it readable by shaders, so that
-/// its prelude, made before the copies are recorded, moves it there; the
-/// barrier that leaves it readable, recorded after its copies (or alone if
-/// nothing changed), is returned, and one to record now if the list had it
-/// in another state already.
-pub(crate) fn upload_later(
-    list: &HostList,
-    copy: &Arc<crate::resource::HostTexture>,
-) -> (Option<D3D12_RESOURCE_BARRIER>, Option<D3D12_RESOURCE_BARRIER>) {
-    (list.move_texture(copy, COPY_DEST), list.move_texture(copy, SHADER_RESOURCE))
-}
 
-/// mac (E2c of flights, `HAYT_FLIGHTS_WITH=alias,uploads2`): an upload
-/// recorded into `list` after its prelude was made, for a texture the list
-/// does not move otherwise ([`HostList::moves`] is false): from `state`,
-/// the one it was in before the submission's preludes (the list runs first,
-/// so it is in that one on the GPU), to the copy destination, its copies,
-/// and back to `state`, which the later lists' preludes start from. The
-/// list then holds the texture in `state` as it holds those it moves
-/// ([`HostList::holds_in`]), so that it lives until the list has run.
-pub(crate) fn record_upload_from(
-    list: &HostList,
-    copy: &Arc<crate::resource::HostTexture>,
-    staging: &Staging,
-    (buffer, at, subresources): &Upload,
-    state: u32,
-) {
-    let dest = copy.legal_state(COPY_DEST);
-    let moves = state != dest;
-    if moves {
-        let to = crate::host::transition(
-            &copy.texture,
-            D3D12_RESOURCE_STATES(state as i32),
-            D3D12_RESOURCE_STATES(dest as i32),
-        );
-        // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[to]) };
-    }
-    record_copies(list, copy, staging, (buffer, *at), subresources);
-    if moves {
-        let back = crate::host::transition(
-            &copy.texture,
-            D3D12_RESOURCE_STATES(dest as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: as above.
-        unsafe { list.list.ResourceBarrier(&[back]) };
-    }
-    list.holds_in(copy, state);
-}
 
-/// The copies of an upload into host texture `copy` (in the copy
-/// destination state), its staging kept by `list`, and its counts.
-pub(crate) fn record_copies(
-    list: &HostList,
-    copy: &Arc<crate::resource::HostTexture>,
-    staging: &Staging,
-    (buffer, at): (&ID3D12Resource, u64),
-    subresources: &[Sub],
-) {
-    copies(list, &copy.texture, staging, (buffer, at), subresources);
-    list.keep(buffer);
-    staging.uploads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    staging.copied.fetch_add(subresources.len() as u64, std::sync::atomic::Ordering::Relaxed);
-}
 
 /// The uploads [`record_upload`] recorded into `resource`'s host texture
 /// (tests: counts of their own texture, whatever other tests upload
@@ -659,90 +395,6 @@ pub(crate) fn copied(resource: This) -> u64 {
 }
 
 
-/// Records the copy of `subresources` of `buffer` (laid out as `staging`
-/// says) into `texture` (in the copy destination state).
-fn copies(
-    list: &HostList,
-    texture: &ID3D12Resource,
-    staging: &Staging,
-    (buffer, at): (&ID3D12Resource, u64),
-    subresources: &[Sub],
-) {
-    for (i, band) in subresources {
-        let i = *i as usize;
-        let mut footprint = staging.footprints[i];
-        footprint.Offset += at;
-        let footprint = &footprint;
-        #[cfg(feature = "diagnostics")]
-        {
-            let f = footprint.Footprint;
-            // SAFETY: live resources.
-            let (gpu, d) = unsafe { (buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
-            let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
-            list.note_read(
-                || {
-                    format!(
-                        "texture upload ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
-                        d.Width,
-                        d.Height,
-                        d.DepthOrArraySize,
-                        d.Format.0,
-                        d.MipLevels,
-                        staging.footprints.len(),
-                        staging.size,
-                        footprint.Offset,
-                        f.Width,
-                        f.Height,
-                        f.Depth,
-                        f.RowPitch
-                    )
-                },
-                (gpu + footprint.Offset, len),
-            );
-        }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: i as u32,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
-            },
-        };
-        // Only the rows detiled: the staging buffer's other rows hold whatever
-        // its last user left.
-        let f = footprint.Footprint;
-        let block = staging.layout.desc.block.max(1);
-        match band {
-            Some(r) if *r != (0..staging.rows[i]) => {
-                let (top, bottom) = (r.start * block, (r.end * block).min(f.Height));
-                if top >= bottom {
-                    continue;
-                }
-                let rows = D3D12_BOX {
-                    left: 0,
-                    top,
-                    front: 0,
-                    right: f.Width,
-                    bottom,
-                    back: f.Depth,
-                };
-                // SAFETY: an open list; both locations name live resources,
-                // and the box lies inside the footprint.
-                unsafe { list.list.CopyTextureRegion(&to, 0, top, 0, &from, Some(&rows)) };
-            }
-            // SAFETY: an open list; both locations name live resources.
-            _ => unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) },
-        }
-    }
-}
 
 /// What a refresh gives: a staging buffer, where its space starts in it,
 /// and the subresources detiled into it with the rows (in elements) if only
@@ -818,30 +470,6 @@ pub(crate) fn in_parallel(by: crate::serial_clocks::Parallel, n: usize, f: impl 
     }
 }
 
-/// [`Staging::refresh`] of each of `work`, those whose memory may have
-/// changed on several threads at once (reading title memory and detiling
-/// cost ~6 ms of frame a MB on one thread in a new shot, run evict5).
-pub(crate) fn refresh_all(work: &[(Arc<Staging>, Arc<crate::resource::HostTexture>)]) -> Vec<Option<Upload>> {
-    // mac (`crate::host::lander`): not from memory a landing still writes
-    // (all of them: one whose memory it writes looks unchanged until then).
-    // mac (`crate::host::relay::textures_ahead`): counted first.
-    crate::host::relay::textures_ahead::before_refresh(work.iter().map(|(staging, _)| (staging, staging.title_range())));
-    // mac: its wall time on the thread that prepares (`crate::serial_clocks`).
-    let started = (!work.is_empty()).then(crate::serial_clocks::now).flatten();
-    // Most find nothing changed (their trackers' clean bits say so): those
-    // are not handed to threads.
-    let changed: Vec<usize> = (0..work.len()).filter(|&i| work[i].0.maybe_changed()).collect();
-    let results: Vec<Mutex<Option<Upload>>> = changed.iter().map(|_| Mutex::new(None)).collect();
-    in_parallel(crate::serial_clocks::Parallel::Textures, changed.len(), |k| {
-        *results[k].lock().unwrap_or_else(|e| e.into_inner()) = work[changed[k]].0.refresh();
-    });
-    let mut out: Vec<Option<Upload>> = vec![None; work.len()];
-    for (k, r) in results.into_iter().enumerate() {
-        out[changed[k]] = r.into_inner().unwrap_or_else(|e| e.into_inner());
-    }
-    crate::serial_clocks::textures(started);
-    out
-}
 
 /// Outcome of a background-worker texture refresh ([`Staging::refresh_for_worker`]).
 pub(crate) enum WorkerRefresh {
@@ -873,51 +501,9 @@ impl Staging {
         self.size
     }
 
-    /// mac: the title memory a refresh may read (start, bytes).
-    pub(crate) fn title_range(&self) -> (usize, usize) {
-        (self.memory as usize, self.layout.size as usize)
-    }
 
-    /// Marks that real readable title memory reached a submitted GPU upload.
-    pub(crate) fn mark_uploaded_once(&self) {
-        self.uploaded_once
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
 
-    /// Marks staging state dirty again when a pre-staged worker upload was
-    /// discarded before reaching the GPU.
-    pub(crate) fn invalidate(&self) {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        last.valid = false;
-        last.uploaded = false;
-        last.states.clear();
-        // mac (`HAYT_NMT_TEX=compare`): given back to the budget.
-        last.kept.clear();
-        self.force_refresh
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
 
-    /// mac (E2c of flights, `HAYT_FLIGHTS_WITH=alias,uploads2`): how the
-    /// upload check of a submission prepared beside the one left reads it
-    /// (`crate::flights::beside`): whether it changed; whether it is
-    /// tracked whole (a tracker with untracked parts has no clean bit, and
-    /// a write to those parts tells nothing); whether a page of its memory,
-    /// or another address of one (the runtime's links), is in an aliased
-    /// region, written in place (asked only of a changed one).
-    pub(crate) fn beside(&self) -> crate::flights::Beside {
-        let changed = self.maybe_changed();
-        let tracked = self.tracked.as_ref().is_some_and(|t| t.bit().is_some());
-        let in_place = changed && tracked && {
-            let (at, len) = self.title_range();
-            let aliased = |at: usize, len: usize| crate::shadow::has_aliased_overlap(at as u64, (at + len) as u64);
-            len > 0 && (aliased(at, len) || {
-                let mut others = Vec::new();
-                crate::watch::shown_elsewhere(std::iter::once((at, at + len)), &mut others);
-                others.iter().any(|&page| aliased(page, crate::watch::PAGE))
-            })
-        };
-        crate::flights::beside(changed, tracked, in_place)
-    }
 
     /// Whether its memory may have changed since it was last detiled (an
     /// untracked texture always may).
@@ -927,18 +513,6 @@ impl Staging {
             || self.tracked.as_ref().is_none_or(|t| !t.clean())
     }
 
-    /// A staging buffer with the texture memory detiled into it if it
-    /// changed since the last time (and is mapped at all), and the
-    /// subresources that changed (only those are detiled and to be copied).
-    pub(crate) fn refresh(&self) -> Option<Upload> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let started = std::time::Instant::now();
-        let (read, buffer) = self.refresh_now(Self::detile);
-        let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-        preparing[3].fetch_add(read as u64, Relaxed);
-        buffer
-    }
 
     /// Refreshes title memory on the background heap worker without touching
     /// `CHUNKS`/`BUFFERS` (allocates exclusively through `alloc`) and without
@@ -1102,355 +676,6 @@ impl Staging {
         WorkerRefresh::Uploaded((b, at, fresh))
     }
 
-    /// Returns the bytes of title memory read, and the buffer it detiled
-    /// into with the subresources detiled.
-    fn refresh_now(
-        &self,
-        detile: impl FnOnce(&Self, &[u8], &[Sub]) -> Option<(ID3D12Resource, u64)>,
-    ) -> (usize, Option<Upload>) {
-        if self.tracked.is_none()
-            && once_per_frame()
-            && skip_same_frame(
-                &self.uploaded_once,
-                &self.checked_frame,
-                crate::queue::presented(),
-            )
-        {
-            return (0, None);
-        }
-        let all = || {
-            (0..self.footprints.len() as u32)
-                .map(|i| (i, None))
-                .collect::<Vec<Sub>>()
-        };
-        let size = self.layout.size as usize;
-        let start = self.memory as usize;
-        let mut guard = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let forced = self
-            .force_refresh
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
-        if let Some(t) = &self.tracked {
-            // mac: `HAYT_ALIAS_PHYSICAL=verify`: would `=gpu`'s writes have
-            // reached this tracker?
-            crate::alias_verify::texture_asked(start, size);
-            let last = &mut *guard;
-            // Most refreshes find nothing: the tracker's dense bit says so
-            // without its lock (123,000 refreshes a frame, run evict3).
-            // mac: the unmapped split, with `HAYT_UNMAPPED_SPLIT=1` only
-            // ([`split_unmapped`]); off, the changed runs are taken whole and
-            // every touched subresource is read and hashed, as before.
-            let split = split_unmapped();
-            let take = || if split { t.take_split(start, start + size) } else { (t.take(start, start + size), Vec::new()) };
-            // After a background upload was dropped as
-            // stale (`invalidate`, `HAYT_HEAP_WORKER=1` only), the whole
-            // memory again, its changes taken.
-            let (copy, zero) = if forced {
-                let _ = take();
-                (vec![(start, start + size)], Vec::new())
-            } else {
-                if t.clean() {
-                    return (0, None);
-                }
-                take()
-            };
-            // mac: dirty rows, with `HAYT_DIRTY_ROWS=1` only
-            // ([`dirty_rows_enabled`]): the parts of the range on memory the
-            // tracker does not follow count as changed too, own pages detile
-            // only their rows, and a refresh with no staging space gives its
-            // pages back. Off, as before.
-            let rows_on = dirty_rows_enabled();
-            let untracked = if rows_on { t.untracked(start, start + size) } else { Vec::new() };
-            if copy.is_empty() && zero.is_empty() && untracked.is_empty() {
-                return (0, None);
-            }
-            let page = crate::watch::PAGE;
-            for &(f, e) in &copy {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.remove(&p);
-                }
-            }
-            for &(f, e) in &zero {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.insert(p);
-                }
-            }
-            // Only the subresources in the pages that changed (streamed
-            // textures change page by page; a whole re-read and detile of
-            // each cost up to 430 MB a frame, run integ2).
-            let n = self.footprints.len();
-            last.states.resize(n, TrackedSubresource::Unknown);
-            let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
-                runs.iter().any(|&(f, e)| f - start < b && a < e - start)
-            };
-            let touched: Vec<usize> = (0..n)
-                .filter(|&i| {
-                    let (a, b) = span(i);
-                    let dirty_untracked = overlaps(&untracked, a, b);
-                    if !overlaps(&copy, a, b) && !overlaps(&zero, a, b) && !dirty_untracked {
-                        return false;
-                    }
-                    // Already uploaded as all-zeros and every page of the
-                    // subresource is currently unmapped: nothing to read,
-                    // hash, detile, or upload.
-                    dirty_untracked
-                        || !(last.states[i] == TrackedSubresource::AllZero
-                            && all_pages_unmapped(&last.unmapped, start + a, start + b))
-                })
-                .collect();
-            // mac: `HAYT_ALIAS_PHYSICAL=verify`: textures over view memory.
-            if !touched.is_empty() {
-                crate::alias_verify::texture(start, size, &copy);
-            }
-            if touched.is_empty() {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let unmapped_bytes: u64 = zero.iter().map(|&(f, e)| (e - f) as u64).sum();
-                    if unmapped_bytes > 0 {
-                        crate::copystat::add(crate::copystat::C::Unmapped, unmapped_bytes);
-                    }
-                }
-                return (0, None);
-            }
-            // A changed mapped page that holds only the subresource's bytes
-            // says it changed (never bypassed for unmapped `zero` runs): of
-            // it, only the rows whose tiled bytes the change touches are read
-            // and detiled (one page written into mip 0 of a 4K texture re-read
-            // and detiled all 16 MiB of it). Pages it shares with other data
-            // The title writes (small textures): its own bytes decide, and it
-            // is detiled whole. (Hashing a movie frame cost 8 ms a frame.)
-            let own = |i: usize| {
-                let (a, b) = span(i);
-                let (a0, b0) = (start + a, start + b);
-                // A mip spanning ordinary title memory must consider those
-                // bytes even when no tracked page was written.
-                !untracked.iter().any(|&(f, e)| f < b0 && a0 < e)
-                    && copy
-                        .iter()
-                        .any(|&(f, e)| f.max(a0).next_multiple_of(page) + page <= e.min(b0))
-            };
-            // Every changed byte (mapped or newly unmapped) as offsets into
-            // the memory, for the layout.
-            let mut changed: Vec<(usize, usize)> = copy
-                .iter()
-                .chain(&zero)
-                .map(|&(f, e)| (f.max(start) - start, e.min(start + size) - start))
-                .filter(|r| r.0 < r.1)
-                .collect();
-            changed.sort_unstable();
-            let use_rows = rows_on;
-            type Band = Option<(std::ops::Range<u32>, std::ops::Range<usize>)>;
-            let plan: Vec<(usize, Band)> = touched
-                .into_iter()
-                .map(|i| {
-                    let s = i as u32;
-                    let band = if use_rows && own(i) {
-                        self.layout
-                            .touched_rows(s % self.mips, s / self.mips, &changed)
-                    } else {
-                        None
-                    };
-                    (i, band)
-                })
-                .collect();
-            if plan
-                .iter()
-                .all(|(_, band)| matches!(band, Some((rows, _)) if rows.is_empty()))
-            {
-                return (0, None);
-            }
-            // Read only mapped spans through `copy_mapped`; pages known to be
-            // unmapped from `take_split` are zeroed directly so `copy_mapped`
-            // never enters its per-region `VirtualQuery` fallback on streamed
-            // holes. Only the bytes detiled are written, and only they are
-            // hashed and detiled.
-            let mut scratch = Scratch::take(size);
-            let read = &mut scratch.0[..size];
-            let mut bytes = 0;
-            let mut zeroed_bytes = 0;
-            let mut done: Vec<(usize, usize)> = Vec::new();
-            // mac (`HAYT_NMT_TEX`): the read, by the clock, when counting.
-            let reading = crate::nmt_tex::clock();
-            for (i, band) in &plan {
-                let (a, b) = match band {
-                    Some((rows, _)) if rows.is_empty() => continue,
-                    Some((_, tiled)) => (tiled.start, tiled.end.min(size)),
-                    None => span(*i),
-                };
-                if a < b && !done.contains(&(a, b)) {
-                    let (mapped, zeroed) = read_span_skipping_unmapped(
-                        read,
-                        start,
-                        a,
-                        b,
-                        &last.unmapped,
-                        |off, dst| {
-                            crate::host::copy_mapped(
-                                dst.as_mut_ptr(),
-                                self.memory.wrapping_add(off),
-                                dst.len(),
-                                false,
-                            );
-                        },
-                    );
-                    bytes += mapped;
-                    zeroed_bytes += zeroed;
-                    done.push((a, b));
-                }
-            }
-            if crate::nmt_tex::since(crate::nmt_tex::C::ReadNs, reading).is_some() {
-                crate::nmt_tex::add(crate::nmt_tex::C::ReadBytes, bytes as u64);
-            }
-            #[cfg(feature = "diagnostics")]
-            if zeroed_bytes > 0 {
-                crate::copystat::add(crate::copystat::C::Unmapped, zeroed_bytes as u64);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = zeroed_bytes;
-            let fresh: Vec<Sub> = plan
-                .into_iter()
-                .filter_map(|(i, band)| match band {
-                    // None of its rows read the bytes changed.
-                    Some((rows, _)) if rows.is_empty() => None,
-                    Some((rows, _)) => {
-                        last.states[i] = TrackedSubresource::Unknown;
-                        Some((i as u32, Some(rows)))
-                    }
-                    None if own(i) => {
-                        last.states[i] = TrackedSubresource::Unknown;
-                        Some((i as u32, None))
-                    }
-                    None => {
-                        let (a, b) = span(i);
-                        let (a0, b0) = (start + a, start + b);
-                        let changed = if split
-                            && (all_pages_unmapped(&last.unmapped, a0, b0) || read[a..b].iter().all(|&x| x == 0))
-                        {
-                            let state = TrackedSubresource::AllZero;
-                            std::mem::replace(&mut last.states[i], state) != state
-                        } else {
-                            last.changed(i, &read[a..b])
-                        };
-                        changed.then_some((i as u32, None))
-                    }
-                })
-                .collect();
-            if fresh.is_empty() {
-                return (bytes, None);
-            }
-            let buffer =
-                crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || detile(self, read, &fresh));
-            if buffer.is_none() {
-                // mac: with `HAYT_DIRTY_ROWS=1` only.
-                if rows_on {
-                    let taken: Vec<(usize, usize)> = copy.iter().chain(&zero).copied().collect();
-                    t.retry(&taken);
-                }
-                for &(i, _) in &fresh {
-                    last.states[i as usize] = TrackedSubresource::Unknown;
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, bytes as u64);
-            return (bytes, buffer.map(|(b, at)| (b, at, fresh)));
-        }
-        // Compared with the bytes last detiled, which tracked memory does
-        // not keep. Hashing them instead ran at 0.45 GB/s under Wine on
-        // Rosetta (blake3's AVX2 code, emulated), where no memory is
-        // tracked: 30-250 ms per frame; the comparison runs at memory speed.
-        // Read through the kernel, which refuses an unmapped page (streamed
-        // textures may be unmapped until their pages arrive) instead of
-        // faulting: asking `VirtualQuery` first cost about 2 ms in the
-        // title's big pools (see `crate::host::copy_mapped`).
-        if guard.comparing {
-            return (0, None);
-        }
-        let memory = self.memory.expose_provenance();
-        let read = move |at: usize, to: &mut [u8]| {
-            crate::host::read_into(
-                std::ptr::with_exposed_provenance(memory.wrapping_add(at)),
-                to,
-            )
-        };
-        // A large memory on the workers, a part each: one thread reads and
-        // compares at about 14 GB/s under Wine on Rosetta, so a 90 MiB
-        // texture held a refresh 6.5 ms on one worker, 2.8 ms on three.
-        let runs;
-        // mac (`HAYT_NMT_TEX`): the read and compare, by the clock.
-        let comparing = crate::nmt_tex::clock();
-        (guard, runs) = if guard.valid
-            && size > COMPARE_PART
-            && let Some(pool) = workers()
-        {
-            read_changed_in_parts(&self.last, guard, size, pool, read)
-        } else {
-            let runs = COMPARE_SCRATCH.with_borrow_mut(|scratch| {
-                scratch.resize(COMPARE_CHUNK, 0);
-                read_changed(&mut guard, size, scratch, read)
-            });
-            (guard, runs)
-        };
-        if crate::nmt_tex::since(crate::nmt_tex::C::UntrackedNs, comparing).is_some() {
-            crate::nmt_tex::add(crate::nmt_tex::C::UntrackedBytes, size as u64);
-        }
-        let last = &mut *guard;
-        let Some(runs) = runs else {
-            #[cfg(feature = "diagnostics")]
-            tracing::debug!(
-                memory = ?self.memory,
-                size,
-                desc = ?self.layout.desc,
-                "a sampled texture's memory is not readable"
-            );
-            // Never uploaded: zeros, as a committed texture starts (one in
-            // a heap of textures starts with whatever the range held).
-            if last.uploaded {
-                return (0, None);
-            }
-            let zeros = vec![0u8; size];
-            let every = all();
-            let buffer = detile(self, &zeros, &every);
-            last.uploaded = buffer.is_some();
-            return (0, buffer.map(|(b, at)| (b, at, every)));
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if runs.is_empty() {
-            return (size, None);
-        }
-        // Only the subresources the changed runs touch, as the tracked path
-        // above does from the tracker's pages: the others would detile and
-        // upload the bytes their host texture already holds. (Runs in bytes
-        // no subresource lies in touch nothing, and detile nothing.)
-        let n = self.footprints.len();
-        let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-        let fresh: Vec<Sub> = (0..n)
-            .filter(|&i| {
-                let (a, b) = span(i);
-                touches(&runs, a, b)
-            })
-            .map(|i| (i as u32, None))
-            .collect();
-        let buffer = if fresh.is_empty() {
-            None
-        } else {
-            crate::nmt_tex::timed(crate::nmt_tex::C::DetileNs, self.detiled_bytes(&fresh), || {
-                detile(self, &last.read, &fresh)
-            })
-        };
-        if buffer.is_some() {
-            self.uploaded_once
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        last.uploaded = last.uploaded || buffer.is_some();
-        if buffer.is_none() {
-            // Read again (and detiled) at the next refresh.
-            last.valid = false;
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-        (size, buffer.map(|(b, at)| (b, at, fresh)))
-    }
 
     /// mac (`HAYT_NMT_TEX`'s line): the bytes of title memory
     /// `subresources` lie in, those a detile of them reads.
@@ -1465,12 +690,6 @@ impl Staging {
             .sum()
     }
 
-    /// Detiles `subresources` of `tiled` (the texture's memory) into a
-    /// staging buffer (`None` if none could be had or a subresource could
-    /// not be read).
-    fn detile(&self, tiled: &[u8], subresources: &[Sub]) -> Option<(ID3D12Resource, u64)> {
-        self.detile_into(tiled, subresources, &mut staging_space)
-    }
 
     /// Detiles `subresources` of `tiled` into staging space returned by
     /// `alloc` (the background uploader's own space).
@@ -1644,67 +863,7 @@ fn read_changed(
     Some(runs)
 }
 
-/// Memory a worker reads and compares at a time when a large memory is
-/// split (whole compare chunks, so the runs are those one thread finds).
-/// Smaller memories, most textures, stay on the refresh's own thread.
-const COMPARE_PART: usize = 8 * COMPARE_CHUNK;
 
-/// [`read_changed`] of a memory larger than `COMPARE_PART` whose
-/// `last.read` is valid, on the workers a part each, with the same answer.
-/// `last`'s lock is let go meanwhile, `comparing` set and `read` taken
-/// out: a worker waiting for the parts may run another refresh of this
-/// texture (from another submission), which would wait on the lock it
-/// holds. A part that fails to read fails the answer; `last.read` stays
-/// valid only if no part kept a differing byte, as one thread's would.
-fn read_changed_in_parts<'a>(
-    lock: &'a Mutex<Last>,
-    mut guard: std::sync::MutexGuard<'a, Last>,
-    size: usize,
-    pool: &rayon::ThreadPool,
-    read: impl Fn(usize, &mut [u8]) -> bool + Sync,
-) -> (std::sync::MutexGuard<'a, Last>, Option<Vec<(usize, usize)>>) {
-    /// On a panic in a part: the bytes are gone, so the memory is read
-    /// whole at the next refresh.
-    struct Reset<'a>(&'a Mutex<Last>);
-    impl Drop for Reset<'_> {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                (last.comparing, last.valid) = (false, false);
-            }
-        }
-    }
-    guard.read.resize(size, 0);
-    let mut kept = std::mem::take(&mut guard.read);
-    guard.comparing = true;
-    drop(guard);
-    let reset = Reset(lock);
-    let parts: Vec<(bool, Vec<(usize, usize)>)> = pool.install(|| {
-        kept.par_chunks_mut(COMPARE_PART)
-            .enumerate()
-            .map(|(k, kept)| {
-                // Borrowed only inside the part: a worker runs other work
-                // (another refresh, which borrows it too) only between parts.
-                COMPARE_SCRATCH.with_borrow_mut(|scratch| {
-                    scratch.resize(COMPARE_CHUNK, 0);
-                    let mut runs = Vec::new();
-                    let whole = compare_range(k * COMPARE_PART, kept, scratch, &read, &mut runs);
-                    (whole, runs)
-                })
-            })
-            .collect()
-    });
-    drop(reset);
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    (guard.read, guard.comparing) = (kept, false);
-    let whole = parts.iter().all(|&(whole, _)| whole);
-    let runs: Vec<(usize, usize)> = parts.into_iter().flat_map(|(_, runs)| runs).collect();
-    if !whole {
-        guard.valid = runs.is_empty();
-        return (guard, None);
-    }
-    (guard, Some(runs))
-}
 
 /// Reads the memory behind `read` from `at` on, a `scratch` at a time, and
 /// compares it with `kept`, the bytes last read there, adding the runs that
@@ -1925,32 +1084,6 @@ thread_local! {
     static SPLIT_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// mac: whether a tracked texture's refresh takes the changed runs on pages
-/// with nothing mapped apart: they read as
-/// zeros with no kernel copy tried, a subresource left all zeros over them
-/// is not read, hashed or detiled again, and an all-zero one is not hashed.
-/// `HAYT_UNMAPPED_SPLIT=1`; off by default.
-///
-/// mac: `HAYT_AB` (`crate::ab`) flips it per refresh. The pages known to
-/// be unmapped stay known on both sides and leave the set as on side on,
-/// when a take reports them written.
-fn split_unmapped() -> bool {
-    #[cfg(test)]
-    if SPLIT_IN_TEST.get() {
-        return true;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let on = crate::switch::on("HAYT_UNMAPPED_SPLIT");
-        if on {
-            tracing::info!(
-                "HAYT_UNMAPPED_SPLIT=1: tracked texture refreshes zero unmapped pages without a copy and skip subresources left all zeros"
-            );
-        }
-        on
-    });
-    crate::ab::flag("HAYT_UNMAPPED_SPLIT", a, |v| crate::switch::value_is_on(Some(std::ffi::OsStr::new(v))))
-}
 
 #[cfg(test)]
 thread_local! {
@@ -1959,58 +1092,9 @@ thread_local! {
     pub(crate) static ROWS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// mac: whether tracked writes into a subresource that owns a changed page
-/// detile and upload only the touched rows, with the other dirty-row parts:
-/// `HAYT_DIRTY_ROWS=1`, off by default.
-///
-/// mac: `HAYT_AB` (`crate::ab`) flips it per refresh: either way the
-/// host texture ends whole.
-fn dirty_rows_enabled() -> bool {
-    #[cfg(test)]
-    if ROWS_IN_TEST.get() {
-        return true;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let on = dirty_rows_from_env(std::env::var_os("HAYT_DIRTY_ROWS").as_deref());
-        if on {
-            tracing::info!(
-                "HAYT_DIRTY_ROWS=1: tracked texture writes detile and upload only the rows of the pages written"
-            );
-        }
-        on
-    });
-    crate::ab::flag("HAYT_DIRTY_ROWS", a, |v| dirty_rows_from_env(Some(std::ffi::OsStr::new(v))))
-}
 
-fn dirty_rows_from_env(value: Option<&std::ffi::OsStr>) -> bool {
-    crate::switch::value_is_on(value)
-}
 
-/// Opt-in (`HAYT_TEXTURE_ONCE_PER_FRAME=1`): check already-uploaded
-/// untracked textures at most once per presented frame instead of on every
-/// command-list submission (~35x/frame in the title under Rosetta/Wine where
-/// watch tracking is off). Newly created or not-yet-readable textures are
-/// still checked on every submission until their first real upload lands.
-///
-/// mac: `HAYT_AB` (`crate::ab`) flips it per refresh: a frame stamp left
-/// from side on is of an earlier frame, so the first check of a frame runs.
-fn once_per_frame() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let a = *ON.get_or_init(|| crate::switch::on("HAYT_TEXTURE_ONCE_PER_FRAME"));
-    crate::ab::flag("HAYT_TEXTURE_ONCE_PER_FRAME", a, |v| {
-        crate::switch::value_is_on(Some(std::ffi::OsStr::new(v)))
-    })
-}
 
-fn skip_same_frame(
-    uploaded_once: &std::sync::atomic::AtomicBool,
-    checked_frame: &std::sync::atomic::AtomicU64,
-    frame: u64,
-) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    uploaded_once.load(Relaxed) && checked_frame.swap(frame, Relaxed) == frame
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

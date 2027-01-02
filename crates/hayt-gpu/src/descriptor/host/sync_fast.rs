@@ -151,38 +151,6 @@ impl Drop for Timed {
     }
 }
 
-/// With the frame line (`frames` since the last one), while
-/// `HAYT_HEAP_SYNC_FAST=1` is on or `HAYT_AB` flips it: the heap
-/// syncs' time on either path, and the fast passes' slots, staged views and
-/// waits. Log only.
-pub(crate) fn log(frames: f64) {
-    let n: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
-    if !shown() {
-        return;
-    }
-    let on = crate::mac_switches::heap_sync_fast();
-    tracing::info!(
-        "heap sync fast (HAYT_HEAP_SYNC_FAST={}): heap syncs {:.2} ms/frame before submissions and {:.2} ms \
-         ahead; fast passes {:.1}/frame in {:.2} ms: {:.0} slots/frame looked at, {:.0} synced, {:.0} skipped as \
-         verified, {:.0} skipped as empty; staged views {:.0} found ({:.0} of them looked up again), {:.0} missed, \
-         {:.0} found but released since; waits for a heap's staged views {:.1} ({:.2} ms)",
-        u8::from(on),
-        n[SYNC_NANOS] / 1e6,
-        n[AHEAD_NANOS] / 1e6,
-        n[PASSES],
-        n[PASS_NANOS] / 1e6,
-        n[LOOKED],
-        n[SYNCED],
-        n[VERIFIED],
-        n[EMPTY],
-        n[HITS],
-        n[REVALIDATED],
-        n[MISSES],
-        n[DROPPED],
-        n[WAITS],
-        n[WAIT_NANOS] / 1e6,
-    );
-}
 
 type CandidateScratch = (Vec<(u32, [u32; 3])>, Vec<bool>);
 

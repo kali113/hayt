@@ -171,13 +171,6 @@ impl Bind {
         matches!(self, Bind::RootUav | Bind::TableUav | Bind::SlotUav)
     }
 
-    fn all() -> [Bind; BINDS] {
-        use Bind::*;
-        [
-            Root, RootUav, Table, TableUav, Slot, SlotUav, Constant, Vertex, Index, Arguments,
-            Count, PageTable,
-        ]
-    }
 }
 
 /// Per binding kind, since the last line.
@@ -224,12 +217,6 @@ const DIFF_PIECE: usize = 1;
 const HAZARDS: usize = 2;
 const HAZARD_SUBMISSIONS: usize = 3;
 const STALE_AT_SUBMIT: usize = 4;
-const COPIES_IN: usize = 5;
-const COPIED_IN: usize = 6;
-const TEXTURES: usize = 7;
-const TEXTURE_BYTES: usize = 8;
-const TEXTURES_WRITTEN: usize = 9;
-const TEXTURES_MISTOLD: usize = 10;
 const WITHHELD: usize = 11;
 const WITHHELD_BYTES: usize = 12;
 const LANDED: usize = 13;
@@ -310,39 +297,6 @@ pub(crate) fn withheld(copy: &Shadow, address: usize, len: usize) {
 static MISTOLD: LazyLock<Mutex<HashSet<HeapTile>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static ANY_MISTOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A tracked texture over title memory `[start, start + size)` is asked
-/// for its changes: with `=gpu`, would a GPU write into its pages have
-/// reached its tracker? Counted where a UAV binding wrote one of its heap
-/// tiles through a view telling other pages. (Nothing to do, at one load,
-/// while no such binding was seen.)
-pub(crate) fn texture_asked(start: usize, size: usize) {
-    if !ANY_MISTOLD.load(Relaxed) || size == 0 || !crate::alias_physical::verifying() {
-        return;
-    }
-    // Once a frame per texture.
-    {
-        static ASKED: LazyLock<Mutex<(u64, HashSet<usize>)>> =
-            LazyLock::new(|| Mutex::new((u64::MAX, HashSet::new())));
-        let frame = crate::queue::presented();
-        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-        if asked.0 != frame {
-            asked.0 = frame;
-            asked.1.clear();
-        }
-        if !asked.1.insert(start) {
-            return;
-        }
-    }
-    let mistold = MISTOLD.lock().unwrap_or_else(|e| e.into_inner());
-    let hit = crate::alias_physical::with_plan(|plan, _| {
-        (start / PAGE..(start + size).div_ceil(PAGE))
-            .take(4096)
-            .any(|p| plan.current_at(p * PAGE).is_some_and(|t| mistold.contains(&t)))
-    });
-    if hit {
-        OTHER[TEXTURES_MISTOLD].fetch_add(1, Relaxed);
-    }
-}
 
 /// Differences and hazards logged in full so far.
 static LOGGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -989,17 +943,6 @@ pub(crate) fn take_submitted() -> [u64; 3] {
     std::mem::take(&mut *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// A title copy (run on the CPU at submission) into `[dst, dst + len)`.
-pub(crate) fn title_copy(dst: usize, len: usize) {
-    if !crate::alias_physical::verifying() || len == 0 {
-        return;
-    }
-    let inside = crate::alias_physical::with_plan(|plan, _| plan.locate(dst, dst + 1).is_some());
-    if inside {
-        OTHER[COPIES_IN].fetch_add(1, Relaxed);
-        OTHER[COPIED_IN].fetch_add(len as u64, Relaxed);
-    }
-}
 
 /// Title pages (64 KiB numbers) the GPU wrote through copies with a view
 /// beside them, since the last line.
@@ -1023,130 +966,8 @@ pub(crate) fn gpu_wrote(copy: &Shadow, at: usize, len: usize) {
     }
 }
 
-/// A texture over title memory `[start, start + size)` is refreshed for
-/// its changed runs `changed`.
-pub(crate) fn texture(start: usize, size: usize, changed: &[(usize, usize)]) {
-    if !crate::alias_physical::verifying() || size == 0 {
-        return;
-    }
-    let inside =
-        crate::alias_physical::with_plan(|plan, _| plan.locate(start, start + 1).is_some());
-    if !inside {
-        return;
-    }
-    OTHER[TEXTURES].fetch_add(1, Relaxed);
-    OTHER[TEXTURE_BYTES].fetch_add(changed.iter().map(|&(f, e)| (e - f) as u64).sum(), Relaxed);
-    let w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = w.as_ref()
-        && changed
-            .iter()
-            .any(|&(f, e)| (f / PAGE..e.div_ceil(PAGE)).any(|p| set.contains(&p)))
-    {
-        OTHER[TEXTURES_WRITTEN].fetch_add(1, Relaxed);
-    }
-}
 
-/// [`LANDED_IN`] since the last line, per frame, the largest first, taken.
-fn landed_by_region(frames: f64) -> String {
-    let regions = std::mem::take(&mut *LANDED_IN.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut regions: Vec<((u64, u64), u64)> = regions.into_iter().collect();
-    regions.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
-    if regions.is_empty() {
-        return "none".to_owned();
-    }
-    regions
-        .iter()
-        .take(9)
-        .map(|((s, n), b)| format!("{s:#x}+{n:#x} {:.1} MB", *b as f64 / frames.max(1.0) / 1e6))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 
-/// The verify mode's line, per frame over `frames` (`None` when off).
-pub(crate) fn line(frames: f64) -> Option<String> {
-    if !crate::alias_physical::verifying() {
-        return None;
-    }
-    let f = |n: u64| n as f64 / frames.max(1.0);
-    let mut parts = Vec::new();
-    let (mut checked, mut skipped) = (0u64, 0u64);
-    for bind in Bind::all() {
-        let c = COUNTS[bind as usize].each_ref().map(|n| n.swap(0, Relaxed));
-        let n = |k: N| c[k as usize];
-        checked += n(N::Checked);
-        skipped += n(N::Skipped);
-        if n(N::Asked) == 0 {
-            continue;
-        }
-        parts.push(format!(
-            "{}: {:.0} checked of {:.0} bindings ({:.0} copies with =gpu too, {:.0} exact copies for the view's \
-             base), {:.0} equal, {:.0} different ({:.0} by tile), {:.0} KB compared, {:.0} of {:.0} through views \
-             left by remaps different",
-            bind.name(),
-            f(n(N::Checked)),
-            f(n(N::Asked)),
-            f(n(N::Copy)),
-            f(n(N::Exact)),
-            f(n(N::Equal)),
-            f(n(N::Different)),
-            f(n(N::Tiles)),
-            f(n(N::Bytes)) / 1e3,
-            f(n(N::StaleDiffer)),
-            f(n(N::Stale)),
-        ));
-    }
-    let o = OTHER.each_ref().map(|n| n.swap(0, Relaxed));
-    let written = WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .map_or(0, |s| s.len());
-    let share = if checked + skipped == 0 {
-        100.0
-    } else {
-        100.0 * checked as f64 / (checked + skipped) as f64
-    };
-    Some(format!(
-        "alias verify, per frame: {}; bindings checked through views of sections {:.1}, of pieces {:.1}; differences \
-         through views of sections {:.1}, of pieces {:.1}; {:.1}% of the \
-         frame's distinct bindings checked ({:.0} over the budget); heap tiles reached through two GPU ranges with \
-         a write {:.1} (in {:.1} submissions; {:.1} of them new against copy mode, the rest as in copy mode); heap \
-         tiles copy mode reaches through two ranges with a write {:.1}; section views' pages remapped before their \
-         submission ran {:.1}; \
-         title copies into view memory {:.1} ({:.1} KB); textures refreshed from view memory {:.1} ({:.1} MB), {:.1} \
-         of them over pages the GPU wrote through would-be views; {written} such pages since the last line; \
-         textures asked for changes over heap tiles written through views that tell other pages {:.1}; \
-         withheld writes (copy mode keeps them out of title memory) that views would put there {:.1} ({:.1} MB); \
-         withheld writes in aliased regions, in title memory anyway, {:.1} ({:.1} MB; by region: {})",
-        if parts.is_empty() {
-            "no bindings".to_owned()
-        } else {
-            parts.join("; ")
-        },
-        f(o[VIA_SECTION]),
-        f(o[VIA_PIECE]),
-        f(o[DIFF_SECTION]),
-        f(o[DIFF_PIECE]),
-        share,
-        f(skipped),
-        f(o[HAZARDS]),
-        f(o[HAZARD_SUBMISSIONS]),
-        f(o[HAZARDS_NEW]),
-        f(o[COPY_MODE_PAIRS]),
-        f(o[STALE_AT_SUBMIT]),
-        f(o[COPIES_IN]),
-        f(o[COPIED_IN]) / 1e3,
-        f(o[TEXTURES]),
-        f(o[TEXTURE_BYTES]) / 1e6,
-        f(o[TEXTURES_WRITTEN]),
-        f(o[TEXTURES_MISTOLD]),
-        f(o[WITHHELD]),
-        f(o[WITHHELD_BYTES]) / 1e6,
-        f(o[LANDED]),
-        f(o[LANDED_BYTES]) / 1e6,
-        landed_by_region(frames),
-    ))
-}
 
 /// Tests: the differences counted for `bind` since the last line or test
 /// take, and the first difference logged's count; resets them.

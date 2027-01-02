@@ -1163,15 +1163,6 @@ static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 #[cfg(windows)]
 static REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Host textures alive, their bytes and the bytes of those lists used,
-/// title textures that shared one (and the bytes that saved), those that
-/// replaced their memory's.
-#[cfg(windows)]
-pub(crate) fn texture_counts() -> (u64, u64, u64, u64, u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let shared = (SHARED.load(Relaxed), SAVED.load(Relaxed), REPLACED.load(Relaxed));
-    (TEXTURES.load(Relaxed), TEXTURE_BYTES.load(Relaxed), USED.load(Relaxed), shared.0, shared.1, shared.2)
-}
 
 /// Bytes of the live host textures of title textures by what wrote them
 /// (index 0 the GPU: render target, depth or unordered access; 1 title
@@ -1299,17 +1290,6 @@ pub(crate) mod life {
     }
 }
 
-/// Moves the host texture to `wanted` (a host texture state); the host
-/// resource and the state it leaves, if that is a change.
-#[cfg(windows)]
-pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
-    use windows::core::Interface;
-    let host = resource(this).host()?;
-    let before = host
-        .state
-        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
-    (before != wanted).then(|| (host.texture.as_raw(), before))
-}
 
 /// The host GPU's copy of a title resource, if it has one (made on first
 /// use). Owned: [`evict`] may give the host texture up meanwhile.
@@ -1948,29 +1928,9 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// A host texture fed from title memory that the title has not used for
-/// this long (and this many presented frames) is given up ([`evict`]).
-/// Two minutes: of the textures given up after 20 s, nine in ten were
-/// read again within a minute (run evict4).
-#[cfg(windows)]
-pub(crate) const IDLE_MS: u64 = 120_000;
-/// Frames as well as time: in slow runs (seconds a frame) 20 s alone cycled
-/// the textures of a cutscene's alternating shots (run evict2), and 30
-/// frames gave up what the menus and loading made (at 30 fps) before the
-/// world read it (run evict3). At 30 fps the idle time decides; slower, the
-/// card's budget does.
-#[cfg(windows)]
-pub(crate) const IDLE_FRAMES: u64 = 300;
 /// A use stamp's frame for "never" (tests).
 #[cfg(windows)]
 const NEVER: u64 = u64::MAX;
-/// Past this share of the card's memory budget, host textures fed from
-/// title memory are given up least recently used first, until the card's
-/// use is back under [`BUDGET_LOW`].
-#[cfg(windows)]
-const BUDGET_HIGH: f64 = 0.90;
-#[cfg(windows)]
-const BUDGET_LOW: f64 = 0.85;
 /// A texture made again within this many frames of being given up counts
 /// as remade soon ([`EVICTIONS`]): too eager an [`IDLE_MS`].
 #[cfg(windows)]
@@ -1998,20 +1958,6 @@ fn remade(k: &MemoryKey) {
     }
 }
 
-/// Whether host texture `t` may be given up: nothing on the host wrote it
-/// (no list moved it to a write state, no heap slot views it for unordered
-/// access, no host copy or resolve), so a texture made again has its
-/// contents back: title memory's, or none for one with GPU uses that
-/// nothing wrote yet (2 GB of those, viewed by heap slots alone,
-/// filled an 8 GB Mac).
-#[cfg(windows)]
-fn evictable(t: &HostTexture) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    t.key.is_some()
-        && !t.host_written.load(Relaxed)
-        && !t.gpu_written.load(Relaxed)
-        && !(t.heap_writable.load(Relaxed) && crate::bindless::heap_written())
-}
 
 /// `HAYT_EVICT_HEAP_UAV=1`: textures viewed for unordered access in
 /// shader-visible heaps may be given up until a shader writes through a
@@ -2022,509 +1968,31 @@ pub(crate) fn evict_heap_uav() -> bool {
     *ON.get_or_init(|| std::env::var_os("HAYT_EVICT_HEAP_UAV").is_some_and(|v| v != "0"))
 }
 
-/// The presented frame [`evict_unused`] last ran in.
-#[cfg(windows)]
-static EVICTED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// mac: whether [`evict_unused`] would run now (once per presented frame),
-/// for a submission prepared while the one before still runs
-/// (`crate::host::unwaited::flights`), which finishes that one first.
-#[cfg(windows)]
-pub(crate) fn evict_due() -> bool {
-    EVICTED_IN.load(std::sync::atomic::Ordering::Relaxed) != crate::queue::presented()
-}
 
-/// Once per presented frame, before a submission (`Host::execute`, one at a
-/// time, the last one has run): gives up host textures fed from title memory
-/// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
-/// the card's budget the least recently used ones until [`BUDGET_LOW`].
-#[cfg(windows)]
-pub(crate) fn evict_unused() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let frame = crate::queue::presented();
-    if EVICTED_IN.swap(frame, Relaxed) == frame {
-        return;
-    }
-    // mac (`HAYT_NMT_TEX`'s line): the pass's parts, by the clock.
-    use crate::nmt_tex::{C, clock, since};
-    // mac (`HAYT_NMT_TEX=evict`, a sweep once a second): between full passes only the use stamps.
-    let paced = crate::nmt_tex::evict();
-    if paced {
-        let now = now_ms();
-        let last = Some(LAST_FULL.load(Relaxed)).filter(|&at| at != u64::MAX);
-        if !crate::nmt_tex::full_due(now, last, SHORT.load(Relaxed), crate::nmt_tex::evict_ms()) {
-            stamp_only(frame, now);
-            return;
-        }
-        LAST_FULL.store(now, Relaxed);
-    }
-    let t = clock();
-    if t.is_some() {
-        crate::nmt_tex::add(C::EvictFull, 1);
-    }
-    let over = crate::host::video_memory().map_or(0, |[(used, budget), _]| {
-        let budget = budget_mb(budget);
-        // Free space in the heaps of textures takes the card's memory but
-        // is not in use: new textures go there first.
-        let used = used - crate::placement::free_bytes() as f64 / 1e6;
-        if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
-    });
-    let t = since(C::EvictVideoNs, t);
-    let ram = ram_over();
-    since(C::EvictRamNs, t);
-    evict(frame, now_ms(), over.max(ram));
-    // Host copies of title memory take the same memory and textures give
-    // back only part of it: the idle ones go too.
-    let t = clock();
-    let (released, _) = crate::shadow::release_idle(frame, ram);
-    since(C::EvictIdleNs, t);
-    // mac (`evict`): short of memory, the next frame's pass is full too.
-    if paced {
-        SHORT.store(over > 0 || ram > 0 || released > 0, Relaxed);
-    }
-}
 
-/// mac (`HAYT_NMT_TEX=evict`): when the last full pass of
-/// [`evict_unused`] ran (ms, `u64::MAX` for none), and whether it found the
-/// card's or the computer's memory short (the next pass is full then).
-#[cfg(windows)]
-static LAST_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-#[cfg(windows)]
-static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// mac (`HAYT_NMT_TEX=evict`): every made host texture of a title
-/// texture, by its raw pointer, as the last walk of the title textures
-/// ([`candidates_noting`]) found them: the use stamps between full passes.
-#[cfg(windows)]
-static STAMP_TABLE: std::sync::Mutex<Option<std::collections::HashMap<usize, std::sync::Weak<HostTexture>>>> =
-    std::sync::Mutex::new(None);
 
-/// mac (`HAYT_NMT_TEX=evict`): [`evict_unused`] between full passes: the
-/// host textures shaders read through the heap since the last pass are
-/// stamped used, as [`evict_among`] stamps them (only those that may be
-/// given up), found through [`STAMP_TABLE`]; nothing is given up. A read
-/// texture the table does not hold (made since the last walk, or no title
-/// texture's) walks the title textures as the full pass does, and the
-/// table is made again.
-#[cfg(windows)]
-fn stamp_only(frame: u64, now: u64) {
-    use crate::nmt_tex::{C, clock, since};
-    use windows::core::Interface;
-    let t = clock();
-    if t.is_some() {
-        crate::nmt_tex::add(C::EvictStamped, 1);
-    }
-    let slots = crate::shadow::reads_since();
-    // mac: the slots read, for `HAYT_PLACED_AT_ONCE=read`.
-    crate::placed_read::note_reads(&slots);
-    let read = crate::descriptor::read_textures(&slots);
-    let t = since(C::EvictReadsNs, t);
-    let found: Option<Vec<std::sync::Arc<HostTexture>>> = {
-        let table = STAMP_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-        table.as_ref().and_then(|table| read.iter().map(|raw| table.get(raw)?.upgrade()).collect())
-    };
-    match found {
-        Some(found) => {
-            for texture in found.iter().filter(|texture| evictable(texture)) {
-                texture.stamp_at(frame, now);
-            }
-            since(C::EvictGiveNs, t);
-        }
-        None => {
-            if t.is_some() {
-                crate::nmt_tex::add(C::EvictMissed, 1);
-            }
-            for (texture, _) in candidates_noting() {
-                if read.contains(&(texture.texture.as_raw() as usize)) {
-                    texture.stamp_at(frame, now);
-                }
-            }
-            since(C::EvictWalkNs, t);
-        }
-    }
-}
 
-/// [`candidates`], and with `HAYT_NMT_TEX=evict` [`STAMP_TABLE`] made
-/// again in the same walk.
-#[cfg(windows)]
-fn candidates_noting() -> Vec<Owned> {
-    use windows::core::Interface;
-    let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-    let mut by: std::collections::HashMap<usize, Owned> = std::collections::HashMap::new();
-    let mut table = std::collections::HashMap::new();
-    for &r in at.values().flatten() {
-        let Some(t) = made(resource(r as This)) else {
-            continue;
-        };
-        table.insert(t.texture.as_raw() as usize, std::sync::Arc::downgrade(&t));
-        if evictable(&t) {
-            by.entry(std::sync::Arc::as_ptr(&t) as usize).or_insert_with(|| (t, Vec::new())).1.push(r);
-        }
-    }
-    drop(at);
-    *STAMP_TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(table);
-    by.into_values().collect()
-}
 
-/// Where the card's memory is the computer's own (unified: Apple silicon
-/// under D3DMetal, integrated GPUs), host textures also go while less than
-/// [`RAM_LOW`] of the computer's memory is free, until [`RAM_FREE`] would
-/// be. The card's budget leaves out what the title and the host copies of
-/// title memory take of that same memory: on a Mac with 16 GB the budget
-/// was 12.7 GB, host copies took 5.7 GB, and the system swapped long before
-/// the card's use reached it; each guard's `VirtualProtect` then took about
-/// 2.3 ms instead of 10-60 us, 7-11 s a frame (a clean process under the
-/// same Wine: 2-5 us).
-#[cfg(windows)]
-const RAM_LOW: f64 = 0.10;
-#[cfg(windows)]
-const RAM_FREE: f64 = 0.15;
 
-/// The bytes [`evict_unused`] gives up for the computer's free memory
-/// ([`RAM_LOW`]): none unless the card's memory is unified.
-#[cfg(windows)]
-fn ram_over() -> u64 {
-    if !unified() {
-        return 0;
-    }
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data, its length set as the call asks.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a valid out pointer.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return 0;
-    }
-    ram_excess(m.ullAvailPhys, m.ullTotalPhys, ram_marks())
-}
 
-/// With `available` of `total` bytes free: what to give up so that
-/// `marks.free` of the memory is, once less than `marks.low` is.
-#[cfg(windows)]
-fn ram_excess(available: u64, total: u64, marks: RamMarks) -> u64 {
-    let total = total as f64;
-    if (available as f64) < marks.low * total {
-        ((marks.free * total) as u64).saturating_sub(available)
-    } else {
-        0
-    }
-}
 
-/// `HAYT_TEXTURE_TRIM=1`: a card budget larger
-/// than the computer's whole memory is read as the computer's memory
-/// ([`one_memory`]), so host textures fed from title memory are given up
-/// under RAM pressure ([`RAM_LOW`]) instead of never. Under D3DMetal on a 24
-/// GB M5 Pro the card offered 38139 MB against 19070 MB non-local, which read
-/// as a card of its own: nothing was given up while host textures grew to
-/// 7.2 GB and the system swapped. Where both segments offer
-/// one budget (this 48 GB M4 Pro: 40201 MB each) the memory is unified
-/// already and the switch changes nothing. Off by default.
-#[cfg(windows)]
-fn texture_trim() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("HAYT_TEXTURE_TRIM").is_some_and(|v| v != "0");
-        if on {
-            tracing::info!(
-                "HAYT_TEXTURE_TRIM: a card budget above the computer's memory is the \
-                 computer's memory, so host textures are given up under RAM pressure"
-            );
-        }
-        on
-    })
-}
 
-/// The computer's memory in MB, 0 if the system does not say.
-#[cfg(windows)]
-fn physical_mb() -> f64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data, its length set as the call asks.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a valid out pointer.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return 0.0;
-    }
-    m.ullTotalPhys as f64 / 1e6
-}
 
-/// The shares of the computer's memory that [`ram_excess`] works to:
-/// below `low` free it gives up, until `free` would be.
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RamMarks {
-    low: f64,
-    free: f64,
-}
 
-/// The largest share `HAYT_RAM_LOW` or `HAYT_RAM_FREE` may name:
-/// above it there would be no room for the title itself.
-#[cfg(windows)]
-const RAM_MARK_MOST: f64 = 0.5;
 
-/// [`RAM_LOW`] and [`RAM_FREE`], or what `HAYT_RAM_LOW` and
-/// `HAYT_RAM_FREE` put in their place, read once and logged when they
-/// differ. A tenth is late on a Mac whose memory the title fills: with
-/// 24 GB, macOS was compressing and decompressing about 800 MB a second
-/// in the world while 14 % still counted as free, so nothing was given up.
-#[cfg(windows)]
-fn ram_marks() -> RamMarks {
-    static MARKS: std::sync::OnceLock<RamMarks> = std::sync::OnceLock::new();
-    *MARKS.get_or_init(|| {
-        let var = |name: &str| std::env::var(name).ok();
-        let marks = ram_marks_from(
-            var("HAYT_RAM_LOW").as_deref(),
-            var("HAYT_RAM_FREE").as_deref(),
-        );
-        if marks != ram_marks_from(None, None) {
-            tracing::info!(
-                low = marks.low,
-                free = marks.free,
-                "host textures are given up below `low` of the computer's memory free, until `free` is"
-            );
-        }
-        marks
-    })
-}
 
-/// The marks for the values of `HAYT_RAM_LOW` and `HAYT_RAM_FREE`,
-/// each a share of the computer's memory from 0 to [`RAM_MARK_MOST`]. A
-/// value that is not one is left out. `free` without a value of its own
-/// keeps its default distance above `low`, and is never under `low`.
-#[cfg(windows)]
-fn ram_marks_from(low: Option<&str>, free: Option<&str>) -> RamMarks {
-    let share = |value: Option<&str>| {
-        value
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (0.0..=RAM_MARK_MOST).contains(v))
-    };
-    let low = share(low).unwrap_or(RAM_LOW);
-    let free = share(free)
-        .unwrap_or((low + (RAM_FREE - RAM_LOW)).min(RAM_MARK_MOST))
-        .max(low);
-    RamMarks { low, free }
-}
 
-/// Whether the host card's memory is the computer's own, logged once: its
-/// architecture's UMA, or its local and non-local segments offering one
-/// and the same budget (D3DMetal reports no UMA on Apple silicon, and both
-/// segments as the same 12713 MB on a 16 GB Mac), or with
-/// `HAYT_TEXTURE_TRIM=1` a budget above the computer's memory.
-#[cfg(windows)]
-fn unified() -> bool {
-    static UNIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(&unified) = UNIFIED.get() {
-        return unified;
-    }
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE,
-    };
-    // Not decided until the adapter answers.
-    let (Some(host), Some([(_, local), (_, other)])) =
-        (crate::host::host(), crate::host::video_memory())
-    else {
-        return false;
-    };
-    let mut a = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-    // SAFETY: the query writes its own structure of the given size.
-    let uma = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_ARCHITECTURE,
-            (&raw mut a).cast(),
-            size_of_val(&a) as u32,
-        )
-    }
-    .is_ok()
-        && a.UMA.as_bool();
-    // The computer's memory, for the rule that a card's budget larger than
-    // it is the computer's own ([`texture_trim`]): none without the switch.
-    let physical = if texture_trim() { physical_mb() } else { 0.0 };
-    let unified = *UNIFIED.get_or_init(|| one_memory(uma, local, other, physical));
-    tracing::info!(
-        unified,
-        uma,
-        local_mb = local,
-        non_local_mb = other,
-        physical_mb = physical,
-        "host card memory unified with the computer's: host textures also kept under its free memory"
-    );
-    unified
-}
 
-/// [`unified`]'s rule: the architecture says so, both segments' budgets
-/// (MB) are one, or the card's budget is more than the computer's whole
-/// memory (`physical` in MB, 0 to leave that rule out): a card of its own
-/// cannot offer more memory than the computer has.
-#[cfg(windows)]
-fn one_memory(uma: bool, local: f64, non_local: f64, physical: f64) -> bool {
-    uma || (local > 0.0 && local == non_local) || (physical > 0.0 && local > physical)
-}
 
-/// The card's budget in MB that [`evict_unused`] keeps host textures under:
-/// `HAYT_GPU_BUDGET_MB` when set, else the device's (`device`). Under
-/// D3DMetal the device's is about four fifths of the Mac's memory, which the
-/// title's own memory shares, and memory freed through D3DMetal stays with
-/// the process for its next resources: on a Mac with 8 GB, unused textures
-/// filled memory into swap long before the pass would start.
-#[cfg(windows)]
-fn budget_mb(device: f64) -> f64 {
-    static SET: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    let set = SET.get_or_init(|| {
-        let mb = budget_setting(std::env::var("HAYT_GPU_BUDGET_MB").ok().as_deref());
-        if let Some(mb) = mb {
-            tracing::info!(
-                mb,
-                "host textures kept under a card budget of HAYT_GPU_BUDGET_MB"
-            );
-        }
-        mb
-    });
-    set.unwrap_or(device)
-}
 
-/// A `HAYT_GPU_BUDGET_MB` value: a number of MB above zero, else none.
-#[cfg(windows)]
-fn budget_setting(value: Option<&str>) -> Option<f64> {
-    value?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|mb| mb.is_finite() && *mb > 0.0)
-}
 
-/// A host texture and the title textures (resource objects) holding it.
-#[cfg(windows)]
-pub(crate) type Owned = (std::sync::Arc<HostTexture>, Vec<usize>);
 
-/// Gives up the host textures fed from title memory that the title has
-/// not used for [`IDLE_MS`] and [`IDLE_FRAMES`] at (`frame`, `now` ms),
-/// then least recently used ones until `over` bytes are gone
-/// ([`give_up`]). Returns how many and their bytes.
-#[cfg(windows)]
-fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
-    // Read through the heap since the last pass: used (a slot's read mark is
-    // reported as new only once, so its first read alone stamped it; run
-    // evict1 gave up and made again hundreds of textures a frame).
-    // mac (`HAYT_NMT_TEX`'s line): its parts, by the clock.
-    use crate::nmt_tex::{C, clock, since};
-    let t = clock();
-    let slots = crate::shadow::reads_since();
-    // mac: the slots read, for `HAYT_PLACED_AT_ONCE=read`.
-    crate::placed_read::note_reads(&slots);
-    let read = crate::descriptor::read_textures(&slots);
-    let t = since(C::EvictReadsNs, t);
-    // mac (`HAYT_NMT_TEX=evict`): the use stamps' table made in the walk.
-    let candidates = if crate::nmt_tex::evict() { candidates_noting() } else { candidates() };
-    let t = since(C::EvictWalkNs, t);
-    let out = evict_among(&candidates, &read, frame, now, over);
-    since(C::EvictGiveNs, t);
-    out
-}
 
-/// [`evict`] among `candidates`, with `read` (raw pointers) the host
-/// textures shaders read through the heap since the last pass.
-#[cfg(windows)]
-pub(crate) fn evict_among(
-    candidates: &[Owned],
-    read: &std::collections::HashSet<usize>,
-    frame: u64,
-    now: u64,
-    over: u64,
-) -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    for (t, _) in candidates {
-        if read.contains(&(windows::core::Interface::as_raw(&t.texture) as usize)) {
-            t.stamp_at(frame, now);
-        }
-    }
-    let uses: Vec<(u64, u64, u64)> =
-        candidates.iter().map(|(t, _)| (t.last[0].load(Relaxed), t.last[1].load(Relaxed), t.bytes)).collect();
-    let chosen = choose(&uses, frame, now, over);
-    let gone: Vec<Owned> = chosen.into_iter().map(|i| candidates[i].clone()).collect();
-    give_up(&gone, frame)
-}
 
-/// The host textures that may be given up ([`evictable`]), each with the
-/// title textures holding it.
-#[cfg(windows)]
-fn candidates() -> Vec<Owned> {
-    let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-    let mut by: std::collections::HashMap<usize, Owned> = std::collections::HashMap::new();
-    for &r in at.values().flatten() {
-        if let Some(t) = made(resource(r as This)).filter(|t| evictable(t)) {
-            by.entry(std::sync::Arc::as_ptr(&t) as usize).or_insert_with(|| (t, Vec::new())).1.push(r);
-        }
-    }
-    by.into_values().collect()
-}
 
-/// Of textures last used at (frame, ms) taking (bytes) each, those to give
-/// up at (`frame`, `now`): every one idle for [`IDLE_FRAMES`] and
-/// [`IDLE_MS`], then the least recently used others until `over` bytes are
-/// gone (indices). Past the budget, none used within the last
-/// [`SOON_FRAMES`] frames goes: those are the frames' own textures, made
-/// again at once (on a 16 GB Mac with `HAYT_GPU_BUDGET_MB=4096`, 53 % of
-/// the textures given up were made again within [`SOON_FRAMES`], and the
-/// picture flickered), and the card's use stays where it was.
-#[cfg(windows)]
-fn choose(uses: &[(u64, u64, u64)], frame: u64, now: u64, over: u64) -> Vec<usize> {
-    let idle = |&(f, ms, _): &(u64, u64, u64)| frame.saturating_sub(f) >= IDLE_FRAMES && now.saturating_sub(ms) >= IDLE_MS;
-    let (mut gone, mut rest): (Vec<usize>, Vec<usize>) = (0..uses.len()).partition(|&i| idle(&uses[i]));
-    let mut over = over.saturating_sub(gone.iter().map(|&i| uses[i].2).sum());
-    rest.retain(|&i| frame.saturating_sub(uses[i].0) > SOON_FRAMES);
-    rest.sort_by_key(|&i| uses[i].1);
-    for i in rest {
-        if over == 0 {
-            break;
-        }
-        over = over.saturating_sub(uses[i].2);
-        gone.push(i);
-    }
-    gone
-}
 
-/// Gives up host textures `gone` at `frame`: first every heap slot viewing
-/// one gets a null view (made again when a draw or a shader reads it), then
-/// The title textures let go of it. Lists recorded before hold it until
-/// they are reset, so no GPU work reads it freed; the next use makes it
-/// again from title memory.
-/// shortcut: a use racing this (a title thread recording) may view the
-/// texture made again in a list that moved the one given up; the pass
-/// gives up only textures unused for a while, or the least recently used.
-#[cfg(windows)]
-fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if gone.is_empty() {
-        return (0, 0);
-    }
-    {
-        use windows::core::Interface;
-        let raws = gone.iter().map(|(t, _)| t.texture.as_raw() as usize).collect();
-        crate::descriptor::evict(&raws);
-    }
-    let at = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-    let live: std::collections::HashSet<usize> = at.values().flatten().copied().collect();
-    let mut given = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
-    let given = given.get_or_insert_with(Default::default);
-    given.retain(|_, &mut f| frame.saturating_sub(f) <= SOON_FRAMES);
-    let bytes = gone.iter().map(|(t, _)| t.bytes).sum();
-    for (t, owners) in gone {
-        for &r in owners.iter().filter(|r| live.contains(r)) {
-            let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
-                *h = None;
-                // mac (`HAYT_PREP_GATHER`, `crate::prep_cut`).
-                crate::prep_cut::textures_changed();
-            }
-        }
-        if let Some(k) = t.key {
-            given.insert(k, frame);
-        }
-    }
-    EVICTIONS[0].fetch_add(gone.len() as u64, Relaxed);
-    EVICTIONS[1].fetch_add(bytes, Relaxed);
-    (gone.len() as u64, bytes)
-}
 
 /// Gives up `this`'s host texture as [`evict`] would (tests); false if it
 /// has none or may not be given up.

@@ -464,35 +464,7 @@ pub(crate) fn left_out(kind: u8) {
     }
 }
 
-/// The line logged with the frame line, `left` dispatches left out over
-/// `frames` frames and `known` programs seen, by part.
-fn frame_line(left: [u64; 4], frames: f64, known: [u64; 4]) -> String {
-    let [resolve, activate, shadow, chain] = left.map(|n| n as f64 / frames.max(1.0));
-    let mut line = format!(
-        "ray passes left out while the BVH builder is held back (HAYT_RAY_SKIP): \
-         {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays and \
-         {shadow:.1} shadow-ray dispatches/frame; programs known {}, {} and {}",
-        known[0], known[1], known[2]
-    );
-    if left[3] > 0 || known[3] > 0 {
-        line.push_str(&format!(
-            "; ray-chain {chain:.1} dispatches/frame (known {})",
-            known[3]
-        ));
-    }
-    line
-}
 
-/// With the frame line, over `frames` frames: the dispatches left out.
-/// Nothing while the switch is off.
-pub(crate) fn log(frames: f64) {
-    if learnt() == 0 {
-        return;
-    }
-    let left = LEFT_OUT.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-    let known = KNOWN.each_ref().map(|n| n.load(Ordering::Relaxed));
-    tracing::info!("{}", frame_line(left, frames, known));
-}
 
 #[cfg(test)]
 mod tests {

@@ -297,18 +297,6 @@ pub(crate) fn note(slots: usize, wide: bool) {
     }
 }
 
-/// With the frame line (`frames` since the last one). Nothing without the
-/// switch.
-pub(crate) fn log(frames: f64) {
-    let Some(pool) = get() else { return };
-    let [passes, wide, alone] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
-    tracing::info!(
-        "heap sync threads (HAYT_HEAP_SYNC_THREADS={}): {wide:.0} changed slots/frame made on several threads in \
-         {passes:.1} passes/frame, {alone:.0} slots/frame in passes too small for it (under {WORTH} slots), made by \
-         the syncing thread alone",
-        pool.threads(),
-    );
-}
 
 #[cfg(test)]
 mod tests {

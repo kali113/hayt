@@ -29,13 +29,7 @@ thread_local! {
     static PUBLISHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-struct PublishingGuard(bool);
 
-impl Drop for PublishingGuard {
-    fn drop(&mut self) {
-        PUBLISHING.set(self.0);
-    }
-}
 
 /// Whether due texture slots in [`UploadQueue`] alternate retries and fresh
 /// slots 1:1 (`HAYT_FAIR_DUE=0` restores retries-first ordering).
@@ -239,9 +233,6 @@ impl UploadQueue {
         order
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
 }
 
 pub(crate) struct HostHeap {
@@ -769,14 +760,6 @@ impl HostHeap {
         self.dynamic(2)
     }
 
-    /// Gives back a pair [`HostHeap::pair`] returned.
-    pub(crate) fn free_pair(&self, index: u32) {
-        if index >= self.count + self.dynamic {
-            self.pairs.lock().unwrap_or_else(|e| e.into_inner()).1.push(index);
-        } else {
-            self.release(index, 2);
-        }
-    }
 
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.
@@ -1007,13 +990,6 @@ impl HostHeap {
         self.mirror.as_ref().map(|m| m.title_slot(at))
     }
 
-    /// The native view pair (raw SRV, raw UAV) of registry run
-    /// `[start, start + len)` at `gpu`, for the native title-memory page
-    /// table (`native_metal::mirror::Mirror::run_pair`): `None` without a
-    /// mirror, `Some(None)` when the native slots ran out.
-    pub(crate) fn native_run_pair(&self, start: usize, len: usize, gpu: u64) -> Option<Option<u32>> {
-        self.mirror.as_ref().map(|m| m.run_pair(start, len, gpu))
-    }
 
     /// The native page table's null pair; `None` without a mirror or slots.
     pub(crate) fn native_null_pair(&self) -> Option<u32> {
@@ -1729,21 +1705,6 @@ impl HostHeap {
         Some(view)
     }
 
-    /// Publishes host slot `index` from `handle` if the title slot still holds
-    /// record `key`. Called inside `Host::execute` once the texture's upload is
-    /// recorded in the submission's upload list (`crate::heap_worker`).
-    pub(crate) fn publish(&self, index: u32, handle: u64, key: u64) -> bool {
-        if handle == 0 || index >= self.count {
-            return false;
-        }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        if tag != VIEW_TAG || (u64::from(generation) << 32 | u64::from(i)) != key {
-            return false;
-        }
-        let _guard = PublishingGuard(PUBLISHING.replace(true));
-        self.mirror(index, handle, true).is_some()
-    }
 
     /// Whether slot `index` currently shows a non-null host view made from the
     /// exact record at `handle`.
@@ -1804,13 +1765,6 @@ impl HostHeap {
             .queued(indices)
     }
 
-    pub(crate) fn has_queued_textures(&self) -> bool {
-        !self
-            .uploads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    }
 
     /// The view host slot `index` was made from, in a few words, with the
     /// title and host addresses of a buffer view (diagnostics). "null" for
@@ -1833,83 +1787,8 @@ impl HostHeap {
         Some(text)
     }
 
-    /// Title slots viewing one of the host textures `textures` (raw pointers),
-    /// which are given up: each gets a null view of its kind and holds the
-    /// texture no more (retired until the running submission has run), its
-    /// record stays noted so heap syncs leave it, and the next draw reading
-    /// it through a table or shader reading it through the heap (its read
-    /// mark, cleared) makes it again. Slots past `count` stay made: recorded
-    /// lists and host copies already name them, and there is no title record
-    /// from which to make them again.
-    /// The slots are found by a walk of the heap, once per pass that gives
-    /// textures up: a map of each texture's slots, kept at every slot the
-    /// title rewrote, cost ~25 us a slot (a texture viewed in thousands of
-    /// slots had its list searched each time; 62,000 slots a frame, run
-    /// evict3).
-    pub(crate) fn evict(&self, textures: &std::collections::HashSet<usize>) {
-        // Keep a title slot from being rebound between testing its held texture
-        // and clearing the descriptor. Mirroring takes made before kept as well.
-        // mac: behind the one lock it is held throughout, as before. With
-        // locks of their own each slot found is tested again under its
-        // lock, which is then held while its descriptor is cleared.
-        let split = self.made.split();
-        let _all = (!split).then(|| self.made.lock(0));
-        let given_up = |k: &Held| k.1.is_none() && textures.contains(&(windows::core::Interface::as_raw(&k.0) as usize));
-        let mut slots: Vec<u32> = Vec::new();
-        self.kept.each(|i, k| {
-            if i < self.count as usize && given_up(k) {
-                slots.push(i as u32);
-            }
-        });
-        for index in slots {
-            let _one = split.then(|| self.made.lock(index));
-            if split && !self.kept.get(index as usize, |held| held.is_some_and(given_up)) {
-                continue;
-            }
-            if let Some(ready) = self.ready.get(index as usize) {
-                ready.store(0, Ordering::Relaxed);
-            }
-            let key = self.made.peek(index).unwrap_or(0);
-            let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
-            match &view {
-                Some(v) => null_for(v, self.cpu(index)),
-                None => null_view(self.cpu(index)),
-            }
-            self.keep(index, None);
-            if index < self.count {
-                self.viewed.set(index, view.as_deref(), false);
-                crate::shadow::forget_read(index);
-                crate::flicker::nulled(index, crate::flicker::Why::GivenUp);
-                if view.as_deref().is_some_and(is_unordered_texture) {
-                    self.nulled_unordered.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                }
-            }
-        }
-    }
 
-    /// Makes again the unordered texture views [`HostHeap::evict`] left
-    /// null, the title's heap starting at `start` with `step` bytes a slot:
-    /// shaders indexing the heap may write through them now.
-    pub(crate) fn remake_unordered(&self, start: u64, step: u64) -> usize {
-        let slots = std::mem::take(&mut *self.nulled_unordered.lock().unwrap_or_else(|e| e.into_inner()));
-        for &index in &slots {
-            self.made.lock(index).set(index, 0);
-            self.mirror(index, start + u64::from(index) * step, true);
-        }
-        slots.len()
-    }
 
-    /// The host textures (raw pointers) slots `slots` view.
-    pub(crate) fn textures_at(&self, slots: &[u32]) -> Vec<usize> {
-        slots
-            .iter()
-            .filter_map(|&i| {
-                self.kept.get(i as usize, |held| {
-                    held.filter(|k| k.1.is_none()).map(|k| windows::core::Interface::as_raw(&k.0) as usize)
-                })
-            })
-            .collect()
-    }
 
     /// The view of slot `index` if it is a placed texture's left without a
     /// host view (made when read).
@@ -1945,36 +1824,7 @@ impl HostHeap {
         }
     }
 
-    /// mac (prep115, `HAYT_READ_MARKS=host`): the title range (address,
-    /// bytes) of the buffer view title slot `index` holds by its record;
-    /// None for a slot past the title's or of anything else.
-    pub(crate) fn title_range(&self, index: u32) -> Option<(u64, u64)> {
-        if index >= self.count {
-            return None;
-        }
-        let key = self.made.peek(index)?;
-        let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten()?;
-        buffer_range(&view)
-    }
 
-    /// mac (prep115, `HAYT_READ_MARKS=host`): slot `index`'s view-stride
-    /// table dword as shaders will read it: for a title slot, of the view
-    /// its record names ([`HostHeap::set_stride`] enters it when the slot is
-    /// made, even left null); for a dynamic one, the table's.
-    pub(crate) fn stride_word(&self, index: u32) -> Option<u32> {
-        if index < self.count {
-            let key = self.made.peek(index)?;
-            let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
-            return Some(view.map_or(0, |v| view_stride(&v) | view_kind(&v)));
-        }
-        let (_, data) = self.strides.as_ref()?;
-        if index >= hayt_shader::emit::HEAP_VIEWS {
-            return None;
-        }
-        // SAFETY: a dword of the mapped table, which has one per slot below
-        // the larger of the title's count and `HEAP_VIEWS`.
-        Some(unsafe { (*data as *const u32).add(index as usize).read_volatile() })
-    }
 
     /// A shader read slot `index` through the heap: the texture it views
     /// was used now.

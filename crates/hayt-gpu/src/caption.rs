@@ -1,55 +1,7 @@
 //! The visible window caption: the window name followed by our statistics.
 
-const SEPARATOR: &str = " | Hayt ";
 
-/// Replaces the suffix left by an earlier presenter. A replacement swap
-/// chain reads the visible caption, which already contains that suffix.
-pub(crate) fn with_stats(caption: &[u16], stats: &str) -> Vec<u16> {
-    let title: Vec<_> = crate::window_title().encode_utf16().collect();
-    if let Some(rest) = caption.strip_prefix(title.as_slice()) {
-        let divider: Vec<_> = " | ".encode_utf16().collect();
-        if rest.is_empty()
-            || rest
-                .strip_prefix(divider.as_slice())
-                .is_some_and(looks_like_stats)
-        {
-            return format!("{} | {stats}", crate::window_title())
-                .encode_utf16()
-                .collect();
-        }
-    }
-    let separator: Vec<u16> = SEPARATOR.encode_utf16().collect();
-    let base_len = caption
-        .windows(separator.len())
-        .enumerate()
-        .rev()
-        .find(|(at, part)| {
-            **part == separator[..] && looks_like_stats(&caption[*at + separator.len()..])
-        })
-        .map_or(caption.len(), |(at, _)| at);
-    caption[..base_len]
-        .iter()
-        .copied()
-        .chain(separator)
-        .chain(stats.encode_utf16())
-        .collect()
-}
 
-/// Whether `text` has the exact shape Meter appends. The separator alone is
-/// not enough: a title's own caption may contain ` | Hayt `.
-fn looks_like_stats(text: &[u16]) -> bool {
-    let Ok(text) = String::from_utf16(text) else {
-        return false;
-    };
-    let mut words = text.split_whitespace();
-    words.next().is_some_and(|v| v.parse::<u64>().is_ok())
-        && words.next() == Some("fps")
-        && words.next().is_some_and(|v| v.parse::<f64>().is_ok())
-        && words.next() == Some("ms/frame")
-        && words.next().is_some_and(|v| v.parse::<u64>().is_ok())
-        && words.next() == Some("draws/frame")
-        && words.next().is_none()
-}
 
 #[cfg(test)]
 mod tests {

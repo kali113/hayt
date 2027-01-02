@@ -182,35 +182,8 @@ pub(crate) fn null_reads(n: usize) {
     }
 }
 
-/// The frame line's part, per frame over `frames` frames; none unless the
-/// history is kept. The counts are cleared.
-pub(crate) fn line(frames: f64) -> Option<String> {
-    if !wanted() {
-        return None;
-    }
-    let [made, skipped, hits, null] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    Some(text(frames, self::frames(), made, skipped, hits, null))
-}
 
-fn text(frames: f64, window: u32, made: u64, skipped: u64, hits: u64, null: u64) -> String {
-    let per = |n: u64| n as f64 / frames.max(1.0);
-    format!(
-        "placed views for read slots (HAYT_PLACED_AT_ONCE=read, window {window} frames): {:.1} slots/frame made at once \
-         (read in the window), {:.1} left as keep leaves them; {:.1}/frame reads of slots made at once; \
-         {:.1}/frame placed slots shaders read while null; totals {made} made, {skipped} left, {hits} read, {null} null",
-        per(made),
-        per(skipped),
-        per(hits),
-        per(null),
-    )
-}
 
-/// Logs the frame line's part ([`line`]).
-pub(crate) fn log(frames: f64) {
-    if let Some(line) = line(frames) {
-        tracing::info!("{line}");
-    }
-}
 
 #[cfg(test)]
 mod tests {

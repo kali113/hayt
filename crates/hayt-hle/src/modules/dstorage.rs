@@ -505,8 +505,6 @@ struct Wake {
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
-/// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
 /// Always-on DirectStorage staging buffer floor for this A/B branch (128 MiB, no switch).
 const STAGING_FLOOR: u64 = 128 << 20;
 /// Maximum same-class status batches that may finish ahead of an older waiting

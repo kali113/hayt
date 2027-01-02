@@ -939,43 +939,7 @@ pub(crate) fn count_past_record_reads(slots: &[u32]) {
     crate::prep_cut::add(crate::prep_cut::C::LeftRead, n);
 }
 
-/// mac (prep115, `HAYT_READ_MARKS=host`): the title range (address,
-/// bytes) of the buffer view slot `index` of the shader-visible view heap
-/// `heap` (its object, as draws bind it) holds; None for a heap no longer
-/// registered, a slot past its title slots or of anything else.
-#[cfg(windows)]
-pub(crate) fn title_buffer_range(heap: usize, index: u32) -> Option<(u64, u64)> {
-    let heaps = SHADER_HEAPS.read();
-    if !heaps.iter().any(|&(_, _, at)| at == heap) {
-        return None;
-    }
-    // SAFETY: registered heaps are live (removed when dropped), and stay so
-    // while the registry's lock is held.
-    let heap = unsafe { &*(heap as *const Heap) };
-    if heap.desc.kind != VIEWS_KIND {
-        return None;
-    }
-    heap.host.get()?.as_ref()?.title_range(index)
-}
 
-/// mac (prep115, `HAYT_READ_MARKS=host`): slot `index`'s view-stride
-/// table dword of the shader-visible view heap `heap` as shaders will read
-/// it ([`host::HostHeap::stride_word`]); None for a heap no longer
-/// registered.
-#[cfg(windows)]
-pub(crate) fn title_stride_word(heap: usize, index: u32) -> Option<u32> {
-    let heaps = SHADER_HEAPS.read();
-    if !heaps.iter().any(|&(_, _, at)| at == heap) {
-        return None;
-    }
-    // SAFETY: registered heaps are live (removed when dropped), and stay so
-    // while the registry's lock is held.
-    let heap = unsafe { &*(heap as *const Heap) };
-    if heap.desc.kind != VIEWS_KIND {
-        return None;
-    }
-    heap.host.get()?.as_ref()?.stride_word(index)
-}
 
 /// Makes the views of slots `slots` that were left null (textures the title
 /// placed itself, textures given up) in every shader-visible view heap, now
@@ -1106,77 +1070,9 @@ fn flicker_reads(slots: &[u32], placed: &[View], at: &[u32]) {
     crate::flicker::log_reads(crate::queue::presented(), slots.len(), &reads);
 }
 
-/// Wakes the background heap worker for any shader-visible view heap that has
-/// queued texture slots or tracked bindless textures.
-#[cfg(windows)]
-pub(crate) fn kick_worker_heaps() {
-    if !crate::heap_worker::on() {
-        return;
-    }
-    let heaps = SHADER_HEAPS.read();
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live under `SHADER_HEAPS`.
-        let heap = unsafe { &*(at as *const Heap) };
-        if heap.desc.kind != VIEWS_KIND {
-            continue;
-        }
-        let Some(host) = heap.made_host() else {
-            continue;
-        };
-        if host.has_queued_textures() || host.viewed.has_textures() {
-            crate::heap_worker::kick(heap);
-        }
-    }
-}
 
-/// Makes again, in every shader-visible view heap, the unordered texture
-/// views left null when their textures were given up
-/// (`HAYT_EVICT_HEAP_UAV`): from now on shaders write through heaps.
-#[cfg(windows)]
-pub(crate) fn remake_unordered() {
-    let heaps = SHADER_HEAPS.read();
-    let mut made = 0;
-    for &(start, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), Some(step), VIEWS_KIND) = (heap.host.get(), increment(heap.desc.kind), heap.desc.kind) {
-            made += host.remake_unordered(start, u64::from(step));
-        }
-    }
-    tracing::info!(made, "shaders write through heaps: unordered texture views made again");
-}
 
-/// The host textures (raw pointers) that slots `slots` of the
-/// shader-visible view heaps view.
-#[cfg(windows)]
-pub(crate) fn read_textures(slots: &[u32]) -> std::collections::HashSet<usize> {
-    let heaps = SHADER_HEAPS.read();
-    let mut textures = std::collections::HashSet::new();
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
-            textures.extend(host.textures_at(slots));
-        }
-    }
-    textures
-}
 
-/// Every shader-visible view heap's title slots viewing one of the host
-/// textures `textures` (raw pointers) are left null, made again when read
-/// (`crate::resource::evict` gives those textures up). Dynamic slots stay
-/// made for the lists that recorded them.
-#[cfg(windows)]
-pub(crate) fn evict(textures: &std::collections::HashSet<usize>) {
-    let heaps = SHADER_HEAPS.read();
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        if let (Some(Some(host)), VIEWS_KIND) = (heap.host.get(), heap.desc.kind) {
-            host.evict(textures);
-        }
-    }
-}
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.

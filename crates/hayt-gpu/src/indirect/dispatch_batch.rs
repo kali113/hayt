@@ -284,16 +284,3 @@ pub(crate) fn reset(list: &HostList) {
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static JOINED: AtomicU64 = AtomicU64::new(0);
 
-/// The line after the frame line, while the switch is on.
-pub(crate) fn log(frames: f64) {
-    let (opened, joined) = (OPENED.swap(0, Ordering::Relaxed), JOINED.swap(0, Ordering::Relaxed));
-    if opened == 0 {
-        return;
-    }
-    tracing::info!(
-        "dispatch clamps in batches (HAYT_DISPATCH_BATCH): {:.1} batches/frame for {:.1} indirect dispatches ({:.1} a batch)",
-        opened as f64 / frames,
-        (opened + joined) as f64 / frames,
-        (opened + joined) as f64 / opened as f64,
-    );
-}

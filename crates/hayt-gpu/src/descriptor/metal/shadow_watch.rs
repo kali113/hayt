@@ -145,19 +145,6 @@ pub(super) fn sort_out(items: &mut Vec<super::ShadowSource>, watched: &mut Vec<W
     WATCHED.store(watched.len(), Ordering::Relaxed);
 }
 
-/// The line with the frame summary.
-pub(super) fn log(frames: f64) {
-    if !on() {
-        return;
-    }
-    let [reads, bytes] = std::array::from_fn(|i| LEFT_OUT[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    tracing::info!(
-        "metal shadow watch: {} big shadows; a frame: {reads:.1} reads of {:.2} MiB left out as nothing wrote them; watches let go since the start {}",
-        WATCHED.load(Ordering::Relaxed),
-        bytes / 1048576.0,
-        LET_GO.load(Ordering::Relaxed),
-    );
-}
 
 #[cfg(test)]
 mod tests {

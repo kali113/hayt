@@ -127,11 +127,6 @@ pub(crate) fn note_spared(bytes: u64) {
     SPARED_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Null-page reads let pass, and bytes of views no longer kept for them,
-/// since the last call.
-pub(crate) fn take_null() -> (u64, u64) {
-    (NULL_READS.swap(0, Ordering::Relaxed), SPARED_BYTES.swap(0, Ordering::Relaxed))
-}
 
 /// `HAYT_POINTER_PAGES=3` (includes 2): also, a read of memory no one
 /// allocated (`MEM_FREE` in the host's memory map: a page, or a whole
@@ -222,10 +217,6 @@ fn free_span(at: u64, span: u64) -> bool {
     info.State == MEM_FREE && info.BaseAddress as u64 + info.RegionSize as u64 >= at + span
 }
 
-/// Misses let pass as never allocated since the last call.
-pub(crate) fn take_unallocated() -> u64 {
-    UNALLOCATED.swap(0, Ordering::Relaxed)
-}
 
 /// Whether page-table entry `entry` (of `blocks`, the level-1 index of each
 /// block) is the null page: region 0's first page.
@@ -475,18 +466,7 @@ fn first_allocated(start: u64, end: u64) -> Option<u64> {
     None
 }
 
-/// Copies asked for since the last call: (for pages, for regions, left
-/// missing).
-pub(crate) fn take() -> [u64; 3] {
-    MADE.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
-}
 
-/// Misses refused for the budget since the last call, and the MB the
-/// copies pointer misses made hold in all.
-pub(crate) fn take_over() -> (u64, u64) {
-    let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).1;
-    (OVER.swap(0, Ordering::Relaxed), held >> 20)
-}
 
 /// The first committed, readable address in `[start, end)`, by the
 /// host's memory map.

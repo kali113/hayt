@@ -14,10 +14,6 @@
 use super::*;
 use std::cell::RefCell;
 
-/// Always on in this A/B branch (no env switch).
-pub(super) fn on() -> bool {
-    true
-}
 
 #[cfg(test)]
 thread_local! {

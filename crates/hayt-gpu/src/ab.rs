@@ -352,27 +352,8 @@ pub(crate) fn value_at<T>(
     pick(at(name, b), a, opposite, rule)
 }
 
-/// The side the frame presented last ran on, for its lines; none without
-/// a toggle (or a refused one).
-pub(crate) fn label() -> Option<&'static str> {
-    if toggle().is_none() || REFUSED_NOW.load(Relaxed) {
-        return None;
-    }
-    Some(if SHOWN.load(Relaxed) { "B" } else { "A" })
-}
 
-/// Whether the side flipped at the last present, once (the frame line's
-/// window ends there).
-pub(crate) fn take_flip() -> bool {
-    FLIPPED.load(Relaxed) && FLIPPED.swap(false, Relaxed)
-}
 
-/// mac (`HAYT_LANDER=2`, the present sent ahead): whether `HAYT_AB`
-/// toggles (its clock is the frame's: the present settles for it).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn on() -> bool {
-    toggle().is_some()
-}
 
 /// At the present of `frame`, after what ran is finished: the frame's
 /// side is noted for its lines, and the side may flip for the frames

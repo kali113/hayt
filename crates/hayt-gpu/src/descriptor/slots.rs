@@ -271,18 +271,6 @@ impl<T> Pieces<T> {
         self.with(index, |piece, at| f(piece.get(at)))
     }
 
-    /// Runs `f` on every slot that holds something, with its index: piece
-    /// by piece, each locked while its slots are walked. In one piece the
-    /// slots come in order.
-    pub(crate) fn each(&self, mut f: impl FnMut(usize, &T)) {
-        let n = self.pieces.len();
-        for (p, piece) in self.pieces.iter().enumerate() {
-            let piece = locked(piece, KEPT);
-            for (at, held) in piece.iter() {
-                f((at / PAGE * n + p) * PAGE + at % PAGE, held);
-            }
-        }
-    }
 }
 
 /// The locks whose waits are counted: a heap's slot locks, its kept locks,
@@ -383,55 +371,7 @@ pub(crate) fn made() {
     }
 }
 
-/// The counts since the last call, each divided by `frames`: per lock kind
-/// (slot, kept, census, retired) and by whom (syncs, others) waits and
-/// their milliseconds, then the slots made by syncs and by others.
-fn take(frames: f64) -> ([[f64; 2]; KINDS * 2], [f64; 2]) {
-    let waits = std::array::from_fn(|i| {
-        [WAITS[i][0].swap(0, Relaxed) as f64 / frames, WAITS[i][1].swap(0, Relaxed) as f64 / 1e6 / frames]
-    });
-    (waits, std::array::from_fn(|i| SLOTS_MADE[i].swap(0, Relaxed) as f64 / frames))
-}
 
-/// With the frame line (`frames` since the last one): the heap locks'
-/// waits and the slots made. Nothing without the switch.
-pub(crate) fn log(frames: f64) {
-    let mode = mode();
-    if !mode.meter {
-        return;
-    }
-    let (w, made) = take(frames);
-    tracing::info!(
-        "heap locks ({}): {:.0} slots/frame made by heap syncs, {:.0} by other threads; waits for a lock that was \
-         not free, per frame, by heap syncs and by other threads: slot lock {:.0} ({:.2} ms) and {:.0} ({:.2} ms), \
-         kept lock {:.0} ({:.2} ms) and {:.0} ({:.2} ms), census lock {:.0} ({:.2} ms) and {:.0} ({:.2} ms), \
-         retired list {:.0} ({:.2} ms) and {:.0} ({:.2} ms)",
-        if mode.split {
-            "HAYT_HEAP_LOCKS=1: slots under locks of their own, what they hold in pieces; a wait is one that \
-             outlasted the tries"
-        } else {
-            "HAYT_HEAP_LOCKS=count: one lock of each kind, as before"
-        },
-        made[0],
-        made[1],
-        w[0][0],
-        w[0][1],
-        w[1][0],
-        w[1][1],
-        w[2][0],
-        w[2][1],
-        w[3][0],
-        w[3][1],
-        w[4][0],
-        w[4][1],
-        w[5][0],
-        w[5][1],
-        w[6][0],
-        w[6][1],
-        w[7][0],
-        w[7][1],
-    );
-}
 
 #[cfg(test)]
 mod tests {

@@ -187,11 +187,6 @@ const SAMPLERS_OURS: usize = usize::MAX;
 /// Dynamic slots taken at a time for root views.
 const ROOT_VIEW_RUN: u32 = 256;
 
-/// Dynamic slots taken for root views ([`State::root_view`]) since the last
-/// call.
-pub(crate) fn take_root_view_slots() -> u64 {
-    ROOT_VIEW_SLOTS.swap(0, Ordering::Relaxed)
-}
 static ROOT_VIEW_SLOTS: AtomicU64 = AtomicU64::new(0);
 
 /// Draws recorded on the host GPU since the last frame line.
@@ -213,11 +208,6 @@ pub(crate) fn take_frame() -> Vec<String> {
     std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
-pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
-}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// mac: why each of [`DROPPED`] was not run.
@@ -247,20 +237,6 @@ fn drop_for(cause: Cause) {
     DROPPED_BY[cause as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-/// mac: the frame line's split of the dropped draws and dispatches by why
-/// (`frames` since the last line), empty when none were.
-pub(crate) fn take_dropped_causes(frames: f64) -> String {
-    let n = DROPPED_BY.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    if n.iter().all(|&x| x == 0.0) {
-        return String::new();
-    }
-    let [skipped, held, form, none, bind, draws] = n;
-    format!(
-        "; dropped by why: {held:.0} BVH builder dispatches held back, {form:.0} builder dispatches without their form, \
-         {none:.0} dispatches without a host pipeline, {bind:.0} dispatch binds failed, {draws:.0} draws and mesh dispatches not run, \
-         {skipped:.0} of skipped pipelines"
-    )
-}
 
 /// Marks the last traced draw as not run on the host, counts it by why
 /// (the reason [`not_run`] gave, if its pipeline has a host one) and notes

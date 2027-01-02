@@ -118,28 +118,3 @@ impl Wait {
     }
 }
 
-/// Logs the counts since the last line, a frame's worth each; nothing
-/// without the switch.
-pub(crate) fn log(frames: f64) {
-    if !on() {
-        return;
-    }
-    let c = TALLY
-        .each_ref()
-        .map(|t| t.swap(0, Relaxed) as f64 / frames.max(1.0));
-    let per = |what: Count| c[what as usize];
-    tracing::info!(
-        "wait probe: {:.1} waits a frame ({:.1} over at once) of {:.1} ms; sleeps {:.1} ended by the event, {:.1} timed out, {:.1} ms slept; \
-         last sleep before the end {:.1} ms summed ({:.1} of the waits' last sleeps timed out), {:.1} waits ended on a heap-sync round of {:.1} ms summed",
-        per(Count::Waits),
-        per(Count::AtOnce),
-        per(Count::WaitUs) / 1e3,
-        per(Count::Signalled),
-        per(Count::TimedOut),
-        per(Count::SleptUs) / 1e3,
-        per(Count::LastSleepUs) / 1e3,
-        per(Count::LastSleepTimedOut),
-        per(Count::EndedOnRound),
-        per(Count::LastRoundUs) / 1e3,
-    );
-}

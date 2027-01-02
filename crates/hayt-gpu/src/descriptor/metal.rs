@@ -5554,10 +5554,6 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     Entry { view: stand, ..entry }
 }
 
-/// The default float stand-in texture buffer resource id (0 if unavailable).
-pub(crate) fn stand_in_default() -> u64 {
-    stand_in(0).unwrap_or(0)
-}
 
 /// A texture buffer typed accesses may go through where a view has none of
 /// its own, for DXGI format `dxgi`'s kind (float, unsigned or signed

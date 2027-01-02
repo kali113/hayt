@@ -1950,38 +1950,7 @@ fn census_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// Whether a submission's refresh of a buffer
-/// range none of whose pages the title wrote since the host copy took them
-/// is left out (`HAYT_SYNC_EPOCH=1`, `crate::shadow::Shadow::synced`):
-/// `Shadow::update` would copy nothing there, and asking costs the copy's
-/// locks and a place in the submission's batch. Off (unset, `0`, or
-/// anything else): every request is refreshed, as before. Nothing with
-/// `HAYT_FLIGHTS=1`, where refreshes are asked for while the submission
-/// before still runs and its copy-back can still change title memory.
-///
-/// mac: `HAYT_AB=HAYT_SYNC_EPOCH` (`crate::ab`) flips it per range
-/// asked; refused with `HAYT_FLIGHTS=1` ([`ab_blocked`]).
-pub(crate) fn sync_epoch(flights: impl FnOnce() -> bool) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let asked = epoch(std::env::var("HAYT_SYNC_EPOCH").ok().as_deref());
-        let on = asked && !flights();
-        if on {
-            tracing::info!(
-                "HAYT_SYNC_EPOCH=1: a refresh of a buffer range no page of changed since the copy took it is left out"
-            );
-        } else if asked {
-            tracing::warn!("HAYT_SYNC_EPOCH=1 does nothing with HAYT_FLIGHTS=1");
-        }
-        on
-    });
-    crate::ab::flag("HAYT_SYNC_EPOCH", a, |v| epoch(Some(v)))
-}
 
-/// [`sync_epoch`]'s rule: `1` turns it on; every other value leaves it off.
-fn epoch(value: Option<&str>) -> bool {
-    setting(value, false)
-}
 
 /// `HAYT_TEXTURE_WORKERS`'s rule
 /// (`crate::texture`'s worker threads): a count of 2 or more, at most the
@@ -2168,34 +2137,7 @@ fn copy_back_spans_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// Whether a title copy made while a
-/// submission is prepared (not into memory shown at two addresses) makes
-/// only the pending refreshes whose queued ranges reach its window, leaving
-/// the others queued until the submission's flush (`crate::host`,
-/// `Batch::title_copied`). Off: every title copy makes all pending
-/// refreshes first, as before. Only with `HAYT_FLUSH_OVERLAPPING=1`, read
-/// once.
-///
-/// mac: `HAYT_AB=HAYT_FLUSH_OVERLAPPING` (`crate::ab`): a submission's
-/// batch takes the side once, when it is made.
-pub(crate) fn flush_overlapping() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let on = overlapping_rule(std::env::var("HAYT_FLUSH_OVERLAPPING").ok().as_deref());
-        if on {
-            tracing::info!(
-                "HAYT_FLUSH_OVERLAPPING=1: a title copy makes only the pending refreshes it can change"
-            );
-        }
-        on
-    });
-    crate::ab::flag("HAYT_FLUSH_OVERLAPPING", a, |v| overlapping_rule(Some(v)))
-}
 
-/// `HAYT_FLUSH_OVERLAPPING`'s rule: on only for `1`.
-fn overlapping_rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
 
 /// `HAYT_METAL_BC_CASTS`'s rule: on only for `1`.
 fn bc_casts_rule(value: Option<&str>) -> bool {

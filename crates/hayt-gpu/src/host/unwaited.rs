@@ -80,22 +80,6 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Whether every Signal and every wait that does not hold finishes the
-/// submission left, whatever queue it is of and whatever it owes
-/// (`HAYT_ASYNC_SETTLE_ALL=1`): the simple rule, to compare with.
-fn all() -> bool {
-    static ALL: OnceLock<bool> = OnceLock::new();
-    *ALL.get_or_init(|| {
-        let all = crate::switch::on("HAYT_ASYNC_SETTLE_ALL");
-        if all {
-            tracing::info!(
-                "HAYT_ASYNC_SETTLE_ALL: every queue Signal and every wait that does not hold \
-                 finishes the submission left to the host GPU"
-            );
-        }
-        all
-    })
-}
 
 /// Whether, while a submission left to the host GPU still runs and the
 /// lists that run next are known, their buffer copies are brought up to
@@ -115,49 +99,7 @@ pub(crate) fn prewarms() -> bool {
     })
 }
 
-/// Whether a queue's Signal behind a submission left to the host GPU
-/// returns at once, the title's fence moving when that submission is
-/// finished ([`signal_behind`]; `HAYT_ASYNC_SIGNALS=1`, off by default,
-/// and nothing without `HAYT_ASYNC_SUBMIT=1`, nor with
-/// `HAYT_ASYNC_SETTLE_ALL=1`, which asks for every Signal to wait).
-/// Needs our thread: with nothing else waiting, it is what finishes the
-/// submission.
-fn signals() -> bool {
-    #[cfg(test)]
-    if flights::FORCED.load(Relaxed) && tests::ours() {
-        return on() && idler().is_some();
-    }
-    // mac: with the lander a Signal goes behind the submission and its
-    // landing, which tells it (`super::lander::tell`), whatever else is set.
-    if super::lander::on() {
-        return on() && idler().is_some();
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    on() && *ON.get_or_init(|| {
-        // mac: with flights, also with `HAYT_ASYNC_SETTLE_ALL=1`.
-        let asked = (crate::switch::on("HAYT_ASYNC_SIGNALS") && !all()) || flights::on();
-        let on = asked && idler().is_some();
-        if on {
-            tracing::info!(
-                "HAYT_ASYNC_SIGNALS: a queue's Signal does not wait for the submission left to the host GPU; \
-                 its fence moves when that submission is finished"
-            );
-        }
-        on
-    })
-}
 
-/// Whether a prepared submission of the title's may be left: not one whose
-/// lists run one by one (`HAYT_GPU_TIMING`), nor in a listed frame, nor
-/// while frames are captured (diagnostics builds; the dumps submit lists of
-/// their own under their own locks).
-pub(super) fn may(groups: usize, traced: bool) -> bool {
-    #[cfg(feature = "diagnostics")]
-    if crate::capture::folder().is_some() {
-        return false;
-    }
-    on() && groups == 1 && !traced
-}
 
 /// What finished a submission left to the host GPU.
 #[derive(Clone, Copy, Debug)]
@@ -225,23 +167,9 @@ static RELAY_LEFT: Mutex<std::collections::VecDeque<(u64, Left)>> = Mutex::new(s
 /// Its fence value while it is not finished, else 0: read without a lock.
 static VALUE: AtomicU64 = AtomicU64::new(0);
 
-/// The title queue it is of (meaningful while [`VALUE`] is not 0), or
-/// [`MIXED`].
-static QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// mac: the queue of a piece joined across several queues
-/// (`HAYT_COALESCE_PIECES`): it is every queue's.
-pub(crate) const MIXED: usize = usize::MAX;
 
-/// Whether the submission left is `queue`'s (or several queues').
-fn of_queue(queue: usize) -> bool {
-    let left = QUEUE.load(Acquire);
-    left == queue || left == MIXED
-}
 
-/// Since the last frame line: Signals of other queues, and waits it owed
-/// no write to, that went on without finishing it.
-static SPARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Lists of finished submissions, to give back (`crate::list::recycle`) by
 /// a thread that does not hold the submission lock, as before.
@@ -250,12 +178,6 @@ static DONE: Mutex<Vec<std::sync::Arc<HostList>>> = Mutex::new(Vec::new());
 /// Submissions left and finished so far.
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// Since the last frame line: submissions left; then, by what finished
-/// them ([`By`]), how many and the microseconds it waited for the host GPU.
-static LEAVES: AtomicU64 = AtomicU64::new(0);
-/// And the microseconds it took to give them to the host GPU (the calls
-/// that submit, which a runtime may do much of its own work in).
-static GIVING_US: AtomicU64 = AtomicU64::new(0);
 static FINISHES: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
 static WAITED_US: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
 
@@ -263,10 +185,6 @@ fn take_done() -> Vec<std::sync::Arc<HostList>> {
     std::mem::take(&mut *DONE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Submissions left and finished so far ([`settle_waits`]).
-pub(crate) fn finished() -> u64 {
-    FINISHED.load(Acquire)
-}
 
 /// Finishes the submission left to the host GPU, if there is one: waits
 /// for it and does what it owes. Whether there was one. Nothing on a thread
@@ -296,252 +214,17 @@ fn settle_before(by: By, next: &[&HostList]) -> bool {
     true
 }
 
-/// Before `queue`'s Signal moves the title's fence: [`settle`], if the
-/// submission left is that queue's. A fence says the queue's own work
-/// before the Signal has run, and all of it but the submission left has
-/// been finished; another queue's is not what the fence is about.
-pub(crate) fn settle_signal(queue: usize) -> bool {
-    // mac (`super::relay`): a Signal goes behind the flights.
-    if super::relay::on() {
-        return false;
-    }
-    if VALUE.load(Acquire) == 0 && !super::lander::landing() {
-        return false;
-    }
-    // Read after the value: a submission of `queue` cannot be left
-    // meanwhile, as its Signal and its submissions come one at a time.
-    // mac: with flights, every queue's Signal goes behind it (`signal_after`).
-    if !of_queue(queue) && !(all() && !flights::on()) {
-        SPARED[0].fetch_add(1, Relaxed);
-        return false;
-    }
-    settle(By::Signal)
-}
 
-/// `queue`'s Signal of `fence` to `value`, when the queue holds nothing:
-/// if the submission left to the host GPU is that queue's, the Signal is
-/// put behind it and the call returns (true): the fence, held meanwhile,
-/// moves when the submission is finished ([`Host::finish_left`]), by the
-/// next thing that waits for it or, with nothing waiting, by our thread
-/// once the GPU has run it. As on the console, where a Signal does not
-/// wait for the queue's work either. False (nothing done) with the switch
-/// off, with nothing of the queue's left, or while it is being finished.
-pub(crate) fn signal_behind(queue: usize, fence: usize, value: u64) -> bool {
-    // mac: with flights, any queue's (a fence signalled
-    // while flights are in the air is set behind them).
-    // mac: with the lander also while one lands, and any queue's.
-    let lander = super::lander::on();
-    if !signals()
-        || (VALUE.load(Acquire) == 0 && !(lander && super::lander::landing()))
-        || (!of_queue(queue) && !flights::on() && !lander)
-    {
-        return false;
-    }
-    crate::fence::keep(fence as crate::object::This);
-    if signal_after(fence, value) {
-        return true;
-    }
-    crate::fence::let_go(fence as crate::object::This);
-    false
-}
 
-/// A Signal the queues deliver (it stood behind held work, which has been
-/// given to the host GPU by now), its fence held already: put behind the
-/// submission left, whichever queue's, as [`signal_behind`] puts one.
-pub(crate) fn signal_after(fence: usize, value: u64) -> bool {
-    if !signals() {
-        return false;
-    }
-    // mac: with the lander, behind the landing if one is under way (its
-    // Signals not told yet), else set at once.
-    if VALUE.load(Acquire) == 0 {
-        return super::lander::on() && super::lander::signal_behind(fence, value);
-    }
-    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(left) = left.as_mut() else {
-        // Being finished right now (with the lander: its look; its caller
-        // then settles, which waits for the landing).
-        return false;
-    };
-    left.signals.push((fence, value, Instant::now()));
-    // A list's wait may read the fence's value in memory.
-    left.writes
-        .push((crate::fence::address(fence as crate::object::This), 8));
-    SIGNALS[0].fetch_add(1, Relaxed);
-    true
-}
 
 /// Since the last frame line: Signals put behind a submission left, and
 /// the microseconds until their fences moved, summed.
 static SIGNALS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// For a queue's head whose `waits` do not all hold: [`settle`], if the
-/// submission left owes a bottom-of-pipe write where one of them reads
-/// (`next`: the lists that run once the waits hold, if asked for).
-/// Whether any submission left was finished since `seen` ([`finished`],
-/// brought up to date), by this call or by another thread: the waits are
-/// then to be looked at again.
-///
-/// A wait for memory the submission changes some other way (what its
-/// shaders write, a read-back) is not seen here: its head is held until
-/// the submission is finished by something else ([`idle`] at the latest),
-/// and runs at the queues' next look (their timer's, within 2 ms).
-pub(crate) fn settle_waits(
-    waits: &[crate::hold::ValueWait],
-    next: &[&std::sync::Arc<HostList>],
-    seen: &mut u64,
-) -> bool {
-    // mac (`super::relay`): a wait a flight's bottom-of-pipe write meets is
-    // held until that flight lands (the queues look again then); one a
-    // flight may write otherwise settles; one nothing in the air writes is
-    // held as without flights (`relay::value_waits`).
-    if super::relay::on() && super::relay::in_air() && super::relay::value_waits(waits) {
-        relay_settle(super::lander::Why::Value);
-    }
-    if VALUE.load(Acquire) != 0 {
-        let flights = flights::on();
-        // mac (`verify2`): the waits the relay would meet ahead, read back
-        // after the finish (`relay::verify_ahead`).
-        let mut ahead = Vec::new();
-        let owed = match LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            // mac: with flights, not for a value its writes are known to
-            // leave there: the pump read that already ([`pending_value`]),
-            // and finishing it first would not change what the wait sees.
-            Some(left) => {
-                if super::relay::verifying() {
-                    ahead = super::relay::verify_ahead(waits, &left.values);
-                }
-                left.writes.iter().any(|&(at, n)| {
-                    waits.iter().any(|w| {
-                        w.reads(at, n)
-                            && !(flights
-                                && matches!(
-                                    crate::flights::after_writes(&left.values, w.address as usize, usize::from(w.bytes)),
-                                    Some(Some(_))
-                                ))
-                    })
-                })
-            }
-            // Being finished right now: `settle` waits for that.
-            None => true,
-        };
-        if owed || (all() && !flights) {
-            let next: Vec<&HostList> = next.iter().map(|l| &***l).collect();
-            settle_before(By::Wait, &next);
-            super::relay::verify_ahead_found(&ahead);
-        } else {
-            SPARED[1].fetch_add(1, Relaxed);
-        }
-    }
-    let now = finished();
-    std::mem::replace(seen, now) != now
-}
 
-/// mac: with [`flights`], what the `bytes` at `address` (a held wait's
-/// value) will hold once the submission left is finished, if one of its
-/// bottom-of-pipe writes stores all of them and its value is known (else
-/// `None`: memory says). The wait's work is then prepared beside it, and
-/// goes to the GPU behind it, which is the order the wait asks for
-/// (`late_met`).
-pub(crate) fn pending_value(address: u64, bytes: u8) -> Option<u64> {
-    if VALUE.load(Acquire) == 0 || !flights::on() {
-        return None;
-    }
-    let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    let value = crate::flights::after_writes(&left.as_ref()?.values, address as usize, usize::from(bytes))??;
-    flights::MET.fetch_add(1, Relaxed);
-    Some(value)
-}
 
-/// The thread that finishes a submission left to the host GPU when nothing
-/// else has by the time the GPU has run it; `None` if it could not be made
-/// (then only the callers of [`settle`] and the submission lock finish it).
-fn idler() -> Option<&'static std::thread::Thread> {
-    static IDLER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    IDLER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("hayt unwaited".into())
-                .spawn(idle)
-                .map(|made| made.thread().clone())
-                .inspect_err(|e| tracing::warn!(error = %e, "no thread to finish host submissions nothing waits for"))
-                .ok()
-        })
-        .as_ref()
-}
 
-/// An event of our thread's own on the host fence, asked for each
-/// submission left while Signals stand behind them (`signals`): the thread
-/// is then what moves the title's fences, and a millisecond's sleep would
-/// be added to each. None if it could not be made (the thread sleeps).
-fn idle_event() -> Option<HANDLE> {
-    static EVENT: OnceLock<usize> = OnceLock::new();
-    let event = *EVENT.get_or_init(|| {
-        // SAFETY: a plain auto-reset event, kept for the run.
-        let made = unsafe { CreateEventW(None, false, false, None) };
-        made.map_or(0, |e| e.0 as usize)
-    });
-    (event != 0).then_some(HANDLE(event as *mut core::ffi::c_void))
-}
 
-/// [`idler`]'s work: sleeps while no submission is left; while one is,
-/// looks at the host fence every millisecond (or when its event wakes it)
-/// and finishes the submission once the GPU has run it.
-///
-/// With the heap sync ahead on (`crate::descriptor::ahead`), it also does
-/// rounds of that sync while the GPU runs the submission and nothing else
-/// holds the submission lock ([`Host::round_if_free`]): a title thread that
-/// went on after its submission or its Signal does none, as it does not
-/// wait here. The first a millisecond after the submission was left (the
-/// title's next submission, which knows what runs next, comes first if it
-/// comes at once), the next a pause after the last ended.
-fn idle() {
-    #[cfg(test)]
-    tests::IS_IDLER.with(|f| f.set(true));
-    // The submission rounds are paced for, and when the next one is due.
-    let mut round = (0, Instant::now());
-    loop {
-        let value = VALUE.load(Acquire);
-        if value == 0 {
-            // Woken by `Host::leave`, after it set the value.
-            std::thread::park();
-            continue;
-        }
-        let Some(host) = host() else { return };
-        // A test that needs the submission left to stay left.
-        #[cfg(test)]
-        if tests::IDLE_HELD.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-        // SAFETY: a plain query of our fence.
-        if unsafe { host.fence.GetCompletedValue() } >= value {
-            // mac: with flights the lock may be held by the next
-            // submission's preparation, which finishes it itself.
-            if !flights::on() {
-                settle(By::Idle);
-            } else if !host.settle_if_free(value) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            continue;
-        }
-        if let Some(pause) = crate::descriptor::ahead::pause() {
-            if round.0 != value {
-                round = (value, Instant::now() + Duration::from_millis(1));
-            } else if Instant::now() >= round.1 {
-                host.round_if_free(value);
-                round.1 = Instant::now() + pause;
-                continue;
-            }
-        }
-        if let Some(event) = idle_event().filter(|_| signals()) {
-            // SAFETY: our event; the fence decides, above.
-            unsafe { WaitForSingleObject(event, 1) };
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
 
 /// Since the last frame line, of [`Host::prewarm`]: times it had a
 /// running submission and lists to look at; of those, times it did nothing
@@ -616,60 +299,6 @@ impl Early {
     }
 }
 
-/// The frame line of submissions left to the host GPU (`frames` since the
-/// last one).
-pub(super) fn log(frames: f64) {
-    if !on() {
-        return;
-    }
-    let left = LEAVES.swap(0, Relaxed) as f64 / frames;
-    let giving = GIVING_US.swap(0, Relaxed) as f64 / 1000.0 / frames;
-    let by: [f64; WAYS] = std::array::from_fn(|i| FINISHES[i].swap(0, Relaxed) as f64 / frames);
-    let ms: [f64; WAYS] =
-        std::array::from_fn(|i| WAITED_US[i].swap(0, Relaxed) as f64 / 1000.0 / frames);
-    let spared: [f64; 2] = std::array::from_fn(|i| SPARED[i].swap(0, Relaxed) as f64 / frames);
-    tracing::info!(
-        "unwaited submissions: {left:.1}/frame left to the host GPU, which took {giving:.1} ms/frame to give them \
-         to it; finished by (the title's next submission, \
-         one of ours, a queue's signal, a held queue's wait, the present, a page mapping, a view heap being made, \
-         nothing but our thread once it had run): \
-         {by:.1?} per frame, after waiting {ms:.1?} ms/frame for the host GPU (the frame line's GPU time is these, \
-         the giving, and our own submissions' waits); {spared:.1?} per frame went on without finishing it \
-         (Signals of other queues, waits it owed no write to)"
-    );
-    if signals() {
-        let [n, us] = [0, 1].map(|i| SIGNALS[i].swap(0, Relaxed) as f64);
-        tracing::info!(
-            "signals: {:.1}/frame returned without waiting for the submission left to the host GPU; their fences \
-             moved {:.1} ms later on average, when it was finished",
-            n / frames,
-            if n > 0.0 { us / n / 1000.0 } else { 0.0 },
-        );
-    }
-    crate::descriptor::ahead::log(frames);
-    flights::log(frames);
-    lines::log(frames);
-    if !prewarms() {
-        return;
-    }
-    let early: [f64; 8] = std::array::from_fn(|i| EARLY[i].swap(0, Relaxed) as f64 / frames);
-    let marked = crate::shadow::EARLY_MARKED.swap(0, Relaxed) as f64 / frames;
-    tracing::info!(
-        "prewarm: {:.1} ms/frame of the next lists' preparation done while the host GPU ran, in {:.1} goes/frame \
-         ({:.1} of them did nothing: a running list uses title memory; {:.1} stopped as the GPU finished first): \
-         {:.0} buffer copies/frame brought up to date early ({:.2} MB/frame), {:.0} left alone as the running \
-         submission may write them and {:.0} as their memory is not tracked; {marked:.1} pages/frame taken early \
-         were marked as written by the running shaders all the same (the title's bytes kept; 0 if the rule holds)",
-        early[7] / 1000.0,
-        early[0],
-        early[1],
-        early[2],
-        early[3],
-        early[4] / 1e6,
-        early[5],
-        early[6],
-    );
-}
 
 /// Tests: taken by what waits for the submission lock ([`Host::run`],
 /// [`settle`], [`Host::quiet`]), so that it stays out while a test here has
@@ -708,203 +337,9 @@ impl Host {
         }
     }
 
-    /// mac: our thread's finish with [`flights`]: only if nothing holds the
-    /// submission lock and the submission left is still the one with fence
-    /// value `value` (which the GPU has run). Whether the lock was had.
-    fn settle_if_free(&self, value: u64) -> bool {
-        let mut submitted = match self.submitted.try_lock() {
-            Ok(submitted) => submitted,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
-        if VALUE.load(Acquire) == value {
-            self.finish_left(&mut submitted, By::Idle);
-        }
-        drop(submitted);
-        take_done().into_iter().for_each(crate::list::recycle);
-        true
-    }
 
-    /// Runs the title's own lists (a queue's piece, `crate::queue`), and
-    /// returns the lists that have run, to give back: these when they were
-    /// waited for, else those of submissions finished since.
-    pub(crate) fn execute_title(
-        &self,
-        queue: usize,
-        lists: Vec<std::sync::Arc<HostList>>,
-    ) -> Vec<std::sync::Arc<HostList>> {
-        self.execute_title_with(queue, lists, &[])
-    }
 
-    /// [`Host::execute_title`], mac: with a UAV barrier before each list
-    /// `barriers` names (a piece joined across queues, `crate::hold::joined`;
-    /// `queue` is [`MIXED`] for several).
-    pub(crate) fn execute_title_with(
-        &self,
-        queue: usize,
-        lists: Vec<std::sync::Arc<HostList>>,
-        barriers: &[bool],
-    ) -> Vec<std::sync::Arc<HostList>> {
-        let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-        if !on() {
-            self.run(&runs, None, barriers);
-            drop(runs);
-            return lists;
-        }
-        let left = self.run(&runs, Some((queue, &lists)), barriers);
-        drop(runs);
-        let mut done = take_done();
-        if !left {
-            done.extend(lists);
-        }
-        done
-    }
 
-    /// Gives a prepared submission (`lists`, then the mark) to the host
-    /// GPU and leaves it there. Under the submission lock, with none left.
-    pub(super) fn leave(
-        &self,
-        submitted: &mut u64,
-        lists: &[Option<ID3D12CommandList>],
-        mark: Option<&Mark>,
-        (title_queue, title): (usize, &[std::sync::Arc<HostList>]),
-        ran: Ran,
-        uploads: bool,
-        relay: Option<super::relay::Plan>,
-    ) {
-        // mac (`super::relay`): the mark only with nothing else in the air
-        // (it is one word, which the next would overwrite).
-        let mark = mark.filter(|_| relay.is_none() || !super::relay::in_air());
-        *submitted += 1;
-        let started = Instant::now();
-        #[cfg(feature = "diagnostics")]
-        crate::resource::life::note(0, crate::resource::life::SUBMITTED, *submitted, 0);
-        // Last, the list that shows the submission ran.
-        let mut group = lists.to_vec();
-        // mac (`HAYT_RELAY_MARKS`, `super::relay::marks`): with a marks
-        // slot, the slot's tail (and the mark) in a call of their own after
-        // the lists: the bitmaps are in the common state there, and every
-        // mark the lists set is in them.
-        let mut tail: Vec<Option<ID3D12CommandList>> = relay
-            .as_ref()
-            .and_then(|p| p.marks_slot)
-            .and_then(super::relay::marks::tail)
-            .map(Some)
-            .into_iter()
-            .collect();
-        if let Some(mark) = mark {
-            mark.arm(*submitted);
-            (if tail.is_empty() { &mut group } else { &mut tail }).push(mark.list());
-        }
-        let queue = self.queue();
-        // mac: stage 2's tile changes (`HAYT_ALIAS_PHYSICAL=gpu`), on the
-        // queue before the lists; the submission before has been finished.
-        crate::alias_physical::flush(&queue);
-        // SAFETY: closed lists; the fence is ours.
-        let signalled = unsafe {
-            queue.ExecuteCommandLists(&group);
-            if !tail.is_empty() {
-                queue.ExecuteCommandLists(&tail);
-            }
-            queue.Signal(&self.fence, *submitted)
-        };
-        match &signalled {
-            // The event is asked for now, as for a waited submission, and
-            // only wakes the wait: the fence's value decides
-            // ([`Host::wait_left`]).
-            Ok(()) => {
-                // SAFETY: the fence and event are ours.
-                let asked = unsafe { self.fence.SetEventOnCompletion(*submitted, self.event) };
-                if let Err(e) = asked {
-                    tracing::warn!(error = %e, "no event for a host submission: its fence is polled");
-                }
-                // Our thread's wake-up too, if Signals may stand behind it.
-                if signals()
-                    && let Some(event) = idle_event()
-                {
-                    // SAFETY: the fence and event are ours.
-                    let _ = unsafe { self.fence.SetEventOnCompletion(*submitted, event) };
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
-        }
-        // Time on the host GPU's side, as when the submission is waited
-        // for: the frame line's GPU time.
-        let giving = started.elapsed().as_micros() as u64;
-        GIVING_US.fetch_add(giving, Relaxed);
-        SUBMISSION_US[1].fetch_add(giving, Relaxed);
-        LEAVES.fetch_add(1, Relaxed);
-        let writes = title
-            .iter()
-            .flat_map(|l| {
-                let writes = &l.deferred().writes;
-                writes
-                    .iter()
-                    .map(|&(at, _, bytes)| (at as u64, bytes as u64))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let memory = (prewarms() || flights::on())
-            && title.iter().any(|l| {
-                l.deferred()
-                    .copies
-                    .iter()
-                    .any(|s| matches!(s, Step::Memory(_)))
-            });
-        // mac: what flights need to know of it (`flights::Footprint`).
-        let (mut declared, mut values) = (Vec::new(), Vec::new());
-        // mac (`verify2`): the bottom-of-pipe values too, for the waits the
-        // relay would meet ahead (`relay::verify_ahead`).
-        let verifying = super::relay::verifying();
-        if flights::on() || verifying {
-            for l in title {
-                let deferred = l.deferred();
-                if flights::on() {
-                    for step in &deferred.copies {
-                        if let &Step::GpuWrite(_, at, n, _, _) = step {
-                            declared.push((at, at + n));
-                        }
-                    }
-                    declared.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
-                    declared.extend(deferred.texture_backs.iter().map(|b| b.lands()));
-                }
-                values.extend(deferred.writes.iter().map(|&(at, what, n)| {
-                    let value = match what {
-                        crate::queue::Written::Value(v) => Some(v),
-                        _ => None,
-                    };
-                    (at, value, n)
-                }));
-            }
-        }
-        let left = Left {
-            value: *submitted,
-            signalled: signalled.is_ok(),
-            stood: false,
-            lists: title.to_vec(),
-            writes,
-            signals: Vec::new(),
-            memory,
-            declared,
-            values,
-            uploads,
-            ran,
-            marked: mark.is_some(),
-        };
-        // mac (`super::relay`): it joins the line of flights.
-        if let Some(plan) = relay {
-            let mut waiting = RELAY_LEFT.lock().unwrap_or_else(|e| e.into_inner());
-            let seq = super::relay::fly(*submitted, plan);
-            waiting.push_back((seq, left));
-            return;
-        }
-        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(left);
-        QUEUE.store(title_queue, Release);
-        VALUE.store(*submitted, Release);
-        if let Some(idler) = idler() {
-            idler.unpark();
-        }
-    }
 
     /// Waits until the host fence reaches `value`: how long. As
     /// [`Host::wait_for`], the fence decides and the event only wakes; the
@@ -962,34 +397,6 @@ impl Host {
         took
     }
 
-    /// A round of the heap sync ahead by our thread, if nothing holds the
-    /// submission lock and the submission left is still the one with fence
-    /// value `value`: for 4 ms at most, so that a title thread that comes
-    /// to wait for the submission (and then does the rounds itself) is not
-    /// kept long.
-    fn round_if_free(&self, value: u64) {
-        let _submitted = match self.submitted.try_lock() {
-            Ok(submitted) => submitted,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
-        // Finished, or another one left, meanwhile (both under the lock).
-        if VALUE.load(Acquire) != value {
-            return;
-        }
-        let _holding = Holding::enter();
-        let started = Instant::now();
-        let ran = || {
-            // SAFETY: a plain query of our fence.
-            let completed = unsafe { self.fence.GetCompletedValue() };
-            // mac: a round's tail from the GPU's finish (`crate::serial_clocks`).
-            if completed >= value {
-                crate::serial_clocks::gpu_ran();
-            }
-            completed >= value || started.elapsed() >= Duration::from_millis(4)
-        };
-        crate::descriptor::sync_heaps_ahead(&ran);
-    }
 
     /// [`Host::quiet`]'s part: the host GPU has run the submission left to
     /// it, which stays to be finished. Under the submission lock.
@@ -1318,201 +725,6 @@ fn relay_settle(why: super::lander::Why) -> bool {
 }
 
 impl Host {
-    /// mac (`super::relay`): what is known of a submission about to be
-    /// given (`runs`, its title lists `title`; `uploads`: it runs an upload
-    /// list of ours; `reads`: what its shaders read through copies).
-    pub(super) fn relay_plan(
-        title: &[std::sync::Arc<HostList>],
-        uploads: bool,
-        reads: Vec<(usize, usize)>,
-    ) -> super::relay::Plan {
-        let mut plan = super::relay::Plan {
-            lists: title.iter().map(|l| std::sync::Arc::as_ptr(l) as usize).collect(),
-            host_lists: title.len(),
-            uploads,
-            reads,
-            ..Default::default()
-        };
-        let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
-        // mac (`super::relay::heaps`, 30 November): of them, those a
-        // pipeline may write through.
-        let mut writers: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
-        let mut marked_reach: super::relay::ByCopy = Vec::new();
-        // mac (the boat's pages outside the plan, 30 November): the table
-        // slots the lists' draws read, by heap, and what they declared.
-        let mut slots: Vec<(std::sync::Arc<crate::bindless::Viewed>, Vec<u32>)> = Vec::new();
-        let mut declared: Vec<(usize, usize)> = Vec::new();
-        // A write shaders may make: `[at, at + n)` of `copy`, marked or not.
-        let mut write = |plan: &mut super::relay::Plan, copy: &std::sync::Arc<crate::shadow::Shadow>, at: usize, n: usize, marked: bool| {
-            plan.marks |= marked;
-            // mac (the marked-write plan, 29 November): until the look reads
-            // the marks, what a marked write reaches: its view's range (a
-            // view's mark entry names the pages of the bytes written through
-            // it from its first byte, `Shadow::mark_entry`), in the whole
-            // pages the marks name, cut to the copy. The copy whole before:
-            // on the console textures and buffers share memory, and the
-            // texture and title-copy gates met it far from the write.
-            // verify2's (b) counts a marked page outside it.
-            if marked {
-                let (from, len) = copy.page_range(at as u64, n as u64);
-                let range = (from as usize, (from + len) as usize);
-                match marked_reach.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                    Some((_, list)) => list.push(range),
-                    None => marked_reach.push((copy.clone(), vec![range])),
-                }
-                return;
-            }
-            let range = (at, at + n);
-            plan.kinds.push((range.0, range.1, super::relay::KIND_DECLARED));
-            match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                Some((_, list)) => list.push(range),
-                None => plan.copies.push((copy.clone(), vec![range])),
-            }
-        };
-        // mac (title-memory programs, 30 November): per page table their
-        // reach (`crate::memory::reach`); `None` once a table is not found.
-        let mut programs: Option<Vec<std::sync::Arc<Vec<(usize, usize)>>>> = Some(Vec::new());
-        for l in title {
-            let deferred = l.deferred();
-            for viewed in &deferred.heap_writers {
-                if !writers.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
-                    writers.push(viewed.clone());
-                }
-            }
-            for step in &deferred.copies {
-                match step {
-                    Step::GpuWrite(copy, at, n, marked, _) => {
-                        declared.push((*at, at + n));
-                        write(&mut plan, copy, *at, *n, *marked);
-                    }
-                    Step::Slot(viewed, index) => match slots.iter_mut().find(|(v, _)| std::sync::Arc::ptr_eq(v, viewed)) {
-                        Some((_, list)) => list.push(*index),
-                        None => slots.push((viewed.clone(), vec![*index])),
-                    },
-                    &Step::Memory(heap) => {
-                        plan.memory = true;
-                        plan.marks = true;
-                        match (programs.as_mut(), crate::memory::reach(heap)) {
-                            (Some(reach), Some(more)) => {
-                                if !reach.iter().any(|r| std::sync::Arc::ptr_eq(r, &more)) {
-                                    reach.push(more);
-                                }
-                            }
-                            _ => programs = None,
-                        }
-                    }
-                    Step::Heap(viewed) => {
-                        if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
-                            heaps.push(viewed.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            plan.lands.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n)));
-            plan.lands.extend(deferred.texture_backs.iter().map(|b| b.lands()));
-            plan.kinds.extend(deferred.lands.iter().map(|&(at, n)| (at, at + n, super::relay::KIND_DECLARED)));
-            plan.kinds.extend(deferred.texture_backs.iter().map(|b| {
-                let (from, to) = b.lands();
-                (from, to, super::relay::KIND_DECLARED)
-            }));
-            plan.values.extend(deferred.writes.iter().map(|&(at, what, n)| {
-                let value = match what {
-                    crate::queue::Written::Value(v) => Some(v),
-                    _ => None,
-                };
-                (at, value, n)
-            }));
-        }
-        // mac (the boat's pages outside the plan, 30 November): a table
-        // slot's view now, where the title wrote the slot again after the
-        // draw that declared the view it read (the boat's verify2: 89 marked
-        // pages of an aliased region outside the plan, one submission):
-        // shaders write through the view now. Planned as the draw would have
-        // declared it (`crate::draw`'s `readable`; marked where its copy
-        // marks); views a list declares already add nothing.
-        if !slots.is_empty() {
-            let started = Instant::now();
-            super::lander::join(&mut declared, std::iter::empty());
-            let mut looked = 0u64;
-            let mut now = Vec::new();
-            for (viewed, indices) in &slots {
-                looked += indices.len() as u64;
-                crate::bindless::slot_writes(viewed, indices, |copy, at, n| {
-                    let n = n.min(copy.left(at)) as usize;
-                    let at = at as usize;
-                    if n > 0 && !super::lander::covers(&declared, at, at + n) {
-                        now.push((copy.clone(), at, n));
-                    }
-                });
-            }
-            let changed = now.len() as u64;
-            for (copy, at, n) in now {
-                write(&mut plan, &copy, at, n, copy.marked());
-            }
-            super::relay::slots_planned(looked, changed, started);
-        }
-        // Per copy: the marked writes' pages joined, their hull past
-        // `MARKED_MOST` ranges (as `crate::bindless::written_reach`). A copy
-        // whose writes reach nothing stays planned (a declaration on it
-        // waits, `super::relay::declare`).
-        const MARKED_MOST: usize = 4096;
-        for (copy, mut reach) in marked_reach {
-            super::lander::join(&mut reach, std::iter::empty());
-            if reach.len() > MARKED_MOST {
-                reach = vec![(reach[0].0, reach[reach.len() - 1].1)];
-            }
-            plan.kinds.extend(reach.iter().map(|&(a, b)| (a, b, super::relay::KIND_MARKED)));
-            match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, &copy)) {
-                Some((_, list)) => list.extend(reach),
-                None => plan.copies.push((copy, reach)),
-            }
-        }
-        if plan.memory {
-            plan.programs = programs;
-        }
-        if super::relay::verifying() {
-            super::lander::join(&mut plan.declared, plan.lands.iter().copied());
-            super::lander::join(&mut plan.declared, plan.copies.iter().flat_map(|(_, l)| l.iter().copied()));
-        }
-        // mac (verify2 runs 29 November): shaders that take views from the
-        // heap itself write through its unordered views with no list
-        // declaring it (`crate::bindless::written`), and marked views mark
-        // the pages they write. Until the look: what those views reach in
-        // each such copy (a view reaches only its range: `written_ranges`),
-        // in whole pages (the first `=2` runs took each copy whole; the
-        // texture and value-wait gates then met most of title memory),
-        // as a marked declaration. mac (30 November, `super::relay::heaps`):
-        // only for heaps a pipeline may write through (verify2: the others
-        // kept apart, `Plan::heaps_left`).
-        let (heaps, left) = super::relay::heaps::split(heaps, &writers);
-        if super::relay::verifying() {
-            for heap in &left {
-                crate::bindless::written_reach(heap, crate::watch::PAGE, |_, reach| plan.heaps_left.extend(reach));
-            }
-            super::lander::join(&mut plan.heaps_left, std::iter::empty());
-        }
-        let started = Instant::now();
-        for heap in &heaps {
-            crate::bindless::written_reach(heap, crate::watch::PAGE, |copy, reach| {
-                plan.marks |= copy.marked();
-                plan.kinds.extend(reach.iter().map(|&(a, b)| (a, b, super::relay::KIND_HEAPS)));
-                match plan.copies.iter_mut().find(|(c, _)| std::sync::Arc::ptr_eq(c, copy)) {
-                    Some((_, list)) => list.extend(reach),
-                    None => plan.copies.push((copy.clone(), reach)),
-                }
-            });
-        }
-        if !heaps.is_empty() {
-            super::relay::heaps_planned(started);
-        }
-        // mac (marks past a view's end at the boat, 30 November): what
-        // verify2's detail of a page outside looks up.
-        if super::relay::verifying() {
-            plan.censuses = super::relay::outside_views::censuses(slots, heaps);
-        }
-        plan
-    }
 
     /// mac (`super::relay`): under the submission lock, the looks of the
     /// flights in send order the GPU has run, and of those up to `upto`
@@ -1593,50 +805,7 @@ impl Host {
         );
     }
 
-    /// mac (`super::relay`): the relay thread's looks, if nothing holds the
-    /// submission lock. Whether it was had.
-    pub(super) fn relay_looks_if_free(&self) -> bool {
-        let mut submitted = match self.submitted.try_lock() {
-            Ok(submitted) => submitted,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-        };
-        {
-            let _holding = Holding::enter();
-            self.relay_looks(0);
-            self.relay_lost(&mut submitted);
-            if !super::relay::in_air() {
-                release_retired();
-            }
-        }
-        drop(submitted);
-        take_done().into_iter().for_each(crate::list::recycle);
-        true
-    }
 
-    /// mac (`super::relay`): on the relay's thread, whether the host GPU
-    /// has run up to fence value `value`, waiting for it 2 ms at most.
-    pub(super) fn relay_wait_gpu(&self, value: u64) -> bool {
-        // SAFETY: plain queries of our fence.
-        if unsafe { self.fence.GetCompletedValue() } >= value {
-            return true;
-        }
-        static EVENT: OnceLock<usize> = OnceLock::new();
-        let event = *EVENT.get_or_init(|| {
-            // SAFETY: a plain auto-reset event, kept for the run.
-            unsafe { CreateEventW(None, false, false, None) }.map_or(0, |e| e.0 as usize)
-        });
-        let event = HANDLE(event as *mut core::ffi::c_void);
-        // SAFETY: our fence and event; the event only wakes, the fence decides.
-        if event.0.is_null() || unsafe { self.fence.SetEventOnCompletion(value, event) }.is_err() {
-            std::thread::sleep(Duration::from_millis(1));
-        } else {
-            // SAFETY: as above.
-            unsafe { WaitForSingleObject(event, 2) };
-        }
-        // SAFETY: as above.
-        unsafe { self.fence.GetCompletedValue() >= value }
-    }
 
     /// mac (`super::relay`): a flight that did not run to its mark, found
     /// by a look, is told as a finish tells one (`Host::lost`).

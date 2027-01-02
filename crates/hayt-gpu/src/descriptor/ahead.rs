@@ -134,23 +134,3 @@ pub(super) fn cut() {
     COUNTS[3].fetch_add(1, Relaxed);
 }
 
-/// The frame line of the heap sync ahead (`frames` since the last one).
-pub(crate) fn log(frames: f64) {
-    if !on() {
-        return;
-    }
-    let c: [f64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
-    tracing::info!(
-        "heap sync ahead: {:.1} ms/frame of heap sync done while the host GPU ran (what a wait did is in the frame \
-         line's GPU time, what our thread did in neither; none in its preparing), in {:.1} rounds/frame ({:.1} cut short: the GPU finished, or our thread's \
-         4 ms were up): {:.0} slots/frame \
-         found changed, {:.0} of them left for the sync before the next submission (views of textures the title \
-         placed itself); that sync found {:.0} slots/frame changed, the left ones among them",
-        c[5] / 1000.0,
-        c[0],
-        c[3],
-        c[1],
-        c[2],
-        c[4],
-    );
-}

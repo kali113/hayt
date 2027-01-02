@@ -362,19 +362,6 @@ pub(crate) fn noted_bytes() -> u64 {
     COUNTS[C::WrittenBytes as usize].load(Ordering::Relaxed)
 }
 
-/// A submission asked for `bytes` of aliased memory in `ranges` ranges of
-/// `regions` regions, and brought `copies` host copies up to date with
-/// `copied` bytes (`crate::host`'s batch).
-pub(crate) fn asked(regions: usize, ranges: usize, bytes: usize, copies: usize, copied: usize) {
-    if !enabled() {
-        return;
-    }
-    add(C::AskedRegions, regions as u64);
-    add(C::AskedRanges, ranges as u64);
-    add(C::AskedBytes, bytes as u64);
-    add(C::Copies, copies as u64);
-    add(C::CopiedBytes, copied as u64);
-}
 
 /// Shaders wrote `bytes` of aliased memory, which marked `pages` tracked
 /// pages; `withheld`: writes that were to stay out of title memory.
@@ -386,25 +373,6 @@ pub(crate) fn noted(bytes: usize, pages: usize, withheld: bool) {
     }
 }
 
-/// A title copy (`CopyBufferRegion`, buffer `CopyResource`,
-/// `CopyMemoryToMemoryX`) of `len` bytes into `dst`, made on the CPU while
-/// its submission is prepared (`crate::host`, `Step::Copy`): counted where it
-/// lands in aliased memory, and `cut` where it opens a host list the
-/// copy-order split cut (`HAYT_COPY_ORDER=split`). Such a copy is made
-/// only once the part before it has run on the GPU, so the commands before
-/// it read the old bytes in aliased memory as in a host copy. A copy the
-/// split did not cut changes what every command of its submission reads,
-/// also those before it, where they read its bytes through what the split
-/// does not see (the view heap itself, title memory's page table).
-pub(crate) fn title_copy(dst: usize, len: usize, cut: bool) {
-    if enabled() && !crate::shadow::aliased_between(dst as u64, dst.saturating_add(len) as u64).is_empty() {
-        add(C::CopiesIn, 1);
-        add(C::CopiedIn, len as u64);
-        if cut {
-            add(C::CopiesCut, 1);
-        }
-    }
-}
 
 /// mac: since the last frame line, withheld writes (`crate::memory::
 /// withholding`) kept out of title memory (in copies) and in it anyway
@@ -419,43 +387,6 @@ pub(crate) fn withheld_noted(kept: u64, landed: u64, ranges: u64) {
     }
 }
 
-/// The end of the frame line (`frames` since the last one), empty with the
-/// switch off: per frame, what took the zero-copy path against the copy path.
-pub(crate) fn frame_line(frames: f64) -> String {
-    if !enabled() {
-        return String::new();
-    }
-    let [asked, ranges, regions, copies, copied, written, marked, withheld, mended, copies_in, copied_in, copies_cut] =
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    let [made, failed, stale, again] = [0, 1, 2, 3].map(|i| TOTALS[i].load(Ordering::Relaxed));
-    let (now, bytes) = crate::shadow::aliased_totals();
-    let [kept, landed, landed_ranges] =
-        WITHHELD.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    let (carved, carved_bytes) = crate::shadow::carved_totals();
-    format!(
-        "; zero-copy: {:.1} MB in {ranges:.0} ranges of {regions:.0} aliased regions asked, none copied, against \
-         {copies:.0} host copies refreshed with {:.1} MB copied; shaders wrote {:.1} MB in place, marking {marked:.0} \
-         tracked pages, {:.1} MB of it withheld writes; {copies_in:.0} title copies ({:.1} KB) into aliased memory, \
-         {copies_cut:.0} of them after a copy-order cut; {mended:.1} commits mended; aliased now {now} regions \
-         {:.0} MB ({made} made, {failed} refused, {stale} stale dropped, {again} runs pointed back); withheld \
-         writes: {:.1} MB kept out of title memory, {:.1} MB landed anyway ({landed_ranges:.1} ranges); carved {carved} \
-         ranges ({:.1} MB, HAYT_WITHHELD_COPIES {})",
-        asked / 1e6,
-        copied / 1e6,
-        written / 1e6,
-        withheld / 1e6,
-        copied_in / 1e3,
-        bytes as f64 / 1e6,
-        kept / 1e6,
-        landed / 1e6,
-        carved_bytes as f64 / 1e6,
-        match crate::mac_switches::withheld_copies() {
-            crate::mac_switches::WithheldCopies::Off => "off",
-            crate::mac_switches::WithheldCopies::Evidence => "=1",
-            crate::mac_switches::WithheldCopies::All => "=all",
-        },
-    )
-}
 
 /// The runs of `[at, at + len)` not committed now, for a commit at a given
 /// address (asked before it, [`committed`]).

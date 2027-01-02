@@ -250,46 +250,6 @@ pub(crate) fn with_scratch<R>(n: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
-/// The frame line's part (`frames` since the last one), with the switch
-/// only: per path, pages looked at, reverted and stale a frame, then lost;
-/// and the counts since the start (rare events show there first).
-pub(crate) fn line(frames: f64) -> String {
-    if !on() {
-        return String::new();
-    }
-    let now = NOW
-        .each_ref()
-        .map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
-    let all = ALL.each_ref().map(|n| n.load(Relaxed));
-    let forgotten = if all[FORGOTTEN] > 0 {
-        format!(", {} stale pages not remembered", all[FORGOTTEN])
-    } else {
-        String::new()
-    };
-    format!(
-        "; copy-back races (HAYT_COPY_BACK_RACE_COUNT) a frame: marked {:.0} looked {:.2} reverted {:.2} stale, \
-         snapshot {:.0} looked {:.2} reverted {:.2} stale, memory {:.0} looked {:.2} reverted {:.2} stale, {:.2} lost; \
-         since the start: marked {} reverted {} stale, snapshot {} reverted {} stale, memory {} reverted {} stale, \
-         {} lost{forgotten}",
-        now[0],
-        now[1],
-        now[2],
-        now[3],
-        now[4],
-        now[5],
-        now[6],
-        now[7],
-        now[8],
-        now[LOST],
-        all[1],
-        all[2],
-        all[4],
-        all[5],
-        all[7],
-        all[8],
-        all[LOST],
-    )
-}
 
 /// A test's way into a copy-back's window: [`hook`] runs the thread's
 /// callback at each [`Stage`].

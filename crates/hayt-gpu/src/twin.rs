@@ -412,38 +412,7 @@ fn again(
     copy
 }
 
-/// Where a list's uses leave a twin's newer side, from `newer` before it:
-/// the copy its prelude makes first (true: into the depth texture), and the
-/// newer side after the list.
-fn submitted(first: u8, late: Option<u8>, last: Option<u8>, newer: u8) -> (Option<bool>, u8) {
-    // The sides the list needs as it found them: its first use's, and one a
-    // later use owed the prelude (`again`).
-    let copy = if newer == DEPTH && (first == TWIN || late == Some(TWIN)) {
-        Some(false)
-    } else if newer == TWIN && (first == DEPTH || late == Some(DEPTH)) {
-        Some(true)
-    } else {
-        None
-    };
-    let start = if copy.is_some() { BOTH } else { newer };
-    (copy, last.unwrap_or(start))
-}
 
-/// At submission, for a list's twin uses in order: the copies its prelude
-/// records first (the depth texture and whether into it), the twins'
-/// newer sides moved on to where the list leaves them.
-pub(crate) fn at_submission<'a>(uses: impl Iterator<Item = &'a Use>) -> Vec<(Arc<HostTexture>, bool)> {
-    let mut copies = Vec::new();
-    for u in uses {
-        let Some(Some(twin)) = u.depth.twin.get() else { continue };
-        let (to_depth, after) = submitted(u.first, u.late, u.last, twin.newer.load(Relaxed));
-        twin.newer.store(after, Relaxed);
-        if let Some(to_depth) = to_depth {
-            copies.push((u.depth.clone(), to_depth));
-        }
-    }
-    copies
-}
 
 /// Moves a texture to a state for a copy: the barrier, if any.
 pub(crate) type Mover<'a> = dyn FnMut(&Arc<HostTexture>, u32) -> Option<D3D12_RESOURCE_BARRIER> + 'a;

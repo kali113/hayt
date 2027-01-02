@@ -138,9 +138,7 @@ pub(crate) enum Why {
 }
 
 #[cfg(windows)]
-use crate::hold::Item;
 #[cfg(windows)]
-use crate::host::unwaited;
 
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {

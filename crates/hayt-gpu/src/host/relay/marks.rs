@@ -28,13 +28,11 @@
 //! shared marks").
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64,  Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::super::lander::Why;
 
 /// Since the last line: looks that left the shared marks to a later
 /// flight that may mark; pages found at the look of a flight that planned
@@ -46,13 +44,7 @@ use super::super::lander::Why;
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const LEFT: usize = 0;
 const STRAY: usize = 1;
-const ASKED: usize = 2;
-const AHEAD: usize = 3;
-const WAITED: usize = 4;
-const WAITED_US: usize = 5;
-const EARLY: usize = 6;
 static STRAY_ALL: AtomicU64 = AtomicU64::new(0);
-static EARLY_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// Tests: the take before 30 November (every look takes the marks).
 #[cfg(test)]
@@ -69,23 +61,6 @@ static TAILS: AtomicU64 = AtomicU64::new(0);
 /// The most slots.
 const MOST: usize = 4;
 
-/// The marks slots taken in turn, 0 when off: `HAYT_RELAY_MARKS` `1`
-/// (4), `2` to `4` (that many); only with the relay on.
-pub(crate) fn slots() -> usize {
-    if !super::on() {
-        return 0;
-    }
-    #[cfg(test)]
-    if let n @ 1.. = FORCED.load(Relaxed) {
-        return (n as usize - 1).min(MOST);
-    }
-    static SLOTS: OnceLock<usize> = OnceLock::new();
-    *SLOTS.get_or_init(|| match std::env::var("HAYT_RELAY_MARKS").as_deref().map(str::trim) {
-        Ok("1") => MOST,
-        Ok(n) => n.parse::<usize>().ok().filter(|n| (2..=MOST).contains(n)).unwrap_or(0),
-        _ => 0,
-    })
-}
 
 /// Tests: the slots plus 1 (1: off; 0: the environment).
 #[cfg(test)]
@@ -174,60 +149,8 @@ fn make() -> Option<Made> {
     Some(Made { slots, _zero: zero })
 }
 
-/// The tail of `slot`, given in a call of its own after its flight's lists
-/// (`Host::leave`).
-pub(crate) fn tail(slot: usize) -> Option<ID3D12CommandList> {
-    let tail = made()?.slots.get(slot)?.tail.clone();
-    #[cfg(test)]
-    TAILS.fetch_add(1, Relaxed);
-    Some(tail)
-}
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// Before a submission that may mark is given (also with nothing in the
-/// air): the slot it takes (None: off, or no slots), after waiting for the
-/// look of the last flight in the air that took it, if it has not been
-/// looked at. On the submission lock's holder.
-pub(crate) fn take() -> Option<usize> {
-    let n = slots();
-    if n == 0 {
-        return None;
-    }
-    made()?;
-    let slot = NEXT.fetch_add(1, Relaxed) % n;
-    COUNTS[ASKED].fetch_add(1, Relaxed);
-    if !super::in_air() {
-        return Some(slot);
-    }
-    let last = super::last(|f| f.plan.marks_slot == Some(slot) && !f.looked);
-    if let Some(seq) = last
-        && let Some(host) = crate::host::host()
-    {
-        let started = Instant::now();
-        host.relay_looks(seq);
-        super::super::lander::count(Why::Marks, started);
-        COUNTS[WAITED].fetch_add(1, Relaxed);
-        COUNTS[WAITED_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    }
-    let (earlier, early) = {
-        let l = super::line();
-        let earlier = l.flights.iter().any(|f| f.plan.marks && !f.looked);
-        (earlier, l.flights.iter().filter(|f| f.plan.marks_slot == Some(slot) && !f.looked).count())
-    };
-    if earlier {
-        COUNTS[AHEAD].fetch_add(1, Relaxed);
-    }
-    // The check (must find none): its copies would be overwritten before
-    // that flight's look read them.
-    if early > 0 {
-        COUNTS[EARLY].fetch_add(early as u64, Relaxed);
-        EARLY_ALL.fetch_add(early as u64, Relaxed);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(slot, "HAYT_RELAY_MARKS: a marks slot taken again before its flight was looked at"));
-    }
-    Some(slot)
-}
 
 /// What a look is to take, from [`before_look`].
 pub(crate) struct Taking {
@@ -295,33 +218,3 @@ pub(crate) fn slot_counts() -> (u64, u64, u64, u64, u64) {
     (c(ASKED), c(AHEAD), c(WAITED), EARLY_ALL.load(Relaxed), TAILS.load(Relaxed))
 }
 
-/// The `=2` relay line's part (appended after the others), per frame.
-pub(crate) fn line_part(frames: f64) -> String {
-    let f = frames.max(1.0);
-    let c = COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
-    let mut part = format!(
-        "; shared marks: {:.1} looks of a flight that plans no marks left them to a later flight that may mark (taken \
-         there before 30 November), {:.2} pages found at the look of a flight that planned none (must be 0; since the \
-         start {})",
-        c[LEFT] as f64 / f,
-        c[STRAY] as f64 / f,
-        STRAY_ALL.load(Relaxed),
-    );
-    let slots = slots();
-    if slots > 0 {
-        let made = if matches!(MADE.get(), Some(None)) { ", not made: waited as before" } else { "" };
-        part += &format!(
-            "; marks per flight (HAYT_RELAY_MARKS, {slots} slots{made}): {:.1} submissions that may mark, {:.1} \
-             given while an earlier one that may mark was not looked at (another slot's), {:.1} waited for the look of \
-             the slot's last flight ({:.2} ms); a slot taken before its flight was looked at {:.1} (must be 0; since \
-             the start {})",
-            c[ASKED] as f64 / f,
-            c[AHEAD] as f64 / f,
-            c[WAITED] as f64 / f,
-            c[WAITED_US] as f64 / 1000.0 / f,
-            c[EARLY] as f64 / f,
-            EARLY_ALL.load(Relaxed),
-        );
-    }
-    part
-}

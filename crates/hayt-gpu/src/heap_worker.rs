@@ -139,37 +139,8 @@ pub(crate) struct ReadyBatch {
 // submission's fence completes.
 unsafe impl Send for ReadyBatch {}
 
-/// Drained batches owned by a submission's `Uploads` until `Host::execute`
-/// finishes waiting on the GPU fence; dropping returns staging buffers to
-/// [`WORKER_STAGING`].
-pub(crate) struct ReadyDrain {
-    batches: Vec<ReadyBatch>,
-}
 
-impl ReadyDrain {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.batches.is_empty()
-    }
 
-    pub(crate) fn iter_uploads(&self) -> impl Iterator<Item = &ReadyUpload> {
-        self.batches.iter().flat_map(|b| b.uploads.iter())
-    }
-}
-
-impl Drop for ReadyDrain {
-    fn drop(&mut self) {
-        let mut chunks = Vec::new();
-        let mut oversize = Vec::new();
-        for mut batch in self.batches.drain(..) {
-            batch.uploads.clear();
-            chunks.append(&mut batch.chunks);
-            oversize.append(&mut batch.oversize);
-        }
-        if !chunks.is_empty() || !oversize.is_empty() {
-            return_staging(chunks, oversize);
-        }
-    }
-}
 
 /// Worker-private staging buffer pool, completely separate from
 /// `crate::texture`'s synchronous `CHUNKS` and `BUFFERS`.
@@ -272,21 +243,6 @@ pub(crate) fn has_ready() -> bool {
     READY_COUNT.load(Relaxed) > 0
 }
 
-/// Drains all pre-staged batches ready for the submission about to run.
-/// Called by `bindless::uploads` under `Host::submitted`.
-pub(crate) fn take_ready() -> ReadyDrain {
-    if READY_COUNT.load(Relaxed) == 0 {
-        return ReadyDrain { batches: Vec::new() };
-    }
-    let batches = {
-        let mut ready = lock(&READY);
-        READY_COUNT.store(0, Relaxed);
-        READY_BYTES.store(0, Relaxed);
-        std::mem::take(&mut *ready)
-    };
-    STATS[2].fetch_add(batches.len() as u64, Relaxed);
-    ReadyDrain { batches }
-}
 
 /// In-progress batch built on `hayt-heap`.
 struct Batch {

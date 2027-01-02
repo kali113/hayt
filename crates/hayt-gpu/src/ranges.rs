@@ -39,21 +39,6 @@ impl Ranges {
         self.0.drain(first + 1..last);
     }
 
-    /// Takes `[from, to)` out (a range around it falls in two).
-    pub(crate) fn remove(&mut self, from: usize, to: usize) {
-        if from >= to {
-            return;
-        }
-        let first = self.0.partition_point(|&(_, e)| e <= from);
-        let last = first + self.0[first..].partition_point(|&(s, _)| s < to);
-        if first == last {
-            return;
-        }
-        let (s, e) = (self.0[first].0, self.0[last - 1].1);
-        let left = (s < from).then_some((s, from));
-        let right = (to < e).then_some((to, e));
-        self.0.splice(first..last, left.into_iter().chain(right));
-    }
 
     /// Whether any byte of `[from, to)` is in the set.
     pub(crate) fn overlaps(&self, from: usize, to: usize) -> bool {
@@ -64,61 +49,8 @@ impl Ranges {
                 .is_some_and(|&(s, _)| s < to)
     }
 
-    /// The parts of `[from, to)` not in the set, in order.
-    pub(crate) fn missing(
-        &self,
-        from: usize,
-        to: usize,
-    ) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let first = self.0.partition_point(|&(_, end)| end <= from);
-        let mut at = from;
-        self.0[first..]
-            .iter()
-            .copied()
-            .take_while(move |&(start, _)| start < to)
-            // The requested end closes the last uncovered interval.
-            .chain(std::iter::once((to, to)))
-            .filter_map(move |(start, end)| {
-                let gap = (at, start);
-                at = at.max(end);
-                (gap.0 < gap.1).then_some(gap)
-            })
-    }
 }
 
-/// Where a queue's piece (host lists in the order they run, each with the
-/// buffer ranges its commands read, the ranges its title copies write, and
-/// whether it starts at a title copy that changes what the list before it
-/// reads) is to be split into host submissions, so that no title copy
-/// changes what a list earlier in the same submission reads
-/// (`HAYT_COPY_ORDER=split`; `crate::host::copy_order_parts`): the
-/// indices of the lists that start a new submission, in order.
-///
-/// A submission's copies are all done before its first GPU command; a
-/// copy and the commands of an earlier list keep the title's order only
-/// in different submissions. A copy that changes what its own list read
-/// before it is not seen here: the list is cut there when it is recorded
-/// (`crate::list`), and the second part says so (`after_copy`).
-pub(crate) fn copy_order_splits<'a>(
-    lists: impl IntoIterator<Item = (&'a Ranges, &'a [(usize, usize)], bool)>,
-) -> Vec<usize> {
-    let mut splits = Vec::new();
-    // The reads of the lists of the submission being gathered.
-    let mut reads: Vec<&Ranges> = Vec::new();
-    for (i, (read, copied, after_copy)) in lists.into_iter().enumerate() {
-        let changes = |reads: &[&Ranges]| {
-            copied
-                .iter()
-                .any(|&(at, len)| reads.iter().any(|r| r.overlaps(at, at.saturating_add(len))))
-        };
-        if !reads.is_empty() && (after_copy || changes(&reads)) {
-            splits.push(i);
-            reads.clear();
-        }
-        reads.push(read);
-    }
-    splits
-}
 
 /// How many of a submission's largest refresh ranges are logged.
 #[cfg(any(feature = "diagnostics", test))]

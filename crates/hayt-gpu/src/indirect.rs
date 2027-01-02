@@ -720,46 +720,18 @@ pub(crate) fn flush(clamps: &HostList) {
     }
 }
 
-/// Clamps that went into batches, and batches of more than one recorded,
-/// since the last call (the frame line).
-pub(crate) fn take_batched() -> (u64, u64) {
-    (BATCHED.swap(0, Ordering::Relaxed), BATCHES.swap(0, Ordering::Relaxed))
-}
 static BATCHED: AtomicU64 = AtomicU64::new(0);
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Clamps recorded in the host list before their draw's since the last
-/// call (the frame line).
-pub(crate) fn take_hoisted() -> u64 {
-    HOISTED.swap(0, Ordering::Relaxed)
-}
 static HOISTED: AtomicU64 = AtomicU64::new(0);
 
-/// Dispatches of ours recorded for clamps since the last call (the frame
-/// line): one before every indirect execution, each ending the host's
-/// render pass where it stands between two draws.
-pub(crate) fn take_dispatches() -> u64 {
-    DISPATCHES.swap(0, Ordering::Relaxed)
-}
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// The kind of an indirect dispatch's records (PC numbering).
 const DISPATCH: u32 = 2;
 
-/// Clamps of indirect dispatches since the last call (the frame line), of
-/// all the clamps: recorded, in the list before their dispatch's, in
-/// batches.
-pub(crate) fn take_for_dispatches() -> [u64; 3] {
-    FOR_DISPATCHES.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
-}
 static FOR_DISPATCHES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Records the clamps were asked to walk (the maximum of each execution)
-/// since the last call, and the part of them under a count buffer, where
-/// the walk stops at the count.
-pub(crate) fn take_records() -> [u64; 2] {
-    RECORDS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
-}
 static RECORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// After the execution: the list's argument buffer back to common.

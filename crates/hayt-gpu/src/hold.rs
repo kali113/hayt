@@ -297,21 +297,6 @@ impl<S> Held<S> {
         done
     }
 
-    /// The queues still holding work: (queue, items, how long the head
-    /// waited, the head's waits that do not hold).
-    pub(crate) fn blocked(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
-        self.queues
-            .iter()
-            .filter_map(|(q, items)| {
-                let (head, since, _) = items.front()?;
-                let unmet = match head {
-                    Item::Segment(_, waits) => waits.iter().filter(|w| w.holds(read) == Some(false)).copied().collect(),
-                    _ => Vec::new(),
-                };
-                Some((*q, items.len(), since.elapsed(), unmet))
-            })
-            .collect()
-    }
 
     /// Whether no queue holds anything.
     pub(crate) fn is_empty(&self) -> bool {
@@ -323,22 +308,6 @@ impl<S> Held<S> {
         self.queues.iter().any(|(q, items)| *q == queue && !items.is_empty())
     }
 
-    /// Releases work held longer than `limit` at the heads of blocked
-    /// queues, as if its waits held: the count of segments forced.
-    // shortcut: a safety valve against waits nothing will satisfy (a write
-    // we do not emulate), which would hold the title's fences back until
-    // its 30 s watchdog ends the run; remove once runs show it never fires.
-    pub(crate) fn force_older_than(&mut self, limit: Duration) -> Vec<(usize, Vec<ValueWait>)> {
-        let mut forced = Vec::new();
-        for (q, items) in &mut self.queues {
-            if let Some((Item::Segment(_, waits), since, _)) = items.front_mut()
-                && since.elapsed() >= limit
-            {
-                forced.push((*q, std::mem::take(waits)));
-            }
-        }
-        forced
-    }
 }
 
 #[cfg(test)]

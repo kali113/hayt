@@ -34,8 +34,6 @@ use super::*;
 /// declared, on aliased copies.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// When the last line was made.
-static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// A bottom-of-pipe write of `bytes` at `at` was made.
 pub(in crate::host) fn word(at: usize, bytes: usize) {
@@ -66,36 +64,3 @@ pub(super) fn lock_submitted(lock: &Mutex<u64>, preparing: bool) -> std::sync::M
     held
 }
 
-/// The line (`frames` since the last one).
-pub(super) fn log(frames: f64) {
-    let [words, aliased_words, ranges, aliased_ranges] = COUNTS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
-    let now = Instant::now();
-    let since = SINCE.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
-    let frame = since.map_or(0.0, |s| (now - s).as_secs_f64() * 1000.0 / frames);
-    let crate::flights::threads::Taken { threads: mut taken, shared } = crate::flights::threads::take();
-    taken.sort_by_key(|t| std::cmp::Reverse(t.1[0]));
-    let ms = |us: [u64; 3]| us.map(|u| u as f64 / 1000.0 / frames);
-    let mut threads: Vec<String> = taken
-        .iter()
-        .map(|&(id, us)| {
-            let [inside, held, lock] = ms(us);
-            format!("{id}: {inside:.1}/{held:.1}/{lock:.1}")
-        })
-        .collect();
-    if let Some((many, us)) = shared {
-        let [inside, held, lock] = ms(us);
-        let slots = crate::flights::threads::SLOTS;
-        threads.push(format!("{many} threads past {slots}, together: {inside:.1}/{held:.1}/{lock:.1}"));
-    }
-    tracing::info!(
-        "overlap lines: {words:.1}/frame bottom-of-pipe writes made, {aliased_words:.1} of them into aliased memory; \
-         {ranges:.1}/frame shader-write ranges finished, {aliased_ranges:.1} of them on aliased copies; threads \
-         calling us by Windows thread id (those that ended since the last line too; past {} at once, the rest in \
-         one entry, \"N threads past {}, together\"), ms/frame inside our queue calls (ExecuteCommandLists, Signal, \
-         Wait, PresentX) / waiting for the held-work lock / waiting for the submission lock: [{}]; {frame:.1} \
-         ms/frame by the clock (outside our calls, a thread spent that less its first figure)",
-        crate::flights::threads::SLOTS,
-        crate::flights::threads::SLOTS,
-        threads.join(", ")
-    );
-}

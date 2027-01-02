@@ -25,34 +25,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
 
-use crate::shadow::Shadow;
 
 /// Tests: 1 on, 2 off, else the environment.
 #[cfg(test)]
 pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
-/// `HAYT_RELAY_DECLARE_ALL=1` with `HAYT_LANDER=2`.
-fn switch() -> bool {
-    #[cfg(test)]
-    match FORCED.load(Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("HAYT_RELAY_DECLARE_ALL").is_ok_and(|v| v.trim() == "1");
-        if on && super::on() {
-            tracing::info!(
-                "HAYT_RELAY_DECLARE_ALL=1: a marked write declared on a copy that is not aliased goes ahead of the \
-                 flights in the air that may write it but declared nothing on it; their landings leave its armed pages alone"
-            );
-        }
-        on
-    })
-}
 
 /// Copies armed ahead (by address) for the submission that declared there.
 static ARMED: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
@@ -60,12 +39,6 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// The flight whose landing runs now on the lander's thread (0: none).
 static LANDING: AtomicU64 = AtomicU64::new(0);
 
-const COULD: usize = 0;
-const GONE: usize = 1;
-const OFF: usize = 2;
-const HELD: usize = 3;
-const SNAPSHOT: usize = 4;
-const OTHER: usize = 5;
 const LEFT: usize = 6;
 const KEPT: usize = 7;
 const BROKEN: usize = 8;
@@ -73,10 +46,6 @@ static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Over the run: gone ahead, waited as two declarers, must-be-0 (tests and the line).
 static ALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// [`super::land`]: flight `seq` lands now (0: done).
-pub(super) fn landing(seq: u64) {
-    LANDING.store(seq, Release);
-}
 
 /// Tests: as [`landing`], for flights landed by hand.
 #[cfg(test)]
@@ -92,13 +61,6 @@ pub(crate) fn armed_for(key: usize) -> u64 {
     ARMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0)
 }
 
-/// Under the copy's `widened_source`: the copy at `key` is armed for
-/// submission `by` ahead of the flights in the air.
-pub(crate) fn note_armed(key: usize, by: u64) {
-    let mut m = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-    m.get_or_insert_with(HashMap::new).insert(key, by);
-    ANY.store(true, Release);
-}
 
 /// Nothing pending is left on the copy at `key` (or it goes): not armed ahead.
 pub(crate) fn clear(key: usize) {
@@ -148,33 +110,6 @@ pub(crate) fn released(key: usize) {
     }
 }
 
-/// [`super::declare`] on a copy that is not aliased which a flight in the
-/// air may write: whether the declaration by submission `by` goes ahead
-/// (then the copy is noted armed ahead for it); counted by reason.
-pub(super) fn ahead(copy: &Arc<Shadow>, marked: bool, by: u64) -> bool {
-    if !marked {
-        COUNTS[SNAPSHOT].fetch_add(1, Relaxed);
-        return false;
-    }
-    if !copy.held_only_by(by) {
-        COUNTS[HELD].fetch_add(1, Relaxed);
-        ALL[1].fetch_add(1, Relaxed);
-        return false;
-    }
-    if copy.tracker().is_none() || crate::nmt_pages::keeps_open() || crate::mac_switches::copy_back_spans() {
-        COUNTS[OTHER].fetch_add(1, Relaxed);
-        return false;
-    }
-    COUNTS[COULD].fetch_add(1, Relaxed);
-    if !switch() {
-        COUNTS[OFF].fetch_add(1, Relaxed);
-        return false;
-    }
-    copy.arm_ahead(by);
-    COUNTS[GONE].fetch_add(1, Relaxed);
-    ALL[0].fetch_add(1, Relaxed);
-    true
-}
 
 /// Tests: (gone ahead, waited as two declarers, premise broken) over the run.
 #[cfg(test)]
@@ -182,26 +117,3 @@ pub(crate) fn counts() -> (u64, u64, u64) {
     (ALL[0].load(Relaxed), ALL[1].load(Relaxed), ALL[2].load(Relaxed))
 }
 
-/// The `=2` line's part, a frame (taken).
-pub(crate) fn line_part(frames: f64) -> String {
-    let f = frames.max(1.0);
-    let c: Vec<f64> = COUNTS.iter().map(|a| a.swap(0, Relaxed) as f64 / f).collect();
-    format!(
-        "; declarations on copies not aliased (HAYT_RELAY_DECLARE_ALL): {:.2} could go ahead, {:.2} gone ahead, \
-         {:.2} waited ({:.2} switch off; {:.2} a flight in the air declared on the copy; {:.2} a snapshot; {:.2} \
-         spans, open pages or untracked); earlier landings under a later arming: {:.1} pages looked at, {:.2} kept \
-         for the later one (the title wrote them; the plain order keeps the title's bytes); declared ranges an \
-         earlier flight copied back on a copy armed ahead {:.2} (must be 0; since the start {})",
-        c[COULD],
-        c[GONE],
-        c[OFF] + c[HELD] + c[SNAPSHOT] + c[OTHER],
-        c[OFF],
-        c[HELD],
-        c[SNAPSHOT],
-        c[OTHER],
-        c[LEFT],
-        c[KEPT],
-        c[BROKEN],
-        ALL[2].load(Relaxed),
-    )
-}

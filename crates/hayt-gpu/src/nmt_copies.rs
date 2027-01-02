@@ -119,64 +119,9 @@ pub(crate) fn add(c: C, n: u64) {
     COUNTS[c as usize].fetch_add(n, Relaxed);
 }
 
-/// The frame line's copies: thread time and wall time on the submitting
-/// thread (ms per frame, as `f64` bits), set where the frame line reads
-/// its clocks ([`clocked`]).
-static CLOCKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The frame line's copies' wall time on the submitting thread and their
-/// thread time (ms per frame), for the next [`log`].
-pub(crate) fn clocked(wall_ms: f64, thread_ms: f64) {
-    CLOCKED[0].store(wall_ms.to_bits(), Relaxed);
-    CLOCKED[1].store(thread_ms.to_bits(), Relaxed);
-}
 
-/// The line: `copy_ms` and `copy_mb` are the frame line's copies (thread
-/// time and bytes per frame), `n` the counts since the last line over
-/// `frames` frames.
-fn line(mode: u8, copy_ms: f64, copy_mb: f64, wall_ms: f64, n: &[u64; N], frames: f64) -> String {
-    let f = |c: C| n[c as usize] as f64 / frames.max(1.0);
-    let per_mb = |ms: f64| if copy_mb > 0.0 { ms / copy_mb } else { 0.0 };
-    let mut out = format!(
-        "copies (HAYT_NMT_COPIES={}): {copy_ms:.1} ms of thread time for {copy_mb:.1} MB a frame ({:.2} ms/MB), \
-         {wall_ms:.1} ms of it by the clock on the submitting thread ({:.2} ms/MB; this wall \
-         time is what other frame lines count as copies)",
-        name(mode),
-        per_mb(copy_ms),
-        per_mb(wall_ms),
-    );
-    out += &format!(
-        "; takes with pages to guard {:.0} under the guard lock for writing, {:.0} under its shared side \
-         ({:.0} tried there and sent on), {:.0} pages asked about outside the lock",
-        f(C::WriteTakes),
-        f(C::ReadTakes),
-        f(C::SentOn),
-        f(C::AskedOutside),
-    );
-    if mode & COUNT != 0 {
-        out += &format!(
-            "; in the takes {:.1} ms waited for the lock and {:.1} ms held for writing, {:.0} pages taken in \
-             aliased memory",
-            f(C::WaitedUs) / 1e3,
-            f(C::HeldUs) / 1e3,
-            f(C::AliasedPages),
-        );
-    }
-    out += &format!(
-        "; copies of 8 MiB or more {:.1} ({:.1} MB), {:.1} of them in 4 MiB pieces",
-        f(C::Big),
-        f(C::BigBytes) / 1e6,
-        f(C::Cut),
-    );
-    out
-}
 
-/// The line, every five seconds beside the `serial path` one.
-pub(crate) fn log(frames: f64, copy_ms: f64, copy_mb: f64) {
-    let n: [u64; N] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    let wall = f64::from_bits(CLOCKED[0].load(Relaxed));
-    tracing::info!("{}", line(mode(), copy_ms, copy_mb, wall, &n, frames));
-}
 
 /// Whether a copy of `len` bytes into a host copy is made in pieces
 /// ([`cut`]); counts the big ones.

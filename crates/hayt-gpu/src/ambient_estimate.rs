@@ -617,35 +617,6 @@ static RAISED: AtomicU64 = AtomicU64::new(0);
 /// since the last frame line.
 static RECORDED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// With the frame line, over `frames` frames: what the estimate is, to
-/// compare with the constant stand-in's level in a run log. Read from the
-/// buffers as the CPU sees them now (the GPU may be writing them: a
-/// diagnostic, not a measurement of one frame). Nothing while the estimate
-/// is off.
-pub(crate) fn log(frames: f64) {
-    let Some(share) = share() else {
-        return;
-    };
-    let per_frame = [0, 1, 2, 3].map(|i| RECORDED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    let made = KEPT.load(Ordering::Relaxed).then(|| host().and_then(pass)).flatten();
-    let seen = made.map(|pass| {
-        // SAFETY: inside the buffers' mappings, which live as the passes do.
-        let float4 = |at: usize, index: u32| unsafe { ((at + index as usize * 16) as *const [f32; 4]).read_volatile() };
-        let rgb = |index: u32| {
-            let v = float4(pass.cells_at, index);
-            [v[0], v[1], v[2]]
-        };
-        let (mean, floor) = (rgb(set::CELLS), rgb(set::FLOOR_AT));
-        let luminance = floor[0] * 0.2126 + floor[1] * 0.7152 + floor[2] * 0.0722;
-        let points = (0..set::PX * set::PY).map(|i| [0, 1, 2].map(|colour| float4(pass.points_at, i * 3 + colour)[3]));
-        let (points, written, under) = set::over_the_picture(points, share, luminance);
-        set::Seen { mean, floor, points, written, under }
-    });
-    // The probe: the frames of the line above were recorded with the step
-    // that is on now; the next lines' with the next, if this one is over.
-    let step = probe().map(|each| set::probe_step(LINES.fetch_add(1, Ordering::Relaxed), each));
-    tracing::info!("{}", set::frame_line(share, floor_share(), seen, per_frame, step));
-}
 
 /// What the passes are given now.
 fn settings(share: f32) -> set::Pass {

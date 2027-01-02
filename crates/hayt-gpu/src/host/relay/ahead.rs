@@ -22,10 +22,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
-/// The most bytes one read keeps; a longer one waits as before.
-const MOST_BYTES: usize = 64 << 10;
-/// The most reads kept at once; past it, reads wait as before.
-const MOST_KEPT: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -69,14 +65,6 @@ fn mode() -> Mode {
 /// A read differed at a landing: reads wait again (mode `On`).
 static WAIT: AtomicBool = AtomicBool::new(false);
 
-/// Whether reads go ahead now.
-fn on() -> bool {
-    match mode() {
-        Mode::Off => false,
-        Mode::On => !WAIT.load(Relaxed),
-        Mode::Count => true,
-    }
-}
 
 struct Read {
     from: usize,
@@ -95,55 +83,10 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// that differed, reads that waited all the same (too long, unreadable,
 /// too many kept). Since the start: reads that differed.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-const AHEAD: usize = 0;
-const BYTES: usize = 1;
 const CHECKED: usize = 2;
 const CHANGED: usize = 3;
-const REFUSED: usize = 4;
 static CHANGED_ALL: AtomicU64 = AtomicU64::new(0);
-/// Sample lines logged so far.
-static SAMPLES: AtomicU64 = AtomicU64::new(0);
-const SAMPLES_MOST: u64 = 8;
 
-/// A title copy (`fill` false) or fill reads `len` bytes at `src`, which
-/// flight `upto` (the last in the air that may) may write; `kind`, what of
-/// its plan they meet (for the sample). Whether it reads ahead (else it
-/// waits, as before).
-pub(super) fn take(src: usize, len: usize, upto: u64, fill: bool, kind: &str, in_air: usize) -> bool {
-    let read_ahead = on();
-    if SAMPLES.fetch_add(1, Relaxed) < SAMPLES_MOST {
-        tracing::info!(
-            from = %format!("{src:#x}"),
-            bytes = len,
-            fill,
-            kind,
-            seq = upto,
-            in_air,
-            read_ahead,
-            "HAYT_LANDER=2: a title copy or fill that only reads what a flight may write (sample)"
-        );
-    }
-    if !read_ahead {
-        return false;
-    }
-    let mut bytes = vec![0u8; len];
-    let kept = len <= MOST_BYTES && crate::host::read_into(src as *const u8, &mut bytes) && {
-        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
-        (reads.len() < MOST_KEPT)
-            .then(|| {
-                reads.push(Read { from: src, bytes, upto, fill });
-                ANY.store(true, Relaxed);
-            })
-            .is_some()
-    };
-    if !kept {
-        COUNTS[REFUSED].fetch_add(1, Relaxed);
-        return false;
-    }
-    COUNTS[AHEAD].fetch_add(1, Relaxed);
-    COUNTS[BYTES].fetch_add(len as u64, Relaxed);
-    true
-}
 
 /// Flight `seq` has landed (its copy-back and words are in title memory;
 /// the Signals behind it not told yet): the reads it was the last writer
@@ -203,25 +146,3 @@ pub(crate) fn reset() {
     WAIT.store(false, Relaxed);
 }
 
-/// The relay line's end, empty with read-ahead off.
-pub(super) fn line_part(frames: f64) -> String {
-    if mode() == Mode::Off {
-        return String::new();
-    }
-    let f = frames.max(1.0);
-    let c = COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
-    let kept = READS.lock().unwrap_or_else(|e| e.into_inner()).len();
-    format!(
-        "; read ahead (HAYT_RELAY_READ_AHEAD={}): {:.1} title copies or fills read ahead of a flight ({:.1} KB), \
-         {:.1} checked at its landing, {:.1} differed (since the start {}{}), {:.1} waited all the same (too long, \
-         unreadable or too many kept), {kept} kept to check",
-        if mode() == Mode::Count { "count" } else { "1" },
-        c[AHEAD] as f64 / f,
-        c[BYTES] as f64 / 1024.0 / f,
-        c[CHECKED] as f64 / f,
-        c[CHANGED] as f64 / f,
-        CHANGED_ALL.load(Relaxed),
-        if WAIT.load(Relaxed) { ", reads wait again" } else { "" },
-        c[REFUSED] as f64 / f,
-    )
-}

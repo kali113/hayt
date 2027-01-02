@@ -29,25 +29,12 @@
 //! the landed bytes. Until then the submissions prepared meanwhile sample the
 //! bytes from before (counted: "touched").
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{ Mutex,  Weak};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
-use super::{Flight, KIND_DECLARED, KIND_HEAPS, KIND_MARKED, Planned, join, line, programs, touches};
-use crate::host::lander;
+use super::{     join, line,  touches};
 
-/// What a texture's range meets in a flight's plan ([`class`]). The first
-/// two may go ahead; the others wait.
-const PROGRAMS: usize = 0;
-const HEAPS: usize = 1;
-/// Its look is done and its exact write set has the range.
-const LOOKED: usize = 2;
-/// A declared range or a land (texture copy-backs: render targets and
-/// unordered texture views the title reads back).
-const DECLARED: usize = 3;
-const MARKED: usize = 4;
-/// In the plan with no kind (bottom-of-pipe words, plans made by hand).
-const OTHER: usize = 5;
 
 /// Counts since the last line, per mode (0 `=2`, 1 `verify2`): refreshes
 /// that met a flight; of them, by [`class`] + 1, could go ahead (programs,
@@ -56,18 +43,11 @@ const OTHER: usize = 5;
 /// set; of them touched (to be done again) and their pages; refreshes that
 /// could go ahead and waited (too many kept, switch off).
 static COUNTS: [[AtomicU64; 14]; 2] = [const { [const { AtomicU64::new(0) }; 14] }; 2];
-const MET: usize = 0;
-const GONE: usize = 7;
-const TEXTURES: usize = 8;
 const CHECKED: usize = 9;
 const REDONE: usize = 10;
 const PAGES: usize = 11;
-const FULL: usize = 12;
-const OFF: usize = 13;
 /// Ranges touched by the exact write set over the run, per mode (tests).
 static REDONE_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Refreshes that could go ahead over the run, per mode (tests).
-static COULD_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A texture brought up to date from title memory, which can be told that
 /// part of that memory changed after it was read (`texture::Staging`).
@@ -81,30 +61,7 @@ pub(crate) trait Stale: Send + Sync {
 #[cfg(test)]
 pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// `HAYT_RELAY_TEXTURES_AHEAD=1` with `HAYT_LANDER=2`.
-fn switch() -> bool {
-    #[cfg(test)]
-    match FORCED.load(Relaxed) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("HAYT_RELAY_TEXTURES_AHEAD").is_ok_and(|v| v.trim() == "1");
-        if on && super::on() {
-            tracing::info!(
-                "HAYT_RELAY_TEXTURES_AHEAD=1: texture refreshes that meet a flight only through the heaps' unordered \
-                 views or its programs' reach go ahead; checked at its landing, refreshed again where it wrote"
-            );
-        }
-        on
-    })
-}
 
-/// The most refreshes kept to check at once; past it, a refresh is not
-/// counted (verify2) or waits (`=2`).
-const MOST_KEPT: usize = 256;
 
 /// A refresh that could go ahead: the flights (`=2`: numbers; verify2:
 /// fence values) whose exact write sets are still to be tested, and the
@@ -123,177 +80,13 @@ static BY_TABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static KEPT: [Mutex<Vec<Kept>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 static ANY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
-/// What `[a, b)` meets in a plan: its ranges (`written`), its kinds, its
-/// programs' reach (`programs`); `looked`: the plan is the exact set.
-fn class_of(written: &[(usize, usize)], kinds: &[(usize, usize, u8)], programs: bool, looked: bool, a: usize, b: usize) -> Option<usize> {
-    let in_plan = touches(written, a, b);
-    if !in_plan {
-        return programs.then_some(PROGRAMS);
-    }
-    if looked {
-        return Some(LOOKED);
-    }
-    let met = |kind: u8| kinds.iter().any(|&(x, y, k)| k == kind && x < b && a < y);
-    Some(if met(KIND_DECLARED) {
-        DECLARED
-    } else if met(KIND_MARKED) {
-        MARKED
-    } else if met(KIND_HEAPS) {
-        HEAPS
-    } else {
-        OTHER
-    })
-}
 
-/// [`class_of`] for a flight in the air (`relay::textures`'s test,
-/// `programs::may_write`: its plan, or its programs' reach until its
-/// landing).
-fn class(f: &Flight, a: usize, b: usize) -> Option<usize> {
-    class_of(&f.written, &f.plan.kinds, programs::meet(f, a, b), f.looked, a, b)
-}
 
-/// [`class_of`] for a submission given in `verify2`'s bookkeeping.
-fn class_planned(p: &Planned, a: usize, b: usize) -> Option<usize> {
-    let programs = match &p.programs {
-        Some(reach) => reach.iter().any(|r| touches(r, a, b)),
-        None => p.everywhere,
-    };
-    class_of(&p.written, &p.kinds, programs, false, a, b)
-}
 
-/// One refresh judged against the flights in the air: whether it met one,
-/// the first reason it waits (none: it could go ahead), whether a flight
-/// it met had it through the programs' reach, the flights met, the ranges
-/// that met one.
-#[derive(Default)]
-struct Verdict {
-    met: bool,
-    wait: Option<usize>,
-    programs: bool,
-    of: Vec<u64>,
-    ranges: Vec<(usize, usize)>,
-    textures: Vec<Weak<dyn Stale>>,
-}
 
-impl Verdict {
-    /// Flight `of` met `range` (`first`: the first flight this texture
-    /// met) as `class`.
-    fn add(&mut self, of: u64, class: usize, range: (usize, usize), first: bool, texture: Option<&Weak<dyn Stale>>) {
-        self.met = true;
-        if class > HEAPS {
-            self.wait.get_or_insert(class);
-        }
-        self.programs |= class == PROGRAMS;
-        if !self.of.contains(&of) {
-            self.of.push(of);
-        }
-        if first {
-            self.ranges.push(range);
-            self.textures.extend(texture.cloned());
-        }
-    }
 
-    /// Counted for `mode`; whether it could go ahead.
-    fn count(&self, mode: usize) -> bool {
-        if !self.met {
-            return false;
-        }
-        let c = &COUNTS[mode];
-        c[MET].fetch_add(1, Relaxed);
-        match self.wait {
-            Some(why) => {
-                c[why + 1].fetch_add(1, Relaxed);
-                false
-            }
-            None => {
-                c[if self.programs { PROGRAMS } else { HEAPS } + 1].fetch_add(1, Relaxed);
-                COULD_ALL[mode].fetch_add(1, Relaxed);
-                true
-            }
-        }
-    }
-}
 
-/// Keeps `v`'s flights and ranges for `mode`'s check; false if too many
-/// are kept.
-fn keep(mode: usize, v: Verdict) -> bool {
-    let mut kept = KEPT[mode].lock().unwrap_or_else(|e| e.into_inner());
-    if kept.len() >= MOST_KEPT {
-        COUNTS[mode][FULL].fetch_add(1, Relaxed);
-        return false;
-    }
-    kept.push(Kept { of: v.of, ranges: v.ranges, textures: v.textures });
-    ANY[mode].store(true, Relaxed);
-    true
-}
 
-/// Textures about to be brought up to date (each with its title memory
-/// start and bytes; from `texture::refresh_all`): counted; with the rule, one
-/// whose every flight met could go ahead does not wait (kept to check at
-/// their landings); else the gate as before.
-pub(crate) fn before_refresh<'a, T: Stale + 'static>(work: impl Iterator<Item = (&'a Arc<T>, (usize, usize))> + Clone) {
-    let ranges = work.clone().map(|(_, r)| r);
-    if super::verifying() {
-        verify_refresh(ranges.clone());
-    } else if super::on() && super::in_air() {
-        let ahead = switch();
-        let v = {
-            let l = line();
-            let mut v = Verdict::default();
-            for (texture, (at, n)) in work {
-                let r = (at, at.saturating_add(n));
-                let mut weak: Option<Weak<dyn Stale>> = None;
-                for f in &l.flights {
-                    if let Some(c) = class(f, r.0, r.1) {
-                        let first = weak.is_none();
-                        let w = weak.get_or_insert_with(|| Arc::downgrade(texture) as Weak<dyn Stale>);
-                        v.add(f.seq, c, r, first, ahead.then_some(&*w));
-                    }
-                }
-            }
-            v
-        };
-        let textures = v.ranges.len() as u64;
-        if v.count(0) {
-            if !ahead {
-                COUNTS[0][OFF].fetch_add(1, Relaxed);
-            } else if keep(0, v) {
-                COUNTS[0][GONE].fetch_add(1, Relaxed);
-                COUNTS[0][TEXTURES].fetch_add(textures, Relaxed);
-                return;
-            }
-        }
-    }
-    lander::textures(ranges);
-}
-
-/// `verify2`: a refresh judged against the submissions given and not
-/// landed yet in the bookkeeping; one that could go ahead is kept for the
-/// check at their plain landings ([`verify_landed`]).
-fn verify_refresh(ranges: impl Iterator<Item = (usize, usize)>) {
-    let v = {
-        let given = super::verify();
-        if given.given.is_empty() {
-            return;
-        }
-        let mut v = Verdict::default();
-        for (at, n) in ranges {
-            let r = (at, at.saturating_add(n));
-            let mut first = true;
-            for p in &given.given {
-                if let Some(c) = class_planned(p, r.0, r.1) {
-                    v.add(p.value, c, r, std::mem::take(&mut first), None);
-                }
-            }
-        }
-        v
-    };
-    let textures = v.ranges.len() as u64;
-    if v.count(1) && keep(1, v) {
-        COUNTS[1][GONE].fetch_add(1, Relaxed);
-        COUNTS[1][TEXTURES].fetch_add(textures, Relaxed);
-    }
-}
 
 /// Tests the kept refreshes of flight `of` (mode `mode`) against its exact
 /// write set `exact` (joined): a range it touches would be done again
@@ -388,45 +181,5 @@ pub(crate) fn counts(mode: usize) -> (u64, u64) {
     (COULD_ALL[mode].load(Relaxed), REDONE_ALL[mode].load(Relaxed))
 }
 
-/// A mode's part of a line, per frame since the last one.
-fn part(mode: usize, frames: f64, title: &str) -> String {
-    let f = frames.max(1.0);
-    let c: Vec<f64> = COUNTS[mode].iter().map(|a| a.swap(0, Relaxed) as f64 / f).collect();
-    let kept = KEPT[mode].lock().unwrap_or_else(|e| e.into_inner()).len();
-    format!(
-        "; {title}: {:.1} texture refreshes met a flight in the air, {:.1} could go ahead ({:.1} programs' reach, {:.1} \
-         heaps' unordered views), {:.1} gone ahead ({:.1} textures), {:.1} waited all the same ({:.1} switch off, {:.1} \
-         too many kept), {:.1} waited by what they met ({:.1} looked, exact; {:.1} declared or land; {:.1} marked; {:.1} \
-         other); ranges checked against the exact write set {:.1}, touched (to refresh again) {:.2} ({:.1} pages; expected \
-         0 or near 0; since the start {}), {kept} kept to check",
-        c[MET],
-        c[PROGRAMS + 1] + c[HEAPS + 1],
-        c[PROGRAMS + 1],
-        c[HEAPS + 1],
-        c[GONE],
-        c[TEXTURES],
-        c[OFF] + c[FULL],
-        c[OFF],
-        c[FULL],
-        c[LOOKED + 1] + c[DECLARED + 1] + c[MARKED + 1] + c[OTHER + 1],
-        c[LOOKED + 1],
-        c[DECLARED + 1],
-        c[MARKED + 1],
-        c[OTHER + 1],
-        c[CHECKED],
-        c[REDONE],
-        c[PAGES],
-        REDONE_ALL[mode].load(Relaxed),
-    )
-}
 
-/// The `=2` relay line's part.
-pub(crate) fn line_part(frames: f64) -> String {
-    part(0, frames, "textures ahead (HAYT_RELAY_TEXTURES_AHEAD)")
-}
 
-/// The `verify2` line's part (gone ahead: kept to check at the plain
-/// landing; nothing goes ahead in that order).
-pub(crate) fn verify_part(frames: f64) -> String {
-    part(1, frames, "textures ahead (verify2: counts only, checked at the plain landings)")
-}

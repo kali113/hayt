@@ -351,49 +351,12 @@ fn flush(c: &mut [u64; COUNTERS], n: &mut u32) {
     }
 }
 
-/// Adds this thread's counts now (a list closing, tests).
-pub(super) fn flush_here() {
-    LOCAL.with_borrow_mut(|(c, n)| flush(c, n));
-}
 
 #[cfg(test)]
 pub(super) fn counted_here() -> [u64; COUNTERS] {
     LOCAL.with_borrow(|(c, _)| *c)
 }
 
-/// The 5-second line, with the switch on (`frames` since the last one).
-/// The counts of title threads that recorded fewer than 4,096 lookups since
-/// their last flush come in a later line.
-pub(crate) fn log(frames: f64) {
-    let mode = mode();
-    if mode == 0 {
-        return;
-    }
-    flush_here();
-    let v: [f64; COUNTERS] = std::array::from_fn(|i| COUNTED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    let share = 100.0 * v[HITS] / v[LOOKUPS].max(1.0);
-    let verify = if mode == 2 {
-        format!(
-            "; verify (hits prepared anyway): {:.1} changed the list's epochs, {:.1} added steps (both must be 0)",
-            v[VERIFY_EPOCH], v[VERIFY_STEPS]
-        )
-    } else {
-        String::new()
-    };
-    tracing::info!(
-        "table memo (HAYT_TABLE_MEMO={mode}) per frame: {:.0} table entries looked up, {:.0} remembered ({share:.1}%, \
-         {}); not remembered: {:.0} first in the list, {:.0} slot rewritten, {:.0} list changed, {:.0} copy or slot \
-         changed, {:.0} prepared every time{verify}",
-        v[LOOKUPS],
-        v[HITS],
-        if mode == 1 { "skipped" } else { "prepared anyway" },
-        v[FIRST],
-        v[REWRITTEN],
-        v[EPOCH],
-        v[CHANGED],
-        v[UNREMEMBERED],
-    );
-}
 
 #[cfg(test)]
 mod tests {
