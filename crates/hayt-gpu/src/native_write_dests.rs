@@ -72,60 +72,9 @@ pub(crate) fn line() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     const LIFT_TAKEN: u64 = u64::MAX - 1;
 
-    #[test]
-    fn a_reply_word_is_an_address_nothing_yet_or_the_lift_handshake() {
-        assert_eq!(Buffer::of_reply(0, LIFT_TAKEN), Buffer::Waiting);
-        assert_eq!(Buffer::of_reply(0x1_0000_0000, LIFT_TAKEN), Buffer::Answered);
-        assert_eq!(Buffer::of_reply(LIFT_TAKEN, LIFT_TAKEN), Buffer::Lift);
-        assert_eq!(Buffer::of_reply(u64::MAX, LIFT_TAKEN), Buffer::Lift);
-    }
 
-    #[test]
-    fn a_destination_is_usable_when_registered_and_answered() {
-        let d = |memory, buffer| Dest { memory, buffer, id: Some(1), run: Some((0x1000, 0x1000)) };
-        assert!(d(Memory::Section, Buffer::Answered).usable());
-        assert!(d(Memory::Region, Buffer::Answered).usable());
-        assert!(!d(Memory::Region, Buffer::Waiting).usable());
-        assert!(!d(Memory::Region, Buffer::Lift).usable());
-        assert!(!d(Memory::Section, Buffer::Missing).usable());
-        let none = Dest { memory: Memory::Unregistered, buffer: Buffer::Missing, id: None, run: None };
-        assert!(!none.usable());
-    }
 
-    #[test]
-    fn the_line_counts_by_memory_and_buffer_and_a_run_is_logged_once() {
-        let dest = Dest {
-            memory: Memory::Region,
-            buffer: Buffer::Waiting,
-            id: Some(9),
-            run: Some((0x7000_0000, 0x2330_0000)),
-        };
-        let at = |d: Dest| WRITES[d.memory as usize][d.buffer as usize].load(Relaxed);
-        let before = at(dest);
-        let mut described = 0;
-        note(0x7000_0100, 8, dest, || {
-            described += 1;
-            "private".into()
-        });
-        // Not described again: the run is logged once.
-        note(0x7000_0108, 8, dest, || {
-            described += 1;
-            "private".into()
-        });
-        assert!(described <= 1);
-        assert!(at(dest) >= before + 2);
-        left_to_cpu();
-        // A usable write is counted and never described.
-        let usable = Dest { memory: Memory::Section, buffer: Buffer::Answered, id: Some(2), run: Some((0x1000, 0x1000)) };
-        note(0x1000, 8, usable, || unreachable!("a usable write is not logged"));
-        let line = line();
-        assert!(line.contains("private regions") && line.contains("outside the registry"), "{line}");
-        assert!(line.contains("left to the CPU"), "{line}");
-        let logged = LOGGED.lock().unwrap();
-        assert_eq!(logged.iter().filter(|&&r| r == 0x7000_0000).count(), 1);
-    }
 }

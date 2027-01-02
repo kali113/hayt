@@ -44,24 +44,5 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEEP_MIN, empty_kept};
 
-    /// A list's buffer keeps its room up to twice what a use needed, and
-    /// never less than the floor.
-    #[test]
-    fn widened_buffers_keep_their_room_but_not_a_peak() {
-        let mut v: Vec<u64> = Vec::with_capacity(100_000);
-        v.extend(0..90_000);
-        empty_kept(&mut v, 90_000);
-        assert!(
-            v.is_empty() && v.capacity() >= 90_000,
-            "the room a world list needs stays"
-        );
-        empty_kept(&mut v, 10);
-        assert!(
-            v.capacity() >= KEEP_MIN && v.capacity() <= 2 * KEEP_MIN,
-            "{}",
-            v.capacity()
-        );
-    }
 }

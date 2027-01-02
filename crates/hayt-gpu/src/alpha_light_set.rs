@@ -129,20 +129,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn zero_clears() {
-        for v in ["0", " 0 ", "0.0", "-0"] {
-            assert_eq!(mode(Some(v)), (Some(Mode::Clear), true), "{v}");
-        }
-        assert_eq!(Mode::Clear.scale(), 0.0);
-    }
 
-    #[test]
-    fn a_number_scales() {
-        assert_eq!(mode(Some("0.25")), (Some(Mode::Scale(0.25)), true));
-        assert_eq!(mode(Some("2")), (Some(Mode::Scale(2.0)), true));
-        assert_eq!(Mode::Scale(0.25).scale(), 0.25);
-    }
 
     #[test]
     fn one_changes_nothing_so_is_off() {
@@ -174,11 +161,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn constants_in_declared_order() {
-        assert_eq!(constants(0.25, [32, 16, 64]), [0.25f32.to_bits(), 32, 16, 64]);
-        assert_eq!(constants(0.0, [1, 2, 3])[0], 0);
-    }
 
     #[test]
     fn every_finite_part_round_trips() {

@@ -26,10 +26,5 @@
 
 
 
-/// Tests: [`verify_outside`]'s pages over the run.
-#[cfg(test)]
-pub(crate) fn verify_inside() -> u64 {
-    V_INSIDE_ALL.load(Relaxed)
-}
 
 

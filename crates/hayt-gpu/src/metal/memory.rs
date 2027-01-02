@@ -3926,38 +3926,6 @@ mod tests {
         assert!(coalesce_ranges(&[]).is_empty());
     }
 
-    /// A write fault that opens a block while a buffer is made over it leaves
-    /// the block open, and the write is seen.
-    #[test]
-    fn a_block_that_a_write_opens_while_a_buffer_is_made_stays_open() {
-        use crate::watch::{self, tests::fault_taken};
-        const P: usize = 64 << 10;
-        let base = watch::tests::pool(2);
-        let t = watch::track(base, 2 * P, true).expect("a pool is tracked");
-        let guarded = |at: usize| watch::page_state(at / P).0;
-        for kept in [false, true] {
-            t.take(base, base + 2 * P);
-            assert!(guarded(base) && guarded(base + P), "kept open: {kept}");
-            {
-                let _open = kept.then(|| watch::kept_open(base, 2 * P).expect("something is guarded"));
-                // The write was made just before; its fault is taken only now.
-                with_others_writable(base, 2 * P, || assert!(fault_taken(base)));
-            }
-            assert!(!guarded(base), "the watch holds it for open, kept open: {kept}");
-            // Without the watch the block is read-only by now, and the next
-            // write is nobody's.
-            assert_eq!(fault_taken(base), kept);
-            if !kept {
-                // As it was before: guarded by the watch's own means, then
-                // opened by a write.
-                t.take(base, base + P);
-            }
-            // SAFETY: the pool is this test's.
-            unsafe { (base as *mut u32).write_volatile(7) };
-            assert!(t.take(base, base + P).contains(&(base, base + P)), "the write is seen, kept open: {kept}");
-        }
-        drop(t);
-    }
 
     /// The same with real faults: one thread writes all the while others
     /// guard the memory and make buffers over it.

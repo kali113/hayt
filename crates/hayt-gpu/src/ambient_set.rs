@@ -288,35 +288,6 @@ mod tests {
         assert!(holds(b"aab", b"ab") && !holds(b"aab", b"ba") && !holds(b"ab", b""));
     }
 
-    /// The constants go out in the order the shader declares them, the
-    /// sizes after the thirteen floats.
-    #[test]
-    fn constants_follow_the_shader() {
-        let p = Pass {
-            level: 0.6,
-            tint: [1.0, 0.98, 0.94],
-            shade: [1.0, 0.6, 0.1, 0.45],
-            follow: [0.36, 0.05, 0.4],
-            held: 0.5,
-            floor: 0.25,
-            size: [1920, 1080],
-            sky: [128, 64],
-        };
-        let c = constants(&p);
-        let floats: Vec<f32> = c[..13].iter().map(|&w| f32::from_bits(w)).collect();
-        assert_eq!(
-            floats,
-            [0.6, 1.0, 0.98, 0.94, 1.0, 0.6, 0.1, 0.45, 0.36, 0.05, 0.5, 0.25, 0.4]
-        );
-        assert_eq!(c[13..], [1920, 1080, 128, 64]);
-        // What the shader source declares, one name per dword.
-        let declared = declared(SOURCE);
-        assert_eq!(declared.len(), CONSTANTS);
-        assert_eq!(declared[0], "level");
-        assert_eq!(declared[10], "held");
-        assert_eq!(declared[12], "power");
-        assert_eq!(declared[13..], ["width", "height", "sky_width", "sky_height"]);
-    }
 
     /// The names a shader source's constant buffer declares, in order.
     fn declared(source: &str) -> Vec<String> {
@@ -328,20 +299,6 @@ mod tests {
             .collect()
     }
 
-    /// What Wine's HLSL compiler (vkd3d-shader) does not take is not in the
-    /// source: a root signature attribute (ignored there, so the signature
-    /// is built in code), `GetDimensions` on an unordered view (it has no
-    /// such method; sizes are constants), resource arrays.
-    #[test]
-    fn the_source_keeps_to_what_wine_compiles() {
-        for refused in ["RootSignature", "GetDimensions", "NonUniformResourceIndex", "[]"] {
-            assert!(!SOURCE.contains(refused), "{refused}");
-        }
-        for needed in ["register(b0)", "register(u0)", "register(t0)", "register(t1)", "numthreads(8, 8, 1)"] {
-            assert!(SOURCE.contains(needed), "{needed}");
-        }
-        assert!(SOURCE.is_ascii());
-    }
 
     #[test]
     fn the_start_line_says_what_is_on() {

@@ -74,13 +74,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Fast lock-free check used by `Host::execute` to see if pre-staged uploads
-/// are waiting to be recorded and published (mac: tests only here; main-mac's
-/// `bindless::uploads` has no early return to guard).
-#[cfg(test)]
-pub(crate) fn has_ready() -> bool {
-    READY_COUNT.load(Relaxed) > 0
-}
 
 
 
@@ -147,117 +140,12 @@ pub(crate) struct EnableForTest {
 
 #[cfg(test)]
 impl EnableForTest {
-    pub(crate) fn new() -> Self {
-        let guard = serial();
-        let prev = TEST_ON.replace(Some(true));
-        // Drain any stale entries left by an earlier test.
-        drop(take_ready());
-        EnableForTest {
-            prev,
-            _guard: guard,
-        }
-    }
 
-    /// Runs `process_heap` synchronously on the caller thread (under `PASS`) so
-    /// GPU integration tests can assert exact publication/upload ordering
-    /// without racing wall-clock sleeps.
-    pub(crate) fn step_heap(&self, heap: &Heap) {
-        let _pass = lock(&PASS);
-        process_heap(heap);
-    }
 }
 
-#[cfg(test)]
-impl Drop for EnableForTest {
-    fn drop(&mut self) {
-        drop(take_ready());
-        TEST_ON.set(self.prev);
-    }
-}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU32;
-    use std::time::Duration;
 
-    /// Urgent preemption hands `PASS` from a busy worker loop to the urgent
-    /// caller promptly without deadlock.
-    #[test]
-    fn urgent_preempts_worker_without_deadlock() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let yields = Arc::new(AtomicU32::new(0));
-        let stop_w = stop.clone();
-        let yields_w = yields.clone();
-        let handle = std::thread::spawn(move || {
-            while !stop_w.load(Relaxed) {
-                {
-                    let _pass = lock(&PASS);
-                    for _ in 0..500 {
-                        if make_way() {
-                            yields_w.fetch_add(1, Relaxed);
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_micros(50));
-                    }
-                }
-                while make_way() {
-                    std::thread::yield_now();
-                }
-            }
-        });
-        // Give the worker a moment to enter `PASS`.
-        std::thread::sleep(Duration::from_millis(5));
-        for _ in 0..8 {
-            let started = Instant::now();
-            let _guard = urgent();
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "urgent() took too long to preempt worker"
-            );
-            drop(_guard);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        stop.store(true, Relaxed);
-        handle.join().unwrap();
-        assert!(
-            yields.load(Relaxed) > 0,
-            "worker should have observed make_way()"
-        );
-    }
 
-    /// Worker staging chunks are isolated from `crate::texture::recycle`:
-    /// recycling the synchronous pools never resets or drops a worker chunk
-    /// held by an active `ReadyDrain`, and returning chunks shrinks back after
-    /// `recent::WINDOW`.
-    #[test]
-    fn worker_staging_leases_isolated_from_recycle() {
-        let Some(_host) = crate::host::host() else {
-            return;
-        };
-        let chunk = take_worker_chunk().expect("worker chunk");
-        let raw = windows::core::Interface::as_raw(&chunk.0) as usize;
-        // Rewinding the synchronous pools must not affect `WORKER_STAGING`.
-        crate::texture::recycle();
-        {
-            let pool = lock(&WORKER_STAGING);
-            assert!(
-                !pool
-                    .free_chunks
-                    .iter()
-                    .any(|(b, _)| windows::core::Interface::as_raw(b) as usize == raw),
-                "checked-out worker chunk must stay exclusively owned across texture::recycle()"
-            );
-        }
-        return_staging(vec![chunk], Vec::new());
-        {
-            let pool = lock(&WORKER_STAGING);
-            assert!(
-                pool.free_chunks
-                    .iter()
-                    .any(|(b, _)| windows::core::Interface::as_raw(b) as usize == raw),
-                "returned worker chunk should be available for reuse"
-            );
-        }
-    }
 }

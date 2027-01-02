@@ -23,20 +23,10 @@
 
 
 
-/// Tests: the slots plus 1 (1: off; 0: the environment).
-#[cfg(test)]
-pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 
 
 
 
-/// Tests: (asked, ahead of another slot's flight, ahead of its own run
-/// flight, waited, taken early since the start), not taken.
-#[cfg(test)]
-pub(crate) fn counts() -> (u64, u64, u64, u64, u64) {
-    let c = |i: usize| COUNTS[i].load(Relaxed);
-    (c(ASKED), c(AHEAD_OTHER), c(AHEAD_RAN), c(WAITED), EARLY_ALL.load(Relaxed))
-}
 

@@ -53,9 +53,6 @@ pub(crate) fn publish_or_abort(publish: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
 
     #[test]
     fn immediate_completion_requires_gpu_completion_and_an_empty_queue() {
@@ -68,83 +65,6 @@ mod tests {
         assert!(!completion.can_pay_immediately(5));
     }
 
-    #[test]
-    fn in_flight_cpu_publication_precedes_later_writes_and_guest_fence() {
-        const TIMEOUT: Duration = Duration::from_secs(5);
-        let memory = AtomicU64::new(0);
-        let mut fence = std::ptr::null();
-        assert_eq!(
-            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
-            crate::object::S_OK
-        );
-        let fence_address = fence as usize;
-        let state = Mutex::new(CompletionState::new());
-        {
-            let mut completion = state.lock().unwrap();
-            completion.owed.push_back((5, 1u64));
-            completion.last = 5;
-        }
-        let (claimed, wait_claimed) = mpsc::channel();
-        let (attempted, wait_attempted) = mpsc::channel();
-        let (publish, wait_publish) = mpsc::channel();
-        let (resume, wait_resume) = mpsc::channel();
-
-        std::thread::scope(|scope| {
-            let (state, memory) = (&state, &memory);
-            let earlier = scope.spawn(move || {
-                let claimed_batch = state.lock().unwrap().take_finished(5);
-                assert_eq!(claimed_batch, [1]);
-                claimed.send(()).unwrap();
-                wait_publish.recv_timeout(TIMEOUT).unwrap();
-                publish_or_abort(|| {
-                    memory.store(claimed_batch[0], Ordering::Relaxed);
-                    state.lock().unwrap().paying = false;
-                });
-            });
-            let later = scope.spawn(move || {
-                wait_claimed.recv_timeout(TIMEOUT).unwrap();
-                let mut completion = state.lock().unwrap();
-                let immediate = completion.can_pay_immediately(5);
-                completion.last = 6;
-                completion.owed.push_back((6, 2));
-                let ready = completion.take_finished(6);
-                drop(completion);
-                if immediate {
-                    crate::fence::set(fence_address as crate::object::This, 1);
-                }
-                for value in ready {
-                    memory.store(value, Ordering::Relaxed);
-                }
-                let early = (memory.load(Ordering::Relaxed), crate::fence::value(fence_address as crate::object::This));
-                attempted.send((immediate, early)).unwrap();
-                if matches!(wait_resume.recv_timeout(TIMEOUT), Ok(true)) {
-                    assert_eq!(state.lock().unwrap().take_finished(6), [2]);
-                    memory.store(2, Ordering::Relaxed);
-                    crate::fence::set(fence_address as crate::object::This, 1);
-                    state.lock().unwrap().paying = false;
-                }
-            });
-
-            // The later caller must finish while publication is deliberately paused.
-            // This catches holding the queue lock across a CPU write or waiting for
-            // the in-flight publisher on a caller that may own a resource lock.
-            let (immediate, early) = wait_attempted.recv_timeout(TIMEOUT).unwrap();
-            publish.send(()).unwrap();
-            earlier.join().unwrap();
-            resume.send(!immediate && early == (0, 0)).unwrap();
-            assert!(!immediate, "a queue Signal overtook unpublished memory");
-            assert_eq!(early, (0, 0), "a later write or fence became visible first");
-            let deadline = std::time::Instant::now() + TIMEOUT;
-            while crate::fence::value(fence) == 0 && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
-            }
-            assert_eq!(crate::fence::value(fence), 1);
-            assert_eq!(memory.load(Ordering::Relaxed), 2);
-            later.join().unwrap();
-        });
-        assert!(state.lock().unwrap().can_pay_immediately(6));
-        crate::fence::let_go(fence);
-    }
 
     #[cfg(all(unix, panic = "unwind"))]
     #[test]

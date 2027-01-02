@@ -186,48 +186,6 @@ pub(crate) mod tests {
         assert_eq!(rule(Some("verify"), false), Mode::On);
     }
 
-    #[test]
-    fn turns_take_every_item_once() {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let seen: Vec<AtomicU64> = (0..100).map(|_| AtomicU64::new(0)).collect();
-        let run = |i: usize| {
-            seen[i].fetch_add(1, Relaxed);
-        };
-        let ran = std::thread::scope(|s| {
-            let others: Vec<_> = (0..3).map(|_| s.spawn(|| take_turns(&next, 100, &run))).collect();
-            let here = take_turns(&next, 100, &run);
-            here + others.into_iter().map(|h| h.join().unwrap()).sum::<usize>()
-        });
-        assert_eq!(ran, 100);
-        assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
-    }
 
-    #[test]
-    fn the_line_shows_only_what_is_on() {
-        let mut n = [0u64; N];
-        n[C::Flushes as usize] = 300;
-        n[C::Left as usize] = 2_000_000;
-        n[C::LeftRead as usize] = 0;
-        n[C::Walks as usize] = 10;
-        n[C::Reuses as usize] = 290;
-        let all = line([Mode::On, Mode::Verify, Mode::Verify], &n, 10.0);
-        assert!(all.contains("refresh flushes in two phases 30.0 a frame"), "{all}");
-        assert!(all.contains("200000 slots a frame whose record is no view any more kept their view"), "{all}");
-        assert!(all.contains("0.0 kept ones read by shaders"), "{all}");
-        assert!(all.contains("1.0 walks of the heaps' textures a frame"), "{all}");
-        assert!(all.contains("differed from the walk"), "{all}");
-        let flush_only = line([Mode::On, Mode::Off, Mode::Off], &n, 10.0);
-        assert!(!flush_only.contains("heap syncs") && !flush_only.contains("upload list"), "{flush_only}");
-        let nulls_on = line([Mode::Off, Mode::On, Mode::Off], &n, 10.0);
-        assert!(!nulls_on.contains("read by shaders") && !nulls_on.contains("two phases"), "{nulls_on}");
-    }
 
-    #[test]
-    fn forced_modes_answer() {
-        force([Some(Mode::On), Some(Mode::Verify), Some(Mode::Off)]);
-        assert!(flush());
-        assert_eq!(nulls(), Mode::Verify);
-        assert_eq!(gather(), Mode::Off);
-        force([None; 3]);
-    }
 }

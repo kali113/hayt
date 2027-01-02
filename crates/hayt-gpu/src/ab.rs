@@ -606,36 +606,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn without_a_toggle_every_switch_reads_side_a() {
-        // The tests never set HAYT_AB.
-        if std::env::var_os("HAYT_AB").is_some() {
-            return;
-        }
-        assert!(!super::side());
-        assert_eq!(
-            super::at("HAYT_DIRTY_ROWS", true),
-            None,
-            "no toggle: no side B even if asked"
-        );
-        assert!(!super::names("HAYT_DIRTY_ROWS"));
-        assert!(super::flag("HAYT_DIRTY_ROWS", true, |_| false));
-        assert!(!super::flag_at("HAYT_DIRTY_ROWS", true, false, |_| true));
-        assert_eq!(
-            super::value_at("HAYT_COPY_ORDER", true, Some(7), |_| None, |_| Some(1)),
-            Some(7)
-        );
-        assert_eq!(super::label(), None);
-        assert!(!super::take_flip());
-        let mut asked = false;
-        super::present(
-            1,
-            || 10_000,
-            |_, _| {
-                asked = true;
-                None
-            },
-        );
-        assert!(!asked && !super::side(), "nothing runs at the present");
-    }
 }

@@ -95,7 +95,7 @@ pub(in crate::host) static FORCED: std::sync::atomic::AtomicBool = std::sync::at
 /// the host GPU still runs (`HAYT_FLIGHTS=1`, with `HAYT_ASYNC_SUBMIT=1`).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if FORCED.load(Relaxed) && super::tests::ours() {
+    if FORCED.load(std::sync::atomic::Ordering::Relaxed) && super::tests::ours() {
         return super::on();
     }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -210,7 +210,7 @@ fn with() -> u32 {
 /// Whether flights take zero-copy title buffers (`HAYT_FLIGHTS_WITH=alias`).
 pub(crate) fn with_alias() -> bool {
     #[cfg(test)]
-    if FORCED_ALIAS.load(Relaxed) {
+    if FORCED_ALIAS.load(std::sync::atomic::Ordering::Relaxed) {
         return on();
     }
     on() && with() & 1 != 0
@@ -255,39 +255,9 @@ pub(crate) fn with_alias() -> bool {
 
 
 
-/// E2c's counts so far (tests): changed at the checks, kept by
-/// [`crate::flights::Kept`], read beside it, brought up as told (unchanged
-/// at the check, read beside it), asks set aside and made.
-#[cfg(test)]
-pub(super) fn uploads2_counts() -> [u64; 8] {
-    let c = |i: usize| U2[i].load(Relaxed);
-    [c(U2_CHANGED), c(U2_KEPT), c(U2_KEPT + 1), c(U2_NOW), c(U2_TOLD), c(U2_TOLD + 1), c(U2_STASHED), c(U2_MADE)]
-}
 
 
-/// Textures kept for after the finish so far, by reason
-/// (`crate::flights::MET_EVERY` to `MET_OTHER`; tests).
-#[cfg(test)]
-pub(super) fn kept_for(k: usize) -> u64 {
-    CHECKS[KEPT_BY + k].load(Relaxed)
-}
 
-/// Kept textures brought up after a finish so far, and of them uploaded
-/// (tests).
-#[cfg(test)]
-pub(super) fn landed() -> (u64, u64) {
-    (LATE[1].load(Relaxed), LATE[2].load(Relaxed))
-}
 
-/// Finishes so far by every [`Why`] (tests; the frame line takes them).
-#[cfg(test)]
-pub(super) fn finished_beside() -> u64 {
-    FINISHED_BY.iter().map(|n| n.load(Relaxed)).sum()
-}
 
-/// Finishes so far for `why` (tests).
-#[cfg(test)]
-pub(super) fn finished_for(why: Why) -> u64 {
-    FINISHED_BY[why as usize].load(Relaxed)
-}
 

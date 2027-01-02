@@ -55,12 +55,6 @@ pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 
 
 
-/// Tests: refreshes that could go ahead, and ranges touched by an exact
-/// write set, over the run, per mode (0 `=2`, 1 `verify2`).
-#[cfg(test)]
-pub(crate) fn counts(mode: usize) -> (u64, u64) {
-    (COULD_ALL[mode].load(Relaxed), REDONE_ALL[mode].load(Relaxed))
-}
 
 
 

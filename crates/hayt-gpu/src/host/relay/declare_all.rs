@@ -28,9 +28,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 
-/// Tests: 1 on, 2 off, else the environment.
-#[cfg(test)]
-pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 /// Copies armed ahead (by address) for the submission that declared there.
@@ -39,11 +36,6 @@ static ANY: AtomicBool = AtomicBool::new(false);
 
 
 
-/// Tests: as [`landing`], for flights landed by hand.
-#[cfg(test)]
-pub(crate) fn landing_by_hand(seq: u64) {
-    landing(seq);
-}
 
 
 
@@ -63,9 +55,4 @@ pub(crate) fn clear(key: usize) {
 
 
 
-/// Tests: (gone ahead, waited as two declarers, premise broken) over the run.
-#[cfg(test)]
-pub(crate) fn counts() -> (u64, u64, u64) {
-    (ALL[0].load(Relaxed), ALL[1].load(Relaxed), ALL[2].load(Relaxed))
-}
 

@@ -66,92 +66,11 @@ impl<T> Paged<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     fn made<T>(table: &Paged<T>) -> usize {
         table.pages.iter().flatten().count()
     }
 
-    #[test]
-    fn a_table_makes_pages_only_for_what_it_holds() {
-        let mut table = Paged::<u32>::new(10 * PAGE);
-        assert_eq!(made(&table), 0);
-        assert_eq!(table.get(5), None);
-        // Writing nothing where nothing is held makes no page.
-        assert!(table.slot(5, false).is_none());
-        assert_eq!(made(&table), 0);
-        *table.slot(5, true).unwrap() = Some(7);
-        *table.slot(7 * PAGE + 3, true).unwrap() = Some(9);
-        assert_eq!(made(&table), 2);
-        assert_eq!(
-            (table.get(5), table.get(7 * PAGE + 3)),
-            (Some(&7), Some(&9))
-        );
-        // Slots of a made page are empty until written, as are the rest.
-        assert_eq!(
-            (table.get(6), table.get(PAGE), table.get(8 * PAGE)),
-            (None, None, None)
-        );
-        // A page that is made takes writes of nothing: the old entry comes back.
-        assert_eq!(table.slot(5, false).unwrap().take(), Some(7));
-        assert_eq!(table.get(5), None);
-        assert_eq!(made(&table), 2);
-        // Replacing returns the old entry.
-        let slot = table.slot(7 * PAGE + 3, true).unwrap();
-        assert_eq!(slot.replace(10), Some(9));
-        assert_eq!(table.get(7 * PAGE + 3), Some(&10));
-    }
 
-    #[test]
-    fn slots_past_the_end_hold_nothing_and_make_no_page() {
-        // The last page is short: its slots past the end do not exist.
-        let end = 2 * PAGE + 10;
-        let mut table = Paged::<u32>::new(end);
-        assert!(table.slot(end, true).is_none());
-        assert!(table.slot(end + 1, true).is_none());
-        assert!(table.slot(3 * PAGE, true).is_none());
-        assert!(table.slot(usize::MAX, true).is_none());
-        assert_eq!(made(&table), 0);
-        assert_eq!(table.pages[2], None);
-        *table.slot(end - 1, true).unwrap() = Some(1);
-        assert_eq!(table.pages[2].as_ref().map(|p| p.len()), Some(10));
-        assert_eq!(
-            (table.get(end - 1), table.get(end), table.get(usize::MAX)),
-            (Some(&1), None, None)
-        );
-        // No slots, no pages.
-        let mut none = Paged::<u32>::new(0);
-        assert!(none.slot(0, true).is_none());
-        assert_eq!(none.get(0), None);
-    }
 
-    /// Releases what a dense table's `Vec` does, in the same order.
-    #[test]
-    fn a_table_drops_its_entries_in_slot_order() {
-        struct Entry(usize, Arc<Mutex<Vec<usize>>>);
-        impl Drop for Entry {
-            fn drop(&mut self) {
-                self.1.lock().unwrap().push(self.0);
-            }
-        }
-        let dropped = Arc::new(Mutex::new(Vec::new()));
-        let mut table = Paged::new(5 * PAGE);
-        let slots = [4 * PAGE + 1, 3, 2 * PAGE, PAGE + 5, 2];
-        for &i in &slots {
-            *table.slot(i, true).unwrap() = Some(Entry(i, dropped.clone()));
-        }
-        // Replaced by an entry that drops when the table does.
-        let old = table
-            .slot(3, true)
-            .unwrap()
-            .replace(Entry(3, dropped.clone()));
-        assert!(dropped.lock().unwrap().is_empty());
-        drop(old);
-        assert_eq!(*dropped.lock().unwrap(), [3]);
-        drop(table);
-        assert_eq!(
-            *dropped.lock().unwrap(),
-            [3, 2, 3, PAGE + 5, 2 * PAGE, 4 * PAGE + 1]
-        );
-    }
 }

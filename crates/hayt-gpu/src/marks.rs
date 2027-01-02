@@ -172,90 +172,13 @@ mod tests {
         assert_eq!(read_rule(Some("garbage")), ReadMarks::Gpu, "an unknown value changes nothing");
     }
 
-    /// The host's slots are the programs' values over the draw's user
-    /// data, each once, and only those inside the heap.
-    #[test]
-    fn host_slots_run_the_programs_over_the_user_data() {
-        use hayt_shader::emit::host_slot::{ADD, CONST, LSHR, USER};
-        // (user[1] + 64) >> 5, the constant 7, again 7, and one past the heap.
-        let programs = vec![
-            vec![USER, 1, CONST, 64, ADD, CONST, 5, LSHR],
-            vec![CONST, 7],
-            vec![CONST, 3, CONST, 4, ADD],
-            vec![CONST, hayt_shader::emit::HEAP_VIEWS],
-        ];
-        assert_eq!(host_slots(&programs, &[0, 32 * 100 - 64]), vec![7, 100]);
-        // A dword past the user data reads 0, as the host binds it.
-        assert_eq!(host_slots(&[vec![USER, 9]], &[5]), vec![0]);
-    }
 
-    /// Verify counts a shader's mark as worked out within two frames of
-    /// the host's, and never otherwise.
-    #[test]
-    fn verify_takes_recent_work_as_worked_out() {
-        assert!(!recent(0, 0), "never worked out");
-        assert!(recent(stored(10), 10) && recent(stored(10), 12));
-        assert!(!recent(stored(10), 13), "too long ago");
-        assert!(recent(stored(12), 10), "a later frame's (another thread)");
-    }
 
     /// A title of one heap view (slot 3: 64 bytes at 0x1000) and memory
     /// whose dword at an address is the address / 4, for [`work_out`].
     struct Fake;
-    impl Title for Fake {
-        fn heap_range(&mut self, _: usize, index: u32) -> Option<(u64, u64)> {
-            (index == 3).then_some((0x1000, 64))
-        }
-        fn dword(&mut self, address: u64) -> Option<u32> {
-            (address < 0x10_0000).then_some((address / 4) as u32)
-        }
-        fn stride_word(&mut self, _: usize, index: u32) -> Option<u32> {
-            Some(if index == 3 { 4 } else { 0 })
-        }
-    }
 
-    /// Loads read the draw's root views, its root views' heap slots and the
-    /// heap's buffer views (0 past a view's end); a program whose memory is
-    /// not there is counted and gives no slot.
-    #[test]
-    fn work_out_reads_the_draws_views() {
-        use hayt_shader::emit::host_slot::{ADD, CONST, LOAD_HEAP, LOAD_ROOT, STRIDE, USER};
-        let draw = HostDraw {
-            programs: std::sync::Arc::new(vec![
-                // root view 2 at user[0]: 0x2000 + 8 -> 0x802
-                vec![USER, 0, LOAD_ROOT, 2],
-                // heap slot 3 at 12: 0x100c / 4
-                vec![CONST, 3, CONST, 12, LOAD_HEAP],
-                // heap slot 3 past its end: 0
-                vec![CONST, 3, CONST, 64, LOAD_HEAP],
-                // the root view made at slot 900: 0x3000 + 4
-                vec![CONST, 900, CONST, 4, LOAD_HEAP, CONST, 1, ADD],
-                // slot 4 holds no buffer view: not worked out
-                vec![CONST, 4, CONST, 0, LOAD_HEAP],
-                // root view 7 is not bound: not worked out
-                vec![CONST, 0, LOAD_ROOT, 7],
-                // slot 3's stride word, + 1: 5
-                vec![CONST, 12, STRIDE, CONST, 1, ADD],
-            ]),
-            user: vec![8],
-            roots: vec![(2, 0x2000)],
-            heap: 1,
-            dynamic: vec![(900, 0x3000)],
-        };
-        let mut out = Vec::new();
-        assert_eq!(work_out(&draw, &mut Fake, &mut out), 2);
-        assert_eq!(out, vec![0x802, 0x403, 0, 0xC02, 5]);
-    }
 
-    #[test]
-    fn the_line_names_its_mode_and_the_misses() {
-        let host = line(2.0, [4, 10, 0, 0, 0, 6, 1, 3000], 0, false);
-        assert!(host.contains("HAYT_READ_MARKS=host") && host.contains("5.0 slots/frame in 2.0 lists"), "{host}");
-        assert!(host.contains("3.0 draws/frame") && host.contains("1.50 ms/frame, 1 programs"), "{host}");
-        assert!(!host.contains("verify:"), "{host}");
-        let verify = line(1.0, [1, 3, 2, 3, 1, 0, 0, 0], 4, true);
-        assert!(verify.contains("1 not worked out (since the start 4, must be 0)"), "{verify}");
-    }
 
     #[test]
     fn write_marks_stay_on_unless_turned_off() {

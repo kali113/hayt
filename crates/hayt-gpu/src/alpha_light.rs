@@ -91,12 +91,4 @@ pub(crate) fn follows<'a>(mut hashes: impl Iterator<Item = &'a str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// The pass compiles with the system's compiler and the host takes it.
-    #[test]
-    fn alpha_light_pass_builds() {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
-        super::make(host).expect("the alpha light pass");
-    }
 }

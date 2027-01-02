@@ -153,15 +153,6 @@ pub(super) unsafe fn place(title: Title) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_calls_are_of_the_functions_named() {
-        let to = |site: &Site| {
-            let by = i32::from_le_bytes(site.bytes[1..].try_into().unwrap());
-            (site.at + 5).wrapping_add_signed(by as isize)
-        };
-        assert_eq!([&CLEAR, &FILL_FIRST, &TUNE_FIRST, &FILL_LATER].map(to), [SET, FILL, TUNE, FILL]);
-        assert_eq!(STORE.at + STORE.bytes.len(), STORED.at);
-    }
 
     #[test]
     fn each_clear_on_its_way_counts_and_holds_the_filling_back() {

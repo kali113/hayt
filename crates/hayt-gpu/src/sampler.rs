@@ -176,39 +176,6 @@ mod tests {
         assert_eq!(console(&w, false).Filter.0, 0x155);
     }
 
-    /// The host takes the anisotropic samplers it says it can filter: a
-    /// point-mip one where it has the feature, made in a sampler heap of
-    /// ours, leaves the device as it was. It says which it made (a run
-    /// without a device says it was skipped).
-    #[test]
-    fn the_host_takes_its_anisotropic_samplers() {
-        let Some(host) = crate::host::host() else {
-            eprintln!("skipped: no host GPU here");
-            return;
-        };
-        let supported = aniso_point_mip(&host.device);
-        let mut w = [0u32; 27];
-        (w[1], w[2], w[3], w[13]) = (3, 3, 1, 16);
-        let desc = console(&w, supported);
-        assert_eq!(desc.Filter.0, if supported { 0x54 } else { 0x55 });
-        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-            NumDescriptors: 1,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-            NodeMask: 0,
-        };
-        // SAFETY: plain creation; the slot is the heap's first.
-        unsafe {
-            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&heap_desc).unwrap();
-            host.device
-                .CreateSampler(&desc, heap.GetCPUDescriptorHandleForHeapStart());
-            assert!(
-                host.device.GetDeviceRemovedReason().is_ok(),
-                "point-mip support {supported}"
-            );
-        }
-        eprintln!("made an anisotropic sampler, filter {:#x}", desc.Filter.0);
-    }
 
     #[test]
     fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {

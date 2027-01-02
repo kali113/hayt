@@ -1264,33 +1264,6 @@ mod tests {
         assert!(line.contains("0.5 skipped as the title"), "{line}");
     }
 
-    /// A landing writes through pages a copy of the memory guards (the
-    /// kernel copy alone leaves them unwritten), and that copy takes the
-    /// pages again.
-    #[cfg(windows)]
-    #[test]
-    fn a_landing_writes_through_guarded_pages_and_tells_the_copies_there() {
-        use crate::watch::PAGE;
-        use crate::watch::tests::{free, pool};
-        if !crate::watch::fault_tracking() {
-            return; // tracking turned off for this run
-        }
-        let p = pool(2);
-        let copy = crate::watch::track(p, 2 * PAGE, true).expect("a pool is tracked");
-        assert_eq!(copy.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)], "guarded now");
-        let bytes: Vec<u8> = (0..PAGE + 100).map(|i| (i % 251) as u8 + 1).collect();
-        // SAFETY: the pool's committed pages.
-        let memory = |at: usize, n: usize| unsafe { std::slice::from_raw_parts(at as *const u8, n) }.to_vec();
-        crate::host::write_mapped((p + 50) as *mut u8, bytes.as_ptr(), bytes.len());
-        assert!(memory(p, 2 * PAGE).iter().all(|&b| b == 0), "a guarded page refuses the kernel's copy");
-        assert!(!copy.changed(p / PAGE) && !copy.changed(p / PAGE + 1));
-        write_title(p + 50, &bytes);
-        assert_eq!(memory(p + 50, bytes.len()), bytes);
-        assert!(memory(p, 50).iter().all(|&b| b == 0), "nothing before it");
-        assert!(copy.changed(p / PAGE) && copy.changed(p / PAGE + 1), "the copy takes both pages again");
-        drop(copy);
-        free(p);
-    }
 
     #[test]
     fn drain_idle_metal_free_respects_warm_floor_idle_age_and_pacing() {

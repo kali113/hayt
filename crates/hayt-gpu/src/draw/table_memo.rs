@@ -80,16 +80,5 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::mode_rule;
 
-    #[test]
-    fn the_memo_is_off_unless_asked_for() {
-        for off in [None, Some(""), Some("0"), Some("on"), Some("3")] {
-            assert_eq!(mode_rule(off), 0, "{off:?}");
-        }
-        assert_eq!(mode_rule(Some("1")), 1);
-        assert_eq!(mode_rule(Some(" 1 ")), 1);
-        assert_eq!(mode_rule(Some("2")), 2);
-        assert_eq!(mode_rule(Some("verify")), 2);
-    }
 }

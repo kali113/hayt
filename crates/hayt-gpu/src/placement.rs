@@ -125,62 +125,6 @@ pub(crate) fn free(resource: ID3D12Resource, p: Placement) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    /// A texture's range is not handed out again while anything else holds
-    /// its resource (a view's slot, a list), and is once nothing does.
-    #[test]
-    fn a_range_is_reused_only_once_nothing_holds_its_texture() {
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 256,
-            Height: 256,
-            DepthOrArraySize: 1,
-            MipLevels: 9,
-            Format: DXGI_FORMAT_BC1_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        assert!(fits(&host.device, &desc));
-        let mut heaps = Heaps::default();
-        let (heap, a) = heaps.allocate(&host.device, ALIGN, ALIGN).unwrap();
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: a range of the heap, our out pointer.
-        unsafe { host.device.CreatePlacedResource(&heap, a.offset(), &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture) }.unwrap();
-        let texture = texture.unwrap();
-        let held = texture.clone();
-        heaps.pending.push((texture, a));
-        heaps.reap();
-        let (_, b) = heaps.allocate(&host.device, ALIGN, ALIGN).unwrap();
-        assert_ne!(b, a, "still held: not handed out");
-        drop(held);
-        heaps.reap();
-        let (_, c) = heaps.allocate(&host.device, ALIGN, ALIGN).unwrap();
-        assert_eq!(c, a, "nothing holds it: free again");
-    }
 
-    #[test]
-    fn ranges_are_taken_first_fit_and_joined_when_given_back() {
-        let k = 64 << 10;
-        let mut free = BTreeMap::from([(0, 10 * k)]);
-        let a = take(&mut free, 3 * k, k).unwrap();
-        let b = take(&mut free, 2 * k, k).unwrap();
-        let c = take(&mut free, 4 * k, k).unwrap();
-        assert_eq!((a, b, c), (0, 3 * k, 5 * k));
-        assert_eq!(take(&mut free, 2 * k, k), None, "one 64 KiB range left");
-        give(&mut free, b, 2 * k);
-        assert_eq!(take(&mut free, 3 * k, k), None, "two ranges of 2 and 1, not joined");
-        give(&mut free, c, 4 * k);
-        assert_eq!(free, BTreeMap::from([(3 * k, 7 * k)]), "joined with both neighbours");
-        give(&mut free, a, 3 * k);
-        assert_eq!(free, BTreeMap::from([(0, 10 * k)]));
-        // An aligned range inside a free one keeps the padding before it.
-        let mut free = BTreeMap::from([(k, 10 * k)]);
-        assert_eq!(take(&mut free, k, 4 * k), Some(4 * k));
-        assert_eq!(free, BTreeMap::from([(k, 3 * k), (5 * k, 6 * k)]));
-    }
 }

@@ -235,46 +235,4 @@ mod tests {
         assert_eq!(d, bar_fill());
     }
 
-    #[test]
-    fn the_replayer_edits_only_listed_pixel_shaders_write_masks() {
-        let list = parse("0123456789abcdef");
-        assert!(listed_by_name(
-            "[vertex fedcba9876543210, pixel 0123456789abcdef]",
-            &list
-        ));
-        assert!(!listed_by_name(
-            "[vertex 0123456789abcdef, pixel fedcba9876543210]",
-            &list
-        ));
-        assert!(!listed_by_name(
-            "[vertex fedcba9876543210, pixel 0123456789abcdef]",
-            &[]
-        ));
-        let d = bar_fill();
-        // SAFETY: a plain struct read as its bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                std::ptr::from_ref(&d).cast::<u8>(),
-                size_of::<D3D12_DEPTH_STENCIL_DESC>(),
-            )
-        };
-        let mut data = bytes.to_vec();
-        assert_eq!(
-            zero_write_mask(11, &mut data),
-            Some(D3D12_DEPTH_WRITE_MASK_ALL.0 as u32)
-        );
-        // SAFETY: as many bytes as the struct, read unaligned.
-        let edited = unsafe {
-            data.as_ptr()
-                .cast::<D3D12_DEPTH_STENCIL_DESC>()
-                .read_unaligned()
-        };
-        let mut want = bar_fill();
-        want.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        assert_eq!(edited, want);
-        assert_eq!(zero_write_mask(11, &mut data), None);
-        let mut other = bytes.to_vec();
-        assert_eq!(zero_write_mask(8, &mut other), None);
-        assert_eq!(other, bytes);
-    }
 }

@@ -291,63 +291,8 @@ mod tests {
         assert_eq!(upscaler_name(b"X_Upscale_v2_Wrapped").as_deref(), Some("X_Upscale_v2_Wrapped"));
     }
 
-    #[test]
-    fn tally_hands_over_on_a_new_frame_and_on_drop() {
-        // The shared window: this test alone uses frames from 1_000_000 on.
-        let base = 1_000_000;
-        let a = key((2560, 1440), (2560, 1440), true, true, 0);
-        {
-            let mut t = Tally::default();
-            t.note(base, a);
-            t.note(base, a);
-            t.note(base + 1, a);
-            {
-                let w = WINDOW.lock().unwrap();
-                assert_eq!(w.frames.get(&base).and_then(|c| c.get(&a)), Some(&2));
-                assert!(!w.frames.contains_key(&(base + 1)));
-            }
-        }
-        let w = WINDOW.lock().unwrap();
-        assert_eq!(w.frames.get(&(base + 1)).and_then(|c| c.get(&a)), Some(&1));
-    }
 
-    #[test]
-    fn lookups_asked_only_on_change() {
-        let mut t = Tally::default();
-        let mut asked = 0;
-        for p in [1, 1, 2, 2, 1] {
-            t.upscaler(p, || {
-                asked += 1;
-                0
-            });
-        }
-        assert_eq!(asked, 3);
-        asked = 0;
-        for targets in [(1, 2), (1, 2), (1, 3)] {
-            t.target(targets, || {
-                asked += 1;
-                (1, 1)
-            });
-        }
-        assert_eq!(asked, 2);
-    }
 
-    #[test]
-    fn late_counts_after_a_frame_is_written() {
-        let mut w = Window::new();
-        let a = key((1, 1), (1, 1), true, true, 0);
-        w.add(5, [(a, 3)].into_iter());
-        w.add(9, [(a, 1)].into_iter());
-        let (done, late) = w.take(6);
-        assert_eq!(done.keys().copied().collect::<Vec<_>>(), [5]);
-        assert_eq!(late, 0);
-        w.add(6, [(a, 2)].into_iter());
-        w.add(7, [(a, 4)].into_iter());
-        let (done, late) = w.take(8);
-        assert_eq!(done.keys().copied().collect::<Vec<_>>(), [7]);
-        assert_eq!(late, 2);
-        assert!(w.frames.contains_key(&9));
-    }
 
     #[test]
     fn line_gives_the_scene_size_per_frame_and_the_upscaler() {

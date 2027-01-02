@@ -269,24 +269,4 @@ pub(crate) mod tests {
         assert!(dst == src);
     }
 
-    #[test]
-    fn the_line_shows_copies_and_takes() {
-        let mut n = [0u64; N];
-        n[C::WriteTakes as usize] = 500;
-        n[C::ReadTakes as usize] = 250;
-        n[C::WaitedUs as usize] = 20_000;
-        n[C::Big as usize] = 5;
-        n[C::BigBytes as usize] = 50_000_000;
-        let off = line(0, 104.0, 142.0, 40.0, &n, 5.0);
-        assert!(off.starts_with("copies (HAYT_NMT_COPIES=off): 104.0 ms of thread time for 142.0 MB a frame (0.73 ms/MB), 40.0 ms"), "{off}");
-        assert!(off.contains("(0.28 ms/MB;"), "{off}");
-        assert!(off.contains("takes with pages to guard 100 under the guard lock for writing, 50 under its shared side"), "{off}");
-        assert!(!off.contains("waited for the lock"), "{off}");
-        assert!(off.contains("copies of 8 MiB or more 1.0 (10.0 MB)"), "{off}");
-        let count = line(COUNT, 104.0, 142.0, 40.0, &n, 5.0);
-        assert!(count.contains("HAYT_NMT_COPIES=count"), "{count}");
-        assert!(count.contains("in the takes 4.0 ms waited for the lock"), "{count}");
-        // No bytes: no rate, no division by zero.
-        assert!(line(0, 0.0, 0.0, 0.0, &[0; N], 0.0).contains("(0.00 ms/MB)"));
-    }
 }

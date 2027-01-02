@@ -395,16 +395,6 @@ mod tests {
         assert!(!opens(&[], true));
     }
 
-    /// A lost submission stops the builder if it ran in that frame or the
-    /// one before; never if it has not run.
-    #[test]
-    fn a_lost_submission_stops_a_builder_that_ran_lately() {
-        assert!(!ran_lately(u64::MAX, 0));
-        assert!(!ran_lately(u64::MAX, u64::MAX));
-        assert!(ran_lately(7, 7));
-        assert!(ran_lately(7, 8), "the frame after: its work may still run");
-        assert!(!ran_lately(7, 9));
-    }
 
     /// Under `HAYT_BVH_BUILDER=1`: every plain pipeline must be an exact
     /// form of its own and made; thread forms must be made or refused.

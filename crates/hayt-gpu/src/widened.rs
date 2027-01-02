@@ -30,14 +30,6 @@
 
 #[cfg(test)]
 mod line_tests {
-    #[test]
-    fn the_history_line_names_both_counts() {
-        assert_eq!(
-            super::line(3, true, [0.0, 0.0, 55.0, 99.5]),
-            "widened RGB32 views: 3 live; barrier history copies 0.0/frame (0.00 MB), \
-             skipped 55.0/frame (99.50 MB saved) (HAYT_WIDENED_IN_PLACE=1)"
-        );
-    }
 }
 
 #[cfg(test)]

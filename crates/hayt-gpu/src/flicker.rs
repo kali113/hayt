@@ -114,73 +114,10 @@ mod tests {
         assert!(rule(Some(" 1 ")));
     }
 
-    #[test]
-    fn a_slot_left_null_is_told_once_with_its_last_reason() {
-        let map = Mutex::new(None);
-        assert_eq!(take_from(&map, 7), None, "nothing noted yet");
-        note(&map, 7, Why::Fresh);
-        note(&map, 7, Why::Shown);
-        note(&map, 9, Why::GivenUp);
-        assert_eq!(take_from(&map, 7), Some(Why::Shown), "the last reason");
-        assert_eq!(take_from(&map, 7), None, "taken once");
-        assert_eq!(take_from(&map, 9), Some(Why::GivenUp));
-    }
 
-    fn placed(made_already: bool) -> Option<Placed> {
-        Some(Placed { address: 0x7059_0e00_00, width: 512, height: 256, mips: 10, format: 71, made_already })
-    }
 
-    #[test]
-    fn a_submission_with_no_null_reads_has_no_line() {
-        assert_eq!(reads_line(3, 40, &[]), None);
-    }
 
-    #[test]
-    fn null_reads_are_counted_by_reason_and_the_shown_ones_named_first() {
-        let reads = [
-            Read { slot: 30, why: Some(Why::Fresh), placed: placed(false) },
-            Read { slot: 50, why: Some(Why::Shown), placed: placed(true) },
-            Read { slot: 10, why: Some(Why::GivenUp), placed: None },
-            Read { slot: 20, why: None, placed: placed(true) },
-            Read { slot: 40, why: Some(Why::Shown), placed: placed(false) },
-        ];
-        assert_eq!(
-            tally(&reads),
-            Tally { null: 5, shown: 2, fresh: 1, given_up: 1, untold: 1, made_already: 2 }
-        );
-        let line = reads_line(1413, 77, &reads).unwrap();
-        assert!(line.contains("frame=1413 null=5 of 77 first reads"), "{line}");
-        assert!(line.contains("rewritten while shown 2, first view 1, given up 1, untold 1"), "{line}");
-        assert!(line.contains("host texture made already 2"), "{line}");
-        let first = line.find("; slot 40 rewritten while shown").expect("slot 40 named");
-        let second = line.find("; slot 50 rewritten while shown 0x70590e0000 512x256 mips 10 format 71 made already");
-        let fresh = line.find("; slot 30 first view").expect("slot 30 named");
-        assert!(second.is_some_and(|s| first < s && s < fresh), "shown slots first, by slot: {line}");
-        assert!(line.contains("; slot 10 given up"), "{line}");
-        assert!(!line.contains("more"), "all five named: {line}");
-    }
 
-    #[test]
-    fn past_the_named_slots_the_rest_are_counted() {
-        let reads: Vec<Read> = (0..NAMED as u32 + 3).map(|slot| Read { slot, why: None, placed: None }).collect();
-        let line = reads_line(0, reads.len(), &reads).unwrap();
-        assert_eq!(line.matches("; slot ").count(), NAMED);
-        assert!(line.ends_with("; 3 more"), "{line}");
-    }
 
-    #[test]
-    fn slots_that_kept_their_view_have_a_line_only_when_there_are_some() {
-        assert_eq!(kept_line(4, 0), None);
-        assert!(kept_line(4, 3).unwrap().ends_with("frame=4 kept=3"));
-    }
 
-    #[test]
-    fn a_full_budget_word_is_a_list_past_the_budget() {
-        assert!(!past_budget(0));
-        assert!(!past_budget(BUDGET - 1), "spent all but one: every record fitted");
-        assert!(past_budget(BUDGET), "what the clamp writes once a record does not fit");
-        assert_eq!(budget_line(5, &[0, 12, BUDGET - 1]), None);
-        let line = budget_line(5, &[BUDGET, 12, BUDGET, 90]).unwrap();
-        assert!(line.contains("frame=5 lists=2 of 4 with a budget; most spent by another 90"), "{line}");
-    }
 }

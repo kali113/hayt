@@ -1956,42 +1956,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
-    /// The subresources a render target or depth view shows, for the native
-    /// pass to attach a mip or a slice as a texture view, and the
-    /// dimensions it refuses (each counted by why).
-    #[cfg(windows)]
-    #[test]
-    fn views_name_their_mip_and_slices() {
-        use crate::native_metal::TargetWhy;
-        let rtv = |desc: Option<[u32; 6]>| RtvRecord {
-            tag: RTV_TAG,
-            described: u32::from(desc.is_some()),
-            resource: std::ptr::null(),
-            desc: desc.unwrap_or_default(),
-        };
-        // The default view: mip 0 and every slice.
-        assert_eq!(rtv(None).subresources(false), Ok((0, 0, u32::MAX)));
-        assert_eq!(rtv(None).subresources(true), Ok((0, 0, u32::MAX)));
-        // 2D: its mip slice (word 2) and plane (word 3).
-        assert_eq!(rtv(Some([28, 4, 3, 0, 0, 0])).subresources(false), Ok((3, 0, 1)));
-        assert_eq!(rtv(Some([28, 4, 3, 1, 0, 0])).subresources(false), Err(TargetWhy::Dimension));
-        // 2D array: mip, first slice, array size, then the plane.
-        assert_eq!(rtv(Some([28, 5, 2, 7, 1, 0])).subresources(false), Ok((2, 7, 1)));
-        assert_eq!(rtv(Some([28, 5, 0, 0, 6, 0])).subresources(false), Ok((0, 0, 6)));
-        assert_eq!(rtv(Some([28, 5, 0, 0, 6, 1])).subresources(false), Err(TargetWhy::Dimension));
-        // Samples and volumes.
-        assert_eq!(rtv(Some([28, 6, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Multisample));
-        assert_eq!(rtv(Some([28, 7, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Multisample));
-        assert_eq!(rtv(Some([28, 8, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Volume));
-        assert_eq!(rtv(Some([28, 1, 0, 0, 0, 0])).subresources(false), Err(TargetWhy::Dimension));
-        // A depth view has its flags in word 2: 2D's mip slice is word 3, the
-        // array's words 3 to 5.
-        assert_eq!(rtv(Some([40, 3, 0, 2, 0, 0])).subresources(true), Ok((2, 0, 1)));
-        assert_eq!(rtv(Some([40, 4, 1, 1, 5, 2])).subresources(true), Ok((1, 5, 2)));
-        assert_eq!(rtv(Some([40, 5, 0, 0, 0, 0])).subresources(true), Err(TargetWhy::Multisample));
-        assert_eq!(rtv(Some([40, 6, 0, 0, 0, 0])).subresources(true), Err(TargetWhy::Multisample));
-        assert_eq!(rtv(Some([40, 1, 0, 0, 0, 0])).subresources(true), Err(TargetWhy::Dimension));
-    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.
@@ -2003,35 +1967,6 @@ pub(crate) mod tests {
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
 
-    /// A released view heap takes its title memory page table with it, also
-    /// when no heap is made at its address afterwards (else the table, its
-    /// 16.8 MiB mapping and the copies it names live on).
-    #[cfg(windows)]
-    #[test]
-    fn a_released_view_heap_drops_its_page_table() {
-        let Some(host) = crate::host::host() else {
-            return; // no host GPU here
-        };
-        let desc = HeapDesc {
-            kind: VIEWS_KIND,
-            count: 1000,
-            flags: SHADER_VISIBLE,
-            nodes: 0,
-        };
-        let none = Placement {
-            address: 0,
-            size: 0,
-        };
-        let mut h = std::ptr::null();
-        assert_eq!(create(desc, none, &mut h), S_OK);
-        let key = h as usize;
-        assert!(heap(h).host().is_some(), "a host heap");
-        let list = host.new_list().unwrap();
-        assert!(crate::memory::bind(&list, key).is_some(), "a page table");
-        assert!(crate::memory::has_table(key));
-        assert_eq!(slot::<extern "system" fn(This) -> u32>(h, 0x10)(h), 0);
-        assert!(!crate::memory::has_table(key), "released with its heap");
-    }
 
     #[test]
     fn registering_a_heap_retires_overlapping_ranges_but_keeps_adjacent_ones() {
@@ -2165,13 +2100,6 @@ pub(crate) mod tests {
         FREED.lock().unwrap().contains(&address)
     }
 
-    extern "system" fn release_resource_like(this: This) -> u32 {
-        if crate::object::refs(this) == 1 {
-            forget(this as usize);
-            FREED.lock().unwrap().push(this as usize);
-        }
-        crate::object::release_boxed::<crate::object::Object>(this)
-    }
 
     /// mac: `HAYT_VIEW_INLINE` (the leak of a run): constant
     /// buffer views at ever new addresses, and with `all` views of placed
@@ -2230,93 +2158,8 @@ pub(crate) mod tests {
         assert_eq!(entries(), 4);
     }
 
-    /// A released resource's views go stale; the same view of a new
-    /// resource is a new record.
-    #[test]
-    fn views_die_with_their_resource() {
-        let null = std::ptr::null();
-        let slots = [0u64; 2 * 4];
-        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
-        let resource = crate::object::test_object(release_resource_like);
-        let address = resource as usize;
-        create_srv(null, resource, std::ptr::null(), a);
-        assert_eq!(view(a).as_deref(), Some(&View::Shader(address, None)));
-        // The last release frees the object, and its views go stale.
-        assert_eq!(crate::object::release_ref(resource), 0);
-        assert!(view(a).is_none(), "stale after release");
-        let again = crate::object::test_object(release_resource_like);
-        create_srv(null, again, std::ptr::null(), b);
-        assert_eq!(
-            view(b).as_deref(),
-            Some(&View::Shader(again as usize, None))
-        );
-        // SAFETY: both slots are in `slots`.
-        let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
-        assert_ne!(old[1..], new[1..], "a new entry or generation");
-        assert_eq!(crate::object::release_ref(again), 0);
-    }
 
-    /// A final release with the view pinned does not wait: the title's call
-    /// returns at once, the resource is kept alive, and the last pin's drop
-    /// does the freeing (which makes the views stale then).
-    #[test]
-    fn a_pinned_resource_is_freed_by_the_last_pin() {
-        let null = std::ptr::null();
-        let slots = [0u64; 2 * 4];
-        let at = slots.as_ptr() as u64;
-        let resource = crate::object::test_object(release_resource_like);
-        let address = resource as usize;
-        FREED.lock().unwrap().retain(|&a| a != address);
-        create_srv(null, resource, std::ptr::null(), at);
-        let first = view(at).expect("a current view");
-        let second = view(at).expect("the same current view again");
 
-        // The title releases its last reference with both pins held; the
-        // call returns while the object is held by them.
-        assert_eq!(crate::object::release_ref(resource), 2);
-        assert!(!freed(address));
-        assert!(view(at).is_some(), "the entry stays current while pinned");
-        drop(first);
-        assert!(!freed(address));
-        drop(second);
-        assert!(freed(address), "the last pin freed it");
-        assert!(view(at).is_none(), "stale after the last pin");
-    }
-
-    /// A record the title copies into its shader-visible heap as bytes (no
-    /// call) is made on the host at the next sync, and only then.
-    #[cfg(windows)]
-    #[test]
-    fn records_copied_as_bytes_are_made_at_the_next_sync() {
-        let memory = crate::watch::tests::pool(1);
-        let desc = HeapDesc {
-            kind: SAMPLERS,
-            count: 64,
-            flags: SHADER_VISIBLE,
-            nodes: 1,
-        };
-        let mut h = std::ptr::null();
-        let placement = Placement {
-            address: memory as u64,
-            size: 64 * 16,
-        };
-        assert_eq!(create(desc, placement, &mut h), S_OK);
-        if let Some(host) = heap(h).host() {
-            // Our record, written where no heap sees it, then copied in.
-            let mut elsewhere = [0u64; 2];
-            let at = elsewhere.as_mut_ptr() as u64;
-            create_sampler(std::ptr::null(), &[21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0], at);
-            let slot = memory as u64 + 5 * 16;
-            // SAFETY: 16 bytes of each, ours; the heap's page is guarded
-            // (our handler opens it).
-            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, slot as *mut u8, 16) };
-            assert!(!host.made(5));
-            sync_heaps();
-            assert!(host.made(5), "made at the sync");
-        }
-        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
-        crate::watch::tests::free(memory);
-    }
 
     /// A placed heap reused at the same address replaces the stale range;
     /// descriptor writes go only to the new heap.

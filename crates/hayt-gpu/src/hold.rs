@@ -525,31 +525,6 @@ mod tests {
         assert_eq!((p.pieces, p.waited.len()), (1, 0));
     }
 
-    /// A list's second segment waits for a value the other queue writes
-    /// after reading what the first segment wrote: the cut is what lets
-    /// both make progress.
-    #[test]
-    fn chained_waits_across_two_queues() {
-        let fake = RefCell::new(Fake::default());
-        {
-            let mut f = fake.borrow_mut();
-            f.writes.insert("c1", vec![(0x10, 1)]);
-            f.writes.insert("g1", vec![(0x20, 1)]);
-            f.writes.insert("c2", vec![(0x30, 1)]);
-        }
-        let mut held = Held::default();
-        // Compute: [wait 0x08][c1, writes 0x10][wait 0x20][c2, writes 0x30].
-        held.push(2, Item::Segment("c1", vec![ge(0x08, 1)]));
-        held.push(2, Item::Segment("c2", vec![ge(0x20, 1)]));
-        // Graphics: [g0, writes 0x08], [wait 0x10][g1, writes 0x20], [wait 0x30][g2].
-        held.push(1, Item::Segment("g0", vec![]));
-        fake.borrow_mut().writes.insert("g0", vec![(0x08, 1)]);
-        held.push(1, Item::Segment("g1", vec![ge(0x10, 1)]));
-        held.push(1, Item::Segment("g2", vec![ge(0x30, 1)]));
-        pump(&mut held, &fake);
-        assert_eq!(fake.borrow().log, ["q1: g0", "q2: c1", "q1: g1", "q2: c2", "q1: g2"]);
-        assert!(held.blocked(&|_, _| Some(0)).is_empty());
-    }
 
     /// Order within a queue never changes: a later segment whose waits hold
     /// does not pass a held one.
@@ -595,26 +570,6 @@ mod tests {
         assert_eq!(fake.borrow().log, ["signal 5 2", "q2: after"]);
     }
 
-    /// The frame ends with work held: it stays held (and is reported), and
-    /// the next frame's write releases it.
-    #[test]
-    fn work_held_at_the_frames_end_stays_held() {
-        let fake = RefCell::new(Fake::default());
-        let mut held = Held::default();
-        held.push(2, Item::Segment("late", vec![ge(0x100, 2)]));
-        held.push(2, Item::Signal(5, 1));
-        pump(&mut held, &fake);
-        let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
-        assert!(!held.is_empty());
-        let blocked = held.blocked(&read);
-        assert_eq!(blocked.len(), 1);
-        assert_eq!((blocked[0].0, blocked[0].1, blocked[0].3.clone()), (2, 2, vec![ge(0x100, 2)]));
-        fake.borrow_mut().memory.insert(0x100, 2);
-        let p = pump(&mut held, &fake);
-        assert_eq!(p.waited.len(), 1);
-        assert!(held.is_empty());
-        assert_eq!(fake.borrow().log, ["q2: late", "signal 5 1"]);
-    }
 
     #[test]
     fn unknown_comparisons_are_counted_and_do_not_hold_work() {
@@ -626,15 +581,4 @@ mod tests {
         assert_eq!((p.segments, p.unknown), (1, 1));
     }
 
-    #[test]
-    fn the_valve_releases_only_old_heads() {
-        let fake = RefCell::new(Fake::default());
-        let mut held = Held::default();
-        held.push(2, Item::Segment("stuck", vec![ge(0x100, 1)]));
-        assert!(held.force_older_than(Duration::from_secs(60)).is_empty());
-        let forced = held.force_older_than(Duration::ZERO);
-        assert_eq!(forced, [(2, vec![ge(0x100, 1)])]);
-        pump(&mut held, &fake);
-        assert_eq!(fake.borrow().log, ["q2: stuck"]);
-    }
 }

@@ -101,11 +101,6 @@ impl Drop for Ring {
 }
 
 
-/// Presents sent ahead over the run (tests).
-#[cfg(test)]
-pub(crate) fn ahead_all() -> u64 {
-    AHEAD_ALL.load(Relaxed)
-}
 
 
 

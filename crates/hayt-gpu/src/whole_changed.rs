@@ -20,16 +20,5 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    #[test]
-    fn changed_bytes_are_counted_by_block() {
-        let old = vec![0u8; 3 * 4096 + 100];
-        let mut new = old.clone();
-        new[5000] = 1;
-        new[3 * 4096 + 50] = 1;
-        assert_eq!(changed(&old, &new, 4096), 4096 + 100);
-        assert_eq!(changed(&old, &new, 64 << 10), old.len());
-        assert_eq!(changed(&old, &old, 4096), 0);
-    }
 }

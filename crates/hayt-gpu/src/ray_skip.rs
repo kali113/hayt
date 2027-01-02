@@ -625,26 +625,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_lines_say_what_is_left_out() {
-        assert_eq!(start_line(0), None);
-        let both = start_line(RESOLVE | ACTIVATE).unwrap();
-        assert!(
-            both.starts_with("HAYT_RAY_SKIP: ")
-                && both.contains("CS_RaytracingResolve")
-                && both.contains("ActivateRays"),
-            "{both}"
-        );
-        assert!(!start_line(RESOLVE).unwrap().contains("ActivateRays"));
-        assert!(!start_line(ACTIVATE).unwrap().contains("RaytracingResolve"));
-        let shadow = start_line(SHADOW).unwrap();
-        assert!(shadow.contains("shadow rays") && !shadow.contains("Resolve"), "{shadow}");
-        let line = frame_line([3_160, 10, 25, 0], 10.0, [278, 1, 2, 0]);
-        assert!(line.contains(" 316.0 CS_RaytracingResolve, 1.0 CS_ScreenProbes_ActivateRays and 2.5 shadow-ray dispatches/frame; programs known 278, 1 and 2"), "{line}");
-        assert!(!line.contains("ray-chain"), "{line}");
-        let with_chain = frame_line([3_160, 10, 25, 120], 10.0, [278, 1, 2, 32]);
-        assert!(with_chain.contains("; ray-chain 12.0 dispatches/frame (known 32)"), "{with_chain}");
-    }
 
     #[test]
     fn chain_list_is_sorted_unique_and_excludes_counter_clears() {

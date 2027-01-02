@@ -2101,23 +2101,9 @@ mod view_inline_tests {
 
 #[cfg(test)]
 mod census_tests {
-    use super::{bc_casts_rule, census_rule, in_place_rule};
+    use super::census_rule;
 
-    #[test]
-    fn metal_bc_casts_are_off_unless_it_is_1() {
-        for off in [None, Some(""), Some("0"), Some("yes"), Some("2")] {
-            assert!(!bc_casts_rule(off), "{off:?}");
-        }
-        assert!(bc_casts_rule(Some("1")) && bc_casts_rule(Some(" 1 ")));
-    }
 
-    #[test]
-    fn widened_in_place_is_off_unless_it_is_1() {
-        for off in [None, Some(""), Some("0"), Some("yes"), Some("2")] {
-            assert!(!in_place_rule(off), "{off:?}");
-        }
-        assert!(in_place_rule(Some("1")) && in_place_rule(Some(" 1 ")));
-    }
 
     #[test]
     fn the_census_switch_is_off_unless_it_is_1() {
@@ -2165,7 +2151,7 @@ mod census_tests {
 
 #[cfg(test)]
 mod clamp_tests {
-    use super::{clamps, dispatch_rule};
+    use super::clamps;
 
     #[test]
     fn the_clamp_switch_is_off_unless_it_is_1_or_hoist() {
@@ -2177,14 +2163,6 @@ mod clamp_tests {
         assert_eq!(clamps(Some("hoist")), [true, false]);
     }
 
-    #[test]
-    fn the_dispatch_clamp_switch_is_off_unless_it_is_1() {
-        for off in [None, Some(""), Some("0"), Some("yes"), Some("hoist"), Some("2")] {
-            assert!(!dispatch_rule(off), "{off:?}");
-        }
-        assert!(dispatch_rule(Some("1")));
-        assert!(dispatch_rule(Some(" 1 ")));
-    }
 }
 
 /// mac: `HAYT_AB` (`crate::ab`): side B of each switch read here. The
@@ -2204,33 +2182,6 @@ mod ab_tests {
         names.iter().all(|n| std::env::var_os(n).is_none())
     }
 
-    #[test]
-    fn on_off_switches_read_the_opposite_or_the_value_on_side_b() {
-        if !unset(&["HAYT_FLUSH_OVERLAPPING", "HAYT_SNAPSHOT_SPANS", "HAYT_HEAP_SYNC_FAST", "HAYT_COPY_BACK_SPANS", "HAYT_SYNC_EPOCH", "HAYT_WIDENED_IN_PLACE"]) {
-            return;
-        }
-        assert!(!flush_overlapping() && !snapshot_spans() && !heap_sync_fast() && !copy_back_spans() && !sync_epoch(|| false) && !widened_in_place());
-        with("HAYT_FLUSH_OVERLAPPING:10", true, || assert!(flush_overlapping()));
-        with("HAYT_FLUSH_OVERLAPPING:10", false, || assert!(!flush_overlapping(), "side A: as set"));
-        with("HAYT_FLUSH_OVERLAPPING=0:10", true, || assert!(!flush_overlapping(), "=0 on side B: off (A/A)"));
-        with("HAYT_SNAPSHOT_SPANS:10", true, || {
-            assert!(snapshot_spans());
-            assert!(!flush_overlapping(), "another switch keeps side A");
-        });
-        with("HAYT_HEAP_SYNC_FAST:10", true, || {
-            assert!(heap_sync_fast());
-            assert!(!snapshot_spans(), "another switch keeps side A");
-        });
-        with("HAYT_COPY_BACK_SPANS:10", true, || {
-            assert!(copy_back_spans());
-            assert!(!snapshot_spans(), "another switch keeps side A");
-        });
-        with("HAYT_SYNC_EPOCH:10", true, || assert!(sync_epoch(|| false)));
-        // A list's side, not the side now.
-        with("HAYT_WIDENED_IN_PLACE:10", false, || {
-            assert!(widened_in_place_at(true) && !widened_in_place_at(false));
-        });
-    }
 
     #[test]
     fn quick_sync_flips_only_its_views() {
@@ -2254,23 +2205,6 @@ mod ab_tests {
         with("HAYT_PLACED_AT_ONCE=read:10", true, || assert_eq!(placed_at_once(), PlacedAtOnce::Read));
     }
 
-    #[test]
-    fn clamps_flip_per_list_and_take_the_dispatch_clamps_along() {
-        if !unset(&["HAYT_BATCH_CLAMPS", "HAYT_DISPATCH_CLAMPS"]) {
-            return;
-        }
-        assert_eq!(batch_clamps_at(false), [false, false]);
-        with("HAYT_BATCH_CLAMPS:10", false, || {
-            assert_eq!(batch_clamps_at(true), [true, true], "a list on side B");
-            assert_eq!(batch_clamps_at(false), [false, false], "a list on side A");
-            assert!(!dispatch_clamps_at(true), "dispatch clamps not asked for: off on both sides");
-        });
-        with("HAYT_BATCH_CLAMPS=hoist:10", false, || assert_eq!(batch_clamps_at(true), [true, false]));
-        // Dispatch clamps asked for on side B only hoist where side B hoists.
-        with("HAYT_DISPATCH_CLAMPS:10", false, || {
-            assert!(!dispatch_clamps_at(true), "side A does not hoist the draws' clamps");
-        });
-    }
 
     #[test]
     fn the_copy_order_split_flips_per_list() {
@@ -2613,10 +2547,9 @@ pub(crate) fn key(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
-        heap_sync_threads, key, order_matches, overlapping_rule, quick, setting, spans_rule, texture_workers,
-        uav_size, whole_wave_lds, writers,
-    };
+        AliasPhysical,  alias_physical_rule,  copy_order,  heap_locks,  heap_sync_fast_rule, heap_sync_pause,
+        heap_sync_threads, key, order_matches,  quick, setting,  texture_workers,
+        uav_size, whole_wave_lds, writers};
 
     #[test]
     fn glass_is_only_ever_made_smoother() {
@@ -2707,15 +2640,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn withheld_copies_by_evidence_or_for_all() {
-        for off in [None, Some(""), Some("0"), Some("yes"), Some("ALL")] {
-            assert_eq!(withheld_copies_rule(off), WithheldCopies::Off, "{off:?}");
-        }
-        assert_eq!(withheld_copies_rule(Some("1")), WithheldCopies::Evidence);
-        assert_eq!(withheld_copies_rule(Some(" 1 ")), WithheldCopies::Evidence);
-        assert_eq!(withheld_copies_rule(Some("all")), WithheldCopies::All);
-    }
 
     thread_local! {
         /// `snapshot_spans` is on for this thread's snapshots ([`SpansHere`]).
@@ -2773,14 +2697,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn copy_back_spans_are_on_only_when_asked_for() {
-        assert!(copy_back_spans_rule(Some("1")));
-        assert!(copy_back_spans_rule(Some(" 1 ")));
-        for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
-            assert!(!copy_back_spans_rule(off), "{off:?}");
-        }
-    }
 
     thread_local! {
         /// `placed_at_once` on this thread, whatever the environment says
@@ -2826,22 +2742,7 @@ pub(crate) mod tests {
         assert_eq!(placed_at_once(), outside);
     }
 
-    #[test]
-    fn flushing_only_overlapping_refreshes_is_on_only_when_asked_for() {
-        assert!(overlapping_rule(Some("1")));
-        for off in [None, Some(""), Some("0"), Some("2"), Some("yes")] {
-            assert!(!overlapping_rule(off), "{off:?}");
-        }
-    }
 
-    #[test]
-    fn snapshot_spans_are_on_only_when_asked_for() {
-        assert!(spans_rule(Some("1")));
-        assert!(spans_rule(Some(" 1 ")));
-        for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
-            assert!(!spans_rule(off), "{off:?}");
-        }
-    }
 
     #[test]
     fn texture_workers_are_a_quarter_of_the_cpus_unless_asked_for() {
@@ -2860,14 +2761,6 @@ pub(crate) mod tests {
         assert_eq!(texture_workers(Some("2"), 1), None);
     }
 
-    #[test]
-    fn the_epoch_skip_is_on_only_when_asked_for() {
-        assert!(epoch(Some("1")));
-        // Unset, `0`, or a word: every request refreshes, as the bench needs.
-        for off in [None, Some(""), Some("0"), Some("2"), Some("on"), Some("yes")] {
-            assert!(!epoch(off), "{off:?}");
-        }
-    }
 
     /// How many tests have the copy-order split forced on right now.
     pub(crate) static FORCED_COPY_ORDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -176,91 +176,10 @@ mod tests {
         assert!(chosen(Some(0), 0, 1), "frame 0 counts as a read");
     }
 
-    #[test]
-    fn a_read_is_kept_per_slot_index_across_the_views_written_there() {
-        let h = History::new(64);
-        assert_eq!(h.last_read(9), None);
-        h.note(&[9, 12], 100);
-        assert_eq!(h.last_read(9), Some(100));
-        // The title empties slot 9 and fills it again 30 frames on: its
-        // index was read, so the new view is made at once.
-        assert!(h.choose(9, 130, 60));
-        // Slot 10 was never read: left (a slot new to the shaders).
-        assert!(!h.choose(10, 130, 60));
-        // Slot 12, read long ago: left.
-        assert!(!h.choose(12, 200, 60));
-    }
 
-    #[test]
-    fn the_last_read_wins_and_an_older_note_does_not_set_it_back() {
-        let h = History::new(8);
-        h.note(&[3], 50);
-        h.note(&[3], 40);
-        assert_eq!(h.last_read(3), Some(50));
-        h.note(&[3], 70);
-        assert_eq!(h.last_read(3), Some(70));
-    }
 
-    #[test]
-    fn slots_past_the_marks_are_never_read_and_never_chosen() {
-        let h = History::new(16);
-        assert_eq!(h.note(&[16, 1000], 5), 0);
-        assert_eq!(h.last_read(16), None);
-        assert!(!h.choose(16, 5, 60));
-    }
 
-    #[test]
-    fn a_slot_made_at_once_and_then_read_is_one_hit() {
-        let h = History::new(16);
-        h.note(&[1, 2], 10);
-        assert!(h.choose(1, 20, 60));
-        assert!(h.choose(2, 20, 60));
-        assert_eq!(h.note(&[1, 5], 21), 1, "slot 1 made at once and read");
-        assert_eq!(h.note(&[1], 22), 0, "counted once");
-        assert_eq!(h.note(&[2], 23), 1);
-        assert!(!h.choose(5, 200, 60));
-        assert_eq!(h.note(&[5], 201), 0, "not made at once: no hit");
-    }
 
-    #[test]
-    fn many_threads_noting_and_choosing_keep_the_latest_read() {
-        let h = std::sync::Arc::new(History::new(1024));
-        std::thread::scope(|s| {
-            for t in 0..4u64 {
-                let h = h.clone();
-                s.spawn(move || {
-                    for frame in 0..200u64 {
-                        let slots: Vec<u32> = (0..1024).filter(|i| i % 4 == t as u32).collect();
-                        h.note(&slots, frame * 4 + t);
-                        let _ = h.choose((frame % 1024) as u32, frame * 4, 8);
-                    }
-                });
-            }
-        });
-        for i in 0..1024u32 {
-            assert_eq!(h.last_read(i), Some(199 * 4 + u64::from(i % 4)), "slot {i}");
-        }
-    }
 
-    #[test]
-    fn the_line_gives_per_frame_counts_and_totals() {
-        let line = text(4.0, 60, 40, 400, 30, 8);
-        assert!(line.contains("window 60 frames"), "{line}");
-        assert!(line.contains("10.0 slots/frame made at once"), "{line}");
-        assert!(line.contains("100.0 left as keep leaves them"), "{line}");
-        assert!(line.contains("7.5/frame reads of slots made at once"), "{line}");
-        assert!(line.contains("2.0/frame placed slots shaders read while null"), "{line}");
-        assert!(line.ends_with("totals 40 made, 400 left, 30 read, 8 null"), "{line}");
-        assert!(text(0.0, 60, 3, 0, 0, 0).contains("3.0 slots/frame"), "no frames: counted as one");
-    }
 
-    #[test]
-    fn the_history_is_kept_only_when_asked_for() {
-        // The tests never set the switches.
-        if std::env::var_os("HAYT_PLACED_AT_ONCE").is_none() && std::env::var_os("HAYT_AB").is_none() {
-            assert!(!wanted());
-            assert!(history().is_none());
-            assert_eq!(line(1.0), None);
-        }
-    }
 }

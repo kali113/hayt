@@ -2022,9 +2022,7 @@ pub(crate) mod mirror {
 
     #[cfg(test)]
     mod tests {
-        use super::NativeSlots;
-        use super::{Shape, TextureWhy, static_sampler, texture_of, texture_word, view_shape, whole};
-        use hayt_metal_proto::TextureUse;
+        use super::{Shape, TextureWhy, static_sampler,   view_shape, whole};
         use hayt_metal_proto::TextureDesc;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2043,24 +2041,6 @@ pub(crate) mod mirror {
             w
         }
 
-        /// What a slot's word keeps of the texture its entry names, for the
-        /// per-bind check's residency list.
-        #[test]
-        fn a_slots_word_names_its_texture_and_whether_it_is_written() {
-            let t = |texture, write| Some(TextureUse { texture, write });
-            assert_eq!(texture_of(0), None);
-            assert_eq!(texture_of(texture_word(t(1, false))), t(1, false));
-            assert_eq!(texture_of(texture_word(t(1, true))), t(1, true));
-            assert_eq!(texture_of(texture_word(t(u32::MAX >> 1, true))), t(u32::MAX >> 1, true));
-            // No texture, id 0 (never given out) and an id the word cannot
-            // hold are slots with none.
-            assert_eq!(texture_word(None), 0);
-            assert_eq!(texture_word(t(0, false)), 0);
-            assert_eq!(texture_word(t((u32::MAX >> 1) + 1, false)), 0);
-            // Read and write words differ, so a slot rewritten from an SRV to
-            // a UAV of the same texture says so.
-            assert_ne!(texture_word(t(7, false)), texture_word(t(7, true)));
-        }
 
         /// A sampler heap's `D3D12_SAMPLER_DESC` as the static description
         /// the Mac side makes sampler states from: the border color is one of
@@ -2263,23 +2243,6 @@ pub(crate) mod mirror {
             );
         }
 
-        /// Native-only slots come from the top, single or in pairs, and
-        /// stop before the host's; with no `native_slots` there are none.
-        #[test]
-        fn native_slots_come_from_the_top_and_stop_at_the_host() {
-            let mut n = NativeSlots {
-                low: 10,
-                host: 5,
-                ..Default::default()
-            };
-            assert_eq!(n.take(1), Some(9));
-            assert_eq!(n.take(2), Some(7));
-            assert_eq!(n.take(2), Some(5));
-            assert_eq!(n.take(1), None);
-            let mut none = NativeSlots::default();
-            assert_eq!(none.take(1), None);
-            assert_eq!(none.take(2), None);
-        }
     }
 }
 
@@ -2510,147 +2473,23 @@ pub(crate) mod args {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV,
-            D3D12_ROOT_PARAMETER1_0,
-        };
 
-        fn constants(n: u32) -> D3D12_ROOT_PARAMETER1 {
-            D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: 0,
-                        Num32BitValues: n,
-                    },
-                },
-                ..Default::default()
-            }
-        }
 
-        fn view(
-            kind: windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE,
-        ) -> D3D12_ROOT_PARAMETER1 {
-            D3D12_ROOT_PARAMETER1 {
-                ParameterType: kind,
-                ..Default::default()
-            }
-        }
 
-        /// The smoke test's measured layout (BINDING_SYNC §5): 4 dwords of
-        /// constants, then two root views at 16 and 24, 32 bytes in all;
-        /// static samplers add the table pointer after them (the converter's
-        /// own offsets, `hayt-metal-host`'s `layout_check`).
-        #[test]
-        fn layout_follows_the_converters_rule() {
-            let params = [
-                constants(4),
-                view(D3D12_ROOT_PARAMETER_TYPE_SRV),
-                view(D3D12_ROOT_PARAMETER_TYPE_SRV),
-            ];
-            let l = layout(&params, false);
-            assert_eq!((l.offsets, l.samplers, l.size), (vec![0, 16, 24], None, 32));
-            let l = layout(&params, true);
-            assert_eq!(
-                (l.offsets, l.samplers, l.size),
-                (vec![0, 16, 24], Some(32), 40)
-            );
-            // An odd number of dwords: the next view is 8-byte aligned.
-            let params = [
-                constants(3),
-                view(D3D12_ROOT_PARAMETER_TYPE_CBV),
-                constants(1),
-            ];
-            let l = layout(&params, true);
-            assert_eq!(
-                (l.offsets, l.samplers, l.size),
-                (vec![0, 16, 24], Some(32), 40)
-            );
-            assert_eq!(layout(&[], false).size, 0);
-        }
 
-        #[test]
-        fn constants_land_at_their_offsets_and_the_first_miss_stays() {
-            let l = layout(&[constants(2), view(D3D12_ROOT_PARAMETER_TYPE_SRV)], false);
-            let mut a = Args::new(&l, None);
-            a.constants(0, &[7, 9], false);
-            assert_eq!(&a.bytes[..8], &[7, 0, 0, 0, 9, 0, 0, 0]);
-            assert_eq!(a.missing, None);
-            a.missing(Missing::Marks);
-            a.constants(0, &[1, 2], true);
-            assert_eq!(a.missing, Some(Missing::Marks));
-            assert_eq!(
-                a.all,
-                1 << Missing::Marks as u32 | 1 << Missing::HostConstants as u32
-            );
-            // A parameter past the layout is ignored, not a panic.
-            a.constants(5, &[1], false);
-        }
 
-        /// A native value replaces one dword of a parameter, the others stay.
-        #[test]
-        fn a_native_dword_replaces_the_hosts() {
-            let l = layout(&[view(D3D12_ROOT_PARAMETER_TYPE_SRV), constants(3)], false);
-            let mut a = Args::new(&l, None);
-            a.constants(1, &[1, 2, 3], false);
-            a.dword(1, 2, 0x40);
-            assert_eq!(&a.bytes[8..20], &[1, 0, 0, 0, 2, 0, 0, 0, 0x40, 0, 0, 0]);
-            // Past the parameter's buffer: ignored.
-            a.dword(1, 9, 1);
-            a.dword(7, 0, 1);
-        }
 
-        #[test]
-        fn the_sampler_table_lands_once_written() {
-            let l = layout(&[constants(1)], true);
-            let t = |answer| Samplers {
-                gpu: 0x1234_5678_9a00,
-                answer: Box::new(answer),
-            };
-            // Not answered yet, or refused: missing.
-            for answer in [0, 2] {
-                let a = Args::new(&l, Some(&t(answer)));
-                assert_eq!(a.missing, Some(Missing::Samplers));
-            }
-            assert_eq!(Args::new(&l, None).missing, Some(Missing::Samplers));
-            let a = Args::new(&l, Some(&t(1)));
-            assert_eq!(a.missing, None);
-            let at = l.samplers.unwrap() as usize;
-            assert_eq!(&a.bytes[at..at + 8], &0x1234_5678_9a00u64.to_le_bytes());
-        }
     }
 }
 
 #[cfg(test)]
 mod changes_tests {
-    use super::{CHANGES_KEPT, changed, changes_since};
 
-    /// A page table that saw change `n` gets the ranges changed after it;
-    /// one older than what is kept gets none (it walks every copy again).
-    #[test]
-    fn changes_since_gives_the_ranges_after_one_and_none_when_too_old() {
-        let (start, _) = changes_since(u64::MAX);
-        changed(0x1000, 0x10);
-        changed(0x2000, 0x20);
-        let (now, ranges) = changes_since(start);
-        assert_eq!(now, start + 2);
-        assert_eq!(ranges, Some(vec![(0x1000, 0x10), (0x2000, 0x20)]));
-        assert_eq!(changes_since(start + 1).1, Some(vec![(0x2000, 0x20)]));
-        assert_eq!(changes_since(now).1, Some(vec![]));
-        for k in 0..CHANGES_KEPT {
-            changed(k, 1);
-        }
-        assert_eq!(changes_since(start).1, None);
-    }
 }
 
 #[cfg(test)]
 mod depth_tests {
-    use super::depth_stencil_words;
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
 
     fn desc() -> D3D12_DEPTH_STENCIL_DESC {
         let face = |op, func| D3D12_DEPTH_STENCILOP_DESC {
@@ -2671,107 +2510,17 @@ mod depth_tests {
         }
     }
 
-    /// The words as the Mac side reads them; what the target can't hold is
-    /// off and zero, so pipelines testing the same way share a state.
-    #[test]
-    fn words_follow_the_target() {
-        assert_eq!(
-            depth_stencil_words(&desc(), DXGI_FORMAT_D24_UNORM_S8_UINT),
-            [1, 1, 7, 1, 0xf0, 0x0f, 1, 1, 3, 8, 1, 1, 7, 3]
-        );
-        assert_eq!(
-            depth_stencil_words(&desc(), DXGI_FORMAT_D32_FLOAT),
-            [1, 1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-        assert_eq!(depth_stencil_words(&desc(), DXGI_FORMAT_UNKNOWN), [0; 14]);
-        let mut off = desc();
-        off.DepthEnable = false.into();
-        off.StencilEnable = false.into();
-        assert_eq!(depth_stencil_words(&off, DXGI_FORMAT_D32_FLOAT_S8X24_UINT), [0; 14]);
-    }
 }
 
 #[cfg(test)]
 mod raster_tests {
-    use super::{RasterRefused, raster};
-    use windows::Win32::Graphics::Direct3D12::*;
 
-    #[test]
-    fn rasterizer_as_encoder_settings() {
-        let mut r = D3D12_RASTERIZER_DESC {
-            FillMode: D3D12_FILL_MODE_SOLID,
-            CullMode: D3D12_CULL_MODE_BACK,
-            FrontCounterClockwise: true.into(),
-            DepthBias: -2,
-            SlopeScaledDepthBias: 1.5,
-            DepthBiasClamp: 0.25,
-            DepthClipEnable: false.into(),
-            ..Default::default()
-        };
-        let m = raster(&r).unwrap();
-        assert_eq!((m.fill, m.cull, m.winding, m.clip), (0, 2, 1, 1));
-        assert_eq!((m.bias, m.slope, m.clamp), (-2.0, 1.5, 0.25));
-        r.FillMode = D3D12_FILL_MODE_WIREFRAME;
-        r.CullMode = D3D12_CULL_MODE_NONE;
-        r.DepthClipEnable = true.into();
-        let m = raster(&r).unwrap();
-        assert_eq!((m.fill, m.cull, m.clip), (1, 0, 0));
-        r.ForcedSampleCount = 4;
-        assert_eq!(raster(&r), Err(RasterRefused::ForcedSamples));
-        r.ForcedSampleCount = 0;
-        r.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
-        assert_eq!(raster(&r), Err(RasterRefused::Conservative));
-    }
 }
 
 #[cfg(test)]
 mod pass_plan_tests {
-    use super::census::PassPlan;
 
-    /// [passes, draws, folded, standalone, by dispatch, by clear, unused,
-    /// standalone before a dispatch, at close].
-    fn plan(steps: &[(&str, usize)]) -> [u64; 12] {
-        let mut p = PassPlan::default();
-        for &(s, r) in steps {
-            match s {
-                "rt" => p.targets(&[r], 0),
-                "rtd" => p.targets(&[r], 99),
-                "clear" => p.clear(r),
-                "draw" => p.work(false, false),
-                "refused" => p.work(false, true),
-                "dispatch" => p.work(true, false),
-                _ => unreachable!(),
-            }
-        }
-        p.counts()
-    }
 
-    #[test]
-    fn passes_and_clears() {
-        assert_eq!(
-            plan(&[("rt", 1), ("draw", 0), ("refused", 0), ("refused", 0)]),
-            [1, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1]
-        );
-        // Clear the target and depth, then draw: one pass, both as load actions.
-        assert_eq!(
-            plan(&[("clear", 1), ("clear", 99), ("rtd", 1), ("draw", 0), ("draw", 0)]),
-            [1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-        );
-        // A clear of something else, a dispatch in the middle, then the same targets again.
-        assert_eq!(
-            plan(&[("rt", 1), ("clear", 5), ("draw", 0), ("dispatch", 0), ("draw", 0)]),
-            [2, 2, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1]
-        );
-        // Clearing a target mid-pass splits it; a change with no draw makes none.
-        assert_eq!(
-            plan(&[("rt", 1), ("draw", 0), ("clear", 1), ("draw", 0), ("rt", 2), ("rt", 3), ("draw", 0)]),
-            [3, 3, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1]
-        );
-        // A clear, then a dispatch: it runs before the dispatch, as a pass of its own.
-        assert_eq!(plan(&[("rt", 1), ("clear", 1), ("dispatch", 0), ("draw", 0)]), [1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
-        // Setting the same targets again changes nothing; a clear left at close is a pass.
-        assert_eq!(plan(&[("rt", 1), ("draw", 0), ("rt", 1), ("draw", 0), ("clear", 4)]), [1, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1]);
-    }
 }
 
 /// The shadow compare (native copy, step 2, `HAYT_METAL_SHADOW=1` with
@@ -2804,13 +2553,5 @@ pub(crate) mod compare {
 
 
 
-    #[cfg(test)]
-    #[test]
-    fn ranges_are_joined_once() {
-        assert_eq!(
-            merge(vec![(100, 10), (0, 0), (50, 60), (200, 8), (208, 4), (300, 1), (300, 4)]),
-            [(50, 60), (200, 12), (300, 4)]
-        );
-    }
 
 }

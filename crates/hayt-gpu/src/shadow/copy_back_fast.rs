@@ -3,8 +3,6 @@
 //! Kept in its own file, apart from `shadow.rs`.
 
 
-#[cfg(test)]
-use super::MARKED_SPLIT;
 
 
 

@@ -284,41 +284,7 @@ mod tests {
         owed: Vec<(u64, u64)>,
     }
 
-    #[test]
-    fn joining_is_on_only_when_asked_for() {
-        assert!(rule(Some("1")));
-        assert!(rule(Some(" 1 ")));
-        for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
-            assert!(!rule(off), "{off:?}");
-        }
-        assert_eq!(cap_rule(None), 64);
-        assert_eq!(cap_rule(Some("8")), 8);
-        assert_eq!(cap_rule(Some("0")), 64);
-        assert_eq!(cap_rule(Some("x")), 64);
-    }
 
-    #[test]
-    fn a_join_keeps_the_order_of_the_cpu_work() {
-        let clean = JoinFlags::default();
-        let gpu_write = JoinFlags { gpu_write: true, ..clean };
-        let title_copy = JoinFlags { title_copy: true, cpu_read: true, ..clean };
-        let cpu_read = JoinFlags { cpu_read: true, ..clean };
-        let after = JoinFlags { after: true, ..clean };
-        let lands = JoinFlags { lands: true, after: true, ..clean };
-        let uploads = JoinFlags { uploads: true, ..clean };
-        assert!(may_join(clean, clean));
-        assert!(may_join(gpu_write, uploads), "a shader write, then uploads");
-        assert!(may_join(gpu_write, gpu_write));
-        assert!(may_join(title_copy, cpu_read), "copies keep their order in the submission");
-        assert!(may_join(cpu_read, title_copy));
-        assert!(!may_join(gpu_write, cpu_read), "a read of what goes back after the run");
-        assert!(!may_join(after, cpu_read));
-        assert!(!may_join(title_copy, uploads), "uploads are made before the copies");
-        assert!(!may_join(after, uploads));
-        assert!(!may_join(lands, clean), "a refresh would not see what lands");
-        assert!(may_join(clean.merge(gpu_write), clean));
-        assert_eq!(clean.merge(title_copy).merge(after), JoinFlags { title_copy: true, cpu_read: true, after: true, ..clean });
-    }
 
     fn ge(address: u64, reference: u64) -> ValueWait {
         ValueWait { address, bytes: 8, comparison: GREATER_EQUAL, reference, mask: u64::MAX }

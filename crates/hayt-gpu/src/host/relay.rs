@@ -48,8 +48,6 @@ pub(crate) mod marks;
 mod programs;
 pub(crate) mod textures_ahead;
 pub(crate) mod uploads;
-#[cfg(test)]
-pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
 
 /// Whether the relay is on (`HAYT_LANDER=2`, [`lander::mode`]).
 pub(crate) fn on() -> bool {
@@ -57,9 +55,6 @@ pub(crate) fn on() -> bool {
 }
 
 
-/// Tests: the cap, if not 0.
-#[cfg(test)]
-pub(crate) static FORCED_CAP: AtomicU64 = AtomicU64::new(0);
 
 /// Copies with their ranges (from, to) at title addresses.
 pub(crate) type ByCopy = Vec<(Arc<Shadow>, Vec<(usize, usize)>)>;
@@ -192,11 +187,6 @@ fn line() -> MutexGuard<'static, Line> {
 
 
 
-/// [`slots_planned`]'s views no list declared, over the run (tests).
-#[cfg(test)]
-pub(crate) fn slots_changed() -> u64 {
-    SLOTS_CHANGED_ALL.load(Relaxed)
-}
 
 
 
@@ -207,12 +197,6 @@ pub(crate) fn slots_changed() -> u64 {
 
 
 
-/// Tests: value waits met ahead, and words their landing found otherwise,
-/// over the run.
-#[cfg(test)]
-pub(crate) fn met_ahead_counts() -> (u64, u64) {
-    (MET_AHEAD_ALL.load(Relaxed), MET_AHEAD_OTHERWISE_ALL.load(Relaxed))
-}
 
 /// Whether a flight is in the air (given and not landed).
 pub(crate) fn in_air() -> bool {
@@ -273,12 +257,6 @@ pub(crate) fn settle(why: Why) -> bool {
 
 
 
-/// Tests: declarations gone ahead of a flight writing their copy, and those
-/// that still waited, over the run.
-#[cfg(test)]
-pub(crate) fn declare_counts() -> (u64, u64) {
-    (DECLARE_ALL[0].load(Relaxed), DECLARE_ALL[1].load(Relaxed))
-}
 
 
 
@@ -289,27 +267,8 @@ pub(crate) fn declare_counts() -> (u64, u64) {
 
 
 
-/// Tests: flight `seq` lands without a landing (a flight made by hand,
-/// whose fence value the GPU never reaches).
-#[cfg(test)]
-pub(crate) fn land_by_hand(seq: u64) {
-    let mut l = line();
-    if let Some(at) = l.flights.iter().position(|f| f.seq == seq) {
-        let f = l.flights.remove(at).expect("found");
-        l.lists = l.lists.saturating_sub(f.plan.host_lists);
-    }
-    l.landed = l.landed.max(seq);
-    AIR.store(!l.flights.is_empty(), Release);
-    drop(l);
-    LANDED.notify_all();
-}
 
 
-/// Flights given while another was in the air so far (tests).
-#[cfg(test)]
-pub(crate) fn ahead() -> u64 {
-    AHEAD_ALL.load(Relaxed)
-}
 
 // mac (`HAYT_LANDER=verify2`): the plain finish, with the relay's
 // bookkeeping beside it. Each submission left is planned as the relay plans
@@ -333,58 +292,16 @@ pub(crate) fn ahead() -> u64 {
 
 
 
-/// `verify2`, tests: pages a copy-back in the relay's order found released
-/// already, over the run.
-#[cfg(test)]
-pub(crate) fn verify_freed_early() -> u64 {
-    V_FREED_EARLY_ALL.load(Relaxed)
-}
-
-/// `verify2`, tests: the relay-order counts emptied (what earlier tests left
-/// when they changed modes with ranges pending).
-#[cfg(test)]
-pub(crate) fn verify_held_clear() {
-    let mut v = verify();
-    v.held.clear();
-    v.released.clear();
-}
-
-/// `verify2`, tests: declarations the relay lets go ahead and that still
-/// wait, since the last line (taken).
-#[cfg(test)]
-pub(crate) fn verify_declare_counts() -> (u64, u64) {
-    (VSTATS[V_DECLARE_AHEAD].swap(0, Relaxed), VSTATS[V_DECLARE_WAIT].swap(0, Relaxed))
-}
 
 
 
 
 
 
-/// `verify2`, over the run (tests; the pages still watched are looked at
-/// first): watched pages the title wrote, submissions that wrote outside
-/// their plan, pages where the title wrote over the GPU's bytes, pages the
-/// title wrote with GPU bytes no declared range keeps.
-#[cfg(test)]
-pub(crate) fn verify_found() -> (u64, u64, u64, u64) {
-    let watched = std::mem::take(&mut verify().watched);
-    verify_watched(&watched);
-    (V_WRITTEN_ALL.load(Relaxed), V_MISSED_ALL.load(Relaxed), V_OVERLAP_ALL.load(Relaxed), V_UNKEPT_ALL.load(Relaxed))
-}
-
-/// `verify2`, tests: pages written that the plan covered only through the
-/// heaps' copies, since the last line (taken).
-#[cfg(test)]
-pub(crate) fn verify_heaps() -> u64 {
-    VSTATS[V_HEAPS].swap(0, Relaxed)
-}
 
 
 
 
-/// `verify2`, tests: value waits the relay would meet ahead, since the last
-/// line (taken).
-#[cfg(test)]
-pub(crate) fn verify_ahead_count() -> u64 {
-    VSTATS[V_AHEAD].swap(0, Relaxed)
-}
+
+
+

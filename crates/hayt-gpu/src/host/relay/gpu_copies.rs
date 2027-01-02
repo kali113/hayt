@@ -23,25 +23,10 @@
 
 
 
-/// Tests: 1 off, 2 on, 3 verify (0: the environment).
-#[cfg(test)]
-pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 
-/// Tests: (done, kept by a reason in all, `=verify` checked, `=verify`
-/// bytes differed since the start).
-#[cfg(test)]
-pub(crate) fn counts() -> (u64, u64, u64, u64) {
-    let kept = (R_MOVE..=R_LIST).map(|i| COUNTS[i].load(Relaxed)).sum();
-    (COUNTS[DONE].load(Relaxed), kept, COUNTS[V_CHECKED].load(Relaxed), DIFFERED_ALL.load(Relaxed))
-}
 
-/// Tests: copies that kept the old path because a side is shown at a second address.
-#[cfg(test)]
-pub(crate) fn kept_two() -> u64 {
-    COUNTS[R_TWO].load(Relaxed)
-}
 
 
 

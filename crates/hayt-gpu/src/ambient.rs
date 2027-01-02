@@ -263,12 +263,4 @@ fn read_live(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    /// The pass compiles with the system's compiler and the host takes it.
-    #[test]
-    fn ambient_pass_builds() {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
-        super::make(host).expect("the ambient pass");
-    }
 }

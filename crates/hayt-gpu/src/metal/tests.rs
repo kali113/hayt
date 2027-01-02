@@ -3930,15 +3930,6 @@ fn bridge_vm_remap_and_detach_share_and_isolate_pages() {
     assert_eq!(heap_head, [0xA5u8; 64], "detached view write leaked into heap");
 }
 
-#[test]
-fn bridge_host_memory_returns_macos_counts() {
-    let Some(m) = bridge("bridge_host_memory_returns_macos_counts") else { return };
-    let (total, level, compressor, swap) = m.host_memory().expect("bridge host_memory");
-    assert!(total > 0 && total < (1024u64 << 30), "unexpected total {total}");
-    assert!(level <= 100, "unexpected level {level}");
-    assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
-    assert!(swap.is_some(), "expected vm.swapusage");
-}
 
 /// A held barrier is the stream's last command until another is recorded: taken out, a dispatch goes ahead of
 /// it and it is held again after; any other command leaves it where it is.

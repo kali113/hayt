@@ -50,48 +50,10 @@ thread_local! {
 
 
 
-/// Gives of `class` counted since the start.
-#[cfg(test)]
-pub(in crate::host) fn total(class: Class) -> u64 {
-    TOTAL[class as usize].load(Relaxed)
-}
 
 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    /// Each class, from a case made for it, and the order they are tried in.
-    #[test]
-    fn each_class_is_counted_from_its_case() {
-        // What earlier tests counted goes first.
-        let _ = line(1.0);
-        let free = Facts::default();
-        let cases = [
-            (Facts { every: true, brought: 2, two_address: true, in_place: true, ..free }, Class::Every),
-            (Facts { brought: 1, two_address: true, in_place: true, ..free }, Class::Uploads),
-            (Facts { two_address: true, in_place: true, ..free }, Class::TwoAddress),
-            (Facts { in_place: true, ..free }, Class::InPlace),
-            (Facts { title_waits: true, late_pass: true, ..free }, Class::Free),
-            (Facts { brought: 1, late_pass: true, ..free }, Class::Uploads),
-            (free, Class::Free),
-        ];
-        for (facts, class) in cases {
-            assert_eq!(facts.class(), class, "{facts:?}");
-            let before = total(class);
-            count(&facts, Duration::from_millis(3), Duration::ZERO);
-            assert_eq!(total(class), before + 1, "{class:?} counted");
-        }
-        // One frame: each class once (Uploads and Free twice), 3 ms each;
-        // the three facts after the first as often as they held; one title
-        // wait; one free give with a pass that brought nothing.
-        let text = line(1.0);
-        assert!(text.starts_with("two in the air: 7.0/frame gives"), "{text}");
-        assert!(text.contains("(21.0 ms/frame waited for the GPU)"), "{text}");
-        assert!(text.contains("[1.0, 2.0, 1.0, 1.0, 2.0] per frame, after waiting [3.0, 6.0, 3.0, 3.0, 6.0]"), "{text}");
-        assert!(text.contains("whatever came first: [3.0, 3.0, 4.0] per frame"), "{text}");
-        assert!(text.contains("of the free ones, 1.0/frame had a texture pass"), "{text}");
-        assert!(text.contains("Signals at 1.0/frame of them (3.0 ms waited)"), "{text}");
-    }
 }

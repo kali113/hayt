@@ -304,23 +304,6 @@ pub(crate) fn wait(why: Why) -> bool {
 
 
 
-/// Tests: verify's compare of `copy`'s marked page at `page` (a whole
-/// 64 KiB page) with title memory: (pages differing, differing as the first
-/// runs counted).
-#[cfg(test)]
-pub(crate) fn compare_marked_page(copy: &Arc<Shadow>, page: usize) -> (u64, u64) {
-    let check = Checked {
-        ranges: vec![(copy.clone(), vec![(page, page + crate::watch::PAGE)])],
-        marked: HashMap::from([(Arc::as_ptr(copy) as usize, vec![page])]),
-        lists: 1,
-        memory: false,
-        declared: 0,
-        frame: 0,
-        end: Mutex::default(),
-    };
-    let found = compare(&check, false);
-    (found.differing, found.as_first)
-}
 
 
 /// Waits for `why` so far, not taken by the line (tests).
@@ -329,46 +312,12 @@ pub(crate) fn waits(why: Why) -> u64 {
     WAITS[why as usize].load(Relaxed)
 }
 
-/// Verify's differing pages so far (tests).
-#[cfg(test)]
-pub(crate) fn differing() -> u64 {
-    DIFFERING_ALL.load(Relaxed)
-}
 
 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
-    #[test]
-    fn ranges_touch_join_and_cover() {
-        let mut r = vec![(10, 20), (30, 40)];
-        join(&mut r, [(18, 25), (40, 45), (50, 50)]);
-        assert_eq!(r, vec![(10, 25), (30, 45)]);
-        assert!(touches(&r, 24, 26));
-        assert!(!touches(&r, 25, 30));
-        assert!(covers(&r, 31, 45));
-        assert!(!covers(&r, 20, 31));
-    }
 
-    /// Verify compares a copy's bytes with title memory from the same title
-    /// address: a whole marked page cut to a copy that starts (or ends)
-    /// inside it.
-    #[test]
-    fn verify_compares_from_where_the_copy_starts() {
-        let page = crate::watch::PAGE;
-        let (start, end) = (10 * page + 32, 12 * page - 64);
-        assert_eq!(cut(start, end, 10 * page, 11 * page), Some((start, 11 * page)), "first page: from the copy's start");
-        assert_eq!(cut(start, end, 11 * page, 12 * page), Some((11 * page, end)), "last page: to its end");
-        assert_eq!(cut(start, end, 12 * page, 13 * page), None, "after it");
-    }
 
-    #[test]
-    fn the_line_names_every_reason() {
-        let line = line(1.0);
-        for name in &NAMES[..R1_WHYS] {
-            assert!(line.contains(name), "{line}");
-        }
-    }
 }

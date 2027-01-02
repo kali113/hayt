@@ -33,16 +33,5 @@ pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 
 
 
-/// Tests: reads differed since the start; reads ahead since the last line
-/// (not taken).
-#[cfg(test)]
-pub(crate) fn counts() -> (u64, u64) {
-    (CHANGED_ALL.load(Relaxed), COUNTS[AHEAD].load(Relaxed))
-}
 
-/// Tests: reads go ahead again.
-#[cfg(test)]
-pub(crate) fn reset() {
-    WAIT.store(false, Relaxed);
-}
 

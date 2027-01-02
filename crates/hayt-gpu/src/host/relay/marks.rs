@@ -39,15 +39,6 @@ pub(crate) static OLD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 #[cfg(test)]
 pub(crate) static LOOKS: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
 
-/// Tests: the slots' tails given.
-#[cfg(test)]
-static TAILS: AtomicU64 = AtomicU64::new(0);
-
-
-
-/// Tests: the slots plus 1 (1: off; 0: the environment).
-#[cfg(test)]
-pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 
@@ -61,19 +52,8 @@ pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 
-/// Tests: (looks that left the marks, pages found at the look of a flight
-/// that planned none since the start), not taken.
-#[cfg(test)]
-pub(crate) fn counts() -> (u64, u64) {
-    (COUNTS[LEFT].load(Relaxed), STRAY_ALL.load(Relaxed))
-}
 
-/// Tests: (submissions given a slot, given while an earlier one that may
-/// mark was not looked at, waited for the slot's last flight's look, slots
-/// taken early since the start, tails given), not taken.
-#[cfg(test)]
-pub(crate) fn slot_counts() -> (u64, u64, u64, u64, u64) {
-    let c = |i: usize| COUNTS[i].load(Relaxed);
-    (c(ASKED), c(AHEAD), c(WAITED), EARLY_ALL.load(Relaxed), TAILS.load(Relaxed))
-}
+
+
+
 
