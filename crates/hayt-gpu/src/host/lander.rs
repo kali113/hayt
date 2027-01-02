@@ -191,7 +191,6 @@ const LANDINGS: usize = 0;
 const LANDING_NS: usize = 1;
 const LOOK_NS: usize = 2;
 const INLINE: usize = 6;
-const OUTSIDE: usize = 7;
 /// Verify, at the landing's end (before the title is told): marked pages
 /// compared, differing; and the verify time on the submitting thread.
 const END_COMPARED: usize = 11;
@@ -469,16 +468,6 @@ fn land(work: Box<dyn FnOnce() + Send>) {
     LANDED.notify_all();
 }
 
-/// Pages written back on the lander's thread by the title-memory page-table
-/// path (`crate::memory::bind`'s work for after): known only there, from
-/// the list's page bitmap, so not in the write set and not waited for.
-/// Counted: the write set is whole only while this stays 0.
-pub(crate) fn landed_outside(pages: u64) {
-    // mac (`verify2`): the plain finish's, where the relay would land it.
-    if pages > 0 && (IS_LANDER.with(std::cell::Cell::get) || mode() == Mode::VerifyRelay) {
-        STATS[OUTSIDE].fetch_add(pages, Relaxed);
-    }
-}
 
 /// The look's time, on the finishing thread.
 pub(crate) fn looked(started: Instant) {

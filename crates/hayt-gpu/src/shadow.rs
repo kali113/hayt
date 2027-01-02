@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{HostList, host};
+use crate::host::host;
 use crate::watch::PAGE;
 
 fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
@@ -164,32 +164,8 @@ static WIDENED_RANGES: Mutex<Vec<(u64, u64, std::sync::Weak<Widened>)>> = Mutex:
 /// of a list, so the first view made after a write can still consume them.
 pub(crate) static WIDENED_ANY: AtomicBool = AtomicBool::new(false);
 
-fn live_widened() -> Vec<Arc<Widened>> {
-    let mut ranges = WIDENED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if ranges.len().is_power_of_two() {
-        ranges.retain(|(_, _, view)| view.strong_count() > 0);
-    }
-    ranges.iter().filter_map(|(_, _, view)| view.upgrade()).collect()
-}
 
-/// Every live widened view, for lists tracking which ones caught up with writes.
-pub(crate) fn widened_all() -> Vec<Arc<Widened>> {
-    live_widened()
-}
 
-/// Live widened views overlapping a title-memory range, across shadows.
-pub(crate) fn widened_in(from: usize, to: usize) -> Vec<Arc<Widened>> {
-    if from >= to {
-        return Vec::new();
-    }
-    live_widened()
-        .into_iter()
-        .filter(|view| {
-            let end = view.start.saturating_add(view.len);
-            view.start < to as u64 && (from as u64) < end
-        })
-        .collect()
-}
 
 #[cfg(test)]
 type WidenedPause = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
@@ -197,20 +173,7 @@ type WidenedPause = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
 static WIDENED_AFTER_REFRESH: Mutex<Vec<(u64, WidenedPause)>> = Mutex::new(Vec::new());
 
 impl Widened {
-    /// The normal shadow this cache was expanded from.
-    pub(crate) fn source(&self) -> Arc<Shadow> {
-        self.source.clone()
-    }
 
-    /// The whole elements of this view touched by `[from, to)`, as indices
-    /// into the widened buffer. Raw UAV writes can touch part of an element.
-    pub(crate) fn overlap(&self, from: usize, to: usize) -> Option<(usize, usize)> {
-        let start = self.start as usize;
-        let end = start.saturating_add(self.len as usize);
-        let from = from.max(start);
-        let to = to.min(end);
-        (from < to).then(|| ((from - start) / 12, (to - start).div_ceil(12)))
-    }
 
     fn refresh(&self, shadow: &Shadow, from: usize, to: usize) {
         let start = self.start as usize;
@@ -341,10 +304,6 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
-    /// The host GPU address of a title address inside the buffer.
-    pub(crate) fn gpu(&self, address: u64) -> u64 {
-        self.gpu + (address - self.start)
-    }
 
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
@@ -502,102 +461,7 @@ impl Shadow {
         }
     }
 
-    /// After a submission whose shaders wrote title memory at addresses they
-    /// computed (`crate::memory`), somewhere in the 64 KiB page at `page`:
-    /// the bytes of the page (cut to the copy) that differ from title memory
-    /// go back into it, when the title has not written the page since the
-    /// copy took it (then title memory is the copy as it was before the
-    /// submission, and what differs is what the GPU wrote). Returns the
-    /// bytes written; a page the title wrote meanwhile keeps the title's
-    /// bytes (logged once).
-    // shortcut: a page the copy holds only in part (at its ends) has no
-    // "copied" mark and is compared without the title-write check.
-    pub(crate) fn copy_back_page(&self, page: usize) -> usize {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (page.max(start), (page + PAGE).min(end));
-        if from >= to {
-            return 0;
-        }
-        if self.aliased {
-            if self.has_widened.load(Ordering::Acquire) {
-                let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-                self.refresh_widened(from, to);
-            }
-            let marked = crate::watch::notify_written(from, to - from);
-            crate::alias::noted(to - from, marked, false);
-            return 0;
-        }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-        // The normal shadow holds the GPU's bytes even when title memory
-        // already matches or cannot be written; widened views still need them.
-        if self.has_widened.load(Ordering::Acquire) {
-            self.refresh_widened(from, to);
-        }
-        // Taken early, while the submission ran: as a page the title wrote.
-        if self.kept_early(page) {
-            return 0;
-        }
-        if let Some(t) = &self.tracked
-            && t.changed(page / PAGE)
-        {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    page = format_args!("{page:#x}"),
-                    "The title and translated shaders both wrote a page of title memory in one submission: the title's bytes kept (logged once)"
-                )
-            });
-            return 0;
-        }
-        let n = to - from;
-        // SAFETY: inside the mapping; only the submitting thread writes it.
-        let host = unsafe { std::slice::from_raw_parts(self.data.add(from - start), n) };
-        let mut title = vec![0u8; n];
-        #[cfg(test)]
-        crate::copy_back_race::hook(crate::copy_back_race::Stage::BeforeRead, from);
-        if !crate::host::read_into(from as *const u8, &mut title) || title == host {
-            return 0;
-        }
-        #[cfg(test)]
-        crate::copy_back_race::hook(crate::copy_back_race::Stage::Read, from);
-        // mac: `HAYT_COPY_BACK_RACE_COUNT`: our read's digest, and whether
-        // the page faulted since the check above found it unchanged.
-        let race = crate::copy_back_race::on().then(|| self.race_unsaved(crate::copy_back_race::Path::Memory, from, &title, host));
-        {
-            let _writing = crate::watch::writing(from, n);
-            if let Some((read, faulted)) = race {
-                self.race_before_write(crate::copy_back_race::Path::Memory, from, n, read, faulted);
-            }
-            crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
-        }
-        // mac (`HAYT_RELAY_DECLARE_ALL`): an earlier flight's landing
-        // while the page is armed for a later submission: what our write
-        // saved there takes what title memory holds now.
-        if let Some(t) = &self.tracked
-            && crate::host::relay::declare_all::later(std::ptr::from_ref(self) as usize, 1)
-        {
-            t.refreshed(from, host);
-        }
-        crate::alias_verify::gpu_wrote(self, from, n);
-        #[cfg(test)]
-        crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, from);
-        // Our write is not the title's: the copy holds the page as it is.
-        if let Some(t) = &self.tracked {
-            t.taken(&[page / PAGE]);
-            if race.is_some() {
-                self.race_after_reguard(t, &[page / PAGE], crate::copy_back_race::Path::Memory);
-            }
-        }
-        n
-    }
 
-    /// Brings `len` bytes at `address` up to date when `list` is submitted,
-    /// and keeps the copy alive until the list is reset.
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        self.touch();
-        let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize);
-    }
 
     /// A view or a list asks for the copy in this frame. The refresh of
     /// every copy a page table names does not count: it would keep them all.
@@ -774,14 +638,6 @@ impl Shadow {
         self.reach
     }
 
-    /// The root view a shader reads `address` through: the byte of
-    /// `buffer` the view starts at (where the copy starts in it: 0, or a
-    /// view's `base`) and the offset of `address` from there
-    /// (`crate::draw`'s root views; `crate::alias_verify` checks views with
-    /// the same arithmetic).
-    pub(crate) fn root_place(&self, address: u64) -> (u64, u64) {
-        (self.base(), self.offset(address) - self.base())
-    }
 
     /// Where the title buffer starts in `buffer`: 0 but for runs of a shared
     /// buffer and views of a piece. Views of the buffer start there.
@@ -840,24 +696,6 @@ impl Shadow {
         (from - start, (address + len).clamp(from, end) - start)
     }
 
-    /// Shaders of `list` may write `[address, address + len)` of the copy
-    /// (unordered access): after the list's submission has run, the range
-    /// is copied back into title memory, where the title reads it; until
-    /// then no refresh copies title memory over it. Call after the
-    /// [`Shadow::refresh`] that gives the shaders the title's data.
-    ///
-    /// shortcut: what shaders wrote is found by keeping the range's bytes
-    /// before the submission (a copy per declared range and submission);
-    /// a GPU-side dirty mask would save that if big ranges make it slow.
-    ///
-    /// `marked`: the shaders mark the pages they write through this copy's
-    /// views (`hayt_shader::emit`, "Write marks"): no snapshot then, only
-    /// the pages they marked are compared ([`Shadow::copy_back_marked`]).
-    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
-        let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize, marked && self.marked());
-        list.mark_widened_write(self, address as usize, len as usize);
-    }
 
     /// At submission, after the range's refresh: a submitted list's shaders
     /// write this range. Its bytes are kept to tell later what the GPU wrote:
@@ -1428,18 +1266,6 @@ impl Shadow {
         (writes, taken)
     }
 
-    /// mac: `HAYT_COPY_BACK_RACE_COUNT` ([`crate::copy_back_race`]): the
-    /// look at `[from, from + title.len())` of a page of `path` we read as
-    /// `title` and will write over with the copy's bytes `held` where nothing
-    /// was saved: counted, checked for a stale page lost, and our read's
-    /// digest with whether the page faulted since the copy-back found it
-    /// unchanged (a title write our read holds).
-    fn race_unsaved(&self, path: crate::copy_back_race::Path, from: usize, title: &[u8], held: &[u8]) -> (u64, bool) {
-        crate::copy_back_race::looked(path);
-        crate::copy_back_race::lost_if_stale(std::ptr::from_ref(self) as usize, from, title, held);
-        let faulted = self.tracked.as_ref().is_some_and(|t| t.changed(from / PAGE));
-        (crate::copy_back_race::digest(title), faulted)
-    }
 
     /// mac: `HAYT_COPY_BACK_RACE_COUNT`: our write of the copy's bytes over
     /// `[from, from + n)` (inside one page, opened by our `writing`) is
@@ -1958,12 +1784,6 @@ fn bitmap(memory: bool) -> Option<&'static Bitmap> {
         .as_ref()
 }
 
-/// The host GPU address of the buffer views' written-pages bitmap, for the
-/// root UAV of shaders that mark their writes (`memory`: shaders that use
-/// title memory, see [`bitmap`]).
-pub(crate) fn view_writes(memory: bool) -> Option<u64> {
-    bitmap(memory).map(|b| b.gpu)
-}
 
 /// The buffer of [`view_writes`] (made if not yet): the tests, and the
 /// marks slots' tails (`crate::host::relay::marks`, `HAYT_RELAY_MARKS`).
@@ -1996,24 +1816,6 @@ pub(crate) fn take_copies(copies: [usize; 2]) {
     TAKE_COPIES.with(|c| c.set(copies));
 }
 
-/// The GPU address of the native backend's copy of [`bitmap`] (same layout:
-/// written pages, read marks, atomic lock words; all zero), for native
-/// argument buffers (`HAYT_METAL_ARGS=1`). Native work writes its marks
-/// and takes its locks there; reading them back after a native submission
-/// belongs to whole-submission native execution (superseded by `HAYT_GPU=metal`).
-pub(crate) fn native_view_writes(memory: bool) -> Option<u64> {
-    static NATIVE: [std::sync::OnceLock<Option<crate::native_metal::args::Table>>; 2] =
-        [const { std::sync::OnceLock::new() }; 2];
-    NATIVE[usize::from(memory)]
-        .get_or_init(|| {
-            crate::native_metal::args::Table::new(
-                hayt_shader::emit::VIEW_WRITES_BYTES as usize,
-                0,
-            )
-        })
-        .as_ref()
-        .map(|t| t.gpu())
-}
 
 /// Frees the lock words of emulated 64-bit atomics (`hayt_shader::emit`,
 /// "Atomic locks") in the bitmaps made so far, after a submission the host
@@ -2477,10 +2279,6 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// it changed.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The generation of [`all`]: read it before calling that.
-pub(crate) fn generation() -> u64 {
-    GENERATION.load(std::sync::atomic::Ordering::Acquire)
-}
 
 /// Epoch for [`find`]'s per-thread lookup cache; bumped on every change to
 /// `BUFFERS`, `ALIASED`, or `LOOSE` (while holding that table's write lock).

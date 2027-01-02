@@ -117,38 +117,8 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    /// One draw in `frame` (the presents so far).
-    pub(crate) fn note(&mut self, frame: u64, key: Key) {
-        if frame != self.frame {
-            self.hand_over();
-            self.frame = frame;
-        }
-        *self.counts.entry(key).or_default() += 1;
-    }
 
-    /// The upscaler of `pipeline`, asked only when it changed.
-    pub(crate) fn upscaler(&mut self, pipeline: usize, ask: impl FnOnce() -> u8) -> u8 {
-        match self.pipeline {
-            Some((p, u)) if p == pipeline => u,
-            _ => {
-                let u = ask();
-                self.pipeline = Some((pipeline, u));
-                u
-            }
-        }
-    }
 
-    /// The target size for these targets, asked only when they changed.
-    pub(crate) fn target(&mut self, targets: (usize, usize), ask: impl FnOnce() -> (u32, u32)) -> (u32, u32) {
-        match self.targets {
-            Some((t, size)) if t == targets => size,
-            _ => {
-                let size = ask();
-                self.targets = Some((targets, size));
-                size
-            }
-        }
-    }
 
     fn hand_over(&mut self) {
         if self.counts.is_empty() {
@@ -241,16 +211,6 @@ pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
     }
 }
 
-/// The upscaler a pipeline of shaders with these hashes runs ([`Key::upscaler`]).
-pub(crate) fn upscaler_of<'a>(mut hashes: impl Iterator<Item = &'a str>) -> u8 {
-    let all = UPSCALERS.lock().unwrap_or_else(|e| e.into_inner());
-    if all.is_empty() {
-        return 0;
-    }
-    hashes
-        .find_map(|h| all.iter().position(|(_, hs)| hs.iter().any(|x| x == h)))
-        .map_or(0, |i| (i + 1) as u8)
-}
 
 /// A frame was presented (`frame`: the presents so far): every 5 s, the
 /// line for the complete frames.

@@ -2543,48 +2543,8 @@ impl Host {
         first_error
     }
 
-    /// A host render target view of `resource`, valid until it is recorded.
-    pub(crate) fn rtv(
-        &self,
-        resource: &ID3D12Resource,
-        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
-        // SAFETY: a slot of our heap and a live resource.
-        unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.rtv_size) as usize;
-            self.device
-                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
-            handle
-        }
-    }
 
-    /// A slot of CPU-only views, valid until it is recorded.
-    pub(crate) fn cpu_view(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_cpu_view.fetch_add(1, Ordering::Relaxed) % RTV_RING;
-        // SAFETY: a live heap.
-        let mut handle = unsafe { self.cpu_views.GetCPUDescriptorHandleForHeapStart() };
-        handle.ptr += (slot * self.cpu_view_size) as usize;
-        handle
-    }
 
-    /// A host depth view of `resource`, valid until it is recorded.
-    pub(crate) fn dsv(
-        &self,
-        resource: &ID3D12Resource,
-        desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
-    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
-        // SAFETY: a slot of our heap and a live resource.
-        unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
-            self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
-        }
-    }
 }
 
 impl HostList {
@@ -2832,20 +2792,8 @@ impl HostList {
         self.epoch.store(next, Ordering::Relaxed);
     }
 
-    /// mac: the list's texture epoch (`HAYT_TABLE_MEMO`).
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
-    }
 
-    /// mac: the list's epoch of its refresh and slot sets.
-    pub(crate) fn deferred_epoch(&self) -> u64 {
-        self.deferred_epoch.load(Ordering::Relaxed)
-    }
 
-    /// mac: the steps the list has for submission time (the memo's check).
-    pub(crate) fn deferred_steps(&self) -> usize {
-        self.deferred().copies.len()
-    }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
@@ -2944,19 +2892,6 @@ impl HostList {
         }
     }
 
-    /// A draw or dispatch being prepared writes title texture `resource`
-    /// through unordered access: if it is of a kind copied back
-    /// (`crate::texback`), the list copies it when it closes.
-    pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource)
-            || self.deferred().back_wanted.iter().any(|t| t.owner() == resource as usize && t.valid())
-        {
-            return;
-        }
-        if let Some(target) = crate::texback::Target::new(resource) {
-            self.deferred().back_wanted.push(target);
-        }
-    }
 
     /// As the list closes: the textures its shaders wrote that are copied
     /// back go into read-back buffers (`crate::texback::record`).
@@ -2979,208 +2914,27 @@ impl HostList {
     }
 
 
-    /// mac: the list binds `name`, a program using title memory.
-    pub(crate) fn note_memory_program(&self, name: &str) {
-        let mut names = self.memory_programs.lock().unwrap_or_else(|e| e.into_inner());
-        if !names.contains(name) {
-            names.insert(name.to_owned());
-        }
-    }
 
-    /// mac: whether the draw or dispatch being recorded runs a program using
-    /// title memory ([`HostList::writer_uses_memory`]).
-    pub(crate) fn writes_memory(&self) -> bool {
-        self.memory_writer.load(Ordering::Relaxed)
-    }
 
     /// mac: the programs using title memory the list binds.
     pub(crate) fn memory_programs(&self) -> Vec<String> {
         self.memory_programs.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
     }
 
-    /// What the list's shaders write from now until the guard goes is
-    /// written by a program using title memory (`uses`) or not.
-    pub(crate) fn writer_uses_memory(&self, uses: bool) -> impl Drop + '_ {
-        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Relaxed);
-            }
-        }
-        self.memory_writer.store(uses, Ordering::Relaxed);
-        Reset(&self.memory_writer)
-    }
 
     /// A copy of ours replaced the compute root signature and pipeline.
     pub(crate) fn need_rebind(&self) {
         self.rebind.store(true, Ordering::Relaxed);
     }
 
-    /// Whether the list's compute root signature and pipeline must be set
-    /// again (once).
-    pub(crate) fn take_rebind(&self) -> bool {
-        self.rebind.swap(false, Ordering::Relaxed)
-    }
 
-    /// A widened SRV is about to be read by this list. A view first made after
-    /// an earlier barrier also needs the writes retained since this list began.
-    pub(crate) fn mark_widened_read(&self, buffer: &ID3D12Resource) {
-        let key = buffer.as_raw() as usize;
-        let ready = self
-            .widened_ready
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&key);
-        if !ready {
-            self.sync_widened();
-        }
-        // Reads need no transition: a cached view is either still common or
-        // was left shader-readable by its last widening copy.
-    }
 
-    /// A UAV wrote a shadow range that may feed a widened SRV after a later
-    /// buffer barrier. Keep writes even before the first widened view exists.
-    pub(crate) fn mark_widened_write(
-        &self,
-        shadow: &std::sync::Arc<crate::shadow::Shadow>,
-        address: usize,
-        len: usize,
-    ) {
-        if !crate::under_wine() || len == 0 {
-            return;
-        }
-        self.widened_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(WidenedEvent::Write((shadow.clone(), address, len)));
-    }
 
-    /// A heap-indexing shader may write through any of this heap's current
-    /// UAV views. Its ranges are read at the barrier, not while binding.
-    pub(crate) fn mark_widened_heap(&self, heap: &std::sync::Arc<crate::bindless::Viewed>) {
-        if !crate::under_wine() {
-            return;
-        }
-        self.widened_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(WidenedEvent::Heap(heap.clone()));
-    }
 
-    /// Keeps an exact source shadow's arena slice alive until the list resets.
-    pub(crate) fn keep_shadow(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let mut sources = self.widened_sources.lock().unwrap_or_else(|e| e.into_inner());
-        if !sources.iter().any(|other| std::sync::Arc::ptr_eq(shadow, other)) {
-            sources.push(shadow.clone());
-        }
-    }
 
-    /// After the title's buffer/UAV barrier, widen the shadow ranges written
-    /// before it so later SRVs in this submission see the UAV output.
-    pub(crate) fn sync_widened(&self) {
-        // mac: `HAYT_WIDENED_IN_PLACE=1`, without copying the history
-        // (on the list's `HAYT_AB` side, the same from reset to close).
-        if crate::mac_switches::widened_in_place_at(self.ab()) {
-            return self.sync_widened_in_place();
-        }
-        let mut pending = self.widened_pending.lock().unwrap_or_else(|e| e.into_inner());
-        let events = std::mem::take(&mut *pending);
-        let mut expanded = Vec::new();
-        // mac: with `HAYT_CENSUS_FAST=1` a heap's ranges once a barrier,
-        // where its last draw stood (`crate::census_fast::last_of_each`):
-        // every draw of a heap before the barrier stands for the same ranges,
-        // and of equal writes only the last decides what a widened view gets.
-        let last = crate::mac_switches::census_fast().then(|| {
-            crate::census_fast::last_of_each(events.iter().map(|event| match event {
-                WidenedEvent::Heap(heap) => Some(std::sync::Arc::as_ptr(heap) as usize),
-                WidenedEvent::Write(_) => None,
-            }))
-        });
-        for (k, event) in events.into_iter().enumerate() {
-            match event {
-                WidenedEvent::Write(write) => expanded.push(WidenedEvent::Write(write)),
-                WidenedEvent::Heap(_) if last.as_ref().is_some_and(|last| !last[k]) => {}
-                WidenedEvent::Heap(heap) => {
-                    // mac: the kept answer with `HAYT_CENSUS_FAST=1`.
-                    if let Some(writes) = crate::bindless::unordered_writes(&heap) {
-                        expanded.extend(writes.iter().cloned().map(WidenedEvent::Write));
-                        continue;
-                    }
-                    expanded.extend(
-                        crate::bindless::widened_writes(&heap)
-                            .into_iter()
-                            .map(WidenedEvent::Write),
-                    );
-                }
-            }
-        }
-        *pending = expanded;
-        let sampled: Vec<_> = pending
-            .iter()
-            .map(|event| match event {
-                WidenedEvent::Write(write) => write.clone(),
-                WidenedEvent::Heap(_) => unreachable!("heap events expanded above"),
-            })
-            .collect();
-        if !crate::shadow::WIDENED_ANY.load(Ordering::Acquire) {
-            self.widened_writes.lock().unwrap_or_else(|e| e.into_inner()).extend(sampled);
-            pending.clear();
-            return;
-        }
-        let ready = self.widened_ready.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if sampled.is_empty()
-            && crate::shadow::widened_all().iter().all(|view| {
-                ready.contains(&(view.buffer.as_raw() as usize))
-            })
-        {
-            return;
-        }
-        let history = self.widened_writes.lock().unwrap_or_else(|e| e.into_inner());
-        let synced = history.len();
-        let mut writes = history.clone();
-        writes.extend(sampled.iter().cloned());
-        drop(history);
-        if writes.is_empty() {
-            return;
-        }
-        crate::widened::count_history(false, writes.len());
-        let Some(views) = crate::widened::sync(self, &writes[..synced], &writes[synced..], &ready) else {
-            return;
-        };
-        self.widened_writes.lock().unwrap_or_else(|e| e.into_inner()).extend(sampled);
-        pending.clear();
-        self.widened_ready.lock().unwrap_or_else(|e| e.into_inner()).extend(views);
-    }
 
-    /// Moves widened buffers into the unordered state for widening copies.
-    pub(crate) fn widen_begin_all(&self, buffers: &[ID3D12Resource]) {
-        for buffer in buffers {
-            self.widen_state(buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        }
-    }
 
-    /// Widening copies are complete; later shaders read these buffers.
-    pub(crate) fn widen_end_all(&self, buffers: &[ID3D12Resource]) {
-        for buffer in buffers {
-            self.widen_state(buffer, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-        }
-    }
 
-    fn widen_state(&self, buffer: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
-        let key = buffer.as_raw() as usize;
-        let mut states = self.widened_states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = states.get(&key).map_or(D3D12_RESOURCE_STATE_COMMON, |(_, state)| *state);
-        if before == wanted {
-            return;
-        }
-        states.insert(key, (buffer.clone(), wanted));
-        drop(states);
-        self.keep(buffer);
-        // SAFETY: an open list and a live widened buffer.
-        unsafe {
-            self.list.ResourceBarrier(&[transition(buffer, before, wanted)]);
-        }
-    }
 
     /// Returns widened buffers to common so the CPU can refresh them before
     /// the next submission.
@@ -3258,241 +3012,32 @@ impl HostList {
         }
     }
 
-    /// Notes a pipeline the list binds.
-    fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
-    }
 
-    /// Keeps `pso` and `root` alive until the list is reset and records `name`,
-    /// deduplicated per pipeline pointer until reset.
-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
-        {
-            let mut deferred = self.deferred();
-            if !deferred.bound_pipelines.insert(pso.as_raw() as usize) {
-                return;
-            }
-            deferred.kept.push(pso.clone().into());
-            deferred.kept.push(root.clone().into());
-        }
-        self.used_pipeline(name);
-    }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Copies `len` bytes from `src` to `dst` when the list is submitted.
-    pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.defer_title_copy(Step::Copy(dst as usize, src as usize, len));
-    }
-
-    /// Moves bytes between overlapping title ranges at submission.
-    pub(crate) fn defer_move(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.defer_title_copy(Step::Move(dst as usize, src as usize, len));
-    }
-
-    fn defer_title_copy(&self, step: Step) {
-        self.count_write();
-        if crate::native_metal::recorder::on()
-            && let Step::Copy(dst, src, len) | Step::Move(dst, src, len) = step
-            && (crate::native_metal::resolve_buffer(src, len).is_none()
-                || crate::native_metal::resolve_buffer(dst, len).is_none())
-        {
-            self.block_native(crate::native_metal::recorder::COPY);
-        } else if crate::native_metal::recorder::on()
-            && let Step::Copy(dst, src, len) | Step::Move(dst, src, len) = step
-            && let (Some((s, so)), Some((d, doff))) =
-                (crate::native_metal::resolve_buffer(src, len), crate::native_metal::resolve_buffer(dst, len))
-        {
-            self.native_op(crate::native_metal::recorder::NativeOp::Copy(hayt_metal_proto::BufferCopy {
-                src: s,
-                dst: d,
-                src_offset: so,
-                dst_offset: doff,
-                len: len as u64,
-                overlapping: matches!(step, Step::Move(..)),
-            }));
-        }
-        let mut deferred = self.deferred();
-        deferred.copies.push(step);
-        deferred.refreshed.clear();
-        deferred.slots.clear();
-        deferred.filled_scratch.clear();
-        drop(deferred);
-        self.changed_deferred();
-    }
-
-    /// Copies `len` bytes of title memory at `src` into the list's upload
-    /// memory at `dst` when the list is submitted.
-    pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len));
-    }
-
-    /// Host GPU address of scratch memory holding `len` bytes from `src` as of
-    /// submission, reused across draws until a title copy or list reset.
-    pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
-        let key = (src as usize, len as usize);
-        if let Some(&gpu) = self.deferred().filled_scratch.get(&key) {
-            return Some(gpu);
-        }
-        let (gpu, to) = self.scratch(len)?;
-        let mut deferred = self.deferred();
-        deferred
-            .copies
-            .push(Step::Fill(to as usize, src as usize, len as usize));
-        deferred.filled_scratch.insert(key, gpu);
-        Some(gpu)
-    }
-
-    /// Brings `[address, address + len)` of a buffer's host copy up to date
-    /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
-    pub(crate) fn defer_refresh(
-        &self,
-        shadow: &std::sync::Arc<crate::shadow::Shadow>,
-        address: usize,
-        len: usize,
-    ) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            // What the commands read, for the order of title copies.
-            if crate::mac_switches::copy_order_split_at(self.ab()).is_some_and(|longest| len <= longest) {
-                deferred.reads.insert(address, address.saturating_add(len), 0);
-            }
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
-        }
-    }
-
-    /// Whether a title copy into `[dst, dst + len)` recorded now changes
-    /// what a command recorded in this list reads (always false without
-    /// `HAYT_COPY_ORDER=split`): the title list is then cut before it
-    /// (`crate::list`).
-    pub(crate) fn read_before(&self, dst: usize, len: usize) -> bool {
-        self.deferred().reads.overlaps(dst, dst.saturating_add(len))
-    }
-
-    /// The title records a copy into `[dst, dst + len)` in this list
-    /// (noted with `HAYT_COPY_ORDER=split`, for [`copy_order_parts`]).
-    pub(crate) fn title_copies(&self, dst: usize, len: usize) {
-        if len > 0 && crate::mac_switches::copy_order_split_at(self.ab()).is_some() {
-            self.deferred().copied.push((dst, len));
-        }
-    }
-
-    /// The list goes on a title list after a copy that changes what the
-    /// part before it reads.
-    pub(crate) fn starts_after_copy(&self) {
-        self.deferred().after_copy = true;
-    }
 
 
-    /// Brings the buffer range of the view currently in `index` up to date
-    /// when the list is submitted, once until a title write intervenes.
-    ///
-    /// Measuring: one step per slot a table draw reads (the set above keeps
-    /// repeats out), timed with the refreshes in `StepRefreshUs`, and a slot
-    /// whose buffer is clean adds nothing to the batch.
-    pub(crate) fn defer_slot(&self, viewed: &std::sync::Arc<crate::bindless::Viewed>, index: u32) {
-        let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(viewed) as usize, index);
-        if deferred.slots.insert(key) {
-            deferred.copies.push(Step::Slot(viewed.clone(), index));
-        }
-    }
-
-    /// Shaders of the list write `[address, address + len)` of a buffer's
-    /// host copy: copied back into title memory once the list has run
-    /// (`marked`: the pages they mark).
-    pub(crate) fn defer_gpu_write(
-        &self,
-        shadow: &std::sync::Arc<crate::shadow::Shadow>,
-        address: usize,
-        len: usize,
-        marked: bool,
-    ) {
-        let memory = self.memory_writer.load(Ordering::Relaxed);
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len, marked, memory));
-    }
-
-    /// Shaders of the list take views from the heap itself
-    /// (`crate::bindless`): what the heap's views reach is brought up to
-    /// date at submission (once until a title copy intervenes). They may
-    /// write through its unordered views (mac: the relay's plan takes what
-    /// those reach, `relay::heaps`).
-    pub(crate) fn defer_heap(&self, viewed: &std::sync::Arc<crate::bindless::Viewed>) {
-        let mut deferred = self.deferred();
-        Self::heap_step(&mut deferred, viewed);
-        if !deferred.heap_writers.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
-            deferred.heap_writers.push(viewed.clone());
-        }
-    }
-
-    /// mac (`relay::heaps`): as [`HostList::defer_heap`], for shaders that
-    /// only read through the heap's views (`HostShader::heap_writes` false:
-    /// none makes a view for unordered access from the heap itself).
-    pub(crate) fn defer_heap_reads(&self, viewed: &std::sync::Arc<crate::bindless::Viewed>) {
-        Self::heap_step(&mut self.deferred(), viewed);
-    }
-
-    fn heap_step(deferred: &mut Deferred, viewed: &std::sync::Arc<crate::bindless::Viewed>) {
-        let key = (std::sync::Arc::as_ptr(viewed) as usize, usize::MAX, 0);
-        if deferred.refreshed.insert(key) {
-            deferred.copies.push(Step::Heap(viewed.clone()));
-        }
-    }
-
-    /// Shaders of the list read title memory through the page table of
-    /// view heap `heap` (`crate::memory::prepare` at submission).
-    pub(crate) fn defer_memory(&self, heap: usize) {
-        self.deferred().copies.push(Step::Memory(heap));
-    }
-
-    /// After the list has run, before its writes go back: `check` says
-    /// whether its shaders read title memory with no copy.
-    pub(crate) fn defer_missed(&self, check: impl Fn() -> bool + Send + 'static) {
-        self.deferred().missed.push(Box::new(check));
-    }
-
-    /// mac (prep115, `HAYT_READ_MARKS=host`): a draw or dispatch whose
-    /// shader leaves read marks to the host (`HostShader::host_reads`),
-    /// with the user-data dwords `user` it binds: the slots those programs
-    /// give are read by the list, for every submission of it
-    /// ([`HostList::host_reads`]).
-    pub(crate) fn note_host_reads(&self, programs: &[Vec<u32>], user: &[u32]) {
-        let slots = crate::marks::host_slots(programs, user);
-        if !slots.is_empty() {
-            self.deferred().host_reads.extend(slots);
-        }
-    }
-
-    /// mac (prep115, `HAYT_READ_MARKS=host`): a draw or dispatch whose
-    /// host read marks read title memory (root constant buffers, heap
-    /// buffer views): worked out at each submission of the list, from the
-    /// memory then ([`HostList::host_reads`]).
-    pub(crate) fn note_host_draw(&self, draw: crate::marks::HostDraw) {
-        self.deferred().host_draws.push(draw);
-    }
 
 
-    /// Native Metal: the list's native page bitmap for view heap `heap`,
-    /// kept until the list is reset.
-    pub(crate) fn defer_native_marks(
-        &self,
-        heap: usize,
-        marks: std::sync::Arc<crate::memory::NativeMarks>,
-    ) {
-        self.deferred().native_marks.push((heap, marks));
-    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     /// Native Metal: the title memory the list's native run marked as
     /// written (start, bytes; 64 KiB pages, or 256 MiB regions with no page
@@ -3518,82 +3063,14 @@ impl HostList {
         self.deferred().after.push(Box::new(work));
     }
 
-    /// mac: work for after the list (a texture read back into a buffer)
-    /// writes title memory `[at, at + len)`: what a submission prepared
-    /// while the list still runs must not read before it is there
-    /// (`unwaited::flights`).
-    pub(crate) fn note_landing(&self, at: usize, len: usize) {
-        if len > 0 {
-            self.deferred().lands.push((at, len));
-        }
-    }
-
-    /// Stores `what` (`bytes` of it) at `dst` once the list has run.
-    pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        self.count_write();
-        if crate::native_metal::recorder::on()
-            && matches!(what, crate::queue::Written::Value(_))
-            && !crate::native_metal::write_destination_usable(dst as usize, bytes)
-        {
-            if crate::native_metal::recorder::cpu_writes() {
-                crate::native_write_dests::left_to_cpu();
-            } else {
-                self.block_native(crate::native_metal::recorder::WRITE);
-            }
-        }
-        self.deferred().writes.push((dst as usize, what, bytes));
-    }
 
 
 
-    /// A memory value the list waits for before it starts.
-    pub(crate) fn defer_wait(&self, wait: crate::hold::ValueWait) {
-        self.deferred().waits.push(wait);
-    }
 
 
-    /// Whether nothing has been recorded since the list was made or reset
-    /// that a wait recorded now would have to follow: no work, texture
-    /// use, bottom-of-pipe write or pipeline (state settings alone carry
-    /// over).
-    pub(crate) fn is_empty(&self) -> bool {
-        let d = self.deferred();
-        let deferred_empty = d.copies.is_empty() && d.uploads.is_empty() && d.writes.is_empty() && d.after.is_empty() && d.missed.is_empty();
-        drop(d);
-        deferred_empty
-            && self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-    }
 
-    /// `size` bytes of mapped upload memory for a texture to copy from,
-    /// alive until the list is reset: the buffer, the offset in it (a
-    /// multiple of 512, as texture copies need) and the CPU pointer. It is
-    /// the list's scratch, not a buffer made for each copy (fresh upload
-    /// buffers cost ~5 ms per 12.7 MB, run textures8 in `crate::texture`),
-    /// except for a copy larger than a chunk.
-    pub(crate) fn upload(&self, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        #[cfg(feature = "diagnostics")]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            let counts = &crate::list::FOOTPRINT_UPLOADS;
-            counts[0].fetch_add(1, Relaxed);
-            counts[1].fetch_add(size, Relaxed);
-            let own = size.max(1).next_multiple_of(256) > SCRATCH_CHUNK;
-            counts[2].fetch_add(u64::from(own), Relaxed);
-        }
-        let (buffer, at, _, data) = self.scratch_in(size, 512)?;
-        Some((buffer, at, data))
-    }
 
-    /// A mapped readback buffer of `size` bytes, alive until the list is
-    /// reset.
-    pub(crate) fn readback(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.mapped_buffer(size, true)?;
-        name(&buffer, || format!("list readback {size:#x}"));
-        self.deferred().uploads.push(buffer.clone());
-        Some((buffer, data))
-    }
+
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
@@ -3663,53 +3140,7 @@ impl HostList {
         }
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
-    pub(crate) fn budget(&self) -> Option<u64> {
-        if let Some((_, gpu, _)) = self.budget_from.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Some(*gpu);
-        }
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
-        let mut deferred = self.deferred();
-        if !deferred.budget_zeroed {
-            deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped word, written before it runs.
-            deferred.copies.push(Step::Own(
-                Box::new(move || unsafe { (at as *mut u32).write_volatile(0) }),
-                0,
-                0,
-            ));
-        }
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() })
-    }
 
-    /// From here on this list's indirect executions charge the budget
-    /// `before` charges, and do not zero it: `before` is the host list just
-    /// before it in a title list that was cut between them only for a run
-    /// of indirect draws (`crate::list`, hoisted clamps). The executions of
-    /// both then share one budget, charged in the title's order, as they do
-    /// in the one host list they are recorded in without that cut; so the
-    /// records past the budget are the same ones with and without it.
-    /// (A host submission's zeroing is done before its first list runs, and
-    /// the two run in order: in one submission, or `before` in an earlier
-    /// one.) The buffer lives as long as either list names it.
-    pub(crate) fn continue_budget(&self, before: &HostList) {
-        let Some(gpu) = before.budget() else { return };
-        let theirs = before.budget_from.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let from = theirs.or_else(|| {
-            let (buffer, data) = before.budget.get()?.as_ref()?;
-            Some((buffer.clone(), gpu, *data))
-        });
-        *self.budget_from.lock().unwrap_or_else(|e| e.into_inner()) = from;
-    }
 
     /// The list's indirect executions charge its own budget (again).
     pub(crate) fn own_budget(&self) {
@@ -3739,48 +3170,9 @@ impl HostList {
         if at == 0 { 0 } else { unsafe { (at as *const u32).read_volatile() } }
     }
 
-    /// A command of this list reads `[address, address + len)` of title
-    /// buffers through the host list before it (the hoisted clamp of an
-    /// indirect draw, whose refresh that list holds): noted like this
-    /// list's own reads ([`HostList::defer_refresh`]), so that a title copy
-    /// into them recorded here keeps its order with the draw
-    /// (`HAYT_COPY_ORDER=split`).
-    pub(crate) fn note_hoisted_read(&self, address: usize, len: usize) {
-        if crate::mac_switches::copy_order_split_at(self.ab()).is_some_and(|longest| len <= longest) {
-            self.deferred().reads.insert(address, address.saturating_add(len), 0);
-        }
-    }
 
-    /// The list's argument buffer, at least `bytes` long, common between
-    /// its uses (`crate::indirect`).
-    pub(crate) fn arguments(&self, bytes: u64) -> Option<ID3D12Resource> {
-        let mut arguments = self.arguments.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query on a live buffer.
-        if let Some(b) = arguments.as_ref().filter(|b| unsafe { b.GetDesc() }.Width >= bytes) {
-            return Some(b.clone());
-        }
-        let (made, _) = host()?.shared_buffer(bytes.next_power_of_two().max(1 << 16))?;
-        name(&made, || "indirect arguments".into());
-        // Commands recorded earlier may still name the smaller one.
-        if let Some(old) = arguments.replace(made.clone()) {
-            self.keep(&old);
-        }
-        Some(made)
-    }
 
-    /// Counts a buffer copy, clear, immediate write or clamp in the list:
-    /// what may write indirect arguments, and make them readable as such
-    /// at once.
-    pub(crate) fn count_write(&self) {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.orders.fetch_add(1, Ordering::Relaxed);
-    }
 
-    /// Records why the list can't go to the native queue whole
-    /// (`crate::native_metal::recorder`; nothing unless it is on).
-    pub(crate) fn note_native_kinds(&self, bits: u32) {
-        self.native_kinds.fetch_or(bits, Ordering::Relaxed);
-    }
 
     pub(crate) fn block_native(&self, bits: u32) {
         if crate::native_metal::recorder::on() {
@@ -3788,92 +3180,16 @@ impl HostList {
         }
     }
 
-    /// Adds `op` to the list's native copy (recorder on).
-    pub(crate) fn native_op(&self, op: crate::native_metal::recorder::NativeOp) {
-        if crate::native_metal::recorder::on() {
-            self.native_ops.lock().unwrap_or_else(|e| e.into_inner()).push(op);
-        }
-    }
 
 
 
 
 
-    /// Counts a dispatch of the title's: it may write indirect arguments,
-    /// which are read as such only after a barrier ([`HostList::orders`]).
-    pub(crate) fn count_dispatch(&self) {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.dispatches.fetch_add(1, Ordering::Relaxed);
-    }
 
 
-    /// Counts a barrier or pipeline sync of the title's.
-    pub(crate) fn count_order(&self) {
-        self.orders.fetch_add(1, Ordering::Relaxed);
-    }
 
-    /// Dispatches, buffer copies, clears and immediate writes since the
-    /// reset.
-    pub(crate) fn writes(&self) -> u64 {
-        self.writes.load(Ordering::Relaxed)
-    }
 
-    /// Barriers, pipeline syncs, buffer copies, clears and immediate writes
-    /// since the reset: [`HostList::count_write`], [`HostList::count_order`].
-    pub(crate) fn orders(&self) -> u64 {
-        self.orders.load(Ordering::Relaxed)
-    }
 
-    /// Room for `bytes` of clamped arguments of one of this list's indirect
-    /// draws, which `clamps`, the list before it, writes: the buffer and the
-    /// offset. The buffers are this list's own: common between submissions,
-    /// moved to unordered access in `clamps` at their first use, to indirect
-    /// argument where it ends ([`HostList::clamp_end`]) and back to common
-    /// where this list ends, so their states are known whatever runs
-    /// between. None for more than a buffer may hold, or past the buffers a
-    /// list may have: that draw is clamped in place.
-    pub(crate) fn clamp_room(&self, clamps: &HostList, bytes: u64) -> Option<(ID3D12Resource, u64)> {
-        const MOST: u64 = 1 << 20;
-        const BUFFERS: usize = 32;
-        let bytes = bytes.next_multiple_of(16);
-        let mut hoisted = self.hoisted.lock().unwrap_or_else(|e| e.into_inner());
-        if bytes > MOST || hoisted.readable {
-            return None;
-        }
-        // SAFETY: a plain query on a live buffer.
-        let width = |b: &ID3D12Resource| unsafe { b.GetDesc() }.Width;
-        if let Some(last) = hoisted.used.checked_sub(1).map(|i| hoisted.all[i].clone())
-            && hoisted.at + bytes <= width(&last)
-        {
-            let at = hoisted.at;
-            hoisted.at += bytes;
-            return Some((last, at));
-        }
-        let next = hoisted.used;
-        if next == BUFFERS {
-            return None;
-        }
-        if hoisted.all.get(next).is_none_or(|b| width(b) < bytes) {
-            let (made, _) = host()?.shared_buffer(bytes.next_power_of_two().max(1 << 16))?;
-            name(&made, || "hoisted indirect arguments".into());
-            // Nothing recorded since the reset names the smaller one.
-            hoisted.all.truncate(next);
-            hoisted.all.push(made);
-        }
-        let buffer = hoisted.all[next].clone();
-        hoisted.used += 1;
-        hoisted.at = bytes;
-        clamps.keep(&buffer);
-        // SAFETY: an open list and a live buffer.
-        unsafe {
-            clamps.list.ResourceBarrier(&[transition(
-                &buffer,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )])
-        };
-        Some((buffer, 0))
-    }
 
     /// Where `clamps` ends: the clamped arguments it wrote for this list
     /// become readable as indirect arguments.
@@ -3907,18 +3223,7 @@ impl HostList {
         unsafe { self.list.ResourceBarrier(&barriers) };
     }
 
-    /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
-        if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
-        }
-    }
 
-    /// Whether this is the first time since the reset that the list asks
-    /// about `key` (a texture to bring up to date).
-    pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
-    }
 
     /// Runs `work` on host memory at submission, in order with the copies.
     // mac: used only by tests and diagnostics since the rest is `defer_own`.
@@ -3927,23 +3232,7 @@ impl HostList {
         self.deferred().copies.push(Step::Host(Box::new(work)));
     }
 
-    /// mac: [`HostList::defer_host`] for work that writes only the list's
-    /// own memory or our own flags and reads no title memory but
-    /// `[at, at + len)` (none if `len` is 0) ([`Step::Own`]).
-    pub(crate) fn defer_own(&self, at: usize, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Own(Box::new(work), at, len));
-    }
 
-    /// Brings a texture's staging buffer and host texture `copy` up to date
-    /// when the list is submitted (`crate::bindless::uploads`), keeping
-    /// both alive until the list is reset.
-    pub(crate) fn defer_texture(
-        &self,
-        staging: std::sync::Arc<crate::texture::Staging>,
-        copy: std::sync::Arc<crate::resource::HostTexture>,
-    ) {
-        self.deferred().copies.push(Step::Texture(staging, copy));
-    }
 
 }
 
@@ -4523,36 +3812,6 @@ mod title_copies {
 }
 
 impl Host {
-    /// A GPU-only buffer of `size` bytes in the copy-destination state.
-    pub(crate) fn default_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
-        made.ok().and(buffer)
-    }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.mapped_buffer(size, false)

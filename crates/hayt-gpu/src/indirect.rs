@@ -45,7 +45,7 @@ use windows::core::s;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::host::{HostList, host, transition, uav_barrier};
+use crate::host::{HostList, host,  uav_barrier};
 
 const SOURCE: &str = include_str!("indirect-clamp.hlsl");
 
@@ -410,76 +410,7 @@ fn from_bytes(bytes: &[u8]) -> windows::core::Result<Clamp> {
     }
 }
 
-/// Records, in `list`, the clamp of `records` records of `kind` (PC
-/// argument numbering) `stride` bytes apart at host address `gpu` (a title
-/// buffer's copy, only read) into the list's own argument buffer, left
-/// ready to be read as arguments: that buffer, for [`done`] after the
-/// execution. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). `None` if the clamp is not available.
-///
-/// `count` is the host address of the title's record count (a title
-/// buffer's copy, only read): the clamp then stops at the lesser of it and
-/// `records`, which is where ExecuteIndirect stops. A count that is not
-/// 4-byte aligned is not read: every record is clamped.
-///
-/// Title buffers' copies are never transitioned: they are common between
-/// submissions and every use promotes them (shader and root views, the
-/// input assembler, these reads), with unordered-access barriers for order.
-/// Only the list's argument buffer moves, common, unordered access,
-/// indirect argument, common: its states are known whatever order lists
-/// run in.
-// shortcut: a buffer a shader writes through an unordered view and the
-// input assembler then reads in one submission is, by the letter of D3D12,
-// promoted to a write state the input assembler may not use (the debug
-// layer cannot see view accesses; GPU-based validation might); upgrade to
-// per-list tracked buffer states if a driver or that validation minds.
-pub(crate) fn bound(
-    list: &HostList,
-    gpu: u64,
-    (kind, stride, records): (u32, u32, u32),
-    count: Option<u64>,
-) -> Option<ID3D12Resource> {
-    bound_with(clamp()?, list, gpu, (kind, stride, records), count)
-}
 
-/// [`bound`] with a given clamp.
-fn bound_with(
-    c: &Clamp,
-    list: &HostList,
-    gpu: u64,
-    (kind, stride, records): (u32, u32, u32),
-    count: Option<u64>,
-) -> Option<ID3D12Resource> {
-    let budget = list.budget()?;
-    if !gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
-        return None;
-    }
-    let count = count.filter(|at| at.is_multiple_of(4));
-    RECORDS[0].fetch_add(u64::from(records), Ordering::Relaxed);
-    if count.is_some() {
-        RECORDS[1].fetch_add(u64::from(records), Ordering::Relaxed);
-    }
-    if kind == DISPATCH {
-        FOR_DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
-    }
-    let out = list.arguments(u64::from(stride) * u64::from(records.max(1)))?;
-    let l = &list.list;
-    // SAFETY: an open list; our buffers, and title buffers' copies the
-    // caller's list holds.
-    unsafe {
-        // Earlier shader writes (the title's argument passes) first.
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
-        run(l, c, budget, (gpu, count), (kind, stride, records), out.GetGPUVirtualAddress());
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-        ]);
-    }
-    Some(out)
-}
 
 /// Records the clamp's dispatch: the records at `gpu`, under the count at
 /// `count` if any, clamped into the memory at host address `dest`, in
@@ -516,97 +447,9 @@ unsafe fn run(
     DISPATCHES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Whether the clamps of a run of indirect draws go to the host list
-/// before the one that draws (`HAYT_BATCH_CLAMPS=1` or `hoist`,
-/// `crate::mac_switches::batch_clamps`); else each is recorded before its
-/// draw. mac: on `HAYT_AB` side `b` (`crate::ab`), the title list's
-/// from its reset.
-pub(crate) fn hoisting_at(b: bool) -> bool {
-    crate::mac_switches::batch_clamps_at(b)[0]
-}
 
-/// Whether the clamps of runs of indirect dispatches go to the host list
-/// before too (`HAYT_DISPATCH_CLAMPS=1` with [`hoisting_at`],
-/// `crate::mac_switches::dispatch_clamps_at`); else each is recorded before
-/// its dispatch. mac: on `HAYT_AB` side `b`, as [`hoisting_at`].
-pub(crate) fn hoisting_dispatches_at(b: bool) -> bool {
-    crate::mac_switches::dispatch_clamps_at(b)
-}
 
-/// As [`bound`], recorded in `clamps`, the host list that runs before
-/// `into`, for an execution `into` records: the clamped records go to one
-/// of `into`'s own buffers ([`HostList::clamp_room`]), which the execution
-/// reads at the offset returned once `clamps` has ended
-/// ([`HostList::clamp_end`]). `None` also when there is no room: the
-/// caller clamps in `into`.
-///
-/// The clamps of a run charge the budget of `clamps` one after another, in
-/// the order of the draws (a barrier for shader writes before each): the
-/// records past the budget are the same ones from frame to frame. Clamps
-/// that did not wait for each other made whole mesh objects flicker
-/// (leaves, chairs, clothes).
-///
-/// `gpu` and `count` are host addresses with the start of the buffer each
-/// is in (`(start, address)`): batches read the records from there.
-pub(crate) fn bound_before(
-    clamps: &HostList,
-    into: &HostList,
-    gpu: (u64, u64),
-    spec: (u32, u32, u32),
-    count: Option<(u64, u64)>,
-) -> Option<(ID3D12Resource, u64)> {
-    // mac: batched on the `HAYT_AB` side of the list that draws.
-    bound_before_as(clamps, into, gpu, spec, count, crate::mac_switches::batch_clamps_at(into.ab())[1])
-}
 
-/// [`bound_before`], the clamp `batched` or recorded at once.
-pub(crate) fn bound_before_as(
-    clamps: &HostList,
-    into: &HostList,
-    (base, gpu): (u64, u64),
-    (kind, stride, records): (u32, u32, u32),
-    count: Option<(u64, u64)>,
-    batched: bool,
-) -> Option<(ID3D12Resource, u64)> {
-    let (c, budget) = (clamp()?, clamps.budget()?);
-    if !gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
-        return None;
-    }
-    let count = count.filter(|(_, at)| at.is_multiple_of(4));
-    let (out, at) = into.clamp_room(clamps, u64::from(stride) * u64::from(records.max(1)))?;
-    RECORDS[0].fetch_add(u64::from(records), Ordering::Relaxed);
-    if count.is_some() {
-        RECORDS[1].fetch_add(u64::from(records), Ordering::Relaxed);
-    }
-    HOISTED.fetch_add(1, Ordering::Relaxed);
-    if kind == DISPATCH {
-        FOR_DISPATCHES[0].fetch_add(1, Ordering::Relaxed);
-        FOR_DISPATCHES[1].fetch_add(1, Ordering::Relaxed);
-    }
-    if batched
-        && batch().is_some()
-        && Pending::add(clamps, (base, gpu), count, (kind, stride, records), &out, at, budget).is_some()
-    {
-        BATCHED.fetch_add(1, Ordering::Relaxed);
-        if kind == DISPATCH {
-            FOR_DISPATCHES[2].fetch_add(1, Ordering::Relaxed);
-        }
-        return Some((out, at));
-    }
-    // Alone, after the clamps batched before it: the budget is charged in
-    // the order of the draws.
-    flush(clamps);
-    let l = &clamps.list;
-    // SAFETY: an open list; our buffers (`out` in unordered access), and
-    // title buffers' copies the caller's list holds.
-    unsafe {
-        // Earlier shader writes (the title's argument passes, the clamp
-        // before) first.
-        l.ResourceBarrier(&[uav_barrier()]);
-        run(l, c, budget, (gpu, count.map(|c| c.1)), (kind, stride, records), out.GetGPUVirtualAddress() + at);
-    }
-    Some((out, at))
-}
 
 /// Hoisted clamps batched since the last [`flush`], recorded in a list
 /// ([`HostList::clamp_batch`]) as one dispatch where their run ends: all
@@ -622,42 +465,6 @@ pub(crate) struct Pending {
 unsafe impl Send for Pending {}
 
 impl Pending {
-    /// Adds a clamp to `clamps`' batch, recording the batch so far first
-    /// where this one does not fit it (another destination, a fifth
-    /// buffer); `None` (nothing added) where it fits no batch: an offset
-    /// that is not of whole words or is past 32 bits.
-    fn add(
-        clamps: &HostList,
-        (base, gpu): (u64, u64),
-        count: Option<(u64, u64)>,
-        spec: (u32, u32, u32),
-        dest: &ID3D12Resource,
-        at: u64,
-        budget: u64,
-    ) -> Option<()> {
-        use crate::batch::offset;
-        let from = (base, offset(base, gpu)?);
-        let count = match count {
-            Some((start, address)) => Some((start, offset(start, address)?)),
-            None => None,
-        };
-        let to = u32::try_from(at).ok()?;
-        let mut pending = clamps.clamp_batch.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = pending.as_mut()
-            && p.dest == *dest
-            && p.budget == budget
-            && p.table.add(spec, from, count, to)
-        {
-            return Some(());
-        }
-        if let Some(p) = pending.take() {
-            p.record(clamps);
-        }
-        let mut table = crate::batch::Table::default();
-        table.add(spec, from, count, to).then_some(())?;
-        *pending = Some(Pending { table, dest: dest.clone(), budget });
-        Some(())
-    }
 
     /// Records the batch's dispatch in `clamps`, after an unordered-access
     /// barrier for the title's argument passes and the clamps before it.
@@ -720,31 +527,14 @@ pub(crate) fn flush(clamps: &HostList) {
     }
 }
 
-static BATCHED: AtomicU64 = AtomicU64::new(0);
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 
-static HOISTED: AtomicU64 = AtomicU64::new(0);
 
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
-/// The kind of an indirect dispatch's records (PC numbering).
-const DISPATCH: u32 = 2;
 
-static FOR_DISPATCHES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-static RECORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// After the execution: the list's argument buffer back to common.
-pub(crate) fn done(list: &HostList, arguments: &ID3D12Resource) {
-    // SAFETY: an open list and a live buffer.
-    unsafe {
-        list.list.ResourceBarrier(&[transition(
-            arguments,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            D3D12_RESOURCE_STATE_COMMON,
-        )])
-    };
-}
 
 #[cfg(test)]
 mod tests {

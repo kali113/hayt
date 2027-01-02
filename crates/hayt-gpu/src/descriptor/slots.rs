@@ -139,11 +139,6 @@ impl Made {
         Slot { made: self, lock, _held: locked(&self.locks[lock], SLOT) }
     }
 
-    /// Every slot's lock, taken in order (a thread holding one slot's lock
-    /// takes no other, so the order cannot cross another thread's).
-    pub(crate) fn lock_all(&self) -> All<'_> {
-        All { made: self, _held: self.locks.iter().map(|lock| locked(lock, SLOT)).collect() }
-    }
 
     /// Slot `index`'s record as it is now, without its lock; none past the
     /// end. A slot whose record another thread is changing reads as the
@@ -199,18 +194,7 @@ impl Slot<'_> {
     }
 }
 
-/// Every slot's lock, held ([`Made::lock_all`]).
-pub(crate) struct All<'a> {
-    made: &'a Made,
-    _held: Vec<MutexGuard<'a, ()>>,
-}
 
-impl All<'_> {
-    /// Slot `index`'s record.
-    pub(crate) fn get(&self, index: u32) -> u64 {
-        self.made.keys[index as usize].load(Acquire)
-    }
-}
 
 /// What a heap's slots hold ([`Paged`]), behind one lock or in
 /// [`KEPT_PIECES`] pieces with a lock each. Piece `p` holds the table's

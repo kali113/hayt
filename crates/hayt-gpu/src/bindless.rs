@@ -10,7 +10,7 @@
 //! `crate::watch`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{ AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::census_fast::{Fast, Hold, Tickets, Unordered};
@@ -1046,79 +1046,14 @@ pub(crate) fn refresh_slot(
 
 
 
-/// Heap UAV ranges that may need to refresh a widened SRV after a later
-/// buffer barrier. Computed heap indices do not name ordinary write steps.
-pub(crate) fn widened_writes(viewed: &Viewed) -> Vec<(Arc<Shadow>, usize, usize)> {
-    let mut out = Vec::new();
-    widened_writes_into(viewed, &mut out);
-    out
-}
-
-/// [`widened_writes`] added to `out` (with `HAYT_WIDENED_IN_PLACE=1` the
-/// list's buffer, kept from barrier to barrier: the world's heaps have tens
-/// of thousands). 
-pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, usize, usize)>) {
-    if !crate::under_wine() {
-        return;
-    }
-    out.extend(
-        viewed
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ranges
-            .iter()
-            .filter(|((_, address, end, uav), _)| *uav && address < end)
-            .map(|((_, address, end, _), (_, shadow))| {
-                (shadow.clone(), *address as usize, (end - address) as usize)
-            }),
-    );
-}
-
-/// mac: with `HAYT_CENSUS_FAST=1`, [`widened_writes`] without walking
-/// every range under the census lock (`crate::census_fast`): the answer
-/// kept since the heap's unordered ranges last changed, with no census lock
-/// at all, or one made from those ranges alone. The same ranges (in another
-/// order where the census is in hash maps, whose order is none anyway).
-/// None without the switch.
-pub(crate) fn unordered_writes(viewed: &Viewed) -> Option<Arc<[(Arc<Shadow>, usize, usize)]>> {
-    let fast = viewed.fast.as_ref()?;
-    if !crate::under_wine() {
-        return Some(Arc::new([]));
-    }
-    if let Some(kept) = fast.kept() {
-        return Some(kept);
-    }
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    inner.unordered.as_ref().map(|unordered| fast.answer(unordered))
-}
 
 
-/// Draws and dispatches run with heap-indexing shaders, those of them
-/// writing through the heap, textures uploaded for heaps (diagnostics).
-static HEAP_DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+
 #[cfg(feature = "diagnostics")]
 static UPLOADED: AtomicU64 = AtomicU64::new(0);
 
-/// A draw or dispatch runs a shader that indexes the heap (and writes
-/// through it).
-pub(crate) fn note_draw(writes: bool) {
-    HEAP_DRAWS[0].fetch_add(1, Relaxed);
-    if writes {
-        HEAP_DRAWS[1].fetch_add(1, Relaxed);
-        if !HEAP_WRITTEN.swap(true, Relaxed) {
-            REMAKE.store(true, Relaxed);
-        }
-    }
-}
 
-/// A shader wrote through a heap's views (ever): textures viewed for
-/// unordered access there may hold what the GPU wrote, which no state move
-/// shows (`crate::resource::evictable`).
-static HEAP_WRITTEN: AtomicBool = AtomicBool::new(false);
-/// The unordered views left null are to be made again before the next
-/// submission ([`take_remake`]).
-static REMAKE: AtomicBool = AtomicBool::new(false);
 
 
 

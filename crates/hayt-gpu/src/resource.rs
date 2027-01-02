@@ -424,39 +424,7 @@ impl PlacedFootprint {
         Self { offset, format, width, height, depth: 1, row_pitch }
     }
 
-    /// The bytes it spans in a buffer: every row pitched but the last.
-    /// `None` when the dimensions overflow u64.
-    pub(crate) fn bytes(&self) -> Option<u64> {
-        let (element, block) = element(self.format)?;
-        let lines = u64::from(self.height)
-            .div_ceil(block)
-            .checked_mul(u64::from(self.depth))?;
-        let last = u64::from(self.width).div_ceil(block).checked_mul(element)?;
-        u64::from(self.row_pitch)
-            .checked_mul(lines.saturating_sub(1))?
-            .checked_add(last)
-    }
 
-    /// The byte ranges (from the footprint's start) that a `size` texel
-    /// region at texel `at` covers: one per row of blocks; `None` if the
-    /// format has no size or the region leaves the footprint.
-    pub(crate) fn rows(&self, at: [u32; 3], size: [u32; 3]) -> Option<Vec<(u64, u64)>> {
-        let (element, block) = element(self.format)?;
-        let blocks = |texels: u32| u64::from(texels).div_ceil(block);
-        let [x, y, z] = at.map(u64::from);
-        let (w, h, d) = (blocks(size[0]), blocks(size[1]), u64::from(size[2]));
-        let (x, y) = (x / block, y / block);
-        if x + w > blocks(self.width) || y + h > blocks(self.height) || z + d > u64::from(self.depth) {
-            return None;
-        }
-        let pitch = u64::from(self.row_pitch);
-        let slice = pitch * blocks(self.height);
-        Some(
-            (z..z + d)
-                .flat_map(|k| (y..y + h).map(move |r| (k * slice + r * pitch + x * element, w * element)))
-                .collect(),
-        )
-    }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
 
@@ -2148,37 +2116,6 @@ pub(crate) fn texture_stands_at(address: u64, width: u32, height: u32) -> bool {
         .is_some()
 }
 
-#[cfg(windows)]
-pub(crate) fn alias_source(placed: This) -> Option<This> {
-    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
-    // A shader view of no resource (a null view) has no memory.
-    if placed.is_null() {
-        return None;
-    }
-    let b = resource(placed);
-    let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-    let bytes = |d: &ResourceDesc| {
-        let (size, block) = element(d.format)?;
-        let swizzle = texture_swizzle(d);
-        let rows = u64::from(d.height).div_ceil(block);
-        Some((d.dimension, d.width.div_ceil(block) * size, rows, d.depth_or_array_size, d.sample_count, swizzle))
-    };
-    // Most views have no such sibling: look for one before laying `placed`
-    // out (every texture read of a draw comes here, under the lock).
-    let mut written = map
-        .get(&(b.data() as u64))?
-        .iter()
-        .map(|&r| r as This)
-        .filter(|&r| r != placed && resource(r).desc.flags & WRITTEN != 0)
-        .peekable();
-    written.peek()?;
-    let want = bytes(&b.desc)?;
-    written.find(|&r| {
-        let a = resource(r);
-        bytes(&a.desc) == Some(want)
-            && matches!((made(a), made(b)), (Some(x), Some(y)) if !std::sync::Arc::ptr_eq(&x, &y))
-    })
-}
 
 #[cfg(windows)]
 impl Drop for Resource {

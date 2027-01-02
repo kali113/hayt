@@ -451,20 +451,12 @@ pub(crate) fn compute_pipeline(
 /// by the host pipeline's address.
 static IDS: Mutex<std::collections::BTreeMap<usize, u32>> = Mutex::new(std::collections::BTreeMap::new());
 
-/// Host pipeline `key`'s native id, once its copy was sent.
-pub(crate) fn native_id(key: usize) -> Option<u32> {
-    IDS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied()
-}
 
 /// Where each host pipeline's native copy answers, by the host pipeline's
 /// address (the boxes stay in `PIPELINES` and `RENDERS` for the run).
 static ANSWERS: Mutex<std::collections::BTreeMap<usize, usize>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-/// Whether the native copy of host pipeline `key` was made.
-pub(crate) fn pipeline_made(key: usize) -> bool {
-    pipeline_answer(key) == Some(1)
-}
 
 /// The canonical buffer and offset of title range `[at, at + len)`, if one
 /// buffer holds all of it (`Registry::resolve`) and Metal made it: a buffer
@@ -478,78 +470,10 @@ pub(crate) fn resolve_buffer(at: usize, len: usize) -> Option<(u32, u64)> {
     (gpu != 0).then_some((r.buffer, r.offset))
 }
 
-/// What the native side has over title range `[at, at + len)` for a value
-/// write: which memory it is and what became of its buffer
-/// (`native_write_dests`). Never waits; [`Dest::usable`] is
-/// [`resolve_buffer`] having an answer.
-///
-/// [`Dest::usable`]: crate::native_write_dests::Dest::usable
-pub(crate) fn write_destination(at: usize, len: usize) -> crate::native_write_dests::Dest {
-    use crate::native_write_dests::{Buffer, Dest, Memory};
-    let none = Dest { memory: Memory::Unregistered, buffer: Buffer::Missing, id: None, run: None };
-    let Some(s) = state() else { return none };
-    let Some(r) = s.registry.resolve(at, len) else {
-        return none;
-    };
-    let memory = if s.registry.is_region(at) {
-        Memory::Region
-    } else if s.registry.views_over(at, len).is_some() {
-        Memory::Span
-    } else {
-        Memory::Section
-    };
-    let buffer = s.gpu.get(&r.buffer).map_or(Buffer::Missing, |g| {
-        // SAFETY: the Mac side writes the word once (after the handshake).
-        Buffer::of_reply(unsafe { std::ptr::read_volatile(&**g) }, hayt_metal_proto::LIFT_TAKEN)
-    });
-    Dest { memory, buffer, id: Some(r.buffer), run: s.registry.run(at) }
-}
-
-/// Whether a value write to `[at, at + len)` can be stored by the native
-/// side now (an answered Mac-side buffer over it), counted by destination
-/// (`native_write_dests`): the recorder's `immediate writes` reason.
-pub(crate) fn write_destination_usable(at: usize, len: usize) -> bool {
-    let dest = write_destination(at, len);
-    crate::native_write_dests::note(at, len, dest, || describe_memory(at));
-    dest.usable()
-}
-
-/// What Windows says about the memory at `at`, for the log: its type
-/// (private, mapped, image), state, protection and allocation.
-fn describe_memory(at: usize) -> String {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    // SAFETY: a plain structure of integers, filled by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a query of the address space; it reads no memory at `at`.
-    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    if got == 0 {
-        return "VirtualQuery has no answer".into();
-    }
-    let kind = match info.Type {
-        0x20000 => "private",
-        0x40000 => "mapped",
-        0x100_0000 => "image",
-        _ => "no type (free)",
-    };
-    format!(
-        "{kind}, state {:#x}, protection {:#x}, region of {:#x} bytes at {:#x}, allocation base {:#x} (protection {:#x})",
-        info.State, info.Protect, info.RegionSize, info.BaseAddress as usize, info.AllocationBase as usize, info.AllocationProtect
-    )
-}
 
 
-/// What became of host pipeline `key`'s native copy: 1 made, 2 or more
-/// refused (`Cmd::MakeRender`'s reasons), 0 not answered yet; `None` if no
-/// copy was sent (copies off, or left out with the ring full).
-fn pipeline_answer(key: usize) -> Option<u64> {
-    let at = *ANSWERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)?;
-    // SAFETY: the address of a boxed answer that lives for the run; the Mac
-    // side writes it once.
-    Some(unsafe { std::ptr::read_volatile(at as *const u64) })
-}
+
+
 
 /// Graphics stages sent to the Mac side, by `IRShaderStage`, with their
 /// answers: counted in the census line.
@@ -1523,23 +1447,12 @@ pub(crate) mod census {
         }
     }
 
-    /// Whether `view` is a typed buffer view (the census's `typed buffers`
-    /// class), for the per-bind format check (`native_format_reads`).
-    pub(crate) fn is_typed(view: &View) -> bool {
-        matches!(classify(view), C::Typed)
-    }
 
     /// Render target changes the host list really made (after the bind
     /// cache), and clears: each change ends a Metal render pass, a clear
     /// before a pass's first draw becomes its load action (docs/metal/RENDER_PATH.md).
     static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-    /// Counts a target change (`kind` 0) or a clear (1 color, 2 depth).
-    pub(crate) fn pass(kind: usize) {
-        if on() {
-            PASSES[kind].fetch_add(1, Relaxed);
-        }
-    }
 
     /// The pass plan's counts, in [`PassPlan`]'s order: passes, draws in
     /// them, clears folded into a load action, clears as passes of their
@@ -1583,85 +1496,10 @@ pub(crate) mod census {
     }
 
     impl PassPlan {
-        fn end(&mut self) {
-            if self.open {
-                self.counts[PASSES_MADE] += 1;
-                self.counts[PASS_DRAWS] += self.draws;
-                (self.open, self.draws) = (false, 0);
-            }
-        }
 
-        /// Pending clears run before the work that follows: as passes of
-        /// their own.
-        fn flush(&mut self, why: usize) {
-            self.counts[STANDALONE] += self.cleared.len() as u64;
-            self.counts[why] += self.cleared.len() as u64;
-            self.cleared.clear();
-        }
 
-        /// The list set render targets `rtvs` and depth `depth` (0: none).
-        pub(crate) fn targets(&mut self, rtvs: &[usize], depth: usize) {
-            if !(cfg!(test) || on()) {
-                return;
-            }
-            let mut t = rtvs.to_vec();
-            if depth != 0 {
-                t.push(depth);
-            }
-            if t == self.targets {
-                return;
-            }
-            if self.open {
-                self.end();
-            } else if !self.targets.is_empty() {
-                self.counts[UNUSED] += 1;
-            }
-            self.targets = t;
-        }
 
-        /// The list cleared `resource` (a render target or depth view's).
-        pub(crate) fn clear(&mut self, resource: usize) {
-            if !(cfg!(test) || on()) {
-                return;
-            }
-            if self.open && self.targets.contains(&resource) {
-                self.end();
-                self.counts[BY_CLEAR] += 1;
-            }
-            self.cleared.push(resource);
-        }
 
-        /// A draw (`compute` false) or dispatch; `refused`: a draw whose
-        /// rasterizer state has no native counterpart.
-        pub(crate) fn work(&mut self, compute: bool, refused: bool) {
-            if !(cfg!(test) || on()) {
-                return;
-            }
-            if compute {
-                if self.open {
-                    self.end();
-                    self.counts[BY_DISPATCH] += 1;
-                }
-                self.flush(BEFORE_DISPATCH);
-                return;
-            }
-            if !self.open {
-                self.open = true;
-                let targets = &self.targets;
-                let folded = self.cleared.iter().filter(|r| targets.contains(r)).count();
-                self.counts[FOLDED] += folded as u64;
-                self.counts[STANDALONE] += (self.cleared.len() - folded) as u64;
-                self.cleared.clear();
-            }
-            self.draws += 1;
-            if self.counts[DRAW_LISTS] == 0 {
-                self.counts[DRAW_LISTS] = 1;
-            }
-            if refused {
-                self.counts[RASTER_DRAWS] += 1;
-                self.counts[RASTER_LISTS] = 1;
-            }
-        }
 
         /// What [`close`](Self::close) would add to the census (tests).
         #[cfg(test)]
@@ -1671,18 +1509,6 @@ pub(crate) mod census {
             self.counts
         }
 
-        /// The list was closed.
-        pub(crate) fn close(&mut self) {
-            if !(cfg!(test) || on()) {
-                return;
-            }
-            self.end();
-            self.flush(AT_CLOSE);
-            self.targets.clear();
-            for (c, n) in PLAN.iter().zip(std::mem::take(&mut self.counts)) {
-                c.fetch_add(n, Relaxed);
-            }
-        }
     }
 
     /// Indirect executions by kind (draw, indexed draw, dispatch, mesh
@@ -1695,39 +1521,6 @@ pub(crate) mod census {
     /// none of the four (Hayt runs none of them).
     static INDIRECT_OTHER: AtomicU64 = AtomicU64::new(0);
 
-    /// Counts an indirect execution of one-argument signature `kind` (PC
-    /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch).
-    pub(crate) fn indirect(kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64>) {
-        if !on() {
-            return;
-        }
-        let (k, size) = match kind {
-            0 => (0, 16),
-            1 => (1, 20),
-            2 => (2, 12),
-            10 => (3, 12),
-            _ => {
-                INDIRECT_OTHER.fetch_add(1, Relaxed);
-                return;
-            }
-        };
-        let c = &INDIRECT[k];
-        c[0].fetch_add(1, Relaxed);
-        c[1].fetch_add(u64::from(max), Relaxed);
-        let len = (u64::from(stride) * u64::from(max.max(1))) as usize;
-        if super::resolves(arguments as usize, len) {
-            c[3].fetch_add(1, Relaxed);
-        }
-        if let Some(at) = count {
-            c[2].fetch_add(1, Relaxed);
-            if super::resolves(at as usize, 4) {
-                c[4].fetch_add(1, Relaxed);
-            }
-        }
-        if stride == size || max <= 1 {
-            c[5].fetch_add(1, Relaxed);
-        }
-    }
 
     /// Runs of indirect calls between barriers (one `Cmd::ClampIndirectRun`
     /// each): runs, calls in them, and runs of 1, 2-7, 8-63, 64 or more.
@@ -1740,53 +1533,12 @@ pub(crate) mod census {
         calls: u64,
     }
 
-    impl IndirectRuns {
-        pub(crate) fn call(&mut self) {
-            if on() {
-                self.calls += 1;
-            }
-        }
-        /// A barrier or the list's close ends the run.
-        pub(crate) fn end(&mut self) {
-            let n = std::mem::take(&mut self.calls);
-            if n == 0 {
-                return;
-            }
-            RUNS[0].fetch_add(1, Relaxed);
-            RUNS[1].fetch_add(n, Relaxed);
-            let bucket = match n {
-                1 => 2,
-                2..=7 => 3,
-                8..=63 => 4,
-                _ => 5,
-            };
-            RUNS[bucket].fetch_add(1, Relaxed);
-        }
-    }
 
-    /// Counts an indirect execution Hayt doesn't run (see [`INDIRECT_OTHER`]).
-    pub(crate) fn indirect_other() {
-        if on() {
-            INDIRECT_OTHER.fetch_add(1, Relaxed);
-        }
-    }
 
     /// Draws (0) and dispatches (1) by what became of their host pipeline's
     /// native copy: made, refused, no copy.
     static BY_PIPELINE: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 
-    /// Counts a draw or dispatch (`compute`) of host pipeline `key`.
-    pub(crate) fn draw(key: usize, compute: bool) {
-        if !on() {
-            return;
-        }
-        let kind = match super::pipeline_answer(key) {
-            Some(1) => 0,
-            Some(_) => 1,
-            None => 2,
-        };
-        BY_PIPELINE[usize::from(compute)][kind].fetch_add(1, Relaxed);
-    }
 
     static SUBMISSIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static WORK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2020,57 +1772,12 @@ pub(crate) mod census {
 /// stand, and what stops the others. Nothing it sees changes what goes to
 /// D3D12.
 pub(crate) mod recorder {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    /// A draw or dispatch whose pipeline has no native copy (refused, or
-    /// not answered yet).
-    pub(crate) const PIPELINE: u32 = 1 << 0;
-    /// A draw with render targets or depth: not native textures yet.
-    pub(crate) const TARGETS: u32 = 1 << 1;
-    /// A stage reading texture or sampler descriptors.
-    pub(crate) const TEXTURES: u32 = 1 << 2;
-    /// An indirect execution the native side can't clamp: a
-    /// signature of more than one argument, or records or a count outside
-    /// the registry.
-    pub(crate) const INDIRECT: u32 = 1 << 3;
     /// A title buffer copy or move with a range outside the registry
     /// (the others are `Cmd::CopyBuffers`).
     pub(crate) const COPY: u32 = 1 << 4;
-    /// A value write to memory with no answered Mac-side buffer over it:
-    /// outside the registry, or in a region Metal refused or has not answered
-    /// (the others are `Cmd::WriteValues`; timestamps stay a CPU write
-    /// after the fence, and so do these with `HAYT_METAL_CPU_WRITES=1`).
-    pub(crate) const WRITE: u32 = 1 << 5;
-    /// A UAV clear.
-    pub(crate) const CLEAR: u32 = 1 << 6;
-    /// A draw or dispatch whose native top-level argument buffer is not
-    /// whole, or every one without `HAYT_METAL_ARGS`.
-    pub(crate) const ROOT_ARGS: u32 = 1 << 7;
-    /// A pass of Hayt's own that the native side has no copy of (the
-    /// ambient estimate, `crate::ambient`).
-    pub(crate) const OWN: u32 = 1 << 8;
-    /// A stage reading or writing a buffer with a format: its typed view's
-    /// texture is not in the mirror (raw and structured reads go through the
-    /// entry's GPU address, typed views' too).
-    pub(crate) const FORMAT: u32 = 1 << 9;
-    /// Render state or a clear the native pass encoder can't take: a draw
-    /// without a viewport, scissor, depth state or rasterizer settings of
-    /// its own, an adjacency or patch topology, rectangles, a partial clear
-    /// (`HAYT_METAL_NATIVE_DRAWS`). Mesh draws are no longer one: they are
-    /// recorded with zero object and mesh threads, the Mac side's pipeline's
-    /// own (reflection of the converted mesh stage). A mesh pipeline with an
-    /// amplification stage does not reach here: no host pipeline is made.
-    pub(crate) const PASSES: u32 = 1 << 10;
 
-    /// How a list's programs write: heap UAVs, root UAVs, title memory
-    /// (`crate::memory`), with write marks, any stage reading title memory.
-    pub(crate) const WRITES_HEAP: u32 = 1 << 0;
-    pub(crate) const WRITES_ROOT: u32 = 1 << 1;
-    pub(crate) const WRITES_MEMORY: u32 = 1 << 2;
-    pub(crate) const WRITES_MARKS: u32 = 1 << 3;
-    pub(crate) const WRITES_READS_MEMORY: u32 = 1 << 4;
 
-    const REASONS: usize = 11;
 
     /// One command of a list's native copy, in the list's order (step
     /// 1: recorded beside the host list, nothing pushed).
@@ -2105,59 +1812,11 @@ pub(crate) mod recorder {
 
 
 
-    /// Native execution (native copy, step 3, `HAYT_METAL_NATIVE_EXEC=1`, with
-    /// the recorder): whole lists' copies are encoded as ring records
-    /// (`hayt_metal_proto::native`) and counted. Nothing is pushed yet:
-    /// D3D12 still runs every list until memory coherence (step 2) is
-    /// settled.
-    pub(crate) fn exec_on() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| on() && crate::switch::on("HAYT_METAL_NATIVE_EXEC"))
-    }
 
 
-    /// What `HAYT_METAL_NATIVE_DRAWS` asks of the recorder (it needs
-    /// `HAYT_METAL_NATIVE_EXEC`): 0 off; 1 draw lists recorded and
-    /// encoded, texture and sampler descriptors still stopping a list; 2
-    /// (`census`) the same with them not stopping it, to see how far the
-    /// encoder gets on real lists. Nothing is pushed either way.
-    pub(crate) fn draws_mode() -> u8 {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| {
-            if !exec_on() {
-                return 0;
-            }
-            match std::env::var("HAYT_METAL_NATIVE_DRAWS").as_deref() {
-                Ok("census") => 2,
-                Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v))) => 1,
-                _ => 0,
-            }
-        })
-    }
 
-    /// Whether draws, targets and clears are recorded as native ops.
-    pub(crate) fn draws_on() -> bool {
-        draws_mode() > 0
-    }
 
-    /// Whether the `format reads` reason is worked out per bind, from the
-    /// typed views the mirror holds for the buffers a shader reads
-    /// (`native_format_reads`): with `HAYT_METAL_TYPED=1`, which serves
-    /// them. Without it every shader with format accesses keeps the reason.
-    pub(crate) fn format_per_bind() -> bool {
-        on() && super::textures::typed_enabled()
-    }
 
-    /// Whether a value write with no usable Mac-side buffer stays a CPU
-    /// store after the list has run instead of stopping the list
-    /// (`HAYT_METAL_CPU_WRITES=1`, off by default): the store the host
-    /// does for every list today (`HostList::defer_write`) and for timestamps
-    /// natively. Nothing native can read or write such memory, so a store
-    /// after the list's fence is what the title would see in order.
-    pub(crate) fn cpu_writes() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| on() && crate::switch::on("HAYT_METAL_CPU_WRITES"))
-    }
 
 
     /// Whether it runs (`HAYT_METAL_RECORD=1`, bridge on). The switch
@@ -2167,124 +1826,18 @@ pub(crate) mod recorder {
         *ON.get_or_init(|| crate::switch::on("HAYT_METAL_RECORD") && super::on())
     }
 
-    /// Draws and dispatches: all, and with nothing of their own in the way
-    /// (pipeline made, no targets, no textures); per reason, how many it
-    /// stopped.
-    static BINDS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
-    static BIND_REASONS: [[AtomicU64; REASONS]; 2] = [const { [const { AtomicU64::new(0) }; REASONS] }; 2];
 
-    /// Why a bind's texture or sampler descriptors are not all served
-    /// natively (`HAYT_METAL_NATIVE_DRAWS=1`'s per-bind check; the first
-    /// that the bind's stages hit). Each is a counted reason in the census
-    /// line.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum TextureBlock {
-        /// A texture or sampler read through something that is not a table
-        /// of a bound heap (a root value, or a table outside the bound heaps).
-        Unmapped = 0,
-        /// The heap it is read from has no mirror (`HAYT_METAL_MIRROR`
-        /// off).
-        NoMirror = 1,
-        /// A texture slot with no native entry: unwritten, a texture without
-        /// a bridge texture (the mirror's own counts say why), or a buffer's
-        /// entry where a texture is read.
-        NoTexture = 2,
-        /// A sampler slot with no native entry: unwritten, or a sampler
-        /// Metal has none like (`mirror::sampler_counts`).
-        NoSampler = 3,
-    }
 
-    const TEXTURE_BLOCKS: usize = 4;
 
-    /// Binds that read textures or samplers: all, served natively; per
-    /// [`TextureBlock`], those stopped by it; textures declared in use in
-    /// the served binds; binds of shaders that index the heap itself
-    /// (their textures are not declared).
-    static TEXTURE_BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    static TEXTURE_BLOCKED: [AtomicU64; TEXTURE_BLOCKS] = [const { AtomicU64::new(0) }; TEXTURE_BLOCKS];
-    static TEXTURES_DECLARED: AtomicU64 = AtomicU64::new(0);
-    static BINDLESS_BINDS: AtomicU64 = AtomicU64::new(0);
 
-    /// What the per-bind check made of a bind that reads textures or
-    /// samplers: the textures it declares, or what stopped it.
-    pub(crate) fn texture_bind(found: Result<usize, TextureBlock>) {
-        TEXTURE_BINDS[0].fetch_add(1, Relaxed);
-        match found {
-            Ok(n) => {
-                TEXTURE_BINDS[1].fetch_add(1, Relaxed);
-                TEXTURES_DECLARED.fetch_add(n as u64, Relaxed);
-            }
-            Err(why) => {
-                TEXTURE_BLOCKED[why as usize].fetch_add(1, Relaxed);
-            }
-        }
-    }
 
-    /// A bind of shaders that index the heap itself (bindless): the
-    /// textures they reach that way are not named by any table.
-    pub(crate) fn bindless_bind() {
-        BINDLESS_BINDS.fetch_add(1, Relaxed);
-    }
 
-    /// A draw or dispatch (`compute`) of host pipeline `key` in `list`.
-    pub(crate) fn bind(
-        list: &crate::host::HostList,
-        key: usize,
-        compute: bool,
-        targets: bool,
-        textures: bool,
-        format: bool,
-    ) {
-        let mut bits = 0;
-        if super::pipeline_answer(key) != Some(1) {
-            bits |= PIPELINE;
-        }
-        if targets {
-            bits |= TARGETS;
-        }
-        if textures {
-            bits |= TEXTURES;
-        }
-        if format {
-            bits |= FORMAT;
-        }
-        let c = usize::from(compute);
-        BINDS[c][0].fetch_add(1, Relaxed);
-        if bits == 0 {
-            BINDS[c][1].fetch_add(1, Relaxed);
-        }
-        for (i, r) in BIND_REASONS[c].iter().enumerate() {
-            if bits & 1 << i != 0 {
-                r.fetch_add(1, Relaxed);
-            }
-        }
-        list.block_native(bits);
-    }
 
 
 
 }
 
 
-/// Why a render target or depth view is not attached natively (counted, in
-/// [`target_counts`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TargetWhy {
-    /// Its texture has no host texture or no bridge texture (made outside a
-    /// key window, or `HAYT_METAL_TEXTURES` is off).
-    NoBridge = 0,
-    /// A view of more than one slice (layered rendering), or the default view
-    /// of an array texture.
-    Array = 1,
-    /// A multisampled texture or view.
-    Multisample = 2,
-    /// A 3D texture or view.
-    Volume = 3,
-    /// Another dimension, a plane, or a mip or slice past the texture's.
-    Dimension = 4,
-    /// Metal refused the texture view of the mip or slice.
-    Refused = 5,
-}
 
 const TARGET_WHY: usize = 6;
 
@@ -2299,55 +1852,6 @@ pub(crate) fn target_counts() -> [u64; TARGET_WHY + 2] {
     std::array::from_fn(|k| TARGET_VIEWS[k].load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The bridge texture a native render pass attaches for a render target or
-/// depth view of title texture `resource` showing `subresources` (`(mip,
-/// first slice, slices)`, `RtvRecord::subresources`): its id and the size
-/// of the subresource. The bridge texture is D3DMetal's own `MTLTexture` of
-/// the host texture (`textures`), attached itself when the view is the
-/// whole of a one-layer 2D texture's mip 0; one mip or slice is a texture
-/// view of it (`Cmd::MakeTextureView`, made the first time). Layers,
-/// samples and volumes are refused, by [`TargetWhy`].
-pub(crate) fn target_view(
-    resource: crate::object::This,
-    subresources: Result<(u32, u32, u32), TargetWhy>,
-) -> Result<(u32, u32, u32), TargetWhy> {
-    let made = (|| {
-        let (mip, first, slices) = subresources?;
-        let host = crate::resource::host_copy(resource).ok_or(TargetWhy::NoBridge)?;
-        let n = host.native.as_ref().ok_or(TargetWhy::NoBridge)?;
-        let d = &n.desc;
-        // `D3D12_RESOURCE_DIMENSION_TEXTURE2D` is 3, the 3D texture 4.
-        match d.dimension {
-            3 => {}
-            4 => return Err(TargetWhy::Volume),
-            _ => return Err(TargetWhy::Dimension),
-        }
-        if d.samples > 1 {
-            return Err(TargetWhy::Multisample);
-        }
-        let (mips, layers) = mirror::extent(d);
-        if mip >= mips || first >= layers {
-            return Err(TargetWhy::Dimension);
-        }
-        if slices == u32::MAX && layers > 1 || slices != u32::MAX && slices != 1 {
-            return Err(TargetWhy::Array);
-        }
-        let size = (d.width.checked_shr(mip).unwrap_or(0).max(1), d.height.checked_shr(mip).unwrap_or(0).max(1));
-        if (mip, first, layers) == (0, 0, 1) {
-            return Ok((n.id, size, false));
-        }
-        // `MTLTextureType2D`.
-        let shape = mirror::Shape { texture_type: 2, first_mip: mip, mips: 1, first_slice: first, slices: 1, min_lod: 0 };
-        let (view, _) = n.view(&shape).ok_or(TargetWhy::Refused)?;
-        Ok((view, size, true))
-    })();
-    let k = match made {
-        Ok((_, _, view)) => usize::from(view),
-        Err(why) => 2 + why as usize,
-    };
-    TARGET_VIEWS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    made.map(|(id, (w, h), _)| (id, w, h))
-}
 
 /// Whether `[at, at + len)` lies in one registered buffer.
 fn resolves(at: usize, len: usize) -> bool {
@@ -2382,10 +1886,6 @@ pub(crate) mod mirror {
     /// typed buffer, or a buffer outside the registry).
     static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-    /// Native-only slots of registry runs: made for root views
-    /// ([`Mirror::title_slot`]), pairs made for the native page table
-    /// ([`Mirror::run_pair`]), refused because the slots ran out.
-    pub(crate) static TITLE_SLOTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     /// The native-only slots of a mirror, taken from the top down (`low`
     /// is the lowest taken), while the host's view pairs grow from below
@@ -2403,18 +1903,6 @@ pub(crate) mod mirror {
         null: Option<u32>,
     }
 
-    impl NativeSlots {
-        /// The lowest of `count` native-only slots taken from the top, or
-        /// `None` when they would reach the host's.
-        fn take(&mut self, count: u32) -> Option<u32> {
-            if self.low < self.host + count {
-                TITLE_SLOTS[2].fetch_add(1, Relaxed);
-                return None;
-            }
-            self.low -= count;
-            Some(self.low)
-        }
-    }
 
     /// One heap's mirror memory, registered with the bridge as a region.
     pub(crate) struct Mirror {
@@ -2447,10 +1935,6 @@ pub(crate) mod mirror {
             .map_or(0, |t| t.texture << 1 | u32::from(t.write))
     }
 
-    /// The texture a slot's word names ([`texture_word`]).
-    fn texture_of(word: u32) -> Option<hayt_metal_proto::TextureUse> {
-        (word != 0).then_some(hayt_metal_proto::TextureUse { texture: word >> 1, write: word & 1 != 0 })
-    }
 
     impl Mirror {
         /// Memory for `slots` entries, made into a canonical buffer; `None`
@@ -2536,43 +2020,8 @@ pub(crate) mod mirror {
             self.buffer
         }
 
-        /// Writes slot `index`'s entry from `view` (none: cleared).
-        /// Whether slot `index` has a native entry now (a buffer or a
-        /// texture): for the recorder, a bind whose slots all have one
-        /// reads nothing natively missing. Neither the zero entry nor a
-        /// typed buffer's without its texture buffer view (the typed bit,
-        /// bit 63 of the metadata, with `textureViewID` 0) is one.
-        pub(crate) fn written(&self, index: u32) -> bool {
-            if (index as usize + 1) * ENTRY > self.len {
-                return false;
-            }
-            self.settle();
-            // SAFETY: the slot is inside our committed memory; a plain read.
-            let entry = unsafe {
-                ((self.base + index as usize * ENTRY) as *const [u64; 3]).read_volatile()
-            };
-            entry != [0; 3] && !(entry[2] >> 63 == 1 && entry[1] == 0)
-        }
 
-        /// Slot `index`'s entry as the GPU reads it (`{gpuVA, textureViewID,
-        /// metadata}`), once the typed asks pending have their answers
-        /// ([`Mirror::settle`]); `None` past the mirror. For the recorder's
-        /// per-bind format check (`native_format_reads::slot`).
-        pub(crate) fn entry_words(&self, index: u32) -> Option<[u64; 3]> {
-            if (index as usize + 1) * ENTRY > self.len {
-                return None;
-            }
-            self.settle();
-            // SAFETY: the slot is inside our committed memory; a plain read.
-            Some(unsafe { ((self.base + index as usize * ENTRY) as *const [u64; 3]).read_volatile() })
-        }
 
-        /// The bridge texture slot `index`'s entry names, and whether shaders
-        /// write it: `None` for an entry that names none (a buffer, zero, or
-        /// a texture the native side has no identity for).
-        pub(crate) fn texture(&self, index: u32) -> Option<hayt_metal_proto::TextureUse> {
-            texture_of(self.textures.get(index as usize)?.load(Relaxed))
-        }
 
         /// Writes slot `index`'s entry for `view`; the view's gap in elements
         /// (a typed view's texture buffer view starts that many before it;
@@ -2598,51 +2047,8 @@ pub(crate) mod mirror {
             ask.map_or_else(|| gap_of(&entry), |a| a.gap)
         }
 
-        /// A native-only slot viewing the registry run of title memory that
-        /// holds `at` (`Registry::run`), and `at`'s offset in it: for root
-        /// views the shader reads through a view (`draw.rs`), whose host
-        /// slot views the host's copy. The slots lie past the host heap's
-        /// own (title and dynamic slots), where shaders may index but the
-        /// host makes nothing; each run gets one, made the first time.
-        /// `None` when the run has no buffer address yet or the slots ran out.
-        pub(crate) fn title_slot(&self, at: u64) -> Option<(u32, u32)> {
-            let (start, len, gpu) = super::run_of(at as usize)?;
-            let offset = u32::try_from(at as usize - start).ok()?;
-            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&slot) = n.slots.get(&(start, len, gpu)) {
-                return Some((slot, offset));
-            }
-            let slot = n.take(1)?;
-            n.slots.insert((start, len, gpu), slot);
-            TITLE_SLOTS[0].fetch_add(1, Relaxed);
-            // SAFETY: the slot is below the end `native_slots` set, inside
-            // our committed memory.
-            unsafe {
-                ((self.base + slot as usize * ENTRY) as *mut [u64; 3])
-                    .write_volatile([gpu, 0, len as u64])
-            };
-            Some((slot, offset))
-        }
 
 
-        /// The native page table's null pair: two zero entries (reads give
-        /// 0, writes are dropped), made once.
-        pub(crate) fn null_pair(&self) -> Option<u32> {
-            let mut n = self.native.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = n.null {
-                return Some(slot);
-            }
-            let slot = n.take(2)?;
-            n.null = Some(slot);
-            for k in 0..2 {
-                // SAFETY: as in `run_pair`.
-                unsafe {
-                    ((self.base + (slot + k) as usize * ENTRY) as *mut [u64; 3])
-                        .write_volatile([0; 3])
-                };
-            }
-            Some(slot)
-        }
 
         /// The host heap's title and dynamic slots end at `first`; native-only
         /// slots may go up to `end` (exclusive), taken from the top.
@@ -3443,17 +2849,6 @@ pub(crate) mod mirror {
     }
 }
 
-/// The registry run around `at` (start, length) and its start's GPU
-/// address, if its canonical buffer's address is already known.
-fn run_of(at: usize) -> Option<(usize, usize, u64)> {
-    let s = state()?;
-    let (start, len) = s.registry.run(at)?;
-    let r = s.registry.resolve(start, len)?;
-    let gpu = s.gpu.get(&r.buffer).map_or(0, |g| {
-        answer(g)
-    });
-    (gpu != 0).then_some((start, len, gpu + r.offset))
-}
 
 /// Changes to the registry's runs (views, private regions) since the
 /// bridge started, the last [`CHANGES_KEPT`] of them by range: a native
@@ -3491,16 +2886,6 @@ fn changed(at: usize, len: usize) {
 
 
 
-/// The GPU address of title range `[at, at + len)` if its canonical buffer's
-/// address is already known; never waits for the Mac side (per-draw use).
-fn resolve_now(at: usize, len: usize) -> Option<u64> {
-    let s = state()?;
-    let r = s.registry.resolve(at, len)?;
-    let gpu = s.gpu.get(&r.buffer).map_or(0, |g| {
-        answer(g)
-    });
-    (gpu != 0).then_some(gpu + r.offset)
-}
 
 /// The top-level argument buffer of each draw and dispatch, filled beside
 /// the D3D12 path (`HAYT_METAL_ARGS=1`; docs/metal/RENDER_PATH.md step 2,
@@ -3514,9 +2899,7 @@ fn resolve_now(at: usize, len: usize) -> Option<u64> {
 /// the census line says how many draws and dispatches resolve whole, and
 /// for the others what was first missing. Nothing changes for D3D12.
 pub(crate) mod args {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
     pub(crate) use hayt_metal_proto::TopLevel;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER1,
@@ -3547,315 +2930,14 @@ pub(crate) mod args {
         )
     }
 
-    /// Why a draw's argument buffer is not whole: the first parameter that
-    /// could not be filled.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) enum Missing {
-        /// Constants that hold host values: heap slots or offsets of the
-        /// host's own copies (fresh tables, root views read through views).
-        HostConstants = 0,
-        /// A root view on memory the registry has no buffer over (yet).
-        Unresolved = 1,
-        /// A root view the title did not set.
-        NotSet = 2,
-        /// Hayt's view-mark table, with no native copy (heap without one).
-        Marks = 3,
-        /// Hayt's view stride table.
-        Strides = 4,
-        /// Hayt's table of view addresses.
-        ViewAddresses = 5,
-        /// Hayt's title-memory page table and its dirty bitmap.
-        Memory = 6,
-        /// Static samplers whose table is not written (yet): sampler states
-        /// the Mac side has not made (`sampler_table`).
-        Samplers = 7,
-        /// Hayt's written-pages bitmap of views (`VIEW_WRITES`), with no
-        /// native copy (`shadow::native_view_writes` could not make one).
-        WriteBitmap = 8,
-    }
-    const KINDS: usize = 9;
 
-    /// One draw's or dispatch's argument buffer, as the bind fills it.
-    pub(crate) struct Args<'a> {
-        offsets: &'a [u32],
-        bytes: Vec<u8>,
-        missing: Option<Missing>,
-        /// Every kind missing (bit per [`Missing`]).
-        all: u32,
-        /// The kinds of host values in constants (bit per [`HostValue`]).
-        host_kinds: u32,
-    }
 
-    /// Native title-memory page tables (`crate::memory`): tables written,
-    /// registry runs they named, runs left out (no pair: the slots ran
-    /// out), bytes of host copies in no registry run (unmapped pages) and
-    /// in runs whose buffer has no address yet, rewrites for registry
-    /// changes (or such runs) alone, microseconds spent walking copies and
-    /// building tables, and copies walked.
-    pub(crate) static MEMORY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
-    /// Root views read through views at the draw: native slot found, the
-    /// heap has no mirror, no native slot (no registry buffer address, or
-    /// the slots ran out), a null root view.
-    pub(crate) static ROOT_SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-    /// What a constant holding a host value is ([`Missing::HostConstants`]).
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) enum HostValue {
-        /// The offset of a table made afresh in the host heap's dynamic slots.
-        FreshTable = 0,
-        /// The heap slot of the view the host makes of its copy holding a
-        /// root view, which the shader reads through that view.
-        RootViewSlot = 1,
-        /// A root view's offset in that copy.
-        RootViewOffset = 2,
-    }
 
-    impl<'a> Args<'a> {
-        /// For a pipeline with `layout` ([`layout`]'s result) and its
-        /// static sampler table ([`sampler_table`]).
-        pub(crate) fn new(layout: &'a TopLevel, samplers: Option<&Samplers>) -> Args<'a> {
-            let mut a = Args {
-                offsets: &layout.offsets,
-                bytes: vec![0; layout.size as usize],
-                missing: None,
-                all: 0,
-                host_kinds: 0,
-            };
-            if let Some(at) = layout.samplers {
-                let at = at as usize;
-                match samplers.and_then(Samplers::gpu) {
-                    Some(gpu) => a.bytes[at..at + 8].copy_from_slice(&gpu.to_le_bytes()),
-                    None => a.miss(Missing::Samplers),
-                }
-            }
-            a
-        }
 
-        fn at(&mut self, param: u32, len: usize) -> Option<&mut [u8]> {
-            let at = *self.offsets.get(param as usize)? as usize;
-            self.bytes.get_mut(at..at + len)
-        }
 
-        fn miss(&mut self, why: Missing) {
-            self.missing.get_or_insert(why);
-            self.all |= 1 << why as u32;
-        }
 
-        /// Notes a constant holding a host value of kind `kind`.
-        pub(crate) fn host_value(&mut self, kind: HostValue) {
-            self.host_kinds |= 1 << kind as u32;
-        }
-
-        /// Dword `index` of constants parameter `param` holds `value` in the
-        /// native buffer (a native slot or offset in place of the host's).
-        pub(crate) fn dword(&mut self, param: u32, index: usize, value: u32) {
-            let Some(&at) = self.offsets.get(param as usize) else {
-                return;
-            };
-            let at = at as usize + 4 * index;
-            if let Some(b) = self.bytes.get_mut(at..at + 4) {
-                b.copy_from_slice(&value.to_le_bytes());
-            }
-        }
-
-        /// Constants `values` of root parameter `param`; `host`: some of
-        /// them are the host's own slots or offsets.
-        pub(crate) fn constants(&mut self, param: u32, values: &[u32], host: bool) {
-            if let Some(b) = self.at(param, 4 * values.len()) {
-                for (d, v) in b.chunks_exact_mut(4).zip(values) {
-                    d.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            if host {
-                self.miss(Missing::HostConstants);
-            }
-        }
-
-        /// Root view `param` on title address `address`.
-        pub(crate) fn title_view(&mut self, param: u32, address: u64) {
-            match super::resolve_now(address as usize, 1) {
-                Some(gpu) => {
-                    if let Some(b) = self.at(param, 8) {
-                        b.copy_from_slice(&gpu.to_le_bytes());
-                    }
-                }
-                None => self.miss(Missing::Unresolved),
-            }
-        }
-
-        /// Root parameter `param` holds a view with no native copy yet.
-        pub(crate) fn missing(&mut self, why: Missing) {
-            self.miss(why);
-        }
-
-        /// Root view `param` on one of Hayt's native tables ([`Table`]),
-        /// or `why` is missing when there is none.
-        pub(crate) fn table(&mut self, param: u32, gpu: Option<u64>, why: Missing) {
-            match gpu {
-                Some(gpu) => {
-                    if let Some(b) = self.at(param, 8) {
-                        b.copy_from_slice(&gpu.to_le_bytes());
-                    }
-                }
-                None => self.miss(why),
-            }
-        }
-
-        /// Puts the buffer in the ring and counts it; its GPU address if it
-        /// is whole.
-        pub(crate) fn finish(self, compute: bool, native_pipeline: bool) -> Option<u64> {
-            let whole = self.missing.is_none();
-            let ring = Ring::get();
-            let written = ring.map(|r| r.put(&self.bytes));
-            let address = ring.zip(written).filter(|_| whole).map(|(r, at)| r.gpu + at as u64);
-            let c = &COUNTS;
-            c.bound[usize::from(compute)].fetch_add(1, Relaxed);
-            if native_pipeline {
-                c.native.fetch_add(1, Relaxed);
-            }
-            match self.missing {
-                None => c.whole.fetch_add(1, Relaxed),
-                Some(m) => c.missing[m as usize].fetch_add(1, Relaxed),
-            };
-            let host_alone = self.all == 1 << Missing::HostConstants as u32;
-            for k in 0..3 {
-                if self.host_kinds & 1 << k != 0 {
-                    c.host_kinds[k].fetch_add(1, Relaxed);
-                    if host_alone {
-                        c.host_kinds_alone[k].fetch_add(1, Relaxed);
-                    }
-                }
-            }
-            for k in 0..KINDS {
-                if self.all & 1 << k != 0 {
-                    c.any[k].fetch_add(1, Relaxed);
-                    if self.all == 1 << k {
-                        c.only[k].fetch_add(1, Relaxed);
-                    }
-                }
-            }
-            if written.is_some() {
-                c.bytes.fetch_add(self.bytes.len() as u64, Relaxed);
-            } else {
-                c.no_ring.fetch_add(1, Relaxed);
-            }
-            report();
-            address
-        }
-    }
-
-    struct Counts {
-        /// Draws, dispatches.
-        bound: [AtomicU64; 2],
-        /// Of them with a native copy of their pipeline made.
-        native: AtomicU64,
-        whole: AtomicU64,
-        missing: [AtomicU64; KINDS],
-        /// Binds missing each kind at all, and missing that kind alone.
-        any: [AtomicU64; KINDS],
-        only: [AtomicU64; KINDS],
-        /// Binds with each [`HostValue`], and of them those missing nothing
-        /// but host values.
-        host_kinds: [AtomicU64; 3],
-        host_kinds_alone: [AtomicU64; 3],
-        bytes: AtomicU64,
-        no_ring: AtomicU64,
-    }
-
-    static COUNTS: Counts = Counts {
-        bound: [const { AtomicU64::new(0) }; 2],
-        native: AtomicU64::new(0),
-        whole: AtomicU64::new(0),
-        missing: [const { AtomicU64::new(0) }; KINDS],
-        any: [const { AtomicU64::new(0) }; KINDS],
-        only: [const { AtomicU64::new(0) }; KINDS],
-        host_kinds: [const { AtomicU64::new(0) }; 3],
-        host_kinds_alone: [const { AtomicU64::new(0) }; 3],
-        bytes: AtomicU64::new(0),
-        no_ring: AtomicU64::new(0),
-    };
-
-    /// The census line, every 5 s while draws are bound.
-    fn report() {
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        match *last {
-            Some(t) if now.duration_since(t) < Duration::from_secs(5) => return,
-            None => {
-                *last = Some(now);
-                return;
-            }
-            _ => *last = Some(now),
-        }
-        let c = &COUNTS;
-        let m = |k: Missing| c.missing[k as usize].load(Relaxed);
-        tracing::info!(
-            "native Metal arguments: {} draws and {} dispatches bound ({} with a native pipeline); whole {}; first missing: static samplers {}, host values in constants {}, root view outside the registry {}, root view not set {}, view-mark table {}, write bitmap {}, view strides {}, view addresses {}, title memory {}; {:.1} MB written, {} without the ring",
-            c.bound[0].load(Relaxed),
-            c.bound[1].load(Relaxed),
-            c.native.load(Relaxed),
-            c.whole.load(Relaxed),
-            m(Missing::Samplers),
-            m(Missing::HostConstants),
-            m(Missing::Unresolved),
-            m(Missing::NotSet),
-            m(Missing::Marks),
-            m(Missing::WriteBitmap),
-            m(Missing::Strides),
-            m(Missing::ViewAddresses),
-            m(Missing::Memory),
-            c.bytes.load(Relaxed) as f64 / 1e6,
-            c.no_ring.load(Relaxed)
-        );
-        let pair = |k: Missing| {
-            (
-                c.any[k as usize].load(Relaxed),
-                c.only[k as usize].load(Relaxed),
-            )
-        };
-        tracing::info!(
-            "native Metal arguments, each kind missing (in all, alone): static samplers {:?}, host values in constants {:?}, root view outside the registry {:?}, root view not set {:?}, view-mark table {:?}, write bitmap {:?}, view strides {:?}, view addresses {:?}, title memory {:?}",
-            pair(Missing::Samplers),
-            pair(Missing::HostConstants),
-            pair(Missing::Unresolved),
-            pair(Missing::NotSet),
-            pair(Missing::Marks),
-            pair(Missing::WriteBitmap),
-            pair(Missing::Strides),
-            pair(Missing::ViewAddresses),
-            pair(Missing::Memory)
-        );
-        let host = |k: HostValue| {
-            (
-                c.host_kinds[k as usize].load(Relaxed),
-                c.host_kinds_alone[k as usize].load(Relaxed),
-            )
-        };
-        tracing::info!(
-            "native Metal arguments, host values in constants by kind (in all, with nothing else missing): fresh tables {:?}, root view slots {:?}, root view offsets {:?}; native slots of registry runs: {:?} made, {:?} refused (slots ran out); root views at the draw: {:?} native, {:?} without a mirror, {:?} without a native slot, {:?} null; native page tables: {} written ({} for registry changes alone; {:.1} ms walking {} copies, {:.1} ms building), {} registry runs named, {} without a pair, page-table pairs made {}; bytes of host copies in no run {}, in runs without an address {}",
-            host(HostValue::FreshTable),
-            host(HostValue::RootViewSlot),
-            host(HostValue::RootViewOffset),
-            super::mirror::TITLE_SLOTS[0].load(Relaxed),
-            super::mirror::TITLE_SLOTS[2].load(Relaxed),
-            ROOT_SLOTS[0].load(Relaxed),
-            ROOT_SLOTS[1].load(Relaxed),
-            ROOT_SLOTS[2].load(Relaxed),
-            ROOT_SLOTS[3].load(Relaxed),
-            MEMORY[0].load(Relaxed),
-            MEMORY[5].load(Relaxed),
-            MEMORY[6].load(Relaxed) as f64 / 1e3,
-            MEMORY[8].load(Relaxed),
-            MEMORY[7].load(Relaxed) as f64 / 1e3,
-            MEMORY[1].load(Relaxed),
-            MEMORY[2].load(Relaxed),
-            super::mirror::TITLE_SLOTS[1].load(Relaxed),
-            MEMORY[3].load(Relaxed),
-            MEMORY[4].load(Relaxed)
-        );
-    }
 
     /// One of Hayt's per-slot tables that shaders read as a root view
     /// (view strides, view marks), copied into shared memory the bridge has
@@ -3918,10 +3000,6 @@ pub(crate) mod args {
         }
 
 
-        /// The GPU address of dword 0.
-        pub(crate) fn gpu(&self) -> u64 {
-            self.gpu
-        }
 
         /// Its dwords, for reading what the GPU wrote once its work is done.
         pub(crate) fn words(&self) -> &[u32] {
@@ -3956,13 +3034,6 @@ pub(crate) mod args {
         answer: Box<u64>,
     }
 
-    impl Samplers {
-        /// The table's GPU address once its entries are written.
-        pub(crate) fn gpu(&self) -> Option<u64> {
-            // SAFETY: the Mac side writes the answer once.
-            (unsafe { std::ptr::read_volatile(&*self.answer) } == 1).then_some(self.gpu)
-        }
-    }
 
     /// Room for every table, so they share one buffer of the bridge.
     const SAMPLER_POOL: usize = 1 << 20;
@@ -4062,79 +3133,10 @@ pub(crate) mod args {
     /// Room for the sampler entries (24 bytes each).
     const SAMPLER_ENTRY_POOL: usize = 1 << 16;
 
-    /// Shared memory the argument buffers are written into, in turn, with
-    /// its GPU address: a canonical buffer of the bridge over private
-    /// memory, as the mirror heap's.
-    struct Ring {
-        base: usize,
-        gpu: u64,
-        /// The registry buffer holding the ring, and the ring's offset in it.
-        buffer: u32,
-        offset: u64,
-        next: AtomicUsize,
-    }
 
 
 
-    const RING_BYTES: usize = 16 << 20;
 
-    impl Ring {
-        fn get() -> Option<&'static Ring> {
-            static RING: OnceLock<Option<Ring>> = OnceLock::new();
-            RING.get_or_init(|| {
-                use windows_sys::Win32::System::Memory::{
-                    MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-                };
-                // SAFETY: a plain allocation, checked.
-                let base = unsafe {
-                    VirtualAlloc(
-                        std::ptr::null(),
-                        RING_BYTES,
-                        MEM_COMMIT | MEM_RESERVE,
-                        PAGE_READWRITE,
-                    )
-                } as usize;
-                if base == 0 {
-                    tracing::warn!("native Metal: argument ring memory refused");
-                    return None;
-                }
-                super::private_committed(base, RING_BYTES);
-                let Some((at, gpu)) = super::resolve(base, RING_BYTES) else {
-                    tracing::warn!("native Metal: argument ring has no buffer");
-                    super::private_released(base);
-                    return None;
-                };
-                tracing::info!(bytes = RING_BYTES, gpu, "native Metal: argument ring");
-                Some(Ring {
-                    base,
-                    gpu,
-                    buffer: at.buffer,
-                    offset: at.offset,
-                    next: AtomicUsize::new(0),
-                })
-            })
-            .as_ref()
-        }
-
-        /// Copies `bytes` to the next 8-byte aligned place, from the start
-        /// again when the end is reached; returns its offset.
-        fn put(&self, bytes: &[u8]) -> usize {
-            let len = bytes.len().next_multiple_of(8).min(RING_BYTES);
-            let mut at = self.next.fetch_add(len, Relaxed) % RING_BYTES;
-            if at + len > RING_BYTES {
-                at = 0;
-            }
-            // SAFETY: `at..at + len` lies in the ring's committed memory.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    (self.base + at) as *mut u8,
-                    bytes.len().min(len),
-                );
-            }
-            at
-        }
-    }
 
     #[cfg(test)]
     mod tests {

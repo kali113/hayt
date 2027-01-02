@@ -1137,16 +1137,6 @@ pub(crate) fn stage_hash(this: This, stage: &str) -> Option<u64> {
     u64::from_str_radix(&shader.hash, 16).ok()
 }
 
-/// The host pipeline of a title pipeline; `None` if it is skipped, one of its
-/// shaders does not translate, the host refuses it, or it is still being made
-/// (its first use starts that, see [`make`]).
-#[cfg(windows)]
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
-        return None;
-    }
-    make::ready(&pipeline(this).host)
-}
 
 /// `HAYT_METAL_MESH_PULL`: opt-in compute mesh-pull (`1`, `depth`, or `all`).
 #[cfg(any(windows, target_os = "macos"))]
@@ -1377,33 +1367,7 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
     make::ready_metal(&pipeline(this).host)
 }
 
-/// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
-/// with the title pipeline.
-#[cfg(windows)]
-pub(crate) enum Counted<'a> {
-    /// As groups, as before: the pipeline has no forms of the builder's
-    /// (`HAYT_BVH_BUILDER` off, or not the builder's).
-    Groups,
-    /// From this pipeline, in groups of this size.
-    Form(&'a host::HostPipeline, [u32; 3]),
-    /// Not at all: the builder pipeline's form for it is refused.
-    Missing(String),
-}
 
-/// How a dispatch counted in threads runs with the title pipeline.
-#[cfg(windows)]
-pub(crate) fn counted<'a>(this: This) -> Counted<'a> {
-    let Some(t) = (!this.is_null()).then(|| pipeline(this).threads.as_ref()).flatten() else {
-        return Counted::Groups;
-    };
-    match make::ready(&t.pending) {
-        Some(p) => Counted::Form(p, t.group),
-        None => Counted::Missing(format!(
-            "a DispatchX counted in threads with compute {}, whose form for it is not made",
-            pipeline(this).shaders.first().map_or("?", |s| s.hash.as_str())
-        )),
-    }
-}
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs on Metal.
 #[cfg(windows)]
@@ -1485,15 +1449,6 @@ pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
     true
 }
 
-/// [`ray_pass_left_out`], asked ahead and not counted (mac: hoisted clamps
-/// of indirect dispatches, `crate::list`).
-#[cfg(windows)]
-pub(crate) fn ray_pass_is_left_out(this: This, b: bool) -> bool {
-    !this.is_null() && {
-        let kind = pipeline(this).ray_pass;
-        kind != 0 && (kind & crate::ray_skip::parts_at(b)) != 0
-    } && !builder::runs()
-}
 
 /// What the title pipeline's programs are to the ambient stand-in
 /// ([`crate::ambient`]): bits, 0 for nothing.
@@ -1509,15 +1464,6 @@ pub(crate) fn alpha_light(this: This) -> bool {
     !this.is_null() && pipeline(this).alpha_light
 }
 
-/// mac: the title pipeline's shader hashes, as logged
-/// (`crate::render_size`).
-#[cfg(windows)]
-pub(crate) fn shader_hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
-    (!this.is_null())
-        .then(|| pipeline(this))
-        .into_iter()
-        .flat_map(|p: &'a Pipeline| p.shaders.iter().map(|s| s.hash.as_str()))
-}
 
 /// A title DLL was mapped at `base`, `size` bytes (the acceleration-
 /// structure builder's pipelines are known by its image).

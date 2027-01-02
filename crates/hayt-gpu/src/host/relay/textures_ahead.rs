@@ -128,13 +128,6 @@ fn check(mode: usize, of: u64, exact: &[(usize, usize)]) -> Vec<(Weak<dyn Stale>
     touched
 }
 
-/// `=2`, from `memory::bind`'s work for after (a landing, on the relay's
-/// thread): pages its title-memory programs wrote back into title memory.
-pub(crate) fn by_table(pages: impl Iterator<Item = usize>) {
-    if ANY[0].load(Relaxed) {
-        BY_TABLE.lock().unwrap_or_else(|e| e.into_inner()).extend(pages);
-    }
-}
 
 /// `=2`, from `relay::tell` and `relay::land`: flight `seq` has landed (its
 /// bytes are in title memory, the Signals behind it not told yet). The

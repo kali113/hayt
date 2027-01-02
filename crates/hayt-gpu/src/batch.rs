@@ -47,13 +47,6 @@ impl Entry {
     }
 }
 
-/// Where `address` lies in the buffer that starts at `base`, as a batch's
-/// program reads it: a byte offset of whole words that fits 32 bits. `None`
-/// for any other: that clamp is recorded alone.
-pub(crate) fn offset(base: u64, address: u64) -> Option<u32> {
-    let offset = u32::try_from(address.checked_sub(base)?).ok()?;
-    offset.is_multiple_of(4).then_some(offset)
-}
 
 /// The clamps of one batch, in the order they are walked (the order their
 /// executions were recorded in), and the start of each buffer they read.
@@ -64,42 +57,6 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// Adds the clamp of `records` records of `kind`, `stride` bytes apart
-    /// at `from` (the start of their buffer and their offset in it), under
-    /// the count at `count` if any, into the destination at `to`. False,
-    /// with nothing added, if its buffers would be more than a batch
-    /// reads: the caller records this batch and starts another.
-    pub(crate) fn add(
-        &mut self,
-        (kind, stride, records): (u32, u32, u32),
-        from: (u64, u32),
-        count: Option<(u64, u32)>,
-        to: u32,
-    ) -> bool {
-        let mut sources = self.sources.clone();
-        for base in [Some(from.0), count.map(|c| c.0)].into_iter().flatten() {
-            if !sources.contains(&base) {
-                sources.push(base);
-            }
-        }
-        if sources.len() > SOURCES {
-            return false;
-        }
-        self.sources = sources;
-        let slot = |base: u64| self.sources.iter().position(|s| *s == base).unwrap_or(0) as u32;
-        let from = (slot(from.0), from.1);
-        self.entries.push(Entry {
-            kind,
-            stride,
-            records,
-            flags: u32::from(count.is_some()),
-            from,
-            // Not read without a count; a place that can be.
-            count: count.map_or(from, |(base, at)| (slot(base), at)),
-            to,
-        });
-        true
-    }
 
     /// The table as the program reads it.
     pub(crate) fn words(&self) -> Vec<u32> {

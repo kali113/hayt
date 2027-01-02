@@ -499,40 +499,6 @@ fn own_copy(address: u64, len: u64, element: u64) {
     }
 }
 
-/// A binding of `[address, address + len)` of `copy`, of kind `bind` (root
-/// views, vertex, index and indirect buffers, page-table pairs): checked
-/// through the view `=gpu` would bind there, if any.
-pub(crate) fn check(bind: Bind, copy: &Arc<Shadow>, address: u64, len: u64) {
-    if !crate::alias_physical::verifying() || len == 0 || copy.is_view() {
-        return;
-    }
-    // Page tables name every copy at each rewrite; with `=gpu` a window's
-    // pairs are its views', made per range: only title buffers' pairs are
-    // checked, once a view.
-    if bind == Bind::PageTable {
-        let mut h = copy.verify.held();
-        if h.what != What::Buffer || (h.paired && !h.ask) {
-            return;
-        }
-        h.paired = true;
-    }
-    count(bind, N::Asked, 1);
-    if bind != Bind::PageTable && !first_this_frame(bind, copy, address, len) {
-        return;
-    }
-    count(bind, N::Checked, 1);
-    let id = copy_id(copy);
-    let Some(view) = view_for(copy, address, len) else {
-        count(bind, N::Copy, 1);
-        note_copy(bind, id, address, len, id);
-        return;
-    };
-    let Some(place) = place(bind, &view, address) else {
-        count(bind, N::Different, 1);
-        return;
-    };
-    compare(bind, &view, address, len, place, false, id);
-}
 
 /// The range a copy is, for telling ranges over one page apart (with the
 /// title page): copies by their address, views' own copies by the view's
@@ -603,35 +569,6 @@ pub(crate) fn table(bind: Bind, address: u64, len: u64, element: u64) {
     compare(bind, &view, address, len, place, false, id);
 }
 
-/// The buffer byte a binding of kind `bind` puts title address `address` at
-/// in view `view`, by the binding's own arithmetic (`None`: two of its
-/// formulas disagree).
-fn place(bind: Bind, view: &Shadow, address: u64) -> Option<u64> {
-    // SAFETY: a live buffer.
-    let va = unsafe { view.buffer.GetGPUVirtualAddress() };
-    match bind {
-        // `crate::draw`'s root views: a raw view from `first`, `offset` in.
-        Bind::Root | Bind::RootUav => {
-            let (first, offset) = view.root_place(address);
-            Some(first + offset)
-        }
-        Bind::Table | Bind::TableUav | Bind::Slot | Bind::SlotUav | Bind::Constant => {
-            Some(view.offset(address))
-        }
-        // A GPU address (`IASetVertexBuffers`, `IASetIndexBuffer`,
-        // `ExecuteIndirect`'s count).
-        Bind::Vertex | Bind::Index | Bind::Count => view.gpu(address).checked_sub(va),
-        // `ExecuteIndirect`'s arguments: the GPU address, and the clamp
-        // batch's buffer start (`gpu(at) - offset(at)`, `crate::draw`).
-        Bind::Arguments => {
-            let byte = view.gpu(address).checked_sub(va)?;
-            (view.gpu(address) - view.offset(address) == va).then_some(byte)
-        }
-        // `crate::memory`'s pairs: a raw view from the copy's base, and the
-        // copy's title start in the table's entry.
-        Bind::PageTable => Some(view.base() + (address - view.range().0)),
-    }
-}
 
 /// Compares `[address, address + len)` (cut to the view) as a binding of
 /// kind `bind` reads it through `view`, title address `address` at buffer

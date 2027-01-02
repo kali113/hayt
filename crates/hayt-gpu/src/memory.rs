@@ -35,11 +35,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use hayt_formats::pagetable::{self, BLOCK, CAPACITY, LEVEL1};
+use hayt_formats::pagetable::{self, BLOCK, CAPACITY};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::descriptor::host::HostHeap;
-use crate::host::HostList;
 use crate::shadow::Shadow;
 
 pub(crate) mod pointer_pages;
@@ -48,8 +46,6 @@ pub(crate) mod pointer_pages;
 const BITMAP_BITS: usize = (CAPACITY + 1) * BLOCK;
 /// 32-bit words in a dirty-page bitmap.
 const BITMAP_WORDS: usize = BITMAP_BITS / 32;
-/// Byte size of a dirty-page bitmap buffer (256-byte aligned).
-const BITMAP_BYTES: u64 = (BITMAP_BITS / 8).next_multiple_of(256) as u64;
 /// Maximum number of dirty-page bitmaps kept in [`BITMAP_POOL`].
 const BITMAP_POOL_CAP: usize = 64;
 /// The key of our own view heap ([`heap`]) among the title's.
@@ -73,22 +69,6 @@ pub(crate) struct Map {
     precise: Arc<Mutex<Vec<(u64, u64)>>>,
 }
 
-impl Map {
-    /// Shaders write `[address, address + len)` through a root UAV, which
-    /// goes back by its bytes before and after the run
-    /// ([`Shadow::gpu_writes`]): the marked pages it touches are left to
-    /// that. A whole page from the copy would put back what it held at
-    /// the submission over what the title (or DirectStorage, through
-    /// physical pages no watch sees) wrote there since.
-    /// shortcut: a marked page partly in such a range loses what shaders
-    /// wrote in its other part.
-    pub(crate) fn precise(&self, address: u64, len: u64) {
-        self.precise
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((address, len));
-    }
-}
 
 /// What a heap's page table names: the copies, the level-1 index of each
 /// block (block 0 is the null one), and the copy each entry names (or none).
@@ -104,100 +84,12 @@ struct Layout {
     reach: std::sync::OnceLock<Arc<Vec<(usize, usize)>>>,
 }
 
-/// A 256 KiB dirty-page bitmap buffer kept zeroed while in [`BITMAP_POOL`].
-struct Bitmap {
-    _resource: ID3D12Resource,
-    data: usize,
-    gpu: u64,
-}
 
-// SAFETY: `data` is the persistent mapping of `_resource`, owned exclusively by
-// one `PooledBitmap` while bound or by `BITMAP_POOL` while idle; D3D12
-// resources are free-threaded.
-unsafe impl Send for Bitmap {}
-// SAFETY: as above; `defer_missed` and `defer_after` access the mapping
-// sequentially on the submitting thread after the submission's fence waits.
-unsafe impl Sync for Bitmap {}
 
-/// Reusable zeroed dirty-page bitmap buffers, capped at [`BITMAP_POOL_CAP`].
-static BITMAP_POOL: Mutex<Vec<Bitmap>> = Mutex::new(Vec::new());
 
-impl Bitmap {
-    /// Pops a zeroed bitmap from [`BITMAP_POOL`] or allocates and zeroes a new one.
-    fn acquire() -> Option<Self> {
-        if let Some(bitmap) = BITMAP_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Some(bitmap);
-        }
-        let (resource, data) = crate::host::host()?.shared_buffer(BITMAP_BYTES)?;
-        crate::host::name(&resource, || "title memory written pages".into());
-        // SAFETY: `data` is a newly mapped shared buffer of at least `BITMAP_WORDS` dwords.
-        unsafe { std::ptr::write_bytes(data.cast::<u32>(), 0, BITMAP_WORDS) };
-        // SAFETY: `resource` is a live D3D12 buffer.
-        let gpu = unsafe { resource.GetGPUVirtualAddress() };
-        Some(Self {
-            _resource: resource,
-            data: data as usize,
-            gpu,
-        })
-    }
-}
 
-/// RAII guard keeping a [`Bitmap`] owned by a `HostList` until `HostList::reset`
-/// or `Drop`, ensuring it is zeroed before returning to [`BITMAP_POOL`].
-struct PooledBitmap {
-    bitmap: Option<Bitmap>,
-}
 
-impl PooledBitmap {
-    fn new(bitmap: Bitmap) -> Self {
-        Self {
-            bitmap: Some(bitmap),
-        }
-    }
 
-    fn gpu(&self) -> u64 {
-        self.bitmap.as_ref().expect("bitmap present until drop").gpu
-    }
-
-    fn data(&self) -> usize {
-        self.bitmap
-            .as_ref()
-            .expect("bitmap present until drop")
-            .data
-    }
-}
-
-impl Drop for PooledBitmap {
-    fn drop(&mut self) {
-        let Some(bitmap) = self.bitmap.take() else {
-            return;
-        };
-        // SAFETY: `PooledBitmap` drops only when `HostList::reset` or `Drop`
-        // releases its deferred closures after any GPU submission has finished;
-        // `bitmap.data` is mapped for `BITMAP_WORDS` dwords.
-        let marks =
-            unsafe { std::slice::from_raw_parts_mut(bitmap.data as *mut u32, BITMAP_WORDS) };
-        // `defer_after` clears non-zero words after execution and un-executed
-        // lists start clean; verify and clear any stray non-zero words before pooling.
-        if let Some(first) = marks.iter().position(|&m| m != 0) {
-            for mark in &mut marks[first..] {
-                if *mark != 0 {
-                    *mark = 0;
-                }
-            }
-        }
-        let overflow = {
-            let mut pool = BITMAP_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < BITMAP_POOL_CAP {
-                pool.push(bitmap);
-                None
-            } else {
-                Some(bitmap)
-            }
-        };
-        drop(overflow);
-    }
-}
 
 /// A view heap's page table, shared by every list using title memory with
 /// the heap bound, and the view pairs of the copies it names.
@@ -267,25 +159,7 @@ pub(crate) struct NativeMarks {
 static NATIVE_MARKS: Mutex<Vec<crate::native_metal::args::Table>> = Mutex::new(Vec::new());
 
 impl NativeMarks {
-    fn acquire() -> Option<NativeMarks> {
-        let pooled = NATIVE_MARKS.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        let table = match pooled {
-            Some(t) => t,
-            None => {
-                static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if made.is_power_of_two() {
-                    tracing::info!(made, "native Metal: native page bitmaps made");
-                }
-                crate::native_metal::args::Table::new(BITMAP_BYTES as usize, 0)?
-            }
-        };
-        Some(NativeMarks { table: Some(table) })
-    }
 
-    fn gpu(&self) -> u64 {
-        self.table.as_ref().map_or(0, |t| t.gpu())
-    }
 
     /// The bitmap's words (read once the list's native run is done).
     pub(crate) fn words(&self) -> &[u32] {
@@ -361,21 +235,6 @@ struct Walked {
     refused: usize,
 }
 
-impl Native {
-    fn new(heap: &HostHeap, bytes: u64) -> Option<Native> {
-        let null = heap.native_null_pair()?;
-        Some(Native {
-            table: crate::native_metal::args::Table::new(bytes as usize, 0)?,
-            null,
-            scratch: pagetable::Scratch::default(),
-            out: pagetable::Outputs::default(),
-            seen: u64::MAX,
-            retries: 0,
-            walked: HashMap::new(),
-        })
-    }
-
-}
 
 // SAFETY: `data` is the persistent mapping of `table`, written only under
 // the lock; D3D12 resources are free-threaded.
@@ -403,14 +262,6 @@ pub(crate) fn has_table(key: usize) -> bool {
     shared().iter().any(|(k, _)| *k == key)
 }
 
-/// Runs `f` on the host heap behind view heap `key` while it cannot go
-/// away; None if it is gone or has no host heap.
-fn with_heap<R>(key: usize, f: impl FnOnce(&HostHeap) -> R) -> Option<R> {
-    if key == OURS {
-        return heap().map(f);
-    }
-    crate::descriptor::with_host(key, f)
-}
 
 /// Since the last frame line: draws and dispatches with shaders using title
 /// memory (by pipeline), page tables written, pages copied back, pages and
@@ -448,16 +299,6 @@ pub(crate) fn note_withheld(bytes: u64) {
     stats(|s| s.withheld_bytes += bytes);
 }
 
-/// A draw or dispatch of `pipeline` uses title memory.
-pub(crate) fn note_use(pipeline: &str) {
-    stats(|s| {
-        if let Some(count) = s.uses.get_mut(pipeline) {
-            *count += 1;
-        } else {
-            s.uses.insert(pipeline.to_owned(), 1);
-        }
-    });
-}
 
 /// Frames presented, and the last one in which a list using title memory
 /// read or wrote memory with no copy ([`MISS_NEVER`] if none has).
@@ -542,33 +383,6 @@ pub(crate) fn heap() -> Option<&'static crate::descriptor::host::HostHeap> {
         .as_ref()
 }
 
-impl Shared {
-    /// A page table for `heap`, named nothing yet (written at the first
-    /// submission that uses it).
-    fn new(heap: &HostHeap) -> Option<Shared> {
-        let bytes = (LEVEL1 + (CAPACITY + 1) * BLOCK * 2) as u64 * 4;
-        let native = Native::new(heap, bytes);
-        let (table, data) = crate::host::host()?.upload_buffer(bytes)?;
-        crate::host::name(&table, || "title memory page table".into());
-        let null = heap.pair()?;
-        heap.raw_pair_at(null, None, 0, 0);
-        // SAFETY: a live buffer.
-        let gpu = unsafe { table.GetGPUVirtualAddress() };
-        Some(Shared {
-            host: std::ptr::from_ref(heap) as usize,
-            table,
-            data: data as usize,
-            gpu,
-            null,
-            pairs: HashMap::new(),
-            generation: u64::MAX,
-            layout: Arc::default(),
-            scratch: pagetable::Scratch::default(),
-            native,
-        })
-    }
-
-}
 
 /// The page table of view heap `key`, as the last submission using it
 /// left it.
@@ -603,198 +417,7 @@ pub(crate) fn kept() -> Vec<(usize, usize)> {
     DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Whether any marked page in `marks` fell outside a valid copy in `l`.
-fn has_missed(marks: &[u32], l: &Layout) -> bool {
-    for (w, &mark) in marks.iter().enumerate() {
-        let mut bits = mark;
-        while bits != 0 {
-            let entry = w * 32 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let block = entry / BLOCK;
-            // Mac (`HAYT_NULL_PAGE=1`, `HAYT_POINTER_PAGES=2`): the
-            // null page is no miss.
-            if pointer_pages::null_page_free() && pointer_pages::is_null_page(&l.blocks, entry, BLOCK) {
-                pointer_pages::note_spared_check();
-                continue;
-            }
-            // Mac (`HAYT_POINTER_PAGES=3`): memory no one allocated is no
-            // miss either.
-            if pointer_pages::unallocated_free() {
-                let missed = match l.blocks.get(block) {
-                    _ if block == 0 => Some(pointer_pages::Missed::Region((entry as u64) << 28)),
-                    Some(&l1) if l.owner.get(entry).is_none_or(|o| o.is_none()) => {
-                        Some(pointer_pages::Missed::Page((l1 << 28 | (entry % BLOCK) << 16) as u64))
-                    }
-                    _ => None,
-                };
-                if missed.is_some_and(pointer_pages::is_never_allocated) {
-                    continue;
-                }
-            }
-            if block == 0
-                || l.blocks.get(block).is_none()
-                || l.owner.get(entry).is_none_or(|o| o.is_none())
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
 
-/// `list` uses title memory with view heap `key` bound: the heap's page
-/// table (made on first use) and a page bitmap of the list's, the table
-/// brought up to date at each submission of the list, its written pages
-/// copied back after.
-pub(crate) fn bind(list: &HostList, key: usize) -> Option<Map> {
-    let table = with_heap(key, |heap| {
-        let mut shared = shared();
-        let host = std::ptr::from_ref(heap) as usize;
-        let native = |s: &Shared| s.native.as_ref().map(|n| n.table.gpu());
-        if let Some((_, s)) = shared.iter().find(|(k, s)| *k == key && s.host == host) {
-            list.keep(&s.table);
-            return Some((s.gpu, native(s)));
-        }
-        // A released heap's table goes with it (lists that name it hold it).
-        shared.retain(|(k, _)| *k != key);
-        let s = Shared::new(heap)?;
-        list.keep(&s.table);
-        let out = (s.gpu, native(&s));
-        shared.push((key, s));
-        Some(out)
-    })
-    .flatten();
-    let (table, native) = table?;
-    // Natively the list's own page bitmap, kept with the list until it is
-    // reset (`HostList::native_written` reads it).
-    let native = native.and_then(|table| {
-        let marks = Arc::new(NativeMarks::acquire()?);
-        let gpu = marks.gpu();
-        list.defer_native_marks(key, marks);
-        Some((table, gpu))
-    });
-    let pooled = Arc::new(PooledBitmap::new(Bitmap::acquire()?));
-    let dirty = pooled.gpu();
-    list.defer_memory(key);
-    let precise: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
-    let byte_for_byte = precise.clone();
-    let missed_bitmap = Arc::clone(&pooled);
-    list.defer_missed(move || {
-        let l = layout(key);
-        // SAFETY: the bitmap is mapped and the list's run is over.
-        let marks =
-            unsafe { std::slice::from_raw_parts(missed_bitmap.data() as *const u32, BITMAP_WORDS) };
-        has_missed(marks, &l)
-    });
-    list.defer_after(move || {
-        let Layout { copies, blocks, owner, .. } = &*layout(key);
-        let precise = byte_for_byte.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the bitmap is mapped and the list's run is over.
-        let marks =
-            unsafe { std::slice::from_raw_parts_mut(pooled.data() as *mut u32, BITMAP_WORDS) };
-        let (mut pages, mut regions, mut missed) = (0, 0, Vec::new());
-        let mut writes = Vec::new();
-        // Mac (`HAYT_POINTER_PAGES=1`): every miss, for copies of them.
-        let learning = pointer_pages::on();
-        let null_free = pointer_pages::null_page_free();
-        let unallocated = pointer_pages::unallocated_free();
-        let mut learn = Vec::new();
-        for (w, mark) in marks.iter_mut().enumerate() {
-            // Most words are 0: write back only the ones that are not.
-            if *mark == 0 {
-                continue;
-            }
-            let mut bits = std::mem::take(mark);
-            while bits != 0 {
-                let entry = w * 32 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let (block, page) = (entry / BLOCK, entry % BLOCK);
-                // Block 0's bits are 256 MiB regions with no block.
-                let Some(&l1) = blocks.get(block).filter(|_| block != 0) else {
-                    if unallocated
-                        && block == 0
-                        && pointer_pages::never_allocated(pointer_pages::Missed::Region((entry as u64) << 28))
-                    {
-                        continue;
-                    }
-                    regions += 1;
-                    missed.push((entry as u64) << 28);
-                    if learning {
-                        learn.push(pointer_pages::Missed::Region((entry as u64) << 28));
-                    }
-                    continue;
-                };
-                let at = (l1 << 28 | page << 16) as u64;
-                match owner.get(entry) {
-                    Some(_) if precise.iter().any(|&(a, n)| a < at + (1 << 16) && at < a + n) => {}
-                    Some(&Some(k)) => writes.push((k, at)),
-                    _ if null_free && pointer_pages::is_null_page(blocks, entry, BLOCK) => pointer_pages::note_null_read(),
-                    _ if unallocated && pointer_pages::never_allocated(pointer_pages::Missed::Page(at)) => {}
-                    _ => {
-                        pages += 1;
-                        missed.push(at);
-                        if learning {
-                            learn.push(pointer_pages::Missed::Page(at));
-                        }
-                    }
-                }
-            }
-        }
-        // What shaders computed from memory with no copy (read as zeros) is
-        // not the console's: it does not go into title memory, where it broke
-        // The title's own data (garbage pointers in title threads, run c1),
-        // nor while any list using title memory misses ([`withholding`]).
-        // mac (`HAYT_LANDER=verify2`): the pages its programs wrote,
-        // checked against the relay's plan of them (`relay::verify_landed`).
-        if crate::host::relay::verifying() {
-            crate::host::relay::verify_by_table(writes.iter().map(|&(_, at)| at as usize));
-        }
-        let withheld = if pages + regions > 0 || withholding() { writes.len() as u64 } else { 0 };
-        // mac (`HAYT_RELAY_TEXTURES_AHEAD`): the pages that go back, for
-        // the texture refreshes gone ahead of this landing.
-        if withheld == 0 {
-            crate::host::relay::textures_ahead::by_table(writes.iter().map(|&(_, at)| at as usize));
-        }
-        if withheld > 0 {
-            for &(_, at) in &writes {
-                drop_withheld(at as usize, 1 << 16);
-            }
-        }
-        let mut written = 0;
-        for &(k, at) in writes.iter().take_while(|_| withheld == 0) {
-            let n = copies[k].copy_back_page(at as usize);
-            tracing::debug!(
-                page = format_args!("{at:#x}"),
-                copy = format_args!("{:#x?}", copies[k].range()),
-                bytes = n,
-                "title memory page written back"
-            );
-            written += 1;
-        }
-        // mac (`HAYT_LANDER`): these pages are not in the landing's write
-        // set (counted on the `lander:` line, must be 0).
-        crate::host::lander::landed_outside(written);
-        // The copies come after this list's copy-backs: a page that has one
-        // from now on is in the next submission's table.
-        if learning {
-            pointer_pages::learn(&learn);
-        }
-        stats(|s| {
-            s.written += written;
-            s.withheld += withheld;
-            s.missed_pages += pages;
-            s.missed_regions += regions;
-            let room = 4usize.saturating_sub(s.first_missed.len());
-            s.first_missed.extend(missed.into_iter().take(room));
-        });
-    });
-    Some(Map {
-        table,
-        dirty,
-        native,
-        precise,
-    })
-}
 
 #[cfg(test)]
 mod tests {

@@ -30,41 +30,11 @@
 //! steps (must be 0). There is no tested-depth bookkeeping: nothing on this
 //! line would read it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use hayt_shader::ResourceType;
 
-use crate::descriptor::View;
-use crate::host::HostList;
-use crate::object::This;
 
-/// `HAYT_TABLE_MEMO`: 0 off (unset), 1 skip remembered entries, 2 verify.
-pub(super) fn mode() -> u8 {
-    #[cfg(test)]
-    if let Some(v) = OVERRIDE.with(std::cell::Cell::get) {
-        return v;
-    }
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = mode_rule(std::env::var("HAYT_TABLE_MEMO").ok().as_deref());
-        if mode != 0 {
-            tracing::info!(
-                mode,
-                "HAYT_TABLE_MEMO: table entries a list prepared already are not prepared again while nothing they \
-                 depend on changed (2 prepares them anyway and checks)"
-            );
-        }
-        mode
-    })
-}
 
-fn mode_rule(value: Option<&str>) -> u8 {
-    match value.map(str::trim) {
-        Some("1") => 1,
-        Some("2" | "verify") => 2,
-        _ => 0,
-    }
-}
 
 #[cfg(test)]
 thread_local! {
@@ -135,9 +105,6 @@ struct Remembered {
 pub(super) struct Memo(std::collections::HashMap<(u64, ResourceType), Remembered, std::hash::BuildHasherDefault<Fnv>>);
 
 impl Memo {
-    pub(super) fn clear(&mut self) {
-        self.0.clear();
-    }
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
@@ -145,24 +112,7 @@ impl Memo {
     }
 }
 
-/// What [`Memo::begin`] decided.
-pub(super) enum Entry {
-    Off,
-    /// Remembered and standing: nothing to prepare.
-    Skip,
-    /// Prepare it, then [`Memo::end`].
-    Do { key: (u64, ResourceType), bytes: [u64; 4], verify: Option<(u64, u64, usize)> },
-}
 
-/// Host copies of buffers made and given up so far
-/// (`crate::shadow::generation`; tests may hold it on their thread).
-fn copies_made() -> u64 {
-    #[cfg(test)]
-    if let Some(g) = GENERATION_HERE.with(std::cell::Cell::get) {
-        return g;
-    }
-    crate::shadow::generation()
-}
 
 #[cfg(test)]
 thread_local! {
@@ -170,192 +120,10 @@ thread_local! {
     pub(super) static GENERATION_HERE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-fn copy_of(r: usize) -> usize {
-    crate::resource::made_copy(r as This).map_or(0, |c| std::sync::Arc::as_ptr(&c) as usize)
-}
-
-/// What an entry for `view` read as `kind` depends on, or `None` if it is
-/// prepared every time.
-fn seen_for(view: &View, kind: ResourceType) -> Option<Seen> {
-    let uav = kind == ResourceType::Uav;
-    if kind == ResourceType::Srv && crate::descriptor::host::three_channel_srv(view) {
-        return None;
-    }
-    let buffers = Seen::Buffers(copies_made());
-    let texture = |r: usize, placed: bool| {
-        if crate::resource::buffer_bytes(r as This).is_some() {
-            (!uav).then_some(buffers)
-        } else {
-            crate::resource::alias_source(r as This)
-                .is_none()
-                .then(|| Seen::Texture { resource: r, copy: copy_of(r), placed })
-        }
-    };
-    match view {
-        View::Constant(..) => (!uav).then_some(buffers),
-        View::Sampler(..) | View::ConsoleSampler(..) => Some(buffers),
-        View::Shader(r, _) | View::Unordered(r, _, _) => texture(*r, false),
-        View::Placed(..) => match crate::descriptor::host::placed_texture(view) {
-            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => texture(r, true),
-            Some(_) => None,
-            None => (!uav).then_some(buffers),
-        },
-    }
-}
-
-/// Whether what `seen` depended on still stands for the slot at `handle`.
-fn stands(seen: Seen, handle: u64) -> bool {
-    match seen {
-        Seen::Buffers(generation) => copies_made() == generation,
-        Seen::Texture { resource, copy, placed } => crate::descriptor::view(handle).is_some_and(|view| {
-            let views = |v: &View| matches!(v, View::Shader(r, _) | View::Unordered(r, _, _) if *r == resource);
-            let same = if placed {
-                crate::descriptor::host::placed_texture(&view).is_some_and(|p| views(&p))
-            } else {
-                views(&view)
-            };
-            same && copy_of(resource) == copy
-        }),
-    }
-}
-
-impl Memo {
-    /// Before a table entry (the title slot `handle` read as `kind`) is
-    /// prepared in `list`; `slot`: its host heap and slot, if it has one.
-    pub(super) fn begin(
-        &self,
-        list: &HostList,
-        slot: Option<(&crate::descriptor::host::HostHeap, u32)>,
-        handle: u64,
-        kind: ResourceType,
-    ) -> Entry {
-        let mode = mode();
-        if mode == 0 {
-            return Entry::Off;
-        }
-        // SAFETY: a descriptor slot of a live title heap (the caller found
-        // its heap).
-        let bytes = unsafe { (handle as *const [u64; 4]).read_unaligned() };
-        let key = (handle, kind);
-        count(LOOKUPS);
-        let hit = match self.0.get(&key) {
-            None => {
-                count(FIRST);
-                false
-            }
-            Some(r) if r.bytes != bytes => {
-                count(REWRITTEN);
-                false
-            }
-            Some(r) => {
-                let epoch = match r.seen {
-                    Seen::Buffers(_) => list.deferred_epoch(),
-                    Seen::Texture { .. } => list.epoch(),
-                };
-                if r.epoch != epoch {
-                    count(EPOCH);
-                    false
-                } else if slot.is_some_and(|(host, index)| !host.texture_slot_made_from(index, handle))
-                    || !stands(r.seen, handle)
-                {
-                    count(CHANGED);
-                    false
-                } else {
-                    true
-                }
-            }
-        };
-        if hit {
-            count(HITS);
-            if mode == 1 {
-                return Entry::Skip;
-            }
-        }
-        let verify = hit.then(|| (list.epoch(), list.deferred_epoch(), list.deferred_steps()));
-        Entry::Do { key, bytes, verify }
-    }
-
-    /// After the entry `entry` was prepared, its view `view` (if any).
-    pub(super) fn end(&mut self, list: &HostList, entry: Entry, view: Option<&View>) {
-        let Entry::Do { key, bytes, verify } = entry else {
-            return;
-        };
-        if let Some((epoch, deferred_epoch, steps)) = verify {
-            let changed = [
-                (list.epoch() != epoch || list.deferred_epoch() != deferred_epoch, VERIFY_EPOCH, "changed the list's epochs"),
-                (list.deferred_steps() != steps, VERIFY_STEPS, "added steps to the list"),
-            ];
-            for (_, counter, what) in changed.into_iter().filter(|c| c.0) {
-                count(counter);
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
-                    tracing::warn!(handle = format_args!("{:#x}", key.0), kind = ?key.1, ?view, "table memo (verify): a remembered entry {what}");
-                }
-            }
-        }
-        if self.0.len() >= 1 << 16 {
-            self.0.clear();
-        }
-        match view.and_then(|v| seen_for(v, key.1)) {
-            Some(seen) => {
-                let epoch = match seen {
-                    Seen::Buffers(_) => list.deferred_epoch(),
-                    Seen::Texture { .. } => list.epoch(),
-                };
-                self.0.insert(key, Remembered { bytes, epoch, seen });
-            }
-            None => {
-                count(UNREMEMBERED);
-                self.0.remove(&key);
-            }
-        }
-    }
-}
-
-pub(super) const LOOKUPS: usize = 0;
-pub(super) const HITS: usize = 1;
-pub(super) const FIRST: usize = 2;
-pub(super) const REWRITTEN: usize = 3;
-pub(super) const EPOCH: usize = 4;
-pub(super) const CHANGED: usize = 5;
-pub(super) const UNREMEMBERED: usize = 6;
-pub(super) const VERIFY_EPOCH: usize = 7;
-pub(super) const VERIFY_STEPS: usize = 8;
-const COUNTERS: usize = 9;
-
-/// Since the last frame line, summed over the threads ([`count`]).
-static COUNTED: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
-
-thread_local! {
-    /// This thread's counts not yet added to [`COUNTED`], and how many.
-    static LOCAL: std::cell::RefCell<([u64; COUNTERS], u32)> = const { std::cell::RefCell::new(([0; COUNTERS], 0)) };
-}
-
-fn count(i: usize) {
-    LOCAL.with_borrow_mut(|(c, n)| {
-        c[i] += 1;
-        *n += 1;
-        if *n >= 4096 {
-            flush(c, n);
-        }
-    });
-}
-
-fn flush(c: &mut [u64; COUNTERS], n: &mut u32) {
-    *n = 0;
-    for (i, v) in c.iter_mut().enumerate() {
-        let v = std::mem::take(v);
-        if v != 0 {
-            COUNTED[i].fetch_add(v, Ordering::Relaxed);
-        }
-    }
-}
 
 
-#[cfg(test)]
-pub(super) fn counted_here() -> [u64; COUNTERS] {
-    LOCAL.with_borrow(|(c, _)| *c)
-}
+
+
 
 
 #[cfg(test)]

@@ -642,11 +642,6 @@ pub(crate) fn verify_declare_counts() -> (u64, u64) {
     (VSTATS[V_DECLARE_AHEAD].swap(0, Relaxed), VSTATS[V_DECLARE_WAIT].swap(0, Relaxed))
 }
 
-/// `verify2`, from the plain landing (`crate::memory::bind`'s work for
-/// after): the pages title-memory programs wrote through the page table.
-pub(crate) fn verify_by_table(pages: impl Iterator<Item = usize>) {
-    verify().by_table.extend(pages);
-}
 
 /// `verify2`, from the plain landing's copy-backs (`crate::shadow`): the
 /// copy's bytes `host` at title address `at`, which held `old` before the

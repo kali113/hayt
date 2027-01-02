@@ -25,7 +25,6 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The typed-buffer bit of a buffer entry's metadata (the converter's
 /// `kIRTypedBufferOffset`; `native_metal::mirror::TYPED_BUFFER`).
@@ -33,78 +32,11 @@ const TYPED_BUFFER: u64 = 1 << 63;
 #[cfg(windows)]
 const _: () = assert!(TYPED_BUFFER == crate::native_metal::mirror::TYPED_BUFFER);
 
-/// What a heap's mirror entry says about the buffer view in its slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Slot {
-    /// Nothing written: a null or cleared view, memory with no buffer
-    /// address, a view past its buffer, or a slot a quick sync path made
-    /// without touching the mirror.
-    Empty,
-    /// An entry that is not a typed buffer's: `{gpuVA, 0, length}` of a raw,
-    /// structured or constant buffer, or a texture's.
-    Plain,
-    /// A typed buffer with its texture buffer view (`textureViewID`).
-    Served,
-    /// A typed buffer without one: not asked (`HAYT_METAL_TYPED` off, a
-    /// format Metal has no texel format for), refused, or left unfinished
-    /// for needing a fold (`HAYT_METAL_TYPED_FOLD` off).
-    Unserved,
-}
 
-/// The kind of mirror entry `entry` is (`{gpuVA, textureViewID, metadata}`).
-pub(crate) fn slot(entry: &[u64; 3]) -> Slot {
-    if *entry == [0; 3] {
-        Slot::Empty
-    } else if entry[2] & TYPED_BUFFER == 0 {
-        Slot::Plain
-    } else if entry[1] == 0 {
-        Slot::Unserved
-    } else {
-        Slot::Served
-    }
-}
 
-/// Why a bind of a shader with format accesses keeps the `format reads`
-/// reason (the first its stages hit).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FormatBlock {
-    /// A buffer read through a root table the title did not set.
-    NoTable = 0,
-    /// A table outside the bound heaps, or in a heap with no host copy.
-    NoHeap = 1,
-    /// The heap has no mirror (`HAYT_METAL_MIRROR` off).
-    NoMirror = 2,
-    /// A typed view with no texture buffer view ([`Slot::Unserved`]).
-    NotServed = 3,
-    /// A typed view of memory with no buffer in the registry: its entry is
-    /// zero ([`Slot::Empty`]) while the title's view is a typed buffer view.
-    NoBuffer = 4,
-}
 
-const BLOCKS: usize = 5;
 
-/// Binds of shaders with format accesses: all, cleared; of the cleared those
-/// of shaders that index the heap themselves (their other views are named by
-/// no table and not checked); typed views served in the cleared binds.
-static BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static BLOCKED: [AtomicU64; BLOCKS] = [const { AtomicU64::new(0) }; BLOCKS];
 
-/// What the per-bind check made of a bind of a shader with format accesses:
-/// the typed views it found served, or what stopped it. `bindless`: the
-/// bind's shaders index the heap themselves.
-pub(crate) fn format_bind(found: Result<usize, FormatBlock>, bindless: bool) {
-    BINDS[0].fetch_add(1, Relaxed);
-    match found {
-        Ok(served) => {
-            BINDS[1].fetch_add(1, Relaxed);
-            BINDS[2].fetch_add(u64::from(bindless), Relaxed);
-            BINDS[3].fetch_add(served as u64, Relaxed);
-        }
-        Err(why) => {
-            BLOCKED[why as usize].fetch_add(1, Relaxed);
-        }
-    }
-}
 
 
 #[cfg(test)]

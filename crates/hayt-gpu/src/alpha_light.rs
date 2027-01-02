@@ -27,15 +27,9 @@
 //!. Alpha surfaces lose the volume's ambient light
 //! (all of it with `0`).
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
 
 use crate::alpha_light_set as set;
-use crate::host::{Host, HostList, host};
-use crate::object::This;
 
 pub(crate) use set::VOLUME;
 
@@ -89,158 +83,11 @@ pub(crate) fn follows<'a>(mut hashes: impl Iterator<Item = &'a str>) -> bool {
     !followed.is_empty() && hashes.any(|hash| followed.iter().any(|h| h == hash))
 }
 
-/// Views, used in turn: more than the passes of every list in flight (one
-/// a frame).
-const SLOTS: u32 = 256;
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    views: ID3D12DescriptorHeap,
-    step: u32,
-    next: AtomicU32,
-}
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Pass {}
-// SAFETY: as above.
-unsafe impl Sync for Pass {}
 
-/// The pass: compiled with the system's compiler (Wine's under Wine), its
-/// root signature built here: the constants, then a table of the volume.
-fn make(host: &Host) -> windows::core::Result<Pass> {
-    use crate::compute::{Param, uav};
-    let ranges = [uav(0, 1)];
-    let params = [
-        Param::Constants { register: 0, count: set::CONSTANTS as u32 },
-        Param::Table(&ranges),
-    ];
-    let (root, pso) = crate::compute::pipeline(set::SOURCE, s!("alpha light"), 0, &params)?;
-    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    // Under Wine on D3DMetal, lists other threads submit while a view heap
-    // is made can lose their views.
-    let _quiet = host.quiet();
-    // SAFETY: plain creations.
-    unsafe {
-        let views = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: kind,
-            NumDescriptors: SLOTS,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })?;
-        Ok(Pass {
-            root,
-            pso,
-            views,
-            step: host.device.GetDescriptorHandleIncrementSize(kind),
-            next: AtomicU32::new(0),
-        })
-    }
-}
 
-/// The pass, made on first use; `None` if the host does not take it (said
-/// once, with the compiler's messages).
-fn pass(host: &Host) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        make(host)
-            .inspect_err(|e| tracing::warn!(error = %e, "{NAME}: its pass was not made; the volume is left alone"))
-            .ok()
-    })
-    .as_ref()
-}
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
-}
 
-/// Clears or scales the volume in the title texture `volume`, in `list`,
-/// right after the program that wrote it. Whether it recorded anything
-/// (the list's heaps, compute root signature and pipeline are then ours).
-pub(crate) fn record(list: &HostList, volume: This) -> bool {
-    let Some(mode) = mode() else {
-        return false;
-    };
-    let Some(host) = host() else {
-        return false;
-    };
-    let Some(volume) = crate::resource::host_copy(volume) else {
-        return false;
-    };
-    // SAFETY: a live resource.
-    let d = unsafe { volume.texture.GetDesc() };
-    let viewed_as = |f: DXGI_FORMAT| d.Format == f || volume.castable.contains(&(f.0 as u32));
-    static REFUSED: std::sync::Once = std::sync::Once::new();
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D
-        || !viewed_as(DXGI_FORMAT(set::FORMAT as i32))
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(DXGI_FORMAT_R32_UINT))
-    {
-        REFUSED.call_once(|| {
-            tracing::warn!(
-                format = d.Format.0,
-                dimension = d.Dimension.0,
-                "{NAME}: the volume is not a 3-D R11G11B10_FLOAT texture a 32-bit integer view can be made of; left alone"
-            );
-        });
-        return false;
-    }
-    let Some(pass) = pass(host) else {
-        return false;
-    };
-    let size = [d.Width as u32, d.Height, u32::from(d.DepthOrArraySize)];
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| tracing::info!("{}", set::first_line(mode, size, d.Format.0 as u32)));
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
-    list.keep(&volume.texture);
-    let constants = set::constants(mode.scale(), size);
-    let l = &list.list;
-    uav_barrier(l);
-    // SAFETY: an open list; a live texture the list keeps, in the
-    // unordered-access state as the program before left it; a view in a
-    // slot no list in flight reads.
-    unsafe {
-        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + (slot * pass.step) as usize,
-        };
-        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: size[2] },
-            },
-        };
-        host.device
-            .CreateUnorderedAccessView(&volume.texture, None::<&ID3D12Resource>, Some(&view), at);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
-        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(
-            1,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + u64::from(slot * pass.step),
-            },
-        );
-        l.Dispatch(
-            size[0].div_ceil(set::GROUP),
-            size[1].div_ceil(set::GROUP),
-            size[2].div_ceil(set::GROUP),
-        );
-    }
-    uav_barrier(l);
-    true
-}
 
 #[cfg(test)]
 mod tests {

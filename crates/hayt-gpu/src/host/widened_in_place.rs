@@ -10,11 +10,9 @@
 //! The same writes reach it in the same order, and a heap's ranges are taken
 //! as without the switch (`HAYT_CENSUS_FAST`'s rules included).
 
-use std::sync::atomic::Ordering;
 
-use windows::core::Interface;
 
-use super::{HostList, WidenedEvent};
+use super::HostList;
 
 /// Room a list's widened buffers keep at their close at least, in writes
 /// (24 bytes each), so that small lists never give theirs back.
@@ -32,62 +30,6 @@ fn empty_kept<T>(v: &mut Vec<T>, used: usize) {
 }
 
 impl HostList {
-    /// [`HostList::sync_widened`] with the switch.
-    pub(crate) fn sync_widened_in_place(&self) {
-        let mut pending = self
-            .widened_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut new = self.widened_new.lock().unwrap_or_else(|e| e.into_inner());
-        let new = &mut *new;
-        // As without the switch: with `HAYT_CENSUS_FAST=1` a heap's
-        // ranges once a barrier, where its last draw stood.
-        let last = crate::mac_switches::census_fast().then(|| {
-            crate::census_fast::last_of_each(pending.iter().map(|event| match event {
-                WidenedEvent::Heap(heap) => Some(std::sync::Arc::as_ptr(heap) as usize),
-                WidenedEvent::Write(_) => None,
-            }))
-        });
-        for (k, event) in pending.drain(..).enumerate() {
-            match event {
-                WidenedEvent::Write(write) => new.push(write),
-                WidenedEvent::Heap(_) if last.as_ref().is_some_and(|last| !last[k]) => {}
-                WidenedEvent::Heap(heap) => match crate::bindless::unordered_writes(&heap) {
-                    Some(writes) => new.extend(writes.iter().cloned()),
-                    None => crate::bindless::widened_writes_into(&heap, new),
-                },
-            }
-        }
-        if !crate::shadow::WIDENED_ANY.load(Ordering::Acquire) {
-            self.widened_writes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .append(new);
-            return;
-        }
-        let mut ready = self.widened_ready.lock().unwrap_or_else(|e| e.into_inner());
-        if new.is_empty()
-            && crate::shadow::widened_all()
-                .iter()
-                .all(|view| ready.contains(&(view.buffer.as_raw() as usize)))
-        {
-            return;
-        }
-        let mut history = self
-            .widened_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if history.is_empty() && new.is_empty() {
-            return;
-        }
-        crate::widened::count_history(true, history.len() + new.len());
-        // Writes a failed widening leaves stay for the next barrier.
-        let Some(views) = crate::widened::sync(self, &history, new, &ready) else {
-            return;
-        };
-        history.append(new);
-        ready.extend(views);
-    }
 
     /// Empties the widened history and new writes at the list's close,
     /// keeping their room (with the switch).

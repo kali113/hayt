@@ -558,9 +558,6 @@ impl HostHeap {
         Some(h)
     }
 
-    pub(crate) fn null_root_view(&self, uav: bool) -> Option<u32> {
-        self.null_root_srv.map(|srv| srv - u32::from(uav))
-    }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
@@ -626,21 +623,6 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
-/// A sampler heap of our own, for the lists that set a root signature whose
-/// sampler heap is indexed directly (`SAMPLER_HEAP_DIRECTLY_INDEXED`) while
-/// The title binds no sampler heap: D3D12 requires one to be bound first
-/// (the debug layer's id 1419), and breaking that rule removes the device on
-/// NVIDIA. Slot 0 holds a point sampler, so an indexed read of it returns
-/// something defined rather than whatever the memory held.
-pub(crate) fn fallback_samplers() -> Option<&'static HostHeap> {
-    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
-    HEAP.get_or_init(|| {
-        let heap = HostHeap::new(true, 1)?;
-        null_sampler(heap.cpu(0));
-        Some(heap)
-    })
-    .as_ref()
-}
 
 /// The first of `n` clear bits in a row within `[from, to)` of `taken`
 /// (a set of slots, a bit each), if there are any. A word's bits are
@@ -761,11 +743,6 @@ impl HostHeap {
     }
 
 
-    /// The title slots this heap has host slots for; fewer than the title's
-    /// when the host caps its size.
-    pub(crate) fn count(&self) -> u32 {
-        self.count
-    }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned).
@@ -780,20 +757,6 @@ impl HostHeap {
         set_taken(&mut guard.1, at as usize, end, false);
     }
 
-    /// Makes slot `index` (a dynamic one) from `view`; a null view if the
-    /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let (kept, mark) = make_marked(view, self.cpu(index));
-        if kept.is_none() {
-            null_for(view, self.cpu(index));
-        }
-        self.keep(index, kept.flatten());
-        self.set_stride(index, Some(view));
-        self.set_mark(index, mark);
-        // A table made afresh: shaders reading a view's address there (e.g.
-        // the BVH builder's base) index the view addresses at this slot.
-        self.note_address(index, Some(view));
-    }
 
     /// Makes slot `index` (a dynamic one) a raw view, shader resource or
     /// unordered access (`uav`), of `bytes` of `buffer` from byte `first`
@@ -897,10 +860,6 @@ impl HostHeap {
         unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride) };
     }
 
-    /// The view-stride table, for root SRV `VIEW_STRIDES`.
-    pub(crate) fn strides(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|(buffer, _)| buffer)
-    }
 
     /// Enters slot `index`'s view-mark entry: the mark bit and phase of the
     /// unordered buffer view there ([`crate::shadow::Shadow::mark_entry`]),
@@ -948,10 +907,6 @@ impl HostHeap {
         tag != VIEW_TAG && index < self.count && self.made.peek(index).is_some_and(|key| key != 0)
     }
 
-    /// The view-mark table, for the root SRV of shaders marking their writes.
-    pub(crate) fn marks(&self) -> Option<&ID3D12Resource> {
-        self.marks.as_ref().map(|(buffer, _)| buffer)
-    }
 
     /// The native heap to bind for shaders that index this one: its mirror's
     /// buffer and offset (`Mirror::native_buffer`), for
@@ -962,48 +917,12 @@ impl HostHeap {
         self.mirror.as_ref().map(|m| m.native_buffer())
 }
 
-    /// Whether slot `index` has a native entry in the heap's mirror (a
-    /// buffer, or a texture view of a whole bridge texture): `None` without
-    /// a mirror. For the recorder's per-bind rules.
-    pub(crate) fn native_slot_written(&self, index: u32) -> Option<bool> {
-        self.mirror.as_ref().map(|m| m.written(index))
-    }
-
-    /// Slot `index`'s mirror entry (`{gpuVA, textureViewID, metadata}`): `None`
-    /// without a mirror or past it. For the recorder's per-bind format check
-    /// (`crate::native_format_reads`).
-    pub(crate) fn native_entry(&self, index: u32) -> Option<[u64; 3]> {
-        self.mirror.as_ref().and_then(|m| m.entry_words(index))
-    }
-
-    /// The bridge texture slot `index`'s mirror entry names, and whether
-    /// shaders write it, for a native pass to declare in use: `None` without
-    /// a mirror, `Some(None)` for an entry that names no texture.
-    pub(crate) fn native_texture(&self, index: u32) -> Option<Option<hayt_metal_proto::TextureUse>> {
-        self.mirror.as_ref().map(|m| m.texture(index))
-    }
-
-    /// The native slot and offset of title address `at` for a root view the
-    /// shader reads through a view (`native_metal::mirror::Mirror::title_slot`):
-    /// `None` without a mirror, `Some(None)` without a native slot.
-    pub(crate) fn native_root_view(&self, at: u64) -> Option<Option<(u32, u32)>> {
-        self.mirror.as_ref().map(|m| m.title_slot(at))
-    }
 
 
-    /// The native page table's null pair; `None` without a mirror or slots.
-    pub(crate) fn native_null_pair(&self) -> Option<u32> {
-        self.mirror.as_ref()?.null_pair()
-    }
 
-    /// The GPU addresses of the native copies of the view-stride and
-    /// view-mark tables (`HAYT_METAL_ARGS=1`).
-    pub(crate) fn native_tables(&self) -> (Option<u64>, Option<u64>) {
-        (
-            self.native_strides.as_ref().map(|t| t.gpu()),
-            self.native_marks.as_ref().map(|t| t.gpu()),
-        )
-    }
+
+
+
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Kept) {
@@ -1067,66 +986,8 @@ impl HostHeap {
         }
     }
 
-    /// Widened SRV buffers a heap-indexing shader may read.
-    pub(crate) fn widened_buffers(&self) -> Vec<ID3D12Resource> {
-        self.widened
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter_map(|(_, view)| view.upgrade().map(|view| view.buffer.clone()))
-            .collect()
-    }
 
-    /// The host address of the slots' view addresses (see the field), made
-    /// on first use from the slots made so far.
-    pub(crate) fn view_addresses(&self) -> Option<u64> {
-        let made = self.addresses.get_or_init(|| {
-            // The view is a root view, which has no bounds: an entry for
-            // every slot a table can lie in, the dynamic ones too (a table
-            // made afresh on a host whose heap is smaller than the title's
-            // read past the title slots' entries: whatever followed the
-            // buffer, or a GPU fault).
-            let (buffer, data) = host()?.upload_buffer(u64::from(self.address_slots()) * 16)?;
-            crate::host::name(&buffer, || "view addresses".into());
-            let data = data as usize;
-            // (mac: every slot's lock, as the one lock was: no slot is made
-            // between its record being read here and the buffer being there
-            // for `note_address`.)
-            let made = self.made.lock_all();
-            for i in 0..self.count {
-                let key = made.get(i);
-                let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
-                write_address(data, i as usize, view.as_deref());
-            }
-            // Dynamic slots are entered as they are made ([`Self::make_at`],
-            // [`Self::make_null`], raw views).
-            for i in self.count..self.address_slots() {
-                write_address(data, i as usize, None);
-            }
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            // The native copy starts as the host's: title dwords, valid on
-            // either side (`note_address` keeps both).
-            self.native_addresses.get_or_init(|| {
-                let bytes = self.address_slots() as usize * 16;
-                let t = crate::native_metal::args::Table::new(bytes, 0)?;
-                for i in 0..bytes / 4 {
-                    // SAFETY: a dword of the mapped view addresses, just written.
-                    t.write(i, unsafe { ((data + 4 * i) as *const u32).read_unaligned() });
-                }
-                Some(t)
-            });
-            Some((buffer, data, gpu))
-        });
-        made.as_ref().map(|m| m.2)
-    }
 
-    /// The GPU address of the native copy of the view addresses (made with
-    /// the host's, [`Self::view_addresses`]).
-    pub(crate) fn native_view_addresses(&self) -> Option<u64> {
-        self.view_addresses()?;
-        self.native_addresses.get()?.as_ref().map(|t| t.gpu())
-    }
 
     /// The slots the view addresses have an entry for: the title's and the
     /// dynamic ones.
@@ -1163,74 +1024,7 @@ impl HostHeap {
         Some(u64::from(hi) << 32 | u64::from(lo))
     }
 
-    /// Makes slots `index` and `index + 1` (dynamic ones) a raw shader
-    /// resource view and a raw unordered access view of `bytes` (a multiple
-    /// of 4) of `buffer` from byte `first` on (mac: a view of a piece of a
-    /// reservation starts at its base there), which they hold; null views for
-    /// no buffer.
-    pub(crate) fn raw_pair_at(
-        &self,
-        index: u32,
-        buffer: Option<&ID3D12Resource>,
-        first: u64,
-        bytes: u64,
-    ) {
-        let Some(host) = host() else { return };
-        // shortcut: a buffer view holds at most 2^27 elements (512 MiB raw);
-        // a longer copy's rest reads 0 through it.
-        let elements = (bytes / 4).min(1 << 27) as u32;
-        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: if buffer.is_some() { first / 4 } else { 0 },
-                    NumElements: elements,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                },
-            },
-        };
-        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: if buffer.is_some() { first / 4 } else { 0 },
-                    NumElements: elements,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
-        // SAFETY: slots of our heap; the buffer is live (or none: null views).
-        unsafe {
-            host.device
-                .CreateShaderResourceView(buffer, Some(&srv), self.cpu(index));
-            host.device
-                .CreateUnorderedAccessView(buffer, None, Some(&uav), self.cpu(index + 1));
-        }
-        self.keep(index, buffer.map(|b| (b.clone(), None)));
-        self.keep(index + 1, buffer.map(|b| (b.clone(), None)));
-        self.write_stride(index, 4, 0);
-        self.write_stride(index + 1, 4, 0);
-        // Writes through these are title memory's, marked in its page table.
-        self.set_mark(index, None);
-        self.set_mark(index + 1, None);
-        // Not a title view: no entry an earlier table left there stays.
-        self.note_address(index, None);
-        self.note_address(index + 1, None);
-    }
 
-    /// The shader-visible handle of slot `index`.
-    pub(crate) fn gpu(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() };
-        D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start.ptr + u64::from(index) * u64::from(self.step),
-        }
-    }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1977,25 +1771,6 @@ fn widened_w(format: i32) -> Option<u32> {
     }
 }
 
-/// Whether `view` is a typed three-channel 32-bit SRV backed by a widened
-/// host copy under Wine.
-pub(crate) fn three_channel_srv(view: &View) -> bool {
-    let words: &[u32; 10] = match view {
-        View::Shader(_, Some(desc)) => desc,
-        View::Placed(false, resource, desc) if resource[0] == 1 => match desc[..10].try_into() {
-            Ok(words) => words,
-            Err(_) => return false,
-        },
-        _ => return false,
-    };
-    let desc = srv_desc(words);
-    // SAFETY: a buffer view's union member.
-    let buffer = unsafe { desc.Anonymous.Buffer };
-    let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
-        && matches!(desc.Format.0, 6..=8)
-        && typed_buffer(buffer.StructureByteStride, raw)
-}
 
 /// Whether a DXGI format is an integer one, and if so whether signed:
 /// `Some(false)` for `UINT`, `Some(true)` for `SINT`, `None` otherwise.
@@ -2616,11 +2391,6 @@ fn typed_store(format: u32) -> bool {
     ok
 }
 
-/// Makes the host descriptor for `view` at `at` (in any host view heap):
-/// the host resource it views, if it can.
-pub(crate) fn make_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    make(view, at).flatten().map(|k| k.0)
-}
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.

@@ -40,14 +40,6 @@ impl Ranges {
     }
 
 
-    /// Whether any byte of `[from, to)` is in the set.
-    pub(crate) fn overlaps(&self, from: usize, to: usize) -> bool {
-        from < to
-            && self
-                .0
-                .get(self.0.partition_point(|&(_, e)| e <= from))
-                .is_some_and(|&(s, _)| s < to)
-    }
 
 }
 

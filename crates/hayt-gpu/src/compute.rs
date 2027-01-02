@@ -32,23 +32,7 @@ pub(crate) struct Range {
     count: u32,
 }
 
-/// `count` shader resource views from `t{register}`.
-pub(crate) const fn srv(register: u32, count: u32) -> Range {
-    Range {
-        kind: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        register,
-        count,
-    }
-}
 
-/// `count` unordered access views from `u{register}`.
-pub(crate) const fn uav(register: u32, count: u32) -> Range {
-    Range {
-        kind: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-        register,
-        count,
-    }
-}
 
 /// Compiles `source`'s `main` for `cs_5_1` with the compiler `flags`, and
 /// makes its pipeline with a root signature of `params`. The compiler's

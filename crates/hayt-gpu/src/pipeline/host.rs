@@ -23,7 +23,7 @@ use windows::core::{Interface, PCSTR};
 use super::d3d12_types::*;
 
 #[cfg(windows)]
-use super::{Shader, Translated};
+use super::Shader;
 #[cfg(windows)]
 use crate::host::host;
 
@@ -431,14 +431,6 @@ pub(crate) struct Stage {
     pub(crate) view_addresses: Option<u32>,
 }
 
-#[cfg(windows)]
-impl Stage {
-    pub(crate) fn translated(&self) -> &Translated {
-        self.shader
-            .translated()
-            .expect("host pipelines are made from translated shaders")
-    }
-}
 
 #[cfg(windows)]
 pub(crate) struct HostPipeline {

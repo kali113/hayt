@@ -32,16 +32,9 @@
 //! - Its view heap is made with other threads' submissions held off
 //!   (`Host::quiet`).
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
 
 use crate::ambient_set as set;
-use crate::host::{Host, HostList, host};
-use crate::object::This;
-use crate::resource::HostTexture;
 
 pub(crate) use set::{CLOTH, DEPTH, DRAWS_SKY, ENDS_REFLECTIONS, LIGHT, REFLECTIONS, RESOLVES};
 
@@ -152,39 +145,8 @@ static KEEP: Mutex<Option<f32>> = Mutex::new(None);
 /// nothing and is black; this gives it a part of the ambient light instead.
 static LEAST: Mutex<f32> = Mutex::new(0.0);
 
-/// The sky dome the title's sky program (`set::SKY`) last drew into: the
-/// host copy, held, since the title's object may go at any time.
-///
-/// The program draws twice a frame, on two lists recorded at once: the dome
-/// (128x128, R16G16B16A16_FLOAT) and another image of the sky (R11G11B10).
-/// Following whichever was recorded last made the light jump between the
-/// two, three times apart, from frame to frame (a run of 2026-11-25).
-static SKY_IMAGE: Mutex<Option<std::sync::Arc<HostTexture>>> = Mutex::new(None);
 
-/// The sky program draws into the title texture `image`.
-pub(crate) fn sky_drawn(image: usize) {
-    let Some(copy) = crate::resource::host_copy(image as This) else { return };
-    // SAFETY: a live resource.
-    let d = unsafe { copy.texture.GetDesc() };
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !viewed_as(&copy, d.Format, DXGI_FORMAT_R16G16B16A16_FLOAT)
-    {
-        return;
-    }
-    let mut held = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
-    if !held.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &copy)) {
-        *held = Some(copy);
-    }
-}
 
-/// What the constant light is made of now, for the floor under the
-/// estimate (`crate::ambient_estimate`): its level and colour, the gain,
-/// least level and power with which it follows the sky (if it does), and
-/// the sky image the title last drew (if any).
-pub(crate) fn light_now() -> (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync::Arc<HostTexture>>) {
-    let sky = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    (live_level().unwrap_or_else(level), tint(), follow(), sky)
-}
 
 /// Same level, tint and sky-following parameters as [`light_now`], without the
 /// D3D12 sky texture (for the Metal backend's `HAYT_AMBIENT=estimate`).
@@ -290,259 +252,14 @@ fn read_live(text: &str) {
     }
 }
 
-/// Views, used in turn: more than the passes of every list in flight.
-const SLOTS: u32 = 1024;
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    views: ID3D12DescriptorHeap,
-    step: u32,
-    next: AtomicU32,
-}
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Pass {}
-// SAFETY: as above.
-unsafe impl Sync for Pass {}
 
-/// The pass: compiled with the system's compiler (Wine's under Wine), its
-/// root signature built here (`crate::compute`): the constants, then a
-/// table of the image, the depth and the sky.
-fn make(host: &Host) -> windows::core::Result<Pass> {
-    use crate::compute::{Param, srv, uav};
-    let ranges = [uav(0, 1), srv(0, 2)];
-    let params = [
-        Param::Constants { register: 0, count: set::CONSTANTS as u32 },
-        Param::Table(&ranges),
-    ];
-    let (root, pso) = crate::compute::pipeline(set::SOURCE, s!("ambient"), 0, &params)?;
-    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    // Under Wine on D3DMetal, lists other threads submit while a view heap
-    // is made can lose their views.
-    let _quiet = host.quiet();
-    // SAFETY: plain creations.
-    unsafe {
-        let views = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: kind,
-            NumDescriptors: SLOTS * 3,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })?;
-        Ok(Pass {
-            root,
-            pso,
-            views,
-            step: host.device.GetDescriptorHandleIncrementSize(kind),
-            next: AtomicU32::new(0),
-        })
-    }
-}
 
-/// The pass, made on first use; `None` if the host does not take it (said
-/// once, with the compiler's messages).
-fn pass(host: &Host) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        make(host)
-            .inspect_err(|e| tracing::warn!(error = %e, "no ambient light: its pass was not made"))
-            .ok()
-    })
-    .as_ref()
-}
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
-}
 
-/// Whether views of `wanted` can be made of the host texture `copy`, whose
-/// own format is `own`: it is that format, or the host took it as castable
-/// to it (one host texture per texture memory, in the format of the first
-/// title texture there).
-fn viewed_as(copy: &HostTexture, own: DXGI_FORMAT, wanted: DXGI_FORMAT) -> bool {
-    own == wanted || copy.castable.contains(&(wanted.0 as u32))
-}
 
-/// Replaces what `light` holds by the ambient light, in `list`, after the
-/// program that wrote it as an image. Whether it recorded anything (the
-/// list's heaps, compute root signature and pipeline are then ours).
-pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
-    record(list, light, depth, 0.0)
-}
 
-/// Holds the reflections in `image` to a part of the ambient light, in
-/// `list`, after the program that wrote them last. Whether it recorded
-/// anything (the list's heaps, compute root signature and pipeline are then
-/// ours).
-pub(crate) fn hold(list: &HostList, image: This) -> bool {
-    let held = keep();
-    if held <= 0.0 || !record(list, image, None, held) {
-        return false;
-    }
-    static HELD: std::sync::Once = std::sync::Once::new();
-    HELD.call_once(|| tracing::info!(held, "reflections held to the ambient light"));
-    true
-}
 
-fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool {
-    if !on() {
-        return false;
-    }
-    let Some(host) = host() else {
-        return false;
-    };
-    let Some(light) = crate::resource::host_copy(light) else {
-        return false;
-    };
-    let Some(pass) = pass(host) else {
-        return false;
-    };
-    // SAFETY: a live resource.
-    let d = unsafe { light.texture.GetDesc() };
-    static REFUSED: std::sync::Once = std::sync::Once::new();
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
-    {
-        REFUSED.call_once(|| {
-            tracing::warn!(
-                format = d.Format.0,
-                dimension = d.Dimension.0,
-                "no ambient light: its image is not one a 32-bit integer view can be made of"
-            );
-        });
-        return false;
-    }
-    let level = live_level().unwrap_or_else(level);
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| {
-        tracing::info!(
-            level,
-            width = d.Width,
-            height = d.Height,
-            format = d.Format.0,
-            "ambient light: the first image it writes"
-        );
-    });
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % SLOTS * 3;
-    // The sky image, if the light follows it and the title has drawn it.
-    let sky_image = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let sky = follow().and_then(|f| {
-        let copy = sky_image.as_ref()?;
-        // SAFETY: a live resource.
-        let d = unsafe { copy.texture.GetDesc() };
-        Some((copy, f, [d.Width as u32, d.Height], d))
-    });
-    static FOLLOWS: std::sync::Once = std::sync::Once::new();
-    if let Some((copy, f, _, d)) = &sky {
-        FOLLOWS.call_once(|| {
-            tracing::info!(
-                gain = f[0],
-                least = f[1],
-                power = f[2],
-                format = d.Format.0,
-                width = d.Width,
-                height = d.Height,
-                slices = d.DepthOrArraySize,
-                "ambient light follows the sky dome"
-            );
-        });
-        list.keep(&copy.texture);
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
-        if let Some(barrier) = list.move_texture(copy, read as u32) {
-            // SAFETY: an open list and a live texture the list keeps.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-        }
-    }
-    list.keep(&light.texture);
-    // The depth the resolve just read, in the state it read it in; of the
-    // light's size, or the shading is left out.
-    let depth = depth.and_then(crate::resource::host_resource).filter(|t| {
-        // SAFETY: a live resource.
-        let t = unsafe { t.GetDesc() };
-        t.Format == DXGI_FORMAT_R32G8X24_TYPELESS && (t.Width, t.Height) == (d.Width, d.Height)
-    });
-    if let Some(depth) = &depth {
-        list.keep(depth);
-    }
-    let mut shade = shade();
-    if depth.is_none() {
-        shade[0] = 0.0;
-    }
-    let constants = set::constants(&set::Pass {
-        level,
-        tint: tint(),
-        shade,
-        follow: sky.as_ref().map_or([0.0, 0.0, 1.0], |s| s.1),
-        held,
-        floor: *LEAST.lock().unwrap_or_else(|e| e.into_inner()),
-        size: [d.Width as u32, d.Height],
-        sky: sky.as_ref().map_or([0, 0], |s| s.2),
-    });
-    let l = &list.list;
-    uav_barrier(l);
-    // SAFETY: an open list; a live texture the list keeps, in the
-    // unordered-access state as the program before left it; views in slots
-    // no list in flight reads.
-    unsafe {
-        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
-        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
-        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + (slot * pass.step) as usize,
-        };
-        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        host.device
-            .CreateUnorderedAccessView(&light.texture, None::<&ID3D12Resource>, Some(&view), at);
-        let seen = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-            },
-        };
-        let beside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + pass.step as usize };
-        host.device.CreateShaderResourceView(depth.as_ref(), Some(&seen), beside);
-        // The sky dome's first slice in the format its program draws it in;
-        // a null view while the light does not follow it.
-        let around = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
-            },
-        };
-        let third = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + 2 * pass.step as usize };
-        host.device.CreateShaderResourceView(sky.as_ref().map(|s| &s.0.texture), Some(&around), third);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
-        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(
-            1,
-            D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: gpu.ptr + u64::from(slot * pass.step),
-            },
-        );
-        l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
-    }
-    uav_barrier(l);
-    true
-}
 
 #[cfg(test)]
 mod tests {

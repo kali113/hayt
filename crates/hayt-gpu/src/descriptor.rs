@@ -88,7 +88,6 @@ pub(crate) struct Heap {
 }
 
 #[cfg(windows)]
-pub(crate) use host::fallback_samplers;
 
 /// A title heap's host copy.
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -102,38 +101,6 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
-    /// The host heap, made on first use from what the title wrote so far.
-    /// Made late because a host view heap the size of the title's
-    /// costs over 100 MB of commit, which its boot needs for its page pool.
-    #[cfg(windows)]
-    pub(crate) fn host(&self) -> Option<&host::HostHeap> {
-        if let Some(h) = self.host.get() {
-            return h.as_ref();
-        }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
-            return None;
-        }
-        // Submissions held off while a view heap is made and filled
-        // (`Host::quiet`), from before `pending` is taken: `mirror` waits
-        // for that with `SHADER_HEAPS` held, which a submission waits for.
-        let _quiet = (self.desc.kind == VIEWS_KIND)
-            .then(|| crate::host::host()?.quiet())
-            .flatten();
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
-    }
 
     /// The Metal twin, made on first use with every slot the title wrote so
     /// far (`HAYT_GPU=metal`).
@@ -183,19 +150,6 @@ impl Heap {
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
-    /// How many descriptors `handle` lies past this heap's last (0 for a
-    /// handle inside the heap or before it): for the native texture check's
-    /// counters (`crate::draw::native_slots`).
-    #[cfg(windows)]
-    pub(crate) fn overshoot(&self, handle: u64) -> u64 {
-        let Some(step) = increment(self.desc.kind).map(u64::from) else {
-            return 0;
-        };
-        let Some(at) = handle.checked_sub(self.start) else {
-            return 0;
-        };
-        (at / step + 1).saturating_sub(u64::from(self.desc.count))
-    }
 
     /// The descriptor handle for title slot `index` in this heap, if in range.
     #[cfg(windows)]
@@ -403,17 +357,6 @@ fn maybe_in_shader_heap(handle: u64) -> bool {
     false
 }
 
-/// Whether `handle` lies in a registered shader-visible heap, bound by the
-/// list or not: for the native texture check's counters
-/// (`crate::draw::native_slots`).
-#[cfg(windows)]
-pub(crate) fn in_shader_heap(handle: u64) -> bool {
-    if !maybe_in_shader_heap(handle) {
-        return false;
-    }
-    let heaps = SHADER_HEAPS.read();
-    heaps.iter().any(|&(start, end, _)| (start..end).contains(&handle))
-}
 
 /// The heap owning `handle`, if exactly one registered range contains it.
 #[cfg(any(windows, test))]
@@ -1087,19 +1030,6 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
-/// Runs `f` on the host heap behind the title heap at `heap` while that
-/// heap cannot be released; None if it is gone or has no host heap.
-#[cfg(windows)]
-pub(crate) fn with_host<R>(heap: usize, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
-    let heaps = SHADER_HEAPS.read();
-    if !heaps.iter().any(|&(_, _, h)| h == heap) {
-        return None;
-    }
-    // SAFETY: registered heaps are live (removed when dropped, which waits
-    // for the lock we hold).
-    let host = unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()?;
-    Some(f(host))
-}
 
 #[cfg(windows)]
 impl Drop for Heap {
@@ -1143,33 +1073,6 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
-    /// The subresources the view shows of its texture, as `(mip, first
-    /// slice, slice count)`; a count of `u32::MAX` is every slice from the
-    /// first (what a view with no description of an array texture shows). Of
-    /// the dimensions a native render pass attaches: 2D, and one mip of 2D
-    /// arrays; `depth` is a depth view, whose description has its flags
-    /// before the dimension's words. The refusals are counted by why
-    /// (`crate::native_metal::TargetWhy`): samples, volumes and the rest.
-    #[cfg(windows)]
-    pub(crate) fn subresources(&self, depth: bool) -> Result<(u32, u32, u32), crate::native_metal::TargetWhy> {
-        use crate::native_metal::TargetWhy::{Dimension, Multisample, Volume};
-        if self.described == 0 {
-            return Ok((0, 0, u32::MAX));
-        }
-        let d = &self.desc;
-        // `D3D12_RTV_DIMENSION` and `D3D12_DSV_DIMENSION`: 2D and its array,
-        // multisampled and its array (an RTV's 3D is 8). Words 2 and on are
-        // the dimension's; a depth view's start at 3, after its flags.
-        match (depth, d[1]) {
-            (false, 4) => (d[3] == 0).then_some((d[2], 0, 1)).ok_or(Dimension),
-            (false, 5) => (d[5] == 0).then_some((d[2], d[3], d[4])).ok_or(Dimension),
-            (true, 3) => Ok((d[3], 0, 1)),
-            (true, 4) => Ok((d[3], d[4], d[5])),
-            (false, 6 | 7) | (true, 5 | 6) => Err(Multisample),
-            (false, 8) => Err(Volume),
-            _ => Err(Dimension),
-        }
-    }
 
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
@@ -1180,48 +1083,8 @@ impl RtvRecord {
         (self.resource as usize, words)
     }
 
-    /// The view description in the host's type (the same layout).
-    #[cfg(windows)]
-    pub(crate) fn desc(
-        &self,
-    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
-    }
 
-    /// The depth view description in the host's type (the same layout).
-    #[cfg(windows)]
-    pub(crate) fn depth_desc(
-        &self,
-    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
-    }
 
-    /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// The title's format, which the host needs spelled out.
-    #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
-        assert!(size_of::<T>() <= size_of::<[u32; 6]>());
-        let mut words = if self.described != 0 {
-            self.desc
-        } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
-        // Render target and depth views: a packed 16-bit target may be
-        // R8G8B8A8_UNORM on this GPU (`resource::target_format`).
-        words[0] = crate::resource::target_format(words[0]);
-        // SAFETY: both host view descriptions are 24 bytes in this layout.
-        Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
-    }
 }
 
 /// Device method: records the view at `handle` (descriptor memory).

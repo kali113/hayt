@@ -38,8 +38,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{
     AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
-};
+    Ordering::{ Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
 /// A range key as the census has them: copy, start, end, unordered access.
@@ -75,17 +74,6 @@ impl<S> Unordered<S> {
         self.ranges.remove(key);
     }
 
-    /// What `bindless::widened_writes` finds by walking every range: the
-    /// unordered ones that are not empty, as copy, start and bytes. In key
-    /// order, the order the census's B-tree form (`HAYT_QUICK_SYNC=0`)
-    /// gives too; its hash form gives the same set in no set order.
-    pub(crate) fn writes(&self) -> Vec<Write<S>> {
-        self.ranges
-            .iter()
-            .filter(|((_, address, end, _), _)| address < end)
-            .map(|(&(_, address, end, _), copy)| (copy.clone(), address as usize, (end - address) as usize))
-            .collect()
-    }
 
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -122,34 +110,7 @@ impl<S> Fast<S> {
         *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// The last answer, if the census's unordered ranges are still what it
-    /// was made from. Takes no census lock: the generation is read once,
-    /// and the answer kept for it is what the census held at it (a change
-    /// told after the read is one this query came before).
-    pub(crate) fn kept(&self) -> Option<Arc<[Write<S>]>> {
-        let now = self.generation.load(Acquire);
-        match &*self.kept.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some((of, writes)) if *of == now => Some(writes.clone()),
-            _ => None,
-        }
-    }
 
-    /// Under the census lock, whose unordered ranges are `unordered`: the
-    /// answer, kept for the queries after. (All changes are told under the
-    /// lock, so the generation read here is exact, and a kept answer is of
-    /// it or older.)
-    pub(crate) fn answer(&self, unordered: &Unordered<S>) -> Arc<[Write<S>]> {
-        let now = self.generation.load(Relaxed);
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((of, writes)) = &*kept
-            && *of == now
-        {
-            return writes.clone();
-        }
-        let writes: Arc<[Write<S>]> = unordered.writes().into();
-        *kept = Some((now, writes.clone()));
-        writes
-    }
 
     /// A ticket for a census update of a slot, drawn under the slot's lock
     /// where the slot is made: of two makings of a slot, the later one has
@@ -252,28 +213,6 @@ pub(crate) fn at_once() {
 }
 
 
-/// For each of a barrier's events (`Some(heap)` for a heap-writing draw,
-/// none for a write of its own): whether it is the last of its heap's.
-/// `crate::host::HostList::sync_widened` puts a heap's ranges in once, where
-/// its last draw stood: every draw of a heap before a barrier stands for the
-/// same ranges (they are read at the barrier), and of equal writes only the
-/// last one decides what a widened view gets (`crate::widened::sync`: a
-/// patch's later segments win; a direct copy is chosen when all writes over
-/// a view are equal).
-pub(crate) fn last_of_each(heaps: impl IntoIterator<Item = Option<usize>>) -> Vec<bool> {
-    let heaps: Vec<Option<usize>> = heaps.into_iter().collect();
-    let mut last = vec![false; heaps.len()];
-    let mut met: Vec<usize> = Vec::new();
-    for (i, heap) in heaps.iter().enumerate().rev() {
-        if let Some(heap) = heap
-            && !met.contains(heap)
-        {
-            met.push(*heap);
-            last[i] = true;
-        }
-    }
-    last
-}
 
 #[cfg(test)]
 mod tests {

@@ -1231,20 +1231,6 @@ fn piece_view(st: &mut State, from: usize, to: usize) -> Option<View> {
     })
 }
 
-/// The piece title address `at` is in, if it has a buffer and has not
-/// fallen back: its title range (`crate::memory::pointer_pages`'s budget).
-pub(crate) fn piece_at(at: usize) -> Option<std::ops::Range<usize>> {
-    // With `=verify` lookups make copies, which count against the budget.
-    if !on() || verifying() {
-        return None;
-    }
-    let st = state();
-    let (id, _) = st.plan.locate(at, at + 1)?;
-    if st.fallen.contains(&id) || st.pieces.get(id).is_none_or(Option::is_none) {
-        return None;
-    }
-    st.plan.piece(id)
-}
 
 
 /// Live views holding heap tile `(heap, tile)`: of sections, of pieces.

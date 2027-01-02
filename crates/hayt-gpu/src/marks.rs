@@ -121,18 +121,6 @@ pub(crate) fn write_marks() -> bool {
     })
 }
 
-/// The heap slots `programs` (`hayt_shader::emit::host_slot`) give over
-/// a draw's user-data dwords `user`, those below the heap's size.
-pub(crate) fn host_slots(programs: &[Vec<u32>], user: &[u32]) -> Vec<u32> {
-    let mut slots: Vec<u32> = programs
-        .iter()
-        .filter_map(|p| hayt_shader::emit::host_slot::run(p, user))
-        .filter(|&slot| slot < hayt_shader::emit::HEAP_VIEWS)
-        .collect();
-    slots.sort_unstable();
-    slots.dedup();
-    slots
-}
 
 /// mac (prep115): a draw or dispatch whose host read marks read title
 /// memory (`hayt_shader::emit::host_slot::LOAD_ROOT`, `LOAD_HEAP`):

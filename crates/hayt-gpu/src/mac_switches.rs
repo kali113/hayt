@@ -1016,18 +1016,6 @@ pub(crate) fn batch_clamps() -> [bool; 2] {
     })
 }
 
-/// mac: [`batch_clamps`] on `HAYT_AB` side `b` (`crate::ab`), a title
-/// list's from its reset: side B is off where A hoists, else both, or
-/// `=<value>` by the rule.
-pub(crate) fn batch_clamps_at(b: bool) -> [bool; 2] {
-    crate::ab::value_at(
-        "HAYT_BATCH_CLAMPS",
-        b,
-        batch_clamps(),
-        |a| if a[0] { [false, false] } else { [true, true] },
-        |v| clamps(Some(v)),
-    )
-}
 
 /// `HAYT_BATCH_CLAMPS`'s rule: hoisted, batched. `1` is both, `hoist`
 /// the first alone; anything else is off.
@@ -1039,58 +1027,7 @@ fn clamps(value: Option<&str>) -> [bool; 2] {
     }
 }
 
-/// Whether the clamps of indirect dispatches go to the host list before
-/// too, as those of draws do with `HAYT_BATCH_CLAMPS` (`crate::indirect`,
-/// `crate::list`): `HAYT_DISPATCH_CLAMPS=1`, and only where
-/// `HAYT_BATCH_CLAMPS` hoists (`1` batches them, `hoist` leaves each a
-/// dispatch of its own). A run of them ends at the title's next barrier,
-/// pipeline sync, copy, clear or immediate write, not at its dispatches.
-/// Off by default: each indirect dispatch has a clamp of ours just before
-/// it, about 960 a frame at the prison.
-///
-/// mac: on `HAYT_AB` side `b` (`crate::ab`; false is the switch as set),
-/// a title list's from its reset: asked for on that side (the opposite of
-/// side A's asking, or `=<value>`), and only where that side hoists
-/// ([`batch_clamps_at`]: a toggle of the draws' clamps takes these along).
-pub(crate) fn dispatch_clamps_at(b: bool) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let asked = dispatch_rule(std::env::var("HAYT_DISPATCH_CLAMPS").ok().as_deref());
-        if asked && batch_clamps()[0] {
-            tracing::info!(
-                batch = batch_clamps()[1],
-                "HAYT_DISPATCH_CLAMPS: the clamps of a run of indirect dispatches go to the host list before it too (a run ends at the title's next barrier)"
-            );
-        } else if asked {
-            tracing::warn!("HAYT_DISPATCH_CLAMPS=1 does nothing without HAYT_BATCH_CLAMPS=1 or hoist");
-        }
-        asked
-    });
-    crate::ab::flag_at("HAYT_DISPATCH_CLAMPS", b, asked, |v| dispatch_rule(Some(v))) && batch_clamps_at(b)[0]
-}
 
-/// Whether the clamps of a run of indirect dispatches are one dispatch of
-/// ours in the title's own host list (`crate::indirect::dispatch_batch`):
-/// `HAYT_DISPATCH_BATCH=1`, off by default. The run ends where `HAYT_DISPATCH_CLAMPS`'s does, but
-/// The title list is not cut: the first dispatch of a run records the
-/// batch, the others add their entry to its table. Where
-/// `HAYT_DISPATCH_CLAMPS` hoists a dispatch's clamp, that comes first.
-///
-/// mac: on `HAYT_AB` side `b` (`crate::ab`), a title list's from its
-/// reset, as [`dispatch_clamps_at`].
-pub(crate) fn dispatch_batch_at(b: bool) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let asked = dispatch_rule(std::env::var("HAYT_DISPATCH_BATCH").ok().as_deref());
-        if asked {
-            tracing::info!(
-                "HAYT_DISPATCH_BATCH=1: the clamps of a run of indirect dispatches are one dispatch in the title's list (a run ends at the title's next barrier)"
-            );
-        }
-        asked
-    });
-    crate::ab::flag_at("HAYT_DISPATCH_BATCH", b, asked, |v| dispatch_rule(Some(v)))
-}
 
 /// Whether a compute program's walks of a ray-tracing structure are translated as host ray queries
 /// (`hayt_shader::emit::Options::ray_queries`, `hayt_shader::emit::queries`): `HAYT_RAY_QUERIES=1`, or
@@ -1919,10 +1856,6 @@ pub(crate) fn quad_swap() -> bool {
     })
 }
 
-/// `HAYT_DISPATCH_CLAMPS`'s rule: on only for `1`.
-fn dispatch_rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
 
 /// Whether view heaps' censuses (`crate::bindless::Viewed`) take their lock
 /// less (`crate::census_fast`): the ranges a heap's unordered views write

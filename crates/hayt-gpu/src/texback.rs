@@ -501,51 +501,7 @@ pub(crate) struct Target {
 
 #[cfg(windows)]
 impl Target {
-    /// For title texture `resource` of a kind copied back; `None` (logged
-    /// once per kind) for one that cannot land.
-    pub(crate) fn new(resource: This) -> Option<Target> {
-        let kind = crate::resource::texture_kind(resource)?;
-        let copy = crate::resource::host_copy(resource)?;
-        let refused = |why: std::fmt::Arguments| {
-            if first_time(kind, 1) {
-                tracing::warn!(kind = describe(&kind), ?resource, "a texture of a kind copied back is not: {why}");
-            }
-        };
-        if crate::texture::title_written(&copy.texture) {
-            refused(format_args!("its host texture is brought up to date from title memory"));
-            return None;
-        }
-        if copy.twin.get().is_some_and(Option::is_some) {
-            refused(format_args!("a depth texture, written through its twin"));
-            return None;
-        }
-        let Some((layout, at, size)) = crate::resource::title_texture(resource) else {
-            refused(format_args!("no console layout of one plane inside its memory"));
-            return None;
-        };
-        if !can_tile(&layout, kind, at) {
-            refused(format_args!("its layout ({:?}) cannot be tiled", layout.desc.swizzle));
-            return None;
-        }
-        let end = at.checked_add(size).filter(|_| at != 0 && size != 0)?;
-        if first_time(kind, 0) {
-            tracing::info!(
-                kind = describe(&kind),
-                ?resource,
-                at = format_args!("{at:#x}"),
-                size,
-                swizzle = ?layout.desc.swizzle,
-                mips = layout.desc.mips,
-                "the first texture of a kind copied back written through a bound view"
-            );
-        }
-        Some(Target { copy, layout, ticket: TICKETS.track(resource as usize, at, end) })
-    }
 
-    /// The title texture it is of (its object's address).
-    pub(crate) fn owner(&self) -> usize {
-        self.ticket.owner
-    }
 
     /// Whether its memory is still the texture's.
     pub(crate) fn valid(&self) -> bool {

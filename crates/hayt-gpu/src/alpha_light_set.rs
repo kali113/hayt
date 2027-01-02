@@ -14,15 +14,6 @@ pub(crate) enum Mode {
     Scale(f32),
 }
 
-impl Mode {
-    /// The pass's scale: 0 clears.
-    pub(crate) fn scale(self) -> f32 {
-        match self {
-            Mode::Clear => 0.0,
-            Mode::Scale(s) => s,
-        }
-    }
-}
 
 /// The mode `value` of `HAYT_ALPHA_LIGHT` asks for, and whether it was
 /// understood. Unset or empty: off. `0`: [`Mode::Clear`]. A finite number
@@ -60,9 +51,6 @@ pub(crate) const PROGRAM: &[u8] = b"CS_SpatialFilterAlpha";
 /// alone.
 pub(crate) const VOLUME: (u8, u32) = (1, 24);
 
-/// The DXGI format the volume is (R11G11B10_FLOAT): the pass reads its
-/// texels as 32-bit integers in this layout.
-pub(crate) const FORMAT: u32 = 26;
 
 /// Whether the program of shader container `container` (compute) is the
 /// one the pass follows.
@@ -83,75 +71,10 @@ pub(crate) fn start_line(mode: Mode) -> String {
     )
 }
 
-/// The line said the first time the pass records.
-pub(crate) fn first_line(mode: Mode, size: [u32; 3], format: u32) -> String {
-    let what = match mode {
-        Mode::Clear => "clears".to_owned(),
-        Mode::Scale(s) => format!("multiplies by {s}"),
-    };
-    let [w, h, d] = size;
-    format!(
-        "HAYT_ALPHA_LIGHT: first pass after CS_SpatialFilterAlpha: {what} its volume at table place \
-         {:?} ({w}x{h}x{d}, format {format})",
-        VOLUME
-    )
-}
 
-/// Dwords of the pass's constants: scale, width, height, depth.
-pub(crate) const CONSTANTS: usize = 4;
 
-/// The pass's root constants.
-pub(crate) fn constants(scale: f32, size: [u32; 3]) -> [u32; CONSTANTS] {
-    [scale.to_bits(), size[0], size[1], size[2]]
-}
 
-/// Threads of a group along each axis (`numthreads` in [`SOURCE`]).
-pub(crate) const GROUP: u32 = 4;
 
-/// The pass: each texel of the volume, read as a 32-bit integer
-/// (R11G11B10_FLOAT: red in bits 0-10 and green in 11-21 with 6 mantissa
-/// bits, blue in 22-31 with 5; 5 exponent bits, bias 15, no sign), cleared
-/// or scaled. Kept to what Wine's HLSL compiler takes (`crate::ambient_set`
-/// says what): sizes are constants, no `GetDimensions`, no `f32tof16`.
-/// `unpack_part` and `pack_part` below are the same arithmetic in Rust, for
-/// the tests.
-pub(crate) const SOURCE: &str = r#"
-cbuffer Alpha : register(b0) {
-    float scale; uint width; uint height; uint depth;
-};
-RWTexture3D<uint> light : register(u0);
-// One part, of `bits` mantissa bits under a 5-bit exponent.
-float unpack_part(uint v, uint bits) {
-    uint m = v & ((1u << bits) - 1u);
-    uint e = v >> bits;
-    if (e == 0u) return (float)m * exp2(-14.0 - (float)bits);
-    if (e == 31u) {
-        if (m == 0u) return 65000.0;
-        return 0.0;
-    }
-    return (1.0 + (float)m / (float)(1u << bits)) * exp2((float)e - 15.0);
-}
-uint pack_part(float x, uint bits) {
-    if (!(x > 0.0)) return 0u;
-    x = min(x, (2.0 - exp2(-(float)bits)) * 32768.0);
-    if (x < exp2(-14.0)) return min((uint)round(x * exp2(14.0 + (float)bits)), 1u << bits);
-    uint r = asuint(x) + (1u << (22u - bits));
-    return (((r >> 23) - 112u) << bits) | ((r >> (23u - bits)) & ((1u << bits) - 1u));
-}
-[numthreads(4, 4, 4)]
-void main(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= width || at.y >= height || at.z >= depth) return;
-    if (scale <= 0.0) {
-        light[at] = 0u;
-        return;
-    }
-    uint v = light[at];
-    float r = unpack_part(v & 2047u, 6u);
-    float g = unpack_part((v >> 11) & 2047u, 6u);
-    float b = unpack_part(v >> 22, 5u);
-    light[at] = pack_part(r * scale, 6u) | (pack_part(g * scale, 6u) << 11) | (pack_part(b * scale, 5u) << 22);
-}
-"#;
 
 /// [`SOURCE`]'s `unpack_part`.
 #[cfg(test)]

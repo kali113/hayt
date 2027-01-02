@@ -15,7 +15,6 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Which memory a destination is.
@@ -31,51 +30,9 @@ pub(crate) enum Memory {
     Unregistered = 3,
 }
 
-/// What became of the Mac-side buffer over a destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Buffer {
-    /// The Mac side answered with a GPU address.
-    Answered = 0,
-    /// The reply word still holds 0: not answered yet, or refused (the Mac
-    /// side writes 0 for both; its stderr names a refusal).
-    Waiting = 1,
-    /// The reply word holds `HAYT_METAL_LIFT`'s handshake.
-    Lift = 2,
-    /// The registry names a buffer the bridge no longer keeps.
-    Missing = 3,
-}
 
-impl Buffer {
-    /// The state a reply word is in (`native_metal::answer`: from
-    /// `lift_taken` up is the handshake, 0 nothing yet, else an address).
-    pub(crate) fn of_reply(word: u64, lift_taken: u64) -> Buffer {
-        match word {
-            0 => Buffer::Waiting,
-            w if w >= lift_taken => Buffer::Lift,
-            _ => Buffer::Answered,
-        }
-    }
-}
 
-/// Where a title range is as far as the native side can tell, and the run of
-/// memory around it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Dest {
-    pub(crate) memory: Memory,
-    pub(crate) buffer: Buffer,
-    /// The canonical buffer's id, if registered.
-    pub(crate) id: Option<u32>,
-    /// The run (start, length) it lies in, if registered.
-    pub(crate) run: Option<(usize, usize)>,
-}
 
-impl Dest {
-    /// Whether native work can store through it: registered, with a buffer
-    /// the Mac side answered.
-    pub(crate) fn usable(&self) -> bool {
-        self.memory != Memory::Unregistered && self.buffer == Buffer::Answered
-    }
-}
 
 const MEMORY_NAMES: [&str; 4] = ["section views", "private regions", "spans", "outside the registry"];
 const BUFFER_NAMES: [&str; 4] = ["answered", "not answered or refused", "lift handshake", "no buffer kept"];
@@ -88,42 +45,8 @@ static WRITES: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }
 /// store after the fence, as timestamps are (`HAYT_METAL_CPU_WRITES=1`).
 static LEFT_TO_CPU: AtomicU64 = AtomicU64::new(0);
 
-/// A value write with no usable Mac-side buffer is left to the CPU's store
-/// after the list has run (the host's own, `HostList::defer_write`).
-pub(crate) fn left_to_cpu() {
-    LEFT_TO_CPU.fetch_add(1, Relaxed);
-}
 
-/// The runs of memory a first unusable write was logged for.
-static LOGGED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-const LOGGED_MAX: usize = 24;
 
-/// Counts a value write to `[at, at + len)` that went to `dest`, and logs the
-/// first unusable write of each run of memory (a refusal on the Mac side's
-/// stderr names the run's start), with what `describe` says of the memory
-/// (called only then).
-pub(crate) fn note(at: usize, len: usize, dest: Dest, describe: impl FnOnce() -> String) {
-    WRITES[dest.memory as usize][dest.buffer as usize].fetch_add(1, Relaxed);
-    if dest.usable() {
-        return;
-    }
-    let key = dest.run.map_or(at & !0xffff, |r| r.0);
-    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-    if logged.len() < LOGGED_MAX && !logged.contains(&key) {
-        logged.push(key);
-        tracing::info!(
-            at = format_args!("{at:#x}"),
-            len,
-            run_start = format_args!("{key:#x}"),
-            run = ?dest.run,
-            buffer = ?dest.id,
-            "native Metal: a value write with no usable Mac-side buffer (first of its run): {} / {}; Windows: {}",
-            MEMORY_NAMES[dest.memory as usize],
-            BUFFER_NAMES[dest.buffer as usize],
-            describe()
-        );
-    }
-}
 
 /// The census line of the value writes' destinations at record time.
 pub(crate) fn line() -> String {
