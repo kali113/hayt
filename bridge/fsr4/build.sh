@@ -355,6 +355,13 @@ int encode(id anycb, id key, id<MTLDevice> device, bool m4, const HaytFSR4Frame 
         const char *model = requested_mode();
         if (!model) return skip("unknown HAYT_FSR4_MODE (lite-rg and full-rg need the port's v5.3 release:"
                                 " sh bridge/fsr4/install.sh)");
+#if HAYT_FSR4_GRAPH_V5
+        if (!strcmp(model, "lite-rg") &&
+            access((rootPath + "/build/rg_heads_lite_normal.bin").c_str(), R_OK) != 0) {
+            fprintf(stderr, "hayt_fsr4: lite-rg weights missing, falling back to lite\n");
+            model = "lite";
+        }
+#endif
         active = std::make_unique<State>(key, device, rootPath.c_str(), model);
     }
 

@@ -378,6 +378,15 @@ impl<'a> Lower<'a> {
         self.barrier_with(at, 1 | 8);
     }
 
+    /// One of [`Lower::split_barriers`].
+    pub(super) fn split_barrier(&mut self) {
+        if self.split_fenced {
+            self.barrier_with(self.cur, 1 | 2 | 8);
+        } else {
+            self.tgsm_barrier(self.cur);
+        }
+    }
+
     pub(super) fn barrier_with(&mut self, at: usize, mode: u32) {
         let mode = self.s.m.i32(mode);
         let void = self.s.t.void;

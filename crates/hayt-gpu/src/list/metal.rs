@@ -405,6 +405,7 @@ struct PendingClear {
     resource: This,
     a: Attachment,
     tex: Arc<MetalTexture>,
+    texback: Option<crate::texback::MetalTarget>,
     size: (u32, u32),
     slice_count: u32,
     view_format: u64,
@@ -775,6 +776,8 @@ pub(crate) struct Recording {
     pass: Option<PassKey>,
     /// Whether the open pass is for the targets set now: none were set since a draw found it so.
     pass_kept: bool,
+    /// Whether the draw currently being prepared traces rays and must join the async RT lane on its `K_PASS`.
+    draw_needs_rt_join: bool,
     /// The draws and dispatches recorded since the last [`Recording::count`].
     counted: (u64, u64),
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -825,6 +828,10 @@ pub(crate) struct Recording {
     discarded_subres: Vec<(Handle, SubresRange)>,
     /// Active native Metal occlusion query (`HAYT_METAL_OCCLUSION=1`).
     active_occlusion: Option<(Handle, u32)>,
+    /// `HAYT_METAL_RECT_VERTEX=1`: set before a non-indexed rectangle-list draw
+    /// eligible for the pipeline's `rect_vertex` variant; `bind_draw_rects`
+    /// leaves it `true` only when that variant was actually bound.
+    rect_draw: bool,
 }
 
 impl Default for Recording {
@@ -859,6 +866,7 @@ impl Default for Recording {
             index: None,
             pass: None,
             pass_kept: false,
+            draw_needs_rt_join: false,
             counted: (0, 0),
             thread_counts: [0; 3],
             vertex: [None; 16],
@@ -889,6 +897,7 @@ impl Default for Recording {
             live_pass_writes: Vec::new(),
             discarded_subres: Vec::new(),
             active_occlusion: None,
+            rect_draw: false,
         }
     }
 }
@@ -1375,6 +1384,12 @@ impl Recording {
                     emit_c(self, a, sl, 1);
                 }
             }
+            if let Some(target) = c.texback
+                && target.valid()
+                && !self.texback_targets.iter().any(|t| t.owner() == target.owner() && t.valid())
+            {
+                self.texback_targets.push(target);
+            }
         }
         self.current.keep.push(c.tex);
     }
@@ -1453,7 +1468,13 @@ impl Recording {
         if let Some(m) = crate::metal::metal() {
             self.end_pass();
             self.current.stream.barrier();
+            self.current.stream.lanes = crate::metal::rt::lanes();
+            if crate::metal::rt::wide() {
+                self.current.stream.wide_open();
+                self.current.stream.barrier();
+            }
             let (kept, written) = crate::metal::rt::flush_batch(m, &mut self.current.stream, batch);
+            self.current.stream.lane_close();
             self.current.stream.barrier();
             self.current.structures.extend(kept);
             for at in written {
@@ -1568,13 +1589,27 @@ impl Recording {
     }
 
     /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
-    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
-    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+    /// bound view heap's twin before dispatching or drawing with a heap-indexed ray-query shader.
+    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline, compute: bool) {
         if !p.heap_ray_queries {
             return;
         }
+        // Any heap-indexed ray-query shader may read structures rebuilt beside the stream.
+        if crate::mac_switches::metal_rt_lane() {
+            if compute {
+                self.current.stream.next_traces();
+            } else {
+                self.draw_needs_rt_join = true;
+            }
+        }
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
-            if let Some((shader, _)) = p.stages.first() {
+            let stage = p
+                .stages
+                .iter()
+                .map(|(s, _)| s)
+                .find(|s| s.translated().is_some_and(|t| t.host.uses_ray_queries()))
+                .or_else(|| p.stages.first().map(|(s, _)| s));
+            if let Some(shader) = stage {
                 crate::metal::rt::heap_query_bound(&shader.hash);
             }
         }
@@ -1848,19 +1883,45 @@ impl Recording {
                     };
                     let empty = !array && crate::metal::rt::empty_program(&shader.hash);
                     let Some((header, instances, kept)) = crate::metal::rt::traced(title, k, empty) else { return false };
+                    if kept.is_some() && crate::mac_switches::metal_rt_lane() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
+                    }
                     if !array && crate::mac_switches::ray_queries() {
                         crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());
                     }
                     self.current.structures.extend(kept);
                     if array { instances } else { header }
                 }
-                Address::Pool => crate::metal::rt::positions_views().map_or(0, |v| v.0),
-                Address::Counts => crate::metal::rt::positions_views().map_or(0, |v| v.1),
+                Address::Pool => {
+                    if crate::metal::rt::wide() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
+                    }
+                    crate::metal::rt::positions_views().map_or(0, |v| v.0)
+                }
+                Address::Counts => {
+                    if crate::metal::rt::wide() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
+                    }
+                    crate::metal::rt::positions_views().map_or(0, |v| v.1)
+                }
                 Address::PageTable => vh.page_table,
                 Address::Bitmap => crate::metal::pages::bitmap().unwrap_or(0),
                 Address::ViewAddresses => vh.view_addresses,
                 Address::Marks => vh.marks,
                 Address::ViewWrites => crate::metal::pages::view_writes().unwrap_or(0),
+                Address::Pull => 0,
                 Address::Nothing => 0,
             };
             // 8-byte entries at 8-byte offsets, as the converter lays them out after an odd count of constants.
@@ -2301,6 +2362,13 @@ impl Recording {
         for res in back_colors {
             self.note_texback(res);
         }
+        if crate::pipeline::mesh_pull()
+            && !crate::pipeline::pull_all()
+            && let Some((_, ref t, ..)) = depth
+        {
+            let has_color = color_meta.iter().any(Option::is_some);
+            let _ = t.depth_alone(has_color);
+        }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
@@ -2512,7 +2580,33 @@ impl Recording {
 
     /// Records the draw's state and arguments; false if it cannot draw.
     fn bind_draw(&mut self) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_rects(None)
+        self.bind_draw_with(None, false).map(|(p, _)| p)
+    }
+
+    /// Records a mesh draw's state and arguments, selecting its compute
+    /// mesh-pull variant when `pullable` and eligible.
+    fn bind_mesh(&mut self, pullable: bool) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
+        self.bind_draw_with(None, pullable)
+    }
+
+    /// Returns the active compute mesh-pull variant for `p`, gating non-`all`
+    /// modes to depth-only passes whose target has never been paired with color.
+    fn pull_variant(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<&'static crate::pipeline::metal::PullPipeline> {
+        if !p.mesh {
+            return None;
+        }
+        let q = crate::pipeline::metal_pull(self.pipeline as This)?;
+        if !crate::pipeline::pull_all() {
+            if self.colors.iter().any(Option::is_some) {
+                return None;
+            }
+            let d = self.depth?;
+            let (_, t, ..) = attachment(&d, true)?;
+            if !t.depth_alone(false) {
+                return None;
+            }
+        }
+        Some(q)
     }
 
     /// `HAYT_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
@@ -2540,8 +2634,18 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        self.bind_draw_with(expand, false).map(|(p, _)| p)
+    }
+
+    fn bind_draw_with(
+        &mut self,
+        expand: Option<(u32, u32)>,
+        pullable: bool,
+    ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
+        let mut pull = if pullable && expand.is_none() { self.pull_variant(p) } else { None };
         self.pending_twin_uses.clear();
+        self.draw_needs_rt_join = false;
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);
@@ -2550,19 +2654,22 @@ impl Recording {
         }
         let mut ok_stages = true;
         let plain = self.grid_plain(p);
+        let mut rect =
+            std::mem::take(&mut self.rect_draw) && p.rect_vertex.is_some() && plain.is_none();
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // Geometry emulation runs the vertex program as an object
                 // program (or mesh directly when fused under Direct-AIR).
-                _ if p.fused_geom && plain.is_none() => RenderStage::Mesh,
-                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
+                _ if p.fused_geom && plain.is_none() && !rect => RenderStage::Mesh,
+                _ if p.geometry.is_some() && plain.is_none() && !rect => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
             entry.0 = stage;
-            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2) {
+            let src = if i == 0 && let Some(q) = pull { &q.compute } else { p };
+            if !self.arguments_into(src, i, false, &mut entry.1, &mut entry.2) {
                 ok_stages = false;
                 break;
             }
@@ -2571,9 +2678,49 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        self.refresh_heap_structures(p, false);
+        if let Some(q) = pull {
+            self.refresh_heap_structures(&q.compute, false);
+        }
+        if rect && p.handle_for(&self.pass_formats) != p.handle {
+            rect = false;
+            let fallback_stage = if p.fused_geom {
+                RenderStage::Mesh
+            } else {
+                RenderStage::Object
+            };
+            for entry in &mut stages[..n_stages] {
+                if entry.0 == RenderStage::Vertex {
+                    entry.0 = fallback_stage;
+                }
+            }
+        }
+        self.rect_draw = rect;
         if !self.pass() {
+            self.rect_draw = false;
             self.stage_args = stages;
             return None;
+        }
+        // If render-target format retargeting selects a different PSO, fall back
+        // to the original mesh pipeline for this draw.
+        if pull.is_some() && p.handle_for(&self.pass_formats) != p.handle {
+            pull = None;
+            let entry = &mut stages[0];
+            if !self.arguments_into(p, 0, false, &mut entry.1, &mut entry.2) {
+                self.stage_args = stages;
+                return None;
+            }
+        }
+        if std::mem::take(&mut self.draw_needs_rt_join) {
+            self.current.stream.mark_pass_traces();
+            let hash = p
+                .stages
+                .iter()
+                .map(|(s, _)| s)
+                .find(|s| s.translated().is_some_and(|t| t.host.uses_ray_queries()))
+                .or_else(|| p.stages.first().map(|(s, _)| s))
+                .map_or("", |s| s.hash.as_str());
+            crate::metal::rt::draw_joined(hash);
         }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
@@ -2609,7 +2756,13 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
+        let rpipe = if let Some(q) = pull {
+            q.render
+        } else if rect {
+            p.rect_vertex.unwrap_or(p.handle)
+        } else {
+            plain.unwrap_or_else(|| p.handle_for(&self.pass_formats))
+        };
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
@@ -2691,9 +2844,14 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        for (stage, args, fixes) in &stages[..n_stages] {
-            s.args(*stage, heaps, args);
-            s.fix_bytes(fixes);
+        for (i, (stage, args, fixes)) in stages[..n_stages].iter().enumerate() {
+            if i == 0 && let Some(q) = pull {
+                s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads);
+                s.fix_bytes(fixes);
+            } else {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
         }
         self.stage_args = stages;
         if crate::ambient_estimate::on()
@@ -2702,7 +2860,7 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
-        Some(p)
+        Some((p, pull.is_some()))
     }
 
     /// ActivateRays normally initializes this buffer before EvaluateRayRequests
@@ -2992,29 +3150,75 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 const MAX_PROMOTED_RECORD_THREADS: u32 = 8;
 const RECORD_PROMOTE_THRESHOLD: u8 = 4;
 
-fn parse_record_qos(raw: Option<&str>, _under_mast: bool) -> bool {
-    matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordQosMode {
+    Off,
+    TieredQos,
+    Precedence(i32),
+    UserInteractive,
 }
 
-fn record_qos_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecuteQosTarget {
+    QosRel(i32),
+    Precedence(i32),
+}
+
+fn parse_record_qos(raw: Option<&str>, _under_mast: bool) -> RecordQosMode {
+    let Some(trimmed) = raw.map(|v| v.trim().to_ascii_lowercase()) else {
+        return RecordQosMode::Off;
+    };
+    match trimmed.as_str() {
+        "1" | "true" | "yes" | "on" | "mid" => RecordQosMode::TieredQos,
+        "ui" | "interactive" => RecordQosMode::UserInteractive,
+        "" | "0" | "false" | "no" | "off" => RecordQosMode::Off,
+        other => match other.parse::<i32>() {
+            Ok(n) if (2..=30).contains(&n) => RecordQosMode::Precedence(n),
+            _ => RecordQosMode::Off,
+        },
+    }
+}
+
+fn record_qos_mode() -> RecordQosMode {
+    static MODE: std::sync::OnceLock<RecordQosMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
         let raw = std::env::var("HAYT_METAL_RECORD_QOS").ok();
         #[cfg(windows)]
         let under_mast = hayt_core::under_mast();
         #[cfg(not(windows))]
         let under_mast = false;
-        let on = parse_record_qos(raw.as_deref(), under_mast);
-        if on {
-            tracing::info!(
-                "HAYT_METAL_RECORD_QOS=1: promoting active command-list recording threads to USER_INTERACTIVE QoS"
-            );
+        let mode = parse_record_qos(raw.as_deref(), under_mast);
+        match mode {
+            RecordQosMode::TieredQos => tracing::info!(
+                "HAYT_METAL_RECORD_QOS: promoting hot threads with tiered USER_INTERACTIVE QoS (record rel=-6, execute rel=-3, submit rel=0; Mach 14/20/31 fallback)"
+            ),
+            RecordQosMode::Precedence(target) => tracing::info!(
+                target,
+                "HAYT_METAL_RECORD_QOS: promoting active command-list recording threads to explicit Mach precedence {target}"
+            ),
+            RecordQosMode::UserInteractive => tracing::info!(
+                "HAYT_METAL_RECORD_QOS=ui: promoting active command-list recording threads to USER_INTERACTIVE QoS (rel=0)"
+            ),
+            RecordQosMode::Off => {}
         }
-        on
+        mode
     })
+}
+
+fn execute_target_for(mode: RecordQosMode) -> Option<ExecuteQosTarget> {
+    match mode {
+        RecordQosMode::TieredQos => Some(ExecuteQosTarget::QosRel(-3)),
+        RecordQosMode::Precedence(target) => Some(ExecuteQosTarget::Precedence((target + 6).min(24))),
+        RecordQosMode::Off | RecordQosMode::UserInteractive => None,
+    }
+}
+
+/// Target promotion for `ExecuteCommandLists` caller threads when
+/// `HAYT_METAL_RECORD_QOS` uses tiered mode: strictly above recording threads
+/// (`USER_INTERACTIVE` rel `-6` / Mach `14`) and strictly below Metal submit
+/// (`USER_INTERACTIVE` rel `0` / Mach `31`).
+pub(crate) fn record_qos_execute_target() -> Option<ExecuteQosTarget> {
+    execute_target_for(record_qos_mode())
 }
 
 fn claim_record_qos_slot(counter: &std::sync::atomic::AtomicU32, max: u32) -> Option<u32> {
@@ -3038,27 +3242,84 @@ fn maybe_promote_recording_thread(draws: u64, dispatches: u64) {
     }
     let next = seen + 1;
     RECORD_QOS_SEEN.with(|c| c.set(next));
-    if next < RECORD_PROMOTE_THRESHOLD || !record_qos_enabled() {
+    if next < RECORD_PROMOTE_THRESHOLD {
+        return;
+    }
+    let mode = record_qos_mode();
+    if mode == RecordQosMode::Off {
         return;
     }
     static PROMOTED_RECORD_THREADS: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
     if let Some(slot) = claim_record_qos_slot(&PROMOTED_RECORD_THREADS, MAX_PROMOTED_RECORD_THREADS)
     {
-        let (ok, qos_err, _, _) = crate::metal::bridge::promote_current_thread_qos(false);
-        if ok {
-            tracing::info!(
-                slot,
-                draws,
-                dispatches,
-                "metal: promoted command-list recording thread to USER_INTERACTIVE QoS"
-            );
-        } else {
-            tracing::warn!(
-                slot,
-                qos_err,
-                "metal: failed to promote command-list recording thread QoS"
-            );
+        match mode {
+            RecordQosMode::TieredQos => {
+                let (ok, qos_err, qos_rc, rt_kr) =
+                    crate::metal::bridge::promote_current_thread_qos_rel(-6);
+                if ok {
+                    tracing::info!(
+                        slot,
+                        relative = -6,
+                        qos_rc,
+                        rt_kr,
+                        draws,
+                        dispatches,
+                        "metal: promoted command-list recording thread to USER_INTERACTIVE QoS (rel=-6)"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot,
+                        relative = -6,
+                        qos_err,
+                        qos_rc,
+                        rt_kr,
+                        "metal: failed to promote command-list recording thread QoS"
+                    );
+                }
+            }
+            RecordQosMode::Precedence(target) => {
+                let (ok, qos_err, prev_importance, rt_kr) =
+                    crate::metal::bridge::promote_current_thread_precedence(target);
+                if ok {
+                    tracing::info!(
+                        slot,
+                        target,
+                        prev_importance,
+                        rt_kr,
+                        draws,
+                        dispatches,
+                        "metal: promoted command-list recording thread to Mach precedence {target}"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot,
+                        target,
+                        prev_importance,
+                        qos_err,
+                        rt_kr,
+                        "metal: failed to promote command-list recording thread precedence"
+                    );
+                }
+            }
+            RecordQosMode::UserInteractive => {
+                let (ok, qos_err, _, _) = crate::metal::bridge::promote_current_thread_qos(false);
+                if ok {
+                    tracing::info!(
+                        slot,
+                        draws,
+                        dispatches,
+                        "metal: promoted command-list recording thread to USER_INTERACTIVE QoS"
+                    );
+                } else {
+                    tracing::warn!(
+                        slot,
+                        qos_err,
+                        "metal: failed to promote command-list recording thread QoS"
+                    );
+                }
+            }
+            RecordQosMode::Off => {}
         }
     }
 }
@@ -3328,6 +3589,15 @@ impl Recording {
         })
     }
 
+    /// `HAYT_METAL_RECT_VERTEX=1`: whether a non-indexed rectangle-list draw
+    /// may use the bound pipeline's vertex-completed rectangle variant.
+    fn rectangles_by_vertices(&self) -> bool {
+        self.topology == RECTANGLE_LIST
+            && crate::mac_switches::rect_vertex()
+            && crate::pipeline::metal_pipeline(self.pipeline as This)
+                .is_some_and(|p| p.rect_vertex.is_some())
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
@@ -3363,7 +3633,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if let Some(p) = r.bind_draw() {
+        r.rect_draw = geometry.is_some() && first.is_multiple_of(3) && r.rectangles_by_vertices();
+        let bound = r.bind_draw();
+        if std::mem::take(&mut r.rect_draw) {
+            if bound.is_some() && vertices >= 3 && instances > 0 {
+                r.current
+                    .stream
+                    .draw(3, first / 3 * 6, vertices / 3 * 6, instances, first_instance);
+            }
+            return;
+        }
+        if let Some(p) = bound {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
@@ -3421,9 +3701,9 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_masked(this);
     with(this, |r| {
         r.counted.0 += 1;
-        if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
+        if let Some((p, pulled)) = r.bind_mesh(y == 1 && z == 1).filter(|(p, _)| p.mesh) {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
-            if !r.capture_wire(p, &emit) {
+            if pulled || !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
             }
         }
@@ -3568,7 +3848,13 @@ pub(crate) fn structures(list: This, f: impl FnOnce(&mut Stream) -> Vec<crate::m
     with(list, |r| {
         r.end_pass();
         r.current.stream.barrier();
+        r.current.stream.lanes = crate::metal::rt::lanes();
+        if crate::metal::rt::wide() {
+            r.current.stream.wide_open();
+            r.current.stream.barrier();
+        }
         let kept = f(&mut r.current.stream);
+        r.current.stream.lane_close();
         r.current.stream.barrier();
         r.current.structures.extend(kept);
     });
@@ -3797,7 +4083,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
-        r.refresh_heap_structures(p);
+        r.refresh_heap_structures(p, true);
         r.initialize_probe_rays(p);
         // A barrier held at the end of the stream that is about memory this dispatch cannot reach stays behind
         // it: the dispatch need not wait for the ones before it.
@@ -3806,8 +4092,21 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let reach = barrier_reach();
         let known = reach && r.dispatch_reach(p);
         let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
+        let beside = if crate::metal::rt::wide() {
+            p.stages.first().and_then(|s| crate::metal::rt::beside_program(&s.0.hash))
+        } else {
+            None
+        };
+        match beside {
+            Some(crate::metal::rt::Beside::With) => r.current.stream.wide_open(),
+            Some(crate::metal::rt::Beside::Ahead) => r.current.stream.next_ahead(),
+            None => {}
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if beside == Some(crate::metal::rt::Beside::With) {
+            r.current.stream.lane_close();
+        }
         if reach {
             if known {
                 r.current.stream.run_touch(&r.reach_reads, &r.reach_writes);
@@ -4854,12 +5153,14 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         _ => 1,
                     };
                     let vals = clear_words(colour, type_off);
+                    let mut wrote = false;
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
                         let x1 = (rc.right.max(0) as u32).min(size.0);
                         let y1 = (rc.bottom.max(0) as u32).min(size.1);
                         if x1 > x0 && y1 > y0 {
+                            wrote = true;
                             note_clear(v.handle, || {
                                 format!("render target {:#x} {}x{} format {view_format}, rects {}, values {vals:x?}", record.resource as usize, size.0, size.1, rects.len())
                             });
@@ -4872,6 +5173,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                                 vals,
                             );
                         }
+                    }
+                    if wrote {
+                        r.note_texback(record.resource);
                     }
                     r.current.keep.push(t);
                     return;
@@ -4892,16 +5196,21 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                 let vals = clear_words(colour, kind);
                 let place = (u32::from(a.level), u32::from(a.slice), slice_count);
                 r.current.stream.barrier();
+                let mut wrote = false;
                 for rc in rects {
                     let x0 = rc.left.max(0) as u32;
                     let y0 = rc.top.max(0) as u32;
                     let x1 = (rc.right.max(0) as u32).min(size.0);
                     let y1 = (rc.bottom.max(0) as u32).min(size.1);
                     if x1 > x0 && y1 > y0 {
+                        wrote = true;
                         r.current.stream.clear_rect(a.texture, place, kind, [x0, y0, x1 - x0, y1 - y0], vals);
                     }
                 }
                 r.current.stream.barrier();
+                if wrote {
+                    r.note_texback(record.resource);
+                }
                 r.current.keep.push(t);
                 return;
             }
@@ -4924,10 +5233,16 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             r.pending_clears.retain(|c| {
                 !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
             });
+            // Take the ticket while the resource is live. Standalone clears
+            // transfer it at emission, and merged clears use the pass's target.
+            let texback = crate::texback::wanted(record.resource)
+                .then(|| crate::texback::MetalTarget::new(record.resource))
+                .flatten();
             r.pending_clears.push(PendingClear {
                 resource: record.resource,
                 a,
                 tex: t,
+                texback,
                 size,
                 slice_count,
                 view_format,
@@ -4994,6 +5309,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                     resource: record.resource,
                     a,
                     tex: t,
+                    texback: None,
                     size,
                     slice_count,
                     view_format,
@@ -5091,9 +5407,20 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         // Metal blit encoders execute copies strictly in order and automatically
         // synchronize via the bridge fence when switching to/from compute or render
         // encoders, so consecutive buffer copies coalesce into one blit encoder.
+        let (beside, waits) = crate::metal::rt::title_copy(dst, src, bytes);
+        if beside {
+            r.current.stream.lanes = true;
+            r.current.stream.lane_open();
+            r.current.stream.barrier();
+        } else if waits {
+            r.current.stream.rt_join();
+        }
         r.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), bytes);
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
+        if beside {
+            r.current.stream.lane_close();
+        }
         r.current.gpu_writes.push((dst as usize, bytes as usize));
     });
 }
@@ -5186,7 +5513,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
-            self.refresh_heap_structures(p);
+            self.refresh_heap_structures(p, true);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
@@ -5312,8 +5639,13 @@ impl Recording {
             },
             _ => None,
         };
-        let Some(p) = self.bind_draw() else { return true };
+        self.rect_draw = kind == 0 && geometry.is_some() && self.rectangles_by_vertices();
+        let pullable = kind == 3 && max == 1 && counted.is_none();
+        let bound = self.bind_mesh(pullable);
+        let rects = std::mem::take(&mut self.rect_draw);
+        let Some((p, pulled)) = bound else { return true };
         let what = match (kind, geometry, primitive, index) {
+            _ if rects => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
                 Indirect::Geometry { sizes, indices: Some(crate::metal::stream::GeometryIndices { wide, address: gpu }) }
@@ -5338,7 +5670,7 @@ impl Recording {
             }
         };
         emit(&mut self.current.stream);
-        if geometry.is_none() {
+        if geometry.is_none() && !pulled {
             self.capture_wire(p, &emit);
         }
         true
@@ -6024,6 +6356,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 return;
             }
             r.end_pass();
+            if crate::metal::rt::beside_in(va, avail) || crate::metal::rt::read_beside_in(va, avail) {
+                r.current.stream.rt_join();
+            }
             let channels: u32 = desc.as_ref().map_or(1, |d| {
                 if d[1] != 1 || d[8] & 1 != 0 || d[5] != 0 || d[0] == 0 {
                     1
@@ -7151,24 +7486,36 @@ mod tests {
 
     #[test]
     fn record_qos_parse_and_slot_claim() {
-        assert!(!parse_record_qos(None, false));
-        assert!(!parse_record_qos(None, true));
-        assert!(!parse_record_qos(Some("0"), true));
-        assert!(!parse_record_qos(Some(" off "), true));
-        assert!(!parse_record_qos(Some("false"), true));
-        assert!(!parse_record_qos(Some("no"), true));
-        assert!(parse_record_qos(Some("1"), false));
-        assert!(parse_record_qos(Some(" TRUE "), false));
-        assert!(parse_record_qos(Some("yes"), false));
-        assert!(parse_record_qos(Some("on"), false));
-        assert!(!parse_record_qos(Some("unknown"), true));
-        assert!(!parse_record_qos(Some("unknown"), false));
+        assert_eq!(parse_record_qos(None, false), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(None, true), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("0"), true), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some(" off "), true), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("false"), true), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("no"), true), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("1"), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some(" TRUE "), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("yes"), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("on"), false), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("mid"), true), RecordQosMode::TieredQos);
+        assert_eq!(parse_record_qos(Some("18"), true), RecordQosMode::Precedence(18));
+        assert_eq!(parse_record_qos(Some("30"), false), RecordQosMode::Precedence(30));
+        assert_eq!(parse_record_qos(Some("31"), false), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("-5"), false), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("ui"), false), RecordQosMode::UserInteractive);
+        assert_eq!(parse_record_qos(Some(" INTERACTIVE "), true), RecordQosMode::UserInteractive);
+        assert_eq!(parse_record_qos(Some("unknown"), true), RecordQosMode::Off);
+        assert_eq!(parse_record_qos(Some("unknown"), false), RecordQosMode::Off);
 
         let counter = std::sync::atomic::AtomicU32::new(0);
         assert_eq!(claim_record_qos_slot(&counter, 2), Some(0));
         assert_eq!(claim_record_qos_slot(&counter, 2), Some(1));
         assert_eq!(claim_record_qos_slot(&counter, 2), None);
         assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(execute_target_for(RecordQosMode::Off), None);
+        assert_eq!(execute_target_for(RecordQosMode::TieredQos), Some(ExecuteQosTarget::QosRel(-3)));
+        assert_eq!(execute_target_for(RecordQosMode::Precedence(14)), Some(ExecuteQosTarget::Precedence(20)));
+        assert_eq!(execute_target_for(RecordQosMode::Precedence(22)), Some(ExecuteQosTarget::Precedence(24)));
+        assert_eq!(execute_target_for(RecordQosMode::UserInteractive), None);
     }
 
     #[test]

@@ -631,6 +631,10 @@ const METAL_PREBUILT_TAG_VARS: &[&str] = &[
     "HAYT_METAL_CONTENTION_RELIEF",
     "HAYT_METAL_ARCHIVE_WRITE",
     "HAYT_AIR_DIRECT",
+    "HAYT_METAL_MESH_PULL",
+    "HAYT_METAL_MESH_PULL_MORE",
+    "HAYT_METAL_PULL_LEAN",
+    "HAYT_METAL_PULL_ONCE",
 ];
 
 fn metal_prebuilt_tag_for(
@@ -657,6 +661,19 @@ fn metal_prebuilt_tag_for(
     });
     if full_reflections {
         h.update(b"\0full-reflections");
+    }
+    if env_lookup("HAYT_METAL_RECT_VERTEX").is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    }) {
+        h.update(b"\0rect-vertex-1");
+    }
+    if let Some(v) = env_lookup("HAYT_NOFENCE") {
+        let t = v.trim();
+        if !t.is_empty() && t != "0" {
+            h.update(b"\0nofence=");
+            h.update(t.as_bytes());
+        }
     }
     for var in METAL_PREBUILT_TAG_VARS {
         h.update(&[0]);
@@ -2195,6 +2212,25 @@ mod metal_prebuilt_tests {
         assert_ne!(t0, tag(&base_env, "27A200", Some(true), false), "OS build change must bust tag");
         assert_ne!(t0, tag(&base_env, "27A100", Some(false), false), "Metal 3 vs Metal 4 must bust tag");
         assert_ne!(t0, tag(&base_env, "27A100", Some(true), true), "full reflections must bust tag");
+        let mut rect_off = base_env.clone();
+        rect_off.insert("HAYT_METAL_RECT_VERTEX", "0");
+        assert_eq!(t0, tag(&rect_off, "27A100", Some(true), false), "rect-vertex=0 must keep baseline tag");
+        let mut rect_on = base_env.clone();
+        rect_on.insert("HAYT_METAL_RECT_VERTEX", "1");
+        assert_ne!(t0, tag(&rect_on, "27A100", Some(true), false), "rect-vertex=1 must bust tag");
+        let mut nf_off = base_env.clone();
+        nf_off.insert("HAYT_NOFENCE", "0");
+        assert_eq!(t0, tag(&nf_off, "27A100", Some(true), false), "nofence=0 must keep baseline tag");
+        let mut nf_on = base_env.clone();
+        nf_on.insert("HAYT_NOFENCE", "1");
+        assert_ne!(t0, tag(&nf_on, "27A100", Some(true), false), "nofence=1 must bust tag");
+        let mut nf_all = base_env.clone();
+        nf_all.insert("HAYT_NOFENCE", "all");
+        assert_ne!(
+            tag(&nf_on, "27A100", Some(true), false),
+            tag(&nf_all, "27A100", Some(true), false),
+            "nofence=all must differ from nofence=1"
+        );
 
         for (k, v) in [
             ("HAYT_CONSOLE", "series-x"),

@@ -369,7 +369,7 @@ TEST
     -c bridge/metal/redstone-glue.h -o "$tmp/redstone.o"
 /usr/bin/clang -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -iquote . -iquote tools/metal/frame-replay -iquote bridge/metal "$tmp/t.m" \
     bridge/metal/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit "$tmp/redstone.o" -lc++ -o "$tmp/t"
+    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOSurface "$tmp/redstone.o" -lc++ -o "$tmp/t"
 run() {
     env HAYT_METALFX_FG_HITCH_SKIP=1 HAYT_METALFX_FG=1 HAYT_METALFX_FG_PROJECT=1 HAYT_METALFX_FG_SETTLE=1 HAYT_METAL4_CMD=1 HAYT_METAL_CACHE=0 \
         HAYT_METALFX_FG_SETTLE_UNSPLIT="$1" "$tmp/t" $2 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }

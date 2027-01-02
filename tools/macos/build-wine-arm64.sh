@@ -228,7 +228,7 @@ if [[ ! -f Makefile ]]; then
         i386_CC="$LLVM_MINGW/bin/i686-w64-mingw32-clang" \
         aarch64_CC="$LLVM_MINGW/bin/aarch64-w64-mingw32-clang" \
         arm64ec_CC="$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
-        CFLAGS="-g -O2 -I$BREW/include" \
+        CFLAGS="${WINE_ARM64_CFLAGS:--O2} -I$BREW/include" \
         LDFLAGS="-L$BREW/lib -Wl,-rpath,$BREW/lib" \
         PKG_CONFIG_PATH="$BREW/lib/pkgconfig" \
         --without-gstreamer --without-cups --without-sane --without-krb5 \
@@ -283,6 +283,11 @@ fi
 if ! WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1; then
     echo "error: signed wine.app failed to launch (macOS AMFI may have rejected the signature/provisioning profile)" >&2
     exit 1
+fi
+
+if [[ ${HAYT_KEEP_BUILD_DIRS:-0} != 1 ]]; then
+    rm -rf "$OBJ" "$SRC" "$ALIAS/target/fex-darwin-src"
+    echo "cleaned up Wine/FEX build intermediates (set HAYT_KEEP_BUILD_DIRS=1 to retain)"
 fi
 
 echo "native ARM64 Wine installed in $PREFIX"

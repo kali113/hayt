@@ -2,7 +2,7 @@
 
 **Choose Bluetooth** for wireless controls, ordinary vibration and adaptive triggers.
 **Choose USB** to try detailed grip effects and hear selected sounds through the controller.
-Native DualSense support is experimental, off by default and available with the Metal backend.
+Native DualSense input and feedback are on by default with the Metal backend; adaptive driving triggers, game effects, map gestures, and wired USB audio remain opt-in.
 
 ## USB and Bluetooth support
 
@@ -25,8 +25,8 @@ speaker playback and audio-based haptics are future work.
 
 1. Pair your DualSense in macOS or connect it with a USB data cable. Start with one controller.
 2. In Hayt.app, open **Controls**. Just below **Control layout**, choose **Configure…**
-   next to **DualSense**. Turn **Native input** on. Keep **Native feedback**
-   enabled under **Advanced**. On supported builds, **Button prompts** defaults to **Follow input**
+   next to **DualSense**. **Native input** (on by default) and **Native feedback**
+   (under **Advanced**) stay enabled automatically unless you turn them off. On supported builds, **Button prompts** defaults to **Follow input**
    so prompts switch between PlayStation, keyboard and Xbox as you play. Explicit choices
    take priority. Xbox layout always keeps Xbox icons.
    While a native DualSense is connected it owns slot 0. Slots 1–3 stay empty to prevent

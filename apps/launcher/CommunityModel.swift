@@ -127,8 +127,104 @@ struct CommunityConfig: Codable, Identifiable, Equatable {
 
 /// The one-line form players paste in front of a launch script, and paste back into the launcher.
 enum SwitchLine {
+    struct ParseResult: Equatable {
+        var switches: [String: String]
+        /// Original prefixed key mapped to the accepted Hayt key (e.g. `ALT_OUTPUT` -> `HAYT_OUTPUT`).
+        var remapped: [String: String]
+        /// Unique unrecognized `KEY=value` assignments ignored during import, in first-seen order.
+        var skipped: [String]
+
+        var skippedSummary: String {
+            let shown = skipped.prefix(6).joined(separator: ", ")
+            return skipped.count > 6 ? "\(shown) (+\(skipped.count - 6) more)" : shown
+        }
+    }
+
+    private static let fallbackKnownKeys: Set<String> = [
+        "HAYT_AGX_FAST_VALU", "HAYT_ALPHA_LIGHT", "HAYT_AMBIENT", "HAYT_AMBIENT_FLOOR", "HAYT_AMBIENT_REFLECT_FLOOR",
+        "HAYT_AMBIENT_SETTLE", "HAYT_AMBIENT_SKY", "HAYT_APU_ASYNC", "HAYT_AUDIO_CUSHION_MS",
+        "HAYT_AUDIO_DIAG", "HAYT_AUDIO_PRIORITY", "HAYT_AUDIO_STEADY", "HAYT_DIRECT_TEXTURES", "HAYT_DSP_ASYNC",
+        "HAYT_DSTORAGE_BATCH", "HAYT_DSTORAGE_MEMCACHE", "HAYT_DSTORAGE_MEMCACHE_CHECK",
+        "HAYT_DSTORAGE_MEMCACHE_MB", "HAYT_DSTORAGE_MEMCACHE_ZLIB", "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB",
+        "HAYT_DSTORAGE_ZLIB", "HAYT_FPS_CAP", "HAYT_FRAME_RATE", "HAYT_FSR4", "HAYT_FSR4_MODE",
+        "HAYT_HDR_PAPER_WHITE", "HAYT_HDR_SHADOWS", "HAYT_LOW_LATENCY", "HAYT_METAL4_CMD",
+        "HAYT_METALFX_FG_PROJECT", "HAYT_METALFX_FG_SETTLE", "HAYT_METALFX_FG_SPACING",
+        "HAYT_METALFX_SHARPNESS", "HAYT_METAL_BOUNDS", "HAYT_METAL_BUDGET_GB", "HAYT_METAL_COLORSPACE",
+        "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_METAL_DISPLAY_SYNC", "HAYT_METAL_F16_RNE", "HAYT_METAL_FPS_OVERLAY",
+        "HAYT_METAL_GOVERNOR", "HAYT_METAL_GOVERNOR_GB", "HAYT_METAL_HUD_SCALE",
+        "HAYT_METAL_INIT_PROBE_RAYS", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_AB",
+        "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB", "HAYT_METAL_MESH_PULL_MORE",
+        "HAYT_METAL_MTL4_COMPILER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_METAL_NO_APP_NAP", "HAYT_METAL_NULL_GUARD",
+        "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_RECT_VERTEX",
+        "HAYT_METAL_SINGLE_CLAMP", "HAYT_METAL_STATS", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_MTL4_CLAMP_BARRIER",
+        "HAYT_MTL4_FX", "HAYT_MTL4_RT_LANE", "HAYT_NATIVE_F16", "HAYT_NOFENCE", "HAYT_NO_HANG_WATCHDOG",
+        "HAYT_PREWARM_PIPELINES", "HAYT_RAYS", "HAYT_RAY_SKIP", "HAYT_SERIES_S_POOLS",
+        "HAYT_SHADOW_26", "HAYT_SPATIAL_QUEUE", "HAYT_WAIT_FOR_CULL", "HAYT_WIRE_OVERLAY",
+    ]
+
+    /// Registered `HAYT_*` keys known to this launcher build (never references `builtinConfigs` to avoid init cycles).
+    static let knownKeys: Set<String> = {
+        var keys = fallbackKnownKeys
+        for option in allOptions {
+            keys.insert(option.id)
+        }
+        if let url = Bundle.main.url(forResource: "switches", withExtension: "txt"),
+           let text = try? String(contentsOf: url, encoding: .utf8) {
+            for line in text.split(whereSeparator: \.isNewline) {
+                let key = line.trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty { keys.insert(key) }
+            }
+        }
+        return keys
+    }()
+
+    /// Common toolchain, OS, and runtime prefixes that must never be rewritten to `HAYT_*`.
+    private static let blockedForeignPrefixes: Set<String> = [
+        "APPLE", "AWS", "CARGO", "CC", "CF", "CG", "CI", "CLANG", "CMAKE", "CONDA",
+        "CXX", "DEVELOPER", "DXVK", "DYLD", "GH", "GIT", "GITHUB", "HOMEBREW", "LC",
+        "LD", "MACOS", "MALLOC", "MESA", "MTL", "NS", "OBJC", "PTHREAD", "PY", "PYTHON",
+        "RUST", "SDK", "SHELL", "SSH", "SWIFT", "TERM", "TMP", "USER", "VK", "VKD3D",
+        "WINE", "XDG",
+    ]
+
     static func validKey(_ key: String) -> Bool {
         key == "RAYS" || key == "RAYS_PLUS" || key == "WINEMSYNC" || Settings.validCustomKey(key)
+    }
+
+    private static func isUpperEnvToken(_ key: String) -> Bool {
+        guard let first = key.utf8.first, (65...90).contains(first) else { return false }
+        return key.utf8.allSatisfy { (65...90).contains($0) || (48...57).contains($0) || $0 == 95 }
+    }
+
+    /// Maps an unrecognized prefixed key (e.g. `ALT_OUTPUT` or `MY_PORT_METAL_RETINA`) onto a known
+    /// shareable Hayt switch. Returns `nil` for native keys, blocked toolchain prefixes, or unknown suffixes.
+    static func remapKey(_ key: String, knownKeys: Set<String> = SwitchLine.knownKeys) -> String? {
+        if validKey(key) || !isUpperEnvToken(key) { return nil }
+        guard let firstSep = key.firstIndex(of: "_") else { return nil }
+        let p1 = String(key[..<firstSep])
+        let rest1 = String(key[key.index(after: firstSep)...])
+        guard !p1.isEmpty, !rest1.isEmpty, !blockedForeignPrefixes.contains(p1) else { return nil }
+
+        func accept(_ candidate: String) -> String? {
+            if candidate == "HAYT_RAYS" || candidate == "RAYS" { return "RAYS" }
+            guard validKey(candidate), knownKeys.contains(candidate), ConfigMapping.shareable(candidate) else {
+                return nil
+            }
+            return candidate
+        }
+
+        if let match = accept("HAYT_" + rest1) { return match }
+
+        // Support two-word foreign prefixes only when the remaining suffix is multi-word.
+        if let secondSep = rest1.firstIndex(of: "_") {
+            let p2 = String(rest1[..<secondSep])
+            let rest2 = String(rest1[rest1.index(after: secondSep)...])
+            if !p2.isEmpty, rest2.contains("_"), !blockedForeignPrefixes.contains(p2),
+               let match = accept("HAYT_" + rest2) {
+                return match
+            }
+        }
+        return nil
     }
 
     /// Values the community server accepts: safe to paste into a shell without quoting problems.
@@ -143,9 +239,14 @@ enum SwitchLine {
     }
 
     /// Reads KEY='value', KEY="value" and KEY=value pairs separated by spaces or new lines, with or without
-    /// `export`. Anything else, such as the launch script's path after the switches, is ignored.
-    static func parse(_ text: String) -> [String: String] {
+    /// `export`. Foreign-prefixed switches matching known shareable Hayt keys are remapped automatically;
+    /// unrecognized assignments are returned in `skipped`, while non-assignment shell tokens are ignored.
+    static func parseDetailed(_ text: String, knownKeys: Set<String> = SwitchLine.knownKeys) -> ParseResult {
         var result: [String: String] = [:]
+        var remapped: [String: String] = [:]
+        var skipped: [String] = []
+        var skippedSeen: Set<String> = []
+        var nativeKeys: Set<String> = []
         var i = text.startIndex
         func skipSpace() { while i < text.endIndex, text[i].isWhitespace || text[i] == ";" || text[i] == "\\" { i = text.index(after: i) } }
         while i < text.endIndex {
@@ -171,9 +272,25 @@ enum SwitchLine {
                 if key == nil { word.append(ch) } else { value.append(ch) }
                 i = text.index(after: i)
             }
-            if let key, validKey(key) { result[key] = value }
+            guard let key else { continue }
+            if validKey(key) {
+                result[key] = value
+                nativeKeys.insert(key)
+                remapped = remapped.filter { $0.value != key }
+            } else if let mapped = remapKey(key, knownKeys: knownKeys) {
+                if !nativeKeys.contains(mapped) {
+                    result[mapped] = value
+                    remapped[key] = mapped
+                }
+            } else if !key.isEmpty, skippedSeen.insert(key).inserted {
+                skipped.append(key)
+            }
         }
-        return result
+        return ParseResult(switches: result, remapped: remapped, skipped: skipped)
+    }
+
+    static func parse(_ text: String) -> [String: String] {
+        parseDetailed(text).switches
     }
 }
 
@@ -182,12 +299,12 @@ enum SwitchLine {
 enum ConfigMapping {
     /// The player's own controls: a shared config neither carries nor changes them.
     static let personal: Set<String> = Set(inputOptions.map(\.id)).union(PadOptions.keys)
-        .union(["HAYT_DUALSENSE_SWIPES", "HAYT_MOUSE_PAD", "HAYT_STEER_RAMP"])
+        .union(["HAYT_DUALSENSE_SWIPES", "HAYT_KEYS", "HAYT_MOUSE_PAD", "HAYT_STEER_RAMP"])
 
     /// Switches that describe one machine's install or session, or that the launcher adds by itself.
     static let machine: Set<String> = [
         "HAYT_TITLE_PROFILE", "HAYT_GAME_DIR", "HAYT_WINE_ARM64", "HAYT_ARM64_TRANSLATOR",
-        "HAYT_METAL_HITCH_MS", "HAYT_GPU", "RAYS_PLUS", "HAYT_RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
+        "HAYT_METAL_HITCH_MS", "HAYT_GPU", "HAYT_MODS", "RAYS_PLUS", "HAYT_RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
     ]
 
     /// The ARM64 Wine translator choice (CrossArch or FEX) depends on what this Mac has installed: kept on apply.
@@ -213,13 +330,12 @@ enum ConfigMapping {
         return out
     }
 
-    /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
-    /// runtime and the player's controls stay as they are.
-    static func apply(_ switches: [String: String], to current: Settings) -> Settings {
-        var out = current
-        out.values = current.values.filter { !shareable($0.key) }
-        out.extra = current.extra.filter { !shareable($0.key) }
-        var rest = switches.filter { shareable($0.key) || $0.key == "HAYT_RAYS" }
+    static func mergeable(_ key: String) -> Bool {
+        shareable(key) || key == "HAYT_RAYS" || key == "HAYT_MODS"
+    }
+
+    private static func applyNormalized(_ switches: [String: String], to out: inout Settings) {
+        var rest = switches
         if let haytRays = rest.removeValue(forKey: "HAYT_RAYS"), rest["RAYS"] == nil {
             rest["RAYS"] = haytRays
         }
@@ -230,23 +346,52 @@ enum ConfigMapping {
         let path = rest.removeValue(forKey: upscaler.id)
         let known = Set(upscaler.choices.map(\.0))
         if let fsr, fsr != "0" {
-            let choice = "fsr4-" + (mode ?? "lite")
-            if choice != "fsr4-lite" && known.contains(choice) { out.values[upscaler.id] = choice }
+            if let mode {
+                let choice = "fsr4-" + mode
+                if choice == Settings.defaultFsrChoice && Settings.fsrDefaultOnChip {
+                    out.values[upscaler.id] = nil
+                } else if known.contains(choice) {
+                    out.values[upscaler.id] = choice
+                }
+            } else {
+                out.values[upscaler.id] = nil
+            }
         } else if let path, known.contains(path), !path.hasPrefix("fsr4-") {
             out.values[upscaler.id] = path
         } else if fsr == "0" {
             out.values[upscaler.id] = "temporal"
         }
 
-        if let quality = rest.removeValue(forKey: renderQuality.id), !["balanced", "58%"].contains(quality) {
-            out.values[renderQuality.id] = quality
+        if let quality = rest.removeValue(forKey: renderQuality.id) {
+            out.values[renderQuality.id] = ["balanced", "58%"].contains(quality) ? nil : quality
         }
 
         let options = Set(allOptions.map(\.id))
         for (key, value) in rest {
             if options.contains(key) { out.values[key] = value } else { out.extra[key] = value }
         }
+    }
+
+    /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
+    /// runtime, local mod activation, and the player's controls stay as they are.
+    static func apply(_ switches: [String: String], to current: Settings) -> Settings {
+        var out = current
+        out.values = current.values.filter { !shareable($0.key) }
+        out.extra = current.extra.filter { !shareable($0.key) }
+        let rest = switches.filter { shareable($0.key) || $0.key == "HAYT_RAYS" }
+        applyNormalized(rest, to: &out)
         return out
+    }
+
+    /// Merges only the supplied switches into `current`, keeping all untouched settings intact.
+    /// Accepts local `HAYT_MODS` in addition to shareable switches, while still leaving personal
+    /// controls and machine paths unchanged.
+    static func merge(_ switches: [String: String], into current: Settings) -> (settings: Settings, appliedCount: Int) {
+        let filtered = switches.filter { mergeable($0.key) }
+        guard !filtered.isEmpty else { return (current, 0) }
+        var out = current
+        applyNormalized(filtered, to: &out)
+        return (out, filtered.count)
     }
 }
 
@@ -341,7 +486,7 @@ func configText(_ english: String, _ chinese: String) -> String {
 struct ConfigFile: Encodable {
     private static let allowed: Set<String> = [
         "HAYT_CONSOLE", "HAYT_OUTPUT", "RAYS", "HAYT_UPSCALER_MODE", "HAYT_FIDELITYFX_METALFX",
-        "HAYT_METALFX_FG", "HAYT_METALFX_FG_CLEAN", "HAYT_METAL_ASPECT_16_9", "HAYT_METAL_PRESENT_FILTER",
+        "HAYT_METALFX_FG", "HAYT_METALFX_FG_CLEAN", "HAYT_FPS_CAP", "HAYT_METAL_ASPECT_16_9", "HAYT_METAL_PRESENT_FILTER",
         "HAYT_METAL_RETINA", "HAYT_METAL_INIT_PROBE_RAYS", "HAYT_WAIT_FOR_CULL", "HAYT_CROWD_DENSITY",
         "HAYT_TRAFFIC_DENSITY", "HAYT_DRAW_SCALE", "HAYT_DEPTH_OF_FIELD", "HAYT_DARK_EDGES",
         "HAYT_VIGNETTE", "HAYT_HEAT_HAZE", "HAYT_METAL_TEX_MIP_DROP"
@@ -351,7 +496,7 @@ struct ConfigFile: Encodable {
     private let values: [String: String?]
 
     private static func validate(_ value: String?, for option: Option) throws {
-        if let value, value == "fsr4-lite" || !option.choices.contains(where: { $0.0 == value }) {
+        if let value, !option.choices.contains(where: { $0.0 == value }) {
             throw CommunityError(message: configText("Invalid choice for ", "选项值无效：") + option.id)
         }
     }
@@ -361,7 +506,8 @@ struct ConfigFile: Encodable {
         // The launcher keeps dormant frame-generation choices when their controls are disabled.
         for option in settings.active where allowed.contains(option.id) {
             let saved = settings.values[option.id]
-            let value = saved == "fsr4-lite" ? nil : saved
+            let defaultValue = (option.id == upscaler.id && Settings.fsrDefaultOnChip) ? Settings.defaultFsrChoice : nil
+            let value = (defaultValue != nil && saved == defaultValue) ? nil : saved
             try validate(value, for: option)
             values.updateValue(value, forKey: option.id)
         }

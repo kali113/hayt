@@ -15,3 +15,13 @@ static int bars_hide_app_wide(int wanted, int screens, int native, int keep_othe
     if (!wanted || native) return 0;
     return !keep_other || screens <= 1;
 }
+
+// Under Mast, winemac.drv is not active to raise a screen-covering borderless window above its
+// own display's menu bar and Dock while the app is active. Raise the window level ourselves only
+// in the multi-display case where bars_hide_app_wide() intentionally leaves other displays' bars
+// visible, and lower it whenever another app becomes active or borderless ends.
+static int bars_raise_window_for_mast(int wanted, int screens, int native, int keep_other, int mast, int active)
+{
+    if (!mast || !active || !wanted || native) return 0;
+    return !bars_hide_app_wide(wanted, screens, native, keep_other);
+}

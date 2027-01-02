@@ -36,6 +36,7 @@ typedef struct {
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
 static id<MTLComputePipelineState> fg_hud_seen_pso, fg_hud_is_pso; // with it, for a HUD in the picture
+static id<MTLComputePipelineState> fg_ui_track_pso, fg_ui_splat_pso; // moving world-space UI icons in single-plane split
 static id<MTLComputePipelineState> fg_settle_pso; // nil unless HAYT_METALFX_FG_SETTLE is on
 static id<MTLComputePipelineState> fg_around_pso; // its helper, there with it
 static id<MTLBuffer> fg_project_map, fg_project_camera;
@@ -391,6 +392,11 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             id<MTLFunction> learn = [lib newFunctionWithName:@"wmHudSeen"], is = [lib newFunctionWithName:@"wmHudIs"];
             fg_hud_seen_pso = learn ? [d newComputePipelineStateWithFunction:learn error:&err] : nil;
             fg_hud_is_pso = is ? [d newComputePipelineStateWithFunction:is error:&err] : nil;
+        }
+        if (fg_settle_pso) {
+            id<MTLFunction> ut = [lib newFunctionWithName:@"wmUiTrack"], us = [lib newFunctionWithName:@"wmUiSplat"];
+            fg_ui_track_pso = ut ? [d newComputePipelineStateWithFunction:ut error:&err] : nil;
+            fg_ui_splat_pso = us ? [d newComputePipelineStateWithFunction:us error:&err] : nil;
         }
         if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
             !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||

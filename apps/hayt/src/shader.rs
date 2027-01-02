@@ -101,13 +101,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, effects: bool) -> R
     let mut t = Totals::default();
     let mut packs = Vec::new();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
+        for entry in crate::discovery::files(root) {
             let path = entry.path();
             if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
                 eprintln!("skipping large file {}", path.display());

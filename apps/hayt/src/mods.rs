@@ -318,12 +318,17 @@ fn load_folders(
     }
 }
 
+fn is_mods_enabled(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("on") || trimmed.eq_ignore_ascii_case("true")
+}
+
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("HAYT_MODS_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(dir));
     }
-    if std::env::var("HAYT_MODS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    if std::env::var("HAYT_MODS").is_ok_and(|v| is_mods_enabled(&v))
         && let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods")))
         && !dirs.contains(&dir)
     {
@@ -345,7 +350,14 @@ pub fn load_mods() {
     let folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter_map(|dir| {
-            let entries = std::fs::read_dir(dir).ok()?;
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    println!("mod            folder unavailable: {} ({err})", dir.display());
+                    tracing::warn!(dir = %dir.display(), %err, "mods: folder unavailable");
+                    return None;
+                }
+            };
             let mut files = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -362,9 +374,15 @@ pub fn load_mods() {
             tracing::info!(path = %path.display(), "mods: loaded");
         }
         ModEvent::Failed(path, code) => {
+            println!("mod            failed {} (Win32 error {code})", path.display());
             tracing::warn!(path = %path.display(), code, "mods: LoadLibraryW failed");
         }
         ModEvent::LeftToHost { asi, host } => {
+            let host_name = host
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            println!("mod            deferred {} to {host_name}", asi.display());
             tracing::info!(
                 asi = %asi.display(),
                 host = %host.display(),
@@ -434,5 +452,15 @@ mod tests {
         assert!(is_env_import_dll("api-ms-win-core-processenvironment-l1-1-0.dll"));
         assert!(!is_env_import_dll("ucrtbase.dll"));
         assert!(!is_env_import_dll("user32.dll"));
+    }
+
+    #[test]
+    fn hayt_mods_env_parsing_is_case_insensitive() {
+        for raw in ["1", "on", "ON", "true", "True", " 1 "] {
+            assert!(is_mods_enabled(raw), "expected enabled for {raw:?}");
+        }
+        for raw in ["", "0", "off", "false", "no"] {
+            assert!(!is_mods_enabled(raw), "expected disabled for {raw:?}");
+        }
     }
 }

@@ -22,9 +22,13 @@
 @property WMTestPad *dpad, *up, *down, *left, *right;
 @property WMTestPad *light, *extendedGamepad;
 @property GCColor *color;
+// What macOS has put where (System Settings, Game Controllers). nil: nothing.
+@property NSDictionary<NSString *, NSString *> *lands;
 @end
 
 @implementation WMTestPad
+- (BOOL)hasRemappedElements { return self.lands != nil; }
+- (NSString *)mappedElementAliasForPhysicalInputName:(NSString *)name { return self.lands[name] ?: name; }
 - (BOOL)isKindOfClass:(Class)class
 {
     return (self.nativeProfile && class == GCDualSenseGamepad.class) || [super isKindOfClass:class];
@@ -1485,6 +1489,28 @@ static void tests(void)
     p.touchpadButton = nil;
     p.buttonOptions = p.buttonMenu = key;
     assert((read_pad((id)p).buttons & 3) == 3);
+
+    // The left stick is the D-pad in macOS's settings: it stays the stick, and the D-pad the D-pad.
+    WMTestPad *turned = [WMTestPad new];
+    turned.dpad = [WMTestPad new];
+    turned.dpad.right = [WMTestPad new];
+    turned.lands = @{ GCInputLeftThumbstick : GCInputDirectionPad };
+    assert(!read_pad((id)turned).buttons);
+    turned.dpad.right.value = 0.4;
+    assert(read_pad((id)turned).sticks[0] == 0.4f);
+    turned.dpad.right.value = 1;
+    turned.dpad.right.isPressed = true;
+    Sample end = read_pad((id)turned);
+    assert(end.sticks[0] == 1 && !end.buttons);
+    turned.dpad.right.value = 0;
+    turned.dpad.right.isPressed = false;
+    assert(!read_pad((id)turned).sticks[0]);
+    turned.dpad.right.value = 1;
+    turned.dpad.right.isPressed = true;
+    end = read_pad((id)turned);
+    assert(!end.sticks[0] && end.buttons == 512);
+    turned.lands = nil;
+    assert(read_pad((id)turned).buttons == 512);
     s.connection = 1;
     exchange(s, 1, true);
     Sample poll = {0};

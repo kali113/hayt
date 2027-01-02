@@ -12,7 +12,7 @@
 ## Planned / In Progress
 
 ### 1. Exclusive Fullscreen & Display Mode Rewrite
-- **Plan:** Implement on top of Hayt's `BridgeConfig` ABI 42 in an isolated feature branch, pass Tier 1–3 tests, and require live interleaved Tier 4 A/B gameplay and visual verification across windowed, borderless, fullscreen, HDR10, and Settle FG modes before merging.
+- **Plan:** Implement on top of Hayt's `BridgeConfig` ABI 43 in an isolated feature branch, pass Tier 1–3 tests, and require live interleaved Tier 4 A/B gameplay and visual verification across windowed, borderless, fullscreen, HDR10, and Settle FG modes before merging.
 
 ### 2. Self-Hosted Apple Silicon GPU Runner (Tier 3 Live Metal + Tier 4 Nightly)
 - GitHub-hosted `macos-latest` runners are virtualized and lack an AGX Metal GPU device; Tier 3 scripts compile and validate everything possible and cleanly skip GPU-dispatch assertions when `MTLCreateSystemDefaultDevice()` is nil.

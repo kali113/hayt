@@ -998,18 +998,20 @@ fn hash_wrap_run(map: &BTreeMap<usize, Wrap>, start: usize, end: usize) -> Optio
 }
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
-/// Opt-in switch (`HAYT_METAL_CANONICAL_SPANS=1` enables; off by default in
-/// code, enabled by `tools/macos/play-main-mac.sh`): route lookups and GPU
-/// page-table entries inside owned multi-wrap spans through the canonical
-/// owned `MTLBuffer`.
+/// One GPU address per buffer of the title's. A view of all of it over
+/// several wraps used to get a second Metal buffer over them, so the same
+/// memory had two GPU addresses; one canonical owned buffer per span keeps
+/// it at one. On unless `HAYT_METAL_CANONICAL_SPANS=0` (`false`, `off`, `no`).
+/// Read once: route lookups and GPU page-table entries inside owned
+/// multi-wrap spans through the canonical owned `MTLBuffer`.
 pub(crate) fn canonical_spans_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("HAYT_METAL_CANONICAL_SPANS")
+        let on = !std::env::var("HAYT_METAL_CANONICAL_SPANS")
             .ok()
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
-        if on {
-            tracing::info!("HAYT_METAL_CANONICAL_SPANS=1: canonical owned-span routing enabled");
+            .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"));
+        if !on {
+            tracing::info!("HAYT_METAL_CANONICAL_SPANS=0: canonical owned-span routing disabled");
         }
         on
     })
@@ -2189,6 +2191,18 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<super::Wrapped> {
+    // The watch opens its own blocks and guards none here until the buffer
+    // is made. Opened and put back below like any other read-only page, a
+    // block that a write fault opened in between was read-only again while
+    // the watch held it for open: the title's next write there was nobody's
+    // and ended the game.
+    let _open = crate::watch::kept_open(at, len);
+    with_others_writable(at, len, || if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) })
+}
+
+/// `make` with the read-only pages of `[at, at + len)` writable, and their
+/// protection put back after.
+fn with_others_writable<T>(at: usize, len: usize, make: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -2211,7 +2225,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<
         }
         here = region_end.max(here + 1);
     }
-    let made = if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) };
+    let made = make();
     for (from, bytes, old) in changed {
         let mut was = 0;
         // SAFETY: as above.
@@ -2841,9 +2855,7 @@ fn reap_batch(
             }
         });
     }
-    for handle in objects {
-        m.release(handle);
-    }
+    m.release_batch(&objects);
     for at in memories {
         // SAFETY: memory of ours, no longer read.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
@@ -2868,6 +2880,7 @@ fn reap_batch(
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    super::rt::lane_frame();
     let evict_tex = frame > 0 && (frame.is_multiple_of(super::texture::SWEEP) || super::texture::sweep_spread_on() || super::texture::evict_again());
     let evict_typed = frame > 0 && frame.is_multiple_of(30);
     if async_reap_on() {
@@ -3413,7 +3426,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> (Option<u64>, super::que
     (serial, outcome)
 }
 
-/// `HAYT_METAL_UNMAP_BATCH=1` (off unless set, or `HAYT_FRAME_BUDGET=adaptive` is). An
+/// `HAYT_METAL_UNMAP_BATCH=1` (on by default; set to `0` to disable). An
 /// `XMemUnmap` over many physical-page views (the title's GPU heaps are mapped
 /// one 64 KiB view at a time) released each view by itself, taking
 /// [`BUILDING`], the wraps and the spans for writing once a view; every heap
@@ -3423,11 +3436,8 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> (Option<u64>, super::que
 pub(crate) fn unmap_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Adaptive sizing (`crate::frame_budget`) gives the render targets back at every size change, a
-        // thousand views at once: joined there unless the switch says 0 (810 -> 270 ms a change on M5 Pro,
-        // with the overlap index).
         let on = match std::env::var_os("HAYT_METAL_UNMAP_BATCH") {
-            None => crate::frame_budget::adaptive(),
+            None => true,
             set => crate::switch::value_is_on(set.as_deref()),
         };
         if on {
@@ -3861,6 +3871,77 @@ mod tests {
         assert_eq!(coalesce_ranges(&[(0x5_0000, 0)]), vec![(0x5_0000, 1)], "a length of 0 counts as 1");
         assert_eq!(coalesce_ranges(&[(usize::MAX, 0x1_0000)]), vec![], "nothing past the address space");
         assert!(coalesce_ranges(&[]).is_empty());
+    }
+
+    /// A write fault that opens a block while a buffer is made over it leaves
+    /// the block open, and the write is seen.
+    #[test]
+    fn a_block_that_a_write_opens_while_a_buffer_is_made_stays_open() {
+        use crate::watch::{self, tests::fault_taken};
+        const P: usize = 64 << 10;
+        let base = watch::tests::pool(2);
+        let t = watch::track(base, 2 * P, true).expect("a pool is tracked");
+        let guarded = |at: usize| watch::page_state(at / P).0;
+        for kept in [false, true] {
+            t.take(base, base + 2 * P);
+            assert!(guarded(base) && guarded(base + P), "kept open: {kept}");
+            {
+                let _open = kept.then(|| watch::kept_open(base, 2 * P).expect("something is guarded"));
+                // The write was made just before; its fault is taken only now.
+                with_others_writable(base, 2 * P, || assert!(fault_taken(base)));
+            }
+            assert!(!guarded(base), "the watch holds it for open, kept open: {kept}");
+            // Without the watch the block is read-only by now, and the next
+            // write is nobody's.
+            assert_eq!(fault_taken(base), kept);
+            if !kept {
+                // As it was before: guarded by the watch's own means, then
+                // opened by a write.
+                t.take(base, base + P);
+            }
+            // SAFETY: the pool is this test's.
+            unsafe { (base as *mut u32).write_volatile(7) };
+            assert!(t.take(base, base + P).contains(&(base, base + P)), "the write is seen, kept open: {kept}");
+        }
+        drop(t);
+    }
+
+    /// The same with real faults: one thread writes all the while others
+    /// guard the memory and make buffers over it.
+    #[test]
+    fn a_thread_writes_on_while_buffers_are_made_over_its_memory() {
+        use crate::watch;
+        const P: usize = 64 << 10;
+        let base = watch::tests::pool(4);
+        let t = watch::track(base, 4 * P, true).expect("a pool is tracked");
+        let (stop, writes) = (AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let n = writes.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: the pool is this test's.
+                    unsafe { ((base + n as usize % 4 * P) as *mut u32).write_volatile(n as u32) };
+                }
+            });
+            for _ in 0..2000 {
+                t.take(base, base + 4 * P);
+                let _open = watch::kept_open(base, 4 * P);
+                with_others_writable(base, 4 * P, || {
+                    let from = std::time::Instant::now();
+                    while from.elapsed() < std::time::Duration::from_micros(20) {}
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(writes.load(Ordering::Relaxed) > 0);
+        drop(t);
+    }
+
+    /// Memory the guards hold nothing of costs a look and no more.
+    #[test]
+    fn memory_nobody_watches_is_not_held_open() {
+        let base = crate::watch::tests::pool(1);
+        assert!(crate::watch::kept_open(base, 64 << 10).is_none());
     }
 
     #[test]

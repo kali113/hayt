@@ -16,7 +16,7 @@
                                             │ D3D12.X
                                             ▼
                                          hayt-gpu ─► hayt-metal-bridge / hayt-mast-bridge
-                                            │             │ (BridgeConfig ABI 42)
+                                            │             │ (BridgeConfig ABI 43)
                                             ▼             ▼
                                          hayt-shader  bridge/metal/ (Metal 3 / Metal 4)
                                          (Direct-AIR 2.7: MTLB / HAIR)
@@ -48,7 +48,7 @@ title's), so a run finds them under the names it gives them itself.
 | `hayt-audio` | audio mixing, spatial audio pacing, and DSP helpers |
 | `hayt-input` | controller, keyboard/mouse, and DualSense input handling |
 | `hayt-gpu` | D3D12.X objects, command lists, shader cache, and GPU memory → Metal bridge |
-| `hayt-metal-proto` | shared `#[repr(C)]` bridge protocol & `BridgeConfig` ABI 42 |
+| `hayt-metal-proto` | shared `#[repr(C)]` bridge protocol & `BridgeConfig` ABI 43 |
 | `hayt-metal-bridge` | guest-side bridge transport (Wine Unix call / Mast in-process direct call) |
 | `hayt-mast-bridge` | native ARM64 MBI helper bridge (`libhayt_native_mast.dylib`) for Mast Framework |
 | `hayt-shader` | Xbox shader containers → SSA → Direct-AIR 2.7 (`MTLB` / `HAIR`) compiler |

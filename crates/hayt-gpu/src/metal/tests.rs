@@ -3134,6 +3134,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
         kept
     });
     trace(&mut s, top);
+    rt::handed_over(&kept);
     let whole = run(&mut s);
     assert!(near(whole, 65536 / 4), "the unit square: {whole} hits");
     let first = rt::structure(bottom).expect("the bottom level").object.handle;
@@ -3145,6 +3146,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     let outside = shifted.instances[0];
     kept.extend(rt::record_jobs(m, &mut s, vec![shifted], false));
     trace(&mut s, top);
+    rt::handed_over(&kept);
     assert_eq!(run(&mut s), 0, "the translated square is outside the view");
     let mut grown = over(top, bottom);
     grown.instances.insert(0, [0; 16]);
@@ -3152,6 +3154,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     grown.count = 3;
     kept.extend(rt::record_jobs(m, &mut s, vec![grown], false));
     trace(&mut s, top);
+    rt::handed_over(&kept);
     assert_eq!(run(&mut s), whole, "the third instance is the original square");
     // The vertices move (the square is now half as wide): an update is a refit of the same object.
     place(0.5);
@@ -3162,6 +3165,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     });
     kept.extend(more);
     trace(&mut s, top);
+    rt::handed_over(&kept);
     let moved = run(&mut s);
     assert!(near(moved, 65536 / 16), "the square at half its side after the refit: {moved} hits");
     let after = rt::stage3();
@@ -3177,6 +3181,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     });
     kept.extend(more);
     trace(&mut s, top);
+    rt::handed_over(&kept);
     let refreshed = run(&mut s);
     assert!(near(refreshed, 65536 * 9 / 64), "the resized square after rebuilding: {refreshed} hits");
     assert_eq!(rt::stage3()[0], after[0], "the scheduled build did not refit");
@@ -3191,6 +3196,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     assert!(copied.object.handle != first && copied.object.size < source_size, "compacted: {} bytes of {source_size}", copied.object.size);
     kept.extend(rt::record_jobs(m, &mut s, vec![over(top_of_copy, copy)], false));
     trace(&mut s, top_of_copy);
+    rt::handed_over(&kept);
     let through_copy = run(&mut s);
     assert_eq!(through_copy, refreshed, "the compacted copy traces as its source");
     let after = rt::stage3();
@@ -3282,12 +3288,16 @@ fn refits_against_builds(m: &Metal, bits: u64) {
         let mut fresh = base + 0xE_0000;
         let mut step = |what: &str, entries: &[[u32; 16]], refit: bool, s: &mut Stream, kept: &mut Vec<rt::Kept>| {
             let before = rt::top_refit_counts();
-            kept.extend(rt::record_jobs(m, s, vec![level(top, entries)], false));
+            let built = rt::record_jobs(m, s, vec![level(top, entries)], false);
+            rt::handed_over(&built);
+            kept.extend(built);
             let after = rt::top_refit_counts();
             assert_eq!((after[0] - before[0], after[1] + after[2] + after[3] - before[1] - before[2] - before[3]), (u64::from(refit), u64::from(!refit)), "{what}: a refit or a full build");
             let got = trace(s, top);
             fresh += 0x1000;
-            kept.extend(rt::record_jobs(m, s, vec![level(fresh, entries)], false));
+            let built_fresh = rt::record_jobs(m, s, vec![level(fresh, entries)], false);
+            rt::handed_over(&built_fresh);
+            kept.extend(built_fresh);
             assert_eq!(got, trace(s, fresh), "{what}: hits and IDs, against one built for these entries");
             let (room, side) = rt::top_room_for_test(top);
             assert!(room >= entries.len() && side.is_none_or(|s| s >= room), "{what}: {room} places, arrays for {side:?}");

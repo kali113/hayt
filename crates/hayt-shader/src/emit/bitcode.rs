@@ -12,6 +12,12 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module, off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+/// `emit::Options::rect_vertices` (`HAYT_METAL_RECT_VERTEX=1`): a vertex
+/// program that completes console rectangle lists directly.
+pub(crate) mod rect_vertices;
+/// `emit::Options::own_reads` (`HAYT_NOFENCE`): re-annotates pre-write heap UAV
+/// texture loads in compute shaders as read-only SRV handles.
+pub(crate) mod own_reads;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(pub(super) u32);

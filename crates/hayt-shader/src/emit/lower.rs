@@ -46,7 +46,8 @@ pub(crate) mod lds_rounds;
 pub(crate) mod lds_waits;
 mod loops;
 mod mac;
-mod mesh;
+pub(super) mod mesh;
+mod pull_once;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -564,12 +565,18 @@ struct Lower<'a> {
     root_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh-pull: `(ring, vertex_byte, index_byte, first_vertex)` made in entry block.
+    pull: Option<(V, V, V, V)>,
+    /// Single-write primitive index tracking (`HAYT_METAL_PULL_ONCE=1`).
+    pull_once: Option<pull_once::Once>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// Those fence buffers and textures too: they order UAV accesses ([`uav_order`]).
+    split_fenced: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -914,6 +921,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = false;
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
+        let mut split_fenced = false;
         let uniform = || kept.uniform.get_or_init(|| halves::lane_uniform_with(x, lockstep));
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -1121,6 +1129,9 @@ impl<'a> Lower<'a> {
             {
                 split_barriers.extend(order.barriers.iter().copied());
                 writes_uavs = true;
+                // (`writes_uavs` is about the title's own barriers: with a fence of group
+                // memory alone the halves meet, and a load can still miss the other's store.)
+                split_fenced = true;
             }
         }
         let mut no_barrier = Set::default();
@@ -1262,6 +1273,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             split_barriers,
+            split_fenced,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -1284,6 +1296,8 @@ impl<'a> Lower<'a> {
             loop_exits: HashMap::new(),
             round16: round16(p),
             mode16: Some(0),
+            pull: None,
+            pull_once: None,
         }
     }
 
@@ -1639,6 +1653,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.pull_once_enter(b, &preds);
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -1654,7 +1669,7 @@ impl<'a> Lower<'a> {
                     self.has_discard = true;
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.tgsm_barrier(self.cur);
+                    self.split_barrier();
                 }
                 self.level = self.cur;
                 self.inst(b, i)?;
@@ -1670,13 +1685,15 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.tgsm_barrier(self.cur);
+                self.split_barrier();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             self.level = self.cur;
+            self.pull_once_leave(b);
             self.exit(b)?;
         }
+        self.pull_once_fill();
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data: Vec<_> = self.user_reads.values().copied().collect();
@@ -1842,7 +1859,29 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
                 let ud_dwords = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-                self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
+                if self.x.mac.mesh_pull && self.s.mesh.is_some() {
+                    let (_, stride) = mesh::pull_places(&self.s.outputs, self.x.mac.pull_keep.as_ref());
+                    let vertex = mesh::pull_vertex_program(
+                        &self.s.outputs,
+                        self.x.mac.pull_keep.as_ref(),
+                        self.x.mac.air_direct,
+                        self.x.mac.air_bounds_check,
+                    );
+                    self.s.mesh = None;
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                    self.s.mesh_pull_precise = true;
+                    let compute = self.s.finish_with_air_full(
+                        ud_dwords,
+                        self.x.mac.air_direct,
+                        self.x.mac.air_bounds_check,
+                        self.x.mac.dual_source,
+                        None,
+                    );
+                    mesh::with_pull_part(&compute, stride, &vertex)
+                } else {
+                    self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
+                }
             },
             user_data,
             samplers: self.samplers,

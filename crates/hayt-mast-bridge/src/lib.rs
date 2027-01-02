@@ -165,6 +165,22 @@ unsafe fn guest_slice_mut<'a>(ptr: u64, len: u64) -> Option<&'a mut [u8]> {
 /// # Safety
 /// `args` must point to a valid `#[repr(C)]` struct matching `code`.
 pub unsafe extern "C" fn hayt_native_call(code: u32, args: *mut c_void) -> i32 {
+    #[cfg(hayt_pgo_gen)]
+    {
+        static PGO_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = PGO_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_multiple_of(2048) {
+            unsafe extern "C" {
+                fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
+                fn __llvm_profile_write_file() -> i32;
+            }
+            // SAFETY: LLVM profile runtime symbols are linked under `-Cprofile-generate`.
+            unsafe {
+                __llvm_profile_set_filename(c"/tmp/hayt-pgo/native/native.profraw".as_ptr());
+                let _ = __llvm_profile_write_file();
+            }
+        }
+    }
     if args.is_null() {
         return HAYT_MBI_FAILED;
     }

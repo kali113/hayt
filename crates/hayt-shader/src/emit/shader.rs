@@ -2,6 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use super::bitcode::rect_vertices::Output;
 use super::bitcode::{Attr, Md, Module, Ty, V, opt, pred};
 use super::container::{self, Binding, Psv, SigElement};
 use crate::native::HwStage;
@@ -15,6 +16,8 @@ thread_local! {
     static MEET_TOGETHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FIRST_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TYPED_FUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECT_VERTICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OWN_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     pub(crate) static LOST_DISCARD: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -40,6 +43,8 @@ bool_scope!(NoLoopDiscardScope, NO_LOOP_DISCARD);
 bool_scope!(MeetTogetherScope, MEET_TOGETHER);
 bool_scope!(FirstLaneScope, FIRST_LANE);
 bool_scope!(TypedFuseScope, TYPED_FUSE);
+bool_scope!(RectVerticesScope, RECT_VERTICES);
+bool_scope!(OwnReadsScope, OWN_READS);
 
 /// Gives the programs this thread makes the clean-up passes `passes`
 /// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
@@ -98,6 +103,20 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
+/// Root SRV (`t247` in [`ROOT_CBV_SPACE`]) holding the per-draw mesh-pull
+/// record written by the Metal bridge before dispatch: dword 0 is the byte
+/// offset of the draw's first vertex in [`PULL_RING`], dword 1 is the byte
+/// offset of its first primitive's indices, and dword 2 is the draw's first
+/// vertex index from the start of [`PULL_RING`].
+pub const PULL_RECORD: u8 = 247;
+/// Root UAV (compute) / SRV (vertex) `246` in [`ROOT_CBV_SPACE`] referencing
+/// the Metal bridge's mesh-pull scratch ring.
+pub const PULL_RING: u8 = 246;
+/// Byte size of one triangle's three 32-bit indices in [`PULL_RING`].
+pub const PULL_INDEX_BYTES: u32 = 12;
+/// Container part FourCC holding the vertex-pull program inside a lowered
+/// compute mesh-pull container (`emit::pull_parts`).
+pub const PULL_PART: [u8; 4] = *b"VPUL";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits
@@ -328,6 +347,8 @@ pub(crate) struct Shader {
     pub first_lane: bool,
     /// `emit::Options::typed_fuse`, captured from [`TypedFuseScope`].
     pub typed_fuse: bool,
+    /// `emit::Options::own_reads`, captured from [`OwnReadsScope`].
+    pub own_reads: bool,
     /// Set when lowering emitted a native 64-bit typed texture atomic
     /// (`air_direct` + `native_atomics`), so `emit_with` can re-lower with
     /// locked spinloops if Direct-AIR declines the shader.
@@ -335,6 +356,9 @@ pub(crate) struct Shader {
     /// Set when lowering emitted a TBDR raster-order-group 64-bit typed texture
     /// atomic (`air_direct` + `hair_order` + `!native_atomics`).
     pub used_hair_order: bool,
+    /// When `true`, emit this compute shader without fast-math binop flags so
+    /// lowered mesh-pull positions match vertex/mesh geometry stages exactly.
+    pub mesh_pull_precise: bool,
 }
 
 impl Shader {
@@ -405,8 +429,10 @@ impl Shader {
             loop_stop: None,
             first_lane: FIRST_LANE.with(std::cell::Cell::get),
             typed_fuse: TYPED_FUSE.with(std::cell::Cell::get),
+            own_reads: OWN_READS.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
             used_hair_order: false,
+            mesh_pull_precise: false,
         }
     }
 
@@ -819,6 +845,37 @@ impl Shader {
         h
     }
 
+    /// Runs [`Module::complete_rectangles`] with this shader's signature when
+    /// eligible (`emit::Options::rect_vertices`).
+    fn complete_rectangles(&mut self) {
+        let Some(vertex) = self.inputs.iter().position(|e| e.kind == 1) else {
+            return;
+        };
+        if self.outputs.iter().any(|e| e.row.is_some() && e.half) {
+            return;
+        }
+        let outputs: Vec<Output> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.row.is_some())
+            .map(|(id, e)| Output {
+                id: id as u32,
+                cols: e.cols,
+                float: e.comp == 9,
+            })
+            .collect();
+        let position = self
+            .outputs
+            .iter()
+            .position(|e| e.kind == 3 && e.cols >= 2 && e.comp == 9 && e.row.is_some());
+        let Some(position) = position.and_then(|p| outputs.iter().position(|o| o.id as usize == p))
+        else {
+            return;
+        };
+        let _ = self.m.complete_rectangles(vertex as u32, &outputs, position);
+    }
+
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
         self.finish_with_air(0, false, false)
@@ -905,6 +962,18 @@ impl Shader {
         }
         if self.typed_fuse {
             self.m.typed_fuse();
+        }
+        if RECT_VERTICES.with(std::cell::Cell::get)
+            && fused_geom.is_none()
+            && !self.pixel
+            && self.threads.is_none()
+            && self.mesh.is_none()
+            && self.gs.is_none()
+        {
+            self.complete_rectangles();
+        }
+        if self.own_reads && self.threads.is_some() && self.mesh.is_none() && self.gs.is_none() {
+            self.m.read_before_own_writes();
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
@@ -1300,7 +1369,7 @@ impl Shader {
             if let Some(threads) = self.threads
                 && self.mesh.is_none()
             {
-                super::air::emit_compute_hair(&self.m, threads, &slots, air_bounds_check)
+                super::air::emit_compute_hair_opts(&self.m, threads, &slots, air_bounds_check, self.mesh_pull_precise)
             } else {
                 let stage = if self.mesh.is_some() {
                     super::air::metallib::StageKind::Mesh

@@ -49,6 +49,8 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`HAYT_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
+    /// Optional compute mesh-pull variant (`HAYT_METAL_MESH_PULL`).
+    pull: OnceLock<Option<Box<super::metal::PullPipeline>>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// A draw the title makes once (see [`once`]): always routed with screen passes.
@@ -105,6 +107,7 @@ impl Pending {
             first_wait_frame: AtomicU64::new(u64::MAX),
             made,
             metal: OnceLock::new(),
+            pull: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
         }
@@ -140,6 +143,18 @@ impl Pending {
                 log("metal", &self.key, || line);
             }
             let _ = self.metal.set(made);
+            if super::mesh_pull()
+                && let Some(base) = self.metal.get().and_then(Option::as_ref)
+            {
+                let (pulled, pull_not_cached) = if only_cached {
+                    crate::metal::only_cached(|| self.new_pull(base))
+                } else {
+                    (self.new_pull(base), false)
+                };
+                if !pull_not_cached {
+                    let _ = self.pull.set(pulled);
+                }
+            }
             let _ = self.made.set(None);
         }
         self.made.get_or_init(|| {
@@ -177,6 +192,23 @@ impl Pending {
                     .or_else(|| e.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("?");
                 tracing::error!(shaders = ?self.shaders, panic = msg, "metal pipeline panicked");
+                None
+            }
+        }
+    }
+    /// The compute mesh-pull variant, `None` if ineligible, refused, or panicked.
+    fn new_pull(&self, base: &super::metal::MetalPipeline) -> Option<Box<super::metal::PullPipeline>> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::metal::PullPipeline::new(&self.shaders, self.graphics.as_deref(), base).map(Box::new)
+        })) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| e.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("?");
+                tracing::error!(shaders = ?self.shaders, panic = msg, "metal pull pipeline panicked");
                 None
             }
         }
@@ -414,6 +446,14 @@ fn wait_compute(waits: &Mutex<(u64, Duration)>, p: &Pending, frame: u64, allowan
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
     p.metal.get()?.as_ref()
+}
+
+/// The compute mesh-pull variant (`HAYT_METAL_MESH_PULL`), lazily built if an
+/// earlier `only_cached` early start skipped it.
+pub(crate) fn ready_pull(p: &Arc<Pending>) -> Option<&super::metal::PullPipeline> {
+    let _ = ready(p);
+    let base = p.metal.get()?.as_ref()?;
+    p.pull.get_or_init(|| p.new_pull(base)).as_deref()
 }
 
 /// Starts making `p` now, without waiting for it.

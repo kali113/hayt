@@ -928,6 +928,101 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("measured /", q["stability"])
             self.assertIn("Frame Generation OFF", q["fg_mode"])
 
+    def test_standalone_warm_cache_scales_skipped_draws_by_windows(self) -> None:
+        def _run_with_skipped(per_window: int) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-warm-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=default intent=aaaa1111 effective=bbbb2222 | console=series-s out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | host=apple7/32g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    "hayt_metal: shader cache /tmp/cache (compiler=metal4, 119 shards read, req_tpg=1)",
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3600 misses=1",
+                ]
+                for i in range(52):
+                    lines.append(
+                        _synthetic_summary(
+                            5 + i * 5,
+                            12.0,
+                            83.3,
+                            80.0,
+                            skipped=per_window,
+                        )
+                    )
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1 Max",
+                    ram_gb_override=32,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        warm_res = _run_with_skipped(5)
+        self.assertEqual(warm_res["overall"]["windows"], 40)
+        self.assertEqual(warm_res["overall"]["skipped_draws"], 200)
+        self.assertTrue(warm_res["warm_cache"])
+
+        cold_res = _run_with_skipped(10)
+        self.assertEqual(cold_res["overall"]["windows"], 40)
+        self.assertEqual(cold_res["overall"]["skipped_draws"], 400)
+        self.assertFalse(cold_res["warm_cache"])
+        self.assertIn("flight_skipped_draws=400>240", cold_res["cache"]["cold_reasons"])
+
+    def test_metal3_pipeline_archives_read_marks_warm_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-bench-m3-") as td:
+            run_dir = Path(td)
+            markers = [
+                {"event": "pass", "name": "1", "qpc_ticks": 1000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:00Z"},
+                {"event": "phase", "name": "flight", "qpc_ticks": 2000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:00Z"},
+                {"event": "finish", "name": "flyover", "qpc_ticks": 22000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:20Z"},
+            ]
+            (run_dir / "phase-markers.json").write_text(json.dumps(markers), encoding="utf-8")
+            log_lines = [
+                f"2026-12-23T00:59:55Z INFO {SAMPLE_MANIFEST_A}",
+                "2026-12-23T00:59:56Z hayt_metal: shader cache /tmp/cache (compiler=metal3, 42 pipeline archives read)",
+                "2026-12-23T00:59:58Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+                "2026-12-23T01:00:08Z INFO metal frame summary frame=300 fps=22.0 frame_ms=45.4 gpu_ms=40.0 upload_ms=0.4 present_ms=0.2 worst_ms=50 hitches=0 gpu_errors=0 skipped=0",
+                "2026-12-23T01:00:14Z INFO metal frame summary frame=500 fps=22.5 frame_ms=44.4 gpu_ms=39.5 upload_ms=0.3 present_ms=0.2 worst_ms=49 hitches=0 gpu_errors=0 skipped=0",
+            ]
+            (run_dir / "hayt.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            res = score_log.score_run(run_dir)
+            self.assertEqual(res["cache"]["compiler"], "metal3")
+            self.assertEqual(res["cache"]["shards_read"], 42)
+            self.assertTrue(res["cache"]["warm"], res["cache"])
+
+        def _standalone(cache_line: str) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-m3-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=16gb-safe intent=aaaa1111 effective=bbbb2222 | console=series-s out=1280x720 up=metalfx/50% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    cache_line,
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+                ]
+                for i in range(5):
+                    lines.append(_synthetic_summary(5 + i * 5, 22.0, 45.4, 40.0, skipped=0))
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1",
+                    ram_gb_override=16,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        pruned = _standalone(
+            "hayt_metal: shader cache /tmp/cache (compiler=metal3, 18 pipeline archives read, some made by another macOS removed)"
+        )
+        self.assertEqual(pruned["cache"]["compiler"], "metal3")
+        self.assertEqual(pruned["cache"]["shards_read"], 18)
+        self.assertTrue(pruned["warm_cache"])
+        self.assertIn("WARM (18 Metal shards read, metal3)", pruned["markdown"])
+
+        cold = _standalone(
+            "hayt_metal: shader cache /tmp/cache (compiler=metal3, 0 pipeline archives read)"
+        )
+        self.assertEqual(cold["cache"]["compiler"], "metal3")
+        self.assertEqual(cold["cache"]["shards_read"], 0)
+        self.assertFalse(cold["warm_cache"])
+
     def test_long_standalone_log_trims_12_warmup_windows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "hayt.log"
@@ -1059,6 +1154,97 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("AMD Redstone FG ON", rs_res["markdown"])
             with self.assertRaises(report_bench.ReportError):
                 report_bench.generate_report(rs_log, require_fg_off=True)
+
+            for fg_tok, expected_variant, expected_v22_mode in (
+                ("redstone", "2x", "redstone/2x"),
+                ("redstone/2x", "2x", "redstone/2x"),
+                ("redstone/3x", "3x", "redstone/3x"),
+                ("redstone/4x", "4x", "redstone/4x"),
+                ("redstone/auto", "Auto", "redstone/auto"),
+                ("redstone/extrap", "6-DOF Extrap", "redstone/extrap"),
+                ("redstone/ane-worker", "2x, ANE Worker", "redstone/2x/ane-worker"),
+                ("redstone/3x/ane-worker", "3x, ANE Worker", "redstone/3x/ane-worker"),
+                ("redstone/auto/ane-worker", "Auto, ANE Worker", "redstone/auto/ane-worker"),
+            ):
+                var_log = Path(td) / f"fg_{fg_tok.replace('/', '_')}.log"
+                lines = [
+                    f"2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg={fg_tok} out=1920x1080 up=fsr4/balanced rays=1 hdr=0 | host=apple10/16g/macos27/arm64-mast",
+                    _synthetic_summary(5, 22.0, 45.4, 40.0),
+                    _synthetic_cpu(5, 48.0, 0),
+                    _synthetic_summary(10, 24.0, 41.6, 38.0),
+                    _synthetic_cpu(10, 44.0, 0),
+                ]
+                var_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                var_res = report_bench.generate_report(var_log, chip_override="Apple M5", ram_gb_override=16)
+                self.assertEqual(var_res["frame_gen_mode"], "redstone")
+                self.assertIn(f"AMD Redstone FG ON ({expected_variant};", var_res["markdown"])
+                var_v22 = json.loads(var_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+                self.assertEqual(var_v22["fg"], 1)
+                self.assertEqual(var_v22["extended"]["fg_mode"], expected_v22_mode)
+                with self.assertRaises(report_bench.ReportError):
+                    report_bench.generate_report(var_log, require_fg_off=True)
+
+            # Runtime log fallback for bare fg=redstone (auto multiplier and 6-DOF extrap override)
+            auto_hint_log = Path(td) / "fg_redstone_auto_hint.log"
+            auto_hint_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        "hayt_metal: AMD Redstone frame generation enabled (multiplier=auto, pacing=even)",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_cpu(5, 30.0, 0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                        _synthetic_cpu(10, 28.0, 0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            auto_hint_res = report_bench.generate_report(auto_hint_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertIn("AMD Redstone FG ON (Auto;", auto_hint_res["markdown"])
+            auto_hint_v22 = json.loads(auto_hint_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(auto_hint_v22["extended"]["fg_mode"], "redstone/auto")
+
+            extrap_hint_log = Path(td) / "fg_redstone_extrap_hint.log"
+            extrap_hint_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        "hayt_metal: AMD Redstone frame generation enabled (multiplier=2x, pacing=even)",
+                        "hayt_metal: AMD Redstone 6-DOF extrapolation enabled (HAYT_FG_EXTRAPOLATE=1, 0-frame holdback)",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_cpu(5, 30.0, 0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                        _synthetic_cpu(10, 28.0, 0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            extrap_hint_res = report_bench.generate_report(extrap_hint_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertIn("AMD Redstone FG ON (6-DOF Extrap;", extrap_hint_res["markdown"])
+            extrap_hint_v22 = json.loads(extrap_hint_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(extrap_hint_v22["extended"]["fg_mode"], "redstone/extrap")
+
+            # MetalFX FG emits extended.fg_mode == "metalfx"
+            mfx_fg_log = Path(td) / "fg_metalfx_v22.log"
+            mfx_fg_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg=1 out=1920x1080 up=metalfx/balanced rays=1 hdr=0 | host=apple9/24g/macos27/arm64-mast",
+                        _synthetic_summary(5, 30.0, 33.3, 28.0),
+                        _synthetic_cpu(5, 40.0, 0),
+                        _synthetic_summary(10, 32.0, 31.2, 27.0),
+                        _synthetic_cpu(10, 38.0, 0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            mfx_fg_res = report_bench.generate_report(mfx_fg_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            mfx_fg_v22 = json.loads(mfx_fg_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(mfx_fg_v22["fg"], 1)
+            self.assertEqual(mfx_fg_v22["extended"]["fg_mode"], "metalfx")
 
             ok_log = Path(td) / "ok.log"
             ok_log.write_text(
@@ -1280,6 +1466,271 @@ class BenchReportTests(unittest.TestCase):
         finally:
             if old_console is not None:
                 os.environ["HAYT_CONSOLE"] = old_console
+
+    def test_report_long_session_warm_res_and_past_discovery(self) -> None:
+        self.assertTrue(report_bench.is_warm_ir_cache(4017, 5242, 66, 66))
+        self.assertFalse(report_bench.is_warm_ir_cache(10, 500, 66, 66))
+        self.assertFalse(report_bench.is_warm_ir_cache(200, 400, 200, 200))
+
+        # Clean line-boundary truncation keeps code fences balanced.
+        body = ("line item text here\n" * 90) + "```text\nhayt-run: profile=default host=apple9\n```"
+        trunc = report_bench.truncate_cleanly(body, 1650)
+        self.assertLessEqual(len(trunc), 1654)
+        self.assertEqual(trunc.count("```") % 2, 0)
+        self.assertEqual(report_bench.truncate_cleanly(body, 2400), body)
+
+        with tempfile.TemporaryDirectory(prefix="hayt-past-rep-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            bench_logs = repo / "bench-logs"
+            bench_logs.mkdir(parents=True)
+            setup_log = bench_logs / "hayt-setup.log"
+            setup_log.write_text("setting up environment\n" * 60, encoding="utf-8")
+
+            log_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=fsr4/quality rays=1 fg=redstone/ane-worker hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 144 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_metal: first FSR 4 frame encoded 1280x720 -> 1920x1080",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::alpha_light_set: HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is cleared after each dispatch of CS_SpatialFilterAlpha",
+                "2027-01-01T10:00:04.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=4",
+            ]
+            for i in range(10):
+                log_lines.append(_synthetic_summary(10 + i * 5, 24.0, 41.6, 40.0))
+            disk_log = bench_logs / "hayt-session.log"
+            disk_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            # Duplicate in last-session.log should dedup.
+            last_log = tmp / "last-session.log"
+            last_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            rep = report_bench.generate_report(disk_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            self.assertEqual(rep["render_resolution"], "1280x720")
+            self.assertIn("1280x720->1920x1080", rep["visuals_line"])
+            self.assertTrue(rep["reduced_rt_switches"])
+            self.assertEqual(rep["ray_tracing"], "Reduced switches (RT distance, cadence or alpha)")
+            import urllib.parse
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(rep["submit_url"]).query)
+            self.assertIn("host=apple9/24g/macos27/arm64-mast", qs["notes"][0])
+
+            # History JSON entry merges with disk log and preserves Peak RAM.
+            hist_file = tmp / "session-history.json"
+            hist_entry = [
+                {
+                    "id": "hist-1",
+                    "recordedAt": "2027-01-01T12:00:00Z",
+                    "source": "launcherHistory",
+                    "sourcePath": None,
+                    "submittedToMetalWatch": True,
+                    "submittedAt": "2027-01-01T12:05:00Z",
+                    "report": {
+                        "hardware": {
+                            "model": "Mac16,11",
+                            "chip": "Apple M4 Pro",
+                            "gpuCores": 16,
+                            "ramGB": 24,
+                            "macOSVersion": "27.3",
+                            "macOSBuild": "26C62",
+                            "powerSource": "AC power",
+                        },
+                        "build": {"appVersion": "0.4.1", "gitShortSHA": "a98e1502", "gitDirty": False},
+                        "telemetry": {
+                            "startedAt": "2027-01-01T11:00:00Z",
+                            "endedAt": "2027-01-01T12:00:00Z",
+                            "peakProcessTreeBytes": 20_991_652_659,
+                            "initialSwapBytes": 0,
+                            "peakSwapBytes": 104_857_600,
+                            "peakThermalLevel": 0,
+                            "powerSource": "AC power",
+                            "sampleCount": 120,
+                        },
+                        "manifest": {
+                            "rawLine": "hayt-run: profile=default intent=8f58 effective=e882 | console=series-s out=1920x1080 up=fsr4/quality rays=1 fg=redstone/ane-worker hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+                            "profile": "default",
+                            "console": "series-s",
+                            "output": "1920x1080",
+                            "upscaler": "fsr4/quality",
+                            "rays": "1",
+                            "fg": "redstone/ane-worker",
+                            "hdr": "0",
+                            "host": "apple9/24g/macos27/arm64-mast",
+                        },
+                        "benchmarkModeLaunch": False,
+                        "frameGenMode": "redstone",
+                        "totalGameplayWindows": 720,
+                        "trimmedWarmupWindows": 12,
+                        "measuredWindows": 708,
+                        "sessionDurationSeconds": 3600.0,
+                        "fpsMedian": 24.5,
+                        "fpsMean": 24.8,
+                        "fpsP10": 21.0,
+                        "fpsMin": 15.0,
+                        "frameMsMedian": 40.8,
+                        "gpuMsMedian": 39.5,
+                        "cpuGapMsMedian": 1.3,
+                        "worstMsMax": 120.0,
+                        "hitchesTotal": 0,
+                        "gpuErrorsMax": 0,
+                        "skippedTotal": 12,
+                        "metalCompiler": "metal4",
+                        "metalShardsRead": 144,
+                        "irHits": 5242,
+                        "irMisses": 66,
+                        "irMissesDelta": 66,
+                        "warmCache": True,
+                    },
+                }
+            ]
+            hist_file.write_text(json.dumps(hist_entry), encoding="utf-8")
+
+            list_buf = io.StringIO()
+            with redirect_stdout(list_buf):
+                rc = report_bench.main([
+                    "--list", "--json",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 0)
+            listed = json.loads(list_buf.getvalue())
+            self.assertEqual(len(listed), 2)
+            self.assertEqual(listed[0]["source"], "launcherHistory")
+            self.assertTrue(listed[0]["submitted"])
+            self.assertEqual(listed[1]["source"], "benchLogs")
+
+            pick_buf = io.StringIO()
+            with redirect_stdout(pick_buf):
+                rc = report_bench.main([
+                    "--pick", "1", "--json",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 0)
+            picked = json.loads(pick_buf.getvalue())
+            self.assertIn("19.55 GB peak RAM", picked["stability_line"])
+            self.assertIn("100 MiB swap delta", picked["stability_line"])
+            self.assertIn("thermal level 0 (Nominal)", picked["stability_line"])
+
+            pick_bad = io.StringIO()
+            with redirect_stdout(pick_bad):
+                rc = report_bench.main([
+                    "--pick", "9",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 2)
+
+            # History entry with p99MsMedian + renderResolution emits 1% low, res_in->res_out, and MW_BENCH_V22.
+            hist_entry[0]["report"]["p99MsMedian"] = 40.0
+            hist_entry[0]["report"]["renderResolution"] = "1280x720"
+            hist_entry[0]["report"]["worldDensityReduced"] = False
+            hist_entry[0]["report"]["over100MsTotal"] = 2
+            hist_entry[0]["report"]["redstoneModeHint"] = "auto"
+            hist_file.write_text(json.dumps(hist_entry), encoding="utf-8")
+            pick_v22_buf = io.StringIO()
+            with redirect_stdout(pick_v22_buf):
+                rc = report_bench.main([
+                    "--pick", "1", "--json",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 0)
+            picked_v22 = json.loads(pick_v22_buf.getvalue())
+            self.assertIn("1% low 25.0, p10", picked_v22["metrics_line"])
+            self.assertIn("1280x720->1920x1080", picked_v22["visuals_line"])
+            self.assertEqual(picked_v22["world_density"], "full")
+            self.assertIn("AMD Redstone FG ON (Auto, ANE Worker;", picked_v22["markdown"])
+            self.assertIsNotNone(picked_v22["mw_bench_v22"])
+            self.assertTrue(picked_v22["mw_bench_v22"].startswith("MW_BENCH_V22 "))
+            v22_hist = json.loads(picked_v22["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(v22_hist["low1"], 25.0)
+            self.assertEqual(v22_hist["res_in"], "1280x720")
+            self.assertEqual(v22_hist["world_density"], "full")
+            self.assertEqual(v22_hist["fg"], 1)
+            self.assertEqual(v22_hist["extended"]["fg_mode"], "redstone/auto/ane-worker")
+            self.assertEqual(v22_hist["extended"]["res_out"], "1920x1080")
+            self.assertEqual(v22_hist["extended"]["frames_gt100ms"], 2)
+
+    def test_metalwatch_v22_low1_multi_upscaler_and_density(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-mw-v22-") as td:
+            tmp = Path(td)
+            # Case 1: MetalFX temporal scaler + stock full density + FG=0 + p99_ms
+            mfx_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 144 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_metal: MetalFX temporal scaler created 1280x720 -> 1920x1080 (cfmt=1 dfmt=1 mfmt=1 rfmt=1 auto_exp=1 dyn=0)",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+                "2027-01-01T10:00:03.500Z population     crowd density 1.0, traffic density 1.0 (HAYT_CROWD_DENSITY, HAYT_TRAFFIC_DENSITY)",
+            ]
+            for i in range(10):
+                mfx_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+                mfx_lines.append(_synthetic_cpu(10 + i * 5, 40.0, 0))
+            mfx_log = tmp / "mfx.log"
+            mfx_log.write_text("\n".join(mfx_lines) + "\n", encoding="utf-8")
+            rep = report_bench.generate_report(
+                mfx_log, chip_override="Apple M4 Pro", ram_gb_override=24, peak_ram_gb=14.25, swap_delta_mib=0
+            )
+            self.assertEqual(rep["render_resolution"], "1280x720")
+            self.assertIn("1280x720->1920x1080", rep["visuals_line"])
+            self.assertIn("1% low 25.0, p10 30.0", rep["metrics_line"])
+            self.assertIn("Frame pacing: 1% low 25.0 FPS (p99 40.0 ms)", rep["markdown"])
+            self.assertEqual(rep["world_density"], "full")
+            line = rep["mw_bench_v22"]
+            self.assertIsNotNone(line)
+            self.assertIn(line, rep["markdown"])
+            payload = json.loads(line[len("MW_BENCH_V22 "):])
+            for key in ("hardware", "fps_avg", "fps_median", "low1", "res_in", "rt", "duration_s", "fg", "world_density", "extended"):
+                self.assertIn(key, payload)
+            self.assertEqual(payload["fg"], 0)
+            self.assertNotIn("fg_mode", payload["extended"])
+            self.assertEqual(payload["rt"], "Full")
+            self.assertEqual(payload["low1"], 25.0)
+            self.assertEqual(payload["res_in"], "1280x720")
+            self.assertEqual(payload["world_density"], "full")
+            self.assertEqual(payload["extended"]["res_out"], "1920x1080")
+            self.assertEqual(payload["extended"]["gpu_err"], 0)
+            self.assertEqual(payload["extended"]["frames_gt100ms"], 0)
+            self.assertEqual(payload["extended"]["peak_ram_gb"], 14.25)
+
+            # Case 2: render scale fallback + reduced density + FG=redstone
+            rs_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=metalfx/balanced rays=compute fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "render scale   on: 0.5750 (1472x828; Series X FidelityFX default)",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_hle::population: draw distance: the world detail scale set to 0.7 (the title had stored 1)",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+            ]
+            for i in range(10):
+                rs_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+                rs_lines.append(_synthetic_cpu(10 + i * 5, 50.0, 1 if i == 0 else 0))
+            rs_log = tmp / "rs.log"
+            rs_log.write_text("\n".join(rs_lines) + "\n", encoding="utf-8")
+            rep2 = report_bench.generate_report(rs_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(rep2["render_resolution"], "1472x828")
+            self.assertEqual(rep2["world_density"], "reduced")
+            p2 = json.loads(rep2["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(p2["fg"], 1)
+            self.assertEqual(p2["extended"]["fg_mode"], "redstone/2x")
+            self.assertEqual(p2["rt"], "Compute")
+            self.assertEqual(p2["low1"], 20.0)
+            self.assertEqual(p2["world_density"], "reduced")
+
+            # Case 3: native resolution (no scaler line) + no p99_ms => explicit out->out, no MW_BENCH_V22
+            nat_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=none rays=0 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+            ]
+            for i in range(10):
+                nat_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+            nat_log = tmp / "nat.log"
+            nat_log.write_text("\n".join(nat_lines) + "\n", encoding="utf-8")
+            rep3 = report_bench.generate_report(nat_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            self.assertIn("1920x1080->1920x1080", rep3["visuals_line"])
+            self.assertNotIn("1% low", rep3["metrics_line"])
+            self.assertIsNone(rep3["mw_bench_v22"])
 
 
 if __name__ == "__main__":

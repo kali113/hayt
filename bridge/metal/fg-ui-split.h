@@ -104,6 +104,12 @@ static unsigned fg_tail_target_write_op(id<MTLTexture> target, const u64 *w, u64
         case K_BUILD_BOTTOM:
         case K_BUILD_TOP:
             break;
+        case K_RT_LANE:
+            if (len != 2) return (unsigned)kind;
+            break;
+        case K_RT_JOIN:
+            if (len != 1) return (unsigned)kind;
+            break;
         // Explicit texture writes: safe only when destination base texture != target base.
         case K_UPLOAD: {
             if (len != 14 || !o[4]) return (unsigned)kind;

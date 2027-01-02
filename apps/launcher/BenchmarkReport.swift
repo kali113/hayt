@@ -11,7 +11,7 @@ private func hayt_proc_pid_rusage(_ pid: Int32, _ flavor: Int32, _ buffer: Unsaf
 
 // MARK: - Hardware & Build Metadata
 
-struct BenchmarkHardware: Equatable {
+struct BenchmarkHardware: Codable, Equatable {
     var model: String
     var chip: String
     var gpuCores: Int?
@@ -102,7 +102,7 @@ struct BenchmarkHardware: Equatable {
     }
 }
 
-struct BuildMeta: Equatable {
+struct BuildMeta: Codable, Equatable {
     var appVersion: String
     var gitShortSHA: String?
     var gitDirty: Bool
@@ -145,7 +145,7 @@ struct BuildMeta: Equatable {
 
 // MARK: - Live Process Tree & Host Telemetry
 
-struct TelemetrySnapshot: Equatable {
+struct TelemetrySnapshot: Codable, Equatable {
     var startedAt: Date
     var endedAt: Date?
     var peakProcessTreeBytes: UInt64
@@ -267,11 +267,11 @@ final class LiveTelemetrySampler {
             idx += 1
             total &+= processFootprintBytes(pid: pid)
 
-            let copiedBytes = childBuf.withUnsafeMutableBytes { raw -> Int32 in
+            // proc_listchildpids returns the number of pid_t entries written (not bytes).
+            let count = Int(childBuf.withUnsafeMutableBytes { raw -> Int32 in
                 hayt_proc_listchildpids(pid, raw.baseAddress, bufBytes)
-            }
-            if copiedBytes > 0 {
-                let count = Int(copiedBytes) / MemoryLayout<Int32>.stride
+            })
+            if count > 0 {
                 for i in 0..<min(count, childBuf.count) {
                     let child = childBuf[i]
                     if child > 0 && visited.count < maxPids && visited.insert(child).inserted {
@@ -309,8 +309,8 @@ enum BenchmarkReportParseResult: Equatable {
     case insufficientData(gameplayWindows: Int)
 }
 
-struct BenchmarkReport: Equatable {
-    enum FrameGenMode: Equatable {
+struct BenchmarkReport: Codable, Equatable {
+    enum FrameGenMode: String, Codable, Equatable {
         case off
         case metalfx
         case redstone
@@ -347,13 +347,75 @@ struct BenchmarkReport: Equatable {
                   !raw.isEmpty else {
                 return .off
             }
-            if raw == "redstone" { return .redstone }
+            if raw == "redstone" || raw.hasPrefix("redstone/") { return .redstone }
             if raw == "0" || raw == "false" || raw == "off" || raw == "no" { return .off }
             return .metalfx
         }
+
+        static func resolveRedstoneTokens(from raw: String?, hint: String? = nil) -> (mode: String, ane: String?)? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  raw == "redstone" || raw.hasPrefix("redstone/") else {
+                return nil
+            }
+            let tokens = raw.hasPrefix("redstone/")
+                ? raw.split(separator: "/").dropFirst().map(String.init)
+                : []
+            let precedence = ["extrap", "auto", "4x", "3x", "2x"]
+            let modeTok: String
+            if let found = precedence.first(where: { tokens.contains($0) }) {
+                modeTok = found
+            } else if let hintNorm = hint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      precedence.contains(hintNorm) {
+                modeTok = hintNorm
+            } else {
+                modeTok = "2x"
+            }
+            let aneTok = ["ane-worker", "ane-force", "ane"].first(where: { tokens.contains($0) })
+            return (modeTok, aneTok)
+        }
+
+        static func redstoneVariantLabel(from raw: String?, hint: String? = nil) -> String? {
+            guard let resolved = resolveRedstoneTokens(from: raw, hint: hint) else {
+                return nil
+            }
+            let modeLabel: String
+            switch resolved.mode {
+            case "2x": modeLabel = "2x"
+            case "3x": modeLabel = "3x"
+            case "4x": modeLabel = "4x"
+            case "auto": modeLabel = "Auto"
+            case "extrap": modeLabel = "6-DOF Extrap"
+            default: modeLabel = "2x"
+            }
+            var parts = [modeLabel]
+            switch resolved.ane {
+            case "ane": parts.append("ANE")
+            case "ane-force": parts.append("ANE Force")
+            case "ane-worker": parts.append("ANE Worker")
+            default: break
+            }
+            return parts.joined(separator: ", ")
+        }
+
+        func mwBenchV22Mode(manifestFG: String?, hint: String? = nil) -> String? {
+            switch self {
+            case .off:
+                return nil
+            case .metalfx:
+                return "metalfx"
+            case .redstone:
+                guard let resolved = Self.resolveRedstoneTokens(from: manifestFG ?? "redstone", hint: hint) else {
+                    return "redstone/2x"
+                }
+                if let ane = resolved.ane {
+                    return "redstone/\(resolved.mode)/\(ane)"
+                }
+                return "redstone/\(resolved.mode)"
+            }
+        }
     }
 
-    struct Manifest: Equatable {
+    struct Manifest: Codable, Equatable {
         var rawLine: String
         var profile: String?
         var intent: String?
@@ -369,12 +431,203 @@ struct BenchmarkReport: Equatable {
         var fallbacks: String?
     }
 
+    struct RectVertexSummary: Codable, Equatable {
+        var made: Int
+        var skipped: Int
+        var errors: Int
+
+        var compactBadge: String {
+            "Rect-Vertex: made=\(made) · skipped=\(skipped) · err=\(errors)"
+        }
+    }
+
+    struct MeshPullSummary: Codable, Equatable {
+        var mode: String?
+        var ringCapacityMiB: Int?
+        var peakRingMiB: Double?
+        var totalDraws: Int
+        var totalGroups: Int
+        var totalDropped: Int
+        var windows: Int
+        var leanReads: Bool? = nil
+        var leanF16: Bool? = nil
+        var once: Bool? = nil
+        var clip: Bool? = nil
+        var linked: Bool? = nil
+        var oneEnc: Bool? = nil
+        var ahead: Bool? = nil
+
+        var modeLabel: String { mode ?? "on" }
+
+        var stepTag: String {
+            if mode == "depth" { return "depth" }
+            if clip == false && linked == false { return "safe-full" }
+            if ringCapacityMiB == 256 { return "full-256m" }
+            if mode == "all" { return "full" }
+            return modeLabel
+        }
+
+        var compactBadge: String {
+            if let peak = peakRingMiB, let cap = ringCapacityMiB {
+                return String(format: "Mesh-Pull (%@): peak %.1f/%d MiB · dropped=%d", stepTag, peak, cap, totalDropped)
+            }
+            return "Mesh-Pull (\(stepTag)): dropped=\(totalDropped)"
+        }
+    }
+
     var hardware: BenchmarkHardware
     var build: BuildMeta
     var telemetry: TelemetrySnapshot
     var manifest: Manifest?
     var benchmarkModeLaunch: Bool
     var frameGenMode: FrameGenMode
+    var rectVertex: RectVertexSummary? = nil
+    var meshPull: MeshPullSummary? = nil
+    var noBoundsComputeActive: Bool = false
+    var noFenceShaders: Int? = nil
+    var noFenceAll: Bool = false
+    var rtLaneMode: String? = nil
+    var launchedExperiments: [String] = []
+    var renderResolution: String? = nil
+    var reducedRTSwitches: Bool = false
+    var worldDensityReduced: Bool? = nil
+    var redstoneModeHint: String? = nil
+
+    var isWorldDensityReduced: Bool { worldDensityReduced == true }
+
+    var fpsLow1: Double? {
+        guard let p99 = p99MsMedian, p99 > 0 else { return nil }
+        return 1000.0 / p99
+    }
+
+    var activeExperimentTags: [String] {
+        var tags: [String] = []
+        func appendUnique(_ tag: String) {
+            if !tags.contains(tag) { tags.append(tag) }
+        }
+        if let mp = meshPull { appendUnique("mesh-pull \(mp.stepTag)") }
+        if rectVertex != nil { appendUnique("rect-vertex") }
+        if noBoundsComputeActive { appendUnique("bounds-gfx") }
+        if noFenceShaders != nil { appendUnique(noFenceAll ? "nofence-all" : "nofence") }
+        if let rt = rtLaneMode { appendUnique(rt == "2" ? "rt-lane-wide" : "rt-lane") }
+        if let overrides = manifest?.overrides {
+            let tokens = overrides.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if tokens.contains(where: { $0.lowercased() == "hayt_fg_multiplier=auto" }) {
+                appendUnique("fg-auto")
+            }
+            if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
+                appendUnique("fg-extrap")
+            }
+        }
+        if let resolved = FrameGenMode.resolveRedstoneTokens(from: manifest?.fg, hint: redstoneModeHint) {
+            if resolved.mode == "auto" { appendUnique("fg-auto") }
+            if resolved.mode == "extrap" { appendUnique("fg-extrap") }
+        }
+        for tag in launchedExperiments {
+            if tag.hasPrefix("mesh-pull ") && meshPull != nil { continue }
+            if (tag == "nofence" || tag == "nofence-all") && noFenceShaders != nil { continue }
+            if tag == "rt-lane" && rtLaneMode != nil { continue }
+            appendUnique(tag)
+        }
+        return tags
+    }
+
+    var hasActiveExperiments: Bool { !activeExperimentTags.isEmpty }
+
+    var peakRamGB: Double? {
+        telemetry.peakProcessTreeBytes > 0
+            ? Double(telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+            : nil
+    }
+
+    var gpuFamilyTag: String {
+        guard let host = manifest?.host?.lowercased(),
+              let r = host.range(of: #"apple\d+"#, options: .regularExpression) else {
+            return "unknown"
+        }
+        return String(host[r])
+    }
+
+    var baselineMatchKey: String? {
+        guard let m = manifest,
+              let host = m.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty,
+              let console = m.console?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !console.isEmpty,
+              let output = m.output?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !output.isEmpty else {
+            return nil
+        }
+        let upscaler = (m.upscaler ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rays = (m.rays ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fg = (m.fg ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hdr = (m.hdr ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(host)|\(console)|\(output)|\(upscaler)|rays=\(rays)|fg=\(fg)|hdr=\(hdr)"
+    }
+
+    var isEligibleBaseline: Bool {
+        !hasActiveExperiments && warmCache && gpuErrorsMax == 0 && measuredWindows >= 4 && baselineMatchKey != nil
+    }
+
+    func isNetImprovement(against baseline: BaselineSnapshot?, now: Date = Date()) -> Bool {
+        guard warmCache, gpuErrorsMax == 0, measuredWindows >= 4, let baseline else {
+            return false
+        }
+        return compare(against: baseline, now: now)?.isNetImprovement == true
+    }
+
+    func compare(against baseline: BaselineSnapshot, now: Date = Date()) -> ExperimentComparison? {
+        guard warmCache,
+              baseline.warmCache,
+              let key = baselineMatchKey,
+              key == baseline.matchKey else {
+            return nil
+        }
+        let fpsDelta = fpsMedian - baseline.fpsMedian
+        let fpsDeltaPct = baseline.fpsMedian > 0 ? (fpsDelta / baseline.fpsMedian) * 100.0 : 0
+        let gpuMsDelta = gpuMsMedian - baseline.gpuMsMedian
+        let gpuMsDeltaPct = baseline.gpuMsMedian > 0 ? (gpuMsDelta / baseline.gpuMsMedian) * 100.0 : 0
+        let p10Delta = fpsP10 - baseline.fpsP10
+        let peakRamDeltaGB: Double? = {
+            guard let cur = peakRamGB, let base = baseline.peakRamGB else { return nil }
+            return cur - base
+        }()
+        let wrappedDeltaMiB: Int? = {
+            guard let cur = peakWrappedMiB, let base = baseline.peakWrappedMiB else { return nil }
+            return cur - base
+        }()
+        let physicalDeltaMiB: Int? = {
+            guard let cur = peakPhysicalMiB, let base = baseline.peakPhysicalMiB else { return nil }
+            return cur - base
+        }()
+        let ageSeconds = max(0, now.timeIntervalSince(baseline.recordedAt))
+        let ageLabel: String
+        if ageSeconds < 3600 {
+            ageLabel = "<1h ago"
+        } else if ageSeconds < 86_400 {
+            ageLabel = "same day"
+        } else {
+            ageLabel = "\(Int(ageSeconds / 86_400))d ago"
+        }
+        return ExperimentComparison(
+            baseline: baseline,
+            fpsMedian: fpsMedian,
+            fpsP10: fpsP10,
+            gpuMsMedian: gpuMsMedian,
+            peakRamGB: peakRamGB,
+            peakWrappedMiB: peakWrappedMiB,
+            peakPhysicalMiB: peakPhysicalMiB,
+            gpuErrorsMax: gpuErrorsMax,
+            hitchesTotal: hitchesTotal,
+            fpsDelta: fpsDelta,
+            fpsDeltaPct: fpsDeltaPct,
+            gpuMsDelta: gpuMsDelta,
+            gpuMsDeltaPct: gpuMsDeltaPct,
+            p10Delta: p10Delta,
+            peakRamDeltaGB: peakRamDeltaGB,
+            wrappedDeltaMiB: wrappedDeltaMiB,
+            physicalDeltaMiB: physicalDeltaMiB,
+            fpsCappedNear30: (29.5...30.5).contains(baseline.fpsMedian) && (29.5...30.5).contains(fpsMedian),
+            baselineAgeLabel: ageLabel
+        )
+    }
 
     static func submissionKey(build: BuildMeta, profile: String) -> String {
         let ver = (build.gitShortSHA?.isEmpty == false) ? build.gitShortSHA! : build.appVersion
@@ -422,7 +675,47 @@ struct BenchmarkReport: Equatable {
     private static let kvRegex = try! NSRegularExpression(pattern: #"([A-Za-z0-9_]+)=([^\s]+)"#)
     private static let isoRegex = try! NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)"#)
     private static let metalCacheRegex = try! NSRegularExpression(
-        pattern: #"hayt_metal:\s*shader cache\s+.+?\s+\(compiler=([^,]+),\s*(\d+)\s+shards read"#
+        pattern: #"hayt_metal:\s*shader cache\s+.+?\s+\(compiler=([^,]+),\s*(\d+)\s+(?:shards|pipeline archives) read"#
+    )
+    private static let rectVertexPipelineRegex = try! NSRegularExpression(
+        pattern: #"HAYT_METAL_RECT_VERTEX:\s*a vertex program for its rectangles.*?why=(?:"([^"]+)"|([^\s]+))"#
+    )
+    private static let meshPullEnabledRegex = try! NSRegularExpression(
+        pattern: #"HAYT_METAL_MESH_PULL enabled"#
+    )
+    private static let meshPullRingRegex = try! NSRegularExpression(
+        pattern: #"hayt_metal:\s*HAYT_METAL_MESH_PULL\s+ring=(\d+)\s+MiB(?:.*?\bahead=(\d+))?(?:.*?\bone_enc=(\d+))?"#
+    )
+    private static let meshPullWindowRegex = try! NSRegularExpression(
+        pattern: #"hayt_metal:\s*mesh-pull\s*\(5\s*s\):\s*draws=(\d+)\s+groups=(\d+)\s+peak=([0-9.]+)/(\d+)\s+MiB\s+dropped=(\d+)"#
+    )
+    private static let rtLaneModeRegex = try! NSRegularExpression(
+        pattern: #"HAYT_MTL4_RT_LANE=(\d+)"#
+    )
+    private static let fsr4ResRegex = try! NSRegularExpression(
+        pattern: #"first FSR 4 frame encoded\s+(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let mfxScalerResRegex = try! NSRegularExpression(
+        pattern: #"MetalFX(?:\s*4|4)?\s+(?:temporal|spatial)\s+scaler(?:\s+created)?\s+(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let redstoneResRegex = try! NSRegularExpression(
+        pattern: #"AMD Redstone(?:\s+active\s*\((?:m3,\s*)?|\s+)(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let redstoneMultRegex = try! NSRegularExpression(
+        pattern: #"multiplier=(2x|3x|4x|auto)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let mfxCtxRenderRegex = try! NSRegularExpression(
+        pattern: #"MetalFX upscaler context created .*?max_render=\[(\d+),\s*(\d+)\]"#
+    )
+    private static let renderScaleResRegex = try! NSRegularExpression(
+        pattern: #"render scale\s+on:\s+[0-9.]+\s+\((\d+x\d+);"#
+    )
+    private static let popDensityRegex = try! NSRegularExpression(
+        pattern: #"(?:crowd|traffic)\s+density\s+([0-9.]+)"#
+    )
+    private static let drawScaleRegex = try! NSRegularExpression(
+        pattern: #"draw distance:\s*the world detail scale set to\s+([0-9.]+)"#
     )
     private static let manifestRegex = try! NSRegularExpression(pattern: #"hayt-run:\s+.+$"#)
     private static let macUserPathRegex = try! NSRegularExpression(pattern: #"/Users/[^\s,;:'"()\[\]]+"#)
@@ -440,6 +733,7 @@ struct BenchmarkReport: Equatable {
     )
 
     static let defaultSubmitBaseURL = "https://github.com/metalwatch-vi/metalwatch-vi.github.io/issues/new"
+    static let haytIssueBaseURL = "https://github.com/dartersfloss/hayt/issues/new"
     static let trackerHomeURL = URL(string: "https://metalwatch-vi.github.io/")!
 
     private struct FrameSummaryRow {
@@ -526,7 +820,45 @@ struct BenchmarkReport: Equatable {
         return out
     }
 
-    private static func parseISOTimestamp(_ line: String) -> Date? {
+    static func isWarmIRCache(
+        measuredWindows: Int,
+        irHits: Int?,
+        irMisses: Int?,
+        irMissesDelta: Int?
+    ) -> Bool {
+        let steadyMisses = irMissesDelta ?? 0
+        let totalMisses = irMisses ?? 0
+        if steadyMisses <= 15 && totalMisses <= 50 {
+            return true
+        }
+        let measuredMinutes = Double(measuredWindows * 5) / 60.0
+        guard measuredMinutes >= 10.0 else { return false }
+        let totalIR = (irHits ?? 0) + (irMisses ?? 0)
+        guard totalIR > 0 else { return false }
+        let hitRatio = Double(irHits ?? 0) / Double(totalIR)
+        let steadyRate = Double(steadyMisses) / measuredMinutes
+        let totalRate = Double(totalMisses) / measuredMinutes
+        return hitRatio >= 0.96 && steadyRate <= 1.0 && totalRate <= 1.5
+    }
+
+    static func truncateCleanly(_ text: String, maxLength: Int) -> String {
+        guard text.count > maxLength else { return text }
+        let cutIdx = text.index(text.startIndex, offsetBy: maxLength)
+        let prefix = String(text[..<cutIdx])
+        var result: String
+        if let lastNewline = prefix.lastIndex(of: "\n") {
+            result = String(prefix[..<lastNewline])
+        } else {
+            result = prefix
+        }
+        let fenceCount = result.components(separatedBy: "```").count - 1
+        if fenceCount % 2 == 1 {
+            result += "\n```"
+        }
+        return result
+    }
+
+    fileprivate static func parseISOTimestamp(_ line: String) -> Date? {
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
         guard let match = isoRegex.firstMatch(in: line, range: range),
               match.numberOfRanges >= 2,
@@ -581,7 +913,8 @@ struct BenchmarkReport: Equatable {
         telemetry: TelemetrySnapshot,
         hardware: BenchmarkHardware,
         build: BuildMeta,
-        benchmarkModeLaunch: Bool
+        benchmarkModeLaunch: Bool,
+        launchedExperiments: [String] = []
     ) -> BenchmarkReportParseResult {
         var manifest: Manifest?
         var metalCompiler: String?
@@ -589,6 +922,44 @@ struct BenchmarkReport: Equatable {
         var irSamples: [IRSample] = []
         var summaries: [FrameSummaryRow] = []
         var cpuRows: [CPUBreakdownRow] = []
+        var rectVertexSeen = false
+        var rectVertexMade = 0
+        var rectVertexSkipped = 0
+        var rectVertexErrors = 0
+        var pullSeen = false
+        var pullMode: String?
+        var pullRingMiB: Int?
+        var pullPeakMiB: Double?
+        var pullDraws = 0
+        var pullGroups = 0
+        var pullDropped = 0
+        var pullWindows = 0
+        var pullLeanReads: Bool?
+        var pullLeanF16: Bool?
+        var pullOnce: Bool?
+        var pullClip: Bool?
+        var pullLinked: Bool?
+        var pullOneEnc: Bool?
+        var pullAhead: Bool?
+        var noBoundsComputeActive = false
+        var noFenceSeen = false
+        var noFenceAll = false
+        var noFenceShaderCount = 0
+        var rtLaneMode: String?
+        var renderResolution: String?
+        var fallbackRenderResolution: String?
+        var reducedRTSwitches = false
+        var worldDensityReduced = false
+        var redstoneModeHint: String?
+
+        func parseBoolFlag(_ raw: String?) -> Bool? {
+            guard let v = raw?.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased() else {
+                return nil
+            }
+            if v == "true" || v == "1" { return true }
+            if v == "false" || v == "0" { return false }
+            return nil
+        }
 
         let cleaned = stripANSI(logText)
         for rawLine in cleaned.split(whereSeparator: \.isNewline) {
@@ -598,8 +969,187 @@ struct BenchmarkReport: Equatable {
             let isIR = line.contains("shaders from the cache and translated so far")
             let isSummary = line.contains("metal frame summary")
             let isCPU = line.contains("metal cpu breakdown")
-            if !(isManifest || isMetalCache || isIR || isSummary || isCPU) {
+            let isRectVertex = line.contains("HAYT_METAL_RECT_VERTEX")
+            let isPull = line.contains("HAYT_METAL_MESH_PULL") || line.contains("mesh-pull (5 s):")
+            let isBoundsGfx = line.contains("HAYT_METAL_BOUNDS: Direct-AIR bounds checks kept on graphics stages")
+            let isNoFence = line.contains("HAYT_NOFENCE:")
+            let isRtLane = line.contains("HAYT_MTL4_RT_LANE")
+            let isFsr4Res = renderResolution == nil && line.contains("first FSR 4 frame encoded")
+            let isMfxScalerRes = renderResolution == nil && line.contains("MetalFX") && line.contains("scaler")
+            let isRedstoneRes = renderResolution == nil && line.contains("AMD Redstone") && line.contains("->")
+            let isRedstoneExtrap = redstoneModeHint != "extrap" && line.contains("AMD Redstone 6-DOF extrapolation enabled")
+            let isRedstoneMult = redstoneModeHint != "extrap" && line.contains("AMD Redstone frame generation enabled")
+            let isMfxCtxRes = renderResolution == nil && fallbackRenderResolution == nil && line.contains("MetalFX upscaler context created")
+            let isRenderScaleRes = renderResolution == nil && fallbackRenderResolution == nil && line.contains("render scale")
+            let isAlphaLight = !reducedRTSwitches && line.contains("HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is")
+            let isRaySkip = !reducedRTSwitches && line.contains("HAYT_RAY_SKIP")
+            let isPopulation = !worldDensityReduced && line.contains("population ")
+            let isDrawScale = !worldDensityReduced && line.contains("draw distance: the world detail scale set to")
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull || isBoundsGfx || isNoFence || isRtLane || isFsr4Res || isMfxScalerRes || isRedstoneRes || isRedstoneExtrap || isRedstoneMult || isMfxCtxRes || isRenderScaleRes || isAlphaLight || isRaySkip || isPopulation || isDrawScale) {
                 continue
+            }
+
+            if isRedstoneExtrap {
+                redstoneModeHint = "extrap"
+            } else if isRedstoneMult {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = redstoneMultRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    redstoneModeHint = String(line[r]).lowercased()
+                }
+            }
+
+            if isAlphaLight || isRaySkip {
+                reducedRTSwitches = true
+            }
+            if isPopulation {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                for m in popDensityRegex.matches(in: line, range: range) where m.numberOfRanges >= 2 {
+                    if let r = Range(m.range(at: 1), in: line),
+                       let v = Double(line[r]), v < 0.999 {
+                        worldDensityReduced = true
+                        break
+                    }
+                }
+            }
+            if isDrawScale {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = drawScaleRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line),
+                   let v = Double(line[r]), v < 0.999 {
+                    worldDensityReduced = true
+                }
+            }
+            if isFsr4Res {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = fsr4ResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    renderResolution = String(line[r])
+                }
+            } else if isMfxScalerRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = mfxScalerResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    renderResolution = String(line[r])
+                }
+            } else if isRedstoneRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = redstoneResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    renderResolution = String(line[r])
+                }
+            } else if isMfxCtxRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = mfxCtxRenderRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 3,
+                   let wr = Range(m.range(at: 1), in: line),
+                   let hr = Range(m.range(at: 2), in: line) {
+                    fallbackRenderResolution = "\(line[wr])x\(line[hr])"
+                }
+            } else if isRenderScaleRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = renderScaleResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    fallbackRenderResolution = String(line[r])
+                }
+            }
+
+            if isBoundsGfx {
+                noBoundsComputeActive = true
+            }
+            if isNoFence {
+                if line.contains("compute pre-write heap UAV texture loads") {
+                    noFenceSeen = true
+                    if line.contains("all=true") {
+                        noFenceAll = true
+                    }
+                } else if line.contains("own_reads pass enabled for compute shader") {
+                    noFenceSeen = true
+                    noFenceShaderCount += 1
+                }
+            }
+            if isRtLane {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = rtLaneModeRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let mr = Range(m.range(at: 1), in: line) {
+                    rtLaneMode = String(line[mr])
+                } else if line.contains("ray tracing structures are marked to build beside") && rtLaneMode == nil {
+                    rtLaneMode = "1"
+                }
+            }
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull) {
+                continue
+            }
+
+            if isRectVertex {
+                rectVertexSeen = true
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let match = rectVertexPipelineRegex.firstMatch(in: line, range: range) {
+                    let whyRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+                    if let r = Range(whyRange, in: line) {
+                        let why = String(line[r])
+                        if why == "made" {
+                            rectVertexMade += 1
+                        } else if why == "not a program for it" {
+                            rectVertexSkipped += 1
+                        } else {
+                            rectVertexErrors += 1
+                        }
+                    }
+                }
+                if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isPull) { continue }
+            }
+
+            if isPull {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if meshPullEnabledRegex.firstMatch(in: line, range: range) != nil {
+                    pullSeen = true
+                    let pkv = parseKeyValues(line)
+                    if let rawMode = pkv["mode"] {
+                        let cleanedMode = rawMode.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                        if !cleanedMode.isEmpty { pullMode = cleanedMode }
+                    }
+                    if let b = parseBoolFlag(pkv["lean_reads"]) { pullLeanReads = b }
+                    if let b = parseBoolFlag(pkv["lean_f16"]) { pullLeanF16 = b }
+                    if let b = parseBoolFlag(pkv["once"]) { pullOnce = b }
+                    if let b = parseBoolFlag(pkv["clip"]) { pullClip = b }
+                    if let b = parseBoolFlag(pkv["linked"]) { pullLinked = b }
+                } else if let m = meshPullRingRegex.firstMatch(in: line, range: range),
+                          m.numberOfRanges >= 2,
+                          let cr = Range(m.range(at: 1), in: line) {
+                    pullSeen = true
+                    pullRingMiB = Int(line[cr])
+                    if m.numberOfRanges >= 3, m.range(at: 2).location != NSNotFound, let ah = Range(m.range(at: 2), in: line) {
+                        pullAhead = parseBoolFlag(String(line[ah]))
+                    }
+                    if m.numberOfRanges >= 4, m.range(at: 3).location != NSNotFound, let oe = Range(m.range(at: 3), in: line) {
+                        pullOneEnc = parseBoolFlag(String(line[oe]))
+                    }
+                } else if let m = meshPullWindowRegex.firstMatch(in: line, range: range),
+                          m.numberOfRanges >= 6,
+                          let dr = Range(m.range(at: 1), in: line),
+                          let gr = Range(m.range(at: 2), in: line),
+                          let pr = Range(m.range(at: 3), in: line),
+                          let cr = Range(m.range(at: 4), in: line),
+                          let opr = Range(m.range(at: 5), in: line) {
+                    pullSeen = true
+                    pullWindows += 1
+                    pullDraws += Int(line[dr]) ?? 0
+                    pullGroups += Int(line[gr]) ?? 0
+                    if let peak = Double(line[pr]) {
+                        pullPeakMiB = max(pullPeakMiB ?? 0, peak)
+                    }
+                    pullRingMiB = Int(line[cr]) ?? pullRingMiB
+                    pullDropped += Int(line[opr]) ?? 0
+                }
+                if !(isManifest || isMetalCache || isIR || isSummary || isCPU) { continue }
             }
 
             if isManifest {
@@ -712,12 +1262,15 @@ struct BenchmarkReport: Equatable {
                 : nil
         }
 
-        let steadyMisses = irMissesDelta ?? 0
-        let totalMisses = irMisses ?? 0
+        let maxWarmSkipped = max(50, measured.count * 6)
         let warmCache = (metalShardsRead ?? 0) > 0
-            && steadyMisses <= 15
-            && totalMisses <= 50
-            && skippedTotal <= 50
+            && Self.isWarmIRCache(
+                measuredWindows: measured.count,
+                irHits: irHits,
+                irMisses: irMisses,
+                irMissesDelta: irMissesDelta
+            )
+            && skippedTotal <= maxWarmSkipped
 
         let durationSeconds: Double
         if telemetry.durationSeconds > 0 {
@@ -728,6 +1281,28 @@ struct BenchmarkReport: Equatable {
             durationSeconds = Double(measured.count * 5)
         }
 
+        let rectVertexSummary: RectVertexSummary? = rectVertexSeen
+            ? RectVertexSummary(made: rectVertexMade, skipped: rectVertexSkipped, errors: rectVertexErrors)
+            : nil
+        let meshPullSummary: MeshPullSummary? = pullSeen
+            ? MeshPullSummary(
+                mode: pullMode,
+                ringCapacityMiB: pullRingMiB,
+                peakRingMiB: pullPeakMiB,
+                totalDraws: pullDraws,
+                totalGroups: pullGroups,
+                totalDropped: pullDropped,
+                windows: pullWindows,
+                leanReads: pullLeanReads,
+                leanF16: pullLeanF16,
+                once: pullOnce,
+                clip: pullClip,
+                linked: pullLinked,
+                oneEnc: pullOneEnc,
+                ahead: pullAhead
+            )
+            : nil
+
         let report = BenchmarkReport(
             hardware: hardware,
             build: build,
@@ -735,6 +1310,17 @@ struct BenchmarkReport: Equatable {
             manifest: manifest,
             benchmarkModeLaunch: benchmarkModeLaunch,
             frameGenMode: fgMode,
+            rectVertex: rectVertexSummary,
+            meshPull: meshPullSummary,
+            noBoundsComputeActive: noBoundsComputeActive,
+            noFenceShaders: noFenceSeen ? noFenceShaderCount : nil,
+            noFenceAll: noFenceAll,
+            rtLaneMode: rtLaneMode,
+            launchedExperiments: launchedExperiments,
+            renderResolution: renderResolution ?? fallbackRenderResolution,
+            reducedRTSwitches: reducedRTSwitches && (manifest?.rays == "1" || manifest?.rays == "compute"),
+            worldDensityReduced: worldDensityReduced ? true : nil,
+            redstoneModeHint: redstoneModeHint,
             totalGameplayWindows: gameplay.count,
             trimmedWarmupWindows: trimCount,
             measuredWindows: measured.count,
@@ -777,9 +1363,10 @@ struct BenchmarkReport: Equatable {
         if let over = over100MsTotal {
             extra = ", \(over) frames >100 ms"
         }
+        let low1Segment = fpsLow1.map { String(format: "1%% low %.1f, ", $0) } ?? ""
         return String(
-            format: "%.2f avg / %.2f median native FPS (%.1f ms frame, %.1f ms GPU, %.1f ms CPU gap, p10 %.1f, slowest 5s %.1f%@)",
-            fpsMean, fpsMedian, frameMsMedian, gpuMsMedian, cpuGapMsMedian, fpsP10, fpsMin, extra
+            format: "%.2f avg / %.2f median native FPS (%.1f ms frame, %.1f ms GPU, %.1f ms CPU gap, %@p10 %.1f, slowest 5s %.1f%@)",
+            fpsMean, fpsMedian, frameMsMedian, gpuMsMedian, cpuGapMsMedian, low1Segment, fpsP10, fpsMin, extra
         )
     }
 
@@ -794,12 +1381,16 @@ struct BenchmarkReport: Equatable {
             let gb = Double(telemetry.peakProcessTreeBytes) / 1_073_741_824.0
             parts.append(String(format: "%.2f GB peak RAM", gb))
         }
-        let swapMiB = Int((Double(telemetry.swapDeltaBytes) / 1_048_576.0).rounded())
-        parts.append("\(swapMiB) MiB swap delta")
-        parts.append("thermal level \(telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(telemetry.peakThermalLevel)))")
+        if telemetry.sampleCount > 0 {
+            let swapMiB = Int((Double(telemetry.swapDeltaBytes) / 1_048_576.0).rounded())
+            parts.append("\(swapMiB) MiB swap delta")
+            parts.append("thermal level \(telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(telemetry.peakThermalLevel)))")
+        }
         parts.append("\(gpuErrorsMax) GPU errors")
         parts.append("\(hitchesTotal) hitches")
-        parts.append(telemetry.powerSource)
+        if telemetry.sampleCount > 0 {
+            parts.append(telemetry.powerSource)
+        }
         return parts.joined(separator: ", ")
     }
 
@@ -813,11 +1404,102 @@ struct BenchmarkReport: Equatable {
     var visualsLine: String {
         guard let m = manifest else { return "" }
         var parts: [String] = []
-        if let out = m.output { parts.append(out) }
+        if let out = m.output {
+            let resIn = (renderResolution?.isEmpty == false) ? renderResolution! : out
+            parts.append("\(resIn)->\(out)")
+        } else if let renderRes = renderResolution, !renderRes.isEmpty {
+            parts.append(renderRes)
+        }
         if let up = m.upscaler { parts.append(up) }
         if let rays = m.rays { parts.append("rays=\(rays)") }
         if let hdr = m.hdr, hdr != "0" { parts.append("hdr=\(hdr)") }
         return parts.joined(separator: ", ")
+    }
+
+    private static func jsonString(_ value: String) -> String {
+        var out = "\""
+        out.reserveCapacity(value.count + 2)
+        for ch in value.unicodeScalars {
+            switch ch {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if ch.value < 0x20 {
+                    out += String(format: "\\u%04x", ch.value)
+                } else {
+                    out.unicodeScalars.append(ch)
+                }
+            }
+        }
+        out += "\""
+        return out
+    }
+
+    private var mwBenchV22RTLabel: String {
+        switch manifest?.rays {
+        case "0": return "Off"
+        case "1": return reducedRTSwitches ? "Reduced" : "Full"
+        case "compute": return reducedRTSwitches ? "Reduced" : "Compute"
+        default: return "Unknown"
+        }
+    }
+
+    /// Frozen 9-field MW_BENCH_V22 single-line JSON contract for MetalWatch v2.2.
+    var mwBenchV22Line: String? {
+        guard let low1 = fpsLow1 else { return nil }
+        let resOut = manifest?.output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawIn = renderResolution?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resIn = !rawIn.isEmpty ? rawIn : resOut
+        guard !resIn.isEmpty else { return nil }
+
+        var hwFields: [String] = ["\"chip\":\(Self.jsonString(hardware.shortChip))"]
+        if let cores = hardware.gpuCores, cores > 0 {
+            hwFields.append("\"gpu_cores\":\(cores)")
+        }
+        hwFields.append("\"ram_gb\":\(hardware.ramGB)")
+
+        var extFields: [String] = []
+        if !resOut.isEmpty {
+            extFields.append("\"res_out\":\(Self.jsonString(resOut))")
+        }
+        if let fgDetail = frameGenMode.mwBenchV22Mode(manifestFG: manifest?.fg, hint: redstoneModeHint) {
+            extFields.append("\"fg_mode\":\(Self.jsonString(fgDetail))")
+        }
+        let power = telemetry.powerSource.lowercased().contains("battery") ? "battery" : "ac"
+        extFields.append("\"power\":\(Self.jsonString(power))")
+        extFields.append(String(format: "\"p10\":%.1f", fpsP10))
+        if let over = over100MsTotal {
+            extFields.append("\"frames_gt100ms\":\(over)")
+        }
+        if telemetry.peakProcessTreeBytes > 0 {
+            let gb = Double(telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+            extFields.append(String(format: "\"peak_ram_gb\":%.2f", gb))
+        }
+        if telemetry.sampleCount > 0 {
+            let swapMiB = Int((Double(telemetry.swapDeltaBytes) / 1_048_576.0).rounded())
+            extFields.append("\"swap_mb\":\(swapMiB)")
+        }
+        extFields.append("\"gpu_err\":\(gpuErrorsMax)")
+
+        let durationS = Int(measuredDurationSeconds.rounded())
+        let fgVal = frameGenMode.isEnabled ? 1 : 0
+        let density = isWorldDensityReduced ? "reduced" : "full"
+        let json = "{"
+            + "\"hardware\":{\(hwFields.joined(separator: ","))},"
+            + String(format: "\"fps_avg\":%.2f,", fpsMean)
+            + String(format: "\"fps_median\":%.2f,", fpsMedian)
+            + String(format: "\"low1\":%.1f,", low1)
+            + "\"res_in\":\(Self.jsonString(resIn)),"
+            + "\"rt\":\(Self.jsonString(mwBenchV22RTLabel)),"
+            + "\"duration_s\":\(durationS),"
+            + "\"fg\":\(fgVal),"
+            + "\"world_density\":\(Self.jsonString(density)),"
+            + "\"extended\":{\(extFields.joined(separator: ","))}"
+            + "}"
+        return "MW_BENCH_V22 \(json)"
     }
 
     private var profileDropdownValue: String {
@@ -827,10 +1509,18 @@ struct BenchmarkReport: Equatable {
 
     private var rayTracingDropdownValue: String {
         switch manifest?.rays {
-        case "1": "Hardware Metal RT (M3+ ray queries - Full or Indoors)"
-        case "compute": "Software / Compute BVH RT (default translated compute RT)"
-        case "0": "RT / BVH Disabled (RT Off / BVH_BUILDER=0)"
-        default: "Stock defaults / Not sure"
+        case "1":
+            return reducedRTSwitches
+                ? "Reduced switches (RT distance, cadence or alpha)"
+                : "Hardware Metal RT (M3+ ray queries - Full or Indoors)"
+        case "compute":
+            return reducedRTSwitches
+                ? "Reduced switches (RT distance, cadence or alpha)"
+                : "Software / Compute BVH RT (default translated compute RT)"
+        case "0":
+            return "RT / BVH Disabled (RT Off / BVH_BUILDER=0)"
+        default:
+            return "Stock defaults / Not sure"
         }
     }
 
@@ -846,6 +1536,14 @@ struct BenchmarkReport: Equatable {
         build.gitDirty
             ? "Custom build (open PRs, local patches, or custom branch)"
             : "Stock release / unmodified main"
+    }
+
+    var frameGenDescription: String {
+        if frameGenMode == .redstone,
+           let variant = FrameGenMode.redstoneVariantLabel(from: manifest?.fg, hint: redstoneModeHint) {
+            return "AMD Redstone FG ON (\(variant); rendered-only native FPS reported; includes FG GPU cost)"
+        }
+        return frameGenMode.description
     }
 
     var markdown: String {
@@ -869,12 +1567,59 @@ struct BenchmarkReport: Equatable {
         if !visualsLine.isEmpty {
             lines.append("- **Visuals:** \(visualsLine)")
         }
-        lines.append("- **Frame Generation:** \(frameGenMode.description)")
+        lines.append("- **Frame Generation:** \(frameGenDescription)")
         lines.append("- **Cache Status:** \(cacheState)" + (metalShardsRead.map { " (\($0) Metal shards read\(metalCompiler.map { ", \($0)" } ?? ""))" } ?? ""))
+        if let rv = rectVertex {
+            lines.append("- **Rectangle Vertex Path:** active (made=\(rv.made), skipped=\(rv.skipped), errors=\(rv.errors))")
+        }
+        if let mp = meshPull {
+            var parts = ["mode=\(mp.modeLabel)", "step=\(mp.stepTag)"]
+            let moreTags = [(mp.clip == true ? "clip" : nil), (mp.linked == true ? "linked" : nil)].compactMap { $0 }
+            if !moreTags.isEmpty {
+                parts.append("more=\(moreTags.joined(separator: ","))")
+            } else if mp.clip == false && mp.linked == false {
+                parts.append("more=off")
+            }
+            if mp.leanReads == true && mp.leanF16 == true {
+                parts.append("lean=reads,f16")
+            } else if mp.leanReads == true {
+                parts.append("lean=reads")
+            } else if mp.leanF16 == true {
+                parts.append("lean=f16")
+            }
+            if mp.once == true {
+                parts.append("once=1")
+            }
+            if mp.oneEnc == true {
+                parts.append("one_enc=1")
+            }
+            if mp.ahead == true {
+                parts.append("ahead=1")
+            }
+            if let peak = mp.peakRingMiB, let cap = mp.ringCapacityMiB {
+                parts.append(String(format: "peak %.1f / %d MiB", peak, cap))
+            }
+            if mp.windows > 0 {
+                parts.append("draws=\(mp.totalDraws)")
+                parts.append("dropped=\(mp.totalDropped)")
+            }
+            lines.append("- **Compute Mesh-Pull:** active (\(parts.joined(separator: ", ")))")
+        }
+        if !activeExperimentTags.isEmpty {
+            var details = activeExperimentTags
+            let nfTag = noFenceAll ? "nofence-all" : "nofence"
+            if let nf = noFenceShaders, nf > 0, let idx = details.firstIndex(of: nfTag) {
+                details[idx] = "\(nfTag) (\(nf) shaders)"
+            }
+            lines.append("- **Active Experiments:** \(details.joined(separator: ", "))")
+        }
         lines.append("")
         lines.append("**Native Performance (\(measuredWindows) measured 5s windows, \(trimmedWarmupWindows) warmup trimmed of \(totalGameplayWindows) total):**")
         lines.append("- \(metricsLine)")
-        if let p99 = p99MsMedian {
+        if let p99 = p99MsMedian, let low1 = fpsLow1 {
+            let over = over100MsTotal ?? 0
+            lines.append(String(format: "- Frame pacing: 1%% low %.1f FPS (p99 %.1f ms), worst %.0f ms, %d frames >100 ms, skipped=%d", low1, p99, worstMsMax, over, skippedTotal))
+        } else if let p99 = p99MsMedian {
             let over = over100MsTotal ?? 0
             lines.append(String(format: "- Frame pacing: p99 %.1f ms, worst %.0f ms, %d frames >100 ms, skipped=%d", p99, worstMsMax, over, skippedTotal))
         } else if let over = over100MsTotal {
@@ -892,13 +1637,138 @@ struct BenchmarkReport: Equatable {
             let delta = irMissesDelta.map { ", steady-state delta=+\($0)" } ?? ""
             lines.append("- Shader IR cache: hits=\(hits), misses=\(misses)\(delta)")
         }
+        var fenceLines: [String] = []
         if let rawManifest = manifest?.rawLine {
+            fenceLines.append(Self.sanitize(rawManifest))
+        }
+        if let v22 = mwBenchV22Line {
+            fenceLines.append(v22)
+        }
+        if !fenceLines.isEmpty {
             lines.append("")
             lines.append("```text")
-            lines.append(Self.sanitize(rawManifest))
+            lines.append(contentsOf: fenceLines)
             lines.append("```")
         }
         return Self.sanitize(lines.joined(separator: "\n"))
+    }
+
+    func experimentIssueURL(
+        overrideBase: String? = nil,
+        baseline: BaselineSnapshot? = nil,
+        feedback: ExperimentFeedback? = nil,
+        now: Date = Date()
+    ) -> URL? {
+        let baseRaw: String
+        if let override = overrideBase?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            guard override.hasPrefix("https://") else { return nil }
+            baseRaw = override
+        } else {
+            baseRaw = Self.haytIssueBaseURL
+        }
+        guard var components = URLComponents(string: baseRaw), components.scheme == "https" else {
+            return nil
+        }
+
+        let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
+        let resTag = manifest?.output ?? "native"
+        let tags = activeExperimentTags.isEmpty ? ["baseline"] : activeExperimentTags
+        let comparison = baseline.flatMap { compare(against: $0, now: now) }
+        let titleMetric = comparison?.titleSummary ?? String(format: "%.2f med native FPS", fpsMedian)
+        let title = String(
+            format: "[Experiment Test] %@ (%d GB) %@: %@ — %@",
+            chip,
+            hardware.ramGB,
+            resTag,
+            titleMetric,
+            tags.joined(separator: ", ")
+        )
+        var labels = ["experiment", "benchmark"]
+        if meshPull != nil { labels.append("mesh-pull") }
+        let sourceCard = "Hayt.app Help Improve Hayt (\(build.displayString))"
+        var reportBlocks: [String] = [
+            "<!-- hayt-experiment-card: \(gpuFamilyTag) -->",
+            "- **Submitted from:** \(sourceCard)",
+            "",
+        ]
+        if let comparison {
+            reportBlocks.append(comparison.markdownTable)
+            reportBlocks.append("")
+        } else if !warmCache {
+            reportBlocks.append("> **Baseline:** Not compared (this run used a cold shader cache).")
+            reportBlocks.append("")
+        } else {
+            reportBlocks.append("> **Baseline:** No matching warm baseline on file yet for this host/profile/output.")
+            reportBlocks.append("")
+        }
+        reportBlocks.append(markdown)
+        let reportBody = Self.sanitize(reportBlocks.joined(separator: "\n"))
+
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "template", value: "experiment-test.yml"),
+            URLQueryItem(name: "labels", value: labels.joined(separator: ",")),
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "source_card", value: sourceCard),
+        ]
+        if let visuals = feedback?.visuals {
+            items.append(URLQueryItem(name: "visuals", value: visuals.rawValue))
+        }
+        if let stability = feedback?.stability {
+            items.append(URLQueryItem(name: "stability", value: stability.rawValue))
+        }
+        if let rawNote = feedback?.notes.trimmingCharacters(in: .whitespacesAndNewlines), !rawNote.isEmpty {
+            let cleanNote = String(Self.sanitize(rawNote).prefix(800))
+            items.append(URLQueryItem(name: "notes", value: cleanNote))
+        }
+        items.append(URLQueryItem(name: "report", value: reportBody))
+        components.queryItems = items
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+
+    func meshPullIssueURL(overrideBase: String? = nil) -> URL? {
+        let baseRaw: String
+        if let override = overrideBase?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            guard override.hasPrefix("https://") else { return nil }
+            baseRaw = override
+        } else {
+            baseRaw = Self.haytIssueBaseURL
+        }
+        guard var components = URLComponents(string: baseRaw), components.scheme == "https" else {
+            return nil
+        }
+
+        let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
+        let resTag = manifest?.output ?? "native"
+        let modeTag = meshPull.map { "mesh-pull \($0.stepTag)" } ?? "baseline off"
+        let title = String(
+            format: "[M1/M2 Mesh-Pull Test] %@ / %d GB: %@ — %.2f med native FPS (%@)",
+            chip,
+            hardware.ramGB,
+            resTag,
+            fpsMedian,
+            modeTag
+        )
+        let body = Self.sanitize([
+            "- **Visuals** (any missing geometry, black patches, flicker, or Z-fighting?):",
+            "- **Baseline comparison** (optional — turn Mesh-Pull Off, play the same spot ~30s, and paste Copy Report here):",
+            "- **Notes:**",
+            "",
+            "---",
+            "",
+            markdown,
+        ].joined(separator: "\n"))
+        components.queryItems = [
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "labels", value: "mesh-pull,benchmark"),
+            URLQueryItem(name: "body", value: body),
+        ]
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
     }
 
     func submitURL(overrideBase: String? = ProcessInfo.processInfo.environment["HAYT_BENCHMARK_SUBMIT_URL"]) -> URL? {
@@ -925,7 +1795,7 @@ struct BenchmarkReport: Equatable {
         )
         // Clean-room policy: omit `track` because upstream dropdown strings embed
         // third-party port names; the Hayt runtime is documented in `notes`.
-        let notesText = String(markdown.prefix(1400))
+        let notesText = Self.truncateCleanly(markdown, maxLength: 2400)
         components.queryItems = [
             URLQueryItem(name: "template", value: "benchmark_report.yml"),
             URLQueryItem(name: "labels", value: "benchmark"),
@@ -942,6 +1812,669 @@ struct BenchmarkReport: Equatable {
             URLQueryItem(name: "visuals", value: visualsLine),
             URLQueryItem(name: "notes", value: notesText),
         ]
+        // URLComponents leaves literal '+' unescaped in query values, which GitHub form
+        // prefill decodes as a space (e.g. "delta=+1" -> "delta= 1").
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components.url
+    }
+}
+
+// MARK: - Baseline Persistence & Experiment Comparison
+
+struct BaselineSnapshot: Codable, Equatable {
+    var matchKey: String
+    var recordedAt: Date
+    var appVersion: String
+    var gitShortSHA: String?
+    var profile: String
+    var warmCache: Bool
+    var measuredWindows: Int
+    var sessionDurationSeconds: Double
+    var fpsMedian: Double
+    var fpsMean: Double
+    var fpsP10: Double
+    var gpuMsMedian: Double
+    var worstMsMax: Double
+    var peakRamGB: Double?
+    var peakWrappedMiB: Int?
+    var peakPhysicalMiB: Int?
+    var swapDeltaMiB: Double
+    var gpuErrorsMax: Int
+    var hitchesTotal: Int
+    var manifestRaw: String?
+
+    init?(report: BenchmarkReport, recordedAt: Date = Date()) {
+        guard report.isEligibleBaseline, let key = report.baselineMatchKey else { return nil }
+        self.matchKey = key
+        self.recordedAt = recordedAt
+        self.appVersion = report.build.appVersion
+        self.gitShortSHA = report.build.gitShortSHA
+        self.profile = report.manifest?.profile ?? "default"
+        self.warmCache = report.warmCache
+        self.measuredWindows = report.measuredWindows
+        self.sessionDurationSeconds = report.sessionDurationSeconds
+        self.fpsMedian = report.fpsMedian
+        self.fpsMean = report.fpsMean
+        self.fpsP10 = report.fpsP10
+        self.gpuMsMedian = report.gpuMsMedian
+        self.worstMsMax = report.worstMsMax
+        self.peakRamGB = report.peakRamGB
+        self.peakWrappedMiB = report.peakWrappedMiB
+        self.peakPhysicalMiB = report.peakPhysicalMiB
+        self.swapDeltaMiB = Double(report.telemetry.swapDeltaBytes) / 1_048_576.0
+        self.gpuErrorsMax = report.gpuErrorsMax
+        self.hitchesTotal = report.hitchesTotal
+        self.manifestRaw = report.manifest.map { BenchmarkReport.sanitize($0.rawLine) }
+    }
+}
+
+enum BaselineStore {
+    static let maxEntries = 32
+
+    static let defaultFileURL: URL = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/Hayt/baselines.json")
+
+    static func load(from url: URL = defaultFileURL) -> [String: BaselineSnapshot] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([String: BaselineSnapshot].self, from: data)) ?? [:]
+    }
+
+    @discardableResult
+    static func record(
+        _ report: BenchmarkReport,
+        at url: URL = defaultFileURL,
+        now: Date = Date()
+    ) -> BaselineSnapshot? {
+        guard let snap = BaselineSnapshot(report: report, recordedAt: now) else { return nil }
+        var map = load(from: url)
+        map[snap.matchKey] = snap
+        if map.count > maxEntries {
+            let kept = map.values.sorted { $0.recordedAt > $1.recordedAt }.prefix(maxEntries)
+            map = Dictionary(uniqueKeysWithValues: kept.map { ($0.matchKey, $0) })
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(map) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        return snap
+    }
+
+    static func matching(for report: BenchmarkReport, at url: URL = defaultFileURL) -> BaselineSnapshot? {
+        guard report.warmCache, let key = report.baselineMatchKey else { return nil }
+        guard let snap = load(from: url)[key], snap.warmCache else { return nil }
+        return snap
+    }
+}
+
+struct ExperimentComparison: Equatable {
+    var baseline: BaselineSnapshot
+    var fpsMedian: Double
+    var fpsP10: Double
+    var gpuMsMedian: Double
+    var peakRamGB: Double?
+    var peakWrappedMiB: Int?
+    var peakPhysicalMiB: Int?
+    var gpuErrorsMax: Int
+    var hitchesTotal: Int
+    var fpsDelta: Double
+    var fpsDeltaPct: Double
+    var gpuMsDelta: Double
+    var gpuMsDeltaPct: Double
+    var p10Delta: Double
+    var peakRamDeltaGB: Double?
+    var wrappedDeltaMiB: Int?
+    var physicalDeltaMiB: Int?
+    var fpsCappedNear30: Bool
+    var baselineAgeLabel: String
+
+    var isNetImprovement: Bool {
+        guard gpuErrorsMax == 0 else { return false }
+        if fpsCappedNear30 {
+            return gpuMsDelta <= -0.5
+        }
+        return (fpsDelta >= 0.5 || fpsDeltaPct >= 2.0) || (fpsDelta >= -0.3 && gpuMsDelta <= -1.0)
+    }
+
+    var titleSummary: String {
+        let ramSuffix: String = {
+            guard let d = peakRamDeltaGB, abs(d) >= 0.05 else { return "" }
+            return String(format: ", %+.2f GB RAM", d)
+        }()
+        if fpsCappedNear30 {
+            return String(format: "%.2f med FPS (30-cap; %+.1f ms GPU%@)", fpsMedian, gpuMsDelta, ramSuffix)
+        }
+        return String(
+            format: "%.2f → %.2f med FPS (%+.1f%%, %+.1f ms GPU%@)",
+            baseline.fpsMedian, fpsMedian, fpsDeltaPct, gpuMsDelta, ramSuffix
+        )
+    }
+
+    var compactBannerSummary: String {
+        var parts: [String] = []
+        if fpsCappedNear30 {
+            parts.append("30 fps cap")
+            parts.append(String(format: "%+.1f ms GPU (%+.1f%%)", gpuMsDelta, gpuMsDeltaPct))
+        } else {
+            parts.append(String(format: "%+.1f%% FPS", fpsDeltaPct))
+            parts.append(String(format: "%+.1f ms GPU", gpuMsDelta))
+        }
+        if let d = peakRamDeltaGB, abs(d) >= 0.05 {
+            parts.append(String(format: "%+.2f GB RAM", d))
+        }
+        return "\(parts.joined(separator: " · ")) vs warm baseline (\(baselineAgeLabel))"
+    }
+
+    var markdownTable: String {
+        var lines: [String] = [
+            "### Baseline vs Experiments (Matched Warm Cache)",
+            "",
+            "Matched warm baseline (`\(baseline.profile)`, \(baseline.measuredWindows) windows, recorded \(baselineAgeLabel)):",
+        ]
+        if fpsCappedNear30 {
+            lines.append("_Note: Both runs are near the 30 fps cap — compare GPU time (ms) and RAM for headroom._")
+        }
+        lines.append("")
+        lines.append("| Metric | Baseline (Off) | Experiments (On) | Delta |")
+        lines.append("| --- | ---: | ---: | ---: |")
+        lines.append(String(
+            format: "| Native FPS (median) | %.2f | %.2f | %+.2f (%+.1f%%) |",
+            baseline.fpsMedian, fpsMedian, fpsDelta, fpsDeltaPct
+        ))
+        lines.append(String(
+            format: "| Native FPS (p10) | %.2f | %.2f | %+.2f |",
+            baseline.fpsP10, fpsP10, p10Delta
+        ))
+        lines.append(String(
+            format: "| GPU time (median) | %.1f ms | %.1f ms | %+.1f ms (%+.1f%%) |",
+            baseline.gpuMsMedian, gpuMsMedian, gpuMsDelta, gpuMsDeltaPct
+        ))
+        if let bRam = baseline.peakRamGB, let eRam = peakRamGB, let dRam = peakRamDeltaGB {
+            lines.append(String(
+                format: "| Peak RAM | %.2f GB | %.2f GB | %+.2f GB |",
+                bRam, eRam, dRam
+            ))
+        }
+        if let bw = baseline.peakWrappedMiB, let bp = baseline.peakPhysicalMiB,
+           let ew = peakWrappedMiB, let ep = peakPhysicalMiB,
+           let dw = wrappedDeltaMiB, let dp = physicalDeltaMiB {
+            lines.append(String(
+                format: "| Peak GPU (wrapped / physical) | %d / %d MiB | %d / %d MiB | %+d / %+d MiB |",
+                bw, bp, ew, ep, dw, dp
+            ))
+        }
+        lines.append(String(
+            format: "| GPU errors / hitches | %d / %d | %d / %d | %+d / %+d |",
+            baseline.gpuErrorsMax, baseline.hitchesTotal,
+            gpuErrorsMax, hitchesTotal,
+            gpuErrorsMax - baseline.gpuErrorsMax, hitchesTotal - baseline.hitchesTotal
+        ))
+        return lines.joined(separator: "\n")
+    }
+}
+
+struct ExperimentRecoveryAdvice: Equatable {
+    enum Action: Equatable {
+        case stepDownMeshPull(Settings.MeshPullStep)
+        case turnAllOff
+        case openTroubleshoot
+
+        var buttonTitle: String {
+            switch self {
+            case .stepDownMeshPull(.lowRAM): "Step down to 256 MiB"
+            case .stepDownMeshPull(.safeFull): "Step down to Safe full"
+            case .stepDownMeshPull(.depthOnly): "Step down to Depth only"
+            case .stepDownMeshPull(.full): "Use Full Mesh-Pull"
+            case .turnAllOff: "Turn All Off"
+            case .openTroubleshoot: "Troubleshoot"
+            }
+        }
+    }
+
+    var headline: String
+    var detail: String
+    var primaryAction: Action
+    var secondaryAction: Action?
+
+    static func evaluate(
+        report: BenchmarkReport,
+        comparison: ExperimentComparison?,
+        exitCode: Int?,
+        feedback: ExperimentFeedback?,
+        currentMeshPull: Settings.MeshPullStep?
+    ) -> ExperimentRecoveryAdvice? {
+        let hasGpuError = report.gpuErrorsMax > 0
+        let crashed = (exitCode ?? 0) != 0 || feedback?.stability == .crashed
+        let droppedMesh = (report.meshPull?.totalDropped ?? 0) > 0
+        let badVisuals = feedback?.visuals == .minorGlitches || feedback?.visuals == .broken
+        let regressed = comparison.map { !$0.isNetImprovement && ($0.fpsDelta <= -0.5 || $0.gpuMsDelta >= 1.0) } ?? false
+
+        guard hasGpuError || crashed || droppedMesh || badVisuals || regressed else {
+            return nil
+        }
+
+        let headline: String
+        if crashed {
+            headline = "Run ended unexpectedly with tests active"
+        } else if hasGpuError {
+            headline = "GPU errors detected (\(report.gpuErrorsMax))"
+        } else if droppedMesh {
+            headline = "Mesh-Pull ring dropped geometry"
+        } else if badVisuals {
+            headline = "Visual issue reported"
+        } else {
+            headline = "Slower than your baseline"
+        }
+
+        if let mpStep = currentMeshPull {
+            switch mpStep {
+            case .full:
+                return ExperimentRecoveryAdvice(
+                    headline: headline,
+                    detail: "Try stepping Mesh-Pull down to the 256 MiB ring (or turn all tests off) after reporting this run.",
+                    primaryAction: .stepDownMeshPull(.lowRAM),
+                    secondaryAction: .turnAllOff
+                )
+            case .lowRAM:
+                return ExperimentRecoveryAdvice(
+                    headline: headline,
+                    detail: "Try stepping Mesh-Pull down to Safe full (plain mesh only) or turn all tests off after reporting.",
+                    primaryAction: .stepDownMeshPull(.safeFull),
+                    secondaryAction: .turnAllOff
+                )
+            case .safeFull:
+                return ExperimentRecoveryAdvice(
+                    headline: headline,
+                    detail: "Try stepping Mesh-Pull down to Depth only or turn all tests off after reporting.",
+                    primaryAction: .stepDownMeshPull(.depthOnly),
+                    secondaryAction: .turnAllOff
+                )
+            case .depthOnly:
+                break
+            }
+        }
+
+        if report.activeExperimentTags.count > 1 {
+            return ExperimentRecoveryAdvice(
+                headline: headline,
+                detail: "Report this run in Step 1 first, then turn all tests off or re-test one toggle at a time to isolate the cause.",
+                primaryAction: .turnAllOff,
+                secondaryAction: .openTroubleshoot
+            )
+        }
+
+        return ExperimentRecoveryAdvice(
+            headline: headline,
+            detail: "Report this run in Step 1 first, then turn the test off to return to your baseline.",
+            primaryAction: .turnAllOff,
+            secondaryAction: .openTroubleshoot
+        )
+    }
+}
+
+struct PostSessionCTAState: Equatable {
+    var showExperimentStep: Bool
+    var experimentReported: Bool
+    var metalWatchSubmitted: Bool
+    var isNetImprovement: Bool
+    var hasIssueFeedback: Bool = false
+
+    var pulseExperimentButton: Bool {
+        showExperimentStep && !experimentReported
+    }
+
+    var pulseMetalWatchButton: Bool {
+        isNetImprovement && !hasIssueFeedback && !metalWatchSubmitted && (!showExperimentStep || experimentReported)
+    }
+
+    var experimentButtonTitle: String {
+        experimentReported ? "1. Reported to Hayt" : "1. Report to Hayt ↗"
+    }
+
+    var metalWatchButtonTitle: String {
+        if metalWatchSubmitted {
+            return showExperimentStep ? "2. Submitted to MetalWatch" : "Submitted to MetalWatch"
+        }
+        return showExperimentStep ? "2. Submit to MetalWatch ↗" : "Submit to MetalWatch ↗"
+    }
+}
+
+struct ExperimentFeedback: Equatable {
+    enum VisualsRating: String, CaseIterable, Identifiable {
+        case clean = "Clean — no visual glitches"
+        case minorGlitches = "Minor glitches (flicker, pop-in, or small artifacts)"
+        case broken = "Broken — major artifacts or missing geometry"
+
+        var id: String { rawValue }
+    }
+
+    enum StabilityRating: String, CaseIterable, Identifiable {
+        case smooth = "Crash-free & smooth"
+        case stutters = "Crash-free with stutters or hitches"
+        case crashed = "Crashed, hung, or GPU reset"
+
+        var id: String { rawValue }
+    }
+
+    var visuals: VisualsRating? = nil
+    var stability: StabilityRating? = nil
+    var notes: String = ""
+}
+
+// MARK: - Persistent Session History & Past Log Discovery
+
+struct PastSessionRecord: Codable, Equatable, Identifiable {
+    enum Source: String, Codable, Equatable {
+        case launcherHistory
+        case benchLogs
+        case cliLastSession
+        case imported
+
+        var badgeLabel: String {
+            switch self {
+            case .launcherHistory: "Saved"
+            case .benchLogs: "bench-logs"
+            case .cliLastSession: "CLI"
+            case .imported: "Imported"
+            }
+        }
+    }
+
+    var id: String
+    var recordedAt: Date
+    var source: Source
+    var sourcePath: String?
+    var submittedToMetalWatch: Bool
+    var submittedAt: Date?
+    var report: BenchmarkReport
+
+    var dedupFingerprint: String {
+        let profileOrEff = report.manifest?.effective ?? report.manifest?.profile ?? "default"
+        let fpsKey = Int((report.fpsMedian * 100).rounded())
+        let durKey = Int((report.sessionDurationSeconds / 10).rounded())
+        return "\(profileOrEff)|\(report.totalGameplayWindows)|\(fpsKey)|\(durKey)"
+    }
+}
+
+enum SessionHistoryStore {
+    static let maxEntries = 25
+
+    static let defaultFileURL: URL = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/Hayt/session-history.json")
+
+    static func load(from url: URL = defaultFileURL) -> [PastSessionRecord] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = (try? decoder.decode([PastSessionRecord].self, from: data)) ?? []
+        return decoded.sorted { $0.recordedAt > $1.recordedAt }
+    }
+
+    static func save(_ records: [PastSessionRecord], to url: URL = defaultFileURL) {
+        let sorted = Array(records.sorted { $0.recordedAt > $1.recordedAt }.prefix(maxEntries))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(sorted) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    @discardableResult
+    static func record(
+        report: BenchmarkReport,
+        source: PastSessionRecord.Source = .launcherHistory,
+        sourcePath: String? = nil,
+        submitted: Bool = false,
+        at url: URL = defaultFileURL,
+        now: Date = Date()
+    ) -> PastSessionRecord {
+        let normalizedPath = sourcePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        let candidate = PastSessionRecord(
+            id: UUID().uuidString,
+            recordedAt: now,
+            source: source,
+            sourcePath: normalizedPath,
+            submittedToMetalWatch: submitted,
+            submittedAt: submitted ? now : nil,
+            report: report
+        )
+        var list = load(from: url)
+        var preservedSubmitted = submitted
+        var preservedSubmittedAt: Date? = submitted ? now : nil
+        var preservedID = candidate.id
+        var preservedRecordedAt = now
+
+        list.removeAll { existing in
+            let samePath = normalizedPath != nil && existing.sourcePath == normalizedPath
+            let sameFP = existing.dedupFingerprint == candidate.dedupFingerprint
+            if samePath || sameFP {
+                if existing.submittedToMetalWatch {
+                    preservedSubmitted = true
+                    preservedSubmittedAt = existing.submittedAt ?? now
+                }
+                if samePath {
+                    preservedID = existing.id
+                    preservedRecordedAt = max(existing.recordedAt, now)
+                }
+                return true
+            }
+            return false
+        }
+
+        let final = PastSessionRecord(
+            id: preservedID,
+            recordedAt: source == .imported ? now : preservedRecordedAt,
+            source: source,
+            sourcePath: normalizedPath,
+            submittedToMetalWatch: preservedSubmitted,
+            submittedAt: preservedSubmittedAt,
+            report: report
+        )
+        list.insert(final, at: 0)
+        save(list, to: url)
+        return final
+    }
+
+    @discardableResult
+    static func markSubmitted(
+        _ record: PastSessionRecord,
+        at url: URL = defaultFileURL,
+        now: Date = Date()
+    ) -> [PastSessionRecord] {
+        var list = load(from: url)
+        if let idx = list.firstIndex(where: {
+            $0.id == record.id
+                || (record.sourcePath != nil && $0.sourcePath == record.sourcePath)
+                || $0.dedupFingerprint == record.dedupFingerprint
+        }) {
+            list[idx].submittedToMetalWatch = true
+            list[idx].submittedAt = now
+        } else {
+            var copy = record
+            copy.submittedToMetalWatch = true
+            copy.submittedAt = now
+            list.insert(copy, at: 0)
+        }
+        save(list, to: url)
+        return load(from: url)
+    }
+
+    @discardableResult
+    static func remove(id: String, at url: URL = defaultFileURL) -> [PastSessionRecord] {
+        var list = load(from: url)
+        list.removeAll { $0.id == id }
+        save(list, to: url)
+        return load(from: url)
+    }
+}
+
+enum PastSessionDiscovery {
+    struct LogImportError: Error, LocalizedError, Equatable {
+        var message: String
+        var errorDescription: String? { message }
+    }
+
+    static let maxLogBytes: UInt64 = 64 * 1024 * 1024
+
+    static func defaultCLILastSessionLog(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let xdg = environment["XDG_CACHE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !xdg.isEmpty {
+            return URL(fileURLWithPath: xdg).appendingPathComponent("hayt/last-session.log")
+        }
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
+        return URL(fileURLWithPath: home).appendingPathComponent(".cache/hayt/last-session.log")
+    }
+
+    static func parseFromLogFile(
+        url: URL,
+        hardware: BenchmarkHardware,
+        build: BuildMeta,
+        source: PastSessionRecord.Source = .imported
+    ) -> Result<PastSessionRecord, LogImportError> {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        let target: URL
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            target = url.appendingPathComponent("hayt.log")
+        } else {
+            target = url
+        }
+        guard fm.fileExists(atPath: target.path) else {
+            return .failure(LogImportError(message: "Log file not found: \(target.lastPathComponent)"))
+        }
+        let attrs = (try? fm.attributesOfItem(atPath: target.path)) ?? [:]
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        if fileSize > maxLogBytes {
+            return .failure(LogImportError(message: "Log file is larger than 64 MiB and cannot be imported directly."))
+        }
+        guard let data = try? Data(contentsOf: target) else {
+            return .failure(LogImportError(message: "Could not read log file: \(target.lastPathComponent)"))
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains("metal frame summary") else {
+            return .failure(LogImportError(message: "No gameplay telemetry found in this log (setup or prewarm log)."))
+        }
+
+        let clean = BenchmarkReport.stripANSI(text)
+        var firstTs: Date?
+        var lastTs: Date?
+        for rawLine in clean.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if let ts = BenchmarkReport.parseISOTimestamp(trimmed) {
+                if firstTs == nil { firstTs = ts }
+                lastTs = ts
+            }
+        }
+        let modDate = (attrs[.modificationDate] as? Date) ?? Date()
+        let recordedAt = lastTs ?? modDate
+        let startTs = firstTs ?? recordedAt
+        let endTs: Date? = (firstTs != nil && lastTs != nil && lastTs! > firstTs!) ? lastTs : nil
+        let telemetry = TelemetrySnapshot(
+            startedAt: startTs,
+            endedAt: endTs,
+            peakProcessTreeBytes: 0,
+            initialSwapBytes: 0,
+            peakSwapBytes: 0,
+            peakThermalLevel: 0,
+            powerSource: hardware.powerSource,
+            sampleCount: 0
+        )
+        let parsed = BenchmarkReport.parse(
+            logText: text,
+            telemetry: telemetry,
+            hardware: hardware,
+            build: build,
+            benchmarkModeLaunch: false,
+            launchedExperiments: []
+        )
+        switch parsed {
+        case .ready(let report):
+            let normalized = target.standardizedFileURL.path
+            return .success(
+                PastSessionRecord(
+                    id: UUID().uuidString,
+                    recordedAt: recordedAt,
+                    source: source,
+                    sourcePath: normalized,
+                    submittedToMetalWatch: false,
+                    submittedAt: nil,
+                    report: report
+                )
+            )
+        case .insufficientData(let count):
+            return .failure(LogImportError(message: "Not enough gameplay windows in this log (found \(count), need at least 2)."))
+        }
+    }
+
+    static func discover(
+        historyURL: URL = SessionHistoryStore.defaultFileURL,
+        benchLogsDir: URL,
+        cliLastSessionLog: URL = defaultCLILastSessionLog(),
+        hardware: BenchmarkHardware = .current(),
+        build: BuildMeta,
+        dismissedPaths: Set<String> = [],
+        maxDiskLogs: Int = 25
+    ) -> [PastSessionRecord] {
+        let fm = FileManager.default
+        var results = SessionHistoryStore.load(from: historyURL)
+        var seenPaths = dismissedPaths
+        var seenFingerprints = Set<String>()
+        for rec in results {
+            if let p = rec.sourcePath {
+                seenPaths.insert(URL(fileURLWithPath: p).standardizedFileURL.path)
+            }
+            seenFingerprints.insert(rec.dedupFingerprint)
+        }
+
+        var candidates: [(URL, PastSessionRecord.Source, Date)] = []
+        if let entries = try? fm.contentsOfDirectory(
+            at: benchLogsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            var logEntries: [(URL, Date, UInt64)] = []
+            for entry in entries where entry.pathExtension.lowercased() == "log" {
+                let vals = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let size = UInt64(vals?.fileSize ?? 0)
+                guard size >= 512, size <= maxLogBytes else { continue }
+                let mtime = vals?.contentModificationDate ?? .distantPast
+                logEntries.append((entry, mtime, size))
+            }
+            logEntries.sort { $0.1 > $1.1 }
+            for item in logEntries.prefix(maxDiskLogs) {
+                candidates.append((item.0, .benchLogs, item.1))
+            }
+        }
+
+        if fm.fileExists(atPath: cliLastSessionLog.path) {
+            let vals = try? cliLastSessionLog.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let size = UInt64(vals?.fileSize ?? 0)
+            if size >= 512, size <= maxLogBytes {
+                candidates.append((cliLastSessionLog, .cliLastSession, vals?.contentModificationDate ?? .distantPast))
+            }
+        }
+
+        for (url, source, _) in candidates {
+            let norm = url.standardizedFileURL.path
+            if seenPaths.contains(norm) { continue }
+            seenPaths.insert(norm)
+            if case .success(let rec) = parseFromLogFile(url: url, hardware: hardware, build: build, source: source) {
+                if seenFingerprints.insert(rec.dedupFingerprint).inserted {
+                    results.append(rec)
+                }
+            }
+        }
+
+        results.sort { $0.recordedAt > $1.recordedAt }
+        return results
     }
 }

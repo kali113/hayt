@@ -3,7 +3,6 @@ description = "Hardware-adaptive default profile (chooses Series S or Series X, 
 
 [intent]
 upscaler = "metalfx"
-upscaler_mode = "balanced"
 frame_generation = true
 
 [experimental_overrides]

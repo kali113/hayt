@@ -267,6 +267,19 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(hayt_pgo_gen)]
+        if frame >= 1200 && (frame - 1200).is_multiple_of(1000) {
+            unsafe extern "C" {
+                fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
+                fn __llvm_profile_write_file() -> i32;
+            }
+            // SAFETY: LLVM profile runtime symbols are linked under `-Cprofile-generate`.
+            unsafe {
+                __llvm_profile_set_filename(c"C:\\hayt\\saves\\pgo-guest.profraw".as_ptr());
+                let rc = __llvm_profile_write_file();
+                tracing::info!(frame, rc, "hayt_pgo: flushed guest profile");
+            }
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

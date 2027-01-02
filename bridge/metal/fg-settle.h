@@ -6,7 +6,12 @@ static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_medi
 static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_vec[2][FG_FLOW_LEVELS];
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins, fg_flow_around;
 static id<MTLBuffer> fg_hud_tiles; // wmHudSeen's memory, for this output size
+static id<MTLBuffer> fg_ui_vel; // 8x8 tile UI velocities from wmUiTrack -> wmUiSplat
 static BOOL fg_hud_fresh;
+static id<MTLTexture> fg_prev_ui;
+static NSUInteger fg_prev_ui_w, fg_prev_ui_h;
+static MTLPixelFormat fg_prev_ui_fmt;
+static BOOL fg_prev_ui_valid;
 static NSUInteger fg_flow_w, fg_flow_h, fg_flow_ow, fg_flow_oh, fg_flow_cells;
 static BOOL fg_flow_failed;
 
@@ -49,9 +54,33 @@ static void fg_flow_release(void)
     if (fg_flow_scene) defer_unresident(fg_flow_scene);
     if (fg_flow_bins) defer_unresident(fg_flow_bins);
     if (fg_hud_tiles) defer_unresident(fg_hud_tiles);
+    if (fg_ui_vel) defer_unresident(fg_ui_vel);
     if (fg_flow_around) defer_unresident(fg_flow_around);
-    fg_flow_field = fg_flow_scene = fg_flow_bins = fg_hud_tiles = fg_flow_around = nil;
+    if (fg_prev_ui) defer_unresident(fg_prev_ui);
+    fg_flow_field = fg_flow_scene = fg_flow_bins = fg_hud_tiles = fg_ui_vel = fg_flow_around = nil;
+    fg_prev_ui = nil;
+    fg_prev_ui_w = fg_prev_ui_h = 0;
+    fg_prev_ui_fmt = MTLPixelFormatInvalid;
+    fg_prev_ui_valid = NO;
     fg_flow_w = fg_flow_h = fg_flow_ow = fg_flow_oh = fg_flow_cells = 0;
+}
+
+static id<MTLTexture> fg_prev_ui_ensure(NSUInteger outW, NSUInteger outH, MTLPixelFormat fmt)
+{
+    if (fg_prev_ui && fg_prev_ui_w == outW && fg_prev_ui_h == outH && fg_prev_ui_fmt == fmt) return fg_prev_ui;
+    if (fg_prev_ui) defer_unresident(fg_prev_ui);
+    fg_prev_ui = nil;
+    fg_prev_ui_valid = NO;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:outW height:outH mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModePrivate;
+    fg_prev_ui = [device newTextureWithDescriptor:d];
+    if (!fg_prev_ui) return nil;
+    make_resident(fg_prev_ui);
+    fg_prev_ui_w = outW;
+    fg_prev_ui_h = outH;
+    fg_prev_ui_fmt = fmt;
+    return fg_prev_ui;
 }
 
 static id<MTLComputePipelineState> fg_flow_kernel(id<MTLLibrary> lib, NSString *name, int radius, bool top, bool finest)
@@ -126,10 +155,12 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
         fg_flow_scene = [device newBufferWithLength:256 + ((outW + 7) / 8) * ((outH + 7) / 8) * 16 options:MTLResourceStorageModePrivate];
         fg_flow_bins = [device newBufferWithLength:18 * 256 * 4 options:MTLResourceStorageModePrivate];
         fg_hud_tiles = [device newBufferWithLength:((outW + 7) / 8) * ((outH + 7) / 8) * 12 options:MTLResourceStorageModePrivate];
+        fg_ui_vel = [device newBufferWithLength:((outW + 7) / 8) * ((outH + 7) / 8) * 4 options:MTLResourceStorageModePrivate];
         fg_hud_fresh = YES;
         fg_flow_around = [device newBufferWithLength:cells * 8 options:MTLResourceStorageModePrivate];
-        ok = fg_flow_field && fg_flow_scene && fg_flow_bins && fg_hud_tiles && fg_flow_around;
+        ok = fg_flow_field && fg_flow_scene && fg_flow_bins && fg_hud_tiles && fg_ui_vel && fg_flow_around;
         if (fg_hud_tiles) make_resident(fg_hud_tiles);
+        if (fg_ui_vel) make_resident(fg_ui_vel);
         if (fg_flow_around) make_resident(fg_flow_around);
         if (fg_flow_field) make_resident(fg_flow_field);
         if (fg_flow_scene) make_resident(fg_flow_scene);

@@ -37,6 +37,9 @@ pub(super) enum Address {
     ViewAddresses,
     Marks,
     ViewWrites,
+    /// A lowered mesh-pull compute stage's per-draw record or scratch ring slot
+    /// (`t247` / `u246`), patched by the Metal bridge at submit time.
+    Pull,
     /// Nothing of ours or the title's.
     Nothing,
 }
@@ -103,6 +106,8 @@ impl StagePlan {
             let title_slot = views.clone().find(|(_, at)| *at == index).map(|(slot, _)| *slot);
             steps.push(Step::Address(match (title_slot, param.kind) {
                 (Some(hayt_shader::emit::VIEW_STRIDES), ParamKind::Srv) => Address::Strides,
+                (Some(hayt_shader::emit::PULL_RECORD), ParamKind::Srv)
+                | (Some(hayt_shader::emit::PULL_RING), ParamKind::Uav) => Address::Pull,
                 (Some(SLOT_TABLES), ParamKind::Srv) => Address::Lists,
                 (Some(SLOT_SHIFTS), ParamKind::Srv) => Address::Shifts,
                 (Some(s), ParamKind::Srv) => match crate::shader_replace::structure_view(host, s) {

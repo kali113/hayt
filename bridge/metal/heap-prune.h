@@ -57,7 +57,9 @@ static void keep_heaps(NSUInteger out[3])
 static void prune_empty_tex_heaps(void)
 {
     static _Atomic u64 last_say;
-    if (getenv("HAYT_METAL_MEMLOG")) {
+    static int memlog_on = -1;
+    if (memlog_on < 0) memlog_on = getenv("HAYT_METAL_MEMLOG") != NULL;
+    if (memlog_on) {
         u64 n = now_ns(), l = atomic_load(&last_say);
         if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); tex_census_say(); }
     }

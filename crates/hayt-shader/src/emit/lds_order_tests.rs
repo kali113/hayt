@@ -68,6 +68,10 @@ const ORDER: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
+    mesh_pull: false,
+    mesh_pull_clip: false,
+    pull_keep: None,
+    mesh_pull_once: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

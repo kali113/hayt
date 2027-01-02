@@ -1,0 +1,94 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  label-experiment-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const title = issue.title || '';
+            const body = issue.body || '';
+            const existing = new Set((issue.labels || []).map(l => l.name));
+
+            const isExperiment =
+              existing.has('experiment') ||
+              title.startsWith('[Experiment Test]') ||
+              title.startsWith('[M1/M2 Mesh-Pull Test]') ||
+              body.includes('hayt-experiment-card:') ||
+              body.includes('Hayt.app Speed Boost Tests');
+            if (!isExperiment) {
+              core.info('Not an experiment report issue; skipping auto-labeling.');
+              return;
+            }
+
+            const toAdd = new Set(['experiment', 'benchmark']);
+            if (body.includes('hayt-experiment-card:') || body.includes('Hayt.app Speed Boost Tests')) {
+              toAdd.add('launcher-card');
+            }
+            if (body.includes('### Baseline vs Experiments (Matched Warm Cache)')) {
+              toAdd.add('has-baseline');
+            }
+
+            // Detect Apple GPU family strictly from manifest or launcher provenance marker.
+            const famMatch =
+              body.match(/host=apple(\d+)\//i) ||
+              body.match(/hayt-experiment-card:\s*apple(\d+)/i);
+            if (famMatch) {
+              const fam = parseInt(famMatch[1], 10);
+              if (fam === 7 || fam === 8) toAdd.add('apple7-8');
+              else if (fam === 9) toAdd.add('apple9');
+              else if (fam === 10) toAdd.add('apple10');
+            }
+
+            // Strictly allowlist experiment flags before adding labels.
+            const ALLOWED_EXPERIMENTS = [
+              'mesh-pull',
+              'rect-vertex',
+              'bounds-gfx',
+              'native-f16',
+              'direct-indirect',
+              'clamp-barrier',
+              'native-lod-bias',
+              'nofence',
+              'rt-lane',
+              'direct-textures',
+              'target-evict-any',
+              'first-level',
+            ];
+            const expLineMatch = body.match(/\*\*Active Experiments:\*\*\s*([^\n]+)/i);
+            const expText = expLineMatch ? expLineMatch[1].toLowerCase() : '';
+            for (const flag of ALLOWED_EXPERIMENTS) {
+              if (expText.includes(flag)) {
+                toAdd.add(`exp:${flag}`);
+              }
+            }
+            if (body.includes('Compute Mesh-Pull:') || title.startsWith('[M1/M2 Mesh-Pull Test]')) {
+              toAdd.add('exp:mesh-pull');
+            }
+            if (body.includes('Rectangle Vertex Path:')) {
+              toAdd.add('exp:rect-vertex');
+            }
+
+            const labels = Array.from(toAdd).filter(l => !existing.has(l));
+            if (labels.length === 0) {
+              core.info('All matching labels already applied.');
+              return;
+            }
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              labels,
+            });
+            core.info(`Added labels: ${labels.join(', ')}`);

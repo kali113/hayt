@@ -86,12 +86,22 @@ open Hayt.app
 
 ## Developing & changing code
 
-- **Branching & PRs:** Always branch off `main`. The `main` branch is protected by repository rulesets: changes require a pull request, CODEOWNER approval, resolved review threads, an up-to-date branch, and passing Linux + macOS CI checks.
+- **Branching & PRs:** Always branch off `main`. The `main` branch is protected by repository rulesets: changes require a pull request, CODEOWNER approval, resolved review threads, and passing Linux CI (`.github/workflows/ci.yml`). Tier 3 macOS host tests (`sh tools/tests/run-host.sh`) are run locally on Apple Silicon before merging (only after the read-only diff audit for external/fork PRs), with `.github/workflows/macos-ci.yml` kept as a manual `workflow_dispatch` fallback.
 - **External PR & fork branch security audit:** Before fetching, checking out, building, running local A/B benchmarks, or approving CI on any external/fork PR or third-party branch, read the complete diff via read-only inspection (`gh pr diff` or GitHub UI) and verify it contains no malicious, obfuscated, or out-of-scope code (pay special attention to `.github/workflows/`, `build.rs`, `Cargo.toml`/`Cargo.lock` dependency changes, proc macros, shell scripts, `xtask`, and Swift/Obj-C bridge code). Stop and report anything suspicious before pulling or executing code.
 - **Configuration & bridge discipline:**
   - Register every user-facing `HAYT_*` variable in `crates/hayt-core/src/run_config.rs` (never scatter ad-hoc `getenv()` defaults in shell scripts).
   - Put Apple GPU / RAM / macOS / runtime rules in `HardwarePolicy` (`crates/hayt-core/src/run_config.rs`).
-  - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 42) and verify with `sh tools/tests/bridge-abi-parity.sh`.
+  - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 43) and verify with `sh tools/tests/bridge-abi-parity.sh`.
+- **Hardware-gated opt-in tests & tester discovery:** When adding an opt-in flag or path targeting a specific Apple GPU family (or RAM/macOS tier) that is not yet proven across all hardware lines, add it to the unified **Help Improve Hayt** card (`ExperimentID` / `ExperimentCatalog` in `apps/launcher/Launch.swift`) following the standard flow:
+  - Hardware-gate eligibility strictly to the target family/tier so users on unaffected or already-confirmed configurations are never spammed, and never leak env vars or report lines when off.
+  - Use flat non-button `TestMetaTag` labels (`Shader refresh` / `Instant`), native segmented/switch controls, 1-click **Try all recommended** and **Turn All Off** actions, `BenchmarkReport` telemetry/tag reporting with a sanitized text-only **Report to Hayt ↗** GitHub issue flow, and family-aware rollback in `crates/hayt-core/src/diagnose.rs` (Rule 3c).
+  - Add launcher (`tools/tests/Launcher.swift`), report (`tools/tests/BenchmarkReportTests.swift`), and `diagnose.rs` unit tests verifying the gating matrix, zero leak when off, and accurate rollback detection.
+- **Launcher UI design system (`apps/launcher/Style.swift`, enforced by `cargo xtask policy`):**
+  - Keep all palette colors (`spice`, `spiceGlow`, `copper`, `ibad`, `obsidian`, `basalt`, `basaltRaised`, `coralAlert`, `amberWarn`) and shared typography tokens (`LauncherType`) centralized in `apps/launcher/Style.swift` (do not hardcode `Color(red: ...)` in view files).
+  - Always use `@ViewState` (never raw `@State`) in `apps/launcher/*.swift` so Command Line Tools-only builds on macOS 27 stay green without Xcode.
+  - Keep all custom `ButtonStyle` definitions (`Primary`, `SecondaryCapsule`, `CompactPrimary`, `CompactSecondary`, `DestructiveCapsule`, `HeroPlayButton`, `ControlButton`, `ControlPrimary`, `ControlIconButton`, `SelectableChipButton`, `LauncherLink`) in `apps/launcher/Style.swift`, each with `.onHover` feedback and `.pointerStyle(.link)` (never `.buttonStyle(.link | .borderless | .bordered | .borderedProminent)`).
+  - Use `LauncherLink(.accent | .utility | .subtle | .destructive)`, `LauncherExternalLink`, `HeroLinkPill`, `SidebarLink`, `LauncherIconLink`, `LauncherDisclosureButton`, or `LauncherSectionDisclosure` for inline links, external links, and disclosures (never raw `Link()` outside `Style.swift` or raw `DisclosureGroup`).
+  - Use `HaytDropdown` for dropdown menus (with keyboard Up/Down/Return navigation), `HaytSegmentedControl` for segmented bars, `.haytTextField()` for text inputs, and `InlineBanner` for confirmations (never raw `NSPopUpButton`, SwiftUI `Picker()`, `.textFieldStyle(.roundedBorder)`, or native `.alert()`).
 - **Build commands:**
   - Host CLI: `cargo build --release -p hayt-cli`
   - Guest runtime (ARM64EC for ARM64 Wine / `x86_64` for Mast): `cargo build --release -p hayt --target arm64ec-pc-windows-msvc` or `--target x86_64-pc-windows-gnullvm`

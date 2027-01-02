@@ -713,6 +713,23 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    // And compute mesh-pull (`HAYT_METAL_MESH_PULL`, `_MORE=clip`, `_LEAN=reads,f16`, `_ONCE=1`); off, nothing.
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull");
+        h.update(&[u8::from(options.mesh_pull_clip)]);
+        if let Some(keep) = options.pull_keep {
+            h.update(&[1 + u8::from(keep.half), keep.count]);
+            h.update(&keep.masks[..usize::from(keep.count).min(keep.masks.len())]);
+        }
+        if options.mesh_pull_once {
+            h.update(b"once");
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the float shortcuts (`HAYT_FAST_MATH=1`); off, nothing.
     let key = if options.fast_math {
         let mut h = blake3::Hasher::new();
@@ -826,6 +843,22 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.rect_vertices {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"rect vertices 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.own_reads {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"own reads 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -846,6 +879,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"air bounds check");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.air_bounds_graphics_only {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"air bounds graphics only");
         *h.finalize().as_bytes()
     } else {
         key
@@ -979,6 +1020,9 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         meet_together: crate::mac_switches::meet_together(),
         first_lane: crate::mac_switches::first_lane(),
         typed_fuse: crate::mac_switches::typed_fuse(),
+        // Only for a vertex shader's second translation (`Shader::translate_rectangles`).
+        rect_vertices: false,
+        own_reads: crate::mac_switches::nofence(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HAYT_HALVES_WHOLE_WAVE_LDS`).
@@ -1005,10 +1049,15 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         agx_fast_valu: crate::mac_switches::agx_fast_valu(),
         air_direct: crate::mac_switches::air_direct(),
         air_bounds_check: crate::mac_switches::air_bounds_check(),
+        air_bounds_graphics_only: crate::mac_switches::air_bounds_graphics_only(),
         native_atomics: crate::mac_switches::native_atomics(),
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         reflection_limit: None,
+        mesh_pull: false,
+        mesh_pull_clip: false,
+        pull_keep: None,
+        mesh_pull_once: false,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -1169,6 +1218,12 @@ pub(crate) fn host_shader_with_path(
     {
         options.air_bounds_check = true;
         tracing::info!(hash = %hash16, "selective Direct-AIR buffer bounds check enabled");
+    }
+    if options.own_reads {
+        options.own_reads = crate::mac_switches::nofence_for_hash(&hash16);
+        if options.own_reads {
+            tracing::info!(hash = %hash16, "HAYT_NOFENCE: own_reads pass enabled for compute shader");
+        }
     }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
@@ -2286,6 +2341,17 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_keys_on_rect_vertices() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { rect_vertices: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { rect_vertices: false, ..off })
+        );
+    }
+
+    #[test]
     fn the_cache_keys_on_halves_group_skip() {
         let off = hayt_shader::emit::Options::default();
         let on = hayt_shader::emit::Options { halves_group_skip: true, ..off };
@@ -2293,6 +2359,30 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(hayt_shader::emit::Options { halves_group_skip: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_air_bounds_graphics_only() {
+        let off = hayt_shader::emit::Options::default();
+        let all = hayt_shader::emit::Options { air_bounds_check: true, ..off };
+        let gfx = hayt_shader::emit::Options { air_bounds_graphics_only: true, ..off };
+        assert_ne!(translation_build(off), translation_build(gfx));
+        assert_ne!(translation_build(all), translation_build(gfx));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { air_bounds_graphics_only: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_own_reads() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { own_reads: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { own_reads: false, ..off })
         );
     }
 }

@@ -69,10 +69,18 @@ static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
 /// so static top-level hashing invalidates whenever any referenced bottom level changes.
 static NEXT_BLAS_EPOCH: AtomicU64 = AtomicU64::new(1);
 static TLAS_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Refits promoted to full builds because the target AS had not been submitted
+/// or was built before a GPU error (`[0]` = BLAS, `[1]` = TLAS).
+static REFIT_PROMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[inline]
 fn next_blas_epoch() -> u64 {
     NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn refit_ready_state(submitted: bool, built_errors: u64, cur_errors: u64) -> bool {
+    submitted && built_errors != u64::MAX && built_errors == cur_errors
 }
 
 /// A Metal acceleration structure: released, once no list may still name it, when the last
@@ -85,6 +93,8 @@ pub(crate) struct Object {
     pub(crate) size: u64,
     /// The list segment that builds it (or copies into it) has been handed to the GPU's queue.
     submitted: std::sync::atomic::AtomicBool,
+    /// `m.errors()` count when its most recent full build or copy was recorded (`u64::MAX`: never).
+    built_errors: AtomicU64,
     /// Mutation epoch for static top-level build skipping.
     mutated_epoch: AtomicU64,
 }
@@ -100,8 +110,24 @@ impl Object {
             id: made.resource_id,
             size,
             submitted: std::sync::atomic::AtomicBool::new(false),
+            built_errors: AtomicU64::new(u64::MAX),
             mutated_epoch: AtomicU64::new(next_blas_epoch()),
         }))
+    }
+
+    #[inline]
+    fn mark_built(&self, cur_errors: u64) {
+        self.built_errors.store(cur_errors, Ordering::Release);
+        self.submitted.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn refit_ready(&self, cur_errors: u64) -> bool {
+        refit_ready_state(
+            self.submitted.load(Ordering::Acquire),
+            self.built_errors.load(Ordering::Acquire),
+            cur_errors,
+        )
     }
 
     #[inline]
@@ -435,6 +461,9 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
             for &(operand, va, bytes) in p.fixes.iter().filter(|f| (base..base + RT_GEOMETRY).contains(&f.0)) {
                 let operand = RT_POSITIONS_HEAD + operand - base;
                 stream.fix_place(operand, operand + 1, va, bytes);
+                if wide() {
+                    read_beside(va, bytes);
+                }
             }
         }
         first += words[7];
@@ -1647,7 +1676,9 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         count(C_NO_MEMORY, 1);
         return Vec::new();
     };
+    stream.lane_open();
     stream.rt_copy(object.handle, from.object.handle, compacting);
+    object.mark_built(m.errors());
     STAGE3[2].fetch_add(1, Ordering::Relaxed);
     if compacting {
         STAGE3[3].fetch_add(1, Ordering::Relaxed);
@@ -1714,7 +1745,8 @@ fn stand_in(m: &Metal) -> Option<&'static StandIn> {
             tracing::warn!(at, "metal rt: the stand-in bottom level's build was refused; no Metal structure is built");
             return None;
         }
-        object.submitted.store(true, Ordering::Relaxed);
+        object.mark_built(m.errors());
+        object.submitted.store(true, Ordering::Release);
         Some(StandIn { object, vertices })
     })
     .as_ref()
@@ -2170,6 +2202,8 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
         }
     }
     for (slot, place, ask) in copies {
+        stream.lane_open();
+        written_beside(ask, 4);
         stream.copy((sizes.buffer.handle(), slot), (place.handle, place.offset), 4);
         stream.fix_place(2, 3, ask, 4);
         written.push(ask);
@@ -2251,6 +2285,123 @@ fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
     }
     let phase = ((dest >> 8).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32 % interval;
     (u64::from(previous) + u64::from(phase) + 1) % u64::from(interval) == 0
+}
+
+/// Structure calls recorded: builds touching layer memory alone, builds reading title memory,
+/// title copies of a compacted size, other copies that wait, and graphics draws that joined the
+/// lane (`HAYT_MTL4_RT_LANE`).
+static LANE_CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Title memory written beside the list: compacted sizes ([`answer`]) and the title's own copies of them.
+/// Each entry packs the virtual address in bits 16..64 and dword count in bits 0..16.
+static BESIDE: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static BESIDE_N: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn written_beside(va: u64, len: u64) {
+    let n = BESIDE_N.fetch_add(1, Ordering::Relaxed) as usize % BESIDE.len();
+    BESIDE[n].store(va << 16 | len.div_ceil(4).min(0xffff), Ordering::Relaxed);
+}
+
+/// Whether one of the last ranges written beside the list overlaps `[va, va + len)`.
+pub(crate) fn beside_in(va: u64, len: u64) -> bool {
+    crate::mac_switches::metal_rt_lane()
+        && BESIDE.iter().map(|r| r.load(Ordering::Relaxed)).any(|r| {
+            r != 0 && r >> 16 < va.saturating_add(len) && va < (r >> 16).saturating_add(4 * (r & 0xffff))
+        })
+}
+
+/// 64 KiB pages read by passes running beside the list (`HAYT_MTL4_RT_LANE=2`), double-buffered per frame.
+static READ_PAGES: [[AtomicU64; 1024]; 2] = [const { [const { AtomicU64::new(0) }; 1024] }; 2];
+static READ_NOW: AtomicU64 = AtomicU64::new(0);
+
+fn pages_of(va: u64, len: u64) -> impl Iterator<Item = (usize, u64)> {
+    (va >> 16..=(va.saturating_add(len.max(1) - 1)) >> 16).map(|p| ((p >> 6) as usize % 1024, 1 << (p & 63)))
+}
+
+fn read_beside(va: u64, len: u64) {
+    let now = &READ_PAGES[READ_NOW.load(Ordering::Relaxed) as usize % 2];
+    for (word, bit) in pages_of(va, len) {
+        now[word].fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
+/// Whether `[va, va + len)` overlaps any 64 KiB page read beside the list in this frame or the previous one.
+pub(crate) fn read_beside_in(va: u64, len: u64) -> bool {
+    crate::mac_switches::metal_rt_lane_wide()
+        && (len > 1 << 26
+            || pages_of(va, len).any(|(word, bit)| READ_PAGES.iter().any(|f| f[word].load(Ordering::Relaxed) & bit != 0)))
+}
+
+/// Rotates the per-frame read-page tracking bitset once per frame.
+pub(crate) fn lane_frame() {
+    if crate::mac_switches::metal_rt_lane_wide() {
+        let next = READ_NOW.load(Ordering::Relaxed) + 1;
+        READ_PAGES[next as usize % 2].iter().for_each(|w| w.store(0, Ordering::Relaxed));
+        READ_NOW.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Whether decode/position passes and companion dispatches are also marked beside the list (`HAYT_MTL4_RT_LANE=2`).
+pub(crate) fn wide() -> bool {
+    crate::mac_switches::metal_rt_lane_wide() && lanes()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Beside {
+    /// Runs beside the list: only programs that trace a structure read what it writes.
+    With,
+    /// Independent of lane work: runs ahead of waiting lane parts so they remain coalesced.
+    Ahead,
+}
+
+/// Companion compute programs interleaved with structure builds (adapted from Silica `f2c12ec8`).
+pub(crate) fn beside_program(hash: &str) -> Option<Beside> {
+    match hash.get(..16)? {
+        "e30970f1727063fd" => Some(Beside::With),
+        "969c1cef8b783b39" => Some(Beside::Ahead),
+        _ => None,
+    }
+}
+
+/// Classifies a title buffer copy of `len` bytes from `src` to `dst` as `(beside, waits)`.
+pub(crate) fn title_copy(dst: u64, src: u64, len: u64) -> (bool, bool) {
+    if !crate::mac_switches::metal_rt_lane() {
+        return (false, false);
+    }
+    let (from, to) = (beside_in(src, len), beside_in(dst, len) || read_beside_in(dst, len));
+    let beside = from && len <= 256 && lanes();
+    if beside {
+        written_beside(dst, len);
+        LANE_CALLS[2].fetch_add(1, Ordering::Relaxed);
+    } else if from || to {
+        LANE_CALLS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    (beside, !beside && (from || to))
+}
+
+/// Whether the next structure call may mark its builds (`HAYT_MTL4_RT_LANE`).
+pub(crate) fn lanes() -> bool {
+    crate::mac_switches::metal_rt_lane() && !crate::mac_switches::metal_rt_view()
+}
+
+pub(crate) fn draw_joined(hash: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    LANE_CALLS[4].fetch_add(1, Ordering::Relaxed);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            hash,
+            "metal rt: a draw's program traces rays: render pass waits for the async RT lane (HAYT_MTL4_RT_LANE)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pages_read_beside_are_told_by_their_bits() {
+    let of = |va, len| pages_of(va, len).collect::<Vec<_>>();
+    assert_eq!(of(0x1_0000, 1), [(0, 2)]);
+    assert_eq!(of(0x1_FFFF, 2), [(0, 2), (0, 4)], "over the edge of a page");
+    assert_eq!(of(0x3F_0000, 0x1_0001), [(0, 1 << 63), (1, 1)]);
+    assert_eq!(of(0xB8_B728_0000, 0), of(0xB8_B728_0000, 1));
 }
 
 /// A job placed: its geometries' words and their fix-ups, its triangles.
@@ -2447,6 +2598,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         for p in &d.passes {
             stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
+            if wide() {
+                read_beside(p.va, p.len);
+            }
             match p.pass {
                 RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
                 RtPass::Positions => {
@@ -2467,6 +2621,16 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             _ => None,
         })
         .collect();
+    // `HAYT_MTL4_RT_LANE`: what follows touches memory of this layer alone (the passes above copied what the builds
+    // read of the title's), so it may run beside what follows on the Metal 4 command path. Not where a geometry is read
+    // directly in title memory.
+    if placed.iter().all(|p| p.fixes.is_empty()) {
+        LANE_CALLS[0].fetch_add(1, Ordering::Relaxed);
+        stream.lane_open();
+    } else {
+        LANE_CALLS[1].fetch_add(1, Ordering::Relaxed);
+        stream.lane_refuse();
+    }
     let mut sized = descs.into_iter();
     let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
     // Defer compacted-size queries and top-level side-buffer copies past the build loop so
@@ -2522,6 +2686,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let standing = raw_standing
             .filter(|s| s.top == job.top && !s.empty && !s.shared && s.usage == desc.usage && s.object.size >= desc.size)
             .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= room));
+        let cur_errors = m.errors();
         let tlas_hash = if job.top && crate::mac_switches::metal_rt_skip_static_tlas() && !crate::mac_switches::metal_rt_view() {
             let map = map_read();
             let hash = hash_tlas_inputs(desc.usage, &job.instances, |at| {
@@ -2531,6 +2696,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             });
             drop(map);
             if let Some(ref s) = standing
+                && s.object.refit_ready(cur_errors)
                 && s.tlas_hash == Some(hash)
                 && s.members == room as u64
                 && ((ordered && s.side.is_some()) || (!ordered && s.data.is_some()))
@@ -2546,7 +2712,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
-        let eligible = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let layout_eligible = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let blas_ready = standing.as_ref().is_some_and(|s| s.object.refit_ready(cur_errors));
+        if layout_eligible && !blas_ready {
+            REFIT_PROMOTED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        let eligible = layout_eligible && blas_ready;
         let previous = standing.as_ref().map_or(0, |s| s.updates);
         let refresh = eligible && refresh_due(job.dest, previous, refresh_interval());
         let refit = eligible && !refresh;
@@ -2563,7 +2734,11 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
         }
         let standing_slot = standing.as_ref().and_then(|s| s.compacted.clone());
-        let stood = standing.as_ref().and_then(|s| Some((s.places.clone()?, s.updates)));
+        let tlas_ready = standing.as_ref().is_some_and(|s| s.object.refit_ready(cur_errors));
+        if job.top && !rehydrate && top_refits() > 0 && standing.as_ref().is_some_and(|s| s.places.is_some()) && !tlas_ready {
+            REFIT_PROMOTED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let stood = standing.as_ref().filter(|_| tlas_ready).and_then(|s| Some((s.places.clone()?, s.updates)));
         let object = match standing {
             Some(s) => {
                 count(C_IN_PLACE, 1);
@@ -2610,6 +2785,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             let (how, scratch) = if refits.is_some() { (RT_REFIT, desc.refit_scratch.max(256)) } else { (0, desc.scratch) };
             stream.build_top(object.handle, desc.usage | how, scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
+            if refits.is_none() {
+                object.mark_built(cur_errors);
+            }
             count(C_TOPS, 1);
             let built = Arc::new(Built {
                 object, top: true, empty: false, shared: false, usage: desc.usage,
@@ -2633,6 +2811,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 stream.build_bottom(object.handle, desc.usage | RT_REFIT, desc.refit_scratch.max(256), unmapped, &words);
             } else {
                 stream.build_bottom(object.handle, desc.usage, desc.scratch, unmapped, &words);
+                object.mark_built(cur_errors);
             }
             object.bump_epoch();
             for (operand, at, len) in fixes {
@@ -2664,6 +2843,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     for (src, dst, bytes) in pending_side_copies {
         stream.copy(src, dst, bytes);
     }
+    // Close only the narrow lane mark so flush_batch's second record_jobs call stays inside an outer wide mark.
+    stream.lane_close_narrow();
     publish_batch(&mut pending);
     kept
 }
@@ -2986,7 +3167,8 @@ fn empty(m: &Metal) -> Option<&'static Empty> {
             tracing::warn!(at, "metal rt: the empty top level's build was refused");
             return None;
         }
-        object.submitted.store(true, Ordering::Relaxed);
+        object.mark_built(m.errors());
+        object.submitted.store(true, Ordering::Release);
         Some(Empty { object, data })
     })
     .as_ref()
@@ -3009,7 +3191,7 @@ pub(crate) fn handed_over(kept: &[Kept]) {
     AHEAD[0].fetch_add(1, Ordering::Relaxed);
     for k in kept {
         if let Kept::Building(b) = k {
-            let before = b.object.submitted.swap(true, Ordering::Relaxed);
+            let before = b.object.submitted.swap(true, Ordering::AcqRel);
             if !before && b.places.is_some() && b.updates > 0 {
                 AHEAD[4].fetch_add(1, Ordering::Relaxed);
             }
@@ -3242,6 +3424,13 @@ pub(crate) fn tick() {
     if crate::mac_switches::metal_rt_skip_static_tlas() {
         tracing::info!("metal rt: static top-level skips (HAYT_METAL_RT_SKIP_STATIC_TLAS): {}", TLAS_SKIPS.load(Ordering::Relaxed));
     }
+    if crate::mac_switches::metal_rt_lane() {
+        let [beside, inline, copies, waits, draw_joins] = [0, 1, 2, 3, 4].map(|k: usize| LANE_CALLS[k].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "metal rt: marked to run beside the list: {beside} structure calls, {copies} title copies of a compacted size; \
+             in its order: {inline} calls that read title memory, {waits} other copies that wait, {draw_joins} draw joins (HAYT_MTL4_RT_LANE)"
+        );
+    }
     if crate::mac_switches::metal_rt_coalesce_calls() {
         tracing::info!(
             "metal rt: coalesced calls (HAYT_METAL_RT_COALESCE_CALLS): {} calls merged into {} flushes",
@@ -3274,6 +3463,13 @@ pub(crate) fn tick() {
         "metal rt: order: {} segments with structures handed to the queue; top levels built ahead of a bottom level's build {} ({} such bottom levels); structures traced or copied from ahead of their own build {}; top levels refitted ahead of their first build {}",
         ahead[0], ahead[1], ahead[2], ahead[3], ahead[4]
     );
+    let rp = [REFIT_PROMOTED[0].load(Ordering::Relaxed), REFIT_PROMOTED[1].load(Ordering::Relaxed)];
+    if rp != [0, 0] {
+        tracing::info!(
+            "metal rt: refits promoted to full build (unsubmitted or post-error): bottom {}, top {}",
+            rp[0], rp[1]
+        );
+    }
     let s3: [u64; 7] = std::array::from_fn(|i| STAGE3[i].load(Ordering::Relaxed));
     if s3.iter().any(|&n| n != 0) || refit_on() || copy_on() {
         tracing::info!(
@@ -3870,5 +4066,23 @@ mod tests {
         assert_eq!(imm_big.len(), 4 + 6);
         assert_eq!(imm_big[0].dest, 0x20000);
         assert_eq!(imm_big[4].dest, 0x20000 + 4 * 0x100);
+    }
+
+    #[test]
+    fn refit_ready_state_tracks_submission_and_errors() {
+        // Fresh object: never built, not submitted.
+        assert!(!refit_ready_state(false, u64::MAX, 0));
+        // Submitted flag without a recorded full build.
+        assert!(!refit_ready_state(true, u64::MAX, 0));
+        // Full build recorded, not yet handed over to the queue.
+        assert!(!refit_ready_state(false, 0, 0));
+        // Full build handed over with no intervening GPU error.
+        assert!(refit_ready_state(true, 0, 0));
+        // GPU error bumped after the build was recorded -> force full rebuild.
+        assert!(!refit_ready_state(true, 0, 1));
+        // Recovery full build recorded under error count 1, not yet handed over.
+        assert!(!refit_ready_state(false, 1, 1));
+        // Recovery full build handed over under error count 1 -> ready again.
+        assert!(refit_ready_state(true, 1, 1));
     }
 }

@@ -7,50 +7,94 @@
 static _Atomic u64 tex_heap_free_gen = 1;
 
 static void conc_drop(u64 handle);
+static void release_handle_one(u64 handle, int *any_heap_tex, int *any_from_heap)
+{
+    if (!handle) return;
+    conc_drop(handle);
+    shadowRelease(handle);
+    id object = (__bridge_transfer id)(void *)(uintptr_t)handle;
+    // Mutually-exclusive Metal protocol dispatch avoids 5-6 conformsToProtocol checks per handle.
+    if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+        id<MTLTexture> tex = (id<MTLTexture>)object;
+        int from_heap = tex.heap != nil;
+        // Texture views and typed buffer views inherit residency from their parent resource.
+        int is_view = tex.parentTexture != nil || tex.buffer != nil;
+        if (!from_heap && !is_view) {
+            unresident(tex);
+            atomic_fetch_sub(&mem_tex, (long long)tex.allocatedSize);
+        } else if (from_heap) {
+            *any_heap_tex = 1;
+            *any_from_heap = 1;
+        }
+    } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
+        id<MTLBuffer> buf = (id<MTLBuffer>)object;
+        int from_heap = buf.heap != nil;
+        if (!from_heap) {
+            unresident(buf);
+            atomic_fetch_sub([buf.label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)buf.length);
+        } else {
+            *any_from_heap = 1;
+            direct_released_buffer(buf);
+        }
+    } else if ([object conformsToProtocol:@protocol(MTLHeap)]) {
+        id<MTLHeap> h = (id<MTLHeap>)object;
+        unresident(h);
+        if (h.type == MTLHeapTypePlacement) {
+            atomic_fetch_sub(&placed_heaps, 1);
+            atomic_fetch_sub(&placed_heap_bytes, (long long)h.size);
+        }
+    } else if ([object conformsToProtocol:@protocol(MTLAllocation)]) {
+        unresident(object);
+    }
+    object = nil;
+}
+
+static void finish_release_heap_accounting(int any_heap_tex, int any_from_heap)
+{
+    if (any_heap_tex) {
+        atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
+    }
+    if (any_from_heap) {
+        // Time-gate passive release-triggered pruning (500 ms) so high-rate streaming
+        // releases do not repeatedly contend on tex/buf/as heap locks. The memory governor
+        // still calls prune_empty_tex_heaps() immediately whenever over budget.
+        static _Atomic u64 last_prune_ns = 0;
+        u64 now = now_ns(), last = atomic_load_explicit(&last_prune_ns, memory_order_relaxed);
+        if (now - last >= 500000000ull
+            && atomic_compare_exchange_strong_explicit(&last_prune_ns, &last, now,
+                                                       memory_order_relaxed, memory_order_relaxed)) {
+            prune_empty_tex_heaps();
+        }
+    }
+}
+
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
-    conc_drop(a->handle);
-    shadowRelease(a->handle);
+    int any_heap_tex = 0, any_from_heap = 0;
     @autoreleasepool {
-        id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
-        // Heap-backed resources stay resident via their owning MTLHeap and are
-        // never added to or removed from the residency set individually.
-        int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
-        int is_tex = [object conformsToProtocol:@protocol(MTLTexture)];
-        // Texture views and typed buffer views inherit residency from their parent
-        // resource and are never added to the residency set individually.
-        int is_view = is_tex && (((id<MTLTexture>)object).parentTexture != nil || ((id<MTLTexture>)object).buffer != nil);
-        if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
-            unresident(object);
-        }
-        if ([object conformsToProtocol:@protocol(MTLHeap)] && ((id<MTLHeap>)object).type == MTLHeapTypePlacement) {
-            atomic_fetch_sub(&placed_heaps, 1);
-            atomic_fetch_sub(&placed_heap_bytes, (long long)((id<MTLHeap>)object).size);
-        }
-        if (!from_heap) {
-            if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
-                u64 n = ((id<MTLBuffer>)object).length;
-                atomic_fetch_sub([((id<MTLBuffer>)object).label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)n);
-            } else if (is_tex && !is_view) {
-                atomic_fetch_sub(&mem_tex, (long long)((id<MTLTexture>)object).allocatedSize);
-            }
-        }
-        direct_released(object);
-        object = nil;
-        if (from_heap && is_tex) {
-            atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
-        }
-        if (from_heap) {
-            static _Atomic u64 heap_releases = 0;
-            static _Atomic u64 last_prune_ns = 0;
-            u64 now = now_ns(), last = atomic_load(&last_prune_ns);
-            if ((atomic_fetch_add(&heap_releases, 1) & 255) == 255 || now - last > 1000000000ull) {
-                atomic_store(&last_prune_ns, now);
-                prune_empty_tex_heaps();
+        release_handle_one(a->handle, &any_heap_tex, &any_from_heap);
+    }
+    finish_release_heap_accounting(any_heap_tex, any_from_heap);
+    return 0;
+}
+
+static NTSTATUS release_handle_batch(void *p)
+{
+    struct release_batch_args *a = p;
+    if (!a || !a->handles || a->count == 0) return 0;
+    const u64 *hs = (const u64 *)(uintptr_t)a->handles;
+    u64 count = a->count;
+    int any_heap_tex = 0, any_from_heap = 0;
+    for (u64 i = 0; i < count; i += 64) {
+        u64 end = i + 64 < count ? i + 64 : count;
+        @autoreleasepool {
+            for (u64 j = i; j < end; j++) {
+                release_handle_one(hs[j], &any_heap_tex, &any_from_heap);
             }
         }
     }
+    finish_release_heap_accounting(any_heap_tex, any_from_heap);
     return 0;
 }
 
@@ -116,7 +160,7 @@ static NSString *ir_cache_key(u64 payload, u64 len, int mode, int dual)
 // function, deduplicated in the in-memory `ir_cache`.
 static _Atomic u64 direct_air_ok, direct_air_fail, direct_air_us;
 
-enum { IR_CACHE_LEAN_CAP = 64 };
+enum { IR_CACHE_LEAN_CAP = 256 };
 
 static int lean_shader_libraries(void)
 {
@@ -1019,10 +1063,14 @@ enum {
     K_QUERY_END = 48,   // heap_buf, index
     K_QUERY_RESOLVE = 49, // heap_buf, kind, first, count, dst_buf, dst_off
     K_CHARACTER_GRAPH = 51, // character-graph.h
+    K_RT_LANE = 52, // HAYT_MTL4_RT_LANE: word count | (wide << 32) of commands that may run beside what follows
+    K_RT_JOIN = 53, // HAYT_MTL4_RT_LANE: wait for any structure work running beside the stream
+    K_PULL_ARGS = 54, // mesh-pull.h
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 #include "occlusion-query.h"
 #include "character-graph.h"
+#include "mesh-pull.h"
 
 #include "fg-ui-split.h"
 
@@ -1966,6 +2014,15 @@ static inline int direct_dispatch(const u64 *o, int mode)
     return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
 }
 
+// The first indirect dispatch behind a K_DRAIN keeps its clamped copy: HAYT_DRAIN_BEFORE names the program whose stale
+// group count makes far scenery blink, and read by the GPU's front end it can still be the old one after the commit. A
+// copy made by a dispatch is not. `drained` is set by K_DRAIN and taken by the next indirect dispatch that has records.
+static inline int direct_behind(const u64 *o, int mode, int drained)
+{
+    return !drained && direct_dispatch(o, mode);
+}
+static inline int takes_drain(const u64 *o) { return o[0] == 2 && o[4]; }
+
 enum indirect_fence { IND_NONE, IND_BARRIER, IND_SWITCH };
 static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int changed, u64 previous, u64 buffer)
 {
@@ -1975,9 +2032,9 @@ static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int 
     return IND_NONE;
 }
 
-static inline u64 clamp_bytes(const u64 *o, int mode)
+static inline u64 clamp_bytes(const u64 *o, int mode, int drained)
 {
-    if (direct_dispatch(o, mode)) return 0;
+    if (direct_behind(o, mode, drained)) return 0;
     u64 stride = o[0] >= 4 ? 32 : 20;
     return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
 }

@@ -20,12 +20,12 @@ Thank you for contributing to Hayt. Every pull request is held to strict clean-r
 |---|---|---|
 | **Tier 1** | Asset/path policy, strict Clippy, workspace unit tests, bench unit tests, Windows cross-check | `cargo xtask policy && cargo clippy -p xtask -p hayt-core -p hayt-metal-proto -p hayt-metal-bridge -p hayt-replay -p hayt-cli -- -D warnings && cargo test --workspace --exclude hayt-gpu --locked` |
 | **Tier 2** | Exhaustive 96-case `HostCaps` policy matrix + clean-room synthetic shader-lowering tests | `hayt test --tier2` |
-| **Tier 3** | ARM64 Metal bridge build, ABI 42 parity, CLI config resolver, Swift launcher tests + CLT SwiftUI type-check, synthetic Metal tests | `sh tools/tests/run-host.sh` (or `hayt test --tier3`) |
+| **Tier 3** | ARM64 Metal bridge build, ABI 43 parity, CLI config resolver, Swift launcher tests + CLT SwiftUI type-check, synthetic Metal tests | `sh tools/tests/run-host.sh` (or `hayt test --tier3`) |
 | **Tier 4** | Local interleaved A/B benchmarks, visual SSIM/PSNR/tile diff, burst flicker checks | `hayt bench ab ...` (see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)) |
 
 ## PR Triage Labels & Trusted Reviewer Commands
 
-The `main` branch is protected by repository rulesets: all changes require a pull request with CODEOWNER approval, resolved review threads, an up-to-date branch, and passing Linux and macOS CI checks.
+The `main` branch is protected by repository rulesets: all changes require a pull request with CODEOWNER approval, resolved review threads, and passing Linux CI (`.github/workflows/ci.yml`). Tier 3 macOS host verification (`sh tools/tests/run-host.sh`) is run locally on Apple Silicon before merge, with `.github/workflows/macos-ci.yml` kept as a manual `workflow_dispatch` fallback when hosted macOS runner capacity is available.
 
 Trusted reviewers listed in `.github/trusted-reviewers.txt` can comment on a PR with:
 

@@ -335,6 +335,15 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// Lower eligible mesh shaders as compute + vertex-pull (`VPUL` part) for
+    /// Apple GPU families 7–8 without dedicated mesh hardware (opt-in; see NOTICE).
+    pub mesh_pull: bool,
+    /// Allow `SV_ClipDistance` outputs in lowered compute mesh-pull forms.
+    pub mesh_pull_clip: bool,
+    /// Optional mask of vertex channels retained in the mesh-pull scratch ring.
+    pub pull_keep: Option<crate::emit::PullKeep>,
+    /// Emit each mesh thread's primitive indices once after its last export.
+    pub mesh_pull_once: bool,
 }
 
 thread_local! {

@@ -154,10 +154,14 @@ impl<'a> Lower<'a> {
                 // Compute leaves at its exits from the limit on ([`Lower::loop_exits`]); this ends what has none in reach.
                 let times = if self.x.native.stage == HwStage::Cs { 2 } else { 1 };
                 let ok = self.count_iteration(t, pred::IULT, times);
-                let abort = self.abort_block();
+                let abort = match self.pull_once_abort(b) {
+                    Some(abort) => abort,
+                    None => self.abort_block(),
+                };
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
+                self.pull_once_edge(b, t, self.cur);
                 self.enter_loop(b, t, self.cur);
                 Term::Br(self.block[t].expect("reachable"))
             }
@@ -232,6 +236,7 @@ impl<'a> Lower<'a> {
                         };
                         self.enter_loop(b, to, from);
                     }
+                    self.pull_once_edge(b, to, via);
                 }
                 Term::CondBr(cond, t, f)
             }
@@ -242,6 +247,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
+                self.pull_once_end(b);
                 Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),

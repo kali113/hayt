@@ -9,6 +9,13 @@
 
 enum { RS_HUD_READY_FRAMES = 8 };
 
+typedef enum {
+    RS_HUD_UNKNOWN = -1,
+    RS_HUD_LEARNT,
+    RS_HUD_LAYER,
+    RS_HUD_PLANE,
+} RsHudMode;
+
 typedef struct {
     uint32_t w, h, outW, outH;
     float sx, sy;
@@ -37,6 +44,17 @@ typedef struct {
     uint32_t frames;
     int fresh;
 } RsHudState;
+
+static inline BOOL rs_hud_mode_changed(RsHudState *s, RsHudMode previous, RsHudMode current)
+{
+    if (previous == current) return NO;
+    if (current == RS_HUD_PLANE && s->tiles) {
+        // Clear the old mask when a composited picture next needs learning.
+        s->frames = 0;
+        s->fresh = 1;
+    }
+    return previous != RS_HUD_UNKNOWN;
+}
 
 static inline MTLPixelFormat rs_hud_net_format(MTLPixelFormat fmt)
 {
@@ -99,15 +117,14 @@ static NSString *const RS_HUD_PREAMBLE =
     @"    float over = cover.read(at).r;\n"
     @"    if (over >= 0.996f) { dst.write(real_hud.read(at), at); return; }\n"
     @"    float4 m = made.read(at);\n"
-    @"    if (over <= 0.004f) { dst.write(m, at); return; }\n"
     @"    float4 r = real_hud.read(at);\n"
     @"    float4 c = scene_cur.read(at);\n"
     @"    float3 rgb;\n"
-    @"    if (p.pq != 0u) {\n"
-    @"        float3 l = mix(rsPqToLight(m.rgb), rsPqToLight(c.rgb), over) + (rsPqToLight(r.rgb) - rsPqToLight(c.rgb));\n"
+    @"    if (p.pq != 0u && over > 0.004f) {\n"
+    @"        float3 l = rsPqToLight(r.rgb) + (1.0f - over) * (rsPqToLight(m.rgb) - rsPqToLight(c.rgb));\n"
     @"        rgb = rsLightToPq(max(l, 0.0f));\n"
     @"    } else {\n"
-    @"        rgb = clamp(mix(m.rgb, c.rgb, over) + (r.rgb - c.rgb), 0.0f, 1.0f);\n"
+    @"        rgb = clamp(r.rgb + (1.0f - over) * (m.rgb - c.rgb), 0.0f, 1.0f);\n"
     @"    }\n"
     @"    dst.write(float4(rgb, r.a), at);\n"
     @"}\n"
@@ -123,12 +140,11 @@ static NSString *const RS_HUD_PREAMBLE =
     @"    float over = cover.read(at).r;\n"
     @"    if (over >= 0.996f) { dst.write(real_hud.read(at), at); return; }\n"
     @"    half4 mh = made.read(at);\n"
-    @"    if (over <= 0.004f) { dst.write(mh, at); return; }\n"
     @"    half4 rh = real_hud.read(at);\n"
     @"    float3 m = float3(mh.rgb), r = float3(rh.rgb), c = float3(scene_cur.read(at).rgb);\n"
-    @"    float3 rgb = p.pq != 0u\n"
-    @"        ? rsLightToPq(max(mix(rsPqToLight(m), rsPqToLight(c), over) + (rsPqToLight(r) - rsPqToLight(c)), 0.0f))\n"
-    @"        : mix(m, c, over) + (r - c);\n"
+    @"    float3 rgb = (p.pq != 0u && over > 0.004f)\n"
+    @"        ? rsLightToPq(max(rsPqToLight(r) + (1.0f - over) * (rsPqToLight(m) - rsPqToLight(c)), 0.0f))\n"
+    @"        : clamp(r + (1.0f - over) * (m - c), 0.0f, 1.0f);\n"
     @"    dst.write(half4(half3(rgb), rh.a), at);\n"
     @"}\n"
     @"kernel void rs_hud_put_learnt_f(texture2d<float, access::read> made [[texture(0)]],\n"
@@ -309,4 +325,18 @@ static inline void rs_hud_encode_put_learnt(
     [e dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     if (fence) [e updateFence:fence];
     [e endEncoding];
+}
+
+static inline void rs_hud_encode_output(
+    RsHudState *s, id<MTLCommandBuffer> cb, id<MTLFence> fence, RsHudMode mode, id<MTLTexture> made,
+    id<MTLTexture> real_hud, id<MTLTexture> scene_cur, id<MTLTexture> cover, id<MTLTexture> dst, int pq)
+{
+    if (mode == RS_HUD_LAYER) {
+        rs_hud_encode_put_layer(s, cb, fence, made, real_hud, scene_cur, cover, dst, pq);
+    } else if (mode == RS_HUD_PLANE) {
+        // The presenter blends the separate HUD over the generated scene.
+        rs_hud_encode_copy(s, cb, fence, made, dst);
+    } else {
+        rs_hud_encode_put_learnt(s, cb, fence, made, real_hud, dst);
+    }
 }

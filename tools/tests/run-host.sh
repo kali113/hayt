@@ -27,7 +27,7 @@ test -f "$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 export BRIDGE_DYLIB="$TMP/metal-arm64/arm64-unix/hayt_metal.dylib"
 export BRIDGE_MAST_DYLIB="$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 
-step "Rust <-> Obj-C BridgeConfig ABI 42 parity"
+step "Rust <-> Obj-C BridgeConfig ABI 43 parity"
 sh tools/tests/bridge-abi-parity.sh
 
 step "CLI config resolver & doctor --json"
@@ -53,11 +53,12 @@ PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "
 
 step "Redstone converter self-tests (no AMD file)"
 "$PYTHON_BIN" -I -B bridge/redstone/pruefen/test_redstone.py
+"$PYTHON_BIN" -I -B bridge/redstone/pruefen/test_neural.py
 
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
-step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests)"
+step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests, TroubleshootTests)"
 swiftc apps/launcher/Bindings.swift tools/tests/BindingTests.swift -o "$TMP/binding-tests"
 "$TMP/binding-tests"
 swiftc apps/launcher/Update.swift tools/tests/Updates.swift -o "$TMP/update-tests"
@@ -71,8 +72,11 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
 swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
     apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
 "$TMP/benchmark-report-tests"
+swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+    apps/launcher/TroubleshootModel.swift tools/tests/TroubleshootTests.swift -o "$TMP/troubleshoot-tests"
+"$TMP/troubleshoot-tests"
 
-step "Full 15-file SwiftUI launcher type-check"
+step "Full 17-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -94,7 +98,9 @@ $SWIFTC_CHECK \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
     apps/launcher/Community.swift \
-    apps/launcher/BenchmarkReport.swift
+    apps/launcher/BenchmarkReport.swift \
+    apps/launcher/TroubleshootModel.swift \
+    apps/launcher/Troubleshoot.swift
 
 for test_script in \
     tools/tests/bridge-config-apply.sh \
@@ -104,6 +110,8 @@ for test_script in \
     tools/tests/visual-shot-roundtrip.sh \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
+    tools/tests/fg-pacing.sh \
+    tools/tests/redstone-times.sh \
     tools/tests/mtl4-cmd.sh \
     tools/tests/fg-settle.sh \
     tools/tests/fg-settle-hud.sh \
@@ -117,16 +125,22 @@ for test_script in \
     tools/tests/picture-viewport.sh \
     tools/tests/indirect-scratch.sh \
     tools/tests/rt-overlap.sh \
+    tools/tests/rt-index-batch.sh \
+    tools/tests/rt-lane.sh \
+    tools/tests/rt-side.sh \
     tools/tests/fg-drawable.sh \
     tools/tests/fg-ui-bindings.sh \
     tools/tests/fg-guard-ui-split.sh \
     tools/tests/fg-ui-split.sh \
     tools/tests/hdr-shadows.sh \
     tools/tests/hud-thermal.sh \
+    tools/tests/release-batch.sh \
+    tools/tests/thread-qos.sh \
     tools/tests/shadow-backoff.sh \
     tools/tests/tex-census.sh \
     tools/tests/frame-pace.sh \
     tools/tests/clamp-barrier.sh \
+    tools/tests/indirect-compact.sh \
     tools/tests/drain-gpu-shared.sh \
     tools/tests/command-errors.sh \
     tools/tests/saves-folder.sh \
@@ -140,13 +154,17 @@ for test_script in \
     tools/tests/hdr-present.sh \
     tools/tests/ambient-hold-cache.sh \
     tools/tests/tile-kinds.sh \
+    tools/tests/dualsense-sticks.sh \
     tools/tests/metal-occlusion.sh \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \
     tools/tests/barrier-chains.sh \
     tools/tests/redstone-net.sh \
+    tools/tests/redstone-turn.sh \
+    tools/tests/redstone-worker.sh \
     tools/tests/redstone-camera.sh \
-    tools/tests/redstone-hud.sh
+    tools/tests/redstone-hud.sh \
+    tools/tests/pgo-build.sh
 do
     step "$test_script"
     sh "$test_script"

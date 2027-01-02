@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // Metal 4 live command path runtime state, ring allocators, argument tables,
 // fault circuit breaker, disjoint blit hazard tracking, RT descriptors,
 // cross-queue interop helpers, and MTL4CounterHeap GPU timestamp pool.
@@ -208,6 +209,99 @@ static int mtl4_rt_split_n(void)
     return 0;
 }
 
+// --- Ray structures on a Metal 3 queue ---
+// Adapted from earlier GPL-3.0-or-later work (see NOTICE).
+// HAYT_MTL4_RT_M3=1 (Apple family 7/8 default comes from HardwarePolicy, mode 2): ray-structure commands (builds,
+// refits, copies, compacted sizes) of the Metal 4 queue run in Metal 3 structure encoders on a Metal 3 queue of
+// their own, between shared-event waits, one command buffer a run of them. The Metal 4 validation layer on an
+// M2 Pro refuses raytracing with software emulation at a Metal 4 encoder's build; without the layer such builds
+// and compacted-size writes do nothing (sizes stay 0).
+// 2: while a run is open, decode/position passes, copies and barriers join it too, so the structure work of
+// consecutive calls is one run and one round trip between the queues.
+// HAYT_MTL4_RT_M3_LEAN=1: passes of the open compute encoder take a buffer barrier only after a pass that wrote
+// what they read or write (last 16 written buffers/ranges).
+// Mode and LEAN arrive in BridgeConfig.reserved[2..4] (ABI unchanged); env is the standalone fallback.
+static id<MTLFence> mtl4_rt_m3_fence;
+static _Atomic u64 mtl4_rt_m3_runs;
+static id<MTLCommandQueue> mtl4_rt_m3_queue;
+static id<MTLSharedEvent> mtl4_rt_m3_ev;
+static _Atomic u64 mtl4_rt_m3_val;
+static os_unfair_lock mtl4_rt_m3_ev_lock = OS_UNFAIR_LOCK_INIT;
+static void mtl4_rt_m3_release(u64 v)
+{
+    if (!mtl4_rt_m3_ev) return;
+    os_unfair_lock_lock(&mtl4_rt_m3_ev_lock);
+    if (mtl4_rt_m3_ev.signaledValue < v) mtl4_rt_m3_ev.signaledValue = v;
+    os_unfair_lock_unlock(&mtl4_rt_m3_ev_lock);
+}
+// Submission scratch buffers kept resident past a split (M4_FLUSH_MID_CB), and the runs' GPU time since the last line.
+static _Atomic u64 mtl4_rt_m3_kept, mtl4_rt_m3_gpu_ns, mtl4_rt_m3_done, mtl4_rt_m3_said_ns;
+// What the runs held since the last line: bottom builds, bottom refits, top builds, top refits, copies/compactions,
+// passes, and [6] barriers LEAN left out.
+static _Atomic u64 mtl4_rt_m3_k[7];
+// Log only: encoders the runs opened, commit-to-GPU-start waits (ns, summed), the longest run's GPU time (ns).
+static _Atomic u64 mtl4_rt_m3_encs, mtl4_rt_m3_wait_ns, mtl4_rt_m3_max_ns;
+static int mtl4_rt_m3_lean_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+#ifdef HAYT_BRIDGE_CONFIG_VERSION
+        if (g_bridge_cfg_set) {
+            v = g_bridge_cfg.reserved[3] != 0 ? 1 : 0;
+        } else
+#endif
+        {
+            const char *e = getenv("HAYT_MTL4_RT_M3_LEAN");
+            v = e && strcmp(e, "1") == 0;
+        }
+        if (v) fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3_LEAN=1: the Metal 3 queue's ray-structure passes take a barrier only after one that wrote what they read or write\n");
+    }
+    return v;
+}
+static void mtl4_rt_m3_account(double start, double end, u64 commit_ns)
+{
+    u64 n = atomic_fetch_add(&mtl4_rt_m3_done, 1) + 1;
+    u64 ns = (end > start && end - start < 60.0) ? (u64)((end - start) * 1e9) : 0;
+    u64 gs = start > 0 ? (u64)(start * 1e9) : 0;
+    if (gs > commit_ns && gs - commit_ns < 10000000000ull) atomic_fetch_add(&mtl4_rt_m3_wait_ns, gs - commit_ns);
+    for (u64 m = atomic_load(&mtl4_rt_m3_max_ns); ns > m && !atomic_compare_exchange_weak(&mtl4_rt_m3_max_ns, &m, ns);) {}
+    u64 sum = atomic_fetch_add(&mtl4_rt_m3_gpu_ns, ns) + ns;
+    u64 now = now_ns(), said = atomic_load(&mtl4_rt_m3_said_ns);
+    if (!said) { atomic_compare_exchange_strong(&mtl4_rt_m3_said_ns, &said, now); return; }
+    if (now - said < 5000000000ull || !atomic_compare_exchange_strong(&mtl4_rt_m3_said_ns, &said, now)) return;
+    atomic_fetch_sub(&mtl4_rt_m3_done, n);
+    atomic_fetch_sub(&mtl4_rt_m3_gpu_ns, sum);
+    u64 k[7];
+    for (int i = 0; i < 7; i++) k[i] = atomic_exchange(&mtl4_rt_m3_k[i], 0);
+    fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3: %llu runs in %.1f s, %.1f ms of GPU (%.2f ms a run); scratch kept past a split %llu; "
+            "bottom built %llu refit %llu, top built %llu refit %llu, copies %llu, passes %llu (barriers left out %llu)\n",
+            n, (now - said) / 1e9, sum / 1e6, n ? sum / 1e6 / n : 0.0, (unsigned long long)atomic_load(&mtl4_rt_m3_kept),
+            (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3],
+            (unsigned long long)k[4], (unsigned long long)k[5], (unsigned long long)k[6]);
+    u64 encs = atomic_exchange(&mtl4_rt_m3_encs, 0), wait = atomic_exchange(&mtl4_rt_m3_wait_ns, 0), most = atomic_exchange(&mtl4_rt_m3_max_ns, 0);
+    fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3 detail: encoders %llu (%.1f a run), commit to GPU start %.2f ms a run, longest run %.2f ms\n",
+            (unsigned long long)encs, n ? (double)encs / n : 0.0, n ? wait / 1e6 / n : 0.0, most / 1e6);
+}
+static int mtl4_rt_m3_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+#ifdef HAYT_BRIDGE_CONFIG_VERSION
+        if (g_bridge_cfg_set) {
+            u64 v = g_bridge_cfg.reserved[2];
+            on = v >= 2 ? 2 : (v == 1 ? 1 : 0);
+        } else
+#endif
+        {
+            const char *e = getenv("HAYT_MTL4_RT_M3");
+            on = (e && (strcmp(e, "1") == 0 || strcmp(e, "2") == 0)) ? atoi(e) : 0;
+        }
+        if (on) fprintf(stderr, "hayt_metal: HAYT_MTL4_RT_M3=%d: ray-structure commands run on the Metal 3 queue%s\n",
+                        on, on == 2 ? ", with the passes, copies and barriers between them" : "");
+    }
+    return on;
+}
+
 // --- Out-of-order completion watermark ---
 
 static os_unfair_lock mtl4_comp_lock = OS_UNFAIR_LOCK_INIT;
@@ -230,6 +324,23 @@ static void mtl4_comp_mark(u64 serial)
             memset(mtl4_comp_done, 0, sizeof(mtl4_comp_done));
             head = serial;
         }
+        atomic_store_explicit(&mtl4_comp_head, head, memory_order_release);
+    }
+    os_unfair_lock_unlock(&mtl4_comp_lock);
+
+    if (completion_word && head > 0) {
+        u64 seen = atomic_load_explicit(completion_word, memory_order_relaxed);
+        while (seen < head && !atomic_compare_exchange_weak(completion_word, &seen, head)) {}
+    }
+}
+
+static void mtl4_comp_advance_to(u64 serial)
+{
+    os_unfair_lock_lock(&mtl4_comp_lock);
+    u64 head = atomic_load_explicit(&mtl4_comp_head, memory_order_relaxed);
+    if (serial > head) {
+        memset(mtl4_comp_done, 0, sizeof(mtl4_comp_done));
+        head = serial;
         atomic_store_explicit(&mtl4_comp_head, head, memory_order_release);
     }
     os_unfair_lock_unlock(&mtl4_comp_lock);
@@ -277,6 +388,7 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
 }
 
 static void (*mtl4_detach_disp_residency_fn)(void) = NULL;
+static void (*mtl4_refresh_pres_ring_fn)(void) = NULL;
 static _Atomic int mtl4_residency_released = 0;
 
 static void mtl4_release_residency_on_halt(void)
@@ -288,6 +400,7 @@ static void mtl4_release_residency_on_halt(void)
     if (mtl4_detach_disp_residency_fn) mtl4_detach_disp_residency_fn();
     if (@available(macOS 15.0, *)) {
         if (queue) residency_detach_m3_queue(queue);
+        if (mtl4_rt_m3_queue) residency_detach_m3_queue(mtl4_rt_m3_queue);
     }
     residency_end_all_on_halt();
 }
@@ -300,6 +413,7 @@ static void mtl4_wake_all_waiters(void)
     u64 dv = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
     if (event && serial > event.signaledValue) event.signaledValue = serial;
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    mtl4_rt_m3_release(atomic_load_explicit(&mtl4_rt_m3_val, memory_order_acquire));
     if (mtl4_fg_ev && fgv > mtl4_fg_ev.signaledValue) mtl4_fg_ev.signaledValue = fgv;
     if (mtl4_disp_ev && dv > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = dv;
     drain_shared_wake_all();
@@ -328,25 +442,6 @@ static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVA
         (void)fb; (void)alloc; (void)cb;
     }];
     hg_hand(q, cb, opts);
-}
-
-static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
-{
-    if (!cb || !mtl4_fence) return;
-    if (!mtl4_rfence_armed && !mtl4_need_queue_bar && !atomic_load(&mtl4_post_fault_bar)) return;
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    if (!ce) return;
-    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
-    [ce waitForFence:mtl4_fence beforeEncoderStages:ce_all];
-    if (mtl4_rfence_armed && mtl4_rfence) [ce waitForFence:mtl4_rfence beforeEncoderStages:ce_all];
-    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
-        [ce barrierAfterQueueStages:MTLStageAll beforeStages:ce_all
-                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-        mtl4_need_queue_bar = 0;
-    }
-    [ce updateFence:mtl4_fence afterEncoderStages:ce_all];
-    [ce endEncoding];
-    mtl4_rfence_armed = 0;
 }
 
 static __strong id<MTLCaptureScope> mtl4_capture_scope;
@@ -405,7 +500,14 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     if (logged < 16) {
-        say_memory("a Metal 4 GPU error");
+        static _Atomic u64 mtl4_fault_mem_last_ns = 0;
+        u64 now_mem = now_ns();
+        u64 prev_mem = atomic_load_explicit(&mtl4_fault_mem_last_ns, memory_order_relaxed);
+        if ((prev_mem == 0 || now_mem - prev_mem >= 2000000000ull)
+            && atomic_compare_exchange_strong_explicit(
+                &mtl4_fault_mem_last_ns, &prev_mem, now_mem, memory_order_acq_rel, memory_order_relaxed)) {
+            say_memory("a Metal 4 GPU error");
+        }
         fprintf(stderr, "hayt_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,
                 err.localizedDescription.UTF8String ?: "?");
@@ -464,9 +566,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     return 0;
 }
 
-static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+static int mtl4_wait_sem_for(dispatch_semaphore_t sem, const char *where, int limit_s)
 {
-    int limit_s = mtl4_wait_secs();
+    if (atomic_load(&mtl4_gpu_halted)) return 0;
     int waited = 0;
     while (waited < limit_s) {
         if (atomic_load(&mtl4_gpu_halted)) return 0;
@@ -476,11 +578,23 @@ static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
         waited += slice;
     }
     if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
-        fprintf(stderr, "hayt_metal: mtl4 semaphore timeout (%ds) in %s; halting submissions\n",
-                limit_s, where ?: "?");
+        if (error_word) atomic_fetch_add(error_word, 1);
+        say_memory("a Metal 4 semaphore timeout");
+        u64 last_s = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+        u64 ev_val = event ? event.signaledValue : 0ull;
+        u64 xev_val = mtl4_xev ? mtl4_xev.signaledValue : 0ull;
+        fprintf(stderr,
+                "hayt_metal: mtl4 semaphore timeout (%ds) in %s (last_serial=%llu ev=%llu xev=%llu); halting submissions\n",
+                limit_s, where ?: "?", last_s, ev_val, xev_val);
+        if (mtl4_gpu_trail_on()) mtl4_log_trail(where ?: "wait_sem", last_s);
     }
     mtl4_wake_all_waiters();
     return 0;
+}
+
+static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+{
+    return mtl4_wait_sem_for(sem, where, mtl4_wait_secs());
 }
 
 // --- TLAB bump allocator (replaces Metal 3 setBytes) ---
@@ -578,7 +692,26 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
             return 0;
         }
         u64 t0 = now_ns();
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        u64 deadline_ns = t0 + a->timeout_ms * 1000000ull;
+        for (;;) {
+            if (atomic_load(&mtl4_gpu_halted)) {
+                a->done = last_serial;
+                return 0;
+            }
+            u64 cur_ev = event ? event.signaledValue : a->serial;
+            if (cur_ev >= a->serial) break;
+            u64 now = now_ns();
+            if (now >= deadline_ns && a->timeout_ms > 0) break;
+            u64 rem_ms = (now < deadline_ns) ? ((deadline_ns - now + 999999ull) / 1000000ull) : 0;
+            u64 slice_ms = rem_ms > 2000ull ? 2000ull : rem_ms;
+            [event waitUntilSignaledValue:a->serial timeoutMS:slice_ms];
+            if (event && event.signaledValue < a->serial) {
+                if (@available(macOS 26.0, *)) {
+                    mtl4_check_silent_stall(a->serial);
+                }
+            }
+            if (a->timeout_ms == 0 || (event && event.signaledValue >= a->serial)) break;
+        }
         static int early = -1;
         if (early < 0) {
             const char *e = getenv("HAYT_METAL_COMPLETION_EARLY");
@@ -591,7 +724,7 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
-        a->done = event.signaledValue;
+        a->done = event ? event.signaledValue : 0ull;
     }
     return 0;
 }
@@ -853,6 +986,10 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
             u64 vlen = g[11] ? g[11] : (vb.length - g[1]);
             if (g[1] + vlen > vb.length) vlen = vb.length - g[1];
             d.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress + g[1], vlen);
+        } else if (vb) {
+            // Built with no triangle, as its place lies behind the buffer's end. Metal asks for an address that is not 0 there
+            // too (MTL4AccelerationStructure.h).
+            d.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress, vb.length);
         }
         d.vertexStride = (NSUInteger)g[2];
         d.vertexFormat = (MTLAttributeFormat)g[3];

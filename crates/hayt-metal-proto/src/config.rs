@@ -1,5 +1,5 @@
 //! Versioned, `#[repr(C)]` resolved Metal bridge configuration passed once at
-//! bridge init via `Call::Configure` (ABI 42).
+//! bridge init via `Call::Configure` (ABI 43).
 //!
 //! Every field is a 64-bit unsigned integer so Win64/ARM64EC and macOS ARM64
 //! SysV ABIs produce identical struct size and field offsets. Verified by
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
 /// Current Metal bridge ABI version (matches `ABI` in `bridge-preamble.h`).
-pub const BRIDGE_ABI_VERSION: u64 = 42;
+pub const BRIDGE_ABI_VERSION: u64 = 43;
 
 /// Current `BridgeConfig` struct schema version.
 pub const BRIDGE_CONFIG_VERSION: u64 = 1;
@@ -24,7 +24,7 @@ pub const FG_SPACING_OFF: u64 = 0;
 pub const FG_SPACING_ON: u64 = 1;
 pub const FG_SPACING_AUTO: u64 = 2;
 
-/// Frame generation backend encoded in `reserved[0]` low byte (ABI 42 unchanged;
+/// Frame generation backend encoded in `reserved[0]` low byte (ABI 43 unchanged;
 /// `reserved[2]` and `reserved[3]` are taken).
 pub const FG_KIND_MASK: u64 = 0xff;
 pub const FG_KIND_NONE: u64 = 0;
@@ -38,6 +38,33 @@ pub const REDSTONE_MATH_AUTO: u64 = 0;
 pub const REDSTONE_MATH_M5: u64 = 1;
 pub const REDSTONE_MATH_SIMD: u64 = 2;
 pub const REDSTONE_MATH_SIMD32: u64 = 3;
+
+/// Frame generation multiplier (`2`, `3`, or `4`) encoded in `reserved[0]` byte 2.
+pub const FG_MULTIPLIER_SHIFT: u32 = 16;
+pub const FG_MULTIPLIER_MASK: u64 = 0xff;
+
+/// Frame generation even-pacing mode encoded in `reserved[0]` byte 3.
+pub const FG_PACING_SHIFT: u32 = 24;
+pub const FG_PACING_MASK: u64 = 0xff;
+pub const FG_PACING_AUTO: u64 = 0;
+pub const FG_PACING_ON: u64 = 1;
+pub const FG_PACING_OFF: u64 = 2;
+
+/// Redstone ANE execution mode encoded in `reserved[0]` byte 4 (opt-in, default 0).
+pub const REDSTONE_NEURAL_SHIFT: u32 = 32;
+pub const REDSTONE_NEURAL_MASK: u64 = 0xff;
+pub const REDSTONE_NEURAL_OFF: u64 = 0;
+pub const REDSTONE_NEURAL_ON: u64 = 1;
+pub const REDSTONE_NEURAL_FORCE: u64 = 2;
+pub const REDSTONE_NEURAL_WORKER: u64 = 3;
+
+/// Effective native frame-rate limit (`10..=240`, else `0`) encoded in `reserved[0]` byte 5.
+pub const FRAME_RATE_SHIFT: u32 = 40;
+pub const FRAME_RATE_MASK: u64 = 0xff;
+
+/// Player-facing displayed frame-rate cap (`10..=240`, else `0`) encoded in `reserved[0]` byte 6.
+pub const FPS_CAP_SHIFT: u32 = 48;
+pub const FPS_CAP_MASK: u64 = 0xff;
 
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
@@ -179,6 +206,55 @@ impl BridgeConfig {
             Some(_) => FG_SPACING_ON,
             None => FG_SPACING_AUTO,
         };
+        let fg_multiplier = match get("HAYT_FG_MULTIPLIER").map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("auto") => 5,
+            Some(s) => match s.strip_suffix(['x', 'X']).unwrap_or(s).parse::<u64>().ok() {
+                Some(3) => 3,
+                Some(4) => 4,
+                _ => 2,
+            },
+            None => 2,
+        };
+        let fg_pacing = match get("HAYT_FG_PACING").map(str::trim) {
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("old") =>
+            {
+                FG_PACING_OFF
+            }
+            Some(v)
+                if v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on") =>
+            {
+                FG_PACING_ON
+            }
+            _ => FG_PACING_AUTO,
+        };
+        let redstone_neural = match get("HAYT_REDSTONE_NEURAL").map(str::trim) {
+            Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+                REDSTONE_NEURAL_ON
+            }
+            Some(s) if s == "2" || s.eq_ignore_ascii_case("force") => REDSTONE_NEURAL_FORCE,
+            Some(s) if s == "3" || s.eq_ignore_ascii_case("worker") => REDSTONE_NEURAL_WORKER,
+            _ => REDSTONE_NEURAL_OFF,
+        };
+        let fps_in_range = |k: &str| {
+            get(k)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| (10..=240).contains(v))
+                .unwrap_or(0)
+        };
+        let frame_rate = fps_in_range("HAYT_FRAME_RATE");
+        let fps_cap = fps_in_range("HAYT_FPS_CAP");
+        let fg_packed = (fg_kind & FG_KIND_MASK)
+            | ((fg_multiplier & FG_MULTIPLIER_MASK) << FG_MULTIPLIER_SHIFT)
+            | ((fg_pacing & FG_PACING_MASK) << FG_PACING_SHIFT)
+            | ((redstone_neural & REDSTONE_NEURAL_MASK) << REDSTONE_NEURAL_SHIFT)
+            | ((frame_rate & FRAME_RATE_MASK) << FRAME_RATE_SHIFT)
+            | ((fps_cap & FPS_CAP_MASK) << FPS_CAP_SHIFT);
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -214,14 +290,49 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            reserved: [fg_kind, 0, 0, 0],
+            // `reserved[0]` carries the packed frame generation settings, `reserved[2]` HAYT_MTL4_RT_M3 (0..2),
+            // `reserved[3]` HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
+            reserved: [fg_packed, 0, num("HAYT_MTL4_RT_M3", 0).min(2), flag("HAYT_MTL4_RT_M3_LEAN", 0)],
         }
     }
 
     /// Packs the `HardwarePolicy`-selected Redstone math mode into byte 1 of `reserved[0]`.
     pub fn set_redstone_math(&mut self, math: u64) {
-        self.reserved[0] = (self.reserved[0] & FG_KIND_MASK)
+        let mask = REDSTONE_MATH_MASK << REDSTONE_MATH_SHIFT;
+        self.reserved[0] = (self.reserved[0] & !mask)
             | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
+    }
+
+    /// Returns the packed frame generation multiplier (`2`, `3`, `4`, or `5` for `auto`).
+    pub fn fg_multiplier(&self) -> u64 {
+        match (self.reserved[0] >> FG_MULTIPLIER_SHIFT) & FG_MULTIPLIER_MASK {
+            3 => 3,
+            4 => 4,
+            5 => 5,
+            _ => 2,
+        }
+    }
+
+    /// Returns the packed frame generation even-pacing mode (`FG_PACING_*`).
+    pub fn fg_pacing(&self) -> u64 {
+        (self.reserved[0] >> FG_PACING_SHIFT) & FG_PACING_MASK
+    }
+
+    /// Returns the packed Redstone ANE execution mode (`REDSTONE_NEURAL_*`).
+    pub fn redstone_neural(&self) -> u64 {
+        (self.reserved[0] >> REDSTONE_NEURAL_SHIFT) & REDSTONE_NEURAL_MASK
+    }
+
+    /// Returns the packed effective native frame-rate limit (`10..=240`, or `0` for uncapped).
+    pub fn frame_rate(&self) -> u64 {
+        let v = (self.reserved[0] >> FRAME_RATE_SHIFT) & FRAME_RATE_MASK;
+        if (10..=240).contains(&v) { v } else { 0 }
+    }
+
+    /// Returns the packed displayed frame-rate cap (`10..=240`, or `0` for uncapped).
+    pub fn fps_cap(&self) -> u64 {
+        let v = (self.reserved[0] >> FPS_CAP_SHIFT) & FPS_CAP_MASK;
+        if (10..=240).contains(&v) { v } else { 0 }
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -302,11 +413,13 @@ mod tests {
         assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_METALFX);
 
         env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "1".to_owned());
         let mut rs = BridgeConfig::from_env_map(&env);
         rs.set_redstone_math(REDSTONE_MATH_SIMD);
         assert_eq!(rs.fg_enabled, 1);
         assert_eq!(rs.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
         assert_eq!((rs.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+        assert_eq!((rs.reserved[0] >> REDSTONE_NEURAL_SHIFT) & REDSTONE_NEURAL_MASK, REDSTONE_NEURAL_ON);
         assert_eq!(rs.reserved[2], 0);
         assert_eq!(rs.reserved[3], 0);
     }
@@ -325,6 +438,33 @@ mod tests {
         assert_eq!(cfg.fg_enabled, 0);
         assert_eq!(cfg.metal4_cmd, 0);
         assert_eq!(cfg.mtl4_fx, 0);
+    }
+
+    #[test]
+    fn bridge_config_rt_m3_reserved_slots() {
+        // Defaults keep the ray slots empty (reserved[0] is the frame generation kind).
+        let cfg = BridgeConfig::default();
+        assert_eq!(cfg.reserved, [0; 4]);
+        let empty = BridgeConfig::from_env_map(&BTreeMap::new());
+        assert_eq!(empty.reserved[1..], [0, 0, 0]);
+
+        // HAYT_MTL4_RT_M3 maps into reserved[2], clamped to 0..=2.
+        for (raw, want) in [("0", 0), ("1", 1), ("2", 2), ("7", 2)] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_MTL4_RT_M3".to_owned(), raw.to_owned());
+            env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), "1".to_owned());
+            let cfg = BridgeConfig::from_env_map(&env);
+            assert_eq!(cfg.reserved[0], empty.reserved[0]);
+            assert_eq!(cfg.reserved[1], 0);
+            assert_eq!(cfg.reserved[2], want, "mode for {raw}");
+            assert_eq!(cfg.reserved[3], 1);
+        }
+        // LEAN follows flag semantics (0/false/off/empty are 0).
+        for raw in ["0", "false", "off", "OFF", ""] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), raw.to_owned());
+            assert_eq!(BridgeConfig::from_env_map(&env).reserved[3], 0, "lean for {raw:?}");
+        }
     }
 
     #[test]
@@ -352,6 +492,87 @@ mod tests {
                 "raw={raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn bridge_config_fg_multiplier_and_pacing_survive_set_redstone_math() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        for (raw, expected) in [("2", 2), ("2x", 2), ("3", 3), ("3X", 3), ("4", 4), ("4x", 4), ("auto", 5), ("AUTO", 5), ("9", 2), ("bad", 2)] {
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.fg_multiplier(), expected, "raw={raw:?}");
+            assert_eq!(cfg.fg_pacing(), FG_PACING_AUTO, "raw={raw:?}");
+        }
+        for (raw, expected) in [
+            ("0", FG_PACING_OFF),
+            ("off", FG_PACING_OFF),
+            ("old", FG_PACING_OFF),
+            ("false", FG_PACING_OFF),
+            ("1", FG_PACING_ON),
+            ("on", FG_PACING_ON),
+            ("true", FG_PACING_ON),
+            ("auto", FG_PACING_AUTO),
+        ] {
+            env.insert("HAYT_FG_PACING".to_owned(), raw.to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_M5);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_M5);
+            assert_eq!(cfg.fg_multiplier(), 4);
+            assert_eq!(cfg.fg_pacing(), expected, "raw={raw:?}");
+        }
+        for (raw, expected) in [
+            ("0", REDSTONE_NEURAL_OFF),
+            ("off", REDSTONE_NEURAL_OFF),
+            ("1", REDSTONE_NEURAL_ON),
+            ("on", REDSTONE_NEURAL_ON),
+            ("2", REDSTONE_NEURAL_FORCE),
+            ("force", REDSTONE_NEURAL_FORCE),
+            ("3", REDSTONE_NEURAL_WORKER),
+            ("worker", REDSTONE_NEURAL_WORKER),
+        ] {
+            env.insert("HAYT_FG_PACING".to_owned(), "on".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+            env.insert("HAYT_REDSTONE_NEURAL".to_owned(), raw.to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.fg_multiplier(), 3, "raw={raw:?}");
+            assert_eq!(cfg.fg_pacing(), FG_PACING_ON, "raw={raw:?}");
+            assert_eq!(cfg.redstone_neural(), expected, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn bridge_config_packs_frame_rate_and_fps_cap_without_clobbering_flags() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+        env.insert("HAYT_FG_PACING".to_owned(), "on".to_owned());
+        env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        env.insert("HAYT_FRAME_RATE".to_owned(), "30".to_owned());
+        env.insert("HAYT_FPS_CAP".to_owned(), "90".to_owned());
+        let mut cfg = BridgeConfig::from_env_map(&env);
+        cfg.set_redstone_math(REDSTONE_MATH_M5);
+        assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+        assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_M5);
+        assert_eq!(cfg.fg_multiplier(), 3);
+        assert_eq!(cfg.fg_pacing(), FG_PACING_ON);
+        assert_eq!(cfg.redstone_neural(), REDSTONE_NEURAL_WORKER);
+        assert_eq!(cfg.frame_rate(), 30);
+        assert_eq!(cfg.fps_cap(), 90);
+
+        env.insert("HAYT_FRAME_RATE".to_owned(), "5".to_owned());
+        env.insert("HAYT_FPS_CAP".to_owned(), "300".to_owned());
+        let clamped = BridgeConfig::from_env_map(&env);
+        assert_eq!(clamped.frame_rate(), 0);
+        assert_eq!(clamped.fps_cap(), 0);
     }
 
     #[test]

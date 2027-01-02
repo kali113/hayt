@@ -1292,6 +1292,7 @@ extern "system" fn clear_rtv(
                 hayt_metal_proto::native::ListOp::ClearColor { texture, color: *color }
             });
             list.list.ClearRenderTargetView(rtv, color, rects);
+            list.texture_written(record.resource);
         }
     }
     #[cfg(not(windows))]

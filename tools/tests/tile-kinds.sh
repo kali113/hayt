@@ -8,8 +8,9 @@ trap 'rm -rf "$TMP"' EXIT
 
 {
     printf '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <os/lock.h>\ntypedef unsigned long long u64;\n'
-    sed -nE 's/^    (K_PASS|K_END_PASS|K_DRAW|K_DRAW_INDEXED|K_DRAW_MESH|K_DRAW_GEOMETRY|K_INDIRECT) = ([0-9]+),.*/enum { \1 = \2 };/p' "$ROOT/bridge/metal/bridge-pipelines.h"
+    sed -nE 's/^    (K_BARRIER|K_PASS|K_END_PASS|K_DRAW|K_DRAW_INDEXED|K_DRAW_MESH|K_DRAW_GEOMETRY|K_INDIRECT|K_QUERY_BEGIN|K_QUERY_END) = ([0-9]+),.*/enum { \1 = \2 };/p' "$ROOT/bridge/metal/bridge-pipelines.h"
     printf '#include "%s"\n' "$ROOT/bridge/metal/tile-kinds.h"
+    printf '#include "%s"\n' "$ROOT/bridge/metal/mtl4-pass-metadata.h"
     cat <<'TEST'
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "tile-kinds: %s\n", #x); return 1; } } while (0)
 #define HEAD(k, l) ((u64)(k) | (u64)(l) << 16)
@@ -22,6 +23,140 @@ int main(void)
         CHECK(tile_kinds_side(pass, two, 0, 13) == 2);
         pass[0] = 1;
         CHECK(tile_kinds_side(pass, two, 0, 13) == 0);
+
+        // Exhaustive check over every tile_kinds[][] row and out-of-range dimensions.
+        for (size_t i = 0; i < sizeof(tile_kinds) / sizeof(*tile_kinds); i++) {
+            const uint16_t *row = tile_kinds[i];
+            u64 key[53] = { 0 };
+            key[48] = row[0]; key[49] = row[1]; key[40] = row[3];
+            for (unsigned c = 0; c < row[2]; c++) key[c * 5] = 1;
+            const struct tile_draw_counts counts = {
+                row[4] ? (1ull << (2 * row[4] - 1)) : 1ull,
+                row[5] == 2 ? 1024ull : (row[5] == 1 ? 4ull : 0ull)
+            };
+            const uint32_t kind = tile_kind_from_draws(key, counts, 0);
+            const uint32_t expected = tile_table_side(tile_make_table_key(key, kind));
+            CHECK(expected != 0);
+            CHECK(m4_cached_tile_side(key, counts) == expected);
+            key[48] += 65536;
+            CHECK(m4_cached_tile_side(key, counts) == 0);
+            key[48] = 0;
+            CHECK(m4_cached_tile_side(key, counts) == 0);
+            key[48] = row[0]; key[49] = 0;
+            CHECK(m4_cached_tile_side(key, counts) == 0);
+        }
+
+        // Directed checks for m4_collect_pass_metadata boundary and malformed cases.
+        pass[0] = 0; pass[48] = 48; pass[49] = 30;
+        const u64 mixed[] = {
+            HEAD(K_DRAW, 6), 4, 0, 6, 4096, 0,
+            HEAD(K_QUERY_BEGIN, 3), 1, 2,
+            HEAD(K_BARRIER, 2), 0,
+            HEAD(K_INDIRECT, 17), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            HEAD(K_END_PASS, 1),
+            HEAD(K_DRAW, 6), 0, 0, 6, 1, 0
+        };
+        struct m4_pass_metadata facts = m4_collect_pass_metadata(mixed, 0, 35, 7, 1);
+        CHECK(facts.after == 29 && facts.next_indirect == 8);
+        CHECK(facts.barrier == 1 && facts.queries == 1);
+        CHECK(facts.table_draws.draws == 2 && facts.table_draws.instances == 4096);
+        CHECK((tile_kind_from_draws(pass, facts.table_draws, 0) & ~3u) == (tile_kind(pass, mixed, 0, 35) & ~3u));
+        CHECK(m4_cached_tile_side(pass, facts.table_draws) == tile_kinds_side(pass, mixed, 0, 35));
+
+        // Implicit K_PASS terminator stops before the next pass header.
+        const u64 implicit_end[] = {
+            HEAD(K_DRAW, 6), 4, 0, 6, 1, 0,
+            HEAD(K_PASS, 1),
+            HEAD(K_BARRIER, 2), 0
+        };
+        facts = m4_collect_pass_metadata(implicit_end, 0, 9, 3, 1);
+        CHECK(facts.after == 6 && facts.next_indirect == 3 && !facts.barrier && !facts.queries);
+        CHECK(facts.table_draws.draws == 1 && facts.table_draws.instances == 1);
+
+        // Unterminated stream, zero-length command, and truncated K_INDIRECT.
+        facts = m4_collect_pass_metadata(mixed, 0, 28, 7, 1);
+        CHECK(facts.after == 28 && facts.next_indirect == 8 && facts.barrier && facts.queries);
+        facts = m4_collect_pass_metadata(mixed, 0, 27, 7, 1);
+        CHECK(facts.after == 27 && facts.next_indirect == 7 && facts.barrier && facts.queries);
+        const u64 zero_len[] = { HEAD(K_DRAW, 6), 4, 0, 6, 1, 0, 0, HEAD(K_BARRIER, 2), 0 };
+        facts = m4_collect_pass_metadata(zero_len, 0, 9, 4, 1);
+        CHECK(facts.after == 9 && facts.next_indirect == 4 && !facts.barrier && !facts.queries);
+        CHECK(facts.table_draws.draws == 1 && facts.table_draws.instances == 1);
+
+        // count_tiles == 0 skips draw/instance accumulation while collecting other metadata.
+        facts = m4_collect_pass_metadata(mixed, 0, 35, 7, 0);
+        CHECK(facts.after == 29 && facts.next_indirect == 8 && facts.barrier && facts.queries);
+        CHECK(facts.table_draws.draws == 0 && facts.table_draws.instances == 0);
+
+        // 10,000-stream randomized differential check against reference scan and tile_kinds_side.
+        uint32_t seed = 163;
+        const u64 direct[] = { HEAD(K_DRAW, 6), 4, 0, 6, 4096, 0 };
+        const u64 indexed[] = { HEAD(K_DRAW_INDEXED, 9), 4, 6, 0, 1, 0, 8192, 0, 0 };
+        for (unsigned trial = 0; trial < 10000; trial++) {
+            u64 stream[17 * 32 + 2] = { 0 };
+            u64 words = 0, next_indirect = 7, draws = 0, instances = 0;
+            int queries = 0, barrier = 0;
+            for (unsigned command = 0; command < 32; command++) {
+                seed = seed * 1664525u + 1013904223u;
+                switch (seed >> 29) {
+                case 0:
+                    memcpy(stream + words, direct, sizeof(direct));
+                    draws++; instances += direct[4]; words += 6;
+                    break;
+                case 1:
+                    memcpy(stream + words, indexed, sizeof(indexed));
+                    draws++; instances += indexed[6]; words += 9;
+                    break;
+                case 2:
+                    stream[words] = HEAD(K_INDIRECT, 17);
+                    draws++; next_indirect++; words += 17;
+                    break;
+                case 3:
+                    stream[words] = HEAD(K_DRAW_MESH, 7);
+                    draws++; words += 7;
+                    break;
+                case 4:
+                    stream[words] = HEAD(K_DRAW_GEOMETRY, 8);
+                    draws++; words += 8;
+                    break;
+                case 5:
+                    stream[words] = HEAD(K_BARRIER, 2);
+                    barrier = 1; words += 2;
+                    break;
+                case 6:
+                    stream[words] = HEAD((trial & 1) ? K_QUERY_BEGIN : K_QUERY_END, 3);
+                    queries = 1; words += 3;
+                    break;
+                default:
+                    continue;
+                }
+            }
+            const u64 term_mode = trial % 4;
+            u64 total_words = words;
+            u64 expected_after = words;
+            if (term_mode == 0) {
+                stream[words] = HEAD(K_END_PASS, 1);
+                total_words = words + 1;
+                expected_after = words + 1;
+            } else if (term_mode == 1) {
+                stream[words] = HEAD(K_PASS, 1);
+                total_words = words + 1;
+                expected_after = words;
+            } else if (term_mode == 2) {
+                // Truncated trailing command.
+                stream[words] = HEAD(K_INDIRECT, 17);
+                total_words = words + 1;
+                expected_after = total_words;
+            }
+            facts = m4_collect_pass_metadata(stream, 0, total_words, 7, 1);
+            CHECK(facts.after == expected_after && facts.next_indirect == next_indirect);
+            CHECK(facts.queries == queries && facts.barrier == barrier);
+            CHECK(facts.table_draws.draws == draws && facts.table_draws.instances == instances);
+            const uint16_t *row = tile_kinds[trial % (sizeof(tile_kinds) / sizeof(*tile_kinds))];
+            pass[48] = row[0]; pass[49] = row[1]; pass[40] = row[3];
+            for (unsigned c = 0; c < 8; c++) pass[c * 5] = c < row[2];
+            CHECK(m4_cached_tile_side(pass, facts.table_draws) == tile_kinds_side(pass, stream, 0, total_words));
+        }
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
         if (!d) { puts("tile-kinds: no Metal device, table only"); return 0; }
         NSError *e = nil;
@@ -70,5 +205,5 @@ int main(void)
 }
 TEST
 } > "$TMP/test.m"
-/usr/bin/clang -fobjc-arc -framework Foundation -framework Metal "$TMP/test.m" -o "$TMP/test"
+/usr/bin/clang -fobjc-arc -Wall -Wextra -Werror -Wno-unused-function -framework Foundation -framework Metal "$TMP/test.m" -o "$TMP/test"
 HAYT_METAL_TILE_KINDS=1 MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}" "$TMP/test"

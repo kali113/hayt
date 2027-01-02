@@ -45,9 +45,12 @@ pub fn built_in() -> Defaults {
                 .into(),
         ),
         no_depth_write: None,
-        // Four water copy-back kinds (`hayt-gpu::texback`), plus the phone camera's linear 960x536 R8G8B8A8_UNORM
+        // Nine water copy-back kinds (`hayt-gpu::texback`), plus the phone camera's linear 960x536 R8G8B8A8_UNORM
         // gallery target that the title encodes into JPEG on the CPU.
-        texture_back: Some("256x256f41,256x256f16,64x64f16,128x128f36,960x536f28".into()),
+        texture_back: Some(
+            "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57,960x536f28"
+                .into(),
+        ),
         // The exposure program; its step is dword 233 of b6.
         exposure: Some(("00fae01469d3945d".into(), 0x3a4)),
     }

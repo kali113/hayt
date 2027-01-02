@@ -11,6 +11,7 @@
 
 typedef struct wm_dualsense Sample;
 #include "dualsense-touch.h"
+#include "dualsense-sticks.h"
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static Sample latest, request;
 static double written;
@@ -116,6 +117,34 @@ static void count_request(FeedbackStats *s, const Sample *a)
     }
 }
 
+static void directions(GCControllerDirectionPad *d, float v[4])
+{
+    v[0] = d.up.value; v[1] = d.down.value; v[2] = d.left.value; v[3] = d.right.value;
+}
+
+// A stick that macOS makes the D-pad stays a stick (dualsense-sticks.h). Main queue only.
+static void sticks_stay(GCExtendedGamepad *p, Sample *s)
+{
+    static StickTurn turn;
+    if (!p.hasRemappedElements) { turn.turned = 0; return; }
+    bool (^lands)(NSString *, NSString *) = ^bool(NSString *what, NSString *where) {
+        return [[p mappedElementAliasForPhysicalInputName:what] isEqualToString:where];
+    };
+    bool left = lands(GCInputLeftThumbstick, GCInputDirectionPad);
+    int turned = left ? 1 : lands(GCInputRightThumbstick, GCInputDirectionPad) ? 2 : 0;
+    NSString *own = left ? GCInputLeftThumbstick : GCInputRightThumbstick;
+    NSString *other = left ? GCInputRightThumbstick : GCInputLeftThumbstick;
+    float shared[4], swapped[4];
+    directions(p.dpad, shared);
+    directions(left ? p.leftThumbstick : p.rightThumbstick, swapped);
+    int news = stick_stays(&turn, turned, shared, lands(GCInputDirectionPad, GCInputDirectionPad),
+                           lands(GCInputDirectionPad, own) ? swapped : NULL, lands(other, own), s->sticks, &s->buttons);
+    if (news == 1)
+        fprintf(stderr, "hayt_metal: macOS makes the controller's %s stick the D-pad (System Settings, Game "
+                        "Controllers); it stays a stick here\n", left ? "left" : "right");
+    if (news == 2) fprintf(stderr, "hayt_metal: that stick still moves by itself; it stays as it comes\n");
+}
+
 // GameInput bit order, matching gameinput.rs. Create and touchpad click both
 // mean View. The OS keeps the PS button. Up on the thumbsticks is positive.
 static Sample read_pad(GCDualSenseGamepad *p)
@@ -132,6 +161,7 @@ static Sample read_pad(GCDualSenseGamepad *p)
     };
     for (unsigned i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++)
         if (buttons[i].isPressed) s.buttons |= 1ULL << i;
+    sticks_stay(p, &s);
     if (p.touchpadButton.isPressed) s.buttons |= 2;
     return s;
 }

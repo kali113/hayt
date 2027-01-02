@@ -208,6 +208,249 @@ static int silhouette_halo(id<MTLDevice> d, id<MTLLibrary> lib, int sudden_start
     }
     return 0;
 }
+// Tests the 2-pass tile UI tracker (wmUiTrack -> wmUiSplat -> wmSettle) across 5 cases:
+// 1. Static opaque HUD stays pinned with 0 bleed.
+// 2. Translucent 40% static HUD stays pinned with 0 bleed over panning background.
+// 3. Moving world icon (+12 px matching bg MV) + glyph lands at midpoint with 0 frozen remnant.
+// 4. Floating sky-parallax icon (+15.5 px subpixel over stationary sky mv=0) lands at midpoint with 0 remnant.
+// 5. Slow distant world icon (+1.0 px over stationary sky mv=0) is tracked (v != 0) rather than dropped.
+static int moving_world_icon(id<MTLDevice> d, id<MTLLibrary> lib)
+{
+    enum { W = 640, H = 360, SHIFT = 12, N = W * H, TW = (W + 7) / 8, TH = (H + 7) / 8 };
+    static uint8_t cur[N * 4], old[N * 4], ui[N * 4], prev_ui[N * 4], out[N * 4];
+    static float zCur[N], zOld[N], mvCur[N * 2], mvOld[N * 2];
+    struct { uint32_t w, h, ow, oh; float sx, sy; uint32_t reverse, flags; float f, invF, aspect, pad; } a = { W, H, W, H, 1, 1, 1, 1, 500, 1 / 500.f, 1, 0 };
+    id<MTLBuffer> mid = [d newBufferWithLength:N * 4 options:0], camera = [d newBufferWithLength:16 options:0], field = [d newBufferWithLength:N * 8 options:0];
+    id<MTLBuffer> scene = [d newBufferWithLength:256 + TW * TH * 16 options:0];
+    id<MTLBuffer> uiVel = [d newBufferWithLength:TW * TH * 4 options:0];
+    id<MTLBuffer> seen = [d newBufferWithLength:TW * TH * 12 options:0];
+    memset(seen.contents, 0, TW * TH * 12);
+    float *light = (float *)scene.contents + 64;
+    for (int i = 0; i < TW * TH * 4; i++) light[i] = i % 4 == 3 ? 1.0f : 0.4f;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        int i = y * W + x;
+        int sky = x >= 340;
+        int bgC = sky ? 135 : (70 + (((x - SHIFT) >> 3) + (y >> 3)) % 5 * 14);
+        int bgO = sky ? 135 : (70 + ((x >> 3) + (y >> 3)) % 5 * 14);
+        cur[i * 4] = (uint8_t)bgC; cur[i * 4 + 1] = (uint8_t)(sky ? 175 : bgC); cur[i * 4 + 2] = (uint8_t)(sky ? 220 : bgC); cur[i * 4 + 3] = 255;
+        old[i * 4] = (uint8_t)bgO; old[i * 4 + 1] = (uint8_t)(sky ? 175 : bgO); old[i * 4 + 2] = (uint8_t)(sky ? 220 : bgO); old[i * 4 + 3] = 255;
+        memcpy(ui + i * 4, cur + i * 4, 4);
+        memcpy(prev_ui + i * 4, old + i * 4, 4);
+        // 1. Static opaque HUD panel at x=[40,120), y=[40,100) with dark inner stripe at x=[70,90).
+        if (x >= 40 && x < 120 && y >= 40 && y < 100) {
+            int stripe = x >= 70 && x < 90 && y >= 52 && y < 88;
+            uint8_t r = 20, g = stripe ? 30 : 210, b = stripe ? 40 : 230;
+            ui[i * 4] = prev_ui[i * 4] = r; ui[i * 4 + 1] = prev_ui[i * 4 + 1] = g; ui[i * 4 + 2] = prev_ui[i * 4 + 2] = b;
+        }
+        // 2. Translucent 40% static HUD panel at x=[40,120), y=[240,300) over moving patterned bg.
+        if (x >= 40 && x < 120 && y >= 240 && y < 300) {
+            for (int c = 0; c < 3; c++) {
+                ui[i * 4 + c] = (uint8_t)(0.6f * cur[i * 4 + c] + 0.4f * (c == 2 ? 200.0f : 20.0f));
+                prev_ui[i * 4 + c] = (uint8_t)(0.6f * old[i * 4 + c] + 0.4f * (c == 2 ? 200.0f : 20.0f));
+            }
+        }
+        // 3. Moving world icon (+12 px matching bg MV): old x=[260,292), cur x=[272,304), y=[160,192).
+        if (x >= 260 && x < 292 && y >= 160 && y < 192) {
+            int glyph = x >= 271 && x < 281 && y >= 168 && y < 184;
+            prev_ui[i * 4] = glyph ? 25 : 245; prev_ui[i * 4 + 1] = glyph ? 25 : 225; prev_ui[i * 4 + 2] = glyph ? 25 : 30;
+        }
+        if (x >= 272 && x < 304 && y >= 160 && y < 192) {
+            int glyph = x >= 283 && x < 293 && y >= 168 && y < 184;
+            ui[i * 4] = glyph ? 25 : 245; ui[i * 4 + 1] = glyph ? 25 : 225; ui[i * 4 + 2] = glyph ? 25 : 30;
+        }
+        // 4. Floating sky-parallax icon (+15.5 px subpixel over stationary sky mv=0): old x=[380,412), cur x=[395.5,427.5), y=[60,92).
+        if (y >= 60 && y < 92) {
+            if (x >= 380 && x < 412) {
+                int glyph = x >= 391 && x < 401 && y >= 68 && y < 84;
+                prev_ui[i * 4] = glyph ? 25 : 245; prev_ui[i * 4 + 1] = glyph ? 25 : 130; prev_ui[i * 4 + 2] = glyph ? 25 : 30;
+            }
+            float cov = fminf((float)(x + 1), 427.5f) - fmaxf((float)x, 395.5f);
+            if (cov > 0.0f) {
+                float gcov = (y >= 68 && y < 84) ? fmaxf(0.0f, fminf((float)(x + 1), 416.5f) - fmaxf((float)x, 406.5f)) : 0.0f;
+                float icR = (gcov * 25.0f + (cov - gcov) * 245.0f) / cov;
+                float icG = (gcov * 25.0f + (cov - gcov) * 130.0f) / cov;
+                float icB = (gcov * 25.0f + (cov - gcov) * 30.0f) / cov;
+                ui[i * 4] = (uint8_t)lroundf(cov * icR + (1.0f - cov) * cur[i * 4]);
+                ui[i * 4 + 1] = (uint8_t)lroundf(cov * icG + (1.0f - cov) * cur[i * 4 + 1]);
+                ui[i * 4 + 2] = (uint8_t)lroundf(cov * icB + (1.0f - cov) * cur[i * 4 + 2]);
+            }
+        }
+        // 5. Slow distant world icon (+1.0 px over stationary sky mv=0): old x=[440,472), cur x=[441,473), y=[240,272).
+        if (y >= 240 && y < 272) {
+            if (x >= 440 && x < 472) { prev_ui[i * 4] = 240; prev_ui[i * 4 + 1] = 40; prev_ui[i * 4 + 2] = 60; }
+            if (x >= 441 && x < 473) { ui[i * 4] = 240; ui[i * 4 + 1] = 40; ui[i * 4 + 2] = 60; }
+        }
+        zCur[i] = zOld[i] = sky ? 0.001f : 0.25f;
+        mvCur[i * 2] = mvOld[i * 2] = sky ? 0.0f : -(float)SHIFT;
+        mvCur[i * 2 + 1] = mvOld[i * 2 + 1] = 0.0f;
+    }
+    uint32_t *m = (uint32_t *)mid.contents;
+    memset(m, 0, N * 4);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        int i = y * W + x;
+        int tx = x + (int)lroundf(0.5f * mvCur[i * 2]);
+        if (tx >= 0 && tx < W) m[y * W + tx] = (500u << 22) | (uint32_t)i;
+    }
+    id<MTLBuffer> around = [d newBufferWithLength:N * 8 options:0];
+    uint32_t *ar = (uint32_t *)around.contents;
+    for (int i = 0; i < N; i++) { ar[i * 2] = m[i]; ar[i * 2 + 1] = m[i]; }
+    id<MTLTexture> t[9];
+    const void *src[9] = { zCur, mvCur, cur, old, ui, NULL, zOld, mvOld, prev_ui };
+    for (int i = 0; i < 9; i++) {
+        BOOL depth = i == 0 || i == 6, motion = i == 1 || i == 7;
+        MTLTextureDescriptor *q = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth ? MTLPixelFormatR32Float : motion ? MTLPixelFormatRG32Float : MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+        q.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        t[i] = [d newTextureWithDescriptor:q];
+        if (src[i]) [t[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:src[i] bytesPerRow:W * (motion ? 8 : 4)];
+    }
+    NSError *e = nil;
+    id<MTLComputePipelineState> trackPso = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"wmUiTrack"] error:&e];
+    id<MTLComputePipelineState> splatPso = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"wmUiSplat"] error:&e];
+    id<MTLComputePipelineState> run = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"wmSettle"] error:&e];
+    if (!trackPso || !splatPso || !run) { fprintf(stderr, "wmUi/wmSettle: %s\n", e.localizedDescription.UTF8String); return 1; }
+    id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    int32_t fl[4] = { W / 16, H / 16, 2, 64 };
+    [ce setTextures:t withRange:NSMakeRange(0, 9)];
+    [ce setBytes:&a length:sizeof a atIndex:1]; [ce setBuffer:camera offset:0 atIndex:2];
+    [ce setBuffer:field offset:0 atIndex:3]; [ce setBuffer:scene offset:0 atIndex:4]; [ce setBytes:fl length:sizeof fl atIndex:5];
+    [ce setComputePipelineState:trackPso];
+    [ce setBuffer:uiVel offset:0 atIndex:6];
+    [ce dispatchThreads:MTLSizeMake(TW, TH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [ce setComputePipelineState:splatPso];
+    [ce setBuffer:uiVel offset:0 atIndex:0];
+    [ce setBuffer:seen offset:0 atIndex:6];
+    [ce dispatchThreads:MTLSizeMake(TW, TH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [ce setComputePipelineState:run];
+    [ce setBuffer:around offset:0 atIndex:0];
+    [ce setBuffer:seen offset:0 atIndex:6];
+    [ce dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.error) { fprintf(stderr, "moving_world_icon: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
+    [t[5] getBytes:out bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    // 1. Static opaque HUD stays pinned at x=[40,120), y=[40,100) with 0 edge bleed.
+    for (int y = 42; y < 98; y++) for (int x = 42; x < 118; x++) {
+        int i = (y * W + x) * 4;
+        for (int c = 0; c < 3; c++) if (abs((int)out[i + c] - (int)ui[i + c]) > 3) {
+            fprintf(stderr, "moving_world_icon: static HUD moved at (%d,%d) got=%u want=%u\n", x, y, out[i + c], ui[i + c]); return 1;
+        }
+    }
+    for (int y = 50; y < 90; y++) {
+        for (int x = 34; x < 39; x++) if (out[(y * W + x) * 4 + 2] > 180) { fprintf(stderr, "moving_world_icon: static HUD bled left at (%d,%d)\n", x, y); return 1; }
+        for (int x = 121; x < 126; x++) if (out[(y * W + x) * 4 + 2] > 180) { fprintf(stderr, "moving_world_icon: static HUD bled right at (%d,%d)\n", x, y); return 1; }
+    }
+    // 2. Translucent static HUD stays pinned (no blue tint bleed outside x=[40,120), y=[240,300)).
+    for (int y = 248; y < 292; y++) {
+        for (int x = 34; x < 39; x++) { int i = (y * W + x) * 4; if ((int)out[i + 2] - (int)out[i] > 20) { fprintf(stderr, "moving_world_icon: translucent HUD bled left at (%d,%d)\n", x, y); return 1; } }
+        for (int x = 121; x < 126; x++) { int i = (y * W + x) * 4; if ((int)out[i + 2] - (int)out[i] > 20) { fprintf(stderr, "moving_world_icon: translucent HUD bled right at (%d,%d)\n", x, y); return 1; } }
+    }
+    // 3. Moving world icon (+12 px matching MV) lands at midpoint x=[266,298), inner glyph at x=[277,287).
+    int yellow_ok = 0, glyph_ok = 0, remnant_bad = 0;
+    for (int y = 170; y < 182; y++) {
+        for (int x = 268; x < 275; x++) { int i = (y * W + x) * 4; if (out[i] > 210 && out[i + 1] > 190 && out[i + 2] < 70) yellow_ok++; }
+        for (int x = 279; x < 285; x++) { int i = (y * W + x) * 4; if (out[i] < 50 && out[i + 1] < 50 && out[i + 2] < 50) glyph_ok++; }
+        for (int x = 300; x < 304; x++) { int i = (y * W + x) * 4; if (out[i] > 190 && out[i + 2] < 70) remnant_bad++; }
+    }
+    // 4. Floating sky-parallax icon (+15.5 px subpixel over mv=0) lands at midpoint x=[387.75,419.75), glyph x=[398.75,408.75).
+    int sky_ok = 0, sky_glyph_ok = 0, sky_remnant = 0;
+    for (int y = 70; y < 82; y++) {
+        for (int x = 390; x < 397; x++) { int i = (y * W + x) * 4; if (out[i] > 210 && out[i + 1] > 100 && out[i + 1] < 165 && out[i + 2] < 70) sky_ok++; }
+        for (int x = 400; x < 407; x++) { int i = (y * W + x) * 4; if (out[i] < 50 && out[i + 1] < 50 && out[i + 2] < 50) sky_glyph_ok++; }
+        for (int x = 421; x < 427; x++) { int i = (y * W + x) * 4; if (out[i] > 190 && out[i + 2] < 100) sky_remnant++; }
+    }
+    // 5. Slow icon (+1.0 px over mv=0) tracked by wmUiTrack at its edge tile (tx=441/8=55, ty=256/8=32).
+    const uint32_t *vel = (const uint32_t *)uiVel.contents;
+    int slow_tracked = 0;
+    for (int ty = 30; ty <= 33; ty++) for (int tx = 55; tx <= 59; tx++) {
+        uint32_t pk = vel[ty * TW + tx];
+        if (pk) {
+            float vx = (float)((int32_t)(pk << 8) >> 20) * 0.5f;
+            float vy = (float)((int32_t)(pk << 20) >> 20) * 0.5f;
+            if (vx < -0.6f && vx > -1.4f && fabsf(vy) < 0.5f) slow_tracked++;
+        }
+    }
+    printf("fg-settle: moving world icon: mv_match=(%d/84,%d/72,rem=%d) sky_parallax_15.5=(%d/84,%d/84,rem=%d) slow_1px_tiles=%d\n",
+           yellow_ok, glyph_ok, remnant_bad, sky_ok, sky_glyph_ok, sky_remnant, slow_tracked);
+    if (yellow_ok < 80 || glyph_ok < 68 || remnant_bad > 0 || sky_ok < 80 || sky_glyph_ok < 80 || sky_remnant > 0 || slow_tracked < 4) return 1;
+    return 0;
+}
+// Realistic 2560x1440 GPU micro-benchmark: animated non-rigid 320x320 minimap + 600x80 static HUD + 10 moving world icons over mv=0 sky.
+static int ui_track_perf(id<MTLDevice> d, id<MTLLibrary> lib)
+{
+    enum { W = 2560, H = 1440, TW = W / 8, TH = H / 8 };
+    struct { uint32_t w, h, ow, oh; float sx, sy; uint32_t reverse, flags; float f, invF, aspect, pad; } a = { W / 2, H / 2, W, H, 1, 1, 1, 1, 500, 1 / 500.f, 1, 0 };
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    NSError *e = nil;
+    id<MTLComputePipelineState> trackPso = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"wmUiTrack"] error:&e];
+    id<MTLComputePipelineState> splatPso = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:@"wmUiSplat"] error:&e];
+    if (!trackPso || !splatPso) { fprintf(stderr, "ui_track_perf: %s\n", e.localizedDescription.UTF8String); return 1; }
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    cd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> cur = [d newTextureWithDescriptor:cd], old = [d newTextureWithDescriptor:cd], ui = [d newTextureWithDescriptor:cd], prevUi = [d newTextureWithDescriptor:cd];
+    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float width:W / 2 height:H / 2 mipmapped:NO];
+    md.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> mv = [d newTextureWithDescriptor:md];
+    uint8_t *bg = calloc(W * H, 4), *u0 = calloc(W * H, 4), *u1 = calloc(W * H, 4);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        size_t i = ((size_t)y * W + x) * 4;
+        bg[i] = bg[i + 1] = bg[i + 2] = 90; bg[i + 3] = 255;
+    }
+    memcpy(u0, bg, (size_t)W * H * 4); memcpy(u1, bg, (size_t)W * H * 4);
+    // Animated non-rigid 320x320 minimap at bottom-left (different noise pattern in prev vs cur -> worst-case bailout).
+    for (int y = H - 360; y < H - 40; y++) for (int x = 40; x < 360; x++) {
+        size_t i = ((size_t)y * W + x) * 4;
+        u0[i] = (uint8_t)((x * 37 ^ y * 91) & 255); u0[i + 1] = 180; u0[i + 2] = 40;
+        u1[i] = (uint8_t)((x * 73 ^ y * 29) & 255); u1[i + 1] = 60;  u1[i + 2] = 220;
+    }
+    // Static 600x80 HUD bar.
+    for (int y = 40; y < 120; y++) for (int x = 40; x < 640; x++) {
+        size_t i = ((size_t)y * W + x) * 4;
+        u0[i] = u1[i] = 20; u0[i + 1] = u1[i + 1] = 210; u0[i + 2] = u1[i + 2] = 230;
+    }
+    // 10 moving 32x32 world icons (+14 px over mv=0).
+    for (int k = 0; k < 10; k++) {
+        int ox = 400 + k * 180, oy = 300 + (k & 1) * 240;
+        for (int dy = 0; dy < 32; dy++) for (int dx = 0; dx < 32; dx++) {
+            size_t i0 = ((size_t)(oy + dy) * W + ox + dx) * 4;
+            size_t i1 = ((size_t)(oy + dy) * W + ox + 14 + dx) * 4;
+            u0[i0] = u1[i1] = 245; u0[i0 + 1] = u1[i1 + 1] = 220; u0[i0 + 2] = u1[i1 + 2] = 30;
+        }
+    }
+    [cur replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:bg bytesPerRow:W * 4];
+    [old replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:bg bytesPerRow:W * 4];
+    [prevUi replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:u0 bytesPerRow:W * 4];
+    [ui replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:u1 bytesPerRow:W * 4];
+    free(bg); free(u0); free(u1);
+    id<MTLBuffer> cam = [d newBufferWithLength:16 options:0], field = [d newBufferWithLength:64 options:0];
+    id<MTLBuffer> uiVel = [d newBufferWithLength:TW * TH * 4 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> seen = [d newBufferWithLength:TW * TH * 12 options:MTLResourceStorageModePrivate];
+    int32_t fl[4] = { 1, 1, 4, 64 };
+    double times[20];
+    for (int r = 0; r < 25; r++) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be fillBuffer:seen range:NSMakeRange(0, TW * TH * 12) value:0];
+        [be endEncoding];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setTexture:mv atIndex:1]; [ce setTexture:cur atIndex:2]; [ce setTexture:old atIndex:3];
+        [ce setTexture:ui atIndex:4]; [ce setTexture:prevUi atIndex:8];
+        [ce setBytes:&a length:sizeof a atIndex:1]; [ce setBuffer:cam offset:0 atIndex:2];
+        [ce setBuffer:field offset:0 atIndex:3]; [ce setBytes:fl length:sizeof fl atIndex:5];
+        [ce setComputePipelineState:trackPso]; [ce setBuffer:uiVel offset:0 atIndex:6];
+        [ce dispatchThreads:MTLSizeMake(TW, TH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce setComputePipelineState:splatPso]; [ce setBuffer:uiVel offset:0 atIndex:0]; [ce setBuffer:seen offset:0 atIndex:6];
+        [ce dispatchThreads:MTLSizeMake(TW, TH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        if (cb.error) { fprintf(stderr, "ui_track_perf: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
+        if (r >= 5) times[r - 5] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+    for (int i = 0; i < 20; i++) for (int j = i + 1; j < 20; j++) if (times[j] < times[i]) { double t = times[i]; times[i] = times[j]; times[j] = t; }
+    double med = 0.5 * (times[9] + times[10]);
+    printf("fg-settle: ui track 2560x1440: %.3f ms (min %.3f, p90 %.3f)\n", med, times[0], times[17]);
+    if (med >= 5.0) { fprintf(stderr, "ui_track_perf: too slow (%.3f ms >= 5.0 ms)\n", med); return 1; }
+    return 0;
+}
 int main(void)
 {
     @autoreleasepool {
@@ -228,6 +471,8 @@ int main(void)
         if (still_car(d, lib)) return 1;
         if (silhouette_halo(d, lib, 0)) return 1;
         if (silhouette_halo(d, lib, 1)) return 1;
+        if (moving_world_icon(d, lib)) return 1;
+        if (ui_track_perf(d, lib)) return 1;
     }
     return 0;
 }
@@ -248,6 +493,8 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLResidencySet> residency;
 static id<MTLFence> mtl4_fence, mtl4_rfence;
+static int rl_adjacent;
+static id<MTLFence> rl_next(id<MTLFence> __strong *f, int w) { (void)w; return *f; }
 static int mtl4_rfence_armed, mtl4_need_queue_bar, mtl4_last_was_render;
 static _Atomic int mtl4_post_fault_bar;
 static BOOL fg_project_enabled = YES;
@@ -363,7 +610,7 @@ int main(void)
         const char *which = getenv("SCENE");
         scene = which ? atoi(which) : 0;
         MTLPixelFormat f = MTLPixelFormatRGBA8Unorm;
-        id<MTLTexture> pic[3] = { picture(f, OW, OH), picture(f, OW, OH), picture(f, OW, OH) }, ui = picture(f, OW, OH), made = picture(f, OW, OH);
+        id<MTLTexture> pic[3] = { picture(f, OW, OH), picture(f, OW, OH), picture(f, OW, OH) }, ui[2] = { picture(f, OW, OH), picture(f, OW, OH) }, made = picture(f, OW, OH);
         id<MTLTexture> depth[3], motion[3];
         for (int n = 0; n < 3; n++) { depth[n] = picture(MTLPixelFormatR32Float, W, H); motion[n] = picture(MTLPixelFormatRG32Float, W, H); }
         uint32_t *px = malloc(OW * OH * 4);
@@ -373,6 +620,10 @@ int main(void)
             int here = was + (n - 1) * step;
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(colour(x, y, here, n * pan));
             [pic[n] replaceRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
+            if (n >= 1) {
+                for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) px[y * OW + x] = pixel(0.9f);
+                [ui[n - 1] replaceRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
+            }
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
                 int in = 2 * x >= here && 2 * x < here + BOX_W && 2 * y >= BOX_Y && 2 * y < BOX_Y + BOX_H;
                 z[y * W + x] = in ? 0.5f : 0.01f;
@@ -382,8 +633,6 @@ int main(void)
             [depth[n] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:z bytesPerRow:W * 4];
             [motion[n] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
         }
-        for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) px[y * OW + x] = pixel(0.9f);
-        [ui replaceRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         id<MTLBuffer> map = [device newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> near = [device newBufferWithLength:W * H * 8 options:MTLResourceStorageModeShared];
@@ -393,7 +642,7 @@ int main(void)
             [cb beginCommandBufferWithAllocator:al];
             size_t used = 0;
             if (part < 2) {
-                assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui, made, depth[part + 1], motion[part + 1], 1.0f, 1.0f,
+                assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui[part], made, depth[part + 1], motion[part + 1], 1.0f, 1.0f,
                                               60.0f, YES, !part, [NSMutableArray new], 0, YES, NO, NO));
             } else {
                 id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -443,11 +692,11 @@ int main(void)
         // A hard cut, to a brighter place: no mix of the two, the new picture as it is. Without one it was not taken for one.
         const float calm = cut_seen(q, al, cb, done);
         for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
-        for (int n = 0; n < 2; n++) [n ? ui : pic[0] replaceRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
+        for (int n = 0; n < 2; n++) [n ? ui[1] : pic[0] replaceRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
         [al reset];
         [cb beginCommandBufferWithAllocator:al];
         size_t used = 0;
-        assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[0], pic[2], ui, made, depth[0], motion[0], 1.0f, 1.0f, 60.0f, YES, NO, [NSMutableArray new], 0, YES, NO, NO));
+        assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[0], pic[2], ui[1], made, depth[0], motion[0], 1.0f, 1.0f, 60.0f, YES, NO, [NSMutableArray new], 0, YES, NO, NO));
         [cb endCommandBuffer];
         go(q, cb, done);
         const float cut = cut_seen(q, al, cb, done);

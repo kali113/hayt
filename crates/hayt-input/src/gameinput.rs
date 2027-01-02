@@ -3010,8 +3010,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use hayt_loader::Provenance;
-    use hayt_pe::ImportSymbol;
 
     #[derive(Default)]
     struct FakeHost {

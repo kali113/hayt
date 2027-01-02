@@ -361,16 +361,24 @@ static void press_down(NSEvent *event, uint32_t bit, int pressure)
 
 static int hud_key_monitor_installed;
 static void fps_overlay_toggle_hotkey(void);
+static int visual_shot_trigger_hotkey(void);
 static void install_hud_key_monitor_main(void)
 {
     if (hud_key_monitor_installed) return;
     hud_key_monitor_installed = 1;
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-        if (event.keyCode == 101 && !event.isARepeat) { // F9
-            NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
-            if (mods == 0) {
+        if (!event.isARepeat) {
+            NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+            if (event.keyCode == 101 && mods == 0) { // F9: toggle FPS HUD
                 fps_overlay_toggle_hotkey();
                 return nil;
+            }
+            // Shift+F9 or Option+Shift+S (MacBook-friendly): trigger local 6-frame visual snap burst when armed.
+            if ((event.keyCode == 101 && mods == NSEventModifierFlagShift)
+                || (event.keyCode == 1 && mods == (NSEventModifierFlagOption | NSEventModifierFlagShift))) {
+                if (visual_shot_trigger_hotkey()) {
+                    return nil;
+                }
             }
         }
         return event;
@@ -671,6 +679,7 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
+static _Atomic u64 rs_stat_slot_drop;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -679,6 +688,10 @@ static id<MTLTexture> fg_prev_color;
 static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;
 static id<MTLTexture> fg_curr_color;
 static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage;
+static id<MTLTexture> fg_spare_color;
+static u64 fg_spare_w, fg_spare_h, fg_spare_fmt, fg_spare_usage;
+static id<MTLTexture> fg_spare2_color;
+static u64 fg_spare2_w, fg_spare2_h, fg_spare2_fmt, fg_spare2_usage;
 static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
@@ -688,13 +701,24 @@ static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
 // AMD Redstone snapshots (R32Float linear depth + RG16Float pixel motion), HUD state, and working textures.
 #include "redstone-hud.h"
+#include "fg-neural.h"
 static RsHudState rs_hud;
-static id<MTLTexture> rs_depth[2];
-static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];
-static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
+static id<MTLCommandQueue> hayt_rs_queue;
+static id<MTLCommandQueue> hayt_rs_queue_ensure(id<MTLDevice> dev)
+{
+    if (!hayt_rs_queue && dev) {
+        hayt_rs_queue = [dev newCommandQueueWithMaxCommandBufferCount:16];
+        hayt_rs_queue.label = @"hayt.redstone";
+    }
+    return hayt_rs_queue;
+}
+static id<MTLTexture> rs_depth[4];
+static u64 rs_depth_w[4], rs_depth_h[4], rs_depth_fmt[4], rs_depth_usage[4];
+static u64 rs_depth_no[4], rs_depth_count, rs_depth_used;
 static int rs_turn;
-static id<MTLTexture> rs_motion;
-static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
+static id<MTLTexture> rs_motion[3];
+static u64 rs_motion_w[3], rs_motion_h[3], rs_motion_fmt[3], rs_motion_usage[3];
+static int rs_motion_turn;
 static id<MTLBuffer> rs_wires;
 static int rs_wires_valid;
 static u64 rs_wires_w, rs_wires_h;
@@ -708,16 +732,27 @@ static id<MTLBuffer> rs_ensure_wires(void)
 }
 static id<MTLTexture> rs_out;
 static u64 rs_out_w, rs_out_h, rs_out_fmt, rs_out_usage;
-static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_out;
+static id<MTLTexture> rs_out_extra[2];
+static u64 rs_out_extra_w[2], rs_out_extra_h[2], rs_out_extra_fmt[2], rs_out_extra_usage[2];
+static id<MTLTexture> rs_between_net[3];
+static u64 rs_between_w[3], rs_between_h[3], rs_between_fmt[3], rs_between_usage[3];
+static FGPlan rs_fg_plan;
+static os_unfair_lock rs_fg_plan_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_spare, rs_work_out;
 static u64 rs_work_cw, rs_work_ch, rs_work_cfmt, rs_work_cusage;
 static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
+static u64 rs_work_sw, rs_work_sh, rs_work_sfmt, rs_work_susage;
 static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
 static int rs_work_prev_valid;
-static int rs_prev_layered = -1;
+static RsHudMode rs_prev_hud_mode = RS_HUD_UNKNOWN;
 static int rs_need_history_reset = 1;
 // Shared fg-scene.h state (used by both Metal 3 and Metal 4 presenters).
 static id<MTLTexture> fg_scene_cover;
 static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
+static id<MTLTexture> fg_scene_cover_spare;
+static u64 fg_scene_csw, fg_scene_csh, fg_scene_csfmt, fg_scene_csusage;
+static id<MTLTexture> fg_scene_cover_spare2;
+static u64 fg_scene_cs2w, fg_scene_cs2h, fg_scene_cs2fmt, fg_scene_cs2usage;
 static const void *fg_scene_target;
 static id<MTLTexture> fg_scene_layer;
 static BOOL fg_scene_taken, fg_scene_shown;
@@ -760,6 +795,34 @@ static void fg_drop_projection(void)
 }
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;
+static u64 fg_prev_gpu_ns;
+static int fg_prev_gpu_valid;
+static FGSpacingLoad fg_spacing_load;
+
+static void fg_timing_seed(void)
+{
+    fg_prev_time_ns = now_ns();
+    if (gpu_word) {
+        fg_prev_gpu_ns = atomic_load_explicit(gpu_word, memory_order_relaxed);
+        fg_prev_gpu_valid = 1;
+    } else {
+        fg_prev_gpu_ns = 0;
+        fg_prev_gpu_valid = 0;
+    }
+    fg_ema_dt = 1.0 / 30.0;
+    spacing_load_reset(&fg_spacing_load);
+}
+
+static double fg_sample_gpu_s(void)
+{
+    if (!gpu_word) return -1.0;
+    u64 now_gpu = atomic_load_explicit(gpu_word, memory_order_relaxed);
+    double gpu_s = (fg_prev_gpu_valid && now_gpu >= fg_prev_gpu_ns)
+        ? (double)(now_gpu - fg_prev_gpu_ns) * 1e-9 : (1.0 / 30.0);
+    fg_prev_gpu_ns = now_gpu;
+    fg_prev_gpu_valid = 1;
+    return gpu_s;
+}
 static int fg_need_reset = 1;
 static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
@@ -799,13 +862,25 @@ static void mfx_fg_init_once(void)
     if (want_redstone) {
         char rs_why[256] = "";
         if (redstone_there(device, rs_why, sizeof rs_why)) {
+            mfx_redstone_ok = 1;
             mfx_redstone_enabled = 1;
             mfx_fg_enabled = 1;
             mfx_fg_env = 2;
-            fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled\n");
+            unsigned lim_fps = hayt_cfg_frame_rate();
+            unsigned cap_fps = hayt_cfg_fps_cap();
+            if (lim_fps || cap_fps) {
+                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%s, pacing=%s, limit=%u, cap=%u)\n",
+                        redstone_adaptive() ? "auto" : (redstone_multiplier() == 4 ? "4x" : redstone_multiplier() == 3 ? "3x" : "2x"),
+                        redstone_pacing_enabled() ? "even" : "legacy", lim_fps, cap_fps);
+            } else {
+                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%s, pacing=%s)\n",
+                        redstone_adaptive() ? "auto" : (redstone_multiplier() == 4 ? "4x" : redstone_multiplier() == 3 ? "3x" : "2x"),
+                        redstone_pacing_enabled() ? "even" : "legacy");
+            }
             return;
         }
         fprintf(stderr, "hayt_metal: AMD Redstone unavailable (%s); falling back to MetalFX\n", rs_why);
+        mfx_redstone_ok = 0;
         mfx_redstone_enabled = 0;
         fg_requested = 1;
     }
@@ -1111,6 +1186,13 @@ static id<MTLTexture> mfx_ensure_private_tex(
 }
 
 #include "fg-pass-capture.h"
+
+static RsHudMode rs_hud_present_mode(id<MTLTexture> src, id<MTLTexture> overlay, BOOL has_coverage)
+{
+    if (has_coverage) return RS_HUD_LAYER;
+    if (src && overlay && !fg_pass_tex_aliases(src, overlay)) return RS_HUD_PLANE;
+    return RS_HUD_LEARNT;
+}
 
 #if HAYT_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))

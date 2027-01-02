@@ -156,3 +156,54 @@ fn effective_shader_clean_masks_join_only_for_direct_air_bounds_check() {
         full
     );
 }
+
+#[test]
+fn stage_air_bounds_check_gates_compute_under_graphics_only() {
+    use crate::native::HwStage;
+
+    let full = clean::ALL | clean::SUPEROPT;
+    let gfx_only = Options {
+        air_direct: true,
+        air_bounds_check: false,
+        air_bounds_graphics_only: true,
+        shader_clean: full,
+        ..Default::default()
+    };
+
+    // Regular compute shaders skip bounds checks and preserve clean::JOIN.
+    assert!(!super::stage_air_bounds_check(gfx_only, HwStage::Cs));
+    assert_eq!(super::effective_shader_clean_for(gfx_only, HwStage::Cs), full);
+
+    // Graphics stages keep bounds checks and mask clean::JOIN to avoid AGX DominatorTree crash.
+    for stage in [HwStage::Vs, HwStage::Ps, HwStage::Ms] {
+        assert!(super::stage_air_bounds_check(gfx_only, stage));
+        assert_eq!(
+            super::effective_shader_clean_for(gfx_only, stage),
+            full & !clean::JOIN
+        );
+    }
+
+    // Selective compute overrides (air_bounds_check = true) stay bounds-checked even under graphics_only.
+    let selective_cs = Options {
+        air_bounds_check: true,
+        ..gfx_only
+    };
+    assert!(super::stage_air_bounds_check(selective_cs, HwStage::Cs));
+    assert_eq!(
+        super::effective_shader_clean_for(selective_cs, HwStage::Cs),
+        full & !clean::JOIN
+    );
+
+    // With graphics_only off, stage_air_bounds_check mirrors air_bounds_check across all stages.
+    let off = Options {
+        air_direct: true,
+        air_bounds_check: false,
+        air_bounds_graphics_only: false,
+        shader_clean: full,
+        ..Default::default()
+    };
+    for stage in [HwStage::Cs, HwStage::Vs, HwStage::Ps, HwStage::Ms] {
+        assert!(!super::stage_air_bounds_check(off, stage));
+        assert_eq!(super::effective_shader_clean_for(off, stage), full);
+    }
+}

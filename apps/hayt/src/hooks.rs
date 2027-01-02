@@ -303,15 +303,16 @@ static RENDER_PERCENT: OnceLock<i32> = OnceLock::new();
 // From half size (FSR 4's Performance ratio; FSR 4 Lite's GPU check passes 960x544 -> 1920x1080) up to the title's
 // quality scale. Balanced is 58%; below it the game runs faster on GPU-bound Macs and looks softer.
 fn render_percent(mode: &str) -> Option<i32> {
-    match mode.trim() {
+    match mode.trim().to_ascii_lowercase().as_str() {
         "balanced" => Some(58),
-        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (50..=66).contains(p)),
+        "performance" => Some(50),
+        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (40..=66).contains(p)),
     }
 }
 
 // Round each dimension to the title's 16-pixel grid.
 fn scaled_side(output: i32, percent: i32) -> i32 {
-    (((i64::from(output) * i64::from(percent) + 800) / 1600) * 16) as i32
+    hayt_core::frame_budget::scaled_side(output.max(0) as u32, percent) as i32
 }
 
 extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32, x: i32, y: i32) -> i32 {
@@ -324,9 +325,9 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     }
     let Some(&percent) = RENDER_PERCENT.get() else { return result };
     let base = RESIZE_BASE.load(Ordering::Acquire);
-    let percent = if base != 0 && (x, y) == (1920, 1080) {
+    let percent = if base != 0 && x >= 1280 && y >= 720 {
         let allocating = width as usize == base + TARGET_WIDTH && height as usize == base + TARGET_WIDTH + 4;
-        hayt_core::frame_budget::balanced_size(allocating, || {
+        hayt_core::frame_budget::adaptive_size((x as u32, y as u32), percent, allocating, || {
             // SAFETY: `resize_matches` checked this whole function: it sets the title's resize flag and returns.
             let request: extern "system" fn() = unsafe { std::mem::transmute(base + REQUEST_RESIZE) };
             request();
@@ -491,7 +492,7 @@ pub fn render_mode(base: usize, image_size: usize) {
         return;
     }
     let Some(percent) = render_percent(&mode) else {
-        tracing::warn!("HAYT_UPSCALER_MODE accepts balanced, quality or 50% through 66%, keeping the title's size");
+        tracing::warn!("HAYT_UPSCALER_MODE accepts balanced, performance, quality or 40% through 66%, keeping the title's size");
         return;
     };
     let size = hayt_game::hooks::Function {
@@ -505,14 +506,14 @@ pub fn render_mode(base: usize, image_size: usize) {
         return;
     }
     if RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
-        if percent == 58 && hayt_core::frame_budget::adaptive() {
+        if hayt_core::frame_budget::adaptive() {
             if resize_matches(base, image_size) {
                 if std::env::var("HAYT_FRAME_BUDGET_OVERLAPS").as_deref() != Ok("0") {
                     tracing::info!(placed = install_overlaps(base), "render target overlap index");
                 }
                 RESIZE_BASE.store(base, Ordering::Release);
             } else {
-                tracing::warn!("adaptive resize unavailable for this title build, keeping balanced");
+                tracing::warn!("adaptive resize unavailable for this title build, keeping {mode}");
             }
         }
         tracing::info!("HAYT_UPSCALER_MODE={mode}: using {percent}% render scale on the FidelityFX path");
@@ -986,7 +987,10 @@ fn balanced_render_dimensions() {
 #[test]
 fn render_percent_is_bounded_and_grid_aligned() {
     assert_eq!(render_percent("balanced"), Some(58));
-    for invalid in ["quality", "49%", "67%", "65", "0.65", ""] {
+    assert_eq!(render_percent("performance"), Some(50));
+    assert_eq!(render_percent("40%"), Some(40));
+    assert_eq!(render_percent("44%"), Some(44));
+    for invalid in ["quality", "39%", "67%", "65", "0.65", ""] {
         assert_eq!(render_percent(invalid), None);
     }
     for (mode, expected) in [("50%", (960, 544)), ("52%", (992, 560)), ("54%", (1040, 576)), ("58%", (1120, 624)), ("62%", (1184, 672)), ("65%", (1248, 704)), ("66%", (1264, 720))] {

@@ -91,7 +91,7 @@ struct EffectiveConfig: Decodable, Equatable {
         var isOverBudget: Bool { isExceeds || isRisky || overflowMB > 0 }
 
         var rangeLabel: String {
-            String(format: "~%.1f–%.1f of %.1f GB", lowGB, highGB, effectiveBudgetGB)
+            String(format: "~%.1f–%.1f of %.1f GB GPU", lowGB, highGB, effectiveBudgetGB)
         }
 
         func fitHeadline(chipName: String, ramGB: Int) -> String {
@@ -117,6 +117,12 @@ struct EffectiveConfig: Decodable, Equatable {
         var id: String { "\(severity):\(key):\(message)" }
     }
 
+    struct PreflightNote: Equatable, Identifiable {
+        let id: String
+        let text: String
+        let isConflict: Bool
+    }
+
     let profile: String
     let intent_hash: String
     let effective_hash: String
@@ -128,6 +134,327 @@ struct EffectiveConfig: Decodable, Equatable {
     let fallbacks: [Fallback]
     let diagnostics: [Diagnostic]
     let memory_estimate: MemoryEstimate?
+
+    /// Fallbacks whose key or shared fallback rule does not already have a
+    /// human-readable entry in `diagnostics`, preventing duplicate raw-rule lines
+    /// (such as paired `HAYT_FSR4` + `HAYT_UPSCALER` entries under one rule).
+    var deduplicatedFallbacks: [Fallback] {
+        let diagKeys = Set(diagnostics.map(\.key))
+        let coveredRules = Set(fallbacks.filter { diagKeys.contains($0.key) }.map(\.rule))
+        return fallbacks.filter { !diagKeys.contains($0.key) && !coveredRules.contains($0.rule) }
+    }
+
+    var hasPreflightConflict: Bool {
+        diagnostics.contains { $0.severity.lowercased() == "conflict" }
+    }
+
+    /// Raw technical fallback and diagnostic lines shown inside the collapsed
+    /// "Technical details" disclosure for debugging.
+    var technicalPreflightLines: [String] {
+        var lines: [String] = []
+        for fb in deduplicatedFallbacks {
+            lines.append("Fallback: \(fb.key)=\(fb.value) (\(fb.rule))")
+        }
+        for diag in diagnostics {
+            lines.append("\(diag.severity.capitalized) [\(diag.key)]: \(diag.message)")
+        }
+        return lines
+    }
+
+    /// Plain-language descriptions of automatic Mac adjustments and setting conflicts
+    /// suitable for display on the Play tab without raw `HAYT_*` switch jargon.
+    var preflightNotes: [PreflightNote] {
+        preflightNotes(fixableKeys: [])
+    }
+
+    func preflightNotes(fixableKeys: Set<String> = [], shellKeys: Set<String> = []) -> [PreflightNote] {
+        var notes: [PreflightNote] = []
+        var seenGroups = Set<String>()
+        var ruleByKey: [String: String] = [:]
+        for fb in fallbacks {
+            ruleByKey[fb.key] = Self.normalizedFallbackRule(fb.rule)
+        }
+
+        func appendNote(id: String, text: String, isConflict: Bool = false, group: String? = nil) {
+            if let group {
+                guard seenGroups.insert(group).inserted else { return }
+            }
+            notes.append(PreflightNote(id: id, text: text, isConflict: isConflict))
+        }
+
+        for diag in diagnostics {
+            let key = diag.key
+            let msg = diag.message
+            let lowerMsg = msg.lowercased()
+            let rule = ruleByKey[key] ?? ""
+            let isConflict = diag.severity.lowercased() == "conflict"
+
+            if isConflict {
+                if shellKeys.contains(key) {
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized startup option was ignored (did you mean “\(suggestion)”?). Click Fix settings to clear it for this session.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:shell",
+                            text: "An unrecognized startup option was ignored. Click Fix settings to clear it for this session.",
+                            isConflict: true,
+                            group: "conflict:shell"
+                        )
+                    }
+                } else if fixableKeys.contains(key) {
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized custom option was ignored (did you mean “\(suggestion)”?). Click Fix settings to remove it.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:saved",
+                            text: "An unrecognized custom option was ignored. Click Fix settings to remove it.",
+                            isConflict: true,
+                            group: "conflict:saved"
+                        )
+                    }
+                } else {
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized option from a config file was ignored (did you mean “\(suggestion)”?). Click Reset to Auto to restore safe defaults.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:external",
+                            text: "An unrecognized option from a config file was ignored. Click Reset to Auto to restore safe defaults.",
+                            isConflict: true,
+                            group: "conflict:external"
+                        )
+                    }
+                }
+                continue
+            }
+
+            if rule == "fsr4-apple7-8-fallback" || (key == "HAYT_UPSCALER" && lowerMsg.contains("apple 7-8")) {
+                appendNote(
+                    id: "rule:fsr4-apple7-8-fallback",
+                    text: "Switched upscaling to MetalFX Temporal — it runs faster than FSR 4 on M1 and M2 Macs.",
+                    group: "fsr4-apple7-8-fallback"
+                )
+            } else if rule == "fsr4-not-installed" || (key == "HAYT_UPSCALER" && lowerMsg.contains("not installed")) {
+                appendNote(
+                    id: "rule:fsr4-not-installed",
+                    text: "Switched upscaling to MetalFX Temporal because FSR 4 isn’t installed on this Mac.",
+                    group: "fsr4-not-installed"
+                )
+            } else if rule == "macos26-mtl4-compiler-crash" || key == "HAYT_METAL_MTL4_COMPILER" {
+                appendNote(
+                    id: "rule:macos26-mtl4-compiler-crash",
+                    text: "Adjusted Metal 4 shader compilation for macOS 26 to prevent startup crashes.",
+                    group: "macos26-mtl4-compiler-crash"
+                )
+            } else if rule == "macos-pre26-no-mtl4" || lowerMsg.contains("requires macos 26+") {
+                appendNote(
+                    id: "rule:macos-pre26-no-mtl4",
+                    text: "Turned off Metal 4 and Frame Generation because they require macOS 26 or newer.",
+                    group: "macos-pre26-no-mtl4"
+                )
+            } else if rule == "fg-multiplier-requires-redstone"
+                || (key == "HAYT_FG_MULTIPLIER" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-multiplier-requires-redstone",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
+                    group: "fg-multiplier-requires-redstone"
+                )
+            } else if rule == "invalid-fg-multiplier"
+                || (key == "HAYT_FG_MULTIPLIER" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-multiplier",
+                    text: "Reset an invalid Frame Generation multiplier back to 2×.",
+                    group: "invalid-fg-multiplier"
+                )
+            } else if rule == "fg-ane-requires-redstone"
+                || (key == "HAYT_REDSTONE_NEURAL" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-ane-requires-redstone",
+                    text: "Turned off Neural Engine frame generation (requires AMD Redstone).",
+                    group: "fg-ane-requires-redstone"
+                )
+            } else if rule == "invalid-fg-ane"
+                || (key == "HAYT_REDSTONE_NEURAL" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-ane",
+                    text: "Reset an invalid Neural Engine frame generation setting to Off.",
+                    group: "invalid-fg-ane"
+                )
+            } else if rule == "fg-extrapolate-requires-redstone"
+                || (key == "HAYT_FG_EXTRAPOLATE" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-extrapolate-requires-redstone",
+                    text: "Turned off low-latency frame extrapolation (requires AMD Redstone).",
+                    group: "fg-extrapolate-requires-redstone"
+                )
+            } else if rule == "invalid-fg-extrapolate"
+                || (key == "HAYT_FG_EXTRAPOLATE" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-extrapolate",
+                    text: "Reset an invalid frame extrapolation setting to Off.",
+                    group: "invalid-fg-extrapolate"
+                )
+            } else if key == "HAYT_FPS_CAP" && msg.contains("HAYT_FRAME_RATE") {
+                appendNote(
+                    id: "rule:fps-cap-frame-rate",
+                    text: "Your Frame Rate setting takes priority over your FPS cap.",
+                    group: "fps-cap-frame-rate"
+                )
+            } else if rule == "invalid-fps-cap" || (key == "HAYT_FPS_CAP" && lowerMsg.contains("invalid")) {
+                appendNote(
+                    id: "rule:invalid-fps-cap",
+                    text: "Reset an invalid FPS cap back to uncapped.",
+                    group: "invalid-fps-cap"
+                )
+            } else if rule == "residency-detach-requires-keep" || key == "HAYT_METAL_RESIDENCY_KEEP" {
+                appendNote(
+                    id: "rule:residency-detach-requires-keep",
+                    text: "Kept GPU memory residency active for 250 ms for stability.",
+                    group: "residency-detach-requires-keep"
+                )
+            } else if key == "HAYT_METAL_BOUNDS" && (lowerMsg.contains("gpu hangs") || lowerMsg.contains("apple family 7/8")) {
+                appendNote(
+                    id: "rule:metal-bounds-apple7-8",
+                    text: "Turning off all GPU bounds checks on M1/M2 can hang the GPU — reset to safe defaults or use Skip extra compute checks.",
+                    group: "metal-bounds-apple7-8"
+                )
+            } else {
+                appendNote(
+                    id: diag.id,
+                    text: Self.stripCLIHint(from: msg),
+                    isConflict: false
+                )
+            }
+        }
+
+        for fb in deduplicatedFallbacks {
+            let rule = Self.normalizedFallbackRule(fb.rule)
+            switch rule {
+            case "safe-mode", "safe-mode-full":
+                appendNote(
+                    id: "rule:safe-mode",
+                    text: "Safe Mode temporarily turned off advanced graphics features for troubleshooting.",
+                    group: "safe-mode"
+                )
+            case "fsr4-apple7-8-fallback":
+                appendNote(
+                    id: "rule:fsr4-apple7-8-fallback",
+                    text: "Switched upscaling to MetalFX Temporal — it runs faster than FSR 4 on M1 and M2 Macs.",
+                    group: "fsr4-apple7-8-fallback"
+                )
+            case "fsr4-not-installed":
+                appendNote(
+                    id: "rule:fsr4-not-installed",
+                    text: "Switched upscaling to MetalFX Temporal because FSR 4 isn’t installed on this Mac.",
+                    group: "fsr4-not-installed"
+                )
+            case "macos26-mtl4-compiler-crash":
+                appendNote(
+                    id: "rule:macos26-mtl4-compiler-crash",
+                    text: "Adjusted Metal 4 shader compilation for macOS 26 to prevent startup crashes.",
+                    group: "macos26-mtl4-compiler-crash"
+                )
+            case "macos-pre26-no-mtl4":
+                appendNote(
+                    id: "rule:macos-pre26-no-mtl4",
+                    text: "Turned off Metal 4 and Frame Generation because they require macOS 26 or newer.",
+                    group: "macos-pre26-no-mtl4"
+                )
+            case "fg-multiplier-requires-redstone":
+                appendNote(
+                    id: "rule:fg-multiplier-requires-redstone",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
+                    group: "fg-multiplier-requires-redstone"
+                )
+            case "invalid-fg-multiplier":
+                appendNote(
+                    id: "rule:invalid-fg-multiplier",
+                    text: "Reset an invalid Frame Generation multiplier back to 2×.",
+                    group: "invalid-fg-multiplier"
+                )
+            case "fg-ane-requires-redstone":
+                appendNote(
+                    id: "rule:fg-ane-requires-redstone",
+                    text: "Turned off Neural Engine frame generation (requires AMD Redstone).",
+                    group: "fg-ane-requires-redstone"
+                )
+            case "invalid-fg-ane":
+                appendNote(
+                    id: "rule:invalid-fg-ane",
+                    text: "Reset an invalid Neural Engine frame generation setting to Off.",
+                    group: "invalid-fg-ane"
+                )
+            case "fg-extrapolate-requires-redstone":
+                appendNote(
+                    id: "rule:fg-extrapolate-requires-redstone",
+                    text: "Turned off low-latency frame extrapolation (requires AMD Redstone).",
+                    group: "fg-extrapolate-requires-redstone"
+                )
+            case "invalid-fg-extrapolate":
+                appendNote(
+                    id: "rule:invalid-fg-extrapolate",
+                    text: "Reset an invalid frame extrapolation setting to Off.",
+                    group: "invalid-fg-extrapolate"
+                )
+            case "invalid-fps-cap":
+                appendNote(
+                    id: "rule:invalid-fps-cap",
+                    text: "Reset an invalid FPS cap back to uncapped.",
+                    group: "invalid-fps-cap"
+                )
+            case "residency-detach-requires-keep":
+                appendNote(
+                    id: "rule:residency-detach-requires-keep",
+                    text: "Kept GPU memory residency active for 250 ms for stability.",
+                    group: "residency-detach-requires-keep"
+                )
+            default:
+                appendNote(
+                    id: fb.id,
+                    text: "Adjusted a hardware compatibility setting automatically for this Mac (see Technical details).",
+                    group: "fallback:\(rule)"
+                )
+            }
+        }
+
+        return notes
+    }
+
+    private static func normalizedFallbackRule(_ raw: String) -> String {
+        raw.hasPrefix("fallback:") ? String(raw.dropFirst("fallback:".count)) : raw
+    }
+
+    private static func extractSuggestedKey(from message: String) -> String? {
+        guard let marker = message.range(of: "did you mean '") else { return nil }
+        let rest = message[marker.upperBound...]
+        guard let end = rest.firstIndex(of: "'") else { return nil }
+        let cand = String(rest[..<end])
+        return cand.isEmpty ? nil : cand
+    }
+
+    private static func stripCLIHint(from message: String) -> String {
+        if let range = message.range(of: " (pass --allow-var ") {
+            return String(message[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return message
+    }
 }
 
 /// Bridge between SwiftUI `Hayt.app` and the native Rust `hayt` CLI (`apps/hayt-cli`).
@@ -203,6 +530,7 @@ enum RunConfigBridge {
         }
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "HAYT_LAUNCHER_PRESET")
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
         let pipe = Pipe()
@@ -246,6 +574,7 @@ enum RunConfigBridge {
         args.append(exe)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "HAYT_LAUNCHER_PRESET")
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
         let pipe = Pipe()
@@ -298,17 +627,34 @@ struct PrewarmProgress: Equatable {
 
     var stageTitle: String {
         switch stage {
-        case "shaders": return "Preparing shaders & Metal IR"
+        case "shaders": return "Preparing base shaders & Metal IR"
         case "pipelines": return "Building Metal pipelines"
-        case "done": return "Shaders ready"
-        default: return "Preparing shaders"
+        case "done": return "Base shaders ready"
+        default: return "Preparing base shaders"
         }
     }
 
+    func stepInfo(mode: String, hasEarlyPipelines: Bool) -> (step: Int, total: Int)? {
+        if mode == "recent" { return nil }
+        if mode == "pipelines" {
+            return (stage == "shaders" ? 1 : 2, 2)
+        }
+        if stage == "pipelines" || hasEarlyPipelines {
+            return (stage == "shaders" ? 1 : 2, 2)
+        }
+        return nil
+    }
+
     var detailLine: String {
-        if stage == "done" { return "Cache ready." }
+        if stage == "done" { return "Base cache ready. New scenes in game cache once on first sight." }
         if total <= 0 {
-            return elapsedSeconds > 0 ? "Indexing… · \(elapsedSeconds)s" : "Indexing…"
+            let label: String
+            switch stage {
+            case "pipelines": label = "Indexing pipelines…"
+            case "shaders": label = "Scanning shaders…"
+            default: label = "Indexing…"
+            }
+            return elapsedSeconds > 0 ? "\(label) · \(elapsedSeconds)s" : label
         }
         let fmt = NumberFormatter()
         fmt.numberStyle = .decimal
@@ -368,5 +714,225 @@ enum PrewarmGateState: Equatable {
     var isWarm: Bool {
         if case .warm = self { return true }
         return false
+    }
+}
+
+/// Hardware-fit advisory for M1/M2 and 16-18 GB Macs running over-specced graphics overrides,
+/// surfaced inside the Play & Graphics Hardware-Fit Card (`MemoryFitCard`) alongside RAM warnings.
+struct HardwareFitAdvisory: Equatable {
+    let title: String
+    let message: String
+    let targetProfileID: String
+    let buttonTitle: String
+
+    private static func outputWidthPx(_ raw: String?) -> Int? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.isEmpty { return nil }
+        if s == "4k" || s == "2160p" { return 3840 }
+        if s == "1440p" { return 2560 }
+        if s == "1080p" { return 1920 }
+        if let x = s.firstIndex(of: "x") {
+            return Int(s[..<x].trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+
+    static func evaluate(config: EffectiveConfig) -> HardwareFitAdvisory? {
+        let env = config.env
+        var heavy: [String] = []
+        if env["HAYT_CONSOLE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series-x" {
+            heavy.append("Series X")
+        }
+        let rays = (env["HAYT_RAYS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !rays.isEmpty && rays != "0" && rays != "off" {
+            heavy.append("Ray tracing")
+        }
+        if env["HAYT_PRO"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+            heavy.append("Pro graphics")
+        }
+        if env["HAYT_FULL_REFLECTIONS"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+            heavy.append("Full reflections")
+        }
+        if let w = outputWidthPx(env["HAYT_OUTPUT"]), w >= 2560 {
+            heavy.append("1440p+ output")
+        }
+        guard !heavy.isEmpty else { return nil }
+
+        if config.host.ram_gb <= 18 {
+            return HardwareFitAdvisory(
+                title: "Heavy settings for a \(config.host.ram_gb) GB Mac",
+                message: "\(heavy.joined(separator: ", ")) can lower FPS or run out of memory on \(config.host.ram_gb) GB Macs. Switch to 16 GB Safe for smooth performance.",
+                targetProfileID: "16gb-safe",
+                buttonTitle: "Use 16 GB Safe"
+            )
+        }
+        if config.host.gpu_family <= 8 {
+            var gpuHeavy = heavy.filter { ["Ray tracing", "Pro graphics", "Full reflections"].contains($0) }
+            if heavy.contains("1440p+ output"),
+               (config.host.chip_tier == "base" || config.host.ram_gb <= 24) {
+                gpuHeavy.append("1440p+ output")
+            }
+            if !gpuHeavy.isEmpty {
+                return HardwareFitAdvisory(
+                    title: "Heavy settings for M1/M2 (Apple \(config.host.gpu_family))",
+                    message: "\(gpuHeavy.joined(separator: ", ")) are demanding on Apple \(config.host.gpu_family) GPUs and lower FPS. Switch to Auto for hardware-tuned performance.",
+                    targetProfileID: "default",
+                    buttonTitle: "Use Auto"
+                )
+            }
+        }
+        return nil
+    }
+}
+
+/// Plain-language lifecycle stage for an active gameplay launch, parsed from live `hayt run` output.
+enum LaunchPhase: Equatable {
+    case starting
+    case preparingShaders(percent: Int?)
+    case buildingRuntime(step: Int, totalSteps: Int, stepLabel: String?)
+    case buildingBridge
+    case launchingGame
+    case inGame
+
+    var isPreparing: Bool {
+        self != .inGame
+    }
+
+    /// Determinate fraction only when real exact counts exist (shader prewarm); nil renders a smooth continuous bar.
+    var progressFraction: Double? {
+        switch self {
+        case .preparingShaders(let pct):
+            return pct.map { min(1.0, max(0.05, Double($0) / 100.0)) }
+        case .starting, .buildingRuntime, .buildingBridge, .launchingGame, .inGame:
+            return nil
+        }
+    }
+
+    var badgeText: String? {
+        switch self {
+        case .preparingShaders(let pct):
+            return pct.map { "\($0)%" }
+        case .buildingRuntime(let step, let total, _):
+            return "Step \(step) of \(total)"
+        case .starting, .buildingBridge, .launchingGame, .inGame:
+            return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .starting: return "Starting Hayt…"
+        case .preparingShaders(let pct):
+            if let pct { return "Preparing shaders (\(pct)%)…" }
+            return "Preparing shaders…"
+        case .buildingRuntime: return "Finishing Hayt update…"
+        case .buildingBridge: return "Updating graphics support…"
+        case .launchingGame: return "Launching game…"
+        case .inGame: return "Game running"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .starting:
+            return "Checking your settings and shader cache before opening the game."
+        case .preparingShaders:
+            return "Pre-translating shaders so gameplay stays smooth. The game will open automatically."
+        case .buildingRuntime(let step, _, let stepLabel):
+            if step >= 4 {
+                return "Finishing up (final step usually takes ~1 min) · One-time step after an update. Future launches start right away."
+            }
+            let label = (stepLabel?.isEmpty == false) ? stepLabel! : "Preparing core files"
+            return "\(label) · One-time step after an update (1-2 min). Future launches start right away."
+        case .buildingBridge:
+            return "Updating Metal graphics support (about 15 seconds). The game will open automatically."
+        case .launchingGame:
+            return "Starting the game window. This usually takes a few seconds."
+        case .inGame:
+            return "Game session is active."
+        }
+    }
+
+    private static let runtimeMilestones: [(crate: String, step: Int, label: String)] = [
+        ("hayt-metal-proto", 1, "Preparing core files"),
+        ("hayt-shader", 1, "Preparing core files"),
+        ("hayt-core", 1, "Preparing core files"),
+        ("hayt-metal-bridge", 1, "Preparing core files"),
+        ("hayt-pipeline", 1, "Preparing core files"),
+        ("hayt-loader", 1, "Preparing core files"),
+        ("hayt-replay", 1, "Preparing core files"),
+        ("hayt-audio", 1, "Preparing core files"),
+        ("hayt-game", 1, "Preparing core files"),
+        ("hayt-gpu", 2, "Optimizing Metal graphics"),
+        ("hayt-input", 3, "Setting up controllers & game support"),
+        ("hayt-hle", 3, "Setting up controllers & game support"),
+        ("hayt-runtime", 4, "Finishing up"),
+        ("hayt_rt", 4, "Finishing up"),
+    ]
+
+    /// Parse the latest plain-language stage from live `hayt run` log output.
+    static func parse(output: String, hasFrameTelemetry: Bool = false) -> LaunchPhase {
+        if hasFrameTelemetry { return .inGame }
+        var phase: LaunchPhase = .starting
+        var runtimeStepIndex = 1
+        var runtimeStepLabel: String? = nil
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            let lower = line.lowercased()
+            if lower.contains("metal frame summary")
+                || (lower.contains("fps=") && (lower.contains("gpu=") || lower.contains("gpu_ms=") || lower.contains("frame=")))
+                || lower.contains("first present")
+                || lower.contains("swapchain created") {
+                return .inGame
+            }
+            if lower.contains("hayt: building x86_64 runtime")
+                || lower.contains("hayt: building arm64ec runtime")
+                || lower.contains("hayt: building native host runtime")
+                || lower.contains("blocking waiting for file lock") {
+                if runtimeStepLabel == nil {
+                    runtimeStepLabel = "Preparing core files"
+                }
+                phase = .buildingRuntime(step: runtimeStepIndex, totalSteps: 4, stepLabel: runtimeStepLabel)
+            } else if line.hasPrefix("Compiling ") {
+                let crateName = line.dropFirst("Compiling ".count)
+                    .split(whereSeparator: \.isWhitespace)
+                    .first
+                    .map(String.init) ?? ""
+                if let hit = runtimeMilestones.first(where: { $0.crate == crateName }) {
+                    if hit.step >= runtimeStepIndex {
+                        runtimeStepIndex = hit.step
+                        runtimeStepLabel = hit.label
+                    }
+                } else if runtimeStepLabel == nil {
+                    runtimeStepLabel = "Preparing core files"
+                }
+                phase = .buildingRuntime(step: runtimeStepIndex, totalSteps: 4, stepLabel: runtimeStepLabel)
+            } else if lower.contains("hayt: building arm64 metal bridge")
+                || lower.contains("hayt: building native arm64 mast bridge")
+                || lower.contains("hayt: re-signing") {
+                phase = .buildingBridge
+            } else if lower.contains("hayt-prewarm:") {
+                if lower.contains("stage=done") {
+                    phase = .launchingGame
+                } else {
+                    let pct = PrewarmProgress.parse(line: line)?.pct
+                    phase = .preparingShaders(percent: pct)
+                }
+            } else if lower.contains("hayt: checking shader cache")
+                || lower.contains("hayt: prewarming mast shader cache") {
+                phase = .preparingShaders(percent: nil)
+            } else if lower.contains("shader pack scan skipped")
+                || lower.contains("hayt: synced mast shader cache")
+                || line.hasPrefix("Finished `")
+                || line.hasPrefix("Finished release") {
+                phase = .launchingGame
+            } else if phase == .starting
+                && (lower.contains("hayt_gpu") || lower.contains("hayt_metal") || lower.contains("mast:")) {
+                phase = .launchingGame
+            }
+        }
+        return phase
     }
 }

@@ -128,7 +128,7 @@ Hayt counts real rendered guest `Present` frames even when Frame Generation is a
 
 - **Direct-AIR 2.7 (`MTLB` v2.8) & AGX Shader Pipeline:** Built-in SSA → Apple AIR 2.7 compiler (`crates/hayt-shader/src/emit/air/`) with zero MSC/GPTK dependency, native 64-bit atomics, native `f16` / AGX `superopt`, counted loops, typed fusion, first-lane optimization, and hardware ray queries.
 - **Dual Native ARM64 Runtimes:** Defaults to external **Mast Framework `1.0.40+`** (`arm64-mast`, dual-entry Metal bridge `hayt_metal_mast.dll`, `libhayt_native_mast.dylib`, and automatic Team ID bridge signing) on macOS 27+, with clean fallback to Native ARM64 Wine 12 (`arm64-fex` / `arm64-crossarch`).
-- **Modular Metal 3 / Metal 4 Bridge (`BridgeConfig` ABI 42):** `bridge/metal/` with MetalFX Settle FG & AMD Redstone ML FG, TBDR `MTLStoreActionDontCare` lookahead, Metal 4 pass merge and compute lookahead, MetalFX direct output, FSR 4 v5.3 kernels, occlusion queries, partitioned `MTLResidencySet`s, RAM-tiered idle texture reclamation (`30s` on `<=24 GB`, `60s` on `>=36 GB`), Series S pool fitting, ultrawide support (`hayt-ultrawide`), modern 1:1 Retina `F9` HUD + `F10` live overlay, and opt-in `visual-shot.h` capture.
+- **Modular Metal 3 / Metal 4 Bridge (`BridgeConfig` ABI 43):** `bridge/metal/` with MetalFX Settle FG & AMD Redstone ML FG, TBDR `MTLStoreActionDontCare` lookahead, Metal 4 pass merge and compute lookahead, MetalFX direct output, FSR 4 v5.3 kernels, occlusion queries, partitioned `MTLResidencySet`s, RAM-tiered idle texture reclamation (`30s` on `<=24 GB`, `60s` on `>=36 GB`), Series S pool fitting, ultrawide support (`hayt-ultrawide`), modern 1:1 Retina `F9` HUD + `F10` live overlay, and opt-in `visual-shot.h` capture.
 - **Unified Typed Configuration (`crates/hayt-core/src/run_config.rs`):** 6-layer linear precedence, 9 declarative `profiles/*.toml`, reproducible `hayt-run:` manifests with `blake3` `intent=` / `effective=` hashes, and `--strict` / `--allow-var` validation.
 - **Clean-Room Benchmarking & 4-Tier Regression Testing (`tools/bench/`, `tools/tests/`):** Generic `scenario.jsonl` benchmark protocol (`--bench-dir` / `HAYT_BENCH_DIR`), interleaved A/B harness with APFS CoW cache isolation, visual SSIM/PSNR/tile diff + burst flicker checks, and CI-aligned Tier 1–4 testing.
 
@@ -167,7 +167,7 @@ Hayt keeps saves, in-game `F10` settings, and `controls.ini` in a single shared 
 | [Native ARM64 Wine 12](docs/macos-arm64.md) | ARM64 Wine 12 + ARM64EC (`CrossArchitecture` / `FEX-darwin`) setup and notes |
 | [Mast Framework](docs/macos-mast.md) | External Mast Framework runtime (`--runtime mast`), bridge signing, and drive layout |
 | [Shader Pipeline](docs/metal/SHADER_PIPELINE.md) | Direct-AIR 2.7 (`MTLB` v2.8) pipeline and historical MSC measurements |
-| [Configuration & HardwarePolicy](docs/config-architecture.md) | 6-layer precedence, Apple 7–10 / RAM / macOS policy matrix, and `BridgeConfig` ABI 42 |
+| [Configuration & HardwarePolicy](docs/config-architecture.md) | 6-layer precedence, Apple 7–10 / RAM / macOS policy matrix, and `BridgeConfig` ABI 43 |
 | [Benchmarking & Visual A/B](docs/BENCHMARKING.md) | Clean-room `scenario.jsonl` protocol, `hayt bench ab`, and `visual-shot.h` capture |
 | [Contributing](CONTRIBUTING.md) | Clean-room policy, 4-tier regression test pyramid, and PR triage rules |
 | [Roadmap](docs/ROADMAP.md) | Completed milestones and planned work |

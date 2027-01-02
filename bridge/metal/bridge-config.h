@@ -1,17 +1,18 @@
 // Typed resolved Metal bridge configuration matching crates/hayt-metal-proto/src/config.rs.
-// Passed once before Call::Init via Call::Configure (entry 31, ABI 42).
+// Passed once before Call::Init via Call::Configure (entry 31, ABI 43).
 // Verified byte-for-byte by tools/tests/bridge-abi-parity.sh.
 #pragma once
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define HAYT_BRIDGE_ABI_VERSION 42u
+#define HAYT_BRIDGE_ABI_VERSION 43u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
-// Frame generation kind and Redstone math packed into reserved[0] (ABI 42 unchanged;
-// reserved[2] and reserved[3] are taken).
+// Frame generation kind, Redstone math, multiplier, and pacing packed into reserved[0]
+// (ABI 43 unchanged; reserved[2] and reserved[3] are taken).
 #define HAYT_FG_KIND_MASK 0xffULL
 #define HAYT_FG_KIND_NONE 0ULL
 #define HAYT_FG_KIND_METALFX 1ULL
@@ -22,6 +23,24 @@
 #define HAYT_REDSTONE_MATH_M5 1ULL
 #define HAYT_REDSTONE_MATH_SIMD 2ULL
 #define HAYT_REDSTONE_MATH_SIMD32 3ULL
+#define HAYT_FG_MULTIPLIER_SHIFT 16u
+#define HAYT_FG_MULTIPLIER_MASK 0xffULL
+#define HAYT_FG_MULTIPLIER_AUTO 5ULL
+#define HAYT_FG_PACING_SHIFT 24u
+#define HAYT_FG_PACING_MASK 0xffULL
+#define HAYT_FG_PACING_AUTO 0ULL
+#define HAYT_FG_PACING_ON 1ULL
+#define HAYT_FG_PACING_OFF 2ULL
+#define HAYT_REDSTONE_NEURAL_SHIFT 32u
+#define HAYT_REDSTONE_NEURAL_MASK 0xffULL
+#define HAYT_REDSTONE_NEURAL_OFF 0ULL
+#define HAYT_REDSTONE_NEURAL_ON 1ULL
+#define HAYT_REDSTONE_NEURAL_FORCE 2ULL
+#define HAYT_REDSTONE_NEURAL_WORKER 3ULL
+#define HAYT_FRAME_RATE_SHIFT 40u
+#define HAYT_FRAME_RATE_MASK 0xffULL
+#define HAYT_FPS_CAP_SHIFT 48u
+#define HAYT_FPS_CAP_MASK 0xffULL
 
 struct hayt_bridge_config {
     uint64_t version;
@@ -58,6 +77,9 @@ struct hayt_bridge_config {
     uint64_t residency_detach;
     uint64_t no_app_nap;
     uint64_t visual_shot_enabled;
+    // ABI 43 keeps the 38 fields. Occupied slots (no struct change):
+    //   reserved[2] = HAYT_MTL4_RT_M3 (0 off, 1/2 Metal 3 queue for ray structures)
+    //   reserved[3] = HAYT_MTL4_RT_M3_LEAN (0/1 barrier elision between passes)
     uint64_t reserved[4];
 };
 
@@ -78,4 +100,30 @@ static inline int hayt_bridge_cfg_apply(struct hayt_bridge_config *cfg)
     g_bridge_cfg_set = 1;
     cfg->ok = 1;
     return 1;
+}
+
+static inline unsigned hayt_cfg_parse_fps_env(const char *name)
+{
+    const char *raw = getenv(name);
+    if (!raw || !raw[0]) return 0u;
+    unsigned long val = strtoul(raw, NULL, 10);
+    return (val >= 10ul && val <= 240ul) ? (unsigned)val : 0u;
+}
+
+static inline unsigned hayt_cfg_frame_rate(void)
+{
+    if (g_bridge_cfg_set) {
+        unsigned val = (unsigned)((g_bridge_cfg.reserved[0] >> HAYT_FRAME_RATE_SHIFT) & HAYT_FRAME_RATE_MASK);
+        return (val >= 10u && val <= 240u) ? val : 0u;
+    }
+    return hayt_cfg_parse_fps_env("HAYT_FRAME_RATE");
+}
+
+static inline unsigned hayt_cfg_fps_cap(void)
+{
+    if (g_bridge_cfg_set) {
+        unsigned val = (unsigned)((g_bridge_cfg.reserved[0] >> HAYT_FPS_CAP_SHIFT) & HAYT_FPS_CAP_MASK);
+        return (val >= 10u && val <= 240u) ? val : 0u;
+    }
+    return hayt_cfg_parse_fps_env("HAYT_FPS_CAP");
 }

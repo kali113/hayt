@@ -294,11 +294,8 @@ pub fn run(
     let total = Mutex::new(Tally::default());
     let started = std::time::Instant::now();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -478,13 +475,7 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
             let key = hayt_gpu::pipeline::canonical_path_for_hash(&root.to_string_lossy());
             files.push((key, meta.len(), modified.as_nanos()));
         } else if root.is_dir() {
-            for entry in walkdir::WalkDir::new(root)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
+            for entry in crate::discovery::files(root) {
                 let p = entry.path();
                 if skip_for_warm_stamp(p) {
                     continue;
@@ -568,6 +559,35 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
     }
     if hayt_gpu::full_reflections::on() {
         key.update(b"full reflections");
+    }
+    if std::env::var("HAYT_METAL_RECT_VERTEX").is_ok_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    }) {
+        key.update(b"rect-vertex-1");
+    }
+    if let Ok(v) = std::env::var("HAYT_NOFENCE") {
+        let t = v.trim();
+        if !t.is_empty() && t != "0" {
+            key.update(b"nofence=");
+            key.update(t.as_bytes());
+        }
+    }
+    if std::env::var("HAYT_METAL_MESH_PULL")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "all" | "depth"))
+    {
+        key.update(b"\0mesh-pull");
+        for name in [
+            "HAYT_METAL_MESH_PULL",
+            "HAYT_METAL_MESH_PULL_MORE",
+            "HAYT_METAL_PULL_LEAN",
+            "HAYT_METAL_PULL_ONCE",
+        ] {
+            key.update(&[0]);
+            if let Some(value) = std::env::var_os(name) {
+                key.update(value.as_encoded_bytes());
+            }
+        }
     }
     key.update(b"air-direct");
     Some(dir.join(format!("warm-v3-{}.done", key.finalize().to_hex())))
@@ -685,11 +705,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
     let metal_counts = [const { AtomicUsize::new(0) }; 4];
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);

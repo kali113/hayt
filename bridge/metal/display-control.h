@@ -30,6 +30,10 @@ static _Atomic u64 disp_busy_until, disp_epoch;
 static _Atomic int refit_now;
 static int disp_bars_set, disp_bars_wanted;
 static NSApplicationPresentationOptions disp_bars_prev;
+static int disp_mast_raised;
+static NSWindowLevel disp_mast_prev_level;
+static __weak NSWindow *disp_mast_level_window;
+static int disp_active_watching;
 static __weak NSWindow *disp_window;
 static __weak NSWindow *disp_observed_window;
 static NSMutableArray *disp_window_observers; // Main thread only.
@@ -77,6 +81,7 @@ static int keep_other_bars(void)
     return on;
 }
 static void disp_bars_main(int hide, NSWindow *w);
+static void disp_update_mast_level_main(NSWindow *w);
 
 // A transition counts as running until AppKit says it ended, or 4 s at most (a refused one sends no notification).
 static void disp_busy_main(int on)
@@ -107,12 +112,14 @@ static void disp_observe_main(NSWindow *w)
     void (^end)(NSNotification *) = ^(__unused NSNotification *n) {
         disp_busy_main(0);
         disp_look_main(weak);
+        disp_update_mast_level_main(weak);
         atomic_store(&refit_now, 1);
         fprintf(stderr, "hayt_metal: display: full screen %s\n", atomic_load(&disp_native) ? "entered" : "left");
     };
     void (^moved)(NSNotification *) = ^(__unused NSNotification *n) {
         fg_present_invalidate_surface();
         disp_look_main(weak);
+        disp_update_mast_level_main(weak);
         atomic_store(&refit_now, 1);
     };
     void (^closed)(NSNotification *) = ^(__unused NSNotification *n) {
@@ -148,8 +155,48 @@ static void disp_presenter_surface_main(void)
 
 #include "display-watch.h"
 
+static void disp_update_mast_level_main(NSWindow *w)
+{
+    if (!w) w = disp_window_for_layer_main();
+    if (disp_mast_raised && disp_mast_level_window && disp_mast_level_window != w) {
+        disp_mast_level_window.level = disp_mast_prev_level;
+        disp_mast_raised = 0;
+        disp_mast_level_window = nil;
+    }
+    if (!w) return;
+    int native = (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    int raise = bars_raise_window_for_mast(disp_bars_wanted, (int)NSScreen.screens.count, native,
+                                           keep_other_bars(), g_mast_host != NULL, NSApp.active != NO);
+    if (raise) {
+        if (!disp_mast_raised) {
+            disp_mast_prev_level = w.level;
+            disp_mast_level_window = w;
+            disp_mast_raised = 1;
+        }
+        NSWindowLevel target = NSStatusWindowLevel + 1;
+        if (w.level < target) w.level = target;
+    } else if (disp_mast_raised) {
+        w.level = disp_mast_prev_level;
+        disp_mast_raised = 0;
+        disp_mast_level_window = nil;
+    }
+}
+
+static void disp_watch_active_main(void)
+{
+    if (disp_active_watching) return;
+    disp_active_watching = 1;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    NSOperationQueue *main = NSOperationQueue.mainQueue;
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:main
+                usingBlock:^(__unused NSNotification *n) { disp_update_mast_level_main(disp_window_for_layer_main()); }];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:main
+                usingBlock:^(__unused NSNotification *n) { disp_update_mast_level_main(disp_window_for_layer_main()); }];
+}
+
 static void disp_bars_main(int hide, NSWindow *w)
 {
+    disp_watch_active_main();
     NSApplicationPresentationOptions ours = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
     disp_bars_wanted = hide;
     int native = w && (w.styleMask & NSWindowStyleMaskFullScreen);
@@ -165,12 +212,13 @@ static void disp_bars_main(int hide, NSWindow *w)
     @try {
         if (hide) {
             // AppKit's own full screen manages them; options set there can be refused with an exception.
-            if (native) return;
-            if (!disp_bars_set) disp_bars_prev = NSApp.presentationOptions;
-            NSApplicationPresentationOptions keep = disp_bars_prev & ~(ours | NSApplicationPresentationAutoHideDock |
-                NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationFullScreen);
-            NSApp.presentationOptions = keep | ours;
-            disp_bars_set = 1;
+            if (!native) {
+                if (!disp_bars_set) disp_bars_prev = NSApp.presentationOptions;
+                NSApplicationPresentationOptions keep = disp_bars_prev & ~(ours | NSApplicationPresentationAutoHideDock |
+                    NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationFullScreen);
+                NSApp.presentationOptions = keep | ours;
+                disp_bars_set = 1;
+            }
         } else if (disp_bars_set) {
             NSApp.presentationOptions = disp_bars_prev;
             disp_bars_set = 0;
@@ -178,6 +226,7 @@ static void disp_bars_main(int hide, NSWindow *w)
     } @catch (NSException *e) {
         fprintf(stderr, "hayt_metal: display: presentation options refused: %s\n", e.reason.UTF8String ?: "?");
     }
+    disp_update_mast_level_main(w);
 }
 
 static NTSTATUS window_display(void *p)

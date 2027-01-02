@@ -5,6 +5,8 @@
 #import <Metal/Metal.h>
 #include "redstone.h"
 #include "redstone-net.h"
+#include "redstone-times.h"
+#include "redstone-engine.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -13,6 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <dlfcn.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -70,7 +73,7 @@ kernel void rs_take_r32f(texture2d<float, access::read> d [[texture(0)]], textur
 
 struct View { float tx; float ty; float Tx; float Ty; float pixels; uint fresh; uint w; uint h; };
 // The first 208 bytes are read by the steps (redstone-net.h): from the picture before to this one, from the picture before to the one before that, the size shown, and `last`.
-struct State { float to_current[16]; float to_older[16]; uint shown[4]; float last[16]; float share; uint pictures; };
+struct State { float to_current[16]; float to_older[16]; uint shown[4]; float last[16]; float share; uint pictures; float cam_r[9]; float cam_t[3]; float scale; };
 
 // One threadgroup finds the camera (redstone-camera.h). Every thread has its share of the points and of the guesses.
 kernel void rs_camera(texture2d<float, access::read> depth [[texture(0)]], texture2d<float, access::read> motion [[texture(1)]],
@@ -197,6 +200,9 @@ kernel void rs_camera(texture2d<float, access::read> depth [[texture(0)]], textu
     }
     out.share = share;
     out.pictures += 1;
+    for (int i = 0; i < 9; i++) out.cam_r[i] = c.r[i];
+    for (int i = 0; i < 3; i++) out.cam_t[i] = c.t[i];
+    out.scale = scale;
 }
 
 struct Wires { uint groups[3]; uint count; uint2 at[1]; };
@@ -226,7 +232,7 @@ struct TakeArgs { uint32_t w, h; float mv_sx, mv_sy, z_scale, z_bias; };
 static_assert(sizeof(TakeArgs) == sizeof(redstone_take), "the take program's arguments");
 struct ViewArgs { float tx, ty, Tx, Ty, pixels; uint32_t fresh, w, h; };
 struct ReachArgs { float z_scale, z_bias, over_x, over_y; uint32_t w, h; };
-struct State { float to_current[16], to_older[16]; uint32_t shown[4]; float last[16], share; uint32_t pictures; };
+struct State { float to_current[16], to_older[16]; uint32_t shown[4]; float last[16], share; uint32_t pictures; float cam_r[9], cam_t[3], scale; };
 static_assert(offsetof(State, last) == 144 && offsetof(State, share) == 208, "what the steps read of the camera");
 
 constexpr float NEAR_PLANE = 0.1f;
@@ -236,14 +242,23 @@ struct Config { MTLPixelFormat format; unsigned width, height, render_width, ren
 struct Pictures {
     RSNet *net = nullptr;
     Config config = {};
-    __strong id<MTLBuffer> camera = nil;
+    __strong id<MTLBuffer> camera[2] = { nil, nil };
+    __strong id<MTLBuffer> extrap_splat = nil;
+    uint32_t extrap_gw = 0, extrap_gh = 0;
+    int cam_turn = 0;
     float tx = 0, ty = 0;                        // half the view as the last picture had it
+    std::atomic<int> timed{0};                   // 0 not asked, 1 compiling, 2 ready, 3 refused
+    std::shared_ptr<rsnet::Times> times;         // pictures at arbitrary t in (0, 1)
+    std::shared_ptr<rsengine::Engine> engine;    // ANE backend, released after RSNet
+    double takes = 0;                            // paced time from Setup's test (s)
     ~Pictures() { rs_close(net); }
 };
 
 id<MTLDevice> gpu;
 std::string folder;
 __strong id<MTLComputePipelineState> take_program[2], camera_program, wires_program;
+__strong id<MTLComputePipelineState> extrap_splat_program, extrap_warp_program;
+std::atomic<int> extrap_programs{0};             // 0 not asked, 1 ready, 2 failed
 std::atomic<int> programs{0};                    // 0 not asked for, 1 being made, 2 there, 3 not to be had
 
 std::mutex lock;                                 // the five below, handed over by the thread that makes them
@@ -317,6 +332,56 @@ const char *way_said(const char *name)
     return !strcmp(name, "m5") ? "the chip's neural cores" : !strcmp(name, "simd32") ? "the way for M1 and M2" : "the way for M3 and M4";
 }
 
+std::string engine_binary(const char *name)
+{
+    Dl_info here;
+    if (!dladdr(reinterpret_cast<const void *>(&redstone_asked), &here) || !here.dli_fname) return "";
+    const std::string path = here.dli_fname;
+    const size_t end = path.rfind('/');
+    return end == std::string::npos ? "" : path.substr(0, end + 1) + name;
+}
+double tested_takes(const std::string &files)
+{
+    @autoreleasepool {
+        NSData *data = [NSData dataWithContentsOfFile:@((files + "/redstone.json").c_str())];
+        id all = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        id tested = [all isKindOfClass:NSDictionary.class] ? all[@"tested"] : nil, ms = [tested isKindOfClass:NSDictionary.class] ? tested[@"paced"] : nil;
+        return [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 ? [ms doubleValue] * 1e-3 : 0;
+    }
+}
+bool clean_vetoes_neural()
+{
+    const char *e = getenv("HAYT_REDSTONE_CLEAN");
+    return e && !strcmp(e, "1");
+}
+void open_engine(Pictures &with)
+{
+    const auto began = std::chrono::steady_clock::now();
+    const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size;
+    const bool use_worker = redstone_neural_asked() == 3;
+    const std::string bin = engine_binary(use_worker ? "redstone-ane-worker" : "redstone-engine.dylib");
+    std::string why;
+    with.engine = rsengine::opened(bin.c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why, use_worker);
+    if (with.engine) {
+        RSSurface surfaces[rsnet::SURFACES];
+        for (int i = 0; i < rsnet::SURFACES; i++) surfaces[i].surface = with.engine->surface(i, surfaces[i].w, surfaces[i].h);
+        char wrong[400] = "";
+        if (!rs_neural_open(with.net, @(folder.c_str()), @(files.c_str()), surfaces, wrong, sizeof wrong)) { why = wrong[0] ? wrong : "no reason given"; with.engine = nullptr; }
+        else if (clean_vetoes_neural() && !rs_neural_has_clean(with.net)) {
+            why = "HAYT_REDSTONE_CLEAN=1 requires zero-scratch rs_clean_other_neural in neural.metal";
+            with.engine = nullptr;
+        }
+        else if (rs_neural_dormant_gpu(with.net, true)) {
+            fprintf(stderr, "hayt_metal: AMD Redstone GPU fallback memory marked dormant (zero-scratch ANE active, clean=%s)\n",
+                    rs_neural_has_clean(with.net) ? "yes" : "no");
+        }
+        with.takes = tested_takes(files);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    if (rs_neural(with.net)) fprintf(stderr, "hayt_metal: AMD Redstone's networks for %s are on the Neural Engine, opened in %.0f ms\n", size.c_str(), ms);
+    else fprintf(stderr, "hayt_metal: AMD Redstone's networks for %s stay on the graphics chip: %s\n", size.c_str(), why.c_str());
+}
+
 } // namespace
 
 extern "C" void redstone_configure(uint64_t mode)
@@ -329,12 +394,66 @@ extern "C" int redstone_asked(void)
     return (g_mode.load(std::memory_order_relaxed) & 0xffu) == 2u;
 }
 
+extern "C" int redstone_adaptive(void)
+{
+    const uint64_t mode = g_mode.load(std::memory_order_relaxed);
+    const unsigned packed = unsigned((mode >> 16) & 0xffu);
+    if (packed == 5u) return 1;
+    if (packed >= 2u && packed <= 4u) return 0;
+    const char *env = getenv("HAYT_FG_MULTIPLIER");
+    return env && strcasecmp(env, "auto") == 0;
+}
+
+extern "C" int redstone_multiplier(void)
+{
+    const uint64_t mode = g_mode.load(std::memory_order_relaxed);
+    const unsigned packed = unsigned((mode >> 16) & 0xffu);
+    if (packed == 5u) return 4;
+    if (packed == 3u || packed == 4u) return int(packed);
+    if (packed == 2u) return 2;
+    const char *env = getenv("HAYT_FG_MULTIPLIER");
+    if (env && strcasecmp(env, "auto") == 0) return 4;
+    if (env && (env[0] == '3' || env[0] == '4') && (env[1] == '\0' || env[1] == 'x' || env[1] == 'X'))
+        return env[0] - '0';
+    return 2;
+}
+
+extern "C" int redstone_pacing_enabled(void)
+{
+    const uint64_t mode = g_mode.load(std::memory_order_relaxed);
+    const unsigned packed = unsigned((mode >> 24) & 0xffu);
+    if (packed == 1u) return 1;
+    if (packed == 2u) return 0;
+    const char *env = getenv("HAYT_FG_PACING");
+    if (env && (!strcmp(env, "0") || !strcasecmp(env, "off") || !strcasecmp(env, "false") || !strcasecmp(env, "old")))
+        return 0;
+    return 1;
+}
+
+extern "C" int redstone_neural_asked(void)
+{
+    const int cfg = int((g_mode.load(std::memory_order_relaxed) >> 32) & 0xffu);
+    if (cfg > 0) return cfg;
+    const char *e = getenv("HAYT_REDSTONE_NEURAL");
+    if (!e || !e[0] || !strcmp(e, "0") || !strcasecmp(e, "off")) return 0;
+    if (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true")) return 1;
+    if (!strcmp(e, "2") || !strcasecmp(e, "force")) return 2;
+    if (!strcmp(e, "3") || !strcasecmp(e, "worker")) return 3;
+    return 0;
+}
+
 extern "C" int redstone_there(id<MTLDevice> device, char *why, size_t room)
 {
     gpu = device;
-    const char *home = getenv("HOME");
-    if (!home || home[0] != '/') { say(why, room, "HOME is unset; cannot locate AMD Redstone folder"); return 0; }
-    const std::string root = std::string(home) + "/Library/Application Support/Hayt/redstone";
+    const char *override_root = getenv("HAYT_REDSTONE_ROOT");
+    std::string root;
+    if (override_root && override_root[0] == '/') {
+        root = override_root;
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] != '/') { say(why, room, "HOME is unset; cannot locate AMD Redstone folder"); return 0; }
+        root = std::string(home) + "/Library/Application Support/Hayt/redstone";
+    }
     if (![device supportsFamily:MTLGPUFamilyApple7]) { say(why, room, "AMD Redstone needs an Apple graphics chip"); return 0; }
     for (const char *file : { "redstone.json", "plan.json" }) {      // the rest is read and checked when the pictures are made ready
         const std::string path = root + "/" + file;
@@ -391,14 +510,18 @@ extern "C" int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uin
             auto fresh = std::make_shared<Pictures>();
             fresh->config = c;
             fresh->net = rs_open(gpu, @(folder.c_str()), c.format, { c.width, c.height, c.render_width, c.render_height }, way_asked(), wrong, sizeof wrong);
-            fresh->camera = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            fresh->camera[0] = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared];
+            fresh->camera[1] = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared];
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
-            const bool good = fresh->net && fresh->camera;
+            const bool good = fresh->net && fresh->camera[0] && fresh->camera[1];
+            if (good && redstone_neural_asked()) open_engine(*fresh);
             const std::string how = good ? way_said(rs_way(fresh->net)) : "", error = wrong[0] ? wrong : "no memory";
             if (good) {
-                auto *state = static_cast<State *>(fresh->camera.contents);
-                memset(state, 0, sizeof *state);
-                state->shown[0] = c.width; state->shown[1] = c.height;
+                for (int ci = 0; ci < 2; ci++) {
+                    auto *state = static_cast<State *>(fresh->camera[ci].contents);
+                    memset(state, 0, sizeof *state);
+                    state->shown[0] = c.width; state->shown[1] = c.height;
+                }
                 fprintf(stderr, "hayt_metal: AMD Redstone %ux%u -> %ux%u made in the background in %.0f ms (%s)\n",
                         c.render_width, c.render_height, c.width, c.height, ms, how.c_str());
             } else fprintf(stderr, "hayt_metal: AMD Redstone %ux%u -> %ux%u refused after %.0f ms: %s\n",
@@ -413,11 +536,11 @@ extern "C" int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uin
     return 0;
 }
 
-extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redstone_picture *p, char *why, size_t room)
+namespace {
+
+struct Asked { RSInput in; RSFrame frame; float tx, ty; };
+Asked prepare_asked(const std::shared_ptr<Pictures> &with, const struct redstone_picture *p)
 {
-    std::shared_ptr<Pictures> with;
-    { std::lock_guard<std::mutex> hold(lock); with = made; }
-    if (!with || programs.load(std::memory_order_acquire) != 2) { say(why, room, "AMD Redstone was not ready"); return -1; }
     const Config &c = with->config;
     const float fov = std::isfinite(p->fov) && p->fov > 1 && p->fov < 179 ? p->fov * float(M_PI) / 180 : 1.0471975512f;
     const float ty = std::tan(fov / 2), tx = ty * float(c.render_width) / float(c.render_height);
@@ -432,21 +555,23 @@ extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redston
         fprintf(stderr, "hayt_metal: custom last step is for 1280x720 -> 1920x1080 alone; %ux%u -> %ux%u keeps AMD's own last step\n",
                 c.render_width, c.render_height, c.width, c.height);
 
-    RSFrame frame = rs_frame();                  // the camera is found below and read from `camera`
-    frame.near_plane = NEAR_PLANE;
-    frame.fov_y = fov;
-    frame.reset = fresh;
-    RSInput in = {};
+    Asked a = { {}, rs_frame(), tx, ty };
+    a.frame.near_plane = NEAR_PLANE;
+    a.frame.fov_y = fov;
+    a.frame.reset = fresh;
+    RSInput &in = a.in;
     in.color = p->now;
     in.color_before = p->before;
     in.depth = p->depth;
     in.depth_before = own ? p->depth_before : nil;
     in.motion = p->motion;
     in.output = p->out;
-    in.camera = with->camera;
+    int cam_idx = with->cam_turn;
+    id<MTLBuffer> camera = with->camera[cam_idx];
+    in.camera = camera;
     in.fence = p->fence;
     id<MTLTexture> depth = p->depth, motion = p->motion;
-    id<MTLBuffer> camera = with->camera, wires = fresh || !own ? nil : p->wires;
+    id<MTLBuffer> wires = fresh || !own ? nil : p->wires;
     const ReachArgs reach = { p->take.z_scale, p->take.z_bias, float(c.render_width) / float(c.width), float(c.render_height) / float(c.height), c.render_width, c.render_height };
     in.prelude = ^(id<MTLComputeCommandEncoder> e) {
         const NSUInteger wide = camera_program.threadExecutionWidth;
@@ -470,16 +595,338 @@ extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redston
         [e setBytes:&reach length:sizeof reach atIndex:2];
         [e dispatchThreadgroupsWithIndirectBuffer:wires indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     };
+    return a;
+}
+void carry_camera_gpu(id<MTLCommandBuffer> commands, const std::shared_ptr<Pictures> &with,
+                      id<MTLBuffer> dst_cam, bool fresh, id<MTLFence> fence)
+{
+    if (!rs_neural(with->net) || fresh || !commands || commands.status >= MTLCommandBufferStatusCommitted) return;
+    id<MTLBuffer> src_cam = with->camera[!with->cam_turn];
+    if (!src_cam || !dst_cam || src_cam == dst_cam) return;
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit) return;
+    if (fence) [blit waitForFence:fence];
+    [blit copyFromBuffer:src_cam sourceOffset:0 toBuffer:dst_cam destinationOffset:0 size:sizeof(State)];
+    if (fence) [blit updateFence:fence];
+    [blit endEncoding];
+}
+void finish_encoded(const std::shared_ptr<Pictures> with, const Asked &a, id<MTLCommandBuffer> commands)
+{
+    with->tx = a.tx;
+    with->ty = a.ty;
+    id<MTLBuffer> cam = a.in.camera;
+    if (rs_neural(with->net)) with->cam_turn = !with->cam_turn;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)with;
+        if (done.status == MTLCommandBufferStatusCompleted) share.store(static_cast<const State *>(cam.contents)->share);
+    }];
+}
+std::shared_ptr<Pictures> current_pictures()
+{
+    std::lock_guard<std::mutex> hold(lock);
+    return programs.load(std::memory_order_acquire) == 2 ? made : nullptr;
+}
+
+} // namespace
+
+extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redstone_picture *p, char *why, size_t room)
+{
+    const std::shared_ptr<Pictures> with = current_pictures();
+    if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
+    const Asked a = prepare_asked(with, p);
+    carry_camera_gpu(commands, with, a.in.camera, a.frame.reset, p->fence);
     char wrong[300] = "";
-    const int got = rs_encode(with->net, commands, &in, &frame, wrong, sizeof wrong);
+    const int got = rs_encode(with->net, commands, &a.in, &a.frame, wrong, sizeof wrong);
     if (got < 0) { say(why, room, std::string("AMD Redstone refused a picture: ") + wrong); return -1; }
+    finish_encoded(with, a, commands);
+    return got;
+}
+
+extern "C" int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t h)
+{
+    std::shared_ptr<Pictures> with;
+    { std::lock_guard<std::mutex> hold(lock); with = made; }
+    if (!with || with->config.format != format || with->config.width != w || with->config.height != h) return 0;
+    int is = 0;
+    if (!with->timed.compare_exchange_strong(is, 1)) return is == 2 ? 1 : is == 3 ? -1 : 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            const auto began = std::chrono::steady_clock::now();
+            std::string wrong;
+            with->times = rsnet::times_open(with->net, wrong);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+            if (with->times)
+                fprintf(stderr, "hayt_metal: AMD Redstone multi-frame synthesis ready for %ux%u in %.0f ms\n",
+                        with->config.width, with->config.height, ms);
+            else
+                fprintf(stderr, "hayt_metal: AMD Redstone multi-frame synthesis unavailable: %s\n", wrong.c_str());
+            with->timed.store(with->times ? 2 : 3, std::memory_order_release);
+        }
+    });
+    return 0;
+}
+
+extern "C" int redstone_times_ex(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                                 id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, int from_neural, char *why, size_t room)
+{
+    std::shared_ptr<Pictures> with;
+    { std::lock_guard<std::mutex> hold(lock); with = made; }
+    if (!with || with->timed.load(std::memory_order_acquire) != 2) { say(why, room, "multi-frame synthesis is not ready"); return 0; }
+    const char *wrong = "";
+    if (!rsnet::times_put(with->net, *with->times, commands, t, before, now, middle, out, fence, wrong, from_neural != 0)) {
+        say(why, room, wrong);
+        return 0;
+    }
+    [commands addCompletedHandler:^(id<MTLCommandBuffer>) { (void)with; }];
+    return 1;
+}
+
+extern "C" int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                              id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room)
+{
+    return redstone_times_ex(commands, t, before, now, middle, out, fence, 0, why, room);
+}
+
+namespace {
+const char *const EXTRAP_SRC = R"METAL(
+struct ExtrapArgs { uint rw; uint rh; uint gw; uint gh; uint w; uint h; float tx; float ty; float t_extra; uint pad; };
+struct StateEx { float to_current[16]; float to_older[16]; uint shown[4]; float last[16]; float share; uint pictures; float cam_r[9]; float cam_t[3]; float scale; };
+constexpr sampler ex_soft(coord::normalized, address::clamp_to_edge, filter::linear);
+
+kernel void rs_extrap_splat(texture2d<float, access::read> depth [[texture(0)]],
+                            texture2d<float, access::read> motion [[texture(1)]],
+                            device const StateEx &st [[buffer(0)]],
+                            device atomic_ulong *splat [[buffer(1)]],
+                            constant ExtrapArgs &a [[buffer(2)]],
+                            uint2 at [[thread_position_in_grid]])
+{
+    if (at.x >= a.rw || at.y >= a.rh) return;
+    const float2 rsize = float2(float(a.rw), float(a.rh));
+    const float2 uv = (float2(at) + 0.5f) / rsize;
+    const float d = max(depth.read(at).x, 0.0f);
+    const float2 m_px = motion.read(at).xy;
+    float2 v_fwd = -m_px * (a.t_extra / rsize);
+    if (st.share >= 0.3f && st.scale > 0.0f && d > 0.0f) {
+        RsPose c;
+        for (int i = 0; i < 9; i++) c.r[i] = st.cam_r[i];
+        for (int i = 0; i < 3; i++) c.t[i] = st.cam_t[i];
+        const RsPose ext = rs_extrap_pose(c, a.t_extra);
+        float M[16];
+        rs_matrix(ext, st.scale, a.tx, a.ty, a.tx, a.ty, M);
+        const float2 ndc = uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+        const float w = M[3] * ndc.x + M[7] * ndc.y + M[11] * d + M[15];
+        if (w > 1e-4f) {
+            const float2 to_ndc = float2(M[0] * ndc.x + M[4] * ndc.y + M[8] * d + M[12],
+                                         M[1] * ndc.x + M[5] * ndc.y + M[9] * d + M[13]) / w;
+            const float2 v_cam = (to_ndc - ndc) * float2(0.5f, -0.5f);
+            if (isfinite(v_cam.x) && isfinite(v_cam.y)) {
+                const float2 diff_px = (v_fwd - v_cam) * rsize;
+                if (dot(diff_px, diff_px) <= 6.25f) v_fwd = v_cam;
+            }
+        }
+    }
+    if (!isfinite(v_fwd.x) || !isfinite(v_fwd.y)) return;
+    const float2 dst_uv = uv + v_fwd;
+    if (any(dst_uv < 0.0f) || any(dst_uv >= 1.0f)) return;
+    const uint2 q = min(uint2(dst_uv * float2(float(a.gw), float(a.gh))), uint2(a.gw - 1u, a.gh - 1u));
+    const ulong key = ulong(as_type<uint>(d) + 1u);
+    const ulong payload = ulong(as_type<uint>(half2(v_fwd)));
+    const ulong packed = (key << 32) | payload;
+    atomic_max_explicit(&splat[q.y * a.gw + q.x], packed, memory_order_relaxed);
+}
+
+kernel void rs_extrap_warp(texture2d<half> now [[texture(0)]],
+                           texture2d<half, access::write> out [[texture(1)]],
+                           device const ulong *splat [[buffer(0)]],
+                           constant ExtrapArgs &a [[buffer(1)]],
+                           uint2 p [[thread_position_in_grid]])
+{
+    if (p.x >= a.w || p.y >= a.h) return;
+    const float2 size = float2(float(a.w), float(a.h));
+    const float2 gsize = float2(float(a.gw), float(a.gh));
+    const float2 uv = (float2(p) + 0.5f) / size;
+    const int2 c = clamp(int2(uv * gsize), int2(0), int2(int(a.gw) - 1, int(a.gh) - 1));
+    ulong best = 0u;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            const int2 q = clamp(c + int2(dx, dy), int2(0), int2(int(a.gw) - 1, int(a.gh) - 1));
+            const ulong v = splat[uint(q.y) * a.gw + uint(q.x)];
+            if ((v >> 32) > (best >> 32)) best = v;
+        }
+    }
+    if (best == 0u) {
+        // Disoccluded hole: fill using farthest background neighbor velocity.
+        uint far_key = 0xFFFFFFFFu;
+        for (int r = 2; r <= 8 && far_key == 0xFFFFFFFFu; r *= 2) {
+            for (int k = 0; k < 8; k++) {
+                const int ox = (k == 0 || k == 4 || k == 5) ? r : (k == 1 || k == 6 || k == 7) ? -r : 0;
+                const int oy = (k == 2 || k == 4 || k == 6) ? r : (k == 3 || k == 5 || k == 7) ? -r : 0;
+                const int2 q = clamp(c + int2(ox, oy), int2(0), int2(int(a.gw) - 1, int(a.gh) - 1));
+                const ulong v = splat[uint(q.y) * a.gw + uint(q.x)];
+                const uint key = uint(v >> 32);
+                if (key > 0u && key < far_key) { far_key = key; best = v; }
+            }
+        }
+    }
+    const float2 v_fwd = (best != 0u) ? float2(as_type<half2>(uint(best & 0xFFFFFFFFu))) : float2(0.0f);
+    const float2 src_uv = clamp(uv - v_fwd, float2(0.0f), float2(1.0f));
+    out.write(half4(now.sample(ex_soft, src_uv, level(0)).xyz, 1.0h), p);
+}
+)METAL";
+
+bool ensure_extrap_programs(char *why, size_t room)
+{
+    int st = extrap_programs.load(std::memory_order_acquire);
+    if (st == 1) return true;
+    if (st == 2) { say(why, room, "6-DOF extrapolation shaders failed to compile"); return false; }
+    std::lock_guard<std::mutex> hold(lock);
+    st = extrap_programs.load(std::memory_order_relaxed);
+    if (st != 0) return st == 1;
+    std::string src = std::string(HEAD) + CAMERA + EXTRAP_SRC;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [gpu newLibraryWithSource:@(src.c_str()) options:nil error:&err];
+    id<MTLFunction> fs = lib ? [lib newFunctionWithName:@"rs_extrap_splat"] : nil;
+    id<MTLFunction> fw = lib ? [lib newFunctionWithName:@"rs_extrap_warp"] : nil;
+    extrap_splat_program = fs ? [gpu newComputePipelineStateWithFunction:fs error:&err] : nil;
+    extrap_warp_program = fw ? [gpu newComputePipelineStateWithFunction:fw error:&err] : nil;
+    if (!extrap_splat_program || !extrap_warp_program) {
+        fprintf(stderr, "hayt_metal: 6-DOF extrapolation compile failed: %s\n",
+                err.localizedDescription.UTF8String ?: "?");
+        extrap_programs.store(2, std::memory_order_release);
+        say(why, room, "6-DOF extrapolation shaders failed to compile");
+        return false;
+    }
+    extrap_programs.store(1, std::memory_order_release);
+    return true;
+}
+} // namespace
+
+extern "C" int redstone_extrapolate(id<MTLCommandBuffer> commands, const struct redstone_picture *p, float t_extra, char *why, size_t room)
+{
+    const std::shared_ptr<Pictures> with = current_pictures();
+    if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
+    if (!ensure_extrap_programs(why, room)) return -1;
+    const Config &c = with->config;
+    const uint32_t gw = (c.render_width + 2u) / 3u;
+    const uint32_t gh = (c.render_height + 2u) / 3u;
+    if (!with->extrap_splat || with->extrap_gw != gw || with->extrap_gh != gh) {
+        with->extrap_splat = [gpu newBufferWithLength:size_t(gw) * size_t(gh) * sizeof(uint64_t)
+                                              options:MTLResourceStorageModePrivate];
+        with->extrap_gw = gw;
+        with->extrap_gh = gh;
+        if (!with->extrap_splat) { say(why, room, "6-DOF extrapolation buffer alloc failed"); return -1; }
+    }
+    const float fov = std::isfinite(p->fov) && p->fov > 1 && p->fov < 179 ? p->fov * float(M_PI) / 180 : 1.0471975512f;
+    const float ty = std::tan(fov / 2), tx = ty * float(c.render_width) / float(c.render_height);
+    const bool fresh = p->reset || with->ty <= 0;
+    const float Tx = fresh ? tx : with->tx, Ty = fresh ? ty : with->ty;
+    const ViewArgs view = { tx, ty, Tx, Ty, float(c.render_height) / (2 * Ty), fresh ? 1u : 0u, c.render_width, c.render_height };
+    struct ExtrapArgs { uint32_t rw, rh, gw, gh, w, h; float tx, ty, t_extra; uint32_t pad; };
+    const ExtrapArgs ex = { c.render_width, c.render_height, gw, gh, c.width, c.height, tx, ty, t_extra, 0u };
+    id<MTLBuffer> camera = with->camera[with->cam_turn];
+    id<MTLBuffer> splat = with->extrap_splat;
+
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (p->fence) [blit waitForFence:p->fence];
+    [blit fillBuffer:splat range:NSMakeRange(0, size_t(gw) * size_t(gh) * sizeof(uint64_t)) value:0];
+    if (p->fence) [blit updateFence:p->fence];
+    [blit endEncoding];
+
+    id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
+    if (p->fence) [enc waitForFence:p->fence];
+    const NSUInteger wide = camera_program.threadExecutionWidth;
+    const NSUInteger crew = std::max<NSUInteger>(std::min<NSUInteger>(256, camera_program.maxTotalThreadsPerThreadgroup) / wide, 1) * wide;
+    [enc setComputePipelineState:camera_program];
+    [enc setTexture:p->depth atIndex:0];
+    [enc setTexture:p->motion atIndex:1];
+    [enc setBytes:&view length:sizeof view atIndex:0];
+    [enc setBuffer:camera offset:0 atIndex:1];
+    [enc setThreadgroupMemoryLength:864 * 20 atIndex:0];
+    [enc setThreadgroupMemoryLength:((crew / wide) * 27 * 4 + 15) & ~15ul atIndex:1];
+    [enc setThreadgroupMemoryLength:(crew / wide) * 48 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(crew, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [enc setComputePipelineState:extrap_splat_program];
+    [enc setTexture:p->depth atIndex:0];
+    [enc setTexture:p->motion atIndex:1];
+    [enc setBuffer:camera offset:0 atIndex:0];
+    [enc setBuffer:splat offset:0 atIndex:1];
+    [enc setBytes:&ex length:sizeof ex atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((c.render_width + 7u) / 8u, (c.render_height + 7u) / 8u, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [enc setComputePipelineState:extrap_warp_program];
+    [enc setTexture:p->now atIndex:0];
+    [enc setTexture:p->out atIndex:1];
+    [enc setBuffer:splat offset:0 atIndex:0];
+    [enc setBytes:&ex length:sizeof ex atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((c.width + 7u) / 8u, (c.height + 7u) / 8u, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (p->fence) [enc updateFence:p->fence];
+    [enc endEncoding];
+
     with->tx = tx;
     with->ty = ty;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status == MTLCommandBufferStatusCompleted) share.store(static_cast<const State *>(with->camera.contents)->share);
+        (void)with;
+        if (done.status == MTLCommandBufferStatusCompleted) share.store(static_cast<const State *>(camera.contents)->share);
     }];
+    return fresh ? 0 : 1;
+}
+
+// ---- Over the Neural Engine ----
+struct redstone_ahead {
+    std::shared_ptr<Pictures> with;
+    rsnet::Turn turn;
+    // Hold snapshot handles alive until Act 2 completes or redstone_let_go runs.
+    __strong id<MTLTexture> color = nil, color_before = nil, depth = nil, depth_before = nil, motion = nil;
+    __strong id<MTLBuffer> camera = nil;
+};
+
+extern "C" int redstone_neural(void)
+{
+    if (!redstone_neural_asked()) return 0;
+    const std::shared_ptr<Pictures> with = current_pictures();
+    return with && rs_neural(with->net);
+}
+extern "C" double redstone_neural_takes(void)
+{
+    const std::shared_ptr<Pictures> with = current_pictures();
+    return with ? with->takes : 0;
+}
+extern "C" int redstone_ahead(id<MTLCommandBuffer> commands, const struct redstone_picture *p, struct redstone_ahead **to, char *why, size_t room)
+{
+    *to = nullptr;
+    const std::shared_ptr<Pictures> with = current_pictures();
+    if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
+    const Asked a = prepare_asked(with, p);
+    carry_camera_gpu(commands, with, a.in.camera, a.frame.reset, p->fence);
+    rsnet::Turn turn;
+    char wrong[300] = "";
+    const int got = rs_act(with->net, 0, commands, &a.in, &a.frame, turn, wrong, sizeof wrong);
+    if (got < 0) { say(why, room, std::string("AMD Redstone refused a picture: ") + wrong); return -1; }
+    finish_encoded(with, a, commands);
+    if (got > 0) *to = new struct redstone_ahead { with, std::move(turn), p->now, p->before, p->depth, p->depth_before, p->motion, a.in.camera };
     return got;
 }
+extern "C" int redstone_act(struct redstone_ahead *of, int act, id<MTLCommandBuffer> commands, id<MTLFence> fence, char *why, size_t room)
+{
+    char wrong[300] = "";
+    of->turn.in.fence = fence;
+    if (rs_act(of->with->net, act, commands, &of->turn.in, nullptr, of->turn, wrong, sizeof wrong) == 1) return 1;
+    say(why, room, std::string("AMD Redstone refused an act: ") + wrong);
+    return 0;
+}
+extern "C" int redstone_network(struct redstone_ahead *of, int which, char *why, size_t room)
+{
+    std::string wrong;
+    if (which ? of->with->engine->second(wrong) : of->with->engine->first(wrong)) return 1;
+    say(why, room, wrong);
+    return 0;
+}
+extern "C" void redstone_let_go(struct redstone_ahead *of) { delete of; }
 
 extern "C" float redstone_camera_share(void) { return share.load(); }
 

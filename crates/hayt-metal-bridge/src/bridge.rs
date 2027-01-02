@@ -60,6 +60,8 @@ pub enum Call {
     HdrDisplay = 30,
     Configure = 31,
     WindowDisplay = 32,
+    PinMemory = 33,
+    ReleaseBatch = 34,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -321,6 +323,17 @@ pub struct PlacedArgs {
     pub resource_id: u64,
 }
 
+/// Request to page-align `mlock` (`op = 0`) or `munlock` (`op = 1`) host memory (`pin_memory`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PinMemoryArgs {
+    pub op: u64,
+    pub addr: u64,
+    pub len: u64,
+    pub ok: u64,
+    pub err: u64,
+}
+
 /// Request to set the calling Darwin thread's QoS class and optional Mach
 /// real-time time-constraint policy (`set_thread_qos`).
 #[repr(C)]
@@ -469,6 +482,13 @@ pub struct WrapArgs {
 #[repr(C)]
 pub struct ReleaseArgs {
     pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct ReleaseBatchArgs {
+    pub handles: u64,
+    pub count: u64,
 }
 
 /// Set in `InitArgs::flags`: keep binary archives read-only.
@@ -741,6 +761,94 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `build-metal-bridge.sh`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` with a
+/// relative priority in `-15..=0` (`0` = top interactive, `-3` = ExecuteCommandLists,
+/// `-6` = command-list recording). Keeps pthread QoS intact without clearing QoS
+/// TSD; falls back to Mach `THREAD_PRECEDENCE_POLICY` (14/20/31) only if
+/// `pthread_set_qos_class_self_np` fails (fixed-priority runtimes).
+/// Returns `(ok, status, qos_rc, rt_kr)`.
+pub fn promote_current_thread_qos_rel(relative: i32) -> (bool, i32, i64, i64) {
+    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let clamped = relative.clamp(-15, 0);
+    let mut args = ThreadQosArgs {
+        qos_class: QOS_CLASS_USER_INTERACTIVE,
+        relative: clamped as i64 as u64,
+        rt_period_ns: 0,
+        rt_comp_ns: 0,
+        rt_constraint_ns: 0,
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `bridge-resources.h`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
+/// Promotes the calling macOS thread's Mach `THREAD_PRECEDENCE_POLICY`
+/// importance to `importance` (clamped to `-31..=30`, strictly below the
+/// Metal submit thread at `31`). Leaves threads already at `>= importance`
+/// or with negative importance unchanged. Returns `(ok, status, prev_importance, rt_kr)`.
+pub fn promote_current_thread_precedence(importance: i32) -> (bool, i32, i64, i64) {
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let clamped = importance.clamp(-31, 30);
+    let mut args = ThreadQosArgs {
+        qos_class: 0,
+        relative: clamped as i64 as u64,
+        rt_period_ns: 0,
+        rt_comp_ns: 0,
+        rt_constraint_ns: 0,
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `bridge-resources.h`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
+/// Page-aligns `[addr, addr + len)` and calls `mlock` (`unlock = false`) or
+/// `munlock` (`unlock = true`) through bridge entry 33 (`pin_memory`).
+/// Non-fatal; returns `(ok, status, errno)`.
+pub fn pin_memory_range(addr: usize, len: usize, unlock: bool) -> (bool, i32, u64) {
+    if addr == 0 || len == 0 {
+        return (true, 0, 0);
+    }
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, 0);
+    };
+    let mut args = PinMemoryArgs {
+        op: u64::from(unlock),
+        addr: addr as u64,
+        len: len as u64,
+        ok: 0,
+        err: 0,
+    };
+    // SAFETY: `PinMemoryArgs` matches `struct pin_memory_args` in `bridge-resources.h`.
+    let status = unsafe { bridge.call(Call::PinMemory, &mut args) };
+    (status == 0 && args.ok != 0, status, args.err)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's

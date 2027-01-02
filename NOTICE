@@ -51,6 +51,125 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- crates/hayt-gpu/src/mac_switches.rs (`AIR_BOUNDS_DEFAULT_MARKS`): the list of
+  particle programs that keep their bounds checks, adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+- crates/hayt-gpu/src/mac_switches.rs (`AIR_BOUNDS_DEFAULT_HASHES`): six
+  additional precaution compute shaders keeping selective Direct-AIR bounds
+  checks when `HAYT_METAL_BOUNDS=0`, adapted from Animacustoms/ZverDVD
+  (GPL-3.0-or-later).
+- apps/hayt/src/probe_spacing.rs: keeping the light probes' spacing limit after
+  the finest GI quality, adapted from kali113's `ab/probe-spacing` branch and
+  WinMac PR #754 (GPL-3.0-or-later).
+- crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
+  (one GPU address per title buffer), adapted from Silica
+  (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/rt-index-batch.h and bridge/metal/mtl4-cmd-submit.h: batching
+  compatible plain and packed format-53 ray-tracing index decodes (with 64-bit
+  source offsets) on Metal 4, adapted from Silica PR #3
+  (https://github.com/Silica01/Silica/pull/3, GPL-3.0-or-later), changed for
+  Hayt.
+- bridge/metal/rt-lane.h, bridge/metal/mtl4-cmd-submit.h,
+  crates/hayt-gpu/src/metal/stream.rs, crates/hayt-gpu/src/metal/rt.rs and
+  crates/hayt-gpu/src/list/metal.rs: async Metal 4 ray-tracing structure lane
+  (`HAYT_MTL4_RT_LANE`), adapted from Silica commit `f2c12ec8`
+  (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt
+  (including `K_RT_LANE=52`/`K_RT_JOIN=53` and `ResourceDescriptorHeap` ray-query
+  join marking).
+- crates/hayt-shader/src/emit/bitcode/rect_vertices.rs,
+  crates/hayt-gpu/src/pipeline/metal.rs, crates/hayt-gpu/src/list/metal.rs,
+  and bridge/metal/clamp-source.h (`HAYT_METAL_RECT_VERTEX`): vertex-shader
+  completion of input-layout-free rectangle lists without geometry/mesh
+  emulation, adapted from earlier GPL-3.0-or-later compatibility-layer
+  projects (ZverDVD / `WinMac_M1_M2`), changed for Hayt's Direct-AIR 2.7
+  lowering and Metal 4 / Metal 3 command queues.
+- crates/hayt-shader/src/emit/mod.rs, crates/hayt-gpu/src/metal/pages.rs,
+  and crates/hayt-gpu/src/descriptor/metal.rs: stage-aware graphics-only
+  bounds checking (`HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`) and
+  the companion 1 MiB zero/scratch null-buffer descriptor guard
+  (`HAYT_METAL_NULL_GUARD`), adapted from earlier GPL-3.0-or-later
+  compatibility-layer projects (including ZverDVD and MarvinCdr/WinMac_M1_M2)
+  for Hayt's Direct-AIR 2.7 backend and split descriptor heap.
+- crates/hayt-gpu/src/ray_skip.rs (`HAYT_RAY_SKIP=chain`): 32-shader dead
+  ray-chain compute skip list for `rays=0`, adapted from Animacustoms/ZverDVD
+  (GPL-3.0-or-later), changed for Hayt with stand-in anchor protection and
+  indirect-counter-clear exclusions.
+- crates/hayt-shader/src/emit/bitcode/own_reads.rs and
+  crates/hayt-gpu/src/metal/light_volume.txt: `Options::own_reads`
+  (`HAYT_NOFENCE`) pre-write heap UAV texture load re-annotation pass and the
+  32-shader volumetric-light compute list, adapted from earlier
+  GPL-3.0-or-later compatibility-layer projects (including ZverDVD and
+  MarvinCdr/WinMac_M1_M2) for Hayt's Direct-AIR 2.7 backend.
+- crates/hayt-shader/src/emit/lower/mesh.rs,
+  crates/hayt-shader/src/emit/lower/pull_once.rs,
+  crates/hayt-gpu/src/pipeline/, crates/hayt-gpu/src/list/metal.rs, and
+  bridge/metal/mesh-pull.h: opt-in compute mesh-pull pipeline
+  (`HAYT_METAL_MESH_PULL`, scratch ring, GPU prep kernel, pass-lookahead
+  compute hoisting, paired pixel-read channel pruning, packed 16-bit float
+  vertex attributes via `HAYT_METAL_PULL_LEAN=f16`, single-write primitive
+  emission via `HAYT_METAL_PULL_ONCE=1`, and live A/B toggle) adapted from
+  ZverDVD (https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later) and
+  WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
+  re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
+  bridge.
+- crates/hayt-gpu/src/metal/memory.rs and crates/hayt-gpu/src/watch.rs: the
+  write watch keeps its blocks open while a Metal buffer is made over them,
+  adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
+  GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/lower.rs and lower/ds.rs: the barriers that
+  order buffer and texture accesses across the halves of a console wave fence
+  those too, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/mtl4-cmd-state.h (rt_bottom4): a ray tracing geometry without a
+  triangle has an address (commit 370b36a).
+- bridge/metal/rt-side.h and bridge/metal/mtl4-cmd-submit.h: cap concurrent
+  fresh (non-refit) bottom-level acceleration-structure builds per Metal 4
+  barrier batch (`HAYT_M4_RT_SIDE`, default `8`), adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, commit 54dbd607,
+  GPL-3.0-or-later), changed for Hayt.
+- apps/hayt/src/discovery.rs (`files`): following links to the title's
+  archives when shaders are prepared, each file once, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 8da2246 and 9881293 by iMonZ,
+  GPL-3.0-or-later), changed for Hayt's warm stamp and shader listing.
+- apps/hayt/src/run.rs (`missing_archive`): naming a startup archive that is
+  missing from a package folder, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commit ab99128 by Coderunner07,
+  GPL-3.0-or-later).
+- bridge/metal/dualsense-sticks.h, its use in dualsense.m and
+  tools/tests/dualsense-sticks.sh: a stick that macOS makes the D-pad stays a
+  stick (commits 4386e16, 72c9555).
+- bridge/metal/bridge-pipelines.h (`direct_behind`) and its use in
+  bridge-submit.h and mtl4-cmd-submit.h: the first indirect dispatch behind a
+  drain keeps its clamped arguments, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 89fe849 and 4731b8f,
+  GPL-3.0-or-later), changed for Hayt: in every mode.
+- crates/hayt-game/src/gi_ultra.rs (`FULL_BUT_WATER`, `ultra_water`): keeping
+  water reflections at the title's own size, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 0fce8718 and 812f4a96,
+  GPL-3.0-or-later), changed for Hayt.
+
+HybridMac credit, changes of 30 December 2026 (GPL-3.0-or-later, version 3, section 7 b)
+----------------------------------------------------------------------------------------
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+Changed for Hayt on 30 December 2026:
+- crates/hayt-hle/src/modules/dstorage.rs: a read of the title's files that
+  fails is tried again (commit c3e6b94).
+
+WinMac credit (GPL-3.0-or-later, version 3, section 7 b)
+---------------------------------------------------------
+The ray-structure path on a Metal 3 queue (`HAYT_MTL4_RT_M3`,
+`HAYT_MTL4_RT_M3_LEAN`; `bridge/metal/mtl4-cmd-state.h`,
+`bridge/metal/mtl4-cmd-submit.h`) is ported from WinMac's
+`WINMAC_MTL4_RT_M3` / `WINMAC_MTL4_RT_M3_LEAN`, changed for Hayt's Metal 4
+command path and HardwarePolicy. Credit, kept as the WinMac licence asks:
+
+    Contains code from WinMac by sahib453 and the WinMac contributors
+    https://github.com/sahib453/WinMac
+
+Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
+0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
+fork are GPL-3.0-or-later. See LICENSE.
 
 Included third-party material
 -----------------------------
@@ -83,9 +202,14 @@ Fetched at setup, not included
 
 Adapted third-party GPL-3.0-or-later code
 -----------------------------------------
-- AMD Redstone frame generation setup/converter (bridge/redstone/) and Metal
-  implementation (bridge/metal/redstone*.h) are adapted from HybridMac
-  (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+- AMD Redstone frame generation setup/converter (bridge/redstone/, including
+  experimental ANE Core ML modules coreml.py, neural.py, neural_text.py,
+  neural.sh, engine.sh, and pruefen/test_neural.py), Metal/ANE implementation
+  (bridge/metal/redstone*.h, bridge/metal/fg-neural.h,
+  tools/tests/redstone-turn.sh), and frame pacing planner
+  (bridge/metal/fg-pacing.h) are adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, commit ed64c63f,
+  GPL-3.0-or-later; ANE Redstone design by 6e656f73 / bobaknabe).
 
 No game files
 -------------

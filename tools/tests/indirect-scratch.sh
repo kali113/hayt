@@ -6,7 +6,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/hayt-scratch.XXXXXX")"
 trap 'rm -f "$tmp/check.c" "$tmp/check"; rmdir "$tmp"' EXIT
 {
     printf '%s\n' '#include <assert.h>' '#include <stdint.h>' 'typedef uint64_t u64;'
-    sed -n '/^struct clamp_job {/,/^_Static_assert/p; /^static inline int direct_dispatch(/,/^}/p; /^enum indirect_fence {/,/^}/p; /^static inline u64 clamp_bytes(/,/^}/p' "$root/bridge/metal/bridge-pipelines.h"
+    sed -n '/^struct clamp_job {/,/^_Static_assert/p; /^static inline int direct_dispatch(/,/^}/p; /^static inline int direct_behind(/,/^}/p; /^static inline int takes_drain(/p; /^enum indirect_fence {/,/^}/p; /^static inline u64 clamp_bytes(/,/^}/p' "$root/bridge/metal/bridge-pipelines.h"
     cat <<'C'
 int main(void)
 {
@@ -23,7 +23,11 @@ int main(void)
         int direct = mode && kind == 2 && records == 1 && input && !counted;
         unsigned payload = records * (kind >= 4 ? 32 : 20);
         assert(direct_dispatch(command, mode) == direct);
-        assert(clamp_bytes(command, mode) == (direct ? 0 : 48 + 16 * ((payload + 15) / 16)));
+        assert(clamp_bytes(command, mode, 0) == (direct ? 0 : 48 + 16 * ((payload + 15) / 16)));
+        // Behind a drain every one is clamped, in every mode, and the sizing pass knows it.
+        assert(!direct_behind(command, mode, 1) && direct_behind(command, mode, 0) == direct);
+        assert(clamp_bytes(command, mode, 1) == 48 + 16 * ((payload + 15) / 16));
+        assert(takes_drain(command) == (kind == 2 && records != 0));
     }
     for (int mode = 0; mode <= 4; mode++) {
         assert(indirect_fence_for(mode, 1, 1, 7, 7) == (mode >= 2 ? IND_BARRIER : IND_NONE));
@@ -37,7 +41,7 @@ int main(void)
     // Direct dispatch, indexed draw, counted dispatch, mesh draw.
     u64 mixed[][16] = {{2, 1, 0, 0, 1}, {1, 1, 0, 0, 2}, {2, 1, 0, 0, 1, 1}, {4, 1, 0, 0, 3}};
     u64 total = 16;
-    for (unsigned i = 0; i < 4; i++) total += clamp_bytes(mixed[i], 1);
+    for (unsigned i = 0; i < 4; i++) total += clamp_bytes(mixed[i], 1, 0);
     assert(total == 16 + 96 + 80 + 144);
 }
 C

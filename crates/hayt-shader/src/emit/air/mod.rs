@@ -123,15 +123,28 @@ pub enum TopAbSlot {
 /// Attempts to lower a post-opt compute `bitcode::Module` directly into a
 /// `"HAIR"`-framed `MTLB` v2.8 payload. Returns `None` on any unsupported op
 /// or binding so the caller falls back cleanly to DXIL -> MSC.
+#[allow(dead_code)]
 pub(crate) fn emit_compute_hair(
     m: &crate::emit::bitcode::Module,
     tg_size: [u32; 3],
     top_ab_slots: &[TopAbSlot],
     bounds_check: bool,
 ) -> Option<Vec<u8>> {
+    emit_compute_hair_opts(m, tg_size, top_ab_slots, bounds_check, false)
+}
+
+/// Like [`emit_compute_hair`], optionally disabling fast-math binop flags so
+/// lowered mesh-pull compute stages match vertex/mesh clip-space positions.
+pub(crate) fn emit_compute_hair_opts(
+    m: &crate::emit::bitcode::Module,
+    tg_size: [u32; 3],
+    top_ab_slots: &[TopAbSlot],
+    bounds_check: bool,
+    force_precise_math: bool,
+) -> Option<Vec<u8>> {
     clear_why();
     let Some((air_bc, extra_json)) =
-        lower::lower_compute_module_with_meta(m, tg_size, top_ab_slots, bounds_check)
+        lower::lower_compute_module_with_meta_opts(m, tg_size, top_ab_slots, bounds_check, force_precise_math)
     else {
         record_reject("compute", take_why());
         return None;

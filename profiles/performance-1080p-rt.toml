@@ -1,0 +1,13 @@
+name = "performance-1080p-rt"
+description = "Series S 1080p tuned for high frame rates while keeping hardware ray tracing on"
+
+[intent]
+console = "series-s"
+output = "1920x1080"
+upscaler = "metalfx"
+upscaler_mode = "50%"
+frame_generation = true
+lighting = "1"
+crowd_density = "0.4"
+traffic_density = "0.4"
+draw_scale = "0.6"

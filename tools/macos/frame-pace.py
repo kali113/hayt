@@ -100,7 +100,9 @@ def detail(start, end, ticks, hitches, displays):
     actual = {row["frame"] for row in callbacks if not row["fg"]}
     shown = sorted(row["shown_ns"] for row in callbacks if row["shown_ns"] > 0)
     metrics = {}
-    for key in ("interp_gpu_ms", "interval_ms", "submit_ms", "guard_wait_ms", "upload_ms", "pso_us", "pso_max_us",
+    for key in ("interp_gpu_ms", "interval_ms", "submit_ms", "present_ms", "drawable_wait_ms",
+                "guard_wait_ms", "upload_ms", "sync_ms", "reap_ms", "present_wait_ms", "sub_wait_ms",
+                "pso_us", "pso_max_us",
                 "cb_us", "cb_max_us", "rc_us", "rc_max_us", "fg_us", "real_us", "free_us",
                 "free_n", "peak", "pending", "pipes"):
         metrics[key] = distribution(row[key] for row in records if key in row)

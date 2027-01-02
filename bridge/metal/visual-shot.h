@@ -5,6 +5,7 @@
 
 #include <ctype.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,9 @@ static NSString *visual_shot_next_path(void)
                     visual_shot_stride = stride;
                     visual_shot_skip = 0;
                     visual_shot_idx = 0;
+#ifdef HAYT_HUD_SNAP_TOAST
+                    hud_flash_snap_toast(burst);
+#endif
                 }
             }
         }
@@ -126,6 +130,32 @@ static NSString *visual_shot_next_path(void)
     visual_shot_idx++;
     visual_shot_skip = visual_shot_stride - 1;
     return path;
+}
+
+static int visual_shot_trigger_hotkey(void)
+{
+    if (!visual_shot_enabled()) return 0;
+    static _Atomic int visual_shot_hk_seq;
+    int seq = atomic_fetch_add(&visual_shot_hk_seq, 1) + 1;
+    fprintf(stderr, "hayt-snap: id=snap-hk-%02d frames=6 stride=1 source=hotkey\n", seq);
+#ifdef HAYT_HUD_SNAP_TOAST
+    hud_flash_snap_toast(6);
+#endif
+    NSString *trigPath = [NSString stringWithUTF8String:visual_shot_trig_buf];
+    NSString *payload = [NSString stringWithFormat:@"snap-hk-%02d 6 1\n", seq];
+    dispatch_async(visual_shot_io_queue(), ^{
+        @autoreleasepool {
+            if (!trigPath) return;
+            NSString *tmpPath = [trigPath stringByAppendingString:@".hk.tmp"];
+            NSError *err = nil;
+            if ([payload writeToFile:tmpPath atomically:NO encoding:NSUTF8StringEncoding error:&err]) {
+                if (rename(tmpPath.UTF8String, trigPath.UTF8String) != 0) {
+                    unlink(tmpPath.UTF8String);
+                }
+            }
+        }
+    });
+    return 1;
 }
 
 static id<MTLTexture> visual_shot_make_tex(id<MTLDevice> dev, NSUInteger w, NSUInteger h)

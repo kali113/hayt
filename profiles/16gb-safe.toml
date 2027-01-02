@@ -6,9 +6,8 @@ console = "series-s"
 upscaler = "metalfx"
 upscaler_mode = "balanced"
 frame_generation = true
+fg_ane = "worker"
 lighting = "0"
-
-[experimental_overrides]
-HAYT_WIRE_OVERLAY = "1"
-HAYT_WIRE_OVERLAY_ONCE = "1"
-HAYT_WIRE_OVERLAY_SPREAD = "1"
+crowd_density = "0.3"
+traffic_density = "0.3"
+draw_scale = "0.5"

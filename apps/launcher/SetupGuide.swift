@@ -298,8 +298,7 @@ struct SetupProgressPanel: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Show full log") { showSession() }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(LauncherLink(.accent))
             }
         }
         .padding(.top, 2)
@@ -320,11 +319,10 @@ struct SetupCompleteBanner: View {
                 Spacer()
                 if s.settings.exe.isEmpty {
                     Button("Choose .exe…") { s.choose("exe") }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(CompactPrimary(accent: .spice))
                 }
                 Button("Dismiss") { s.setupJustCompleted = false }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(LauncherLink(.subtle))
             }
         }
     }
@@ -424,8 +422,8 @@ struct PlaySetupCard<Header: View>: View {
                         .font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 10) {
                         Button("Choose Hayt folder…") { s.locateHaytFolder() }
-                            .buttonStyle(.borderedProminent)
-                        Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
+                            .buttonStyle(CompactPrimary(accent: .spice))
+                        LauncherExternalLink(title: "Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -438,7 +436,7 @@ struct PlaySetupCard<Header: View>: View {
                             checkRow("Xcode Command Line Tools", core.tools)
                             if !core.tools { commandRow("xcode-select --install") }
                             checkRow("Homebrew", core.brew)
-                            if !core.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                            if !core.brew { LauncherExternalLink(title: "Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
                             if let gb = core.freeGB {
                                 checkRow("\(gb) GB available on this disk (\(needGB) GB needed)", spaceOK)
                             }
@@ -544,6 +542,7 @@ struct PlaySetupCard<Header: View>: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
+            .buttonStyle(ControlButton())
         }
     }
 }
@@ -562,6 +561,7 @@ struct SetupGuide: View {
     @ViewState private var confirmRedstone = false
     @ViewState private var confirmMast = false
     @ViewState private var confirmARM64 = false
+    @ViewState private var showArm64Setup = false
     @ViewState private var loaderCheck: LoaderCheck?
     // Optional components that were put off stay on this page as one line and can be installed any time.
     @AppStorage("fsrSkipped") private var fsrSkipped = false
@@ -628,11 +628,13 @@ struct SetupGuide: View {
                 Text("Recommended").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if ready {
-                    Button("Reinstall") { confirmMast = true }.disabled(s.running || confirmMast)
+                    Button("Reinstall") { confirmMast = true }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running || confirmMast)
                 } else {
                     let mastLabel = !s.mastInstalled ? "Install Mast" : (needsUpgrade ? "Upgrade Mast" : "Finish setup")
                     Button(mastLabel) { confirmMast = true }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(CompactPrimary(accent: .spice))
                         .disabled(s.running || confirmMast || (!fastUpgradeOnly && ((core?.tools == false) || (core?.brew == false))))
                 }
             }
@@ -692,12 +694,36 @@ struct SetupGuide: View {
         Panel {
             HStack {
                 Text("Native ARM64 Wine").font(.title3.bold())
-                Text("Optional · macOS 27+").font(.callout).foregroundStyle(.secondary)
+                Text("Optional · Not recommended")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(spiceGlow)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(spice.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().stroke(spice.opacity(0.30), lineWidth: 0.75))
+                if !supported {
+                    Text("macOS 27+")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 if installed {
-                    Button("Reinstall") { confirmARM64 = true }.disabled(s.running || confirmARM64)
+                    Button("Reinstall") { confirmARM64 = true }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running || confirmARM64)
                 } else if arm64Skipped && supported {
-                    Button("Install") { arm64Skipped = false }.disabled(s.running)
+                    if s.mastReady {
+                        Button("Install") {
+                            arm64Skipped = false
+                            showArm64Setup = true
+                        }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running)
+                    } else {
+                        Button("Install") { arm64Skipped = false }
+                            .buttonStyle(ControlPrimary(accent: .spice))
+                            .disabled(s.running)
+                    }
                 }
             }
             if !supported {
@@ -709,99 +735,151 @@ struct SetupGuide: View {
                     showSession: showSession
                 )
             } else if installed {
-                if crossArch {
+                if s.arm64LegacyLoader {
+                    row("Installed with FEX-darwin (auto-fetched macOS 12 SDK loader).", true)
+                    Text("Apple CrossArchitecture.framework cannot run under the auto-fetched macOS 12 SDK loader (it traps on x18 ABI switching). To use CrossArch, reinstall with an SDK 13+ signed loader (self-signed Apple Developer profile or CrossOver Preview). Mast Framework is faster and recommended.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if crossArch {
                     row("Installed with Apple CrossArchitecture.framework. Choose Apple CrossArch under Active runtime below.", true)
+                    Text("Mast Framework is faster and recommended for everyday play. Keep Native ARM64 Wine only if you want to test CrossArch or FEX (you can reclaim its disk space under Storage below).")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     row("Installed with FEX-darwin. Choose FEX-darwin under Active runtime below.", true)
+                    Text("Mast Framework is faster and recommended for everyday play. Keep Native ARM64 Wine only if you want to test CrossArch or FEX (you can reclaim its disk space under Storage below).")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("Optional: add Apple Game Porting Toolkit 4.0 beta 4+ .dmg to upgrade from FEX to Apple CrossArchitecture.framework.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Link("Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
+                        LauncherExternalLink(title: "Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
                         Button("Choose .dmg…") { s.choose("arm64dmg") }
+                            .buttonStyle(ControlButton())
                         if let activeGptk {
                             Text(activeGptk.lastPathComponent).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             Button("Upgrade to CrossArchitecture") { confirmARM64 = true }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CompactPrimary(accent: .spice))
                                 .disabled(s.running)
                         }
                     }
                 }
             } else if arm64Skipped {
-                Text("Setup postponed. Install Native ARM64 Wine to launch titles with Hayt.").foregroundStyle(.secondary)
-            } else {
-                Text("Runs Hayt’s Wine host, GPU translation and Metal bridge natively on Apple Silicon. First setup takes about 20 minutes and 20 GB free.")
+                Text(s.mastReady
+                    ? "Not installed. Mast Framework is ready and recommended, so you do not need Native ARM64 Wine."
+                    : "Setup postponed. Use Mast Framework above (recommended), or install Native ARM64 Wine as an optional fallback.")
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if let core {
-                    let space = (core.freeGB ?? 20) >= 20 || installed
-                    row("Xcode Command Line Tools", core.tools)
-                    if !core.tools { command("xcode-select --install") }
-                    row("Homebrew", core.brew)
-                    if !core.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
-                    if let gb = core.freeGB { row("\(gb) GB available on this disk (20 GB needed)", space) }
-                    Divider()
-                    row("Shaders: Direct-AIR 2.7 (built-in, no Metal Shader Converter needed)", true)
-                    Divider()
-                    if let info = arm64Info {
-                        let loader = s.arm64Loader ?? info.autoLoader
-                        let loaderValid = loader != nil && loaderCheck?.url == loader && loaderCheck?.problem == nil
-                        let hasSigning = loader != nil ? loaderValid : true
-                        if let loader {
-                            if loaderCheck?.url != loader {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Checking wine.app loader: \(loader.lastPathComponent)…")
-                                        .foregroundStyle(.secondary)
-                                }
-                            } else if let problem = loaderCheck?.problem {
-                                row("Incompatible wine.app loader: \(loader.lastPathComponent)", false)
-                                Text(problem)
-                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                row("Pre-signed wine.app loader: \(loader.lastPathComponent)", true)
-                            }
-                        } else if let prof = s.arm64Profile {
-                            row("Provisioning profile selected: \(prof.lastPathComponent)", true)
-                        } else {
-                            row("Signed ARM64 Wine loader: downloaded during setup (about 4 MB)", true)
-                            Text("Nothing to sign. To use a loader of your own instead, choose a notarized wine.app or a .provisionprofile from a paid Apple Developer team.")
-                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        HStack {
-                            Button("Choose wine.app / .zip…") { s.choose("loader") }
-                            if s.arm64Loader != nil { Button("Clear") { s.arm64Loader = nil } }
-                            Button("Choose .provisionprofile…") { s.choose("provisionprofile") }
-                            if s.arm64Profile != nil { Button("Clear") { s.arm64Profile = nil } }
-                        }
+            } else {
+                Text("Not recommended for most players. Mast Framework above is faster, takes about 2 minutes and 4 GB instead of ~20 minutes and 20 GB, and is the primary runtime for Hayt. Only install Native ARM64 Wine if you specifically want to test Wine 12 + CrossArch/FEX or need a fallback runtime (requires macOS 27+).")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if s.mastReady {
+                    LauncherDisclosureButton(
+                        title: "Advanced install options",
+                        isExpanded: $showArm64Setup,
+                        collapsedTitle: "Show advanced install options",
+                        expandedTitle: "Hide advanced install options"
+                    )
+                }
+                if !s.mastReady || showArm64Setup {
+                    if let core {
+                        let space = (core.freeGB ?? 20) >= 20 || installed
+                        row("Xcode Command Line Tools", core.tools)
+                        if !core.tools { command("xcode-select --install") }
+                        row("Homebrew", core.brew)
+                        if !core.brew { LauncherExternalLink(title: "Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                        if let gb = core.freeGB { row("\(gb) GB available on this disk (20 GB needed)", space) }
                         Divider()
-                        if let activeGptk {
-                            row("Apple CrossArchitecture disk image: \(activeGptk.lastPathComponent)", true)
+                        row("Shaders: Direct-AIR 2.7 (built-in, no Metal Shader Converter needed)", true)
+                        Divider()
+                        if let info = arm64Info {
+                            let loader = s.arm64Loader ?? info.autoLoader
+                            let loaderValid = loader != nil && loaderCheck?.url == loader && loaderCheck?.problem == nil
+                            let hasSigning = loader != nil ? loaderValid : true
+                            if let loader {
+                                if loaderCheck?.url != loader {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Checking wine.app loader: \(loader.lastPathComponent)…")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else if let problem = loaderCheck?.problem {
+                                    row("Incompatible wine.app loader: \(loader.lastPathComponent)", false)
+                                    Text(problem)
+                                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    row("Pre-signed wine.app loader: \(loader.lastPathComponent)", true)
+                                }
+                            } else if let prof = s.arm64Profile {
+                                row("Provisioning profile selected: \(prof.lastPathComponent)", true)
+                            } else {
+                                row("Signed ARM64 Wine loader: downloaded during setup (about 4 MB)", true)
+                                Text("Nothing to sign. To use a loader of your own instead, choose a notarized wine.app or a .provisionprofile from a paid Apple Developer team.")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                             HStack {
-                                Button("Choose different .dmg…") { s.choose("arm64dmg") }
-                                if s.arm64Dmg != nil { Button("Clear") { s.arm64Dmg = nil } }
+                                Button("Choose wine.app / .zip…") { s.choose("loader") }
+                                    .buttonStyle(ControlButton())
+                                if s.arm64Loader != nil {
+                                    Button("Clear") { s.arm64Loader = nil }
+                                        .buttonStyle(ControlButton())
+                                }
+                                Button("Choose .provisionprofile…") { s.choose("provisionprofile") }
+                                    .buttonStyle(ControlButton())
+                                if s.arm64Profile != nil {
+                                    Button("Clear") { s.arm64Profile = nil }
+                                        .buttonStyle(ControlButton())
+                                }
+                            }
+                            Divider()
+                            if let activeGptk {
+                                row("Apple CrossArchitecture disk image: \(activeGptk.lastPathComponent)", true)
+                                HStack {
+                                    Button("Choose different .dmg…") { s.choose("arm64dmg") }
+                                        .buttonStyle(ControlButton())
+                                    if s.arm64Dmg != nil {
+                                        Button("Clear") { s.arm64Dmg = nil }
+                                            .buttonStyle(ControlButton())
+                                    }
+                                }
+                            } else {
+                                Text("Optional: Apple Game Porting Toolkit 4.0 beta 4+ .dmg enables Apple CrossArchitecture.framework (faster than FEX). Without it, setup installs FEX-darwin and you can upgrade anytime.")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                HStack {
+                                    LauncherExternalLink(title: "Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
+                                    Button("Choose .dmg…") { s.choose("arm64dmg") }
+                                        .buttonStyle(ControlButton())
+                                }
+                            }
+                            HStack {
+                                if s.mastReady {
+                                    Button("Install Native ARM64 Wine") { confirmARM64 = true }
+                                        .buttonStyle(ControlButton())
+                                        .disabled(s.running || confirmARM64 || !core.tools || !core.brew || !space || !hasSigning)
+                                } else {
+                                    Button("Install Native ARM64 Wine") { confirmARM64 = true }
+                                        .buttonStyle(CompactPrimary(accent: .spice))
+                                        .disabled(s.running || confirmARM64 || !core.tools || !core.brew || !space || !hasSigning)
+                                }
+                                Button("Skip for now") { arm64Skipped = true }
+                                    .buttonStyle(LauncherLink(.subtle))
                             }
                         } else {
-                            Text("Optional: Apple Game Porting Toolkit 4.0 beta 4+ .dmg enables Apple CrossArchitecture.framework (faster than FEX). Without it, setup installs FEX-darwin and you can upgrade anytime.")
-                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            CheckProgressBar(progress: arm64Progress)
                             HStack {
-                                Link("Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
-                                Button("Choose .dmg…") { s.choose("arm64dmg") }
+                                Button("Skip for now") { arm64Skipped = true }
+                                    .buttonStyle(LauncherLink(.subtle))
                             }
-                        }
-                        HStack {
-                            Button("Install Native ARM64 Wine") { confirmARM64 = true }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(s.running || confirmARM64 || !core.tools || !core.brew || !space || !hasSigning)
-                            Button("Skip for now") { arm64Skipped = true }
                         }
                     } else {
-                        CheckProgressBar(progress: arm64Progress)
-                        HStack {
-                            Button("Skip for now") { arm64Skipped = true }
-                        }
+                        CheckProgressBar(progress: coreProgress)
                     }
-                } else {
-                    CheckProgressBar(progress: coreProgress)
                 }
             }
             if confirmARM64 && !s.settingUp {
@@ -842,8 +920,15 @@ struct SetupGuide: View {
                     .font(.callout)
                     .foregroundStyle(needsUpdate ? spiceGlow : .secondary)
                 Spacer()
-                if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running || confirmFSR) }
-                else if fsrSkipped && !needsUpdate { Button("Install") { confirmFSR = true }.disabled(s.running || confirmFSR || !recent || core?.tools != true) }
+                if installed {
+                    Button("Reinstall") { confirmFSR = true }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running || confirmFSR)
+                } else if fsrSkipped && !needsUpdate {
+                    Button("Install") { confirmFSR = true }
+                        .buttonStyle(ControlPrimary(accent: .spice))
+                        .disabled(s.running || confirmFSR || !recent || core?.tools != true)
+                }
             }
             if installed {
                 row("Installed (v5.3). Graphics → Upscaler uses FSR 4 Lite unless you choose another."
@@ -874,10 +959,11 @@ struct SetupGuide: View {
                 if needsUpdate || !fsrSkipped {
                     HStack {
                         Button(needsUpdate ? "Update to FSR 4 v5.3" : "Install FSR 4") { confirmFSR = true }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(CompactPrimary(accent: .spice))
                             .disabled(s.running || confirmFSR || core?.tools != true)
                         if !needsUpdate {
                             Button("Skip for now") { fsrSkipped = true }
+                                .buttonStyle(LauncherLink(.subtle))
                         }
                     }
                 }
@@ -909,9 +995,13 @@ struct SetupGuide: View {
                 Text(Settings.redstoneDefaultOnChip ? "Recommended" : "Optional").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
-                    Button("Reinstall") { confirmRedstone = true }.disabled(s.running || confirmRedstone)
+                    Button("Reinstall") { confirmRedstone = true }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running || confirmRedstone)
                 } else if redstoneSkipped {
-                    Button("Install") { confirmRedstone = true }.disabled(s.running || confirmRedstone || !recent || core?.tools != true)
+                    Button("Install") { confirmRedstone = true }
+                        .buttonStyle(ControlPrimary(accent: .spice))
+                        .disabled(s.running || confirmRedstone || !recent || core?.tools != true)
                 }
             }
             if installed {
@@ -937,9 +1027,10 @@ struct SetupGuide: View {
                 if !redstoneSkipped {
                     HStack {
                         Button("Install AMD Redstone") { confirmRedstone = true }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(CompactPrimary(accent: .spice))
                             .disabled(s.running || confirmRedstone || core?.tools != true)
                         Button("Skip for now") { redstoneSkipped = true }
+                            .buttonStyle(LauncherLink(.subtle))
                     }
                 }
             }
@@ -968,6 +1059,7 @@ struct SetupGuide: View {
         } label: {
             Label("Check again", systemImage: "arrow.clockwise")
         }
+        .buttonStyle(ControlButton())
     }
 
     @ViewBuilder var setup: some View {
@@ -996,8 +1088,8 @@ struct SetupGuide: View {
                 Text("Hayt can’t find its source files. Choose your extracted Hayt folder containing setup.sh, or download the complete project.")
                 HStack(spacing: 10) {
                     Button("Choose Hayt folder…") { s.locateHaytFolder() }
-                        .buttonStyle(.borderedProminent)
-                    Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
+                        .buttonStyle(CompactPrimary(accent: .spice))
+                    LauncherExternalLink(title: "Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
                     Spacer()
                     checkAgainButton
                 }
@@ -1008,11 +1100,17 @@ struct SetupGuide: View {
                 Divider().overlay(Color.white.opacity(0.06))
                 HStack(spacing: 8) {
                     Button("Show Hayt folder") { NSWorkspace.shared.open(root) }
+                        .buttonStyle(ControlButton())
                     if !s.inApplications && !root.path.contains("/AppTranslocation/") && fm.fileExists(atPath: root.appendingPathComponent("Hayt.app").path) {
                         Button("Add to Applications") { s.addToApplications() }
+                            .buttonStyle(ControlButton())
                     }
                     Button("Read setup guide") { NSWorkspace.shared.open(root.appendingPathComponent("README.md")) }
-                    if !missing { Button(expand ? "Hide setup" : "Review setup") { expand.toggle() } }
+                        .buttonStyle(ControlButton())
+                    if !missing {
+                        Button(expand ? "Hide setup" : "Review setup") { expand.toggle() }
+                            .buttonStyle(ControlButton())
+                    }
                     Spacer()
                     checkAgainButton
                 }
@@ -1032,7 +1130,7 @@ struct SetupGuide: View {
                         row("Xcode Command Line Tools", core.tools)
                         if !core.tools { command("xcode-select --install") }
                         row("Homebrew", core.brew)
-                        if !core.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                        if !core.brew { LauncherExternalLink(title: "Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
                         let alreadyBuilt = isMast ? s.mastReady : fm.isExecutableFile(atPath: root.appendingPathComponent("target/wine-arm64/bin/wine").path)
                         let space = (core.freeGB ?? needGB) >= needGB || alreadyBuilt
                         if let gb = core.freeGB { row("\(gb) GB available on this disk", space) }
@@ -1051,7 +1149,7 @@ struct SetupGuide: View {
                             )
                         } else {
                             Button(s.setupActionTitle) { confirm = true }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CompactPrimary(accent: .spice))
                                 .disabled(s.running || !core.tools || !core.brew || !space)
                         }
                     } else {
@@ -1076,6 +1174,7 @@ struct SetupGuide: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
+            .buttonStyle(ControlButton())
         }
     }
 }
