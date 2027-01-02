@@ -505,6 +505,8 @@ struct Wake {
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
+/// The console's default staging buffer.
+const STAGING: u64 = 32 << 20;
 /// Always-on DirectStorage staging buffer floor for this A/B branch (128 MiB, no switch).
 const STAGING_FLOOR: u64 = 128 << 20;
 /// Maximum same-class status batches that may finish ahead of an older waiting
@@ -2827,8 +2829,143 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_primary_spawns_leave_a_worker_for_small_queues_or_fail_startup() {
+        assert_eq!(spawn_workers(2, 2, |_, _| false), None);
+        let mut roles = Vec::new();
+        let counts = spawn_workers(2, 2, |i, burst| {
+            if i == 3 {
+                roles.push(burst);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(counts, Some((1, 0)));
+        assert_eq!(roles, [false]);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(0, 8));
+        read(&mut l, 1, ZLIB, 4096);
+        l.submit(1);
+        let job = l
+            .start_for(roles[0], &Condvar::new())
+            .expect("one ordinary read must run");
+        l.finish(&job, Ok(()));
 
+        roles.clear();
+        let counts = spawn_workers(2, 2, |i, burst| {
+            roles.push(burst);
+            i != 0
+        });
+        assert_eq!(counts, Some((2, 1)));
+        assert_eq!(roles, [false, false, false, true]);
+    }
 
+    #[test]
+    fn burst_workers_stay_idle_on_light_load_and_wake_on_backlog_or_urgent_lanes() {
+        assert_eq!(dstorage_worker_split(4), (2, 2));
+        assert_eq!(dstorage_worker_split(12), (2, 2));
+        assert_eq!(dstorage_worker_split(16), (4, 2));
+        assert_eq!(dstorage_worker_split(1), (1, 0));
+
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(0, 16)); // Normal (class 1)
+        l.lanes.insert(2, Lane::new(1, 16)); // High (class 2)
+
+        // Light normal backlog (< burst_threshold=4): burst worker stays idle
+        // without marking staging as starved or counting a refusal.
+        for _ in 0..3 {
+            read(&mut l, 1, ZLIB, 1 << 20);
+        }
+        l.submit(1);
+        assert!(l.start_for(true, &Condvar::new()).is_none());
+        assert!(!l.starved);
+        assert_eq!(l.refused, 0);
+
+        // Once backlog hits threshold (4 queued), burst worker assists.
+        read(&mut l, 1, ZLIB, 1 << 20);
+        l.submit(1);
+        let assisted = l
+            .start_for(true, &Condvar::new())
+            .expect("burst wakes on backlog");
+        assert_eq!(assisted.lane, 1);
+        l.finish(&assisted, Ok(()));
+        for _ in 0..3 {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+        }
+
+        // Two primary workers busy on normal reads + 1 High-priority read waiting:
+        // burst worker wakes immediately so urgent work is not starved behind
+        // slow normal decodes.
+        read(&mut l, 1, ZLIB, 2 << 20);
+        read(&mut l, 1, ZLIB, 2 << 20);
+        l.submit(1);
+        let p1 = l.start().unwrap();
+        let p2 = l.start().unwrap();
+        read(&mut l, 2, ZLIB, 1 << 20);
+        l.submit(2);
+        let urgent = l
+            .start_for(true, &Condvar::new())
+            .expect("burst wakes for urgent lane");
+        assert_eq!(urgent.lane, 2);
+        l.finish(&urgent, Ok(()));
+        l.finish(&p1, Ok(()));
+        l.finish(&p2, Ok(()));
+    }
+
+    #[test]
+    fn last_busy_primary_wakes_sleeping_helper_for_third_urgent_read() {
+        use std::time::{Duration, Instant};
+        const LIMIT: Duration = Duration::from_secs(5);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(1, 8)); // High (class 2)
+        for _ in 0..3 {
+            read(&mut l, 1, ZLIB, 4096);
+        }
+        l.submit(1);
+        let scheduler = Scheduler {
+            lanes: Mutex::new(l),
+            work: Condvar::new(),
+            burst_work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        std::thread::scope(|scope| {
+            let (ready, waiting) = std::sync::mpsc::channel();
+            let s = &scheduler;
+            let helper = scope.spawn(move || {
+                let mut l = s.lock();
+                assert!(l.start_for(true, &s.burst_work).is_none());
+                ready.send(()).unwrap();
+                let deadline = Instant::now() + LIMIT;
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, timeout) = s.burst_work.wait_timeout(l, left).unwrap();
+                    l = guard;
+                    assert!(
+                        !timeout.timed_out() && Instant::now() < deadline,
+                        "helper stayed asleep"
+                    );
+                    if let Some(job) = l.start_for(true, &s.burst_work) {
+                        l.finish(&job, Ok(()));
+                        return job.seq;
+                    }
+                }
+            });
+            waiting.recv_timeout(LIMIT).unwrap();
+            let mut l = scheduler.lock();
+            let first = l.start_for(false, &scheduler.burst_work).unwrap();
+            assert!(!l.burst_needed());
+            let second = l.start_for(false, &scheduler.burst_work).unwrap();
+            drop(l);
+            assert_eq!(helper.join().unwrap(), 2);
+            let mut l = scheduler.lock();
+            assert_eq!(l.busy_primaries, 2);
+            l.finish(&first, Ok(()));
+            l.finish(&second, Ok(()));
+            assert_eq!(l.busy_primaries, 0);
+        });
+    }
 
     #[test]
     fn plain_page_reads_within_retain_cap_are_exempt_from_staging() {
@@ -2923,7 +3060,61 @@ mod tests {
         lane.unsubmitted.push(Command::Read(Read::new(r)));
     }
 
+    /// A Submit leaves the queue's command Vec empty
+    /// with its room and place kept, and numbers the reads in order across
+    /// batches and queues.
+    #[test]
+    fn submit_keeps_command_capacity_across_batches() {
+        let mut l = lanes(STAGING);
+        l.ordered = true;
+        l.lanes.insert(1, Lane::new(0, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        let (mut capacity, mut address) = (None, None);
+        for id in [1, 2, 1] {
+            for _ in 0..4 {
+                read(&mut l, id, 0, 16);
+            }
+            if id == 1 {
+                let lane = &l.lanes[&1];
+                assert_eq!(lane.unsubmitted.capacity(), *capacity.get_or_insert(lane.unsubmitted.capacity()));
+                assert_eq!(lane.unsubmitted.as_ptr(), *address.get_or_insert(lane.unsubmitted.as_ptr()));
+            }
+            l.submit(id);
+            assert!(l.lanes[&id].unsubmitted.is_empty());
+        }
+        assert_eq!(l.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
+        assert_eq!(l.lanes[&1].unsubmitted.as_ptr(), address.unwrap());
+        assert_eq!(l.next_seq, 12);
+        let mut seqs: Vec<u64> = l.lanes.values().flat_map(|lane| lane.reads.keys().copied()).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (0..12).collect::<Vec<_>>());
+    }
 
+    #[test]
+    fn priorities_share_by_bytes_about_tenfold() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 4096));
+        l.lanes.insert(1, Lane::new(1, 4096));
+        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
+        for _ in 0..400 {
+            for id in 0..3 {
+                read(&mut l, id, 0, 4096);
+            }
+        }
+        for id in 0..3 {
+            l.submit(id);
+        }
+        let mut started = [0u32; 3];
+        for _ in 0..330 {
+            let job = l.start().unwrap();
+            started[job.lane as usize] += 1;
+            l.finish(&job, Ok(()));
+        }
+        // Normal gets about a tenth of what high and real-time get together.
+        assert_eq!(started[1] + started[2], 300, "{started:?}");
+        assert_eq!(started[0], 30, "{started:?}");
+        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
 
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
@@ -2997,6 +3188,34 @@ mod tests {
         assert_eq!(result(array.cast(), 0), S_OK);
     }
 
+    #[test]
+    fn a_status_waits_for_every_earlier_read() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let status = |index| {
+            add_ref_instance(array);
+            Command::Status(Status { array, index })
+        };
+        read(&mut l, 0, 0, 16);
+        read(&mut l, 0, 0, 16);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
+        read(&mut l, 0, 0, 16);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
+        // SAFETY: an array we created.
+        for entry in unsafe { &(*array).state.entries }.iter() {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        l.submit(0);
+        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        // The last read and the first finish; the second then fails.
+        l.finish(&jobs[2], Ok(()));
+        l.finish(&jobs[0], Ok(()));
+        let results = || (result(array.cast(), 0), result(array.cast(), 1));
+        assert_eq!(results(), (E_PENDING, E_PENDING));
+        l.finish(&jobs[1], Err(INVALID_DATA));
+        assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
 
     #[test]
     fn zlib_then_bcpack() {
@@ -3015,6 +3234,40 @@ mod tests {
         assert_eq!(out, bc4_blocks());
     }
 
+    #[test]
+    fn staging_bounds_zlib_bcpack_intermediates_from_memory() {
+        with_test_tables();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bc4_stream(), 6);
+        let mut outputs = [[0u8; 16]; 2];
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let options = ZLIB | (4 << 1) | MEMORY_SOURCE;
+        let intermediate = 24 << 20;
+        for out in &mut outputs {
+            let mut r = request(
+                options, out.as_mut_ptr().cast(), 16, packed.as_ptr().cast(), 0, packed.len(),
+            );
+            r.intermediate_size = intermediate;
+            l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read::new(r)));
+        }
+        l.submit(0);
+        let first = l.start().expect("first read has space");
+        assert_eq!(execute(&first.request, &mut Vec::new()), Ok(()));
+        assert_eq!(outputs[0], bc4_blocks());
+        let second = l.start();
+        assert_eq!(
+            l.staged,
+            u64::from(intermediate),
+            "charge allocated scratch, even for memory input"
+        );
+        assert!(second.is_none(), "two 24 MiB intermediates exceed the 32 MiB budget");
+        l.finish(&first, Ok(()));
+        let second = l.start().expect("first completion frees space");
+        assert_eq!(execute(&second.request, &mut Vec::new()), Ok(()));
+        l.finish(&second, Ok(()));
+        assert_eq!(l.staged, 0);
+        assert_eq!(outputs[1], bc4_blocks());
+    }
 
     /// A BCPack table file with the console's rANS models (the only ones the
     /// decoder takes) and random tables of the right shapes, in a folder kept
@@ -3241,6 +3494,30 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), E_INVALIDARG);
     }
+    #[test]
+    fn a_queue_that_submits_itself_holds_reads_into_pages() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        read(&mut l, 0, PAGE_DESTINATION, 16);
+        read(&mut l, 0, 0, 16);
+        add_ref_instance(array);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        l.submit_as(0, false);
+        // Only the plain read starts; the status waits behind the held one.
+        let plain = l.start().unwrap();
+        assert_eq!(plain.request.options, 0);
+        assert!(l.start().is_none());
+        l.finish(&plain, Ok(()));
+        assert_eq!(l.lanes[&0].held.len(), 2);
+        l.submit(0);
+        let paged = l.start().unwrap();
+        assert_eq!(paged.request.options, PAGE_DESTINATION);
+        assert!(l.lanes[&0].held.is_empty());
+        assert!(!l.lanes[&0].statuses.is_empty());
+        l.finish(&paged, Ok(()));
+        assert!(l.lanes[&0].statuses.is_empty());
+    }
 
     /// Two auto-submits hold a page read and two status entries
     /// while plain reads queued later run, one of them failing.
@@ -3248,8 +3525,74 @@ mod tests {
     /// results, and [`Lanes::overtaken`].
     type Outcome = (Vec<(u64, u32)>, (HRESULT, HRESULT), [u64; 3]);
 
+    fn held_auto_submits(ordered: bool) -> Outcome {
+        let mut l = lanes(STAGING);
+        l.ordered = ordered;
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let status = |index| {
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
+            Command::Status(Status { array, index })
+        };
+        let results = || (result(array.cast(), 0), result(array.cast(), 1));
+        let mut started = Vec::new();
+        // Batch 1 submits itself: a page read and status 0 are held, plain
+        // read A runs.
+        read(&mut l, 0, PAGE_DESTINATION, 16);
+        read(&mut l, 0, 0, 16);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
+        l.submit_as(0, false);
+        let a = l.start().unwrap();
+        started.push((a.seq, a.request.destination_size));
+        l.finish(&a, Ok(()));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        // Batch 2 submits itself before the title's Submit: plain read B
+        // runs and fails, status 1 is held, plain read C waits.
+        read(&mut l, 0, 0, 32);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
+        read(&mut l, 0, 0, 64);
+        l.submit_as(0, false);
+        let b = l.start().unwrap();
+        started.push((b.seq, b.request.destination_size));
+        l.finish(&b, Err(INVALID_DATA));
+        assert_eq!(results(), (E_PENDING, E_PENDING));
+        // The title's Submit; then every read runs.
+        l.submit(0);
+        while let Some(job) = l.start() {
+            started.push((job.seq, job.request.destination_size));
+            l.finish(&job, Ok(()));
+        }
+        (started, results(), l.overtaken)
+    }
 
+    /// mac: with `HAYT_DSTORAGE_ORDER=1`, the held page read starts ahead of plain read C, queued
+    /// after it, and each status entry reports its own segment: status 0
+    /// `S_OK`, status 1 plain read B's failure.
+    #[test]
+    fn held_auto_submits_keep_sequence_order_status_boundaries_and_errors() {
+        let (started, results, overtaken) = held_auto_submits(true);
+        // Sequence numbers in enqueue order: page 0, A 1, status 0 2, B 3,
+        // status 1 4, C 5.
+        assert_eq!(started, [(1, 16), (3, 32), (0, 16), (5, 64)]);
+        assert_eq!(results, (S_OK, INVALID_DATA), "status 0 must not take segment 1's failure");
+        // One Submit released one read and two status entries held behind
+        // later reads.
+        assert_eq!(overtaken, [1, 1, 2]);
+    }
 
+    /// mac: without the switch (as before), the held page read and status
+    /// entries are numbered at the Submit: the page read starts after
+    /// plain read C, and status 0 reports read B's failure while status 1,
+    /// whose segment it is, reports `S_OK`. The counters see the same.
+    #[test]
+    fn held_auto_submits_go_behind_later_reads_without_the_switch() {
+        let (started, results, overtaken) = held_auto_submits(false);
+        assert_eq!(started, [(0, 16), (1, 32), (2, 64), (3, 16)]);
+        assert_eq!(results, (INVALID_DATA, S_OK));
+        assert_eq!(overtaken, [1, 1, 2]);
+    }
 
     #[test]
     fn a_page_list_the_title_changes_before_its_submit() {
@@ -3471,7 +3814,99 @@ mod tests {
         release(q.cast_mut());
     }
 
+    #[test]
+    fn same_class_status_batches_drain_to_completion_without_interleaving() {
+        let mut l = lanes(STAGING);
+        l.batched = true;
+        let mut arrays = Vec::new();
+        for id in 0..8u64 {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..4 {
+                read(&mut l, id, 0, 4096);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(id);
+            arrays.push(array);
+        }
+        // Draining one status batch at a time means lane 0 flips after 4 reads,
+        // lane 1 after 8, etc., instead of all 8 stalling until reads 25..32.
+        for step in 1..=32usize {
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+            let completed = arrays
+                .iter()
+                .filter(|&&a| result(a.cast(), 0) == S_OK)
+                .count();
+            assert_eq!(completed, step / 4, "step {step}");
+        }
+        for array in arrays {
+            release(array);
+        }
+    }
 
+    #[test]
+    fn smaller_status_batch_preempts_larger_without_starving_it() {
+        let mut l = lanes(STAGING);
+        l.batched = true;
+        let add_batch = |l: &mut Lanes, id: u64, count: usize, size: u32| {
+            l.lanes.insert(id, Lane::new(2, 64));
+            let array = status_array(1).cast::<Instance<StatusArray>>();
+            add_ref_instance(array);
+            // SAFETY: an array we created.
+            unsafe { (*array).state.entries[0].store(E_PENDING, Ordering::Release) };
+            for _ in 0..count {
+                read(l, id, 0, size);
+            }
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(Status { array, index: 0 }));
+            l.submit(id);
+            array
+        };
+        let large = add_batch(&mut l, 0, 16, 4096);
+        let mut smalls = Vec::new();
+        for i in 1..=(MAX_BATCH_BYPASS + 2) {
+            smalls.push(add_batch(&mut l, i, 2, 1024));
+        }
+        // The first MAX_BATCH_BYPASS urgent small batches finish before the
+        // large preload, then the aging cap promotes the large preload so it
+        // finishes ahead of the remaining small batches (no starvation).
+        let mut completion_order = Vec::new();
+        let mut seen_large = false;
+        let mut seen_small = vec![false; smalls.len()];
+        while let Some(job) = l.start() {
+            l.finish(&job, Ok(()));
+            if !seen_large && result(large.cast(), 0) == S_OK {
+                seen_large = true;
+                completion_order.push(0u64);
+            }
+            for (idx, &a) in smalls.iter().enumerate() {
+                if !seen_small[idx] && result(a.cast(), 0) == S_OK {
+                    seen_small[idx] = true;
+                    completion_order.push((idx + 1) as u64);
+                }
+            }
+        }
+        assert_eq!(
+            completion_order.iter().position(|&id| id == 0),
+            Some(MAX_BATCH_BYPASS as usize),
+            "completion order: {completion_order:?}"
+        );
+        release(large);
+        for array in smalls {
+            release(array);
+        }
+    }
 
     #[test]
     fn queued_burst_and_full_queue_backpressure_preserve_order() {
