@@ -122,27 +122,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         crate::metal::queue::execute(this, lists);
-        return;
-    }
-    #[cfg(windows)]
-    if crate::host::host().is_some() {
-        let _inside = crate::flights::threads::Inside::enter();
-        // SAFETY: the title passes `count` lists.
-        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        let mut held = held();
-        for &l in lists {
-            for segment in crate::list::segments(l) {
-                let waits = segment.waits();
-                held.push(this as usize, Item::Segment(segment, waits));
-            }
-        }
-        account().submissions += 1;
-        pump(&mut held, Why::Submission);
-        return;
-    }
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "command lists submitted; no host GPU runs them");
     }
 }
 
@@ -163,29 +142,11 @@ use crate::hold::Item;
 #[cfg(windows)]
 use crate::host::unwaited;
 
-/// Every queue's held work.
-#[cfg(windows)]
-type Holding = crate::hold::Held<std::sync::Arc<crate::host::HostList>>;
-
-#[cfg(windows)]
-static HELD: std::sync::Mutex<Holding> = std::sync::Mutex::new(crate::hold::Held::new());
-
-#[cfg(windows)]
-fn held() -> std::sync::MutexGuard<'static, Holding> {
-    // mac: its wait, per thread (E1, `crate::flights::threads`).
-    let at = std::time::Instant::now();
-    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    crate::flights::threads::add(crate::flights::threads::Spent::Held, at.elapsed().as_micros() as u64);
-    held
-}
-
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
     #[cfg(windows)]
-    if crate::metal::on() && crate::metal::queue::held_poll() {
+    if crate::metal::queue::held_poll() {
         crate::metal::queue::run_ready();
-    } else {
-        pump(&mut held(), why);
     }
     #[cfg(not(windows))]
     let _ = why;
@@ -195,33 +156,11 @@ pub(crate) fn pump_held(why: Why) {
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
     #[cfg(windows)]
-    if crate::metal::on() && crate::metal::queue::held_poll() {
+    if crate::metal::queue::held_poll() {
         crate::metal::queue::run_ready_if_free();
-    } else if let Ok(mut held) = HELD.try_lock() {
-        pump(&mut held, why);
     }
     #[cfg(not(windows))]
     let _ = why;
-}
-
-/// Tests: `segment` held on `queue` behind `waits`, then a pump; whether
-/// the queue still holds work.
-#[cfg(all(test, windows))]
-pub(crate) fn hold_and_pump(
-    queue: This,
-    segment: std::sync::Arc<crate::host::HostList>,
-    waits: Vec<crate::hold::ValueWait>,
-) -> bool {
-    let mut held = held();
-    held.push(queue as usize, Item::Segment(segment, waits));
-    pump(&mut held, Why::Submission);
-    held.holds_work(queue as usize)
-}
-
-/// Tests: whether `queue` holds work.
-#[cfg(all(test, windows))]
-pub(crate) fn holds(queue: This) -> bool {
-    held().holds_work(queue as usize)
 }
 
 /// Tests: a graphics queue of ours (kept for the run).
@@ -233,268 +172,6 @@ pub(crate) fn test_queue() -> This {
     q
 }
 
-/// How long a queue's head may wait before it runs anyway.
-// shortcut: a safety valve against a wait nothing satisfies (a write we do
-// not make), which would hold the title's fences until its 30 s watchdog
-// ends the run; counted and logged, remove once runs show it never fires.
-#[cfg(windows)]
-const VALVE: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[cfg(windows)]
-fn pump(held: &mut Holding, why: Why) {
-    if held.is_empty() {
-        return;
-    }
-    let Some(host) = crate::host::host() else { return };
-    // mac: with flights, a value the submission left to the host GPU will
-    // write counts as there (`unwaited::pending_value`): the work behind
-    // the wait goes to the GPU behind it.
-    let read = |address: u64, bytes: u8| unwaited::pending_value(address, bytes).or_else(|| read_value(address, bytes));
-    for (queue, waits) in held.force_older_than(VALVE) {
-        account().forced += 1;
-        tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
-    }
-    let fence = |f: usize| crate::fence::value(f as This);
-    let started = std::time::Instant::now();
-    // In host submissions, and waiting for one the host GPU was left with
-    // (`crate::host::unwaited`).
-    let ran = std::cell::Cell::new(std::time::Duration::ZERO);
-    let mut run = |queue: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>| {
-        // One host submission, or with `HAYT_COPY_ORDER=split` one more
-        // for each title copy in the piece that changes what its earlier
-        // lists read: the part before it has run when the copy is made.
-        let parts = crate::host::copy_order_parts(segments);
-        crate::host::joined::count_run(parts.len(), 0);
-        for part in parts {
-            let at = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
-            // The lists that have run: these, unless the host GPU was left
-            // with them (then they come back with a later piece).
-            let done = host.execute_title(queue, part);
-            ran.set(ran.get() + at.elapsed());
-            done.into_iter().for_each(crate::list::recycle);
-        }
-    };
-    // The title's fence moves once the work before the Signal has run.
-    let mut signal = |f: usize, value: u64| {
-        // Left to whoever finishes the submission the host GPU has, with
-        // the hold on the fence (`HAYT_ASYNC_SIGNALS`).
-        if unwaited::signal_after(f, value) {
-            return;
-        }
-        let at = std::time::Instant::now();
-        if unwaited::settle(unwaited::By::Signal) {
-            ran.set(ran.get() + at.elapsed());
-        }
-        crate::fence::set(f as This, value);
-        crate::fence::let_go(f as This);
-    };
-    // A wait may be for a bottom-of-pipe write of a submission the host
-    // GPU was left with: that one is finished before a head is held.
-    let mut seen = unwaited::finished();
-    let mut owed = |waits: &[crate::hold::ValueWait], next: &[&std::sync::Arc<crate::host::HostList>]| {
-        let at = std::time::Instant::now();
-        let finished = unwaited::settle_waits(waits, next, &mut seen);
-        if finished {
-            ran.set(ran.get() + at.elapsed());
-        }
-        finished
-    };
-    // mac: `HAYT_COALESCE_PIECES=1`: ready heads of
-    // every queue join one piece (`crate::hold::joined`).
-    type Joined = (std::sync::Arc<crate::host::HostList>, bool);
-    let leaves = |s: &std::sync::Arc<crate::host::HostList>, wait: &crate::hold::ValueWait| s.leaves(wait);
-    // What each list does on the CPU, asked once a pump.
-    let flags = std::cell::RefCell::new(Vec::<(usize, crate::hold::joined::JoinFlags)>::new());
-    let flags_of = |s: &std::sync::Arc<crate::host::HostList>| {
-        let key = std::sync::Arc::as_ptr(s) as usize;
-        if let Some(&(_, f)) = flags.borrow().iter().find(|(k, _)| *k == key) {
-            return f;
-        }
-        let f = s.join_flags();
-        flags.borrow_mut().push((key, f));
-        f
-    };
-    let cap = crate::hold::joined::cap();
-    let can_join = |piece: &[Joined], next: &std::sync::Arc<crate::host::HostList>| {
-        piece.len() < cap
-            && crate::hold::joined::may_join(
-                piece.iter().fold(Default::default(), |all, (s, _)| flags_of(s).merge(all)),
-                flags_of(next),
-            )
-    };
-    let mut run_joined = |queue: Option<usize>, segments: Vec<Joined>| {
-        let queue = queue.unwrap_or(unwaited::MIXED);
-        let parts = crate::host::joined::copy_order_parts(segments);
-        let barriers = parts.iter().map(|(_, b)| b.iter().filter(|&&b| b).count()).sum();
-        crate::host::joined::count_run(parts.len(), barriers);
-        for (part, barriers) in parts {
-            let at = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
-            let done = host.execute_title_with(queue, part, &barriers);
-            ran.set(ran.get() + at.elapsed());
-            done.into_iter().for_each(crate::list::recycle);
-        }
-    };
-    let joining = crate::hold::joined::on().then_some(crate::hold::Joining {
-        leaves: &leaves,
-        pending_leaves: None,
-        can_join: &can_join,
-        run: &mut run_joined,
-    });
-    let pumped = held.pump(&mut crate::hold::World {
-        read: &read,
-        fence: &fence,
-        run: &mut run,
-        signal: &mut signal,
-        owed: &mut owed,
-        ahead: unwaited::prewarms(),
-        // mac (`HAYT_LANDER=2`): a value a flight's landing will leave
-        // there meets it.
-        met_ahead: &|wait| crate::host::relay::on() && crate::host::relay::met_ahead(wait),
-        joining,
-    });
-    crate::host::joined::count(&pumped);
-    let ran = ran.get();
-    if pumped.segments > 0 || pumped.unknown > 0 {
-        let mut a = account();
-        a.pump += started.elapsed().saturating_sub(ran);
-        a.pieces += pumped.pieces;
-        a.segments += pumped.segments;
-        a.unknown += pumped.unknown;
-        for (queue, waited) in pumped.waited {
-            a.released.push((kind(queue), waited, why));
-        }
-    }
-    // Once work stays held, a timer tests it every 2 ms: memory the title
-    // writes from the CPU, or the valve, may let it go with no call of ours.
-    if held.is_empty() {
-        return;
-    }
-    static TIMER: std::sync::Once = std::sync::Once::new();
-    TIMER.call_once(|| {
-        let _ = std::thread::Builder::new().name("hayt held work".into()).spawn(|| loop {
-            crate::pause::sleep(std::time::Duration::from_millis(2));
-            pump_held_if_free(Why::Timer);
-        });
-    });
-}
-
-/// The value a wait tests (4 or 8 bytes), if the memory can be read.
-#[cfg(windows)]
-fn read_value(address: u64, bytes: u8) -> Option<u64> {
-    let mut value = [0u8; 8];
-    crate::host::read_into(address as *const u8, &mut value[..usize::from(bytes.min(8))]).then(|| u64::from_le_bytes(value))
-}
-
-/// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
-/// release queues that hold work.
-#[cfg(windows)]
-fn kind(queue: usize) -> u32 {
-    self::queue(queue as This).kind
-}
-
-/// What queues did with held work since the last presented frame.
-#[cfg(windows)]
-#[derive(Default)]
-struct Account {
-    submissions: u32,
-    pieces: u32,
-    segments: u32,
-    /// Segments that waited: queue type, how long, what ran them.
-    released: Vec<(u32, std::time::Duration, Why)>,
-    unknown: u32,
-    forced: u32,
-    mappings: u32,
-    /// Time in the pump outside host submissions.
-    pump: std::time::Duration,
-}
-
-#[cfg(windows)]
-fn account() -> std::sync::MutexGuard<'static, Account> {
-    static ACCOUNT: std::sync::OnceLock<std::sync::Mutex<Account>> = std::sync::OnceLock::new();
-    ACCOUNT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The frame line of held work: what waited, how long and what released it,
-/// and what is still held at the present, with the waits that do not hold.
-#[cfg(windows)]
-fn account_frame(frame: u64) {
-    let (cuts, early) = crate::list::take_cuts();
-    let (copy_cuts, copy_splits) = (crate::list::take_copy_cuts(), crate::host::take_copy_splits());
-    let (fence_waits, fence_waited) = crate::fence::take_waited();
-    let a = std::mem::take(&mut *account());
-    let blocked = held().blocked(&read_value);
-    // `HAYT_COPY_ORDER=split`: what it did this frame, on a line of its
-    // own (the line below is only written when work was held).
-    if copy_cuts > 0 || copy_splits > 0 {
-        tracing::info!(
-            frame,
-            copy_cuts,
-            copy_splits,
-            pieces = a.pieces,
-            "copy order this frame: title lists cut at a copy that changes what their earlier commands read; \
-             host submissions added for such copies (the cuts, and copies that change what an earlier list of \
-             the piece reads); the queues' pieces before the splits"
-        );
-    }
-    if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
-        return;
-    }
-    let longest = a.released.iter().map(|r| r.1).max().unwrap_or_default();
-    let mut by = [0u32; 6];
-    for r in &a.released {
-        by[r.2 as usize] += 1;
-    }
-    tracing::info!(
-        frame,
-        // mac: with `HAYT_AB` only (`crate::ab`): the frame's side.
-        ab = crate::ab::label(),
-        submissions = a.submissions,
-        pieces = a.pieces,
-        segments = a.segments,
-        cuts,
-        early_resets = early,
-        waited = a.released.len(),
-        longest_ms = longest.as_secs_f64() * 1e3,
-        pump_ms = a.pump.as_secs_f64() * 1e3,
-        fence_waits,
-        fence_wait_ms = fence_waited.as_secs_f64() * 1e3,
-        "held work this frame (submissions; host submissions, segments; lists cut at waits; lists reset or released \
-         while held, each keeping its own host list; segments that waited, released by \
-         submission/signal/wait/fence/present/timer {by:?}; time in the pump outside host submissions; events the          title waited on for fence values and their summed waits); held at the present: {}",
-        blocked.len()
-    );
-    tracing::debug!(
-        frame,
-        "held work released this frame (queue type, ms, by): {:?}",
-        a.released.iter().map(|(k, d, w)| (k, d.as_secs_f64() * 1e3, w)).collect::<Vec<_>>()
-    );
-    for (queue, items, waited, unmet) in &blocked {
-        let level_warn = blocked.len() > 1;
-        let unmet: Vec<String> = unmet
-            .iter()
-            .map(|w| format!("{:#x} cmp {} {:#x} (is {:?})", w.address, w.comparison, w.reference, read_value(w.address, w.bytes)))
-            .collect();
-        if level_warn {
-            tracing::warn!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "two or more queues hold work at the present");
-        } else {
-            tracing::info!(frame, queue = kind(*queue), items, waited_ms = waited.as_millis(), ?unmet, "a queue holds work at the present");
-        }
-    }
-    if a.forced > 0 || a.unknown > 0 || a.mappings > 0 {
-        tracing::warn!(
-            frame,
-            forced = a.forced,
-            unknown = a.unknown,
-            mappings = a.mappings,
-            "held work: run without its waits (valve), waits with an unknown comparison (taken as holding), \
-             page mappings done ahead of held work"
-        );
-    }
-}
 
 /// The start of a present plane: frame token, then the plane's resources.
 #[repr(C)]
@@ -535,25 +212,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         crate::metal::queue::signal(this, fence, value);
         return S_OK;
     }
-    #[cfg(windows)]
-    {
-        let _inside = crate::flights::threads::Inside::enter();
-        let mut held = held();
-        if held.holds_work(this as usize) {
-            crate::fence::keep(fence);
-            held.push(this as usize, Item::Signal(fence as usize, value));
-        } else if unwaited::signal_behind(this as usize, fence as usize, value) {
-            // The fence moves when the queue's work the host GPU was left
-            // with is finished, by whoever finishes it
-            // (`HAYT_ASYNC_SIGNALS`).
-        } else {
-            // The queue's work the host GPU was left with has run first.
-            unwaited::settle_signal(this as usize);
-            crate::fence::set(fence, value);
-        }
-        // Another queue may wait for this fence.
-        pump(&mut held, Why::Signal);
-    }
     #[cfg(not(windows))]
     {
         let _ = this;
@@ -573,13 +231,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if crate::metal::on() {
         crate::metal::queue::wait(this, fence, value);
         return S_OK;
-    }
-    #[cfg(windows)]
-    if crate::host::host().is_some() && crate::fence::value(fence) < value {
-        let _inside = crate::flights::threads::Inside::enter();
-        let mut held = held();
-        held.push(this as usize, Item::FenceWait(fence as usize, value));
-        pump(&mut held, Why::Wait);
     }
     #[cfg(not(windows))]
     let _ = (this, value);
@@ -959,8 +610,6 @@ extern "system" fn present(
     // mac (`HAYT_LANDER=2`, 30 November): with the relay only where
     // something at the present reads what the flights write; else the
     // picture's copy goes behind them on the GPU (`Host::present`).
-    #[cfg(windows)]
-    crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if came.is_some() && planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` planes.
@@ -970,7 +619,7 @@ extern "system" fn present(
     #[cfg(windows)]
     note_last_frame(
         frame,
-        if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
+        crate::list::title_draws(),
     );
     // mac: the auto-exposure's step (`HAYT_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
@@ -981,11 +630,9 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::ab::present(
         frame,
-        || if crate::metal::on() { crate::list::title_draws() } else { crate::draw::drawn() },
+        || crate::list::title_draws(),
         crate::mac_switches::ab_blocked,
     );
-    #[cfg(windows)]
-    account_frame(frame);
     #[cfg(windows)]
     crate::shadow::trim_pool();
     #[cfg(feature = "diagnostics")]
@@ -1055,46 +702,6 @@ extern "system" fn present(
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
         crate::metal::queue::present(frame, size, texture, hdr_scene.is_some(), overlay);
-    }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if present_target(frame) {
-        // A frame's end for the frame recorder too, without its picture.
-        crate::replay::record::present(frame, None, drawn);
-        return S_OK;
-    }
-    #[cfg(windows)]
-    if let Some(&resource) = found.get(shown).and_then(|p| p.first())
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        // The other plane's first resource, blended over the picture when
-        // `HAYT_PRESENT_COMPOSITE=1` (a 1080p overlay on Series S).
-        let other = (found.len() == 2)
-            .then(|| found[1 - shown].first().copied())
-            .flatten()
-            .filter(|&o| o != resource && crate::composite::wanted())
-            .and_then(|o| Some((o, crate::resource::host_resource(o)?)));
-        let overlay_state = other.as_ref().map(|(o, _)| {
-            crate::resource::host_transition(*o, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before)
-        });
-        let overlay = other.as_ref().zip(overlay_state).map(|((_, t), s)| (t, s));
-        let shown = host.present(&texture, state, overlay, frame);
-        if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
-            crate::resource::host_transition(*o, s);
-        }
-        crate::resource::host_transition(resource, state);
-        // The frame recorder's end of a frame (`HAYT_RECORD`): the
-        // picture is in `state` again.
-        crate::replay::record::present(frame, Some((&texture, state)), drawn);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
-    } else {
-        crate::replay::record::present(frame, None, drawn);
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -1208,29 +815,6 @@ extern "system" fn copy_page_mappings(
     };
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
-    }
-    #[cfg(windows)]
-    if held().holds_work(this as usize) {
-        account().mappings += 1;
-    }
-    // The queue's work before it has run: what it owes title memory goes
-    // where the pages still are.
-    #[cfg(windows)]
-    {
-        // mac: the flags, and the settle's time (`HAYT_SYNC_CENSUS`).
-        // The clock is read only with the census on.
-        let census = crate::sync_census::on();
-        let held = census && held().holds_work(this as usize);
-        let started = census.then(std::time::Instant::now);
-        unwaited::settle(unwaited::By::Mapping);
-        if let Some(started) = started {
-            crate::sync_census::note_us(
-                crate::sync_census::Site::PageMappings,
-                flags,
-                held.into(),
-                started.elapsed().as_micros() as u64,
-            );
-        }
     }
     #[cfg(not(windows))]
     let _ = this;
