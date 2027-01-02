@@ -261,11 +261,6 @@ Adapted code
   from PengVIn by Panzanella, and the record sets from Darner by trustno1-coder
   and Tequila (https://github.com/recompdev/tequila); all GPL-3.0-or-later,
   changed for Hayt.
-- crates/hayt-gpu/src/metal/rt.rs: periodic clean rebuild cadence for refitted
-  dynamic bottom-level acceleration structures and skipping in-place refits for
-  non-opaque geometries, adapted from Florida Driving Sim by
-  RobinWithoutBatman (https://codeberg.org/RobinWithoutBatman/florida-driving-sim,
-  GPL-3.0-or-later), changed for Hayt.
 - bridge/metal/bridge-submit.h: splitting the Metal 3 acceleration structure
   command encoder when a copy, size query, or top-level build depends on an
   earlier write in the same encoder, adapted from HybridMac
@@ -513,14 +508,6 @@ fork are GPL-3.0-or-later. See LICENSE.
   (https://github.com/recompdev/tequila, by Ememas07, GPL-3.0-or-later), with
   the pool's part from florida-driving-sim (GPL-3.0-or-later), changed for Hayt.
 
-- crates/hayt-game/src/early_submit.rs: finished lists sent in smaller groups
-  while the next recording job is not done, adapted from Tequila
-  (https://github.com/recompdev/tequila, native engine/hand_over.rs), which has
-  it from LarpSandwich Native by MochaMishu; the place of the title's group and
-  its counters was compared with EngineHook
-  (https://git.gtahub.st/SavageCore/EngineHook, early_submit). All
-  GPL-3.0-or-later; changed for Hayt: code that runs on ARM64EC too, the
-  frame's first send left alone, a count of the early ones.
 - crates/hayt-loader/src/batch_fill.rs and its tests: the title's fill of its
   batch lists with plain stores, adapted from EngineHook
   (https://git.gtahub.st/SavageCore/EngineHook, commit a0f91fc,

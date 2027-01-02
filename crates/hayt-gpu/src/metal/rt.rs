@@ -2271,24 +2271,19 @@ fn size_reuse() -> bool {
     *ON.get_or_init(|| !std::env::var("HAYT_METAL_RT_REUSE_SIZES").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// Default periodic clean rebuild interval for refitted dynamic bottom levels,
-/// staggered by address so deformed AABBs do not bloat across many refits.
-const DEFAULT_REFRESH_EVERY: u32 = 16;
-
 fn refresh_interval() -> u32 {
     if test_switch(1) {
         return u32::from(test_switch(8));
     }
     static EVERY: OnceLock<u32> = OnceLock::new();
     *EVERY.get_or_init(|| std::env::var("HAYT_METAL_RT_REBUILD_EVERY").ok()
-        .and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_REFRESH_EVERY))
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// Whether a dynamic bottom-level geometry set may be refitted in place.
-/// Non-opaque geometries (word 8 == 0, e.g. foliage/hair/fences) are clean-built
-/// instead to avoid severe traversal cliffs after repeated refits.
-fn blas_allows_refit(words: &[RtGeometry]) -> bool {
-    words.iter().all(|w| w[8] != 0)
+/// Whether an update may be made in place: where a structure of the same geometries stands that was built for it. What
+/// the title asks to update is updated, opaque or not: built anew instead, half of all updates were full builds.
+fn refits_in_place(flags: u64, usage: u64, same_shape: bool) -> bool {
+    flags & 0x20 != 0 && usage & 1 != 0 && same_shape
 }
 
 /// Spread the first rebuild over the interval, then rebuild every N eligible
@@ -2724,11 +2719,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             None
         };
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
-        // Stage 3: an update where the structure stands, built to be refitted, of the same opaque geometries.
+        // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
-        let layout_eligible = job.flags & 0x20 != 0
-            && (job.top || blas_allows_refit(&words))
-            && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let layout_eligible = standing.as_ref().is_some_and(|s| refits_in_place(job.flags.into(), s.usage.into(), s.shape == shape));
         let blas_ready = standing.as_ref().is_some_and(|s| s.object.refit_ready(cur_errors));
         if layout_eligible && !blas_ready {
             REFIT_PROMOTED[0].fetch_add(1, Ordering::Relaxed);
@@ -4096,19 +4089,20 @@ mod tests {
     }
 
     #[test]
-    fn non_opaque_blas_skips_in_place_refit_and_refresh_defaults_to_16() {
+    fn updates_are_made_in_place_and_nothing_is_rebuilt_on_a_timer() {
         let mut opaque: RtGeometry = [0; 13];
         opaque[8] = 1;
-        let mut non_opaque: RtGeometry = [0; 13];
-        non_opaque[8] = 0;
-
-        assert!(blas_allows_refit(&[opaque]));
-        assert!(!blas_allows_refit(&[non_opaque]));
-        assert!(!blas_allows_refit(&[opaque, non_opaque]));
-        assert_eq!(DEFAULT_REFRESH_EVERY, 16);
-        assert_eq!(refresh_interval(), 16);
-        let due_count = (0..16u32).filter(|&prev| refresh_due(0x1000, prev, DEFAULT_REFRESH_EVERY)).count();
-        assert_eq!(due_count, 1, "periodic clean rebuild triggers once every 16 updates");
+        let open: RtGeometry = [0; 13];
+        for set in [&[opaque][..], &[open], &[opaque, open]] {
+            let shape: Vec<_> = set.iter().map(layout).collect();
+            assert!(refits_in_place(0x20, 1, shape == set.iter().map(layout).collect::<Vec<_>>()));
+        }
+        assert!(layout(&opaque) != layout(&open), "another kind of geometry is another shape");
+        assert!(!refits_in_place(0x20, 1, false) && !refits_in_place(0x20, 0, true) && !refits_in_place(0, 1, true));
+        assert_eq!(refresh_interval(), 0);
+        assert!((0..64u32).all(|previous| !refresh_due(0x1000, previous, 0)));
+        let due = (0..16u32).filter(|&previous| refresh_due(0x1000, previous, 16)).count();
+        assert_eq!(due, 1, "HAYT_METAL_RT_REBUILD_EVERY=16: once in 16 updates");
     }
 
     #[test]
