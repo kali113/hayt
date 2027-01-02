@@ -61,15 +61,6 @@ pub(crate) enum Why {
     GivenUp,
 }
 
-impl Why {
-    fn name(self) -> &'static str {
-        match self {
-            Why::Shown => "rewritten while shown",
-            Why::Fresh => "first view",
-            Why::GivenUp => "given up",
-        }
-    }
-}
 
 /// Per slot, why it was last left null (taken when a shader reads it).
 static WHY: Mutex<Option<HashMap<u32, Why>>> = Mutex::new(None);
@@ -85,14 +76,7 @@ fn note(map: &Mutex<Option<HashMap<u32, Why>>>, slot: u32, why: Why) {
     map.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(slot, why);
 }
 
-/// Why slot `slot` was left null, if it was since it was last taken.
-pub(crate) fn take(slot: u32) -> Option<Why> {
-    take_from(&WHY, slot)
-}
 
-fn take_from(map: &Mutex<Option<HashMap<u32, Why>>>, slot: u32) -> Option<Why> {
-    map.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&slot)
-}
 
 /// Slots that kept their old view instead of a null one
 /// (`HAYT_PLACED_AT_ONCE=keep`) since the last line.
@@ -105,145 +89,17 @@ pub(crate) fn kept_old() {
     }
 }
 
-/// The line for slots that kept their old view; none if there were none.
-pub(crate) fn kept_line(frame: u64, kept: usize) -> Option<String> {
-    (kept > 0).then(|| {
-        format!(
-            "flicker watch: heap slots rewritten with views of placed textures not made yet that kept their old view \
-             until read instead of a null one (HAYT_PLACED_AT_ONCE=keep), since the last such line: frame={frame} kept={kept}"
-        )
-    })
-}
 
-/// What a slot read while null viewed, when it is a placed texture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Placed {
-    pub(crate) address: u64,
-    pub(crate) width: u64,
-    pub(crate) height: u32,
-    pub(crate) mips: u16,
-    pub(crate) format: u32,
-    /// Its host texture was made before the shaders read the slot: the
-    /// slot could have been made when the heap sync found it.
-    pub(crate) made_already: bool,
-}
 
-/// A slot that a submission's shaders read while it was null.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Read {
-    pub(crate) slot: u32,
-    /// Why it was null; none if it was not told (null since before the
-    /// watch, or left null another way).
-    pub(crate) why: Option<Why>,
-    pub(crate) placed: Option<Placed>,
-}
 
-/// The counts of one submission's slots read while null.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Tally {
-    pub(crate) null: usize,
-    pub(crate) shown: usize,
-    pub(crate) fresh: usize,
-    pub(crate) given_up: usize,
-    pub(crate) untold: usize,
-    pub(crate) made_already: usize,
-}
 
-pub(crate) fn tally(reads: &[Read]) -> Tally {
-    let mut t = Tally { null: reads.len(), ..Tally::default() };
-    for r in reads {
-        match r.why {
-            Some(Why::Shown) => t.shown += 1,
-            Some(Why::Fresh) => t.fresh += 1,
-            Some(Why::GivenUp) => t.given_up += 1,
-            None => t.untold += 1,
-        }
-        t.made_already += usize::from(r.placed.is_some_and(|p| p.made_already));
-    }
-    t
-}
 
-/// Slots named one by one in a line; the rest are only counted.
-pub(crate) const NAMED: usize = 6;
 
-/// The line for one submission: `first` slots its shaders read for the
-/// first time since they were last made or left null, of which `reads` were
-/// null; none when no slot was null.
-pub(crate) fn reads_line(frame: u64, first: usize, reads: &[Read]) -> Option<String> {
-    if reads.is_empty() {
-        return None;
-    }
-    let t = tally(reads);
-    let mut line = format!(
-        "flicker watch: heap slots shaders read while null in the submission just run (they read zeros there): \
-         frame={frame} null={} of {first} first reads; rewritten while shown {}, first view {}, given up {}, untold {}; \
-         host texture made already {}",
-        t.null, t.shown, t.fresh, t.given_up, t.untold, t.made_already
-    );
-    // Slots that showed something first: those are the ones seen to flicker.
-    let mut named: Vec<&Read> = reads.iter().collect();
-    named.sort_by_key(|r| (r.why != Some(Why::Shown), r.slot));
-    for r in named.iter().take(NAMED) {
-        line.push_str(&format!("; slot {} {}", r.slot, r.why.map_or("untold", Why::name)));
-        if let Some(p) = r.placed {
-            line.push_str(&format!(
-                " {:#x} {}x{} mips {} format {}{}",
-                p.address,
-                p.width,
-                p.height,
-                p.mips,
-                p.format,
-                if p.made_already { " made already" } else { "" }
-            ));
-        }
-    }
-    if reads.len() > NAMED {
-        line.push_str(&format!("; {} more", reads.len() - NAMED));
-    }
-    Some(line)
-}
 
-/// After a submission: logs its slots read while null, if any.
-pub(crate) fn log_reads(frame: u64, first: usize, reads: &[Read]) {
-    if let Some(line) = reads_line(frame, first, reads) {
-        tracing::warn!("{line}");
-    }
-    if let Some(line) = kept_line(frame, KEPT.swap(0, std::sync::atomic::Ordering::Relaxed)) {
-        tracing::info!("{line}");
-    }
-}
 
-/// A host list's indirect-work budget (`indirect-clamp.hlsl`'s `BUDGET`).
-pub(crate) const BUDGET: u32 = 1 << 27;
 
-/// Whether a budget word read after its list ran says that records ran
-/// empty: the clamp writes the whole budget once a record does not fit.
-pub(crate) fn past_budget(word: u32) -> bool {
-    word >= BUDGET
-}
 
-/// The line for one submission whose lists left budget words `words`
-/// (one a list with a budget of its own); none when no list ran past it.
-pub(crate) fn budget_line(frame: u64, words: &[u32]) -> Option<String> {
-    let past = words.iter().filter(|&&w| past_budget(w)).count();
-    if past == 0 {
-        return None;
-    }
-    let most_under = words.iter().copied().filter(|&w| !past_budget(w)).max().unwrap_or(0);
-    Some(format!(
-        "flicker watch: host lists whose indirect records ran past the budget of {BUDGET} vertex instances \
-         in the submission just run (their records from the first that did not fit ran empty): \
-         frame={frame} lists={past} of {} with a budget; most spent by another {most_under}",
-        words.len()
-    ))
-}
 
-/// After a submission: logs its lists past the indirect budget, if any.
-pub(crate) fn log_budgets(frame: u64, words: &[u32]) {
-    if let Some(line) = budget_line(frame, words) {
-        tracing::warn!("{line}");
-    }
-}
 
 #[cfg(test)]
 mod tests {

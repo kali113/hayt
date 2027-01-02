@@ -20,7 +20,6 @@ hayt-hle = { path = "crates/hayt-hle" }
 hayt-audio = { path = "crates/hayt-audio" }
 hayt-input = { path = "crates/hayt-input" }
 hayt-gpu = { path = "crates/hayt-gpu" }
-hayt-replay = { path = "crates/hayt-replay" }
 hayt-metal-bridge = { path = "crates/hayt-metal-bridge" }
 hayt-mast-bridge = { path = "crates/hayt-mast-bridge" }
 hayt-shader = { path = "crates/hayt-shader" }

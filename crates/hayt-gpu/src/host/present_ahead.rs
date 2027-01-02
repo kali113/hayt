@@ -17,8 +17,6 @@
 //! of the swap chain or a new one waits for the copies in the air. Without
 //! the relay (`HAYT_LANDER` unset, 1, verify, verify2) nothing changes.
 
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -118,17 +116,6 @@ pub(crate) fn ahead_all() -> u64 {
 pub(crate) static FORCED_DUE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 
-/// Milliseconds since the first ask.
-fn now_ms() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
-}
 
-/// When `release_retired` last ran ([`now_ms`]).
-static RELEASED_AT: AtomicU64 = AtomicU64::new(0);
 
-/// `release_retired` ran.
-pub(crate) fn released() {
-    RELEASED_AT.store(now_ms(), Relaxed);
-}
 

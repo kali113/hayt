@@ -70,21 +70,6 @@ pub(crate) struct UavCopies {
     pub(crate) spans: crate::flights::Spans,
 }
 
-impl UavCopies {
-    /// Of `list` (each copy's address, start and end), at `generation`.
-    fn of(generation: u64, list: &[(usize, u64, u64)]) -> UavCopies {
-        let mut copies: Vec<usize> = list.iter().map(|c| c.0).collect();
-        copies.sort_unstable();
-        copies.dedup();
-        let mut spans = crate::flights::Spans::default();
-        for &(_, start, end) in list {
-            spans.add(start as usize, end as usize);
-        }
-        spans.join();
-        UavCopies { generation, copies, spans }
-    }
-
-}
 
 /// mac: generations of the censuses' sets of unordered copies, none given
 /// twice (a census made where another was gets another).
@@ -637,11 +622,6 @@ impl Viewed {
         self.pass_as(false)
     }
 
-    /// mac: [`Viewed::pass`] whose held updates go in place
-    /// (`HAYT_HEAP_SYNC_FAST=1`, [`Inner::enter_batch`]).
-    pub(crate) fn pass_in_place(&self) -> Pass<'_> {
-        self.pass_as(true)
-    }
 
     fn pass_as(&self, in_place: bool) -> Pass<'_> {
         let owner = std::ptr::from_ref(self) as usize;
@@ -717,11 +697,6 @@ impl Viewed {
         Batch { viewed: self, updates: Vec::new(), in_place: false }
     }
 
-    /// mac: [`Viewed::batch`] entered in place (`HAYT_HEAP_SYNC_FAST=1`,
-    /// [`Inner::enter_batch`]).
-    pub(crate) fn batch_in_place(&self) -> Batch<'_> {
-        Batch { viewed: self, updates: Vec::new(), in_place: true }
-    }
 
     /// The range slot `index` views of a buffer copy (the copy, the title
     /// address, the bytes, unordered access), if it views one (tests).
@@ -776,17 +751,6 @@ impl Viewed {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).hulls.values().cloned().collect()
     }
 
-    /// Snapshot of distinct title texture resources currently viewed by this
-    /// heap, for the background heap worker.
-    pub(crate) fn texture_resources(&self) -> Vec<usize> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .textures
-            .keys()
-            .copied()
-            .collect()
-    }
 
 }
 
@@ -870,148 +834,15 @@ pub(crate) fn uploads(
 
 
 
-/// Per submission: brings the buffer ranges a heap's views reach up to date
-/// (in the submission's batch of refreshes): the pages the title changed
-/// since their copies took them.
-///
-/// shortcut: what shaders write through the heap's unordered access views
-/// stays in the host copies (later draws read it there) and does not go
-/// back to title memory, so the CPU does not see it, and a page the title
-/// also writes is copied over from title memory, losing the GPU's bytes
-/// there. Copying back the whole unordered ranges after every submission
-/// (about 1 GB of them in the world) cost seconds per frame; the upgrade
-/// is shaders marking the pages they write (as `crate::memory` does).
-///
-/// Copies the title has not written since they took it are passed by: a
-/// world submission's heaps reach ~9,000 copies, a few of them written.
-///
-/// mac: while the submission before still runs beside this one (flights),
-/// also the clean copies its landing may tell (`crate::flights::asked`).
-pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let beside = crate::host::unwaited::flights::landing();
-    let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, address, len, uav, bit) in inner.hulls.values() {
-        if crate::flights::asked(crate::watch::clean_bit(*bit), beside, *address as usize, *len as usize) {
-            let (address, len) = if *uav && shadow.marked() {
-                shadow.page_range(*address, *len)
-            } else {
-                (*address, *len)
-            };
-            add(shadow, address as usize, len as usize);
-        }
-    }
-}
-
-/// The copies the heap views for unordered access: what shaders that take
-/// views from the heap itself may write with no list declaring it
-/// (`crate::host::unwaited`, for a submission still running). mac: how many
-/// hulls it looked at (the flights line's clocks).
-pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) -> usize {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, _, _, uav, _) in inner.hulls.values() {
-        if *uav {
-            each(shadow);
-        }
-    }
-    inner.hulls.len()
-}
-
-/// mac (`HAYT_FLIGHTS_FOOTPRINT=fast|verify`): what [`written`] names,
-/// as [`UavCopies`], from a census that keeps them ([`Viewed::copies`]; none
-/// for one that does not): the last answer while the set's generation has
-/// not moved (no census lock taken), else made anew from the census's own
-/// list of them under its lock (not a walk of every hull). Whether it was
-/// the last answer.
-pub(crate) fn unordered_copies(viewed: &Viewed) -> Option<(Arc<UavCopies>, bool)> {
-    let kept = viewed.copies.as_ref()?;
-    let generation = kept.generation.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(last) = kept.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| l.generation == generation) {
-        return Some((last.clone(), true));
-    }
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let (copies, generation) = inner.uav.as_ref()?;
-    // Under the lock its writers take: the generation of this list.
-    let generation = generation.load(Relaxed);
-    let list: Vec<(usize, u64, u64)> = copies.iter().map(|(&at, &(start, end))| (at, start, end)).collect();
-    drop(inner);
-    let made = Arc::new(UavCopies::of(generation, &list));
-    *kept.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(made.clone());
-    Some((made, false))
-}
-
-/// mac: [`unordered_copies`]' generation now, without the census lock
-/// (none for a census that does not keep them).
-pub(crate) fn copies_gen(viewed: &Viewed) -> Option<u64> {
-    viewed.copies.as_ref().map(|k| k.generation.load(std::sync::atomic::Ordering::Acquire))
-}
-
-/// mac: what [`written`] names, as [`UavCopies`] (generation 0), from a walk
-/// of every hull under the census lock: for a census that does not keep
-/// them, and the tests. How many hulls it looked at.
-pub(crate) fn walked_copies(viewed: &Viewed) -> (UavCopies, usize) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let list: Vec<(usize, u64, u64)> = inner
-        .hulls
-        .iter()
-        .filter(|((_, uav), _)| *uav)
-        .map(|(&(at, _), hull)| {
-            let (start, len) = hull.0.range();
-            (at, start, start + len)
-        })
-        .collect();
-    let hulls = inner.hulls.len();
-    drop(inner);
-    (UavCopies::of(0, &list), hulls)
-}
-
-/// mac: what the heap's views for unordered access reach, not the whole
-/// copies they are in ([`written`]): the union of each copy's unordered
-/// ranges (title addresses, `[from, to)`), or the copy's hull of them past
-/// [`UNION_MAX`] ranges. A shader writing through a heap view reaches only
-/// its range (`crate::descriptor::host`'s `buffer_uav` makes the host view
-/// over exactly that range of the copy). For the texture uploads beside a
-/// submission still running (`HAYT_FLIGHTS_WITH=alias,uploads`).
-pub(crate) fn written_ranges(viewed: &Viewed, mut each: impl FnMut(u64, u64)) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (&(_, uav), (_, starts, ends)) in &inner.ends {
-        if !uav {
-            continue;
-        }
-        if starts.len() > UNION_MAX {
-            if let (Some(&from), Some(&to)) = (starts.keys().next(), ends.keys().next_back()) {
-                each(from, to);
-            }
-        } else {
-            crate::flights::union_of(starts, ends, &mut each);
-        }
-    }
-}
 
 
 
-/// mac (`HAYT_LANDER=verify2`, marks past a view's end at the boat, 30
-/// November): each unordered buffer view the census's slots hold that
-/// meets title range `[from, to)` (`true`), or ends in `(below, from]`
-/// (`false`): its slot, title address and bytes. Under the census lock,
-/// walking every slot (verify2's detail, once a run).
-pub(crate) fn unordered_near(viewed: &Viewed, below: u64, from: u64, to: u64, mut each: impl FnMut(u32, u64, u64, bool)) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (&slot, seen) in &inner.slots {
-        if let Seen::Buffer(_, address, len, true) = seen {
-            let end = address + len;
-            if *address < to && from < end {
-                each(slot, *address, *len, true);
-            } else if below < end && end <= from {
-                each(slot, *address, *len, false);
-            }
-        }
-    }
-}
 
-/// Past this many unordered ranges in one copy, [`written_ranges`] gives
-/// their hull (the walk is done under the heap's lock, per submission).
-const UNION_MAX: usize = 4096;
+
+
+
+
+
 
 /// The buffer range (title address, bytes) of the view currently in
 /// `index`, changed or not (diagnostics: what a table draw reads there).
@@ -1024,24 +855,6 @@ pub(crate) fn slot_range(viewed: &Viewed, index: u32) -> Option<(usize, usize)> 
     }
 }
 
-/// Per submission: the buffer range of the view currently in `index`. A
-/// table draw may have been recorded with another view in that slot.
-pub(crate) fn refresh_slot(
-    viewed: &Viewed,
-    index: u32,
-    mut add: impl FnMut(&Arc<Shadow>, usize, usize),
-) {
-    // mac: as in [`refresh`], asked before the lock.
-    let beside = crate::host::unwaited::flights::landing();
-    let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) else {
-        return;
-    };
-    if crate::flights::asked(crate::watch::clean_bit(shadow.dirty_bit()), beside, *address as usize, *len as usize) {
-        add(shadow, *address as usize, *len as usize);
-    }
-}
 
 
 

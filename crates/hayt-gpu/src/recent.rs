@@ -4,7 +4,6 @@
 //! did not use, and keep all it did (a pool kept at its peak for good held
 //! 512 MB after one heavy submission).
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long what was used is kept after its last use: ~300 frames at 30
@@ -16,46 +15,7 @@ use std::time::{Duration, Instant};
 /// page fault per 4 KiB).
 pub(crate) const WINDOW: Duration = Duration::from_secs(10);
 
-/// The most any submission needed of a pool in the last [`WINDOW`].
-pub(crate) struct Peak {
-    /// (when a submission began, what it needed), oldest first, the needs
-    /// falling: one no larger than a later need is dropped, for the later
-    /// one outlasts it in the window.
-    seen: VecDeque<(Instant, usize)>,
-    /// When the submission being prepared began.
-    began: Option<Instant>,
-}
 
-impl Peak {
-    pub(crate) const fn new() -> Self {
-        Peak {
-            seen: VecDeque::new(),
-            began: None,
-        }
-    }
-
-    /// A submission begins at `now`; the last one, which began when this
-    /// was last called, needed `needed`. Returns the most any submission
-    /// needed in the last [`WINDOW`], for the pool to keep (the last
-    /// submission's need counts from when it began, not from now: a pool
-    /// that sat idle must not take a load long gone for a recent one).
-    pub(crate) fn begin(&mut self, now: Instant, needed: usize) -> usize {
-        if let Some(began) = self.began.replace(now) {
-            while self.seen.back().is_some_and(|&(_, n)| n <= needed) {
-                self.seen.pop_back();
-            }
-            self.seen.push_back((began, needed));
-        }
-        while self
-            .seen
-            .front()
-            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > WINDOW)
-        {
-            self.seen.pop_front();
-        }
-        self.seen.front().map_or(0, |&(_, n)| n)
-    }
-}
 
 /// Snapshot buffers kept for reuse (already touched, so no page faults),
 /// each with when it was returned.
@@ -71,49 +31,9 @@ impl Pool {
         Pool { free: Vec::new() }
     }
 
-    /// The smallest free buffer with room for `n` bytes, if any.
-    pub(crate) fn take(&mut self, n: usize) -> Option<Vec<u8>> {
-        let i = self.free.partition_point(|(v, _)| v.capacity() < n);
-        (i < self.free.len()).then(|| self.free.remove(i).0)
-    }
 
-    /// Takes `v` back, emptied, at `now`. The pool keeps at most `cap`
-    /// bytes, the largest buffers.
-    pub(crate) fn give(&mut self, mut v: Vec<u8>, now: Instant, cap: usize) {
-        v.clear();
-        self.keep(v, now, cap);
-    }
 
-    /// As [`Pool::give`], but `v` keeps its length: its bytes stay
-    /// initialised, which [`Pool::filled`] counts on.
-    pub(crate) fn keep(&mut self, v: Vec<u8>, now: Instant, cap: usize) {
-        if v.capacity() <= cap {
-            let i = self
-                .free
-                .partition_point(|(f, _)| f.capacity() < v.capacity());
-            self.free.insert(i, (v, now));
-        }
-        let mut total = 0;
-        if let Some(i) = self.free.iter().rposition(|(f, _)| {
-            total += f.capacity();
-            total > cap
-        }) {
-            self.free.drain(..=i);
-        }
-    }
 
-    /// `taken` (from [`Pool::take`]) or a new buffer, with `n` bytes or more,
-    /// all initialised: a new one is zeroed (exactly `n`, no doubling), a
-    /// [`Pool::keep`]t one gives back the bytes it held and only what it
-    /// lacks of `n` is written, so reuse costs no fill (a fresh 128 MiB is a
-    /// page fault per 4 KiB and the fill). Called outside the pool's lock.
-    pub(crate) fn filled(taken: Option<Vec<u8>>, n: usize) -> Vec<u8> {
-        let mut v = taken.unwrap_or_else(|| Vec::with_capacity(n));
-        if v.len() < n {
-            v.resize(n, 0);
-        }
-        v
-    }
 
     /// Releases the largest buffer that was not returned in the last
     /// [`WINDOW`], if any, to be dropped by the caller outside the pool's

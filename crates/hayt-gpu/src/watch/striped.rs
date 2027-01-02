@@ -654,28 +654,6 @@ pub(super) fn writing_striped(at: usize, len: usize) -> Writing {
     Writing { first, last }
 }
 
-/// Opens all guarded pages in `runs` (`[first_page, last_page)`), marks them
-/// changed (saving pre-write bytes on any armed alias pages, including inside
-/// the same copy), and keeps them busy under a single hold of the guard lock.
-pub(super) fn writing_runs_striped(runs: &[(usize, usize)]) -> WritingRuns {
-    if runs.is_empty() {
-        return WritingRuns { runs: Vec::new() };
-    }
-    let need_open = {
-        let mut g = guards();
-        for &(first, last) in runs {
-            g.busy.push((first, last));
-            mark_changed_with_aliases(&mut g, first, last, true);
-        }
-        ranges_need_open(&g, runs)
-    };
-    if need_open {
-        open_ranges_by_stripe(runs, true, false);
-    }
-    WritingRuns {
-        runs: runs.to_vec(),
-    }
-}
 
 /// Batched notification that external writes (e.g., DirectStorage writing
 /// physical pages through its own views) modified the 64 KiB pages at
@@ -1681,41 +1659,6 @@ impl Tracked {
         out
     }
 
-    /// The caller made pages (page numbers) of its copy equal to title
-    /// memory itself (what shaders wrote went back): taken and guarded.
-    pub(super) fn taken_striped(&self, pages: &[usize]) {
-        if pages.is_empty() {
-            return;
-        }
-        let mut sorted: Vec<usize> = pages.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let (target, alias_pages) = {
-            let g = guards_read();
-            let target: Vec<usize> = sorted.into_iter().filter(|p| !g.open.contains_key(p)).collect();
-            let mut alias_pages: Vec<usize> = target
-                .iter()
-                .flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied())
-                .filter(|a| !g.protected.contains(a))
-                .collect();
-            alias_pages.sort_unstable();
-            alias_pages.dedup();
-            (target, alias_pages)
-        };
-        let mut alias_unmapped = Vec::new();
-        if !alias_pages.is_empty() {
-            let _ = protect_pages_by_stripe(&alias_pages, &[], &mut alias_unmapped);
-            alias_unmapped.sort_unstable();
-        }
-        let _ = protect_and_clear_by_stripe(&target, &[], &alias_unmapped, &mut Vec::new(), None, |taken_chunk| {
-            let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            for &page in taken_chunk {
-                changed.remove(&page);
-                self.changed.taken(page);
-            }
-            set_dirty(self.changed.2, !changed.is_empty());
-        });
-    }
 }
 
 impl Writing {
@@ -1732,73 +1675,6 @@ impl Writing {
     }
 }
 
-impl WritingRuns {
-    /// Ends the busy intervals and re-guards `taken` (page numbers) per stripe
-    /// outside `GUARDS`.
-    pub(super) fn finish_and_take_striped(mut self, tracked: &Tracked, taken: &[usize]) {
-        let runs = std::mem::take(&mut self.runs);
-        if runs.is_empty() && taken.is_empty() {
-            return;
-        }
-        let mut alias_pages = Vec::new();
-        let mut sorted_taken: Vec<usize> = taken.to_vec();
-        sorted_taken.sort_unstable();
-        sorted_taken.dedup();
-        {
-            let mut g = guards();
-            for &(first, last) in &runs {
-                if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                    g.busy.swap_remove(i);
-                }
-                mark_changed_with_aliases(&mut g, first, last, false);
-            }
-            if !sorted_taken.is_empty() {
-                alias_pages = sorted_taken
-                    .iter()
-                    .flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied())
-                    .filter(|a| !g.protected.contains(a))
-                    .collect();
-                alias_pages.sort_unstable();
-                alias_pages.dedup();
-            }
-        }
-        if !runs.is_empty() {
-            open_ranges_by_stripe(&runs, false, false);
-        }
-        let mut alias_unmapped = Vec::new();
-        if !alias_pages.is_empty() {
-            let _ = protect_pages_by_stripe(&alias_pages, &[], &mut alias_unmapped);
-            alias_unmapped.sort_unstable();
-        }
-        if !sorted_taken.is_empty() {
-            let _ = protect_and_clear_by_stripe(&sorted_taken, &[], &alias_unmapped, &mut Vec::new(), None, |taken_chunk| {
-                let mut changed_set = tracked.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-                for &page in taken_chunk {
-                    changed_set.remove(&page);
-                    tracked.changed.taken(page);
-                }
-                set_dirty(tracked.changed.2, !changed_set.is_empty());
-            });
-        }
-    }
-
-    pub(super) fn drop_striped(&mut self) {
-        if self.runs.is_empty() {
-            return;
-        }
-        let runs = std::mem::take(&mut self.runs);
-        {
-            let mut g = guards();
-            for &(first, last) in &runs {
-                if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                    g.busy.swap_remove(i);
-                }
-                mark_changed_with_aliases(&mut g, first, last, false);
-            }
-        }
-        open_ranges_by_stripe(&runs, false, false);
-    }
-}
 
 // ---- ours ----
 

@@ -108,13 +108,6 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// `HAYT_BVH_BUILDER=keep`: as `1`, but a submission the host GPU ended
-/// while the builder ran does not stop it ([`submission_lost`]): for runs
-/// that find what faults, where each frame may lose a submission.
-fn keep() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("HAYT_BVH_BUILDER").is_ok_and(|v| v.trim() == "keep"))
-}
 
 /// What a pipeline of the builder is to [`runs`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,34 +208,7 @@ pub(crate) fn note_threads(t: &ThreadForm) {
 /// The frame the builder last ran in (`u64::MAX`: never).
 static RAN_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// The host GPU ended a submission before it finished (macOS ends a
-/// command buffer when the GPU locks up or takes a page fault;
-/// `host::Host::lost`). Under [`on`], if the builder ran in this frame or
-/// the one before, it may be the cause: it runs no more ([`trip`]), so a
-/// bad structure or a loop of its costs one lost submission, not every
-/// frame's.
-pub(crate) fn submission_lost() {
-    let ran = RAN_IN.load(Ordering::Relaxed);
-    if keep() && ran_lately(ran, crate::frame::current()) {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!("the host GPU ended a submission while the BVH builder ran; it runs on (HAYT_BVH_BUILDER=keep)");
-        }
-        return;
-    }
-    if on() && ran_lately(ran, crate::frame::current()) {
-        trip(format!(
-            "the host GPU ended a submission in frame {} while the builder ran (it ran in frame {ran})",
-            crate::frame::current()
-        ));
-    }
-}
 
-/// Whether a builder that last ran in frame `ran` (`u64::MAX`: never) ran
-/// in frame `now` or the one before.
-fn ran_lately(ran: u64, now: u64) -> bool {
-    ran != u64::MAX && now <= ran.saturating_add(1)
-}
 
 /// Why the builder stopped for good, once it did ([`trip`]).
 static TRIPPED: OnceLock<String> = OnceLock::new();

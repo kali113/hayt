@@ -5,25 +5,6 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether the host GPU filters anisotropically with point mips
-/// (`D3D12_OPTIONS19`, optional): asked once. Older runtimes do not know
-/// the query, which means no.
-pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool()
-    })
-}
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {

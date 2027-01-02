@@ -28,13 +28,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::host::host;
-use crate::object::This;
 use crate::resource::HostTexture;
 
-pub(crate) const DEPTH: u8 = 1;
 
 
 
@@ -82,231 +78,15 @@ pub(crate) struct Use {
 }
 
 
-/// The twin's plane formats for a console depth format (resource or
-/// view format): 16- or 32-bit depth, then 8-bit stencil if it has one.
-/// `None` for 24-bit depth, whose host plane takes no unordered view.
-fn plane_formats(console: u32) -> Option<&'static [u32]> {
-    const R16: u32 = 53;
-    const R32: u32 = 39;
-    const R8: u32 = 60;
-    match console {
-        53 | 55 => Some(&[R16]),
-        39..=41 => Some(&[R32]),
-        118..=120 => Some(&[R16, R8]),
-        19..=22 => Some(&[R32, R8]),
-        _ => None,
-    }
-}
 
-/// The twin of the depth texture `depth`, whose title resource has format
-/// `console`; `None` if the host makes none.
-fn make(console: u32, depth: &ID3D12Resource) -> Option<Twin> {
-    let host = host()?;
-    let Some(formats) = plane_formats(console) else {
-        once(console, 0, 0, "a depth texture of this format gets no writable twin: its unordered writes are dropped");
-        return None;
-    };
-    // SAFETY: a live resource.
-    let dd = unsafe { depth.GetDesc() };
-    let subs = u32::from(dd.MipLevels) * u32::from(dd.DepthOrArraySize).max(1);
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let mut planes = Vec::new();
-    for &f in formats {
-        let desc = D3D12_RESOURCE_DESC {
-            Format: DXGI_FORMAT(f as i32),
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Alignment: 0,
-            ..dd
-        };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation; our out pointer.
-        let made = unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, ?desc, "no writable twin for a depth texture");
-            return None;
-        }
-        let texture = texture?;
-        crate::host::name(&texture, || format!("depth twin {}x{} f{f}", dd.Width, dd.Height));
-        planes.push(Arc::new(HostTexture::new(texture, 0, Vec::new())));
-    }
-    // The depth texture's footprints, every plane, and the twin's.
-    let n = subs * planes.len() as u32;
-    let mut df = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
-    let mut drows = vec![0u32; n as usize];
-    // SAFETY: outputs sized for `n` subresources.
-    unsafe { host.device.GetCopyableFootprints(&dd, 0, n, 0, Some(df.as_mut_ptr()), Some(drows.as_mut_ptr()), None, None) };
-    let mut routes = Vec::new();
-    let mut at = 0u64;
-    let mut place = |mut f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32| {
-        f.Offset = at;
-        let bytes = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
-        at = (at + bytes).next_multiple_of(512);
-        f
-    };
-    for (p, plane) in planes.iter().enumerate() {
-        // SAFETY: a live resource.
-        let td = unsafe { plane.texture.GetDesc() };
-        let mut tf = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs as usize];
-        let mut trows = vec![0u32; subs as usize];
-        // SAFETY: outputs sized for `subs` subresources.
-        unsafe { host.device.GetCopyableFootprints(&td, 0, subs, 0, Some(tf.as_mut_ptr()), Some(trows.as_mut_ptr()), None, None) };
-        for s in 0..subs {
-            let d = (p as u32 * subs + s) as usize;
-            let same = df[d].Footprint.Format == td.Format;
-            // The same bytes: both sides copy through the depth texture's
-            // footprint; else each its own, converted between.
-            let route = if same {
-                Route { plane: p, twin_sub: s, depth_sub: d as u32, twin: place(df[d], drows[d]), depth: None }
-            } else {
-                let twin = place(tf[s as usize], trows[s as usize]);
-                Route { plane: p, twin_sub: s, depth_sub: d as u32, twin, depth: Some(place(df[d], drows[d])) }
-            };
-            if route.depth.is_some() && (td.Format != DXGI_FORMAT_R16_TYPELESS || df[d].Footprint.Format != DXGI_FORMAT_R32_TYPELESS) {
-                once(console, td.Format.0 as u32, df[d].Footprint.Format.0 as u32, "a depth twin plane with no conversion to the host's: not made");
-                return None;
-            }
-            routes.push(route);
-        }
-    }
-    let scratch = shared_scratch(at)?;
-    tracing::debug!(console, width = dd.Width, height = dd.Height, planes = planes.len(), "a writable twin for a depth texture");
-    Some(Twin { planes, newer: AtomicU8::new(DEPTH), routes, scratch })
-}
 
-/// Scratch buffers shared by the twins, one per power-of-two size: a
-/// buffer each held as much video memory as its twin's planes for good
-/// (about 325 MB for the title's 315 twins in the menu).
-/// Sharing is safe: every copy through one ([`Twin::copy`]) starts in the
-/// common state and returns the buffer to it, so copies in one list are
-/// ordered by those transitions, and lists run one after another on the
-/// host's single queue.
-struct Scratch(Vec<(u64, ID3D12Resource)>);
 
-// SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for Scratch {}
 
-static SCRATCH: std::sync::Mutex<Scratch> = std::sync::Mutex::new(Scratch(Vec::new()));
 
-/// The shared scratch buffer of at least `size` bytes: the one of `size`'s
-/// power-of-two class, made on first use. All of them together hold at
-/// most twice the largest.
-fn shared_scratch(size: u64) -> Option<ID3D12Resource> {
-    let class = size.max(1 << 16).next_power_of_two();
-    let mut all = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, buffer)) = all.0.iter().find(|(c, _)| *c == class) {
-        return Some(buffer.clone());
-    }
-    let buffer = scratch_buffer(class)?;
-    crate::host::name(&buffer, || format!("depth twin copies {class:#x}"));
-    all.0.push((class, buffer.clone()));
-    Some(buffer)
-}
 
-/// A default-heap buffer of `size` bytes shaders may write, in the common
-/// state.
-fn scratch_buffer(size: u64) -> Option<ID3D12Resource> {
-    let host = host()?;
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(256),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation.
-    let made = unsafe {
-        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
-    };
-    made.ok().and(buffer)
-}
 
-/// Logs once per (console format, view format, plane) what happened.
-fn once(console: u32, view: u32, plane: u32, what: &str) {
-    static SEEN: std::sync::Mutex<Vec<(u32, u32, u32, String)>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (console, view, plane, what.to_owned());
-    if seen.len() < 64 && !seen.contains(&key) {
-        tracing::info!(console, view, plane, "{what}");
-        seen.push(key);
-    }
-}
 
-/// An unordered access view at `at` of `resource`, a depth texture whose
-/// host copy is `copy`, made on its twin's plane the title's view names
-/// (`words`: the view description), in a format of that plane's family
-/// (the title's own if it is one, else the plane's integer or normalised
-/// one, as the title's format is). The twin's plane texture, which the
-/// slot then views.
-pub(crate) fn uav(
-    resource: This,
-    copy: &Arc<HostTexture>,
-    words: Option<&[u32; 10]>,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<ID3D12Resource> {
-    let console = crate::resource::title_format(resource)?;
-    let twin = copy.twin.get_or_init(|| make(console, &copy.texture)).as_ref()?;
-    let mut words = *words?;
-    const TEXTURE_2D: u32 = 4;
-    const TEXTURE_2D_ARRAY: u32 = 5;
-    // The plane: last of the 2D view's fields (mip, plane; mip, first
-    // slice, slices, plane).
-    let plane_word = match words[1] {
-        TEXTURE_2D => 3,
-        TEXTURE_2D_ARRAY => 5,
-        other => {
-            once(console, words[0], other, "an unordered view of a depth texture of this dimension: not made");
-            return None;
-        }
-    };
-    let plane = words[plane_word] as usize;
-    let Some(texture) = twin.planes.get(plane) else {
-        once(console, words[0], plane as u32, "an unordered view of a depth plane the twin does not have: not made");
-        return None;
-    };
-    // SAFETY: a live resource.
-    let own = unsafe { texture.texture.GetDesc() }.Format.0 as u32;
-    let view = crate::resource::pc_format(words[0]);
-    let format = if crate::resource::family(view) == own {
-        view
-    } else {
-        // R16_TYPELESS: unorm or uint; R32_TYPELESS: float or uint; R8: uint.
-        match (own, integer(view)) {
-            (53, false) => 56,
-            (53, true) => 57,
-            (39, false) => 41,
-            (39, true) => 42,
-            _ => 62,
-        }
-    };
-    once(console, words[0], plane as u32, "an unordered view of a depth texture, made on its writable twin");
-    words[0] = format;
-    words[plane_word] = 0;
-    // SAFETY: 40 bytes in the host's layout.
-    let desc = unsafe { std::ptr::from_ref(&words).cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned() };
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host()?.device.CreateUnorderedAccessView(&texture.texture, None, Some(&desc), at) };
-    Some(texture.texture.clone())
-}
 
-/// Whether a format holds integers (`_UINT`, `_SINT`).
-fn integer(format: u32) -> bool {
-    matches!(format, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
-}
 
 
 

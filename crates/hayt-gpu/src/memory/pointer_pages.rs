@@ -24,32 +24,16 @@
 //! A bound on such pages (2,048, say) is met within a minute of ray
 //! tracing: there is none here.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 
 
 
 
 
-/// Whether a list's miss check let a null-page read pass since the last
-/// [`take_spared`] (checks run one submission at a time).
-static SPARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Bytes of views that went back into title memory since the last
-/// [`take_null`] that would have been kept without [`null_page_free`].
-static SPARED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 
 
-/// Whether a miss check let a null-page read pass since the last call.
-pub(crate) fn take_spared() -> bool {
-    SPARED.swap(false, Ordering::Relaxed)
-}
 
-/// `bytes` of views went back into title memory that the frame would have
-/// kept without [`null_page_free`] (`crate::host`).
-pub(crate) fn note_spared(bytes: u64) {
-    SPARED_BYTES.fetch_add(bytes, Ordering::Relaxed);
-}
+
 
 
 

@@ -8,91 +8,12 @@
 pub(crate) struct Spans(Vec<(usize, usize)>);
 
 impl Spans {
-    /// Adds `[from, to)` (nothing if empty); [`Spans::join`] after the last.
-    pub(crate) fn add(&mut self, from: usize, to: usize) {
-        if from < to {
-            self.0.push((from, to));
-        }
-    }
 
-    /// Puts the ranges in order, those that overlap or touch as one.
-    pub(crate) fn join(&mut self) {
-        self.0.sort_unstable();
-        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.0.len());
-        for &(from, to) in &self.0 {
-            match out.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => out.push((from, to)),
-            }
-        }
-        self.0 = out;
-    }
 
-    /// Whether `[from, from + len)` shares a byte with one of them (joined).
-    pub(crate) fn touches(&self, from: usize, len: usize) -> bool {
-        let to = from.saturating_add(len);
-        if from >= to {
-            return false;
-        }
-        let at = self.0.partition_point(|r| r.1 <= from);
-        self.0.get(at).is_some_and(|r| r.0 < to)
-    }
 
-    /// Whether they hold nothing.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 
-    /// The ranges, in order (joined).
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.0.iter().copied()
-    }
 
-    /// How many ranges they hold.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
 
-    /// mac (`HAYT_FLIGHTS_FOOTPRINT=fast`): both, joined, from two that
-    /// are joined already, in one pass: what [`Spans::join`] makes of all
-    /// their ranges together.
-    pub(crate) fn union(&self, other: &Spans) -> Spans {
-        if other.0.is_empty() {
-            return self.clone();
-        }
-        if self.0.is_empty() {
-            return other.clone();
-        }
-        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.0.len() + other.0.len());
-        let (mut a, mut b) = (self.0.iter().peekable(), other.0.iter().peekable());
-        loop {
-            let next = match (a.peek(), b.peek()) {
-                (Some(&&x), Some(&&y)) => {
-                    if x <= y {
-                        a.next();
-                        x
-                    } else {
-                        b.next();
-                        y
-                    }
-                }
-                (Some(&&x), None) => {
-                    a.next();
-                    x
-                }
-                (None, Some(&&y)) => {
-                    b.next();
-                    y
-                }
-                (None, None) => break,
-            };
-            match out.last_mut() {
-                Some(last) if next.0 <= last.1 => last.1 = last.1.max(next.1),
-                _ => out.push(next),
-            }
-        }
-        Spans(out)
-    }
 
     #[cfg(test)]
     fn ranges(&self) -> &[(usize, usize)] {
@@ -100,44 +21,8 @@ impl Spans {
     }
 }
 
-/// What the landing of the submission left (its finish) may change in title
-/// memory, as the next submission's preparation beside it sees it.
-#[derive(Debug, Default)]
-pub(crate) struct Landing {
-    /// It runs programs that use title memory: all of it.
-    pub(crate) every: bool,
-    /// Title memory it may write or lands in (joined).
-    pub(crate) spans: Spans,
-    /// The pages that show a page of `spans` at another address (joined): a
-    /// write or a landing there marks the trackers here too.
-    pub(crate) others: Spans,
-}
 
-impl Landing {
-    /// Whether `[at, at + len)` is in what it may write or lands in.
-    pub(crate) fn reaches(&self, at: usize, len: usize) -> bool {
-        self.every || self.spans.touches(at, len)
-    }
 
-    /// Whether a tracker over `[at, at + len)` may be told at its landing
-    /// that the memory changed: what it reaches, and its pages' other
-    /// addresses.
-    pub(crate) fn tells(&self, at: usize, len: usize) -> bool {
-        self.reaches(at, len) || self.others.touches(at, len)
-    }
-}
-
-/// mac: whether a submission's ask to bring `[at, at + len)` of a host copy
-/// up to date goes into its refreshes. A copy the title wrote since the copy
-/// took it does (`clean` false). A clean one does only while the submission
-/// before still runs beside it (`beside`) and its landing may tell the copy
-/// ([`Landing::tells`]): then the ask is held and made once that one is
-/// finished, when its copy-back has told the copy what changed. Before, a
-/// clean copy asked for before that finish was left out, and the next
-/// submission read it one submission old.
-pub(crate) fn asked(clean: bool, beside: Option<&Landing>, at: usize, len: usize) -> bool {
-    !clean || beside.is_some_and(|l| l.tells(at, len))
-}
 
 
 /// mac: the names `HAYT_FLIGHTS_WITH=<list>` takes, each building on the
@@ -157,108 +42,13 @@ const EXCLUDES: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 1 << 6];
 
 
 
-/// mac (E2c, `uploads2`): asks for clean host copies made while the
-/// submission left runs whose landing may tell them (`asked`), set aside
-/// instead of joining the submission's refreshes; once it is finished,
-/// [`Stash::told`] gives back only those whose copies were told of a change
-/// since. A refresh of a copy still clean copies nothing (its tracker has
-/// no page to take), so the others need nothing.
-#[derive(Debug)]
-pub(crate) struct Stash<T>(Vec<T>);
-
-impl<T> Default for Stash<T> {
-    fn default() -> Self {
-        Stash(Vec::new())
-    }
-}
-
-impl<T> Stash<T> {
-
-    /// Whether none is set aside.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// How many are set aside.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-}
-
-/// mac: `HAYT_FLIGHTS_WITH=alias,uploads` (E2b of
-/// `notes/overlap-stages-design.md`): what the texture uploads of the
-/// submission prepared beside the one left may not read before that one is
-/// finished, in whole pages (the grain of the write marks, of the trackers
-/// and of the links between addresses). In place of E2's rule (whole copies
-/// its heaps view for unordered access, and any page shown at another
-/// address whenever it writes anything): the ranges it declared its shaders
-/// write and its landing lands in (read-backs, texture copy-backs) with its
-/// bottom-of-pipe writes; the ranges its heaps' unordered views reach, not
-/// the whole copies they are in; and the other addresses of those pages
-/// only. With title-memory programs: everything.
-#[derive(Debug, Default)]
-pub(crate) struct UploadReach {
-    /// It runs programs that use title memory (they write at addresses
-    /// they compute): every texture.
-    pub(crate) every: bool,
-    /// What its lists declared and what it lands in, its bottom-of-pipe
-    /// writes (pages, joined).
-    pub(crate) declared: Spans,
-    /// What its heaps view for unordered access (pages, joined).
-    pub(crate) heaps: Spans,
-    /// The pages that show a page of those two at another address (joined).
-    pub(crate) others: Spans,
-}
 
 
 
-impl Spans {
-    /// [`Spans::add`] of `[from, to)` widened to whole pages of `page`
-    /// bytes (a power of two).
-    pub(crate) fn add_pages(&mut self, from: usize, to: usize, page: usize) {
-        if from < to {
-            self.add(from & !(page - 1), to.checked_next_multiple_of(page).unwrap_or(usize::MAX));
-        }
-    }
-}
 
-/// mac: the union of ranges `[start, end)` given as the counts of their
-/// starts and of their ends (`crate::bindless`'s per-copy census), each run
-/// of it to `each` in order; ranges that touch are one run.
-pub(crate) fn union_of(
-    starts: &std::collections::BTreeMap<u64, u32>,
-    ends: &std::collections::BTreeMap<u64, u32>,
-    mut each: impl FnMut(u64, u64),
-) {
-    let (mut s, mut e) = (starts.iter().peekable(), ends.iter().peekable());
-    let (mut depth, mut open) = (0i64, 0u64);
-    loop {
-        // At one place, starts before ends: touching ranges stay one run.
-        let start_first = match (s.peek(), e.peek()) {
-            (Some(&(&a, _)), Some(&(&b, _))) => a <= b,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if start_first {
-            let (&at, &n) = s.next().expect("peeked");
-            if depth == 0 {
-                open = at;
-            }
-            depth += i64::from(n);
-        } else {
-            let (&at, &n) = e.next().expect("peeked");
-            depth -= i64::from(n);
-            if depth <= 0 {
-                if open < at {
-                    each(open, at);
-                }
-                depth = 0;
-            }
-        }
-    }
-}
+
+
+
 
 /// `HAYT_FLIGHTS_WITH`'s rule: of the comma list `value`, the names taken
 /// (bit `i` for [`WITH`]`[i]`), and a line for each one refused: unknown, not

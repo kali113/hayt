@@ -25,8 +25,6 @@
 //! lock words found taken and freed after them. Taken words there mean a
 //! command buffer was ended inside a submission that reached its mark.
 
-use std::sync::Mutex;
-use std::sync::atomic::Ordering::Relaxed;
 
 use super::*;
 
@@ -46,85 +44,10 @@ pub(super) fn on() -> bool {
     })
 }
 
-/// The counts of the 5-s line.
-#[derive(Debug, Default, PartialEq)]
-struct Counts {
-    /// Submissions in which lanes gave up waiting for a lock.
-    with_give_ups: u64,
-    /// The lanes that gave up.
-    gave_up: u64,
-    /// Submissions after which taken lock words were found and freed.
-    with_taken: u64,
-    /// The lock words freed.
-    freed: u64,
-}
 
-impl Counts {
-    /// After a submission in which `gave_up` lanes gave up: with the switch
-    /// (`on`), `free` frees the lock words and says how many were taken.
-    fn after(&mut self, on: bool, gave_up: u64, free: impl FnOnce() -> usize) {
-        if !on || gave_up == 0 {
-            return;
-        }
-        self.with_give_ups += 1;
-        self.gave_up += gave_up;
-        let freed = free() as u64;
-        if freed > 0 {
-            self.with_taken += 1;
-            self.freed += freed;
-        }
-    }
-}
 
-/// The counts since the last line, when that line was, and the
-/// submissions ended before their mark ([`LOST`]) by then.
-struct Window {
-    counts: Counts,
-    since: Instant,
-    lost: u64,
-}
 
-static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 
-/// After a submission has run (`Host::finish`), with the lanes that gave up
-/// waiting for a lock in it, `gave_up` (`crate::shadow::take_gave_up`):
-/// with the switch, the locks are freed if any did, and every 5 s a line
-/// gives the counts. Under the submission lock; nothing without the switch.
-pub(super) fn after_submission(gave_up: u64) {
-    if !on() {
-        return;
-    }
-    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-    let lost = LOST[0].load(Relaxed);
-    let w = window.get_or_insert_with(|| Window {
-        counts: Counts::default(),
-        since: Instant::now(),
-        lost,
-    });
-    w.counts
-        .after(true, gave_up, crate::shadow::free_atomic_locks);
-    if w.since.elapsed() < Duration::from_secs(5) {
-        return;
-    }
-    let Counts {
-        with_give_ups,
-        gave_up,
-        with_taken,
-        freed,
-    } = std::mem::take(&mut w.counts);
-    tracing::info!(
-        ended = lost - w.lost,
-        with_give_ups,
-        gave_up,
-        with_taken,
-        freed,
-        "free locks (5 s): submissions ended before their mark, submissions with lanes that gave up \
-         waiting for a 64-bit atomic's lock, those lanes, submissions after which lock words were left \
-         taken (an ended command buffer), the lock words freed"
-    );
-    w.since = Instant::now();
-    w.lost = lost;
-}
 
 #[cfg(test)]
 mod tests {

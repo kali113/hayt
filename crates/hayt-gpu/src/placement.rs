@@ -20,8 +20,6 @@ use windows::core::Interface;
 const HEAP: u64 = 64 << 20;
 /// Empty heaps kept for the next textures.
 const SPARE: usize = 2;
-/// Placement alignment of textures that are not render targets.
-const ALIGN: u64 = 64 << 10;
 
 /// Where a texture lies: heap, offset and bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,22 +50,6 @@ unsafe impl Send for Heaps {}
 
 static HEAPS: Mutex<Option<Heaps>> = Mutex::new(None);
 
-/// The first range of `free` that fits `size` bytes at `align`: its
-/// offset, taken out of `free`.
-fn take(free: &mut BTreeMap<u64, u64>, size: u64, align: u64) -> Option<u64> {
-    let (&start, &len, at) = free.iter().find_map(|(s, l)| {
-        let at = s.next_multiple_of(align);
-        (at + size <= s + l).then_some((s, l, at))
-    })?;
-    free.remove(&start);
-    if at > start {
-        free.insert(start, at - start);
-    }
-    if at + size < start + len {
-        free.insert(at + size, start + len - at - size);
-    }
-    Some(at)
-}
 
 /// Gives `[offset, offset + size)` back to `free`, joined with its
 /// neighbours.
@@ -123,68 +105,10 @@ impl Heaps {
         });
     }
 
-    /// A range of `size` bytes: in a heap with room, else in a new heap.
-    fn allocate(&mut self, device: &ID3D12Device, size: u64, align: u64) -> Option<(ID3D12Heap, Placement)> {
-        for h in &mut self.heaps {
-            if let Some(offset) = take(&mut h.free, size, align) {
-                return Some((h.heap.clone(), Placement { heap: h.id, offset, size }));
-            }
-        }
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: HEAP,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: ALIGN,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation, our out pointer.
-        unsafe { device.CreateHeap(&desc, &mut heap) }.ok()?;
-        let heap = heap?;
-        crate::host::name(&heap, || "texture heap".into());
-        let id = self.next;
-        self.next += 1;
-        let mut free = BTreeMap::new();
-        free.insert(0, HEAP);
-        let offset = take(&mut free, size, align)?;
-        self.heaps.push(Heap { heap: heap.clone(), id, free });
-        Some((heap, Placement { heap: id, offset, size }))
-    }
 }
 
-/// Whether a texture of `desc` goes into a heap: no render-target, depth or
-/// unordered-access use, and at most a quarter of a heap.
-pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
-    const USES: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
-        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
-        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
-        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Flags.0 & USES != 0 || desc.SampleDesc.Count > 1 {
-        return false;
-    }
-    // SAFETY: a plain query.
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    info.SizeInBytes != u64::MAX && info.SizeInBytes <= HEAP / 4 && info.Alignment <= ALIGN
-}
 
-/// Room for a texture of `desc` in a heap ([`fits`] first): the heap and
-/// the placement, which the texture gives back with [`free`].
-pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Placement)> {
-    // SAFETY: a plain query.
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    let size = info.SizeInBytes.next_multiple_of(ALIGN);
-    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    let heaps = heaps.get_or_insert_with(Heaps::default);
-    heaps.reap();
-    heaps.allocate(device, size, info.Alignment.max(ALIGN))
-}
 
-/// A range [`place`] gave whose texture could not be made there.
-pub(crate) fn unplace(p: Placement) {
-    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(h) = heaps.as_mut().and_then(|hs| hs.heaps.iter_mut().find(|h| h.id == p.heap)) {
-        give(&mut h.free, p.offset, p.size);
-    }
-}
 
 /// The texture at `p` is let go of: its range is free again once nothing
 /// else holds `resource` (checked at the next placements and passes).
@@ -198,12 +122,6 @@ pub(crate) fn free(resource: ID3D12Resource, p: Placement) {
 
 
 
-impl Placement {
-    /// Its offset in its heap.
-    pub(crate) fn offset(&self) -> u64 {
-        self.offset
-    }
-}
 
 #[cfg(test)]
 mod tests {

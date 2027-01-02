@@ -30,198 +30,31 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-
-/// The line's counters and clocks.
-const COUNT: u8 = 1;
-/// Kept bytes compared instead of hashes.
-const COMPARE: u8 = 2;
-/// Micro tiles detiled whole.
-const MICRO: u8 = 4;
-/// The eviction pass paced.
-const EVICT: u8 = 8;
-const ALL: u8 = COUNT | COMPARE | MICRO | EVICT;
-
-/// `HAYT_NMT_TEX`'s rule: the parts it switches on. Words it does not
-/// know are left out.
-fn rule(value: Option<&str>) -> u8 {
-    let mut mode = 0;
-    for word in value.unwrap_or("").split(',').map(str::trim) {
-        mode |= match word {
-            "count" => COUNT,
-            "compare" => COUNT | COMPARE,
-            "micro" => COUNT | MICRO,
-            "evict" => COUNT | EVICT,
-            "1" | "all" => ALL,
-            _ => 0,
-        };
-    }
-    mode
-}
-
-fn name(mode: u8) -> String {
-    if mode == 0 {
-        return "off".into();
-    }
-    if mode == ALL {
-        return "1".into();
-    }
-    let words: Vec<&str> = [(COMPARE, "compare"), (MICRO, "micro"), (EVICT, "evict")]
-        .into_iter()
-        .filter(|&(bit, _)| mode & bit != 0)
-        .map(|(_, w)| w)
-        .collect();
-    if words.is_empty() { "count".into() } else { words.join(",") }
-}
-
-fn mode() -> u8 {
-    #[cfg(test)]
-    if let Some(m) = tests::MODE.with(std::cell::Cell::get) {
-        return m;
-    }
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = rule(std::env::var("HAYT_NMT_TEX").ok().as_deref());
-        #[cfg(windows)]
-        hayt_formats::texture::set_microtiles(mode & MICRO != 0);
-        if mode != 0 {
-            tracing::info!(
-                mode = %name(mode),
-                evict_ms = (mode & EVICT != 0).then(evict_ms),
-                "HAYT_NMT_TEX: textures refreshed and the eviction pass paced (count: counted \
-                 only; compare: kept bytes compared instead of hashes; micro: whole micro tiles detiled; evict: \
-                 textures and copies given up at most every evict_ms, use stamps every frame)"
-            );
-        }
-        mode
-    })
-}
-
-/// Reads the switch once, so that the detiler knows `micro` before the
-/// first texture is detiled.
-pub(crate) fn init() {
-    let _ = mode();
-}
-
-/// Whether the line's clocks run.
-pub(crate) fn counting() -> bool {
-    mode() & COUNT != 0
-}
-
-/// Whether kept bytes are compared instead of hashes.
-pub(crate) fn compare() -> bool {
-    mode() & COMPARE != 0
-}
-
-
-/// The longest the paced pass waits between two full passes, in ms
-/// (`HAYT_NMT_EVICT_MS`, 0 to 60,000; 1,000 by default).
-pub(crate) fn evict_ms() -> u64 {
-    static MS: OnceLock<u64> = OnceLock::new();
-    *MS.get_or_init(|| evict_ms_from(std::env::var("HAYT_NMT_EVICT_MS").ok().as_deref()))
-}
-
-fn evict_ms_from(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(1000, |ms| ms.min(60_000))
-}
-
-
-/// What is counted between two lines: nanoseconds and bytes in pairs for
-/// the work, counts for the rest.
-#[derive(Clone, Copy)]
-#[repr(usize)]
-pub(crate) enum C {
-    /// Title memory read into a refresh's buffer (tracked textures), ns.
-    ReadNs,
-    ReadBytes,
-    /// Subresources hashed (BLAKE3), ns.
-    HashNs,
-    HashBytes,
-    /// Subresources compared with kept bytes (`compare`), ns.
-    CompareNs,
-    CompareBytes,
-    /// Untracked textures read and compared with their kept bytes, ns.
-    UntrackedNs,
-    UntrackedBytes,
-    /// Detiled into staging, ns, and the subresources' bytes.
-    DetileNs,
-    DetileBytes,
-    /// Compares that found the bytes equal, different, and subresources
-    /// that found no room to keep theirs (hashed).
-    KeptEqual,
-    KeptChanged,
-    KeptNoRoom,
-    /// The upload list on the submitting thread: gathering what to bring up
-    /// (the heaps' textures), and recording the copies after the refreshes, ns.
-    GatherNs,
-    RecordNs,
-    /// The eviction pass: the card's and the computer's memory asked, the
-    /// heaps' read marks, the walk of the title textures, choosing and
-    /// giving up, idle host copies of title memory, ns.
-    EvictVideoNs,
-    EvictRamNs,
-    EvictReadsNs,
-    EvictWalkNs,
-    EvictGiveNs,
-    EvictIdleNs,
-    /// Full passes, passes that only stamped (`evict`), stamp-only passes
-    /// that met a read texture not in the table and walked.
-    EvictFull,
-    EvictStamped,
-    EvictMissed,
-}
-
-const N: usize = C::EvictMissed as usize + 1;
-
-static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-pub(crate) fn add(c: C, n: u64) {
-    COUNTS[c as usize].fetch_add(n, Relaxed);
-}
-
-/// Runs `f`, timed into `ns` with `bytes` into the next counter, when
-/// counting; else just runs it.
-pub(crate) fn timed<R>(ns: C, bytes: usize, f: impl FnOnce() -> R) -> R {
-    if !counting() {
-        return f();
-    }
-    let started = std::time::Instant::now();
-    let out = f();
-    add(ns, started.elapsed().as_nanos() as u64);
-    COUNTS[ns as usize + 1].fetch_add(bytes as u64, Relaxed);
-    out
-}
+use std::sync::atomic::{ AtomicUsize, Ordering::Relaxed};
 
 
 
-/// Bytes kept in all, and the most one subresource keeps.
-pub(crate) const KEPT_BUDGET: usize = 1 << 30;
-pub(crate) const KEPT_MOST: usize = 64 << 20;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 static KEPT_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The bytes of a subresource as last detiled, inside [`KEPT_BUDGET`].
 pub(crate) struct Kept(Box<[u8]>);
 
-impl Kept {
-    /// A copy of `bytes`, if there is room.
-    fn new(bytes: &[u8]) -> Option<Self> {
-        let len = bytes.len();
-        if !(1..=KEPT_MOST).contains(&len) {
-            return None;
-        }
-        KEPT_BYTES
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(len).filter(|&t| t <= KEPT_BUDGET))
-            .ok()?;
-        let mut kept = Vec::new();
-        if kept.try_reserve_exact(len).is_err() {
-            KEPT_BYTES.fetch_sub(len, Relaxed);
-            return None;
-        }
-        kept.extend_from_slice(bytes);
-        Some(Self(kept.into_boxed_slice()))
-    }
-}
 
 impl Drop for Kept {
     fn drop(&mut self) {
@@ -229,37 +62,6 @@ impl Drop for Kept {
     }
 }
 
-/// Whether `bytes`,
-/// a subresource's bytes just read, differ from those last detiled, told
-/// by `kept`. `trusted`: `kept` holds the bytes last detiled (its state
-/// says so; a failed detile or a whole-page bypass since makes it not).
-/// `kept` is left holding `bytes`. `None` if there is no room to keep them:
-/// the caller hashes as before.
-///
-/// Ours: per subresource of tracked memory, where theirs is per texture of
-/// untracked memory; an untrusted or new `kept` counts as changed (one
-/// detile more than a hash that happened to match, never one less).
-pub(crate) fn changed(kept: &mut Option<Kept>, trusted: bool, bytes: &[u8]) -> Option<bool> {
-    match kept {
-        Some(k) if k.0.len() == bytes.len() => {
-            if trusted && timed(C::CompareNs, bytes.len(), || *k.0 == *bytes) {
-                add(C::KeptEqual, 1);
-                return Some(false);
-            }
-            k.0.copy_from_slice(bytes);
-        }
-        _ => {
-            *kept = None;
-            let Some(k) = Kept::new(bytes) else {
-                add(C::KeptNoRoom, 1);
-                return None;
-            };
-            *kept = Some(k);
-        }
-    }
-    add(C::KeptChanged, 1);
-    Some(true)
-}
 
 
 

@@ -29,33 +29,10 @@
 //! the landed bytes. Until then the submissions prepared meanwhile sample the
 //! bytes from before (counted: "touched").
 
-use std::sync::{ Mutex,  Weak};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-
-use super::{     join, line,  touches};
 
 
-/// Counts since the last line, per mode (0 `=2`, 1 `verify2`): refreshes
-/// that met a flight; of them, by [`class`] + 1, could go ahead (programs,
-/// heaps' views) or waited (looked, declared, marked, other); refreshes
-/// gone ahead and their textures; ranges checked against an exact write
-/// set; of them touched (to be done again) and their pages; refreshes that
-/// could go ahead and waited (too many kept, switch off).
-static COUNTS: [[AtomicU64; 14]; 2] = [const { [const { AtomicU64::new(0) }; 14] }; 2];
-const CHECKED: usize = 9;
-const REDONE: usize = 10;
-const PAGES: usize = 11;
-/// Ranges touched by the exact write set over the run, per mode (tests).
-static REDONE_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// A texture brought up to date from title memory, which can be told that
-/// part of that memory changed after it was read (`texture::Staging`).
-pub(crate) trait Stale: Send + Sync {
-    /// `[from, to)` of its memory changed after it was read: its next
-    /// refresh reads it again.
-    fn stale(&self, from: usize, to: usize);
-}
+
 
 /// Tests: 1 on, 2 off; 0 the variable.
 #[cfg(test)]
@@ -63,22 +40,6 @@ pub(crate) static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 
 
 
-/// A refresh that could go ahead: the flights (`=2`: numbers; verify2:
-/// fence values) whose exact write sets are still to be tested, and the
-/// texture ranges it met (`=2`: with their textures).
-struct Kept {
-    of: Vec<u64>,
-    ranges: Vec<(usize, usize)>,
-    textures: Vec<Weak<dyn Stale>>,
-}
-
-/// `=2`: pages the title-memory programs of the landing in progress wrote
-/// back ([`by_table`]), taken by [`landed`].
-static BY_TABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-/// Per mode (0 `=2`, 1 `verify2`).
-static KEPT: [Mutex<Vec<Kept>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
-static ANY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 
 
@@ -88,84 +49,11 @@ static ANY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 
 
-/// Tests the kept refreshes of flight `of` (mode `mode`) against its exact
-/// write set `exact` (joined): a range it touches would be done again
-/// (counted, with its pages); the rest was exact. Those of flights before
-/// `of` (never paired) are dropped. The parts touched with their textures
-/// (`=2`), for the caller.
-fn check(mode: usize, of: u64, exact: &[(usize, usize)]) -> Vec<(Weak<dyn Stale>, usize, usize)> {
-    if !ANY[mode].load(Relaxed) {
-        return Vec::new();
-    }
-    let page = crate::watch::PAGE;
-    let mut touched = Vec::new();
-    let mut kept = KEPT[mode].lock().unwrap_or_else(|e| e.into_inner());
-    for k in kept.iter_mut() {
-        let had = k.of.contains(&of);
-        k.of.retain(|&x| x > of);
-        if !had {
-            continue;
-        }
-        for (i, &(a, b)) in k.ranges.iter().enumerate() {
-            COUNTS[mode][CHECKED].fetch_add(1, Relaxed);
-            if !touches(exact, a, b) {
-                continue;
-            }
-            COUNTS[mode][REDONE].fetch_add(1, Relaxed);
-            REDONE_ALL[mode].fetch_add(1, Relaxed);
-            let at = exact.partition_point(|r| r.1 <= a);
-            for &(x, y) in exact[at..].iter().take_while(|r| r.0 < b) {
-                let (x, y) = (x.max(a), y.min(b));
-                COUNTS[mode][PAGES].fetch_add((y.div_ceil(page) - x / page) as u64, Relaxed);
-                if let Some(t) = k.textures.get(i) {
-                    touched.push((t.clone(), x, y));
-                }
-            }
-        }
-    }
-    kept.retain(|k| !k.of.is_empty());
-    ANY[mode].store(!kept.is_empty(), Relaxed);
-    touched
-}
 
 
-/// `=2`, from `relay::tell` and `relay::land`: flight `seq` has landed (its
-/// bytes are in title memory, the Signals behind it not told yet). The
-/// refreshes kept that met it are tested against its exact write set; a
-/// texture whose range it touched is made stale there.
-pub(super) fn landed(seq: u64) {
-    if !ANY[0].load(Relaxed) {
-        return;
-    }
-    let page = crate::watch::PAGE;
-    let mut exact = line().flights.iter().find(|f| f.seq == seq).map(|f| f.written.clone()).unwrap_or_default();
-    join(&mut exact, std::mem::take(&mut *BY_TABLE.lock().unwrap_or_else(|e| e.into_inner())).into_iter().map(|p| (p, p + page)));
-    for (texture, from, to) in check(0, seq, &exact) {
-        if let Some(t) = texture.upgrade() {
-            t.stale(from, to);
-        }
-    }
-}
 
-/// `verify2`, from `relay::verify_landed`: submission `value` has landed in
-/// the plain order with its exact write set (`copies`, `extra`) and the
-/// pages its title-memory programs wrote (`by_table`, `memory::bind`).
-pub(crate) fn verify_landed(
-    value: u64,
-    copies: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
-    extra: &[(usize, usize)],
-    by_table: &[usize],
-) {
-    if !ANY[1].load(Relaxed) {
-        return;
-    }
-    let page = crate::watch::PAGE;
-    let mut exact = Vec::new();
-    join(&mut exact, copies.iter().flat_map(|(_, l)| l.iter().copied()));
-    join(&mut exact, extra.iter().copied());
-    join(&mut exact, by_table.iter().map(|&p| (p, p + page)));
-    check(1, value, &exact);
-}
+
+
 
 /// Tests: refreshes that could go ahead, and ranges touched by an exact
 /// write set, over the run, per mode (0 `=2`, 1 `verify2`).

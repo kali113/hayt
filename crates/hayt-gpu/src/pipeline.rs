@@ -137,10 +137,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     // Written outside the lock every pipeline creation takes.
     #[cfg(windows)]
     if created {
-        // With the frame recorder asked for (`HAYT_RECORD`), the
-        // container is kept beside its captures, so that a replay can
-        // translate it again (one look at a flag without it).
-        crate::replay::record::container(&full.to_hex()[..16], bytes);
         spill(&shader, full.as_bytes());
     }
     #[cfg(not(windows))]
@@ -1398,13 +1394,6 @@ pub(crate) fn stop_builder(why: String) {
     builder::trip(why);
 }
 
-/// The host GPU ended a submission before it finished: under
-/// `HAYT_BVH_BUILDER=1` the builder stops if it ran this frame or the
-/// last (`builder::submission_lost`).
-#[cfg(windows)]
-pub(crate) fn submission_lost() {
-    builder::submission_lost();
-}
 
 /// True when this frame can trace against the title's acceleration structures.
 #[cfg(windows)]

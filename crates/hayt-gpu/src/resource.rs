@@ -272,32 +272,12 @@ const PACKED_16: [u32; 2] = [86, 115];
 #[cfg(windows)]
 fn host_lacks_target(format: u32) -> bool {
     use std::sync::OnceLock;
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     static LACKS: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
     let Some(i) = PACKED_16.iter().position(|&f| f == format) else {
         return false;
     };
     *LACKS[i].get_or_init(|| {
-        let Some(host) = crate::host::host() else { return false };
-        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-            Format: DXGI_FORMAT(format as i32),
-            ..Default::default()
-        };
-        // SAFETY: the structure the feature names, ours.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
-            )
-        };
-        let needed = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-        let lacks = asked.is_err() || support.Support1.0 & needed != needed;
-        if lacks {
-            tracing::info!(format, "packed 16-bit render targets are R8G8B8A8_UNORM on this GPU");
-        }
-        lacks
+        return false
     })
 }
 
@@ -359,20 +339,6 @@ pub(crate) fn family(format: u32) -> u32 {
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
-/// The format a view of a title texture must name when its host copy is
-/// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
-/// the host copy is typed.
-#[cfg(windows)]
-pub(crate) fn view_format(this: This) -> Option<u32> {
-    let own = pc_format(resource(this).desc.format);
-    let host = host_copy(this)?;
-    if host.promoted_from == Some(own) {
-        return None;
-    }
-    // SAFETY: a live resource.
-    let format = unsafe { host.texture.GetDesc() }.Format.0 as u32;
-    (format != own).then_some(own)
-}
 
 /// Without a host device there is no host copy, so no view needs to
 /// rename its format.
@@ -992,40 +958,6 @@ pub(crate) struct HostTexture {
 
 #[cfg(windows)]
 impl HostTexture {
-    /// A host texture made outside the title's resources (twins).
-    pub(crate) fn new(
-        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        state: u32,
-        castable: Vec<u32>,
-    ) -> Self {
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { texture.GetDesc() };
-        let bytes = crate::host::host().map_or(0, |h| {
-            // SAFETY: a plain query.
-            unsafe { h.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes
-        });
-        TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        TEXTURE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        HostTexture {
-            texture,
-            state: state.into(),
-            castable,
-            promoted_from: None,
-            host_written: false.into(),
-            gpu_written: false.into(),
-            heap_writable: false.into(),
-            staging: std::sync::Mutex::new(None),
-            twin: std::sync::OnceLock::new(),
-            flags: desc.Flags.0 as u32,
-            bytes,
-            used: false.into(),
-            native: None,
-            viewed: false.into(),
-            key: None,
-            placement: None,
-            last: [crate::queue::presented().into(), now_ms().into()],
-        }
-    }
 
     /// Whether its contents come from title memory: the host GPU does not
     /// render to or write it (`crate::texture::title_written`).
@@ -1034,27 +966,7 @@ impl HostTexture {
     }
 
 
-    /// The title used it now: a list of the title's names it, or a shader
-    /// read a heap slot viewing it (`crate::descriptor::make_read`).
-    pub(crate) fn stamp(&self) {
-        self.stamp_at(crate::queue::presented(), now_ms());
-    }
 
-    /// Used at presented frame `frame`, `ms` milliseconds in.
-    fn stamp_at(&self, frame: u64, ms: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let old = self.last[0].swap(frame, Relaxed);
-        // mac (`HAYT_PREP_GATHER`): read lately again, so a walk of the
-        // heaps' textures finds it now (`crate::prep_cut`).
-        if old != frame && crate::prep_cut::gather() != crate::prep_cut::Mode::Off {
-            let presented = crate::queue::presented();
-            let recent = |f: u64| f != NEVER && f.saturating_add(1) >= presented;
-            if recent(frame) && !recent(old) {
-                crate::prep_cut::textures_changed();
-            }
-        }
-        self.last[1].store(ms, Relaxed);
-    }
 
     /// When the title last used it: presented frame and milliseconds
     /// (tests).
@@ -1070,32 +982,9 @@ impl HostTexture {
         self.stamp_at(NEVER, 0);
     }
 
-    /// Whether the title used it in this presented frame or the last one
-    /// (made then, named by a list of its own, or read through the heap as
-    /// the last pass found).
-    pub(crate) fn used_recently(&self) -> bool {
-        let frame = self.last[0].load(std::sync::atomic::Ordering::Relaxed);
-        frame != NEVER && frame.saturating_add(1) >= crate::queue::presented()
-    }
 
-    /// A list moves it to `state` (a host state): a write state marks it
-    /// written by the GPU, never to be given up.
-    pub(crate) fn note_state(&self, state: u32) {
-        const RENDER_TARGET_UNORDERED_DEPTH_WRITE: u32 = 0x4 | 0x8 | 0x10;
-        if state & RENDER_TARGET_UNORDERED_DEPTH_WRITE != 0 {
-            self.gpu_written.store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
 
-    /// Whether a list has moved this host texture into a GPU write state.
-    pub(crate) fn is_gpu_written(&self) -> bool {
-        self.gpu_written.load(std::sync::atomic::Ordering::Acquire)
-    }
 
-    /// A heap slot views it for unordered access.
-    pub(crate) fn note_heap_writable(&self) {
-        self.heap_writable.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
 
 }
 
@@ -1111,10 +1000,6 @@ static TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Title textures that found their memory's host texture made already.
 #[cfg(windows)]
 static SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Bytes the title textures that shared would have taken in host textures
-/// of their own.
-#[cfg(windows)]
-static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Title textures whose memory's host texture could not take them (more
 /// uses, a format it cannot be viewed in): a new one replaced it.
 #[cfg(windows)]
@@ -1363,47 +1248,7 @@ pub(crate) fn memory_key(address: u64, desc: &ResourceDesc) -> Option<MemoryKey>
     })
 }
 
-/// The formats a host texture of `format` is made castable to: every
-/// format of the same element (bytes and block texels), as the host's
-/// format list casting allows (uncompressed among uncompressed, block
-/// formats among block formats of the same block size), but depth ones
-/// (refused in lists on the RX 6700 XT and WARP alike), typeless ones (no
-/// view takes them) and R10G10B10_XR_BIAS_A2_UNORM (D3DMetal has no Metal
-/// format for it and refuses every list that names it), nor the packed
-/// R8G8_B8G8_UNORM and G8R8_G8B8_UNORM (refused the same way).
-pub(crate) fn castable(format: u32) -> Vec<u32> {
-    const DEPTH_FAMILIES: [u32; 10] = [19, 20, 21, 22, 40, 44, 45, 46, 47, 55];
-    const XR_BIAS: u32 = 89;
-    // R8G8_B8G8_UNORM and G8R8_G8B8_UNORM: D3DMetal refuses any list that
-    // names them, as it does XR_BIAS, so no 2-byte texture took castable
-    // formats on a Mac.
-    const PACKED_PAIRS: [u32; 2] = [68, 69];
-    let Some(e) = element(format) else {
-        return Vec::new();
-    };
-    (1..=115)
-        .filter(|&f| f != format && element(f) == Some(e) && !DEPTH_FAMILIES.contains(&f))
-        .filter(|&f| f != XR_BIAS && !PACKED_PAIRS.contains(&f))
-        .filter(|&f| !(family(f) == f && family(f + 1) == f))
-        .collect()
-}
 
-/// [`castable`] under D3DMetal with `HAYT_METAL_BC_CASTS=1`
-/// (`crate::mac_switches::metal_bc_casts`): Metal views a block-compressed
-/// texture only in its own compression, sRGB on or off, and aborts the
-/// process on any other view (a BC7 view of BC5 memory in the measured title's
-/// world, M1 Max), so a block format keeps only its sRGB partner. Memory the
-/// title reuses in another block format gets its own host texture instead
-/// (`takes`).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn castable_metal(format: u32) -> Vec<u32> {
-    const SRGB_PAIRS: [u32; 8] = [71, 72, 74, 75, 77, 78, 98, 99];
-    let mut c = castable(format);
-    if element(format).is_some_and(|(_, texels)| texels > 1) {
-        c.retain(|&f| SRGB_PAIRS.contains(&format) && SRGB_PAIRS.contains(&f) && family(f) == family(format));
-    }
-    c
-}
 
 /// Live host textures by texture memory: title textures (resource objects
 /// and placed views) of one memory share one.
@@ -1432,14 +1277,6 @@ fn shared_texture(
         && takes(t, &d, title_format)
     {
         SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(host) = crate::host::host() {
-            // The live texture's own description: `d` may ask for uses its
-            // format does not take on this host (unordered access on
-            // B5G5R5A1 on NVIDIA), which the query rejects by removing the
-            // device. SAFETY: plain queries on a live resource.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[t.texture.GetDesc()]) };
-            SAVED.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
-        }
         return live;
     }
     // Host textures are made on first use, in any order: the new one takes
@@ -1542,156 +1379,9 @@ fn make_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<Ho
 
 #[cfg(windows)]
 fn make_host_texture(d: &ResourceDesc, state: u32, clear: *const c_void) -> Option<HostTexture> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-    use windows::core::Interface;
-    let host = crate::host::host()?;
-    // The clear value names the format too: format, then color or depth
-    // and stencil (5 words).
-    let clear_value = (!clear.is_null()).then(|| {
-        // SAFETY: the title passes a whole clear value.
-        let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
-        // The host's flag for a render target (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).
-        const RENDER_TARGET: u32 = 1;
-        value[0] = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
-            target_format(value[0])
-        } else {
-            pc_format(value[0])
-        };
-        value
-    });
-    let clear_value = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let mut texture: Option<ID3D12Resource> = None;
-    let mut castable_formats = match () {
-        () if d.flags & DEPTH != 0 => Vec::new(),
-        () if crate::mac_switches::metal_bc_casts(crate::under_wine) => castable_metal(d.format),
-        () => castable(d.format),
-    };
-    let mut initial = crate::host::legal_for(d.flags, crate::host::texture_state(state));
-    // In a heap of textures if it fits there (`crate::placement`).
-    // SAFETY: the description has the host layout (checked size).
-    let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
-    let mut placement = None;
-    if clear_value.is_none()
-        && crate::placement::fits(&host.device, &plain)
-        && let Some((heap, p)) = crate::placement::place(&host.device, &plain)
-    {
-        let formats: Vec<DXGI_FORMAT> = castable_formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
-        let made = match host.device.cast::<ID3D12Device10>() {
-            Ok(device) if !formats.is_empty() => {
-                let desc1 = desc1_of(&plain);
-                // SAFETY: a range of the heap for this description; the
-                // list of formats lives through the call.
-                unsafe {
-                    device.CreatePlacedResource2(&heap, p.offset(), &desc1, D3D12_BARRIER_LAYOUT_COMMON, None, Some(&formats), &mut texture)
-                }
-                .map(|()| 0)
-            }
-            _ => {
-                // SAFETY: as above.
-                unsafe {
-                    host.device.CreatePlacedResource(&heap, p.offset(), &plain, D3D12_RESOURCE_STATES(initial as i32), None, &mut texture)
-                }
-                .map(|()| {
-                    castable_formats.clear();
-                    initial
-                })
-            }
-        };
-        match made {
-            Ok(state) => {
-                initial = state;
-                placement = Some(p);
-            }
-            Err(e) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(error = %e, desc = ?d, "a texture not placed in a heap: committed"));
-                crate::placement::unplace(p);
-                texture = None;
-            }
-        }
-    }
-    if texture.is_none()
-        && !castable_formats.is_empty()
-        && let Ok(device) = host.device.cast::<ID3D12Device10>()
-    {
-        let desc1 = desc1_of(&plain);
-        let formats: Vec<DXGI_FORMAT> = castable_formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
-        // SAFETY: a host description and our out pointer; the list and the
-        // clear value live through the call.
-        let made = unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                D3D12_BARRIER_LAYOUT_COMMON,
-                clear_value,
-                None::<&ID3D12ProtectedResourceSession>,
-                Some(&formats),
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(error = %e, desc = ?d, "the host refuses castable formats: textures of one memory in other formats get their own host texture");
-            });
-            texture = None;
-        } else {
-            // The common layout is the common state.
-            initial = 0;
-        }
-    }
-    if texture.is_none() {
-        castable_formats.clear();
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                std::ptr::from_ref(d).cast(),
-                D3D12_RESOURCE_STATES(initial as i32),
-                clear_value,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no host texture");
-        }
-    }
-    let texture = texture?;
-    crate::host::name(&texture, || {
-        // Its address, for the lifetime notes (`life`) of a freed one.
-        format!("texture {}x{} f{} flags {:#x} @{:#x}", d.width, d.height, d.format, d.flags, texture.as_raw() as usize)
-    });
-    let initial = crate::host::legal_state(&texture, initial);
-    let mut t = HostTexture::new(texture, initial, castable_formats);
-    t.placement = placement;
-    Some(t)
+    return None;
 }
 
-/// A plain description plus the sampler feedback region (none).
-#[cfg(windows)]
-fn desc1_of(p: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1 {
-    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1 {
-        Dimension: p.Dimension,
-        Alignment: p.Alignment,
-        Width: p.Width,
-        Height: p.Height,
-        DepthOrArraySize: p.DepthOrArraySize,
-        MipLevels: p.MipLevels,
-        Format: p.Format,
-        SampleDesc: p.SampleDesc,
-        Layout: p.Layout,
-        Flags: p.Flags,
-        SamplerFeedbackMipRegion: Default::default(),
-    }
-}
 
 /// A texture's console memory and description; `None` for buffers.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
@@ -1767,10 +1457,6 @@ pub(crate) fn brief(this: This) -> (u32, u64, u32, u32, u32) {
     (d.dimension, d.width, d.height, d.format, d.flags)
 }
 
-/// A texture's format as the title gave it.
-pub(crate) fn title_format(this: This) -> Option<u32> {
-    (!this.is_null()).then(|| resource(this).desc.format)
-}
 
 /// mac (`crate::list::metal`, barriers by reach): title memory `[start, end)` that holds a resource of `desc`
 /// at `address`, never less than it holds: a buffer's bytes, and for a texture a bound from its size with the
@@ -1878,16 +1564,7 @@ fn made(r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
     r.host.lock().unwrap_or_else(|e| e.into_inner()).clone().flatten()
 }
 
-/// Milliseconds since the first call: host textures' use stamps.
-#[cfg(windows)]
-fn now_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
-}
 
-/// A use stamp's frame for "never" (tests).
-#[cfg(windows)]
-const NEVER: u64 = u64::MAX;
 /// A texture made again within this many frames of being given up counts
 /// as remade soon ([`EVICTIONS`]): too eager an [`IDLE_MS`].
 #[cfg(windows)]
@@ -1916,14 +1593,6 @@ fn remade(k: &MemoryKey) {
 }
 
 
-/// `HAYT_EVICT_HEAP_UAV=1`: textures viewed for unordered access in
-/// shader-visible heaps may be given up until a shader writes through a
-/// heap (~1.5 GB on an 8 GB Mac, where none did); their null slots
-/// are made again before that write reaches the GPU.
-pub(crate) fn evict_heap_uav() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HAYT_EVICT_HEAP_UAV").is_some_and(|v| v != "0"))
-}
 
 
 
@@ -2025,17 +1694,6 @@ fn hand_out_resource(
 static LIVE_TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// Holds title texture `this` alive for work on a background thread. Returns
-/// `None` if `this` is not a live texture or is already being released.
-#[cfg(windows)]
-pub(crate) fn hold(this: This) -> Option<Held> {
-    if this.is_null() {
-        return None;
-    }
-    // `Resource::drop` removes `this` under `LIVE_TEXTURES` before freeing it.
-    let live = LIVE_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    (live.contains(&(this as usize)) && crate::object::try_add_ref(this)).then_some(Held(this))
-}
 
 /// Title textures with a host copy, by the console memory they start at.
 /// Title textures of one memory share a host texture where the host can
@@ -2436,14 +2094,6 @@ pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> bool {
     map.get(&(address, desc)).is_some_and(|&r| current(r as This) && made(resource(r as This)).is_some())
 }
 
-/// mac: width, height, mip levels and format of a resource description
-/// as words (`HAYT_FLICKER_WATCH`).
-#[cfg(windows)]
-pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
-    // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    (d.width, d.height, d.mip_levels, d.format)
-}
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.

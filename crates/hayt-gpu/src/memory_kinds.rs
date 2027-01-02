@@ -192,20 +192,7 @@ pub(crate) fn guarded(at: usize, pages: usize) {
 }
 
 
-/// One read of `bytes` of title memory at `at` into a copy, of `us`.
-pub(crate) fn copied(at: usize, bytes: usize, us: u64) {
-    if !on() {
-        return;
-    }
-    add(at, Count::Copies, 1);
-    add(at, Count::CopyBytes, bytes as u64);
-    add(at, Count::CopyUs, us);
-}
 
-/// A copy-back at `at` that wrote `bytes`.
-pub(crate) fn copied_back(at: usize, bytes: usize) {
-    add(at, Count::Back, bytes as u64);
-}
 
 /// Logs the counts since the last line, a frame's worth each, most faults
 /// first; nothing without the switch.

@@ -405,57 +405,9 @@ pub(crate) fn pipelines_on() -> bool {
 /// (1 made, 2 refused): counted in the census line.
 static PIPELINES: Mutex<Vec<Box<u64>>> = Mutex::new(Vec::new());
 
-/// Has the Mac side convert and make compute pipeline `dxil` with the host
-/// root signature (`pipeline::host`), when the bridge is on.
-pub(crate) fn compute_pipeline(
-    key: usize,
-    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
-    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
-    dxil: &[u8],
-) {
-    if !pipelines_on() {
-        return;
-    }
-    let Some(mut s) = state() else { return };
-    let (params, samplers) = root_signature(params, samplers);
-    let id = s.next;
-    s.next += 1;
-    let answer = Box::new(0u64);
-    // The heap flags, as the host root signature sets them (compute: no input layout).
-    // Never at the title's expense: with the ring full, the copy is left out.
-    let record = Record::make_compute_dxil(
-        id,
-        0xc00,
-        &params,
-        &samplers,
-        dxil,
-        &*answer as *const u64 as u64,
-    );
-    dump(&record);
-    if !s.client.try_push(&record) {
-        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    ANSWERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, &*answer as *const u64 as usize);
-    IDS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, id);
-    PIPELINES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(answer);
-}
-
-/// Each host pipeline's native id (`Cmd::MakeComputeDxil`'s, `MakeRender`'s),
-/// by the host pipeline's address.
-static IDS: Mutex<std::collections::BTreeMap<usize, u32>> = Mutex::new(std::collections::BTreeMap::new());
 
 
-/// Where each host pipeline's native copy answers, by the host pipeline's
-/// address (the boxes stay in `PIPELINES` and `RENDERS` for the run).
-static ANSWERS: Mutex<std::collections::BTreeMap<usize, usize>> =
-    Mutex::new(std::collections::BTreeMap::new());
+
 
 
 /// The canonical buffer and offset of title range `[at, at + len)`, if one
@@ -479,164 +431,11 @@ pub(crate) fn resolve_buffer(at: usize, len: usize) -> Option<(u32, u64)> {
 /// answers: counted in the census line.
 static STAGES: Mutex<Vec<(u32, Box<u64>)>> = Mutex::new(Vec::new());
 
-/// Has the Mac side convert graphics stage `dxil` (D3D12's `visibility`
-/// names the stage) with the host root signature (M3; counted only).
-pub(crate) fn graphics_stage(
-    visibility: windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY,
-    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
-    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
-    inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
-    dxil: &[u8],
-    emulation: bool,
-) -> Option<u32> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    let stage = match visibility {
-        D3D12_SHADER_VISIBILITY_VERTEX => 1,
-        D3D12_SHADER_VISIBILITY_PIXEL => 2,
-        D3D12_SHADER_VISIBILITY_MESH => hayt_metal_proto::STAGE_MESH,
-        D3D12_SHADER_VISIBILITY_AMPLIFICATION => hayt_metal_proto::STAGE_AMPLIFICATION,
-        _ => return None,
-    };
-    send_stage(stage, params, samplers, inputs, dxil, emulation)
-}
 
-/// Has the Mac side convert the geometry stage `dxil` of a pipeline (Hayt's
-/// rectangle or vertex-value geometry shaders) for emulation by a mesh pipeline.
-pub(crate) fn geometry_stage(
-    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
-    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
-    dxil: &[u8],
-) -> Option<u32> {
-    send_stage(
-        hayt_metal_proto::STAGE_GEOMETRY,
-        params,
-        samplers,
-        &[],
-        dxil,
-        true,
-    )
-}
 
-fn send_stage(
-    stage: u32,
-    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
-    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
-    inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
-    dxil: &[u8],
-    emulation: bool,
-) -> Option<u32> {
-    if !pipelines_on() {
-        return None;
-    }
-    let mut s = state()?;
-    let (params, samplers) = root_signature(params, samplers);
-    let id = s.next;
-    s.next += 1;
-    let answer = Box::new(0u64);
-    // The host root signature's flags for graphics: input layout and both heaps.
-    let layout = (stage == 1)
-        .then(|| input_layout(inputs))
-        .unwrap_or_default();
-    let elements: Vec<hayt_metal_proto::InputElement<'_>> = layout
-        .iter()
-        .map(|e| hayt_metal_proto::InputElement {
-            name: &e.0,
-            index: e.1,
-            format: e.2,
-            slot: e.3,
-            offset: e.4,
-            step_rate: e.5,
-            class: e.6,
-        })
-        .collect();
-    let reply = &*answer as *const u64 as u64;
-    let flags = 0xc01
-        | if emulation {
-            hayt_metal_proto::FLAG_EMULATION
-        } else {
-            0
-        };
-    let record = if elements.is_empty() {
-        Record::make_stage_dxil(id, stage, flags, &params, &samplers, dxil, reply)
-    } else {
-        Record::make_vertex_dxil(id, flags, &params, &samplers, &elements, dxil, reply)
-    };
-    dump(&record);
-    if !s.client.try_push(&record) {
-        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    }
-    STAGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((stage, answer));
-    Some(id)
-}
 
-/// The bytes of a DXGI format's element in a vertex buffer.
-fn format_bytes(dxgi: u32) -> u32 {
-    match dxgi {
-        2..=4 => 16,
-        5..=7 => 12,
-        10..=14 | 16..=18 => 8,
-        24..=32 | 33..=38 | 41..=43 | 87 | 88 => 4,
-        48..=52 | 53..=59 => 2,
-        60..=65 => 1,
-        _ => 4,
-    }
-}
 
-/// A pipeline's input layout as (semantic name, index, format, slot, byte
-/// offset, step rate, class), the offsets worked out where D3D12 lets them
-/// follow the element before (`D3D12_APPEND_ALIGNED_ELEMENT`).
-fn input_layout(
-    inputs: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC],
-) -> Vec<(String, u32, u32, u32, u32, u32, u32)> {
-    let mut next = [0u32; 16];
-    inputs
-        .iter()
-        .take(hayt_metal_proto::MAX_INPUTS)
-        .map(|e| {
-            let slot = e.InputSlot.min(15);
-            let offset = if e.AlignedByteOffset == u32::MAX {
-                next[slot as usize]
-            } else {
-                e.AlignedByteOffset
-            };
-            let format = e.Format.0 as u32;
-            next[slot as usize] = offset + format_bytes(format);
-            // SAFETY: the title's pipeline stream names its semantics for the creation call.
-            let name = unsafe { e.SemanticName.to_string() }.unwrap_or_default();
-            (
-                name,
-                e.SemanticIndex,
-                format,
-                slot,
-                offset,
-                e.InstanceDataStepRate,
-                e.InputSlotClass.0 as u32,
-            )
-        })
-        .collect()
-}
 
-/// `HAYT_METAL_DUMP=<folder>`: every pipeline, stage and render record
-/// The title makes is appended, as the ring holds it, to `<folder>/ring.bin`
-/// (reply addresses are the run's; a replay patches them). The Mac-native
-/// replay tool (`tools/metal/replay`) converts and builds them without Wine.
-fn dump(record: &Record) {
-    use std::io::Write;
-    static FILE: Mutex<Option<Option<std::fs::File>>> = Mutex::new(None);
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    let file = file.get_or_insert_with(|| {
-        let dir = std::env::var_os("HAYT_METAL_DUMP")?;
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::File::create(std::path::Path::new(&dir).join("ring.bin")).ok()
-    });
-    if let Some(f) = file {
-        let _ = f.write_all(&record.to_bytes());
-    }
-}
 
 /// Native copies of pipelines and stages left out because the ring was full:
 /// The title's pipeline threads never wait for the native side.
@@ -646,77 +445,6 @@ static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// `Cmd::MakeRender`'s reason): counted in the census line.
 static RENDERS: Mutex<Vec<Box<u64>>> = Mutex::new(Vec::new());
 
-/// Has the Mac side make the render pipeline of stage functions `first`
-/// (vertex or mesh) and `fragment` (from [`graphics_stage`]) with the host
-/// pipeline's state (M3; counted only).
-#[allow(clippy::too_many_arguments)] // the D3D12 state, as `pipeline::host` holds it
-pub(crate) fn render_pipeline(
-    key: usize,
-    mesh: bool,
-    first: Option<u32>,
-    fragment: Option<u32>,
-    targets: &windows::Win32::Graphics::Direct3D12::D3D12_RT_FORMAT_ARRAY,
-    blend: &windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC,
-    depth: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    samples: u32,
-    topology: windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE,
-    inputs: bool,
-    geometry: Option<u32>,
-) {
-    let Some(first) = first.filter(|_| pipelines_on()) else {
-        return;
-    };
-    let Some(mut s) = state() else { return };
-    let mut d = hayt_metal_proto::RenderDesc {
-        id: s.next,
-        mesh,
-        first,
-        fragment: fragment.unwrap_or(0),
-        targets: targets.NumRenderTargets.min(8),
-        depth: depth.0 as u32,
-        samples,
-        topology: topology.0 as u32,
-        inputs,
-        geometry: geometry.is_some(),
-        gs: geometry.unwrap_or(0),
-        ..Default::default()
-    };
-    s.next += 1;
-    for k in 0..8 {
-        d.formats[k] = targets.RTFormats[k].0 as u32;
-        let t = &blend.RenderTarget[if blend.IndependentBlendEnable.as_bool() {
-            k
-        } else {
-            0
-        }];
-        d.blend[k] = [
-            t.BlendEnable.as_bool() as u32,
-            t.SrcBlend.0 as u32,
-            t.DestBlend.0 as u32,
-            t.BlendOp.0 as u32,
-            t.SrcBlendAlpha.0 as u32,
-            t.DestBlendAlpha.0 as u32,
-            t.BlendOpAlpha.0 as u32,
-            u32::from(t.RenderTargetWriteMask),
-        ];
-    }
-    let answer = Box::new(0u64);
-    let record = Record::make_render(&d, &*answer as *const u64 as u64);
-    dump(&record);
-    if !s.client.try_push(&record) {
-        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    ANSWERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, &*answer as *const u64 as usize);
-    IDS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, d.id);
-    RENDERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(answer);
-}
 
 /// Render pipelines sent, and their answers by code (index 1 made, 2 Metal
 /// refused, 3 format, 4 input layout, 5 geometry shader, 6 stage missing).
@@ -747,156 +475,15 @@ static DEPTHS: Mutex<Option<DepthStates>> = Mutex::new(None);
 /// from Apple family 10 on (counted in the census line).
 static DEPTH_BOUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `desc` in [`hayt_metal_proto::DepthStencilDesc`]'s words for a target
-/// of DSV format `format`: what the format has no room for is off, and
-/// what is off is zero, so equal tests are one state.
-pub(crate) fn depth_stencil_words(
-    desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC,
-    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-) -> hayt_metal_proto::DepthStencilDesc {
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    let has_depth = format != DXGI_FORMAT_UNKNOWN;
-    let has_stencil = matches!(format, DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
-    let mut w = [0u32; 14];
-    if has_depth && desc.DepthEnable.as_bool() {
-        w[0] = 1;
-        w[1] = desc.DepthWriteMask.0 as u32;
-        w[2] = desc.DepthFunc.0 as u32;
-    }
-    if has_stencil && desc.StencilEnable.as_bool() {
-        w[3] = 1;
-        w[4] = u32::from(desc.StencilReadMask);
-        w[5] = u32::from(desc.StencilWriteMask);
-        for (k, f) in [desc.FrontFace, desc.BackFace].iter().enumerate() {
-            w[6 + 4 * k..10 + 4 * k].copy_from_slice(&[
-                f.StencilFailOp.0 as u32,
-                f.StencilDepthFailOp.0 as u32,
-                f.StencilPassOp.0 as u32,
-                f.StencilFunc.0 as u32,
-            ]);
-        }
-    }
-    w
-}
 
-/// The depth and stencil state of a graphics pipeline with `desc` over DSV
-/// format `format`, sent to the Mac side once per distinct description;
-/// `None` without native pipelines or with the ring full.
-pub(crate) fn depth_stencil(
-    desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC,
-    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    bounds: bool,
-) -> Option<&'static DepthStencil> {
-    if !pipelines_on() {
-        return None;
-    }
-    if bounds {
-        DEPTH_BOUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    let words = depth_stencil_words(desc, format);
-    let mut states = DEPTHS.lock().unwrap_or_else(|e| e.into_inner());
-    let states = states.get_or_insert_with(HashMap::new);
-    if let Some(d) = states.get(&words) {
-        return Some(d);
-    }
-    let id = states.len() as u32 + 1;
-    let answer = Box::new(0u64);
-    let record = Record::make_depth_stencil(id, &words, &*answer as *const u64 as u64);
-    if !state()?.client.try_push(&record) {
-        LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    }
-    let d: &'static DepthStencil = Box::leak(Box::new(DepthStencil { id, answer }));
-    states.insert(words, d);
-    Some(d)
-}
 
-/// What a graphics pipeline's rasterizer state asks that a Metal render
-/// encoder can't do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RasterRefused {
-    /// Conservative rasterization: Apple GPUs have none.
-    Conservative,
-    /// A forced sample count (target-independent rasterization).
-    ForcedSamples,
-    /// A fill or cull mode D3D12 doesn't define.
-    Mode,
-}
 
-/// A graphics pipeline's rasterizer state as a native render encoder sets
-/// it. D3D12's depth bias is in the depth format's units; on a D24 target,
-/// which Metal holds as 32-bit float, the same value is a different offset
-/// (counted in the census line as `on D24`).
-pub(crate) fn raster(
-    r: &windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC,
-) -> Result<hayt_metal_proto::Raster, RasterRefused> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    if r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF {
-        return Err(RasterRefused::Conservative);
-    }
-    if r.ForcedSampleCount > 1 {
-        return Err(RasterRefused::ForcedSamples);
-    }
-    Ok(hayt_metal_proto::Raster {
-        fill: match r.FillMode {
-            D3D12_FILL_MODE_SOLID => 0,
-            D3D12_FILL_MODE_WIREFRAME => 1,
-            _ => return Err(RasterRefused::Mode),
-        },
-        cull: match r.CullMode {
-            D3D12_CULL_MODE_NONE => 0,
-            D3D12_CULL_MODE_FRONT => 1,
-            D3D12_CULL_MODE_BACK => 2,
-            _ => return Err(RasterRefused::Mode),
-        },
-        winding: u32::from(r.FrontCounterClockwise.as_bool()),
-        clip: u32::from(!r.DepthClipEnable.as_bool()),
-        bias: r.DepthBias as f32,
-        slope: r.SlopeScaledDepthBias,
-        clamp: r.DepthBiasClamp,
-    })
-}
 
 /// Graphics pipelines by their rasterizer state: [refused conservative,
 /// refused forced samples, refused mode, wireframe, no culling, depth
 /// clamped, depth bias, depth bias on D24].
 static RASTERS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
-/// [`raster`] for a graphics pipeline over DSV format `format`, counted.
-pub(crate) fn native_raster(
-    r: &windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC,
-    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-) -> Option<hayt_metal_proto::Raster> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !pipelines_on() {
-        return None;
-    }
-    let count = |k: usize| RASTERS[k].fetch_add(1, Relaxed);
-    match raster(r) {
-        Err(why) => {
-            count(why as usize);
-            None
-        }
-        Ok(m) => {
-            if m.fill == 1 {
-                count(3);
-            }
-            if m.cull == 0 {
-                count(4);
-            }
-            if m.clip == 1 {
-                count(5);
-            }
-            if m.bias != 0.0 || m.slope != 0.0 {
-                count(6);
-                if format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT {
-                    count(7);
-                }
-            }
-            Some(m)
-        }
-    }
-}
 
 /// Depth and stencil states sent, made and refused.
 fn depth_counts() -> (usize, usize, usize) {
@@ -928,42 +515,6 @@ fn stage_counts() -> [(usize, usize, usize); 4] {
     })
 }
 
-/// The host root signature (`pipeline::host`) as the ring carries it.
-fn root_signature(
-    params: &[windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1],
-    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
-) -> (Vec<hayt_metal_proto::RootParam>, Vec<[u32; 13]>) {
-    use hayt_metal_proto::RootParam;
-    use windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    let params: Vec<RootParam> = params
-        .iter()
-        .map(|p| {
-            // SAFETY: the union member the parameter's type names.
-            let (register, space, value) = unsafe {
-                if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
-                    let c = p.Anonymous.Constants;
-                    (c.ShaderRegister, c.RegisterSpace, c.Num32BitValues)
-                } else {
-                    let d = p.Anonymous.Descriptor;
-                    (d.ShaderRegister, d.RegisterSpace, d.Flags.0 as u32)
-                }
-            };
-            RootParam {
-                kind: p.ParameterType.0 as u32,
-                register,
-                space,
-                value,
-                visibility: p.ShaderVisibility.0 as u32,
-            }
-        })
-        .collect();
-    let samplers: Vec<[u32; 13]> = samplers
-        .iter()
-        // SAFETY: D3D12's static sampler description is 13 four-byte fields.
-        .map(|d| unsafe { std::ptr::from_ref(d).cast::<[u32; 13]>().read() })
-        .collect();
-    (params, samplers)
-}
 
 /// Compute pipelines sent, made and refused on the Mac side so far.
 fn pipeline_counts() -> (usize, usize, usize) {
@@ -2084,10 +1635,7 @@ pub(crate) mod mirror {
             // sampler state, made on the Mac side the first time.
             View::Sampler(words) => sampler(words),
             View::ConsoleSampler(words) => {
-                let host = crate::host::host()?;
-                let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(&host.device));
-                // SAFETY: a `D3D12_SAMPLER_DESC` is 13 four-byte fields.
-                sampler(&unsafe { std::ptr::from_ref(&desc).cast::<[u32; 13]>().read_unaligned() })
+                return None;
             }
             // A texture the title placed in memory itself: the entry of its
             // host texture's view, once that is made (a draw's table read
@@ -2787,9 +2335,6 @@ fn changed(at: usize, len: usize) {
 pub(crate) mod args {
     use std::sync::{Mutex, OnceLock};
     pub(crate) use hayt_metal_proto::TopLevel;
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER1,
-    };
 
     /// Whether argument buffers are filled (`HAYT_METAL_ARGS=1`, bridge on).
     pub(crate) fn enabled() -> bool {
@@ -2797,24 +2342,6 @@ pub(crate) mod args {
         *ON.get_or_init(|| super::on() && crate::switch::on("HAYT_METAL_ARGS"))
     }
 
-    /// The top-level argument buffer of the host root signature `params`,
-    /// with or without static samplers (Metal Shader Converter's layout,
-    /// `hayt_metal_proto::TopLevel`, checked against the converter).
-    pub(crate) fn layout(params: &[D3D12_ROOT_PARAMETER1], static_samplers: bool) -> TopLevel {
-        TopLevel::new(
-            params.iter().map(|p| {
-                if p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS {
-                    // SAFETY: the union member the type names.
-                    (TopLevel::CONSTANTS, unsafe {
-                        p.Anonymous.Constants.Num32BitValues
-                    })
-                } else {
-                    (TopLevel::VIEW, 0)
-                }
-            }),
-            static_samplers,
-        )
-    }
 
 
 
@@ -2921,50 +2448,7 @@ pub(crate) mod args {
     }
 
 
-    /// Room for every table, so they share one buffer of the bridge.
-    const SAMPLER_POOL: usize = 1 << 20;
 
-    /// The static sampler table of a root signature with `samplers`, made
-    /// once per distinct list; `None` without argument buffers, without
-    /// samplers, or when it cannot be made (the ring full, the pool used up).
-    pub(crate) fn sampler_table(
-        samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
-    ) -> Option<&'static Samplers> {
-        type Tables = std::collections::HashMap<Vec<[u32; 13]>, &'static Samplers>;
-        static TABLES: Mutex<Option<(Table, usize, Tables)>> = Mutex::new(None);
-        if !enabled() || samplers.is_empty() {
-            return None;
-        }
-        let (_, descs) = super::root_signature(&[], samplers);
-        let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-        if tables.is_none() {
-            *tables = Some((Table::new(SAMPLER_POOL, 0)?, 0, Tables::new()));
-        }
-        let (pool, used, made) = tables.as_mut()?;
-        if let Some(t) = made.get(&descs) {
-            return Some(t);
-        }
-        let len = 24 * descs.len();
-        if *used + len > pool.len {
-            return None;
-        }
-        let answer = Box::new(0u64);
-        let record = hayt_metal_proto::Record::make_samplers(
-            &descs,
-            (pool.base + *used) as u64,
-            &*answer as *const u64 as u64,
-        );
-        if !super::state()?.client.try_push(&record) {
-            return None;
-        }
-        let t: &'static Samplers = Box::leak(Box::new(Samplers {
-            gpu: pool.gpu + *used as u64,
-            answer,
-        }));
-        *used += len;
-        made.insert(descs, t);
-        Some(t)
-    }
 
     /// The entry `{sampler gpuResourceID, 0, LOD bias bits}` Metal Shader
     /// Converter reads for a sampler of the sampler heaps (the same entry a

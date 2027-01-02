@@ -77,23 +77,8 @@ thread_local! {
     static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A round ahead on this thread, while it lives.
-pub(super) struct Round(std::time::Instant);
 
-impl Round {
-    pub(super) fn start() -> Round {
-        RUNNING.with(|r| r.set(true));
-        COUNTS[0].fetch_add(1, Relaxed);
-        Round(std::time::Instant::now())
-    }
-}
 
-impl Drop for Round {
-    fn drop(&mut self) {
-        RUNNING.with(|r| r.set(false));
-        COUNTS[5].fetch_add(self.0.elapsed().as_micros() as u64, Relaxed);
-    }
-}
 
 /// Whether this thread is in a round ahead: `HostHeap::mirror` then leaves
 /// the slots named above.

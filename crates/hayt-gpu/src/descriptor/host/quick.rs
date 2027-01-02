@@ -44,7 +44,7 @@ use super::{
 use crate::bindless::Seen;
 use crate::census_maps::Hashing;
 use crate::descriptor::{VIEW_TAG, View, ViewPin, view_at};
-use crate::host::{Host, host};
+use crate::host::Host;
 use crate::shadow::{Shadow, Widened};
 
 /// Whether heap syncs make their buffer shader views this way.
@@ -197,7 +197,7 @@ impl HostHeap {
     /// records are at `at`), in order: buffer shader views from one lookup
     /// per record ([`resolve`]), the rest by `mirror` itself.
     pub(super) fn sync_quick(&self, stale: &[u32], at: impl Fn(u32) -> u64) {
-        let host = host();
+        let host: Option<&crate::host::Host> = None;
         // The records resolved in this pass, by view index and generation:
         // their place in `resolved`, or none for one that `mirror` makes.
         let mut by_key: HashMap<u64, Option<usize>, Hashing> =

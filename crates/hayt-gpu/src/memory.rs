@@ -245,151 +245,29 @@ pub(crate) fn has_table(key: usize) -> bool {
 }
 
 
-/// Since the last frame line: draws and dispatches with shaders using title
-/// memory (by pipeline), page tables written, pages copied back, pages and
-/// 256 MiB regions missed (no copy), and the first missed addresses.
-#[derive(Default)]
-struct Stats {
-    uses: std::collections::BTreeMap<String, u64>,
-    tables: u64,
-    written: u64,
-    /// Pages shaders wrote that were not copied back: their list read
-    /// memory with no copy, so what they computed is not the console's.
-    withheld: u64,
-    /// The same for ranges written through views (bytes).
-    withheld_bytes: u64,
-    missed_pages: u64,
-    missed_regions: u64,
-    first_missed: Vec<u64>,
-}
-
-static STATS: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
-
-fn stats<R: Default>(f: impl FnOnce(&mut Stats) -> R) -> R {
-    if !tracing::event_enabled!(tracing::Level::INFO) {
-        return R::default();
-    }
-    f(STATS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_default())
-}
-
-/// `bytes` of a range shaders wrote through a view did not go back into
-/// title memory: their list read memory with no copy.
-pub(crate) fn note_withheld(bytes: u64) {
-    stats(|s| s.withheld_bytes += bytes);
-}
-
-
-/// Frames presented, and the last one in which a list using title memory
-/// read or wrote memory with no copy ([`MISS_NEVER`] if none has).
-static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static MISSED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(MISS_NEVER);
-const MISS_NEVER: u64 = u64::MAX;
-
-/// Whether a list using title memory in the submission being completed
-/// read or wrote memory with no copy (completions run one at a time).
-static SUBMISSION_MISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A submission's lists ran: whether one using title memory read or wrote
-/// memory with no copy.
-pub(crate) fn note_submission(missed: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    SUBMISSION_MISSED.store(missed, Relaxed);
-    if missed {
-        MISSED_IN.store(FRAMES.load(Relaxed), Relaxed);
-    }
-    // Mac (`HAYT_NULL_PAGE=1`): a list's check let a null-page read pass.
-    if pointer_pages::take_spared() {
-        SPARED_IN.store(FRAMES.load(Relaxed), Relaxed);
-    }
-}
-
-/// Mac (`HAYT_NULL_PAGE=1`): the last frame in which a list's miss check
-/// let a null-page read pass ([`MISS_NEVER`] if none has).
-static SPARED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(MISS_NEVER);
-
-/// Mac (`HAYT_NULL_PAGE=1`): whether the writes of lists using title
-/// memory go back now only because null-page reads are no miss: no
-/// [`withholding`], but there would be if they were one (for the frame
-/// line's "MB of views no longer kept").
-pub(crate) fn spared_withholding() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    !withholding() && withheld_in(FRAMES.load(Relaxed), SPARED_IN.load(Relaxed))
-}
-
-/// Whether what lists using title memory wrote stays out of title memory
-/// (in the host copies, for the GPU): some such list missed memory this
-/// frame or the one before. A list that missed computed from zeros, and
-/// the lists after it compute from its results in the host copies, the
-/// BVH builder's write addresses among them, so withholding only the lists
-/// that missed broke the title's own data (run drops1: an AABB's +inf/-inf
-/// in a pointer the title followed). The frame before counts too: its
-/// lists' results are read in this one, before this frame's first miss.
-pub(crate) fn withholding() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    withheld_in(FRAMES.load(Relaxed), MISSED_IN.load(Relaxed))
-}
-
-fn withheld_in(frame: u64, missed: u64) -> bool {
-    missed != MISS_NEVER && frame <= missed.saturating_add(1)
-}
-
-/// Title memory whose host copies hold what shaders wrote this frame and
-/// the frame withheld ([`withholding`]; ranges).
-static DROPPED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-/// Shaders wrote `[address, address + len)` of title memory in host copies
-/// and the submission withheld it: the copies take title memory's bytes
-/// again at their next refresh, from right after the submission if a list
-/// of it missed (its results would feed the frame's later submissions:
-/// garbage BVH nodes over meshlet buffers, run shards20), else from the
-/// frame's end ([`retake_dropped`]).
-pub(crate) fn drop_withheld(address: usize, len: usize) {
-    if SUBMISSION_MISSED.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::watch::retake(address, len);
-    } else {
-        DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push((address, len));
-    }
-}
 
 
 
 
 
-/// The page table of view heap `key`, as the last submission using it
-/// left it.
-fn layout(key: usize) -> Arc<Layout> {
-    shared()
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, s)| s.layout.clone())
-        .unwrap_or_default()
-}
 
 
 
 
-/// [`prepare`]'s copies for a refresh ahead of the list's submission
-/// (`crate::host::unwaited`): those the page table of heap `key` named when
-/// it was last brought up to date. The table itself is left as it is: a
-/// submission still running may read it.
-pub(crate) fn due(key: usize, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let l = layout(key);
-    for (c, bit) in l.copies.iter().zip(&l.bits) {
-        if !crate::watch::clean_bit(*bit) {
-            let (start, len) = c.range();
-            add(c, start as usize, len as usize);
-        }
-    }
-}
 
-/// The title memory whose host copies hold shader writes kept from it
-/// until the frame's end ([`drop_withheld`]): a refresh there drops them.
-pub(crate) fn kept() -> Vec<(usize, usize)> {
-    DROPPED.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

@@ -74,20 +74,6 @@ impl History {
         History { read: none(), made: none() }
     }
 
-    /// Shaders read `slots` by `frame`. Returns how many of them had been
-    /// made at once since their last read (the rule's hits).
-    pub(crate) fn note(&self, slots: &[u32], frame: u64) -> u64 {
-        let at = stored(frame);
-        let mut hits = 0;
-        for &s in slots {
-            let Some(read) = self.read.get(s as usize) else { continue };
-            read.fetch_max(at, Relaxed);
-            if self.made[s as usize].swap(0, Relaxed) != 0 {
-                hits += 1;
-            }
-        }
-        hits
-    }
 
     /// The frame slot `slot` was last read at, if any.
     pub(crate) fn last_read(&self, slot: u32) -> Option<u64> {
@@ -113,8 +99,6 @@ impl History {
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const MADE: usize = 0;
 const SKIPPED: usize = 1;
-const HITS: usize = 2;
-const NULL: usize = 3;
 
 /// Whether the history is kept: `HAYT_PLACED_AT_ONCE=read` on side A,
 /// or named for side B in `HAYT_AB`. Read once.
@@ -146,15 +130,6 @@ fn history() -> Option<&'static History> {
         .as_ref()
 }
 
-/// Shaders read `slots` through the heap (their read marks), by the frame
-/// presented now.
-#[cfg(windows)]
-pub(crate) fn note_reads(slots: &[u32]) {
-    if let Some(h) = history() {
-        let hits = h.note(slots, crate::queue::presented());
-        COUNTS[HITS].fetch_add(hits, Relaxed);
-    }
-}
 
 /// Whether a heap sync makes slot `index`, found rewritten with a view of a
 /// placed texture not made yet, at once (`HAYT_PLACED_AT_ONCE=read`).
@@ -174,13 +149,6 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// A submission's shaders read `n` placed-texture slots while they were
-/// null (`crate::descriptor::make_read`).
-pub(crate) fn null_reads(n: usize) {
-    if n > 0 && wanted() {
-        COUNTS[NULL].fetch_add(n as u64, Relaxed);
-    }
-}
 
 
 

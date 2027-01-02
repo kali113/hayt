@@ -45,7 +45,7 @@
 //! after and its texture copy-backs land in. No walk of heaps or hulls.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -182,19 +182,6 @@ const WHYS: usize = 19;
 /// Since the last line: waits and their nanoseconds, by [`Why`].
 static WAITS: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 static WAITED_NS: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
-/// Since the last line: landings, their nanoseconds on the lander's
-/// thread, the looks' nanoseconds (on the finishing thread), refreshes cut
-/// around a landing, verify's pages compared and pages differing, and
-/// landings done inline (no thread), pages landed outside the write set.
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
-const LANDINGS: usize = 0;
-const LANDING_NS: usize = 1;
-const LOOK_NS: usize = 2;
-const INLINE: usize = 6;
-/// Verify, at the landing's end (before the title is told): marked pages
-/// compared, differing; and the verify time on the submitting thread.
-const END_COMPARED: usize = 11;
-const END_DIFFERING: usize = 12;
 
 /// Copies with their ranges (from, to) at title addresses.
 type ByCopy = Vec<(Arc<Shadow>, Vec<(usize, usize)>)>;
@@ -242,8 +229,6 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State { landing: None, job: None, landed: None });
-/// Told when a job is handed over.
-static HANDED: Condvar = Condvar::new();
 /// Told when a landing ends.
 static LANDED: Condvar = Condvar::new();
 /// Whether a landing is in progress (asked without the lock).
@@ -259,246 +244,17 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether `[from, to)` touches one of `ranges` (in order, joined).
-pub(crate) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
-    if from >= to {
-        return false;
-    }
-    let at = ranges.partition_point(|r| r.1 <= from);
-    ranges.get(at).is_some_and(|r| r.0 < to)
-}
-
-/// `ranges` with `more`, in order, joined where they overlap or touch.
-pub(crate) fn join(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
-    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    *ranges = out;
-}
-
-/// Whether `ranges` (in order, joined) cover all of `[from, to)`.
-pub(crate) fn covers(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
-    let at = ranges.partition_point(|r| r.1 <= from);
-    ranges.get(at).is_some_and(|r| r.0 <= from && to <= r.1)
-}
-
-/// A write set being made in the look.
-#[derive(Default)]
-pub(crate) struct WriteSet {
-    copies: ByCopy,
-    extra: Vec<(usize, usize)>,
-    check: ByCopy,
-    /// Verify: marked pages by copy, and the submission ([`WriteSet::kind`]).
-    marked: HashMap<usize, Vec<usize>>,
-    kind: (usize, bool, usize),
-    /// `verify2`: the declared ranges by copy (where a landing has kept
-    /// bytes: a snapshot, or armed pages).
-    declared: HashMap<usize, Vec<(usize, usize)>>,
-}
-
-/// mac (`verify2`, [`WriteSet::into_verify`]): a write set's parts.
-pub(crate) struct ForVerify {
-    /// The copies' ranges (declared, marked pages), and the rest.
-    pub(crate) copies: ByCopy,
-    pub(crate) extra: Vec<(usize, usize)>,
-    /// The ranges whose bytes go back (not aliased).
-    pub(crate) check: ByCopy,
-    /// Marked pages and declared ranges, by copy (`Arc::as_ptr`).
-    pub(crate) marked: HashMap<usize, Vec<usize>>,
-    pub(crate) declared: HashMap<usize, Vec<(usize, usize)>>,
-}
-
-impl WriteSet {
-    /// `[at, at + len)` of `copy` (a declared range, or a marked page);
-    /// `back`: its bytes go back to title memory (checked by verify).
-    pub(crate) fn copy(&mut self, copy: &Arc<Shadow>, at: usize, len: usize, back: bool) {
-        self.push(copy, at, len, back);
-        if mode() == Mode::VerifyRelay {
-            self.declared.entry(Arc::as_ptr(copy) as usize).or_default().push((at, at + len));
-        }
-    }
-
-    fn push(&mut self, copy: &Arc<Shadow>, at: usize, len: usize, back: bool) {
-        let list = match self.copies.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
-            Some((_, list)) => list,
-            None => {
-                self.copies.push((copy.clone(), Vec::new()));
-                &mut self.copies.last_mut().expect("just pushed").1
-            }
-        };
-        list.push((at, at + len));
-        if back && !copy.is_aliased() && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
-            match self.check.iter_mut().find(|(c, _)| Arc::ptr_eq(c, copy)) {
-                Some((_, list)) => list.push((at, at + len)),
-                None => self.check.push((copy.clone(), vec![(at, at + len)])),
-            }
-        }
-    }
-
-    /// Title memory `[from, to)` the landing writes outside any copy.
-    pub(crate) fn lands(&mut self, from: usize, to: usize) {
-        self.extra.push((from, to));
-    }
-
-    /// The page at `page` of `copy`, which its shaders marked as written.
-    pub(crate) fn marked_page(&mut self, copy: &Arc<Shadow>, page: usize) {
-        self.push(copy, page, crate::watch::PAGE, true);
-        // mac (the boat's pages outside the plan, 30 November): `verify2`
-        // keeps an aliased copy's too, so that its (b) tells a marked page
-        // from a declared range there (it called the boat's marked pages of
-        // an aliased region "a declared range").
-        if (!copy.is_aliased() || mode() == Mode::VerifyRelay) && matches!(mode(), Mode::Verify | Mode::VerifyRelay) {
-            self.marked.entry(Arc::as_ptr(copy) as usize).or_default().push(page);
-        }
-    }
-
-    /// Verify's detail lines: the submission's lists, whether one has
-    /// programs using title memory, its declared ranges.
-    pub(crate) fn kind(&mut self, lists: usize, memory: bool, declared: usize) {
-        self.kind = (lists, memory, declared);
-    }
-
-    /// mac (R2): the copies' ranges and the rest (`super::relay::looked`).
-    pub(crate) fn into_parts(self) -> (ByCopy, Vec<(usize, usize)>) {
-        (self.copies, self.extra)
-    }
-
-    /// mac (`verify2`, `super::relay::verify_landed`): its parts.
-    pub(crate) fn into_verify(self) -> ForVerify {
-        ForVerify {
-            copies: self.copies,
-            extra: self.extra,
-            check: self.check,
-            marked: self.marked,
-            declared: self.declared,
-        }
-    }
-}
-
-/// From the look: N's write set, published until `work` (the landing) has
-/// run on the lander's thread. R1: the landing before was waited for when
-/// N was given to the GPU.
-pub(crate) fn hand(set: WriteSet, work: Box<dyn FnOnce() + Send>) {
-    let WriteSet { mut copies, extra, mut check, mut marked, kind, declared: _ } = set;
-    let mut written = extra;
-    for (_, list) in copies.iter_mut().chain(check.iter_mut()) {
-        join(list, std::iter::empty());
-    }
-    join(&mut written, copies.iter().flat_map(|(_, l)| l.iter().copied()));
-    let index = copies.iter().enumerate().map(|(i, (c, _))| (Arc::as_ptr(c) as usize, i)).collect();
-    let check = (mode() == Mode::Verify).then(|| {
-        marked.values_mut().for_each(|p| {
-            p.sort_unstable();
-            p.dedup();
-        });
-        Arc::new(Checked {
-            ranges: check,
-            marked,
-            lists: kind.0,
-            memory: kind.1,
-            declared: kind.2,
-            frame: crate::queue::presented(),
-            end: Mutex::default(),
-        })
-    });
-    let landing = Landing { index, copies, written, signals: Some(Vec::new()), check };
-    let thread = lander_thread();
-    {
-        let mut s = state();
-        debug_assert!(s.landing.is_none(), "R1: one landing at a time");
-        s.landing = Some(landing);
-        LANDING.store(true, Release);
-        if thread {
-            s.job = Some(work);
-            drop(s);
-            HANDED.notify_all();
-            return;
-        }
-    }
-    // No thread: landed here, as before.
-    STATS[INLINE].fetch_add(1, Relaxed);
-    land(work);
-}
-
-/// Whether the lander's thread runs (made at the first landing).
-fn lander_thread() -> bool {
-    static MADE: OnceLock<bool> = OnceLock::new();
-    *MADE.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("hayt lander".into())
-            .spawn(|| {
-                IS_LANDER.with(|l| l.set(true));
-                loop {
-                    let work = {
-                        let mut s = state();
-                        loop {
-                            if let Some(work) = s.job.take() {
-                                break work;
-                            }
-                            s = HANDED.wait(s).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    land(work);
-                }
-            })
-            .inspect_err(|e| tracing::warn!(error = %e, "HAYT_LANDER: no thread to land on; landed inline"))
-            .is_ok()
-    })
-}
-
-/// Runs a landing and ends it.
-fn land(work: Box<dyn FnOnce() + Send>) {
-    let started = Instant::now();
-    work();
-    STATS[LANDINGS].fetch_add(1, Relaxed);
-    // Verify's compare at the landing's end is not the landing's time.
-    let checking = END_NS.with(|n| n.replace(0));
-    STATS[LANDING_NS].fetch_add((started.elapsed().as_nanos() as u64).saturating_sub(checking), Relaxed);
-    let mut s = state();
-    let landing = s.landing.take();
-    s.landed = landing.and_then(|l| l.check);
-    LANDING.store(false, Release);
-    drop(s);
-    LANDED.notify_all();
-}
 
 
-/// The look's time, on the finishing thread.
-pub(crate) fn looked(started: Instant) {
-    STATS[LOOK_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-}
 
-/// On the lander's thread, after the copy-back and the bottom-of-pipe
-/// writes: the Signals that stood behind N (`behind`) and those put behind
-/// it while it landed ([`signal_behind`]) are set, in order.
-pub(crate) fn tell(behind: Vec<(usize, u64, Instant)>, mut set: impl FnMut(usize, u64, Instant)) {
-    for (fence, value, since) in behind {
-        set(fence, value, since);
-    }
-    loop {
-        let more = {
-            let mut s = state();
-            let Some(landing) = s.landing.as_mut() else { return };
-            match landing.signals.as_mut().map(std::mem::take) {
-                Some(more) if !more.is_empty() => more,
-                // None more: from now on a Signal is set at once.
-                _ => {
-                    landing.signals = None;
-                    return;
-                }
-            }
-        };
-        for (fence, value, since) in more {
-            set(fence, value, since);
-        }
-    }
-}
+
+
+
+
+
+
+
+
 
 
 
@@ -535,77 +291,14 @@ pub(crate) fn wait(why: Why) -> bool {
     true
 }
 
-/// Title memory `[from, from + len)` read or written on the CPU (for
-/// `why`): waits if N's write set touches it.
-pub(crate) fn range(why: Why, from: usize, len: usize) {
-    if mode() == Mode::Relay {
-        return super::relay::range(why, from, len);
-    }
-    if len == 0 || !LANDING.load(Acquire) {
-        return;
-    }
-    let hit = state().landing.as_ref().is_some_and(|l| touches(&l.written, from, from.saturating_add(len)));
-    if hit {
-        wait(why);
-    }
-}
 
 
 
 
 
 
-/// The copy's bytes of `[at, end)` (title addresses): cut to the copy
-/// `[start, start_end)`, as `Shadow::host_bytes` cuts them. The title bytes
-/// they are compared with start there too: a marked page is a whole 64 KiB
-/// page, and a copy may start inside its first one.
-fn cut(start: usize, start_end: usize, at: usize, end: usize) -> Option<(usize, usize)> {
-    let (a, b) = (at.max(start), end.min(start_end));
-    (a < b).then_some((a, b))
-}
 
 
-/// Verify, at the landing's end on the lander's thread, before the title
-/// is told: the marked pages it wrote back must equal title memory where
-/// The title has not written them (its digests kept for the hand-over).
-pub(crate) fn verify_at_end() {
-    if mode() != Mode::Verify {
-        return;
-    }
-    let Some(check) = state().landing.as_ref().and_then(|l| l.check.clone()) else {
-        return;
-    };
-    let started = Instant::now();
-    let page = crate::watch::PAGE;
-    let mut title = vec![0u8; page];
-    let (mut compared, mut differing) = (0u64, 0u64);
-    let mut end = HashMap::new();
-    for (copy, _) in &check.ranges {
-        let (Some(t), Some(pages)) = (copy.tracker(), check.marked.get(&(Arc::as_ptr(copy) as usize))) else {
-            continue;
-        };
-        let (start, len) = copy.range();
-        let (start, start_end) = (start as usize, (start + len) as usize);
-        for &p in pages {
-            let Some((a, b)) = cut(start, start_end, p, p + page) else { continue };
-            let host = copy.host_bytes(a, b);
-            let title = &mut title[..host.len()];
-            if !t.unchanged(a, b) || !crate::host::read_into(a as *const u8, title) {
-                continue;
-            }
-            compared += 1;
-            if *host != *title && t.unchanged(a, b) {
-                differing += 1;
-            }
-            let digest = crate::copy_back_race::digest;
-            end.insert((Arc::as_ptr(copy) as usize, a), (digest(host), digest(title)));
-        }
-    }
-    *check.end.lock().unwrap_or_else(|e| e.into_inner()) = end;
-    STATS[END_COMPARED].fetch_add(compared, Relaxed);
-    STATS[END_DIFFERING].fetch_add(differing, Relaxed);
-    END_NS.with(|n| n.set(n.get() + started.elapsed().as_nanos() as u64));
-}
 
 
 

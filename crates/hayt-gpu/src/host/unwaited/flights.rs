@@ -204,35 +204,8 @@ fn with() -> u32 {
     })
 }
 
-/// mac: whether the texture uploads beside the submission left never
-/// finish it (`HAYT_FLIGHTS_WITH=alias,uploads`, E2b of
-/// `notes/overlap-stages-design.md`, or `alias,uploads2`, E2c).
-pub(crate) fn with_uploads() -> bool {
-    #[cfg(test)]
-    if FORCED_UPLOADS.load(Relaxed) || FORCED_UPLOADS2.load(Relaxed) {
-        return with_alias();
-    }
-    on() && with() & (UPLOADS_BIT | UPLOADS2_BIT) != 0
-}
 
-/// mac: whether that is E2c's rule (`HAYT_FLIGHTS_WITH=alias,uploads2`):
-/// textures read beside it only where they changed and the GPU cannot be
-/// writing them, the others brought up after its finish where its landing
-/// told their trackers; clean copies' asks set aside
-/// (`crate::flights::Beside`, `crate::flights::Stash`).
-pub(crate) fn with_uploads2() -> bool {
-    #[cfg(test)]
-    if FORCED_UPLOADS2.load(Relaxed) {
-        return with_alias();
-    }
-    on() && with() & UPLOADS2_BIT != 0
-}
 
-/// E2b's rule (`uploads`, not `uploads2`): the footprint works out its
-/// [`Footprint::upload`].
-fn with_reach() -> bool {
-    with_uploads() && !with_uploads2()
-}
 
 /// Whether flights take zero-copy title buffers (`HAYT_FLIGHTS_WITH=alias`).
 pub(crate) fn with_alias() -> bool {
@@ -243,220 +216,6 @@ pub(crate) fn with_alias() -> bool {
     on() && with() & 1 != 0
 }
 
-/// mac: whether a declaration of what shaders write in an aliased copy is
-/// made beside the submission left and noted at its own finish
-/// (`HAYT_FLIGHTS_WITH=alias,writes`, E3 of
-/// `notes/overlap-stages-design.md`).
-pub(crate) fn with_writes() -> bool {
-    #[cfg(test)]
-    if FORCED_WRITES.load(Relaxed) {
-        return with_alias();
-    }
-    on() && with() & 2 != 0
-}
-
-
-
-
-
-
-static FOOTPRINTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// With `uploads2` (E2c), since the last frame line, indices below: checks
-/// beside it, the textures in them; of those, changed since their last
-/// upload (looked at), kept for after its finish (changed in an aliased
-/// region, not tracked), read beside it; after its finish: landings of
-/// checks, their trackers asked again, textures not asked as no texture
-/// page was marked since the check, brought up as told (unchanged at the
-/// check, read beside it), uploaded of those, kept ones uploaded, the
-/// landings' microseconds; clean copies' asks set aside, made after its
-/// finish, the microseconds that took, and asks lost (never made: 0).
-static U2: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
-const U2_LOST: usize = 17;
-
-
-
-
-
-
-/// mac (E2c): asks set aside that were never looked at again (0 if the
-/// rules hold: every path finishes the one left before its last flush).
-pub(crate) fn lost(asks: usize) {
-    U2[U2_LOST].fetch_add(asks as u64, Relaxed);
-}
-
-
-/// What the submission left may write or will write once it is finished,
-/// read from it under the submission lock when first needed.
-pub(in crate::host) struct Footprint {
-    /// Title memory its landing may change (`crate::flights::Landing`):
-    /// with programs that use title memory (they write copies at addresses
-    /// they compute) every copy and all of it; else its declared ranges,
-    /// the copies below whole, its read-backs and texture copy-backs, its
-    /// bottom-of-pipe writes and the fences behind it; and the other
-    /// addresses of those pages.
-    landing: crate::flights::Landing,
-    /// Copies its heaps view for unordered access (their shaders may write
-    /// them with no list declaring it). mac: as the walk names them, or as
-    /// the censuses keep them (`HAYT_FLIGHTS_FOOTPRINT=fast`).
-    written: footprint::Written,
-    /// Title memory whose copies hold shader writes kept from it
-    /// (`crate::memory::kept`): a refresh there drops them.
-    kept: crate::flights::Spans,
-    /// mac: with `HAYT_FLIGHTS_WITH=alias,uploads` (E2b): what the
-    /// texture uploads beside it may not read before it is finished, and
-    /// the count of links between addresses (`crate::watch::links_made`)
-    /// its other addresses were found at.
-    upload: Option<Mutex<(u64, crate::flights::UploadReach)>>,
-}
-
-/// The pages that show a page of what `reach` names at another address.
-fn others_of(reach: &crate::flights::UploadReach) -> crate::flights::Spans {
-    let mut pages = Vec::new();
-    crate::watch::shown_elsewhere(reach.declared.iter().chain(reach.heaps.iter()), &mut pages);
-    let mut others = crate::flights::Spans::default();
-    for page in pages {
-        others.add(page, page + crate::watch::PAGE);
-    }
-    others.join();
-    others
-}
-
-impl Footprint {
-    /// E2b's [`Footprint::upload`] of `left`: the pages of its declared and
-    /// landing ranges and bottom-of-pipe writes, of what its heaps' views
-    /// for unordered access reach (`crate::bindless::written_ranges`), and
-    /// their other addresses; everything with title-memory programs.
-    fn upload_of(left: &Left) -> Mutex<(u64, crate::flights::UploadReach)> {
-        let mut reach = crate::flights::UploadReach { every: left.memory, ..Default::default() };
-        let links = crate::watch::links_made();
-        if !left.memory {
-            let page = crate::watch::PAGE;
-            for &(at, end) in &left.declared {
-                reach.declared.add_pages(at, end, page);
-            }
-            for &(at, n) in &left.writes {
-                reach.declared.add_pages(at as usize, (at + n) as usize, page);
-            }
-            for heap in &left.ran.heaps {
-                crate::bindless::written_ranges(heap, |from, to| reach.heaps.add_pages(from as usize, to as usize, page));
-            }
-            reach.declared.join();
-            reach.heaps.join();
-            reach.others = others_of(&reach);
-        }
-        Mutex::new((links, reach))
-    }
-
-    fn of(left: &Left) -> Footprint {
-        // mac: each part timed and counted for the flights line
-        // (`footprint::Walked`).
-        let mut clock = footprint::Clock::start();
-        let mut walked = footprint::Walked { heaps: left.ran.heaps.len(), every: left.memory, ..Default::default() };
-        let mut written = std::collections::HashSet::new();
-        let mut spans = crate::flights::Spans::default();
-        for heap in &left.ran.heaps {
-            let mut unordered = 0;
-            let hulls = crate::bindless::written(heap, |copy| {
-                unordered += 1;
-                if written.insert(std::sync::Arc::as_ptr(copy) as usize) {
-                    let (start, len) = copy.range();
-                    spans.add(start as usize, (start + len) as usize);
-                }
-            });
-            walked.hulls += hulls;
-            walked.unordered += unordered;
-        }
-        walked.ns[footprint::HEAPS] = clock.lap();
-        for &(at, end) in &left.declared {
-            spans.add(at, end);
-        }
-        for &(at, n) in &left.writes {
-            spans.add(at as usize, (at + n) as usize);
-        }
-        spans.join();
-        walked.ns[footprint::JOIN] = clock.lap();
-        let mut pages = Vec::new();
-        crate::watch::shown_elsewhere(spans.iter(), &mut pages);
-        walked.pages = pages.len();
-        let mut others = crate::flights::Spans::default();
-        for page in pages {
-            others.add(page, page + crate::watch::PAGE);
-        }
-        others.join();
-        walked.ns[footprint::OTHERS] = clock.lap();
-        let kept = footprint::kept();
-        walked.ns[footprint::KEPT] = clock.lap();
-        // mac: E2b only; E2c asks nothing of it for the uploads.
-        let upload = with_reach().then(|| Footprint::upload_of(left));
-        walked.ns[footprint::UPLOAD] = clock.lap();
-        (walked.copies, walked.spans) = (written.len(), spans.len());
-        walked.distinct = footprint::distinct(&left.ran.heaps).len();
-        footprint::walked(&walked);
-        Footprint {
-            landing: crate::flights::Landing { every: left.memory, spans, others },
-            written: footprint::Written::Walked(written),
-            kept,
-            upload,
-        }
-    }
-
-
-
-}
-
-/// The footprint of the submission left, shared by the preparation beside
-/// it ([`Beside`]) and that preparation's refreshes ([`landing`]); worked
-/// out when first asked for, and done with once it is finished.
-pub(crate) struct Shared {
-    done: std::sync::atomic::AtomicBool,
-    footprint: OnceLock<Footprint>,
-}
-
-impl Shared {
-    fn footprint(&self) -> &Footprint {
-        self.footprint.get_or_init(|| {
-            // mac: timed for the uploads' part of the flights line.
-            let started = Instant::now();
-            let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-            footprint::left_locked(started.elapsed());
-            // mac: walked, or with `HAYT_FLIGHTS_FOOTPRINT=fast` from
-            // what the censuses keep (`=verify`: both, the walk's taken).
-            let footprint = left.as_ref().map_or_else(
-                || Footprint { landing: crate::flights::Landing { every: true, ..Default::default() }, ..Footprint::empty() },
-                footprint::worked_out,
-            );
-            drop(left);
-            FOOTPRINTS[0].fetch_add(1, Relaxed);
-            FOOTPRINTS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-            footprint
-        })
-    }
-
-    /// What its landing may change (`crate::flights::asked`).
-    pub(crate) fn landing(&self) -> &crate::flights::Landing {
-        &self.footprint().landing
-    }
-}
-
-thread_local! {
-    /// The submission left while this thread prepares the next one beside
-    /// it (under the submission lock): set by [`Host::submissions_beside`],
-    /// let go with its [`Beside`].
-    static NOW: std::cell::RefCell<Option<std::sync::Arc<Shared>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// mac: while this thread prepares a submission beside the one left and
-/// that one is not finished yet: its footprint, worked out now, so that
-/// asks for clean copies its landing may tell are kept for after it
-/// (`crate::flights::asked`; the stale reads it ends are in
-/// `notes/overlap-stages-design.md`, "E2: the run"). Asked before a heap's
-/// lock is taken: working it out takes the heaps' locks.
-pub(crate) fn landing() -> Option<std::sync::Arc<Shared>> {
-    let now = NOW.with(|n| n.borrow().clone()).filter(|s| !s.done.load(Acquire))?;
-    now.footprint();
-    Some(now)
-}
 
 
 
@@ -465,17 +224,27 @@ pub(crate) fn landing() -> Option<std::sync::Arc<Shared>> {
 
 
 
-impl Footprint {
-    fn empty() -> Footprint {
-        Footprint {
-            landing: Default::default(),
-            written: footprint::Written::Walked(Default::default()),
-            kept: Default::default(),
-            upload: with_reach()
-                .then(|| Mutex::new((0, crate::flights::UploadReach { every: true, ..Default::default() }))),
-        }
-    }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

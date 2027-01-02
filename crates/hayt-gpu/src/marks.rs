@@ -42,8 +42,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// How image reads of heap texture views are marked (`HAYT_READ_MARKS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,137 +144,19 @@ pub(crate) struct HostDraw {
 
 
 
-/// The slots the host marked as read for submissions since the last
-/// [`take_for_reads`] and since the last [`take_since`].
-static HANDED: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
-
-/// Counts for the line since the last one: lists handed over, slots
-/// handed over, verify checks (submissions), slots shaders marked in the
-/// verify bits, of them not worked out by the host.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-const CHECKS: usize = 2;
-const VERIFY_MARKED: usize = 3;
-const MISSED: usize = 4;
 
 
-/// Per heap slot, under `verify`: the presented frame plus one of the last
-/// submission whose lists the host marked it for (0: never).
-fn worked_out() -> &'static [AtomicU32] {
-    static AT: OnceLock<Box<[AtomicU32]>> = OnceLock::new();
-    AT.get_or_init(|| (0..hayt_shader::emit::HEAP_VIEWS).map(|_| AtomicU32::new(0)).collect())
-}
 
 
-/// The slots handed over since the last call, for `crate::shadow::take_reads`.
-pub(crate) fn take_for_reads() -> Vec<u32> {
-    std::mem::take(&mut HANDED.lock().unwrap_or_else(|e| e.into_inner()).0)
-}
 
 
-/// The presented frame.
-fn frame() -> u64 {
-    crate::queue::presented()
-}
 
 
-/// Under `verify`, after a submission: `bits`, the verify read marks
-/// (`hayt_shader::emit::VIEW_READS_VERIFY`, one bit a heap slot), are
-/// checked against the slots the host worked out within the last two
-/// presented frames, counted, and cleared; returns the slots they name,
-/// which are then taken as read marks.
-pub(crate) fn check(bits: &mut [u32]) -> Vec<u32> {
-    let now = frame();
-    let table = worked_out();
-    let mut marked = Vec::new();
-    let mut missed: Vec<u32> = Vec::new();
-    for (w, word) in bits.iter_mut().enumerate() {
-        let mut x = std::mem::take(word);
-        while x != 0 {
-            let slot = w as u32 * 32 + x.trailing_zeros();
-            x &= x - 1;
-            marked.push(slot);
-            let at = table.get(slot as usize).map_or(0, |a| a.load(Relaxed));
-            if !recent(at, now) {
-                missed.push(slot);
-            }
-        }
-    }
-    COUNTS[CHECKS].fetch_add(1, Relaxed);
-    COUNTS[VERIFY_MARKED].fetch_add(marked.len() as u64, Relaxed);
-    if !missed.is_empty() {
-        let before = COUNTS[MISSED].fetch_add(missed.len() as u64, Relaxed);
-        if before == 0 {
-            tracing::warn!(
-                missed = missed.len(),
-                first = ?&missed[..missed.len().min(8)],
-                "HAYT_READ_MARKS=verify: shaders read heap texture views the host did not work out (must be 0)"
-            );
-        }
-    }
-    marked
-}
 
-/// Whether a slot worked out at stored frame `at` (0: never) counts for a
-/// read checked at presented frame `now`: within the last two frames, or
-/// noted at a later one (another thread's).
-fn recent(at: u32, now: u64) -> bool {
-    at != 0 && u64::from(at - 1) + 2 >= now
-}
 
-/// The line since the last one (every 5 s or so, from
-/// `crate::shadow::take_reads`), when the host sets read marks.
-pub(crate) fn maybe_line() {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    static FRAME: AtomicU64 = AtomicU64::new(0);
-    if !host_on() {
-        return;
-    }
-    let now = std::time::Instant::now();
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        match *last {
-            Some(at) if now.duration_since(at).as_secs() < 5 => return,
-            None => {
-                *last = Some(now);
-                FRAME.store(frame(), Relaxed);
-                return;
-            }
-            _ => *last = Some(now),
-        }
-    }
-    let f = frame();
-    let frames = f.saturating_sub(FRAME.swap(f, Relaxed)).max(1) as f64;
-    let counts: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    let total = MISSED_TOTAL.fetch_add(counts[MISSED], Relaxed) + counts[MISSED];
-    tracing::info!("{}", line(frames, counts, total, read_marks() == ReadMarks::Verify));
-}
 
-/// Of `verify`'s slots not worked out, since the start.
-static MISSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// The line's text: per frame over `frames` frames.
-fn line(frames: f64, counts: [u64; 8], total: u64, verify: bool) -> String {
-    let [lists, slots, checks, marked, missed, draws, failed, micros] = counts;
-    let mut text = format!(
-        "read marks by the host (HAYT_READ_MARKS={}): {:.1} slots/frame in {:.1} lists/frame; {:.1} draws/frame \
-         read title memory for theirs at the submission, in {:.2} ms/frame, {failed} programs not worked out \
-         (a view or memory not there)",
-        if verify { "verify" } else { "host" },
-        slots as f64 / frames,
-        lists as f64 / frames,
-        draws as f64 / frames,
-        micros as f64 / 1e3 / frames
-    );
-    if verify {
-        text += &format!(
-            "; verify: {:.1} slots/frame marked by shaders in {:.1} checks/frame, {missed} not worked out (since \
-             the start {total}, must be 0)",
-            marked as f64 / frames,
-            checks as f64 / frames
-        );
-    }
-    text
-}
+
 
 #[cfg(test)]
 mod tests {

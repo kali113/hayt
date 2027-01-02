@@ -1922,66 +1922,10 @@ pub(crate) fn census_batch() -> bool {
     })
 }
 
-/// Whether block-compressed host textures are made castable only to their
-/// sRGB partner (`crate::resource::castable_metal`):
-/// Metal views block-compressed memory only in its own compression and
-/// aborts the process (SIGABRT `0x80000101`) on a view in another; Series
-/// A title can reuse BC5 memory as BC7. Such memory then gets its
-/// own host texture, as on hosts that refuse castable lists, and a copy that
-/// asked for a same-family cast (BC5 UNORM as SNORM) no longer finds it in the
-/// list. Only with `HAYT_METAL_BC_CASTS=1` and under Wine (`wine`, asked
-/// only then), read once (at the first colour host texture).
-pub(crate) fn metal_bc_casts(wine: impl FnOnce() -> bool) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = bc_casts_rule(std::env::var("HAYT_METAL_BC_CASTS").ok().as_deref());
-        let on = asked && wine();
-        if on {
-            tracing::info!(
-                "HAYT_METAL_BC_CASTS=1: block-compressed host textures are castable only to their sRGB partner; \
-                 memory viewed in another compression gets its own host texture"
-            );
-        } else if asked {
-            tracing::warn!("HAYT_METAL_BC_CASTS=1 does nothing outside Wine");
-        }
-        on
-    })
-}
 
 
 
-/// Whether a write snapshot keeps only
-/// the bytes each declared GPU write newly covers
-/// (`crate::snapshot_spans::Spans`), instead of merging overlapping
-/// declarations into one segment copied again whenever it grows. Only for
-/// unmarked writes (marked ones keep no snapshot). Only with
-/// `HAYT_SNAPSHOT_SPANS=1`, read once.
-///
-/// mac: `HAYT_AB=HAYT_SNAPSHOT_SPANS` (`crate::ab`): a snapshot keeps
-/// the form its first capture took until copy-back empties it
-/// (`crate::shadow::Shadow::writing`), so a flip changes the next ones.
-pub(crate) fn snapshot_spans() -> bool {
-    #[cfg(test)]
-    if tests::SPANS_HERE.with(std::cell::Cell::get) {
-        return true;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let on = spans_rule(std::env::var("HAYT_SNAPSHOT_SPANS").ok().as_deref());
-        if on {
-            tracing::info!(
-                "HAYT_SNAPSHOT_SPANS=1: write snapshots copy only the bytes no earlier declaration of the submission took"
-            );
-        }
-        on
-    });
-    crate::ab::flag("HAYT_SNAPSHOT_SPANS", a, |v| spans_rule(Some(v)))
-}
 
-/// `HAYT_SNAPSHOT_SPANS`'s rule: on only for `1`.
-fn spans_rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
 
 /// Whether descriptor heap syncs (`crate::descriptor::sync_heaps`,
 /// `crate::descriptor::host::sync_fast`) scan dirty pages in parallel with
@@ -2010,43 +1954,10 @@ fn heap_sync_fast_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// Whether marked and snapshot copy-backs scan 8 bytes at a time, batch
-/// marked-page tracker and guard locks, and write back only coalesced changed
-/// byte spans (`crate::copy_back_spans`, `crate::shadow::copy_back_fast`).
-/// Worker splitting stays under `HAYT_COPY_BACK_SPLIT`. Off unless
-/// `HAYT_COPY_BACK_SPANS=1`.
-///
-/// mac: `HAYT_AB=HAYT_COPY_BACK_SPANS` (`crate::ab`): read per copy-back
-/// call, and both sides leave `Shadow` and page guards in the same state.
-pub(crate) fn copy_back_spans() -> bool {
-    #[cfg(test)]
-    if tests::COPY_BACK_SPANS_HERE.with(std::cell::Cell::get) {
-        return true;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let on = copy_back_spans_rule(std::env::var("HAYT_COPY_BACK_SPANS").ok().as_deref());
-        if on {
-            tracing::info!(
-                "HAYT_COPY_BACK_SPANS=1: marked and snapshot copy-backs word-scan pages, batch marked-page guard locks, and write back only changed byte spans"
-            );
-        }
-        on
-    });
-    crate::ab::flag("HAYT_COPY_BACK_SPANS", a, |v| copy_back_spans_rule(Some(v)))
-}
-
-/// `HAYT_COPY_BACK_SPANS`'s rule: on only for `1`.
-fn copy_back_spans_rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
 
 
 
-/// `HAYT_METAL_BC_CASTS`'s rule: on only for `1`.
-fn bc_casts_rule(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
+
 
 
 /// What a heap sync does with a slot it finds rewritten with a view of a
@@ -2572,54 +2483,8 @@ impl AliasPhysical {
     }
 }
 
-/// mac: `HAYT_WITHHELD_COPIES` (`notes/alias-physical-debug.md`, "Withheld
-/// writes"): which ranges written by programs using title memory stop being
-/// written through an alias (`HAYT_ALIAS_BUFFERS`) or a view
-/// (`HAYT_ALIAS_PHYSICAL=gpu`) and get a host copy instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WithheldCopies {
-    /// Unset, empty or `0`: none, as before (withheld writes through an
-    /// alias or a view are in title memory and stay).
-    Off,
-    /// `1`: a range in which a withheld write landed in title memory, from
-    /// then on (carved at the submission's finish).
-    Evidence,
-    /// `all`: every range such a program binds for unordered access through
-    /// a root view, before it is bound, whether its writes are withheld or
-    /// not (for comparison).
-    All,
-}
 
-/// [`WithheldCopies`], read once.
-pub(crate) fn withheld_copies() -> WithheldCopies {
-    static RULE: OnceLock<WithheldCopies> = OnceLock::new();
-    *RULE.get_or_init(|| {
-        let value = std::env::var("HAYT_WITHHELD_COPIES").ok();
-        let rule = withheld_copies_rule(value.as_deref());
-        if rule != WithheldCopies::Off {
-            tracing::info!(
-                "HAYT_WITHHELD_COPIES={}: {} gets a host copy, never an alias or a view, so that what \
-                 programs using title memory write while it is withheld stays out of title memory; frame line \
-                 'withheld writes'",
-                value.as_deref().unwrap_or_default().trim(),
-                if rule == WithheldCopies::All {
-                    "every range such a program binds for unordered access through a root view"
-                } else {
-                    "a range in which a withheld write landed in title memory, from then on,"
-                }
-            );
-        }
-        rule
-    })
-}
 
-fn withheld_copies_rule(value: Option<&str>) -> WithheldCopies {
-    match value.map(str::trim) {
-        Some("1") => WithheldCopies::Evidence,
-        Some("all") => WithheldCopies::All,
-        _ => WithheldCopies::Off,
-    }
-}
 
 /// [`AliasPhysical`], read once (at the title's first `xmem` call that asks).
 /// Any other value gives the counts alone, with a warning.

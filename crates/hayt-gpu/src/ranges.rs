@@ -13,35 +13,6 @@ use std::fmt;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ranges(Vec<(usize, usize)>);
 
-impl Ranges {
-    /// The ranges, in order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.0.iter().copied()
-    }
-
-    /// Adds `[from, to)`, joined with the ranges that overlap it or lie
-    /// within `gap` bytes of it (the bytes between are then in the set).
-    pub(crate) fn insert(&mut self, from: usize, to: usize, gap: usize) {
-        if from >= to {
-            return;
-        }
-        // The ranges to join: those ending within `gap` of `from` on, and
-        // starting within `gap` of `to` before.
-        let first = self
-            .0
-            .partition_point(|&(_, e)| e.saturating_add(gap) < from);
-        let last = first + self.0[first..].partition_point(|&(s, _)| s <= to.saturating_add(gap));
-        if first == last {
-            self.0.insert(first, (from, to));
-            return;
-        }
-        self.0[first] = (self.0[first].0.min(from), self.0[last - 1].1.max(to));
-        self.0.drain(first + 1..last);
-    }
-
-
-
-}
 
 
 /// How many of a submission's largest refresh ranges are logged.

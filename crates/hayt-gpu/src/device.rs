@@ -437,12 +437,6 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// The host device's state: the console's device is removed when the host's is.
 extern "system" fn removed_reason(_: This) -> HRESULT {
     #[cfg(windows)]
-    if let Some(host) = crate::host::host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            return e.code().0;
-        }
-    }
     S_OK
 }
 

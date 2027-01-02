@@ -100,7 +100,7 @@ fn build() -> &'static [u8; 32] {
 fn host_wave32() -> bool {
     #[cfg(windows)]
     {
-        crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
+        true
     }
     #[cfg(target_os = "macos")]
     {

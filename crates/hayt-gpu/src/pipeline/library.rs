@@ -46,12 +46,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(windows)]
-use std::sync::Condvar;
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 #[cfg(windows)]
-use windows::core::{HSTRING, Interface, PCWSTR};
+use windows::core::HSTRING;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -115,70 +114,12 @@ unsafe impl Send for Shared {}
 #[cfg(windows)]
 unsafe impl Sync for Shared {}
 
-/// Pipelines a library must have refused as stale before it is replaced.
-#[cfg(windows)]
-const STALE_MIN: u64 = 32;
 
-/// Whether a library that refused `stale` pipelines whose stored entries did
-/// not load, and loaded `loaded`, is replaced by a new one: once at least
-/// `STALE_MIN` were stale, and more of them than loaded. A few stale entries
-/// leave the library as it is, since it also holds the pipelines of places
-/// the run has not been to; when most of what the run asked of it did not
-/// load, those likely do not load either.
-#[cfg(windows)]
-fn worn_out(stale: u64, loaded: u64) -> bool {
-    stale >= STALE_MIN && stale > loaded
-}
 
-/// Names one thread at a time holds.
-#[cfg(windows)]
-struct Names {
-    held: Mutex<Option<HashSet<String>>>,
-    released: Condvar,
-}
 
-/// A name held until this is dropped.
-#[cfg(windows)]
-struct Held<'a> {
-    names: &'a Names,
-    name: &'a str,
-}
 
-#[cfg(windows)]
-impl Names {
-    const fn new() -> Names {
-        Names {
-            held: Mutex::new(None),
-            released: Condvar::new(),
-        }
-    }
 
-    /// Holds `name`, once no other thread does.
-    fn hold<'a>(&'a self, name: &'a str) -> Held<'a> {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        while held.as_ref().is_some_and(|h| h.contains(name)) {
-            held = self.released.wait(held).unwrap_or_else(|e| e.into_inner());
-        }
-        held.get_or_insert_default().insert(name.to_owned());
-        Held { names: self, name }
-    }
-}
 
-#[cfg(windows)]
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        let mut held = self.names.held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(h) = held.as_mut() {
-            h.remove(self.name);
-        }
-        drop(held);
-        self.names.released.notify_all();
-    }
-}
-
-/// Pipelines being loaded, or made and stored.
-#[cfg(windows)]
-static NAMES: Names = Names::new();
 
 #[cfg(windows)]
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -198,21 +139,7 @@ fn library() -> Option<&'static Shared> {
     static LIBRARY: OnceLock<Option<Shared>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let read = |file| DIR.get().and_then(|d| crate::read_file(&d.join(file)).ok());
-            let blob = DIR.get().map_or_else(Blob::default, |d| Blob::load(d));
-            let tag = tag(blob.bytes());
-            let mut library = open(&device, blob);
-            // The pre-build's list, if it was saved with these bytes.
-            if let (Some(l), Some(list)) = (library.as_mut(), read(PREBUILT_FILE))
-                && !l._blob.bytes().is_empty()
-            {
-                l.prebuilt = listed(&list, &tag);
-            }
-            if library.is_none() {
-                tracing::warn!("no host pipeline library: pipelines are not kept");
-            }
-            library.map(|l| Shared::new(device, l))
+            return None;
         })
         .as_ref()
 }
@@ -226,10 +153,6 @@ fn library() -> Option<&'static Shared> {
 const MAGIC: &[u8; 4] = b"VPL2";
 #[cfg(windows)]
 const HEAD: usize = 16;
-#[cfg(windows)]
-const OLD_MAGIC: &[u8; 4] = b"VPL1";
-#[cfg(windows)]
-const OLD_HEAD: usize = 12;
 
 #[cfg(windows)]
 fn checksum(data: &[u8]) -> u64 {
@@ -249,30 +172,7 @@ fn mark(blob: &[u8]) -> [u8; HEAD] {
     head
 }
 
-/// Where the library bytes of a sealed file start (after a mark of now or
-/// of before), or `None` if the mark or checksum is wrong. Not every host
-/// checks the bytes itself (D3DMetal accepts any), so a damaged file is
-/// refused here before the host sees it.
-#[cfg(windows)]
-fn sealed(file: &[u8]) -> Option<usize> {
-    let (head, sum) = match file.get(..4)? {
-        m if m == MAGIC => (HEAD, file.get(8..HEAD)?),
-        m if m == OLD_MAGIC => (OLD_HEAD, file.get(4..OLD_HEAD)?),
-        _ => return None,
-    };
-    let sum = u64::from_le_bytes(sum.try_into().ok()?);
-    (sum == checksum(&file[head..])).then_some(head)
-}
 
-/// The library bytes of a sealed file read into memory, or `None` if the
-/// mark or checksum is wrong. The bytes stay in the file's buffer, with the
-/// mark taken off the front of it.
-#[cfg(windows)]
-fn unseal(mut file: Vec<u8>) -> Option<Vec<u8>> {
-    let head = sealed(&file)?;
-    file.drain(..head);
-    Some(file)
-}
 
 /// Whether the library file is mapped, not read into memory, and saved
 /// through a mapping of the file it is saved to (on by default;
@@ -348,14 +248,6 @@ impl Mapped {
         })
     }
 
-    /// The file at `path`, mapped for reading; `None` if it is not there,
-    /// is empty or cannot be mapped. Opened as the standard library opens a
-    /// file to read, so others may still read, rename and delete it.
-    fn open(path: &std::path::Path) -> Option<Mapped> {
-        let file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        Mapped::map(file, len, false)
-    }
 
     /// A new file of `len` bytes at `path` (replacing what is there),
     /// mapped for writing.
@@ -371,10 +263,6 @@ impl Mapped {
         Mapped::map(file, len, true)
     }
 
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the view holds `len` readable bytes until dropped.
-        unsafe { std::slice::from_raw_parts(self.at.Value.cast(), self.len) }
-    }
 
     /// Only for a view made by [`Mapped::create`].
     fn bytes_mut(&mut self) -> &mut [u8] {
@@ -410,116 +298,8 @@ impl Default for Blob {
     }
 }
 
-#[cfg(windows)]
-impl Blob {
-    /// The library file in `dir`, after a library a save left beside it
-    /// ([`NEXT_FILE`]) took its place; empty if there is none or it is
-    /// damaged.
-    fn load(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        take_next(dir);
-        if mapped()
-            && let Some(file) = Mapped::open(&path)
-        {
-            match sealed(file.bytes()) {
-                Some(HEAD) => return Blob::Mapped(file),
-                // The mark before: the library starts 12 bytes in, at an
-                // address no host is promised to read well, so it is read
-                // into memory (once; the next save writes the mark of now).
-                Some(_) => {}
-                None => return Blob::default(),
-            }
-        }
-        let read = crate::read_file(&path).ok().and_then(unseal);
-        Blob::Held(read.unwrap_or_default())
-    }
 
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Blob::Held(bytes) => bytes,
-            Blob::Mapped(file) => &file.bytes()[HEAD..],
-        }
-    }
-}
 
-/// A library a save left beside the library file takes the file's place
-/// (before it is mapped, when nothing holds it).
-#[cfg(windows)]
-fn take_next(dir: &std::path::Path) {
-    let next = dir.join(NEXT_FILE);
-    if next.exists() && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
-        tracing::warn!("the host pipeline library saved last could not take the old one's place");
-    }
-}
-
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-#[cfg(windows)]
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // The `windows` binding hands the method the pointer of the slice it
-        // is given, and the pointer of an empty Rust slice is dangling rather
-        // than null. D3DMetal 3.0 reads any non-null pointer as a serialized
-        // blob, even at length zero, and refuses it, so the fallback that
-        // starts an empty library fails too and a run is left with no host
-        // pipeline library at all. The method's blob is optional, so an empty
-        // library is made through the vtable with a null pointer. (Measured on
-        // an M5 Pro with CrossOver 26.3's D3DMetal 3.0.)
-        let data = if bytes.is_empty() {
-            core::ptr::null()
-        } else {
-            bytes.as_ptr().cast::<core::ffi::c_void>()
-        };
-        let mut raw = core::ptr::null_mut();
-        // SAFETY: `device` is a live device, and `bytes` outlives the call
-        // because the blob is kept beside the library. A null pointer with
-        // size 0 is what the method documents for "no initial data".
-        unsafe {
-            (device.vtable().CreatePipelineLibrary)(
-                device.as_raw(),
-                data,
-                bytes.len(),
-                &ID3D12PipelineLibrary::IID,
-                &mut raw,
-            )
-            .ok()?;
-            ID3D12PipelineLibrary::from_raw(raw).cast()
-        }
-    };
-    if !blob.bytes().is_empty() {
-        let started = std::time::Instant::now();
-        match make(blob.bytes()) {
-            Ok(library) => {
-                let ms = started.elapsed().as_millis() as u64;
-                let (bytes, mapped) = (blob.bytes().len(), matches!(blob, Blob::Mapped(_)));
-                tracing::info!(bytes, mapped, ms, "host pipeline library loaded");
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: 0,
-                    prebuilt: HashSet::new(),
-                    prebuilt_changed: false,
-                });
-            }
-            Err(e) => {
-                tracing::info!(error = %e, "host pipeline library rejected; starting an empty one")
-            }
-        }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
-    }
-    // The rejected bytes are let go (a mapped file unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = make(&[]).ok()?;
-    Some(Library {
-        library,
-        _blob: Blob::default(),
-        added: 0,
-        prebuilt: HashSet::new(),
-        prebuilt_changed: false,
-    })
-}
 
 /// What the pre-build's list holds for: the library's bytes, and what
 /// names its pipelines (the translation, as the shader cache keys it; the
@@ -556,15 +336,6 @@ fn list(tag: &str, keys: &HashSet<String>) -> String {
         .join("\n")
 }
 
-/// The keys of a saved list, if it holds for `tag` (else none).
-fn listed(list: &[u8], tag: &str) -> HashSet<String> {
-    let list = String::from_utf8_lossy(list);
-    let mut lines = list.lines();
-    match lines.next() == Some(tag) {
-        true => lines.map(str::to_owned).collect(),
-        false => HashSet::new(),
-    }
-}
 
 const METAL_PREBUILT_FILE: &str = "prebuilt-metal-pipelines.txt";
 
@@ -895,131 +666,12 @@ pub(crate) fn note_prebuilt_kind(key: String, is_compute: bool) {
     }
 }
 
-/// A pipeline's name in the library: the hash of what its host
-/// description holds.
-#[cfg(windows)]
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root]
-        .into_iter()
-        .chain(code.iter().copied())
-        .chain([state.as_bytes()])
-    {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
-    }
-    h.finalize().to_hex()[..32].to_owned()
-}
 
-/// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored. A
-/// name asked for by several threads is loaded or made by one at a time
-/// (the others then find it in the library); different names overlap.
-#[cfg(windows)]
-pub(crate) fn pipeline(
-    name: &str,
-    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
-    #[cfg(feature = "diagnostics")]
-    LAST.set(Some((name.to_owned(), true)));
-    let Some(library) = library() else {
-        MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
-    };
-    library.pipeline(name, load, create)
-}
 
 #[cfg(windows)]
 impl Shared {
-    fn new(device: ID3D12Device1, l: Library) -> Shared {
-        Shared {
-            device,
-            loads: l.library.clone(),
-            opened_with_pipelines: !l._blob.bytes().is_empty(),
-            loaded: AtomicU64::new(0),
-            stale: AtomicU64::new(0),
-            fresh: OnceLock::new(),
-            kept: Mutex::new(Vec::new()),
-            state: Mutex::new(l),
-        }
-    }
 
-    /// `pipeline`, from this library.
-    fn pipeline(
-        &self,
-        name: &str,
-        load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-        create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-    ) -> windows::core::Result<ID3D12PipelineState> {
-        let wide = HSTRING::from(name);
-        let _held = NAMES.hold(name);
-        // Outside the lock: loads take up to seconds, and a save holds the
-        // lock for as long as it serialises. The libraries' blobs live as
-        // long as they do, which are never dropped. A new library first:
-        // all it holds was made in this run.
-        if let Some(fresh) = self.fresh.get()
-            && let Ok(pso) = load(fresh, PCWSTR(wide.as_ptr()))
-        {
-            LOADED.fetch_add(1, Ordering::Relaxed);
-            return Ok(pso);
-        }
-        if let Ok(pso) = load(&self.loads, PCWSTR(wide.as_ptr())) {
-            LOADED.fetch_add(1, Ordering::Relaxed);
-            self.loaded.fetch_add(1, Ordering::Relaxed);
-            // A new library gets it at the next save (one started meanwhile
-            // misses it, and the next run makes it).
-            if self.fresh.get().is_some() {
-                let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-                kept.push((wide, pso.clone()));
-            }
-            return Ok(pso);
-        }
-        // Compiled outside the lock: compiles take up to seconds.
-        #[cfg(feature = "diagnostics")]
-        LAST.set(Some((name.to_owned(), false)));
-        let pso = create()?;
-        MADE.fetch_add(1, Ordering::Relaxed);
-        let mut l = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a live pipeline; a name already stored (a description that
-        // differs) is refused, which leaves the library as it was.
-        if unsafe { l.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-            l.added += 1;
-        } else if self.opened_with_pipelines && self.fresh.get().is_none() {
-            // The name is in the library as opened (one stored in this run
-            // loads), but did not load with the description it is the hash
-            // of: the library never holds this pipeline again.
-            let stale = self.stale.fetch_add(1, Ordering::Relaxed) + 1;
-            if worn_out(stale, self.loaded.load(Ordering::Relaxed)) {
-                self.replace(&mut l, &wide, &pso);
-            }
-        }
-        Ok(pso)
-    }
 
-    /// Puts a new library, with `pso` stored in it, in the place of the one
-    /// opened, whose entries more often did not load than loaded. The stale
-    /// pipelines before `pso` are not in it: the next run makes and stores
-    /// them.
-    fn replace(&self, l: &mut Library, name: &HSTRING, pso: &ID3D12PipelineState) {
-        let Some(fresh) = open(&self.device, Default::default()).map(|f| f.library) else {
-            return;
-        };
-        tracing::warn!(
-            stale = self.stale.load(Ordering::Relaxed),
-            loaded = self.loaded.load(Ordering::Relaxed),
-            "host pipelines stored in the library do not load; a new library replaces it"
-        );
-        l.library = fresh.clone();
-        // The pre-build's list holds for the bytes of the library as opened.
-        l.prebuilt.clear();
-        l.prebuilt_changed = false;
-        // SAFETY: a live pipeline, in a library that holds none yet.
-        if unsafe { l.library.StorePipeline(name, pso) }.is_ok() {
-            l.added += 1;
-        }
-        let _ = self.fresh.set(fresh);
-    }
 
     /// Stores in the new library the pipelines loaded from the one opened
     /// since it was replaced.

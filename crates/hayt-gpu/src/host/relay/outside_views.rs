@@ -13,8 +13,6 @@
 //! strings stay as other changes left them.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
 
 use crate::bindless::Viewed;
 
@@ -22,85 +20,12 @@ use crate::bindless::Viewed;
 /// read (`Step::Slot`; none for a heap only `Step::Heap` names).
 pub(crate) type Censuses = Vec<(Arc<Viewed>, Vec<u32>)>;
 
-/// Warning lines given (a few a run).
-static LINES: AtomicU64 = AtomicU64::new(0);
-const MOST_LINES: u64 = 4;
-/// Views named per list of the line.
-const MOST_VIEWS: usize = 4;
 
 
-/// One census view near the page: census, slot, title range, whether a
-/// list reads the slot, and the nearest slot a list reads (distance).
-struct Near {
-    census: usize,
-    slot: u32,
-    from: u64,
-    to: u64,
-    listed: bool,
-    nearest: Option<(u32, i64)>,
-}
 
-impl std::fmt::Display for Near {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "census {} slot {} {:#x}..{:#x} ({} B)", self.census, self.slot, self.from, self.to, self.to - self.from)?;
-        if self.listed {
-            write!(f, " read by a list")
-        } else if let Some((s, d)) = self.nearest {
-            write!(f, " not read by a list, nearest read slot {s} ({d:+})")
-        } else {
-            write!(f, " not read by a list, none read in its census")
-        }
-    }
-}
 
-/// Of `censuses`: the unordered views meeting the page at `first`, and
-/// those ending in the page below it ([`crate::bindless::unordered_near`]).
-fn near(first: u64, censuses: &Censuses) -> (Vec<Near>, Vec<Near>) {
-    let page = crate::watch::PAGE as u64;
-    let (mut meeting, mut below) = (Vec::new(), Vec::new());
-    for (k, (viewed, listed)) in censuses.iter().enumerate() {
-        crate::bindless::unordered_near(viewed, first.saturating_sub(page), first, first + page, |slot, at, n, meets| {
-            let nearest = listed
-                .iter()
-                .map(|&s| (s, i64::from(slot) - i64::from(s)))
-                .min_by_key(|&(_, d)| d.unsigned_abs());
-            let v = Near { census: k, slot, from: at, to: at + n, listed: listed.contains(&slot), nearest };
-            if meets { meeting.push(v) } else { below.push(v) }
-        });
-    }
-    for list in [&mut meeting, &mut below] {
-        list.sort_by_key(|v| (v.from, v.census, v.slot));
-    }
-    (meeting, below)
-}
 
-fn named(list: &[Near]) -> String {
-    let mut s: Vec<String> = list.iter().take(MOST_VIEWS).map(ToString::to_string).collect();
-    if list.len() > MOST_VIEWS {
-        s.push(format!("{} more", list.len() - MOST_VIEWS));
-    }
-    format!("[{}]", s.join("; "))
-}
 
-/// The warning line for submission `value`'s first page outside its plan,
-/// at title address `first` (a few a run).
-pub(super) fn log(value: u64, first: usize, censuses: &Censuses) {
-    if LINES.fetch_add(1, Relaxed) >= MOST_LINES {
-        return;
-    }
-    let (meeting, below) = near(first as u64, censuses);
-    tracing::warn!(
-        value,
-        page = format_args!("{first:#x}"),
-        censuses = censuses.len(),
-        slots_read = censuses.iter().map(|(_, l)| l.len()).sum::<usize>(),
-        meeting = meeting.len(),
-        meeting_views = %named(&meeting),
-        ending_below = %named(&below),
-        "HAYT_LANDER=verify2: the unordered views at the first page outside (meeting: a view no list declared \
-         holds it; none, and a view ending below: stores past that view's end)"
-    );
-}
 
 #[cfg(test)]
 mod tests {

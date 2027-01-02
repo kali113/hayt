@@ -43,7 +43,6 @@ mod picture_fixes;
 mod probe_spacing;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ray_scene;
-mod replay;
 mod rt_room;
 mod run;
 mod shader;
@@ -175,13 +174,8 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again without the title, with what
-    /// it costs and experiments on it (docs/replay.md).
-    Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
-    /// Check the host D3D12 device for mesh shaders and shader model 6.6.
-    GpuCheck,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -280,7 +274,6 @@ fn main() -> Result<()> {
     hayt_core::heapprof::init();
     hayt_gpu::register_runtime_hooks();
     hayt_hle::register_subsystem_hooks();
-    hayt_gpu::register_replay_hooks();
     // Every command but `run` (which reads and checks the title profile
     // first) takes the defaults of the switches that name the title's shader
     // programs from the profile named, else the built-in ones, so that a
@@ -394,36 +387,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
-        Command::GpuCheck => gpu_check(),
     }
 }
 
-#[cfg(windows)]
-fn gpu_check() -> Result<()> {
-    let support = hayt_gpu::host_mesh_support()
-        .ok_or_else(|| anyhow::anyhow!("could not initialise Hayt's D3D12 host"))?;
-    let status = |feature| match feature {
-        Some(true) => "supported",
-        Some(false) => "unsupported",
-        None => "query failed",
-    };
-    println!("Mesh shaders: {}", status(support.mesh_shaders));
-    println!("Shader model 6.6: {}", status(support.shader_model_6_6));
-    anyhow::ensure!(
-        support.supported(),
-        "could not confirm both mesh pipeline requirements"
-    );
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn gpu_check() -> Result<()> {
-    anyhow::bail!(
-        "gpu-check requires the Windows build of Hayt. On macOS run tools/macos/hayt.sh gpu-check"
-    )
-}
 
 fn show_config() -> Result<()> {
     let cfg = hayt_core::Config::load()?;

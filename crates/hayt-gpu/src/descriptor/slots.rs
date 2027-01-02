@@ -171,11 +171,6 @@ impl Slot<'_> {
         self.made.keys[index as usize].load(Acquire)
     }
 
-    /// [`Slot::get`]; none past the end.
-    pub(crate) fn find(&self, index: u32) -> Option<u64> {
-        debug_assert_eq!(self.made.lock_of(index), self.lock, "another slot's lock");
-        self.made.peek(index)
-    }
 
     /// Slot `index` is made from record `key` (0: none).
     pub(crate) fn set(&mut self, index: u32, key: u64) {

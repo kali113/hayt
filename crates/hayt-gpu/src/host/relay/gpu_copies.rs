@@ -18,12 +18,8 @@
 //! same submission that reads the destination or writes either side makes
 //! the pending copies it meets on the CPU first, with the old gates.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::shadow::Shadow;
 
 
 
@@ -32,14 +28,6 @@ use crate::shadow::Shadow;
 pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
-/// Since the last line: copies made on the GPU, their bytes; those that
-/// kept the old path, by reason; `=verify`: qualified, checked at the
-/// landing, bytes that differed.
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-const V_CHECKED: usize = 10;
-const V_DIFFERED: usize = 11;
-/// `=verify`: bytes that differed since the start.
-static DIFFERED_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// Tests: (done, kept by a reason in all, `=verify` checked, `=verify`
 /// bytes differed since the start).
@@ -56,77 +44,7 @@ pub(crate) fn kept_two() -> u64 {
 }
 
 
-/// Where a GPU copy reads.
-enum From {
-    /// The source's aliased copy (title memory itself).
-    Aliased(Arc<Shadow>),
-    /// Upload memory holding the source as it was at the copy (mapped).
-    Staged(ID3D12Resource, usize),
-}
-
-struct Pending {
-    dst: usize,
-    src: usize,
-    len: usize,
-    /// The destination's aliased copy.
-    into: Arc<Shadow>,
-    from: From,
-    /// `=verify`: a readback buffer the copy goes to instead (mapped), and
-    /// the bytes the CPU path copied.
-    check: Option<(ID3D12Resource, usize, Vec<u8>)>,
-}
-
-/// A submission's GPU copies (in its `Batch`), from its steps to its landing.
-#[derive(Default)]
-pub(crate) struct Copies {
-    pending: Vec<Pending>,
-    /// The wait of a copy-order split's later part (`Why::Split`) is owed:
-    /// made before its first title copy made on the CPU.
-    split: bool,
-    /// The recorded list, alive until the landing.
-    list: Option<(ID3D12GraphicsCommandList, ID3D12CommandAllocator)>,
-}
-
-impl Copies {
 
 
 
-
-
-
-
-
-
-    /// At the landing: the trackers told of what the copies wrote (what the
-    /// CPU copy's write did); `=verify`: the GPU copy's bytes against the
-    /// CPU path's.
-    pub(crate) fn landed(&mut self) {
-        for p in std::mem::take(&mut self.pending) {
-            match &p.check {
-                None => {
-                    crate::watch::notify_written(p.dst, p.len);
-                }
-                Some((_, mapped, kept)) => {
-                    COUNTS[V_CHECKED].fetch_add(1, Relaxed);
-                    // SAFETY: the readback buffer's mapping; the GPU has run.
-                    let got = unsafe { std::slice::from_raw_parts(*mapped as *const u8, kept.len()) };
-                    let differed = got.iter().zip(kept).filter(|(a, b)| a != b).count() as u64;
-                    if differed > 0 {
-                        COUNTS[V_DIFFERED].fetch_add(differed, Relaxed);
-                        if DIFFERED_ALL.fetch_add(differed, Relaxed) == 0 {
-                            tracing::warn!(
-                                dst = %format!("{:#x}", p.dst),
-                                src = %format!("{:#x}", p.src),
-                                bytes = p.len,
-                                differed,
-                                "HAYT_RELAY_GPU_COPIES=verify: a GPU copy would have left other bytes than the CPU copy"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        self.list = None;
-    }
-}
 

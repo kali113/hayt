@@ -25,11 +25,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
-};
+use windows_sys::Win32::System::Memory::MEM_COMMIT;
 
-use crate::host::host;
 use crate::watch::PAGE;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -363,29 +360,9 @@ pub(crate) fn noted_bytes() -> u64 {
 }
 
 
-/// Shaders wrote `bytes` of aliased memory, which marked `pages` tracked
-/// pages; `withheld`: writes that were to stay out of title memory.
-pub(crate) fn noted(bytes: usize, pages: usize, withheld: bool) {
-    add(C::WrittenBytes, bytes as u64);
-    add(C::MarkedPages, pages as u64);
-    if withheld {
-        add(C::WithheldBytes, bytes as u64);
-    }
-}
 
 
-/// mac: since the last frame line, withheld writes (`crate::memory::
-/// withholding`) kept out of title memory (in copies) and in it anyway
-/// (through an alias or a view), their bytes, and the ranges of the latter.
-static WITHHELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// mac: a submission's withheld writes: `kept` bytes in copies, `landed`
-/// bytes in `ranges` ranges through aliases or views.
-pub(crate) fn withheld_noted(kept: u64, landed: u64, ranges: u64) {
-    for (i, n) in [kept, landed, ranges].into_iter().enumerate() {
-        WITHHELD[i].fetch_add(n, Ordering::Relaxed);
-    }
-}
 
 
 /// The runs of `[at, at + len)` not committed now, for a commit at a given
@@ -504,63 +481,7 @@ fn supported() -> Option<bool> {
         if !crate::watch::rosetta() || warp || mach::task_self() == 0 {
             return None;
         }
-        let h = host()?;
-        let (buffer, gpu_mem) = h.shared_buffer(PAGE as u64)?;
-        // SAFETY: `gpu_mem` is our `PAGE`-byte mapped buffer.
-        let zeroed = unsafe {
-            gpu_mem.cast::<u64>().read_volatile() == 0
-                && gpu_mem.add(PAGE - 8).cast::<u64>().read_volatile() == 0
-        };
-        // SAFETY: standalone `PAGE`-byte allocation freed below.
-        let title = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                PAGE,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        }
-        .cast::<u8>();
-        if title.is_null() {
-            return None;
-        }
-        // SAFETY: `title` and `gpu_mem` are both `PAGE`-aligned and `PAGE` bytes.
-        let r = unsafe {
-            mach::remap_shared(
-                title as u64,
-                gpu_mem as u64,
-                PAGE as u64,
-                mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
-            )
-        };
-        let ok = if r.msg == 0 && r.kr == 0 && r.address == title as u64 {
-            // SAFETY: both pointers point to the same `PAGE` of RAM.
-            unsafe {
-                title.add(128).write_volatile(0x5a);
-                let seen_gpu = gpu_mem.add(128).read_volatile() == 0x5a;
-                gpu_mem.add(256).write_volatile(0xa5);
-                let seen_title = title.add(256).read_volatile() == 0xa5;
-                seen_gpu && seen_title
-            }
-        } else {
-            false
-        };
-        // SAFETY: `title` was allocated with `VirtualAlloc`.
-        unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
-        drop(buffer);
-        if ok {
-            tracing::info!(
-                zeroed,
-                "zero-copy title buffer aliasing active (mach_vm_remap)"
-            );
-            Some(zeroed)
-        } else {
-            tracing::warn!(
-                ?r,
-                "mach_vm_remap aliasing probe failed; falling back to shadow copies"
-            );
-            None
-        }
+        return None;
     })
 }
 
@@ -584,63 +505,6 @@ pub struct PhysicalHeap {
 }
 
 impl PhysicalHeap {
-    pub(crate) fn new(device: &ID3D12Device, len: usize) -> windows::core::Result<Self> {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: len as u64,
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                CreationNodeMask: 1,
-                VisibleNodeMask: 1,
-            },
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-            ..Default::default()
-        };
-        let buffer = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: len as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut heap = None;
-        let mut backing = None;
-        let mut address = std::ptr::null_mut();
-        // SAFETY: plain D3D12 creation with output slots on this stack.
-        let (heap, backing) = unsafe {
-            device.CreateHeap(&desc, &mut heap)?;
-            let heap: ID3D12Heap = heap.ok_or_else(windows::core::Error::empty)?;
-            device.CreatePlacedResource(
-                &heap,
-                0,
-                &buffer,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut backing,
-            )?;
-            let backing: ID3D12Resource = backing.ok_or_else(windows::core::Error::empty)?;
-            backing.Map(0, None, Some(&mut address))?;
-            (heap, backing)
-        };
-        if address.is_null() {
-            return Err(windows::core::Error::empty());
-        }
-        Ok(Self {
-            backing,
-            _heap: heap,
-            address: address as usize,
-            len,
-            counted: false,
-            id: None,
-        })
-    }
 
     /// mac: its number among the heaps the reservations' pieces are tiled
     /// from (`HAYT_ALIAS_PHYSICAL=gpu`), if it is one.
@@ -912,44 +776,7 @@ pub fn physical_heap(len: usize) -> Option<PhysicalHeap> {
     if len == 0 || !len.is_multiple_of(PAGE) || !physical_on() {
         return None;
     }
-    let host = host()?;
-    let started = std::time::Instant::now();
-    // mac: with the GPU side (`=gpu`), one more tile past the pages: the sink
-    // the pieces' unmapped tiles show (`crate::alias_physical`).
-    let gpu = crate::alias_physical::on();
-    match PhysicalHeap::new(&host.device, len + if gpu { PAGE } else { 0 }) {
-        Ok(mut heap) => {
-            heap.counted = true;
-            if gpu {
-                heap.id = Some(crate::alias_physical::heap_made(
-                    &heap._heap,
-                    len,
-                    heap.address + len,
-                ));
-            }
-            let [sections, bytes] = crate::physical_runs::heap_made(len);
-            tracing::info!(
-                mb = len >> 20,
-                ms = started.elapsed().as_millis() as u64,
-                cpu = format_args!("{:#x}", heap.cpu_address()),
-                sections,
-                total_mb = bytes >> 20,
-                "HAYT_ALIAS_PHYSICAL: a physical section of mb MiB is backed by a CPU-visible D3D12 heap at cpu, \
-                 made in ms; sections and total_mb: all heap-backed sections now"
-            );
-            Some(heap)
-        }
-        Err(error) => {
-            crate::physical_runs::heap_refused();
-            tracing::warn!(
-                len,
-                mb = len >> 20,
-                %error,
-                "HAYT_ALIAS_PHYSICAL: no CPU-visible heap that large; this section stays a pagefile section"
-            );
-            None
-        }
-    }
+    return None;
 }
 
 /// Aliases `[base, base + len)` onto a new write-back L0 D3D12 buffer so CPU
@@ -959,33 +786,6 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
     alias_locked(base, len, preserve_contents)
 }
 
-/// Mac, log only: whether the
-/// buffer D3DMetal mapped for an alias starts inside a 16 KiB host page.
-/// D3DMetal places buffers inside bigger ones at 256-byte steps once small
-/// ones are alive (an M1 Max probe: 47 of 48 mid-page). The remap
-/// below maps whole pages from the page holding `gpu_mem`, so the GPU would
-/// then see the title's bytes shifted by the offset, and the title's last
-/// `offset` bytes would share memory past the buffer. Warns at the 1st, 2nd,
-/// 4th, ... such buffer; none means this Mac is not hit.
-fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) {
-    const HOST_PAGE: usize = 16 << 10;
-    let offset = gpu_mem as usize % HOST_PAGE;
-    if offset == 0 {
-        return;
-    }
-    static MID_PAGE: AtomicU64 = AtomicU64::new(0);
-    let n = MID_PAGE.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_power_of_two() {
-        tracing::warn!(
-            n,
-            offset = format_args!("{offset:#x}"),
-            base = format_args!("{base:#x}"),
-            len,
-            aliased = TOTALS[0].load(Ordering::Relaxed),
-            "an aliased title buffer's D3DMetal buffer starts inside a 16 KiB page: the GPU sees its bytes shifted"
-        );
-    }
-}
 
 /// [`alias_region`], under [`LOCK`].
 fn alias_locked(base: usize, len: usize, preserve_contents: bool) -> bool {
@@ -1001,64 +801,7 @@ fn alias_locked(base: usize, len: usize, preserve_contents: bool) -> bool {
     if crate::shadow::has_aliased_overlap(base as u64, end as u64) {
         return false;
     }
-    let Some(h) = host() else {
-        return false;
-    };
-    let Some((buffer, gpu_mem)) = h.shared_buffer(len as u64) else {
-        TOTALS[1].fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(base = format_args!("{base:#x}"), len, "no host buffer to alias title memory onto; keeping plain memory");
-        return false;
-    };
-    note_mid_page(gpu_mem, base, len);
-    // SAFETY: `base` and `gpu_mem` are `len`-byte owned mappings.
-    unsafe {
-        if preserve_contents {
-            std::ptr::copy_nonoverlapping(base as *const u8, gpu_mem, len);
-        } else if !zeroed {
-            std::ptr::write_bytes(gpu_mem, 0, len);
-        }
-        let r = mach::remap_shared(
-            base as u64,
-            gpu_mem as u64,
-            len as u64,
-            mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
-        );
-        if r.msg != 0 || r.kr != 0 || r.address != base as u64 {
-            tracing::warn!(
-                base = format_args!("{base:#x}"),
-                len,
-                ?r,
-                "mach_vm_remap failed; keeping plain memory"
-            );
-            TOTALS[1].fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-    // What the title's memory showed is gone (nothing for fresh memory):
-    // guards set there are gone with it, and its trackers see it changed.
-    crate::watch::title_memory_remapped(base, len);
-    TOTALS[0].fetch_add(1, Ordering::Relaxed);
-    crate::host::name(&buffer, || {
-        format!("aliased title buffer {base:#x}+{len:#x}")
-    });
-    // SAFETY: `buffer` is alive.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = crate::shadow::Shadow::new_aliased(buffer, gpu_mem, gpu, base as u64, len as u64);
-    crate::shadow::register_aliased(shadow);
-    if len >= 16 << 20 {
-        tracing::info!(
-            base = format_args!("{base:#x}"),
-            len,
-            "large title buffer aliased zero-copy"
-        );
-    } else {
-        tracing::debug!(
-            base = format_args!("{base:#x}"),
-            len,
-            "title buffer aliased zero-copy"
-        );
-    }
-    true
+    return false;
 }
 
 /// Removes an aliased region registered at `base`.

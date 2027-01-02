@@ -19,36 +19,12 @@
 //! relay's long format strings and counter arrays stay as other changes left
 //! them.
 
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::AtomicU64;
-
-
-/// Since the last line: plans with heap-indexing pipelines, of them plans
-/// that took a census (a pipeline that may write through a heap), the heaps
-/// left out (summed); verify2: pages written outside the plan inside the
-/// census left out.
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-const V_INSIDE: usize = 3;
-/// [`V_INSIDE`] over the run (tests, the warning).
-static V_INSIDE_ALL: AtomicU64 = AtomicU64::new(0);
 
 
 
 
-/// `verify2`: a page written outside the plan; `inside`: inside the census
-/// left out of it.
-pub(super) fn verify_outside(inside: bool) {
-    if !inside {
-        return;
-    }
-    STATS[V_INSIDE].fetch_add(1, Relaxed);
-    if V_INSIDE_ALL.fetch_add(1, Relaxed) == 0 {
-        tracing::warn!(
-            "HAYT_LANDER=verify2: a page written through a heap's unordered views by a submission whose \
-             pipelines only read the heap (left out of the relay's plan)"
-        );
-    }
-}
+
+
 
 /// Tests: [`verify_outside`]'s pages over the run.
 #[cfg(test)]

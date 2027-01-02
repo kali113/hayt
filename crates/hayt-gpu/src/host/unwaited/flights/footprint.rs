@@ -29,26 +29,7 @@
 
 use super::*;
 
-/// The copies the heaps of the submission left view for unordered access,
-/// as [`Footprint::of`] names them or as the censuses keep them.
-pub(in crate::host) enum Written {
-    Walked(std::collections::HashSet<usize>),
-    Kept(std::sync::Arc<HeapPart>),
-}
 
-impl Written {
-
-    /// The copies, sorted, once each (verify).
-    fn sorted(&self) -> Vec<usize> {
-        let mut all: Vec<usize> = match self {
-            Written::Walked(set) => set.iter().copied().collect(),
-            Written::Kept(part) => part.copies.iter().flat_map(|c| c.copies.iter().copied()).collect(),
-        };
-        all.sort_unstable();
-        all.dedup();
-        all
-    }
-}
 
 /// How footprints are worked out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,329 +84,27 @@ pub(crate) fn census_keeps() -> bool {
     named() != Mode::Walk
 }
 
-/// The footprint of `left` (under [`LEFT`]'s lock), as the switch says.
-pub(super) fn worked_out(left: &Left) -> Footprint {
-    match named() {
-        Mode::Walk => Footprint::of(left),
-        Mode::Fast => fast(left),
-        Mode::Verify => verify(left),
-    }
-}
 
-/// Laps of a clock, in nanoseconds.
-pub(super) struct Clock(Instant);
 
-impl Clock {
-    pub(super) fn start() -> Clock {
-        Clock(Instant::now())
-    }
 
-    /// Since the last lap (or the start).
-    pub(super) fn lap(&mut self) -> u64 {
-        let now = Instant::now();
-        let ns = (now - self.0).as_nanos() as u64;
-        self.0 = now;
-        ns
-    }
-}
 
-/// Parts of the walk, as indices of [`Walked::ns`].
-pub(super) const HEAPS: usize = 0;
-pub(super) const JOIN: usize = 1;
-pub(super) const OTHERS: usize = 2;
-pub(super) const KEPT: usize = 3;
-pub(super) const UPLOAD: usize = 4;
-const PARTS: usize = 5;
 
-/// What a walk ([`Footprint::of`]) did: the heaps' entries walked, and of
-/// how many heaps; the hulls looked at, the unordered ones among them
-/// (repeats too), the copies they named (once each); the spans after the
-/// join, the pages of other addresses found; whether it runs title-memory
-/// programs; the nanoseconds of each part.
-#[derive(Default)]
-pub(super) struct Walked {
-    pub(super) heaps: usize,
-    pub(super) distinct: usize,
-    pub(super) hulls: usize,
-    pub(super) unordered: usize,
-    pub(super) copies: usize,
-    pub(super) spans: usize,
-    pub(super) pages: usize,
-    pub(super) every: bool,
-    pub(super) ns: [u64; PARTS],
-}
 
-/// Since the last frame line: walks, then [`Walked`]'s counts in its order,
-/// then its nanoseconds.
-static WALKS: [AtomicU64; 9 + PARTS] = [const { AtomicU64::new(0) }; 9 + PARTS];
 
-/// A walk was made (`Footprint::of`).
-pub(super) fn walked(w: &Walked) {
-    let counts = [1, w.heaps, w.distinct, w.hulls, w.unordered, w.copies, w.spans, w.pages, usize::from(w.every)];
-    for (k, n) in counts.into_iter().enumerate() {
-        WALKS[k].fetch_add(n as u64, Relaxed);
-    }
-    for (k, ns) in w.ns.iter().enumerate() {
-        WALKS[9 + k].fetch_add(*ns, Relaxed);
-    }
-}
 
-/// Since the last frame line: nanoseconds waiting for [`LEFT`]'s lock
-/// before a footprint.
-static LEFT_NS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn left_locked(took: Duration) {
-    LEFT_NS.fetch_add(took.as_nanos() as u64, Relaxed);
-}
 
-/// Since the last frame line, indices below: fast footprints, of them with
-/// title-memory programs; heap parts kept whole, made again; heaps whose
-/// copies were the census's last answer, made anew from its list, walked
-/// (a census that keeps none); nanoseconds of the heap part, the declared
-/// part, the unions, the kept memory, E2b's reach.
-static FAST: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
-const F_FOOTPRINTS: usize = 0;
-const F_EVERY: usize = 1;
-const F_WHOLE: usize = 2;
-const F_AGAIN: usize = 3;
-const F_HEAP_KEPT: usize = 4;
-const F_HEAP_MADE: usize = 5;
-const F_HEAP_WALKED: usize = 6;
-const F_NS: usize = 7;
-const F_HEAPS_NS: usize = F_NS;
-const F_DECLARED_NS: usize = F_NS + 1;
-const F_UNIONS_NS: usize = F_NS + 2;
-const F_KEPT_NS: usize = F_NS + 3;
-const F_UPLOAD_NS: usize = F_NS + 4;
 
-/// Since the last frame line, with `verify`: footprints compared, not
-/// compared (a census's set or a link moved between the two), differences
-/// by part ([`differences`]), nanoseconds of the fast ones and of the walks.
-static CHECKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-const C_COMPARED: usize = 0;
-const C_RACED: usize = 1;
-const C_DIFFER: usize = 2;
-const C_FAST_NS: usize = 6;
-const C_WALK_NS: usize = 7;
-/// Differences found so far (never reset), and the ones described.
-static DIFFERENCES: AtomicU64 = AtomicU64::new(0);
-const DESCRIBED: u64 = 3;
 
-/// The heap part of a fast footprint: what it is of (per distinct heap, its
-/// address and its copies' generation; none if a census keeps none), the
-/// links between addresses then; the heaps' copies, their whole ranges'
-/// union and those pages' other addresses.
-pub(in crate::host) struct HeapPart {
-    key: Option<Vec<(usize, u64)>>,
-    links: (u64, u64),
-    copies: Vec<std::sync::Arc<crate::bindless::UavCopies>>,
-    spans: crate::flights::Spans,
-    others: crate::flights::Spans,
-}
 
-/// The last heap part made (one thread prepares beside the one left at a
-/// time, under the submission lock).
-static LAST: Mutex<Option<std::sync::Arc<HeapPart>>> = Mutex::new(None);
 
-/// `heaps` once each (by address), in address order.
-pub(super) fn distinct(heaps: &[std::sync::Arc<crate::bindless::Viewed>]) -> Vec<&std::sync::Arc<crate::bindless::Viewed>> {
-    let mut once: Vec<_> = heaps.iter().collect();
-    once.sort_unstable_by_key(|h| std::sync::Arc::as_ptr(h) as usize);
-    once.dedup_by_key(|h| std::sync::Arc::as_ptr(h) as usize);
-    once
-}
 
-/// The links between addresses made and taken away so far.
-fn links() -> (u64, u64) {
-    (crate::watch::links_made(), crate::watch::links_gone())
-}
 
-/// The pages that show a page of `spans` at another address (joined), as
-/// [`Footprint::of`] finds them; nothing asked of the guard lock for none.
-fn elsewhere(spans: &crate::flights::Spans) -> crate::flights::Spans {
-    let mut others = crate::flights::Spans::default();
-    if spans.is_empty() {
-        return others;
-    }
-    let mut pages = Vec::new();
-    crate::watch::shown_elsewhere(spans.iter(), &mut pages);
-    for page in pages {
-        others.add(page, page + crate::watch::PAGE);
-    }
-    others.join();
-    others
-}
 
-/// The title memory whose copies hold shader writes kept from it, joined
-/// (as the walk takes it).
-pub(super) fn kept() -> crate::flights::Spans {
-    let mut kept = crate::flights::Spans::default();
-    for (at, n) in crate::memory::kept() {
-        kept.add(at, at + n);
-    }
-    kept.join();
-    kept
-}
 
-/// The heap part for `heaps`: the last one if it is of the same censuses at
-/// the same generations and no link moved since; else made from what each
-/// census keeps (walked for one that keeps nothing).
-fn heap_part(heaps: &[std::sync::Arc<crate::bindless::Viewed>]) -> std::sync::Arc<HeapPart> {
-    let once = distinct(heaps);
-    // Before the generations and the look at the links: a link made after
-    // this read makes the next footprint make the part again.
-    let links = links();
-    let key: Option<Vec<(usize, u64)>> = once
-        .iter()
-        .map(|h| Some((std::sync::Arc::as_ptr(h) as usize, crate::bindless::copies_gen(h)?)))
-        .collect();
-    if let Some(key) = &key
-        && let Some(last) = LAST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|l| l.links == links && l.key.as_ref() == Some(key))
-    {
-        FAST[F_WHOLE].fetch_add(1, Relaxed);
-        return last.clone();
-    }
-    FAST[F_AGAIN].fetch_add(1, Relaxed);
-    let mut key = Some(Vec::with_capacity(once.len()));
-    let mut copies = Vec::with_capacity(once.len());
-    let mut spans = crate::flights::Spans::default();
-    for heap in once {
-        let these = match crate::bindless::unordered_copies(heap) {
-            Some((these, last)) => {
-                FAST[if last { F_HEAP_KEPT } else { F_HEAP_MADE }].fetch_add(1, Relaxed);
-                // The generation of the set taken, not the one read above.
-                if let Some(key) = &mut key {
-                    key.push((std::sync::Arc::as_ptr(heap) as usize, these.generation));
-                }
-                these
-            }
-            None => {
-                FAST[F_HEAP_WALKED].fetch_add(1, Relaxed);
-                key = None;
-                std::sync::Arc::new(crate::bindless::walked_copies(heap).0)
-            }
-        };
-        spans = spans.union(&these.spans);
-        copies.push(these);
-    }
-    let others = elsewhere(&spans);
-    let part = std::sync::Arc::new(HeapPart { key, links, copies, spans, others });
-    if part.key.is_some() {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(part.clone());
-    }
-    part
-}
 
-/// `fast`: the footprint of `left` from the heap part ([`heap_part`]) and
-/// its declared part. With title-memory programs it is all of title memory,
-/// and nothing else of it is asked ([`Footprint::holds`],
-/// `crate::flights::Landing::reaches`): nothing is worked out.
-fn fast(left: &Left) -> Footprint {
-    let mut clock = Clock::start();
-    FAST[F_FOOTPRINTS].fetch_add(1, Relaxed);
-    if left.memory {
-        FAST[F_EVERY].fetch_add(1, Relaxed);
-        let upload = with_reach().then(|| Footprint::upload_of(left));
-        FAST[F_UPLOAD_NS].fetch_add(clock.lap(), Relaxed);
-        return Footprint {
-            landing: crate::flights::Landing { every: true, ..Default::default() },
-            written: Written::Walked(Default::default()),
-            kept: Default::default(),
-            upload,
-        };
-    }
-    let part = heap_part(&left.ran.heaps);
-    FAST[F_HEAPS_NS].fetch_add(clock.lap(), Relaxed);
-    let mut declared = crate::flights::Spans::default();
-    for &(at, end) in &left.declared {
-        declared.add(at, end);
-    }
-    for &(at, n) in &left.writes {
-        declared.add(at as usize, (at + n) as usize);
-    }
-    declared.join();
-    let declared_others = elsewhere(&declared);
-    FAST[F_DECLARED_NS].fetch_add(clock.lap(), Relaxed);
-    let spans = part.spans.union(&declared);
-    let others = part.others.union(&declared_others);
-    FAST[F_UNIONS_NS].fetch_add(clock.lap(), Relaxed);
-    let kept = kept();
-    FAST[F_KEPT_NS].fetch_add(clock.lap(), Relaxed);
-    let upload = with_reach().then(|| Footprint::upload_of(left));
-    FAST[F_UPLOAD_NS].fetch_add(clock.lap(), Relaxed);
-    Footprint { landing: crate::flights::Landing { every: false, spans, others }, written: Written::Kept(part), kept, upload }
-}
 
-/// What a census's set or a link moving between two footprints shows: the
-/// distinct heaps' generations, and the links.
-fn state(heaps: &[std::sync::Arc<crate::bindless::Viewed>]) -> (Vec<Option<u64>>, (u64, u64)) {
-    (distinct(heaps).iter().map(|h| crate::bindless::copies_gen(h)).collect(), links())
-}
 
-/// Where `fast` differs from `walked`: title-memory programs, the spans, the
-/// other addresses, the copies (with title-memory programs on both, none:
-/// nothing else is asked of either). The kept memory is read the same way by
-/// both and is not compared.
-fn differences(walked: &Footprint, fast: &Footprint) -> [bool; 4] {
-    if walked.landing.every && fast.landing.every {
-        return [false; 4];
-    }
-    [
-        walked.landing.every != fast.landing.every,
-        walked.landing.spans != fast.landing.spans,
-        walked.landing.others != fast.landing.others,
-        walked.written.sorted() != fast.written.sorted(),
-    ]
-}
-
-/// `verify`: the walk and the fast footprint of `left`, compared; the
-/// walk's taken.
-fn verify(left: &Left) -> Footprint {
-    let before = state(&left.ran.heaps);
-    let mut clock = Clock::start();
-    let fast = fast(left);
-    CHECKS[C_FAST_NS].fetch_add(clock.lap(), Relaxed);
-    let walked = Footprint::of(left);
-    CHECKS[C_WALK_NS].fetch_add(clock.lap(), Relaxed);
-    if state(&left.ran.heaps) != before {
-        CHECKS[C_RACED].fetch_add(1, Relaxed);
-        return walked;
-    }
-    CHECKS[C_COMPARED].fetch_add(1, Relaxed);
-    let differ = differences(&walked, &fast);
-    if differ.iter().any(|&d| d) {
-        for (k, d) in differ.iter().enumerate() {
-            CHECKS[C_DIFFER + k].fetch_add(u64::from(*d), Relaxed);
-        }
-        if DIFFERENCES.fetch_add(1, Relaxed) < DESCRIBED {
-            let first = |a: &crate::flights::Spans, b: &crate::flights::Spans| {
-                a.iter().zip(b.iter()).find(|(x, y)| x != y)
-            };
-            tracing::warn!(
-                "HAYT_FLIGHTS_FOOTPRINT=verify: a fast footprint differs from the walk's (title-memory programs, \
-                 spans, other addresses, copies: {differ:?}): spans {} against {} (first apart: {:x?}), other \
-                 addresses {} against {} (first apart: {:x?}), copies {} against {}; {} heaps' entries, {} distinct",
-                walked.landing.spans.len(),
-                fast.landing.spans.len(),
-                first(&walked.landing.spans, &fast.landing.spans),
-                walked.landing.others.len(),
-                fast.landing.others.len(),
-                first(&walked.landing.others, &fast.landing.others),
-                walked.written.sorted().len(),
-                fast.written.sorted().len(),
-                left.ran.heaps.len(),
-                distinct(&left.ran.heaps).len(),
-            );
-        }
-        #[cfg(test)]
-        assert!(DIFFERENCE_MEANT.load(Relaxed), "a fast footprint differs from the walk's: {differ:?}");
-    }
-    walked
-}
 
 
 /// Fast footprints, heap parts kept whole, and differences found so far

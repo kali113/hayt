@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::shadow::Shadow;
-use crate::tile_plan::{HeapTile, PAGE, Plan};
+use crate::tile_plan::{HeapTile, PAGE};
 use crate::verify_plan::{self, Found, Outcome, Reach};
 
 /// What a host copy holds in verify mode: the view `=gpu` would bind in its
@@ -87,20 +87,7 @@ impl Attached {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A title buffer's copy, and the view `=gpu` would have made of it
-    /// (`None`: `=gpu` makes a copy too).
-    pub(crate) fn buffer(&self, view: Option<Arc<Shadow>>) {
-        let mut h = self.held();
-        h.what = What::Buffer;
-        h.view = view;
-        h.ask = false;
-        h.paired = false;
-    }
 
-    /// A window's copy.
-    pub(crate) fn window(&self) {
-        self.held().what = What::Window;
-    }
 
     /// The title remapped `[from, to)`: the view, if it is over it (and of
     /// `kind`), leaves as views leave `=gpu`'s registries, and stays as the
@@ -214,82 +201,12 @@ fn count(bind: Bind, n: N, by: u64) {
 static OTHER: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const DIFF_SECTION: usize = 0;
 const DIFF_PIECE: usize = 1;
-const HAZARDS: usize = 2;
-const HAZARD_SUBMISSIONS: usize = 3;
-const STALE_AT_SUBMIT: usize = 4;
-const WITHHELD: usize = 11;
-const WITHHELD_BYTES: usize = 12;
-const LANDED: usize = 13;
-const LANDED_BYTES: usize = 14;
-/// Of [`HAZARDS`], those copy mode reaches through one range (new with
-/// `=gpu`); and heap tiles copy mode itself reaches through two ranges with
-/// a write in a submission (as before stage 2).
-const HAZARDS_NEW: usize = 15;
-const COPY_MODE_PAIRS: usize = 16;
 /// Bindings checked through views of sections, and of pieces.
 const VIA_SECTION: usize = 17;
 const VIA_PIECE: usize = 18;
 
-/// Withheld writes in aliased memory since the last line, by the aliased
-/// region (its start and length): bytes.
-static LANDED_IN: Mutex<BTreeMap<(u64, u64), u64>> = Mutex::new(BTreeMap::new());
 
-/// A submission's shaders wrote `[address, address + len)` of aliased
-/// memory `shadow` (one of `HAYT_ALIAS_BUFFERS`' regions), and the write
-/// is withheld (`crate::memory::withholding`): it is in title memory
-/// already, and stays. `programs`: the title-memory programs of the lists
-/// that declared it. Counted by region; the first 20 logged in full.
-pub(crate) fn landed(shadow: &Shadow, address: usize, len: usize, programs: Option<&Vec<String>>) {
-    let (start, n) = shadow.range();
-    let (from, to) = ((address as u64).max(start), ((address + len) as u64).min(start + n));
-    if from >= to {
-        return;
-    }
-    OTHER[LANDED].fetch_add(1, Relaxed);
-    OTHER[LANDED_BYTES].fetch_add(to - from, Relaxed);
-    *LANDED_IN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry((start, n))
-        .or_default() += to - from;
-    static FULL: AtomicU64 = AtomicU64::new(0);
-    if FULL.fetch_add(1, Relaxed) < 20 {
-        tracing::warn!(
-            "alias verify: a withheld write is in title memory anyway: {from:#x}+{:#x} of the aliased region \
-             {start:#x}+{n:#x} (frame {}), declared by lists using the title-memory programs {:?}",
-            to - from,
-            crate::queue::presented(),
-            programs.map_or(&[][..], |p| &p[..]),
-        );
-    }
-}
 
-/// A submission's shaders wrote `[address, address + len)` of `copy`, and
-/// the write is withheld from title memory (`crate::memory::withholding`: a
-/// list using title memory read memory with no copy, so its results and
-/// those computed from them are garbage). Copies keep it out; through a
-/// view `=gpu` binds it is in title memory already, and stays. Counted
-/// where `=gpu` would have bound a view.
-pub(crate) fn withheld(copy: &Shadow, address: usize, len: usize) {
-    if !crate::alias_physical::verifying() || len == 0 {
-        return;
-    }
-    let what = copy.verify.held().what;
-    let view = match what {
-        What::Buffer => copy.verify.held().view.clone(),
-        What::Window => window_view(address as u64, (address + len) as u64),
-        What::Other => None,
-    };
-    let Some(view) = view else {
-        return;
-    };
-    let (start, n) = view.range();
-    let (from, to) = ((address as u64).max(start), ((address + len) as u64).min(start + n));
-    if from < to {
-        OTHER[WITHHELD].fetch_add(1, Relaxed);
-        OTHER[WITHHELD_BYTES].fetch_add(to - from, Relaxed);
-    }
-}
 
 /// Heap tiles a UAV binding would write through a view that reaches other
 /// tiles than the title shows at its addresses: `=gpu` tells the title's
@@ -788,86 +705,6 @@ fn note_copy(bind: Bind, id: u64, address: u64, len: u64, copy: u64) {
     note(notes);
 }
 
-/// A submission goes to the GPU (`crate::alias_physical::flush`, under its
-/// lock): its notes against `plan` as it is now. Heap tiles reached through
-/// two GPU ranges with a write through one, and section views' pages the
-/// title remapped since they were bound.
-pub(crate) fn submitted(plan: &Plan) {
-    let notes = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-    if notes.is_empty() {
-        return;
-    }
-    // Per heap tile: the ranges `=gpu` reaches it through (each with a title
-    // page) and those copy mode does, whether written, whether a view
-    // reached it.
-    #[derive(Default)]
-    struct Tile {
-        ranges: Vec<((u64, u32), usize)>,
-        copies: Vec<(u64, u32)>,
-        uav: bool,
-        view: bool,
-    }
-    let mut by_tile: HashMap<HeapTile, Tile> = HashMap::new();
-    let mut stale = 0u64;
-    for n in &notes {
-        let t = by_tile.entry(n.tile).or_default();
-        if !t.ranges.iter().any(|&(r, _)| r == n.range) && t.ranges.len() < 8 {
-            t.ranges.push((n.range, n.page));
-        }
-        if !t.copies.contains(&n.copy) && t.copies.len() < 8 {
-            t.copies.push(n.copy);
-        }
-        t.uav |= n.uav;
-        t.view |= n.view;
-        if n.section && plan.current_at(n.page * PAGE) != Some(n.tile) {
-            stale += 1;
-        }
-    }
-    let (mut hazards, mut new, mut pairs) = (0u64, 0u64, 0u64);
-    for (tile, t) in &by_tile {
-        if t.uav && t.copies.len() >= 2 {
-            pairs += 1;
-        }
-        // Two copies over one page are as before stage 2: only pairs with
-        // a view count.
-        if !(t.uav && t.view && t.ranges.len() >= 2) {
-            continue;
-        }
-        hazards += 1;
-        let fresh = t.copies.len() == 1;
-        if fresh {
-            new += 1;
-        }
-        if LOGGED[1].fetch_add(1, Relaxed) < 10 {
-            let [(a, pa), (b, pb)] = [t.ranges[0], t.ranges[1]];
-            tracing::warn!(
-                "alias verify: heap {} tile {} is reached through two GPU ranges in one submission, one of them \
-                 written (title pages {:#x} and {:#x}; ranges {a:x?} and {b:x?}): the second reads stale bytes within \
-                 the submission (probes 5 and 8); {}",
-                tile.heap,
-                tile.tile,
-                pa * PAGE,
-                pb * PAGE,
-                if fresh {
-                    "new against copy mode, which reaches it through one range".to_owned()
-                } else {
-                    format!("as in copy mode, which reaches it through {} ranges too", t.copies.len())
-                }
-            );
-        }
-    }
-    if hazards > 0 {
-        OTHER[HAZARDS].fetch_add(hazards, Relaxed);
-        OTHER[HAZARD_SUBMISSIONS].fetch_add(1, Relaxed);
-        OTHER[HAZARDS_NEW].fetch_add(new, Relaxed);
-    }
-    OTHER[COPY_MODE_PAIRS].fetch_add(pairs, Relaxed);
-    OTHER[STALE_AT_SUBMIT].fetch_add(stale, Relaxed);
-    #[cfg(test)]
-    {
-        *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = [hazards, new, pairs];
-    }
-}
 
 /// Tests: the last submission's hazards, those new against copy mode, and
 /// copy mode's own two-range tiles with a write.
@@ -881,27 +718,7 @@ pub(crate) fn take_submitted() -> [u64; 3] {
 }
 
 
-/// Title pages (64 KiB numbers) the GPU wrote through copies with a view
-/// beside them, since the last line.
-static WRITTEN: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
-/// Copy-back put what the GPU wrote in `copy` into title memory
-/// `[at, at + len)`.
-pub(crate) fn gpu_wrote(copy: &Shadow, at: usize, len: usize) {
-    if !crate::alias_physical::verifying() || len == 0 {
-        return;
-    }
-    let held = copy.verify.held();
-    if held.view.is_none() && held.what != What::Window {
-        return;
-    }
-    drop(held);
-    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    let set = w.get_or_insert_with(HashSet::new);
-    if set.len() < 1 << 20 {
-        set.extend(at / PAGE..(at + len).div_ceil(PAGE));
-    }
-}
 
 
 

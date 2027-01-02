@@ -11,110 +11,11 @@
 //! it: it says whether waking sooner is worth trying.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
 
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("HAYT_WAIT_PROBE");
-        if on {
-            tracing::info!("HAYT_WAIT_PROBE=1: how the waits for the host GPU end is counted (wait probe lines)");
-        }
-        on
-    })
-}
 
-#[derive(Clone, Copy)]
-enum Count {
-    Waits,
-    AtOnce,
-    WaitUs,
-    Signalled,
-    TimedOut,
-    SleptUs,
-    LastSleepUs,
-    LastSleepTimedOut,
-    LastRoundUs,
-    EndedOnRound,
-}
-const COUNTS: usize = 10;
 
-static TALLY: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
-fn add(what: Count, n: u64) {
-    TALLY[what as usize].fetch_add(n, Relaxed);
-}
 
-/// What ended a wait's last pass before it saw the fence done.
-#[derive(Clone, Copy)]
-enum Last {
-    None,
-    Sleep(Duration, bool),
-    Round(Duration),
-}
 
-/// One wait, counted when it ends ([`Wait::done`]); nothing without the
-/// switch.
-pub(crate) struct Wait {
-    on: bool,
-    last: Last,
-}
 
-impl Wait {
-    pub(crate) fn start() -> Self {
-        Wait {
-            on: on(),
-            last: Last::None,
-        }
-    }
-
-    /// A sleep on the event of `took`; `signalled`: it ended with the
-    /// event set, not at its time-out.
-    pub(crate) fn slept(&mut self, took: Duration, signalled: bool) {
-        if !self.on {
-            return;
-        }
-        add(
-            if signalled {
-                Count::Signalled
-            } else {
-                Count::TimedOut
-            },
-            1,
-        );
-        add(Count::SleptUs, took.as_micros() as u64);
-        self.last = Last::Sleep(took, signalled);
-    }
-
-    /// A round of the heap sync of `took`.
-    pub(crate) fn round(&mut self, took: Duration) {
-        if self.on {
-            self.last = Last::Round(took);
-        }
-    }
-
-    /// The wait is over after `took`.
-    pub(crate) fn done(self, took: Duration) {
-        if !self.on {
-            return;
-        }
-        add(Count::Waits, 1);
-        add(Count::WaitUs, took.as_micros() as u64);
-        match self.last {
-            Last::None => add(Count::AtOnce, 1),
-            Last::Sleep(t, signalled) => {
-                add(Count::LastSleepUs, t.as_micros() as u64);
-                if !signalled {
-                    add(Count::LastSleepTimedOut, 1);
-                }
-            }
-            Last::Round(t) => {
-                add(Count::EndedOnRound, 1);
-                add(Count::LastRoundUs, t.as_micros() as u64);
-            }
-        }
-    }
-}
 

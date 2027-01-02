@@ -32,7 +32,7 @@ jobs:
       - name: Clean-room asset and path policy
         run: cargo xtask policy
       - name: Strict Clippy on core/CLI/proto/bridge/xtask crates
-        run: cargo clippy -p xtask -p hayt-core -p hayt-metal-proto -p hayt-metal-bridge -p hayt-replay -p hayt-cli -- -D warnings
+        run: cargo clippy -p xtask -p hayt-core -p hayt-metal-proto -p hayt-metal-bridge -p hayt-cli -- -D warnings
       - name: Workspace correctness Clippy
         run: cargo clippy --workspace --exclude hayt-gpu -- -D clippy::correctness
       - name: Workspace unit, HostCaps matrix, and shader-lowering tests

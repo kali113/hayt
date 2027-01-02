@@ -145,32 +145,8 @@ pub(super) fn apply(shaders: &[Arc<Shader>], graphics: &mut GraphicsState) {
     }
 }
 
-/// The replayer's form (`hayt replay`, `crate::replay::play`): whether the
-/// switch names the pixel shader of a recorded host pipeline, by its name
-/// (`[vertex <hash>, pixel <hash>]`, as host pipelines are named).
-pub(crate) fn replay_listed(name: &str) -> bool {
-    listed_by_name(name, hashes())
-}
 
-fn listed_by_name(name: &str, hashes: &[String]) -> bool {
-    hashes.iter().any(|h| name.contains(&format!("pixel {h}")))
-}
 
-/// The replayer's edit of a recorded depth-stencil subobject (types 11, 21
-/// and 26; all three start with `DepthEnable`, `DepthWriteMask`): the write
-/// mask zeroed; the old mask if it changed.
-pub(crate) fn zero_write_mask(kind: i32, data: &mut [u8]) -> Option<u32> {
-    if !matches!(kind, 11 | 21 | 26) {
-        return None;
-    }
-    let mask = data.get_mut(4..8)?;
-    let old = u32::from_le_bytes(mask.try_into().ok()?);
-    if old == 0 {
-        return None;
-    }
-    mask.copy_from_slice(&0u32.to_le_bytes());
-    Some(old)
-}
 
 #[cfg(test)]
 mod tests {

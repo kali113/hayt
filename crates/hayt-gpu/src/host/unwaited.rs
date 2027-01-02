@@ -51,7 +51,7 @@
 //! `HAYT_ASYNC_PREWARM=1` ([`Host::prewarm`]).
 
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::Acquire;
 
 use super::*;
 
@@ -81,23 +81,6 @@ pub(crate) fn on() -> bool {
 }
 
 
-/// Whether, while a submission left to the host GPU still runs and the
-/// lists that run next are known, their buffer copies are brought up to
-/// date ([`Host::prewarm`]; `HAYT_ASYNC_PREWARM=1`, off by default, and
-/// nothing without `HAYT_ASYNC_SUBMIT=1`).
-pub(crate) fn prewarms() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    on() && *ON.get_or_init(|| {
-        let on = crate::switch::on("HAYT_ASYNC_PREWARM");
-        if on {
-            tracing::info!(
-                "HAYT_ASYNC_PREWARM: while the host GPU runs a submission left to it, the buffer copies \
-                 of the lists that run next are brought up to date, but for those it may write"
-            );
-        }
-        on
-    })
-}
 
 
 
@@ -122,47 +105,9 @@ pub(crate) enum By {
     Idle,
 }
 
-const WAYS: usize = 8;
 
-/// A submission given to the host GPU and not waited for.
-struct Left {
-    /// Its value on the host fence.
-    value: u64,
-    /// Whether the fence was told to reach it (else nothing is waited for,
-    /// as for a waited submission whose signal failed).
-    signalled: bool,
-    /// The host GPU was already waited for ([`Host::stand`]).
-    stood: bool,
-    /// The title's lists, held until it is finished.
-    lists: Vec<std::sync::Arc<HostList>>,
-    /// Where their bottom-of-pipe writes go (address, bytes), and where
-    /// the fences of `signals` are.
-    writes: Vec<(u64, u64)>,
-    /// Signals of the title's that follow it, in order: the fence (held),
-    /// its value, and since when ([`signal_behind`]).
-    signals: Vec<(usize, u64, Instant)>,
-    /// Whether one of them runs programs that use title memory, which
-    /// write host copies at addresses they compute (`crate::memory`).
-    memory: bool,
-    /// mac: with [`flights`] (else empty): title memory its shaders may
-    /// write as its lists declared, and that its work for after lands in
-    /// (address, end); its bottom-of-pipe writes in order (address, the
-    /// value if it is one, bytes); whether it runs an upload list of ours.
-    declared: Vec<(usize, usize)>,
-    values: Vec<(usize, Option<u64>, usize)>,
-    uploads: bool,
-    ran: Ran,
-    /// mac (`super::relay`): it was given with the submission mark.
-    marked: bool,
-}
 
-/// The submission left, under the submission lock.
-static LEFT: Mutex<Option<Left>> = Mutex::new(None);
 
-/// mac (`super::relay`, `HAYT_LANDER=2`): the flights in the air not
-/// looked at yet, in send order, with their numbers (`LEFT` and `VALUE`
-/// stay empty).
-static RELAY_LEFT: Mutex<std::collections::VecDeque<(u64, Left)>> = Mutex::new(std::collections::VecDeque::new());
 
 /// Its fence value while it is not finished, else 0: read without a lock.
 static VALUE: AtomicU64 = AtomicU64::new(0);
@@ -171,19 +116,9 @@ static VALUE: AtomicU64 = AtomicU64::new(0);
 
 
 
-/// Lists of finished submissions, to give back (`crate::list::recycle`) by
-/// a thread that does not hold the submission lock, as before.
-static DONE: Mutex<Vec<std::sync::Arc<HostList>>> = Mutex::new(Vec::new());
 
-/// Submissions left and finished so far.
-static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-static FINISHES: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
-static WAITED_US: [AtomicU64; WAYS] = [const { AtomicU64::new(0) }; WAYS];
 
-fn take_done() -> Vec<std::sync::Arc<HostList>> {
-    std::mem::take(&mut *DONE.lock().unwrap_or_else(|e| e.into_inner()))
-}
 
 
 /// Finishes the submission left to the host GPU, if there is one: waits
@@ -204,100 +139,21 @@ fn settle_before(by: By, next: &[&HostList]) -> bool {
         // submission wrote waits for its landing too.
         return lander_why(by).is_some_and(super::lander::wait);
     }
-    let Some(host) = host() else { return false };
-    #[cfg(test)]
-    let shared = shared();
-    drop(host.submissions(by, next));
-    #[cfg(test)]
-    drop(shared);
-    drop(take_done());
-    true
+    return false
 }
 
 
 
 
-/// Since the last frame line: Signals put behind a submission left, and
-/// the microseconds until their fences moved, summed.
-static SIGNALS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 
 
 
 
 
-/// Since the last frame line, of [`Host::prewarm`]: times it had a
-/// running submission and lists to look at; of those, times it did nothing
-/// as a running list uses title memory, and times the GPU finished first;
-/// copies brought up to date and their bytes; copies left alone as the
-/// running submission may write them, and as their memory is not tracked;
-/// microseconds.
-static EARLY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// The copies that took pages early, held until the submission that ran
-/// meanwhile is finished (`crate::shadow::forget_early`).
-static EARLY_HELD: Mutex<Vec<std::sync::Arc<crate::shadow::Shadow>>> = Mutex::new(Vec::new());
 
-/// What [`Host::prewarm`] gathers: the ranges of each copy to bring up to
-/// date (ranges less than [`JOIN`] apart as one, as a submission's own
-/// refreshes), and the copies left alone.
-#[derive(Default)]
-struct Early {
-    wanted: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>,
-    /// Where each copy is in `wanted`, by copy.
-    index: std::collections::HashMap<usize, usize>,
-    /// Copies the running lists' heaps view for unordered access.
-    written: std::collections::HashSet<usize>,
-    /// Title memory whose copies hold shader writes kept from it: where
-    /// each stretch starts and ends, in order, none touching the next.
-    kept: Vec<(usize, usize)>,
-    /// Copies decided against, and how many: as the running submission may
-    /// write them, as their memory is not tracked.
-    left: std::collections::HashSet<usize>,
-    alone: [u64; 2],
-}
 
-impl Early {
-    fn add(&mut self, copy: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        // Nothing to copy, as for a submission's own refreshes.
-        if len == 0 || copy.clean() {
-            return;
-        }
-        let key = std::sync::Arc::as_ptr(copy) as usize;
-        if self.left.contains(&key) {
-            return;
-        }
-        let i = match self.index.get(&key) {
-            Some(&i) => i,
-            None => {
-                let (start, bytes) = copy.range();
-                let (start, end) = (start as usize, (start + bytes) as usize);
-                let why = if copy.dirty_bit().is_none() {
-                    Some(1)
-                } else if !copy.idle()
-                    || self.written.contains(&key)
-                    || self
-                        .kept
-                        .get(self.kept.partition_point(|&(_, e)| e <= start))
-                        .is_some_and(|&(s, _)| s < end)
-                {
-                    Some(0)
-                } else {
-                    None
-                };
-                if let Some(why) = why {
-                    self.left.insert(key);
-                    self.alone[why] += 1;
-                    return;
-                }
-                self.wanted.push((copy.clone(), Default::default()));
-                self.index.insert(key, self.wanted.len() - 1);
-                self.wanted.len() - 1
-            }
-        };
-        self.wanted[i].1.insert(address, address + len, JOIN);
-    }
-}
 
 
 /// Tests: taken by what waits for the submission lock ([`Host::run`],
@@ -306,366 +162,6 @@ impl Early {
 #[cfg(test)]
 pub(super) use tests::{Shared, shared};
 
-impl Host {
-    /// The submission lock, once the submission left to the host GPU (if
-    /// any) is finished: the holder prepares or submits with none running.
-    /// `next`: the lists that run next, if known ([`Host::prewarm`]).
-    pub(super) fn submissions(&self, by: By, next: &[&HostList]) -> std::sync::MutexGuard<'_, u64> {
-        let mut submitted = lines::lock_submitted(&self.submitted, matches!(by, By::Next | By::Ours));
-        self.settle_held(&mut submitted, by, next);
-        // mac: with the lander, all but the title's next submission (which
-        // waits where it would see what the landing owes, `super::lander`)
-        // and our idle thread wait for the landing. The lander never takes
-        // the submission lock.
-        if let Some(why) = lander_why(by) {
-            // mac (`super::relay`): as the lock's holder, which looks.
-            let _holding = super::relay::on().then(Holding::enter);
-            super::lander::wait(why);
-        }
-        submitted
-    }
-
-    /// [`Host::submissions`]' part under the lock: the submission left, if
-    /// any, is finished (its next lists' copies brought up to date first
-    /// with the prewarm).
-    fn settle_held(&self, submitted: &mut u64, by: By, next: &[&HostList]) {
-        if VALUE.load(Acquire) != 0 {
-            if !next.is_empty() && prewarms() {
-                self.prewarm(next);
-            }
-            self.finish_left(submitted, by);
-        }
-    }
-
-
-
-
-
-    /// Waits until the host fence reaches `value`: how long. As
-    /// [`Host::wait_for`], the fence decides and the event only wakes; the
-    /// event was asked for when the submission was left, so it may be set
-    /// already, or (under D3DMetal) never: the fence is looked at
-    /// first and then every 2 ms.
-    ///
-    /// `working`: the wait does rounds of the heap sync meanwhile
-    /// (`crate::descriptor::ahead`), the first at once.
-    fn wait_left(&self, value: u64, working: bool) -> Duration {
-        let started = Instant::now();
-        // mac: what the lock's holder does, and a round's tail from the
-        // GPU's finish (`crate::serial_clocks`), log only.
-        let _holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::GpuWait);
-        let mut seconds = 1;
-        let pause = crate::descriptor::ahead::pause().filter(|_| working);
-        let mut round = pause.map(|_| started);
-        // mac: how the wait ends (`HAYT_WAIT_PROBE`; one load without it).
-        let mut probe = crate::wait_probe::Wait::start();
-        let ran = || {
-            // SAFETY: a plain query of our fence.
-            let ran = unsafe { self.fence.GetCompletedValue() } >= value;
-            if ran {
-                crate::serial_clocks::gpu_ran();
-            }
-            ran
-        };
-        // SAFETY: our fence and event.
-        while unsafe { self.fence.GetCompletedValue() } < value {
-            if round.is_some_and(|at| Instant::now() >= at) {
-                let at = Instant::now();
-                crate::descriptor::sync_heaps_ahead(&ran);
-                probe.round(at.elapsed());
-                round = pause.map(|pause| Instant::now() + pause);
-                continue;
-            }
-            let slept = Instant::now();
-            // SAFETY: as above.
-            let woke = unsafe { WaitForSingleObject(self.event, 2) };
-            probe.slept(slept.elapsed(), woke == windows::Win32::Foundation::WAIT_OBJECT_0);
-            if started.elapsed().as_secs() >= seconds {
-                seconds *= 2;
-                // SAFETY: as above.
-                let completed = unsafe { self.fence.GetCompletedValue() };
-                tracing::warn!(
-                    seconds = started.elapsed().as_secs(),
-                    value,
-                    completed,
-                    "still waiting for the host GPU (a submission left to it)"
-                );
-            }
-        }
-        let took = started.elapsed();
-        probe.done(took);
-        took
-    }
-
-
-
-    /// While the submission left to the host GPU still runs: brings up to
-    /// date the buffer copies `next` (the lists that run next) will ask
-    /// for, as their own preparation does after it (their refresh steps,
-    /// and what their heaps' views and title-memory tables reach), so that
-    /// preparation finds them done. Under the submission lock, before the
-    /// submission left is finished; stops when the GPU has run it.
-    ///
-    /// A copy is left alone, for the lists' own preparation, if the running
-    /// submission may write it or its early refresh could differ from the
-    /// one after it:
-    ///
-    /// - a list submitted declared that its shaders write it (a range
-    ///   pending or a snapshot kept, [`Shadow::idle`]): title memory there
-    ///   is older than the copy until the copy-back;
-    /// - a heap the running lists take views from views it for unordered
-    ///   access: their shaders may write it with no list declaring it;
-    /// - every copy, if a running list uses title memory: its programs
-    ///   write copies at addresses they compute;
-    /// - it holds shader writes kept out of title memory until the frame's
-    ///   end (`crate::memory::kept`): a refresh drops them from the pages
-    ///   the title wrote, and the running lists may read them;
-    /// - its memory is not tracked: it is copied whole at each use, and
-    ///   would only be copied twice.
-    ///
-    /// The others take the pages the title wrote since they last took them.
-    /// What the running submission reads of them it read from pages its
-    /// own preparation took; a page the title writes after that, while the
-    /// GPU reads it, is a race on the console too, where the GPU reads
-    /// title memory itself. A page taken early that the running shaders
-    /// marked as written all the same is counted and keeps the title's
-    /// bytes ([`Shadow::update_early`]).
-    ///
-    /// Not done early: steps that write title memory or the list's upload
-    /// memory (their order with the running submission's copy-back counts),
-    /// the texture uploads (the running submission's upload list and
-    /// staging buffers are reused by the next), the heaps' descriptor sync
-    /// and the title-memory tables (the running shaders read both).
-    fn prewarm(&self, next: &[&HostList]) {
-        // mac: what the lock's holder does (`crate::serial_clocks`), log only.
-        let _holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Prewarm);
-        let left = {
-            let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(left) = left.as_ref().filter(|l| l.signalled && !l.stood) else {
-                return;
-            };
-            (left.value, left.memory, left.ran.heaps.clone())
-        };
-        let (value, memory, heaps) = left;
-        // SAFETY: a plain query of our fence.
-        let ran = || unsafe { self.fence.GetCompletedValue() } >= value;
-        if ran() {
-            return;
-        }
-        let started = Instant::now();
-        let _holding = Holding::enter();
-        EARLY[0].fetch_add(1, Relaxed);
-        if memory {
-            EARLY[1].fetch_add(1, Relaxed);
-            return;
-        }
-        let mut early = Early::default();
-        for heap in &heaps {
-            crate::bindless::written(heap, |copy| {
-                early.written.insert(std::sync::Arc::as_ptr(copy) as usize);
-            });
-        }
-        // In order and joined, to be searched once per copy.
-        let mut kept = crate::memory::kept();
-        kept.sort_unstable();
-        for (at, n) in kept {
-            match early.kept.last_mut() {
-                Some((_, end)) if at <= *end => *end = (*end).max(at + n),
-                _ => early.kept.push((at, at + n)),
-            }
-        }
-        let mut cut = false;
-        for list in next {
-            if ran() {
-                cut = true;
-                break;
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(copy, address, len) => early.add(copy, *address, *len),
-                    Step::Slot(viewed, index) => {
-                        crate::bindless::refresh_slot(viewed, *index, |c, a, l| early.add(c, a, l))
-                    }
-                    Step::Heap(viewed) => {
-                        crate::bindless::refresh(viewed, |c, a, l| early.add(c, a, l))
-                    }
-                    &Step::Memory(heap) => crate::memory::due(heap, |c, a, l| early.add(c, a, l)),
-                    _ => {}
-                }
-            }
-        }
-        let (mut copies, mut bytes) = (0, 0);
-        let mut held = Vec::with_capacity(early.wanted.len());
-        // The fence is asked at most every 200 microseconds.
-        let mut asked = Instant::now();
-        for (copy, ranges) in early.wanted {
-            if cut {
-                break;
-            }
-            if asked.elapsed() >= Duration::from_micros(200) {
-                asked = Instant::now();
-                if ran() {
-                    cut = true;
-                    break;
-                }
-            }
-            let mut taken = Some(0);
-            for (from, to) in ranges.iter() {
-                taken = taken.and_then(|n| Some(n + copy.update_early(from, to - from)?));
-            }
-            match taken {
-                Some(n) => {
-                    copies += 1;
-                    bytes += n as u64;
-                    held.push(copy);
-                }
-                None => early.alone[0] += 1,
-            }
-        }
-        // Held until the submission is finished: the pages they took are
-        // noted by their addresses.
-        EARLY_HELD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(held);
-        EARLY[2].fetch_add(u64::from(cut), Relaxed);
-        EARLY[3].fetch_add(copies, Relaxed);
-        EARLY[4].fetch_add(bytes, Relaxed);
-        EARLY[5].fetch_add(early.alone[0], Relaxed);
-        EARLY[6].fetch_add(early.alone[1], Relaxed);
-        EARLY[7].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    }
-
-    /// Waits for the submission left to the host GPU and finishes it, as
-    /// [`Host::run`] does one it waited for. Under the submission lock.
-    /// How long it waited for the GPU.
-    fn finish_left(&self, submitted: &mut u64, by: By) -> Duration {
-        let Some(left) = LEFT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            // None is being finished either: that is done under our lock.
-            VALUE.store(0, Release);
-            return Duration::ZERO;
-        };
-        let _holding = Holding::enter();
-        let Left {
-            value,
-            signalled,
-            stood,
-            lists,
-            signals,
-            mut ran,
-            ..
-        } = left;
-        let mut waited = Duration::ZERO;
-        if signalled && !stood {
-            ran.gpu = self.wait_left(value, crate::descriptor::ahead::on());
-            waited = ran.gpu;
-            WAITED_US[by as usize].fetch_add(ran.gpu.as_micros() as u64, Relaxed);
-            SUBMISSION_US[1].fetch_add(ran.gpu.as_micros() as u64, Relaxed);
-        }
-        if !stood {
-            FINISHES[by as usize].fetch_add(1, Relaxed);
-        }
-        if signalled
-            && let Some(mark) = self.mark()
-            && !mark.saw(value)
-            // SAFETY: a plain query.
-            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
-        {
-            self.lost(submitted, mark);
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::resource::life::note(0, crate::resource::life::RAN, value, 0);
-        // mac: the look here, the landing on the lander's thread.
-        if super::lander::on()
-            && let Some(host) = host()
-        {
-            self.hand_landing(host, lists, signals, ran);
-            VALUE.store(0, Release);
-            return waited;
-        }
-        {
-            let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-            if super::relay::verifying() {
-                // mac (`HAYT_LANDER=verify2`): `Host::finish`, with the
-                // look's write set handed to the relay's bookkeeping.
-                let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
-                let look = self.finish_look(&runs, ran);
-                let set = Host::write_set(&runs, &look);
-                let landing = Instant::now();
-                self.finish_land(&runs, look, true);
-                drop(holder);
-                super::relay::verify_landed(value, set, landing.elapsed());
-            } else {
-                self.finish(None, &runs, ran);
-            }
-        }
-        // The Signals behind it: the work before them has run, and what it
-        // owes title memory is there.
-        for (fence, value, since) in signals {
-            crate::fence::set(fence as crate::object::This, value);
-            crate::fence::let_go(fence as crate::object::This);
-            SIGNALS[1].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
-        }
-        // What copies took early while it ran is as anything else now.
-        crate::shadow::forget_early();
-        EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(lists);
-        FINISHED.fetch_add(1, AcqRel);
-        // Last: until now a thread that asks ([`settle`]) waits for our lock.
-        VALUE.store(0, Release);
-        waited
-    }
-
-    /// mac (`super::lander`): [`Host::finish_left`]'s finish when the lander
-    /// is on. Here, under the submission lock: the look (and the reads and
-    /// retired objects that came between the copy-backs), N's write set
-    /// published. On the lander's thread: the copy-backs, the work for
-    /// after, the bottom-of-pipe writes, then the Signals behind N, then
-    /// what the plain finish did after them.
-    fn hand_landing(
-        &self,
-        host: &'static Host,
-        lists: Vec<std::sync::Arc<HostList>>,
-        signals: Vec<(usize, u64, Instant)>,
-        ran: Ran,
-    ) {
-        let looking = Instant::now();
-        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
-        let (look, set) = {
-            let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-            let look = self.finish_look(&runs, ran);
-            self.finish_reads();
-            release_retired();
-            let set = Host::write_set(&runs, &look);
-            (look, set)
-        };
-        drop(holder);
-        // The frame line's copying back: what of it is still on this path.
-        COPY_BACK[0].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
-        super::lander::looked(looking);
-        super::lander::hand(
-            set,
-            Box::new(move || {
-                {
-                    let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-                    host.finish_land(&runs, look, false);
-                }
-                // Verify: what the copy-back left, before the title is told.
-                super::lander::verify_at_end();
-                // Title memory holds what N wrote: now the title is told.
-                super::lander::tell(signals, |fence, value, since| {
-                    crate::fence::set(fence as crate::object::This, value);
-                    crate::fence::let_go(fence as crate::object::This);
-                    SIGNALS[1].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
-                });
-                crate::shadow::forget_early();
-                EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(lists);
-                FINISHED.fetch_add(1, AcqRel);
-            }),
-        );
-    }
-}
 
 /// mac (`super::relay`): a settle for `why` by any thread: as the
 /// submission lock's holder (which looks at the flights the GPU has run),
@@ -677,115 +173,9 @@ fn relay_settle(why: super::lander::Why) -> bool {
     if HOLDS_SUBMISSIONS.with(std::cell::Cell::get) {
         return super::relay::settle(why);
     }
-    let Some(host) = host() else { return false };
-    #[cfg(test)]
-    let shared = shared();
-    let waited = {
-        let mut submitted = lines::lock_submitted(&host.submitted, false);
-        let _holding = Holding::enter();
-        let waited = super::relay::settle(why);
-        host.relay_lost(&mut submitted);
-        waited
-    };
-    #[cfg(test)]
-    drop(shared);
-    drop(take_done());
-    waited
+    return false
 }
 
-impl Host {
-
-    /// mac (`super::relay`): under the submission lock, the looks of the
-    /// flights in send order the GPU has run, and of those up to `upto`
-    /// (waiting for the GPU): as [`Host::hand_landing`], each one's landing
-    /// handed to the relay's thread.
-    pub(super) fn relay_looks(&self, upto: u64) {
-        debug_assert!(HOLDS_SUBMISSIONS.with(std::cell::Cell::get), "looks under the submission lock");
-        while let Some((seq, value)) = super::relay::next_unlooked() {
-            // SAFETY: a plain query of our fence.
-            let ran = unsafe { self.fence.GetCompletedValue() } >= value;
-            if !ran && seq > upto {
-                return;
-            }
-            let Some((at, left)) = RELAY_LEFT.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
-                return;
-            };
-            debug_assert_eq!(at, seq, "flights are looked at in send order");
-            let Some(host) = host() else { return };
-            let Left { value, signalled, lists, mut ran, marked, .. } = left;
-            if signalled {
-                let waited = self.wait_left(value, false);
-                ran.gpu = waited;
-                WAITED_US[By::Next as usize].fetch_add(waited.as_micros() as u64, Relaxed);
-                SUBMISSION_US[1].fetch_add(waited.as_micros() as u64, Relaxed);
-            }
-            FINISHES[By::Next as usize].fetch_add(1, Relaxed);
-            let lost = signalled
-                && marked
-                && self.mark().is_some_and(|m| !m.saw(value))
-                // SAFETY: a plain query.
-                && unsafe { self.device.GetDeviceRemovedReason() }.is_ok();
-            self.relay_look(host, seq, lists, ran, lost);
-        }
-    }
-
-    /// mac (`super::relay`): flight `seq`'s look, as [`Host::hand_landing`]'s;
-    /// the retired objects are released only if no flight after it is in the
-    /// air (they may be what a later one reads).
-    fn relay_look(&self, host: &'static Host, seq: u64, lists: Vec<std::sync::Arc<HostList>>, ran: Ran, lost: bool) {
-        let looking = Instant::now();
-        let holder = crate::serial_clocks::hold(crate::serial_clocks::Holder::Finish);
-        let (look, set) = {
-            let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-            // mac (`super::relay::marks`): the shared marks, or left set
-            // for a later flight's look.
-            let taking = super::relay::marks::before_look(seq);
-            let look = self.finish_look(&runs, ran);
-            taking.after(&look.marked);
-            self.finish_reads();
-            if !super::relay::any_after(seq) {
-                release_retired();
-            }
-            let set = Host::write_set(&runs, &look);
-            (look, set)
-        };
-        drop(holder);
-        COPY_BACK[0].fetch_add(looking.elapsed().as_micros() as u64, Relaxed);
-        super::relay::looked(
-            seq,
-            set,
-            Box::new(move || {
-                {
-                    let runs: Vec<&HostList> = lists.iter().map(|l| &**l).collect();
-                    host.finish_land(&runs, look, false);
-                }
-                // Title memory holds what it wrote: now the title is told.
-                super::relay::tell(seq, |fence, value, since| {
-                    crate::fence::set(fence as crate::object::This, value);
-                    crate::fence::let_go(fence as crate::object::This);
-                    SIGNALS[1].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
-                });
-                crate::shadow::forget_early();
-                DONE.lock().unwrap_or_else(|e| e.into_inner()).extend(lists);
-                FINISHED.fetch_add(1, AcqRel);
-            }),
-            lost,
-            looking,
-        );
-    }
-
-
-
-    /// mac (`super::relay`): a flight that did not run to its mark, found
-    /// by a look, is told as a finish tells one (`Host::lost`).
-    pub(super) fn relay_lost(&self, submitted: &mut u64) {
-        if super::relay::take_lost()
-            && let Some(mark) = self.mark()
-        {
-            self.lost(submitted, mark);
-        }
-    }
-}
 
 /// mac: with the lander on, what a settle by `by` waits for the landing as.
 fn lander_why(by: By) -> Option<super::lander::Why> {

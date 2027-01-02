@@ -565,42 +565,8 @@ fn last_of_each(keys: &[(usize, usize)]) -> Vec<bool> {
     lands
 }
 
-/// Once a submission's lists have run (`Host::finish`): the copies `backs`
-/// of their textures (in list order) land in title memory, of a texture
-/// several lists wrote the last list's alone.
-/// mac: the title memory a copy lands in once its list has run (`[at,
-/// end)`), for a submission prepared while that list still runs
-/// (`crate::host::unwaited::flights`).
-#[cfg(windows)]
-impl Back {
-    pub(crate) fn lands(&self) -> (usize, usize) {
-        (self.ticket.at, self.ticket.end)
-    }
-}
 
-#[cfg(windows)]
-pub(crate) fn land_all(backs: &[Arc<Back>]) {
-    if backs.is_empty() {
-        return;
-    }
-    let started = std::time::Instant::now();
-    let keys: Vec<(usize, usize)> = backs.iter().map(|b| (b.ticket.owner, b.ticket.at)).collect();
-    for (back, lands) in backs.iter().zip(last_of_each(&keys)) {
-        if lands {
-            land(back);
-        } else {
-            count(LATER, 1);
-        }
-    }
-    count(MICROS, started.elapsed().as_micros() as u64);
-}
 
-/// Lands one copy, unless its memory changed hands, is not all committed,
-/// or its texels cannot be tiled.
-#[cfg(windows)]
-fn land(back: &Back) {
-    land_raw(&back.ticket, &back.layout, back.mips, &back.subs, back.data, back.bytes as usize);
-}
 
 #[cfg(windows)]
 fn land_raw(

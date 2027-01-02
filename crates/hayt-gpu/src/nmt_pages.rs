@@ -133,11 +133,6 @@ pub(crate) fn views() -> bool {
     mode() & VIEWS != 0
 }
 
-/// Whether a take may leave pages open (`copies` or `views`): a page a
-/// submission arms is then taken again (`crate::shadow::Shadow::writing`).
-pub(crate) fn keeps_open() -> bool {
-    mode() & (COPIES | VIEWS) != 0
-}
 
 /// Whether the title's shader-visible descriptor heaps go untracked
 /// (picture risk).

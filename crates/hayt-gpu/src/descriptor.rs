@@ -151,19 +151,7 @@ impl Heap {
     }
 
 
-    /// The descriptor handle for title slot `index` in this heap, if in range.
-    #[cfg(windows)]
-    pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
-    }
 
-    /// The host heap if it has already been created (never allocates or calls
-    /// `Host::quiet`).
-    #[cfg(windows)]
-    pub(crate) fn made_host(&self) -> Option<&host::HostHeap> {
-        self.host.get()?.as_ref()
-    }
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -483,19 +471,6 @@ pub(crate) fn sync_heaps() {
     sync(None);
 }
 
-/// A round of [`sync_heaps`] while the host GPU runs a submission left to
-/// it ([`ahead`]): what the title wrote so far for the lists to come, but
-/// for the slots a round leaves ([`host::HostHeap::mirror`]). `ran` says
-/// that the GPU has run the submission: the round stops at the next page,
-/// and the pages it took and did not look at are kept for the next sync.
-#[cfg(windows)]
-pub(crate) fn sync_heaps_ahead(ran: &dyn Fn() -> bool) {
-    let _round = ahead::Round::start();
-    // mac: the lock's holder is in a round, and its tail from the GPU's
-    // finish is timed (`crate::serial_clocks`), log only.
-    let _clock = crate::serial_clocks::round();
-    sync(Some(ran));
-}
 
 /// `HAYT_HEAP_FAST_SKIP=1`: heap syncs look at a written page once
 /// ([`host::HostHeap::sync_slots_bytes`]). Off
@@ -853,165 +828,10 @@ fn sync_told(heap: &Heap, host: &host::HostHeap, start: u64, step: u64, ran: Opt
     true
 }
 
-/// mac (`HAYT_PREP_NULLS=verify`, `crate::prep_cut`): of the slots
-/// `slots` shaders read through a view heap, those holding a view made from
-/// a record that is no view any more (as the heap sync leaves them with the
-/// switch), counted: 0 if no shader reads such a slot.
-#[cfg(windows)]
-pub(crate) fn count_past_record_reads(slots: &[u32]) {
-    let heaps = SHADER_HEAPS.read();
-    let mut n = 0;
-    for &(start, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
-            continue;
-        };
-        if heap.desc.kind != VIEWS_KIND {
-            continue;
-        }
-        for &i in slots.iter().filter(|&&i| i < heap.desc.count) {
-            let mut tag = [0u8; 4];
-            if crate::host::read_into((start + u64::from(i) * u64::from(step)) as *const u8, &mut tag)
-                && host.holds_past_record(i, u32::from_le_bytes(tag))
-            {
-                n += 1;
-            }
-        }
-    }
-    crate::prep_cut::add(crate::prep_cut::C::LeftRead, n);
-}
 
 
 
-/// Makes the views of slots `slots` that were left null (textures the title
-/// placed itself, textures given up) in every shader-visible view heap, now
-/// that shaders read them (`crate::shadow::take_reads`), and stamps what
-/// they view as used (`crate::resource::evict`).
-#[cfg(windows)]
-pub(crate) fn make_read(slots: &[u32]) {
-    if crate::heap_worker::on() {
-        let frame = crate::queue::presented();
-        let mut kick_heaps: Vec<usize> = Vec::new();
-        let mut sync_uavs: Vec<(usize, u32)> = Vec::new();
-        {
-            let heaps = SHADER_HEAPS.read();
-            for &(_, _, at) in heaps.iter() {
-                // SAFETY: registered heaps are live (removed when dropped).
-                let heap = unsafe { &*(at as *const Heap) };
-                let Some(host) = heap.made_host() else {
-                    continue;
-                };
-                if heap.desc.kind != VIEWS_KIND {
-                    continue;
-                }
-                let mut unmade = Vec::new();
-                for &i in slots.iter().filter(|&&i| i < heap.desc.count) {
-                    host.stamp_read(i);
-                    match host.unmade_read_kind(i) {
-                        host::UnmadeRead::None => {}
-                        host::UnmadeRead::Background => unmade.push(i),
-                        host::UnmadeRead::Sync => sync_uavs.push((at, i)),
-                    }
-                }
-                if !unmade.is_empty() {
-                    host.prioritize_texture_slots(&unmade, frame);
-                    kick_heaps.push(at);
-                }
-            }
-            for (at, i) in sync_uavs {
-                // SAFETY: registered heaps are live under `SHADER_HEAPS`.
-                let heap = unsafe { &*(at as *const Heap) };
-                if let (Some(host), Some(handle)) = (heap.made_host(), heap.handle(i)) {
-                    host.mirror(i, handle, true);
-                    host.stamp_read(i);
-                }
-            }
-            // Kick while holding `SHADER_HEAPS.read()` so each heap stays live
-            // while `kick` increments its refcount (never locks `Host::submitted`).
-            for at in kick_heaps {
-                // SAFETY: registered heaps are live under `SHADER_HEAPS`.
-                crate::heap_worker::kick(unsafe { &*(at as *const Heap) });
-            }
-        }
-        return;
-    }
-    // The placed textures those slots view are made first, without the
-    // heaps' lock, which every title thread writing a view waits on (making
-    // a texture takes up to milliseconds; title threads waited 1-6 s a frame,
-    // runs evict2, noevict1). They are never released, so they outlive it;
-    // the lock is held only to look the slots up and to make the views.
-    let (placed, at): (Vec<View>, Vec<u32>) = {
-        let heaps = SHADER_HEAPS.read();
-        heaps
-            .iter()
-            // SAFETY: registered heaps are live (removed when dropped).
-            .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
-            .filter(|heap| heap.desc.kind == VIEWS_KIND)
-            .filter_map(|heap| heap.host.get()?.as_ref().map(|host| (heap, host)))
-            .flat_map(|(heap, host)| {
-                slots.iter().filter(|&&i| i < heap.desc.count).filter_map(|&i| Some((host.unmade_placed(i)?, i)))
-            })
-            .unzip()
-    };
-    // mac: `HAYT_PLACED_AT_ONCE=read`'s count of them.
-    crate::placed_read::null_reads(placed.len());
-    // mac: `HAYT_FLICKER_WATCH=1`: the slots read while null, before
-    // their textures are made.
-    if crate::flicker::on() {
-        flicker_reads(slots, &placed, &at);
-    }
-    #[cfg(test)]
-    tests::while_making(slots);
-    // Several at a time (each a committed texture; hundreds in a new shot,
-    // 7 % of the submitting thread when made one by one, run evict5).
-    crate::texture::in_parallel(crate::serial_clocks::Parallel::Slots, placed.len(), |i| {
-        let _ = host::placed_texture(&placed[i]);
-    });
-    let heaps = SHADER_HEAPS.read();
-    for &(start, _, at) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped).
-        let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
-            continue;
-        };
-        if heap.desc.kind != VIEWS_KIND {
-            continue;
-        }
-        for &i in slots.iter().filter(|&&i| i < heap.desc.count) {
-            host.mirror(i, start + u64::from(i) * u64::from(step), true);
-            host.stamp_read(i);
-        }
-    }
-}
 
-/// mac: `HAYT_FLICKER_WATCH=1`: logs which of `slots` (a submission's
-/// shaders' first reads) were null when read: the views `placed` at slots
-/// `at` (placed textures not made, [`HostHeap::unmade_placed`]) and the
-/// other slots whose texture was given up. Before the textures are made, so
-/// that "made already" means made before the read.
-#[cfg(windows)]
-fn flicker_reads(slots: &[u32], placed: &[View], at: &[u32]) {
-    use crate::flicker::{Placed, Read, Why};
-    let mut reads: Vec<Read> = Vec::new();
-    for (view, &slot) in placed.iter().zip(at) {
-        let why = crate::flicker::take(slot);
-        let View::Placed(_, resource, desc) = view else { continue };
-        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-        let (width, height, mips, format) = crate::resource::desc_size(resource);
-        let made_already = crate::resource::placed_made(address, resource);
-        reads.push(Read { slot, why, placed: Some(Placed { address, width, height, mips, format, made_already }) });
-    }
-    let placed_at: std::collections::HashSet<u32> = at.iter().copied().collect();
-    for &slot in slots.iter().filter(|s| !placed_at.contains(s)) {
-        // A note of a slot made since (a draw read it through a table) is
-        // dropped with it.
-        if let Some(Why::GivenUp) = crate::flicker::take(slot) {
-            reads.push(Read { slot, why: Some(Why::GivenUp), placed: None });
-        }
-    }
-    crate::flicker::log_reads(crate::queue::presented(), slots.len(), &reads);
-}
 
 
 
@@ -1781,23 +1601,6 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
     (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
 }
 
-/// The view recorded at `handle` and the `(generation << 32) | index` key that
-/// identifies that specific record (`host::HostHeap::publish`).
-#[cfg(any(windows, test))]
-pub(crate) fn view_and_key(handle: u64) -> Option<(ViewPin, u64)> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: as in `view`.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if tag != VIEW_TAG {
-        return None;
-    }
-    Some((
-        view_at(i, generation)?,
-        u64::from(generation) << 32 | u64::from(i),
-    ))
-}
 
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {

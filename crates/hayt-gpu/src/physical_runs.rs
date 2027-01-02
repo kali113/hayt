@@ -288,23 +288,12 @@ pub(crate) fn gpu_on() {
 
 
 
-/// A section's heap of `len` bytes was made: heap-backed sections now, and
-/// their bytes.
-pub(crate) fn heap_made(len: usize) -> [i64; 2] {
-    [
-        BACKING[0].fetch_add(1, Relaxed) + 1,
-        BACKING[1].fetch_add(len as i64, Relaxed) + len as i64,
-    ]
-}
 
 pub(crate) fn heap_freed(len: usize) {
     BACKING[0].fetch_sub(1, Relaxed);
     BACKING[1].fetch_sub(len as i64, Relaxed);
 }
 
-pub(crate) fn heap_refused() {
-    BACKING[2].fetch_add(1, Relaxed);
-}
 
 /// `xmem` remapped a title view onto its section's heap at the second try
 /// (`failed` false), or not at all.

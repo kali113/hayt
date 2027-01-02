@@ -156,8 +156,6 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 pub mod list;
-#[cfg(all(windows, test))]
-mod list_bench;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -273,21 +271,6 @@ mod recent;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod release_copies;
-// The capture format and replay engine live in `hayt-replay`.
-pub use hayt_replay as replay;
-#[cfg(all(windows, feature = "replay-testing"))]
-#[doc(hidden)]
-pub mod replay_testing;
-
-/// Registers `hayt-gpu` callbacks used by `hayt-replay` during playback and retranslation.
-pub fn register_replay_hooks() {
-    #[cfg(windows)]
-    hayt_replay::register_play_hooks(hayt_replay::PlayHooks {
-        replay_listed: pipeline::no_depth_write::replay_listed,
-        zero_write_mask: pipeline::no_depth_write::zero_write_mask,
-        retranslate_stages: pipeline::host::retranslated,
-    });
-}
 pub mod resource;
 pub mod root;
 /// mac: the title's write-combined heap committed as it is used.
@@ -403,13 +386,6 @@ mod watch;
 mod exception_sites;
 #[cfg(windows)]
 mod widened;
-// Whether the host opens heaps over process memory (ignored by default).
-#[cfg(all(windows, test))]
-mod inplace_probe;
-// mac: whether a reserved buffer tiled from CPU-visible memory is that
-// memory, and the nearest alternatives (ignored by default).
-#[cfg(all(windows, test))]
-mod tile_probe;
 
 /// mac: the title's descriptor stores report the slots they write
 /// (`HAYT_HEAP_REPORTS`, `descriptor::reports`): what the launcher and
@@ -445,7 +421,7 @@ pub fn metal_physical_released(base: usize) {
     watch::metal_physical_released(base);
 }
 #[cfg(windows)]
-pub use host::{MeshSupport, host_mesh_support, on_failure};
+pub use host::{MeshSupport,  on_failure};
 #[cfg(windows)]
 pub use physical_runs::{
     mapped as physical_mapped, mapped_metal as physical_mapped_metal, unmapped as physical_unmapped,
@@ -567,10 +543,6 @@ pub use watch::{
     writing as kernel_will_write,
 };
 
-#[cfg(windows)]
-pub(crate) fn under_wine() -> bool {
-    hayt_core::under_wine()
-}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn under_wine() -> bool {

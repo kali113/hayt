@@ -12,7 +12,6 @@ hayt-core.workspace = true
 hayt-audio.workspace = true
 hayt-input.workspace = true
 hayt-gpu.workspace = true
-hayt-replay.workspace = true
 hayt-metal-bridge.workspace = true
 hayt-game.workspace = true
 hayt-loader.workspace = true

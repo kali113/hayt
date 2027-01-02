@@ -28,39 +28,9 @@
 //! at a cost not measured: they would reach 1% of a 100 ms frame only at
 //! some 4 µs each, so they are not switched off with the line.
 
-use super::*;
-
-/// Since the last frame line: words made, into aliased memory; ranges
-/// declared, on aliased copies.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 
-/// A bottom-of-pipe write of `bytes` at `at` was made.
-pub(in crate::host) fn word(at: usize, bytes: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    if crate::shadow::find_aliased(at as u64, (at + bytes) as u64).is_some() {
-        COUNTS[1].fetch_add(1, Relaxed);
-    }
-}
 
-/// A finished submission declared that shaders write a range of `copy`.
-pub(in crate::host) fn declared(copy: &crate::shadow::Shadow) {
-    COUNTS[2].fetch_add(1, Relaxed);
-    if copy.is_aliased() {
-        COUNTS[3].fetch_add(1, Relaxed);
-    }
-}
 
-/// The submission lock, its wait counted for the thread; mac: and by what
-/// the holder did as it began (`crate::serial_clocks`), `preparing`: the
-/// waiter prepares a submission next (`Host::run`), else it settles.
-pub(super) fn lock_submitted(lock: &Mutex<u64>, preparing: bool) -> std::sync::MutexGuard<'_, u64> {
-    let holder = crate::serial_clocks::holder();
-    let at = Instant::now();
-    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let waited = at.elapsed();
-    crate::flights::threads::add(crate::flights::threads::Spent::Lock, waited.as_micros() as u64);
-    crate::serial_clocks::lock_wait(preparing, holder, waited);
-    held
-}
+
 

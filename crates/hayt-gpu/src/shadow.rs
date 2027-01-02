@@ -22,20 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::host;
-use crate::watch::PAGE;
 
-fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
-    let mut changed = 0;
-    for ((title_byte, host_byte), old_byte) in title.iter_mut().zip(host).zip(old) {
-        let mask = 0u8.wrapping_sub(u8::from(*host_byte != *old_byte));
-        let delta = (*title_byte ^ *host_byte) & mask;
-        *title_byte ^= delta;
-        *host_byte = *title_byte;
-        changed |= delta;
-    }
-    changed != 0
-}
 
 #[test]
 fn writeback_merge_matches_bytewise_oracle() {
@@ -157,12 +144,6 @@ unsafe impl Sync for Widened {}
 /// Widened views by source range and fourth-component bits.
 type WidenedViews = Vec<(u64, u64, u32, std::sync::Weak<Widened>)>;
 
-/// Widened views by title range, including views whose exact shadow differs
-/// from the parent shadow a raw UAV writes.
-static WIDENED_RANGES: Mutex<Vec<(u64, u64, std::sync::Weak<Widened>)>> = Mutex::new(Vec::new());
-/// Whether any widened view has been made. Writes are retained from the start
-/// of a list, so the first view made after a write can still consume them.
-pub(crate) static WIDENED_ANY: AtomicBool = AtomicBool::new(false);
 
 
 
@@ -175,27 +156,6 @@ static WIDENED_AFTER_REFRESH: Mutex<Vec<(u64, WidenedPause)>> = Mutex::new(Vec::
 impl Widened {
 
 
-    fn refresh(&self, shadow: &Shadow, from: usize, to: usize) {
-        let start = self.start as usize;
-        let end = start + self.len as usize;
-        let (from, to) = (from.max(start), to.min(end));
-        if from >= to {
-            return;
-        }
-        let first = (from - start) / 12;
-        let last = (to - start).div_ceil(12);
-        // SAFETY: the source range is inside the shadow and the destination
-        // has one 16-byte element for each 12 source bytes.
-        unsafe {
-            let source = shadow.data.add(start - shadow.start as usize);
-            for i in first..last {
-                let at = source.add(i * 12);
-                let to = self.data.add(i * 16);
-                std::ptr::copy_nonoverlapping(at, to, 12);
-                to.add(12).cast::<u32>().write_volatile(self.w);
-            }
-        }
-    }
 
     #[cfg(test)]
     pub(crate) fn read_host(&self, n: usize) -> Vec<u32> {
@@ -216,74 +176,16 @@ struct Snapshot(Vec<(usize, Vec<u8>)>, std::collections::HashSet<usize>, crate::
 /// declared it, and the last that did.
 type Pending = std::collections::HashMap<(usize, usize), (u32, u64)>;
 
-/// Submission `by` declares `range`: counted once for it, however often it
-/// declares it. `by` 0 (no
-/// relay) never counts twice: a set, as before.
-fn hold_pending(pending: &mut Pending, range: (usize, usize), by: u64) {
-    pending
-        .entry(range)
-        .and_modify(|(n, last)| {
-            if *last != by {
-                *n += 1;
-                *last = by;
-            }
-        })
-        .or_insert((1, by));
-}
 
-/// One submission that declared `range` is copied back: whether it was
-/// declared; freed only when no
-/// other submission still holds it.
-fn release_pending(pending: &mut Pending, range: (usize, usize)) -> bool {
-    match pending.get_mut(&range) {
-        Some((n, _)) if *n > 1 => {
-            *n -= 1;
-            true
-        }
-        Some(_) => pending.remove(&range).is_some(),
-        None => false,
-    }
-}
 
-impl Snapshot {
-    /// Nothing kept, in either form.
-    fn is_empty(&self) -> bool {
-        self.0.is_empty() && self.2.is_empty()
-    }
-}
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<crate::recent::Pool> = Mutex::new(crate::recent::Pool::new());
 
-/// An empty buffer with room for `n` bytes, from the pool if it has one.
-fn pooled(n: usize) -> Vec<u8> {
-    let taken = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(n);
-    taken.unwrap_or_else(|| Vec::with_capacity(n))
-}
-
-/// A warm buffer with room for `preferred` bytes
-/// (to grow into), else one with room for `required`.
-pub(crate) fn pooled_preferring(required: usize, preferred: usize) -> Option<Vec<u8>> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.take(preferred).or_else(|| pool.take(required))
-}
-
-/// For the frame line, since the last one: snapshot bytes captured, bytes
-/// moved when a span buffer grew (`HAYT_SNAPSHOT_SPANS`), µs capturing,
-/// declarations that captured something; bytes compared at copy-back with
-/// a snapshot, µs comparing.
-static SNAPSHOTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 
-/// Returns a snapshot buffer to the pool, which keeps the largest up to
-/// [`POOL_BYTES`] in all: a world submission snapshots several copies, and
-/// fresh buffers cost a page fault per 4 KiB touched (millions per frame).
-/// What no snapshot used for a while goes at the present ([`trim_pool`]).
-pub(crate) fn give_back(v: Vec<u8>) {
-    let now = std::time::Instant::now();
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.give(v, now, POOL_BYTES);
-}
+
+
 
 /// At each present: frees the largest pooled buffer no snapshot took lately
 /// (the peak of a heavy frame, which `pooled` never picks again once lighter
@@ -294,8 +196,6 @@ pub(crate) fn trim_pool() {
     drop(freed);
 }
 
-/// Snapshot memory kept for reuse at most.
-const POOL_BYTES: usize = 512 << 20;
 
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
@@ -396,70 +296,9 @@ impl Shadow {
             return Some(view);
         }
         let count = len / 12;
-        let (buffer, data) = host()?.shared_buffer(count * 16)?;
-        let widened = Arc::new(Widened {
-            buffer,
-            data,
-            start: address,
-            len,
-            w,
-            source: self.clone(),
-        });
-        widened.refresh(self, address as usize, (address + len) as usize);
-        #[cfg(test)]
-        if let Some((ready, resume)) = WIDENED_AFTER_REFRESH
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(start, _)| *start == self.start)
-            .map(|(_, barriers)| barriers.clone())
-        {
-            ready.wait();
-            resume.wait();
-        }
-        let mut views = self.widened.lock().unwrap_or_else(|e| e.into_inner());
-        // Another thread may have made the same view while this one was
-        // being allocated.
-        if let Some(view) = views
-            .iter()
-            .find(|&&(start, size, fourth, _)| {
-                start == address && size == len && fourth == w
-            })
-            .and_then(|(_, _, _, view)| view.upgrade())
-        {
-            return Some(view);
-        }
-        if views.len().is_power_of_two() {
-            views.retain(|(_, _, _, view)| view.strong_count() > 0);
-        }
-        views.push((address, len, w, Arc::downgrade(&widened)));
-        drop(views);
-        let mut ranges = WIDENED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        if ranges.len().is_power_of_two() {
-            ranges.retain(|(_, _, view)| view.strong_count() > 0);
-        }
-        ranges.push((address, len, Arc::downgrade(&widened)));
-        // mac: one line when the run's first widened view is made (do
-        // world runs have any: `HAYT_WIDENED_IN_PLACE` saves only then).
-        if !WIDENED_ANY.swap(true, Ordering::AcqRel) {
-            tracing::info!(address = format_args!("{address:#x}"), len, "the first widened RGB32 view is made");
-        }
-        self.has_widened.store(true, Ordering::Release);
-        Some(widened)
+        None
     }
 
-    fn refresh_widened(&self, from: usize, to: usize) {
-        let views: Vec<_> = self
-            .widened
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|(_, _, _, view)| view.upgrade())
-            .collect();
-        for view in views {
-            view.refresh(self, from, to);
-        }
-    }
 
 
 
@@ -472,9 +311,6 @@ impl Shadow {
         }
     }
 
-    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Arc<Shadow> {
-        Shadow::new_at(buffer, data, gpu, start, len, None)
-    }
 
     /// [`Shadow::new`] of a copy in a run of a shared buffer (`data` and
     /// `gpu` are the run's).
@@ -510,44 +346,6 @@ impl Shadow {
         shadow
     }
 
-    /// A zero-copy shadow whose title range `[start, start + len)` shares
-    /// physical pages with `buffer` (`mach_vm_remap`).
-    pub(crate) fn new_aliased(
-        buffer: ID3D12Resource,
-        data: *mut u8,
-        gpu: u64,
-        start: u64,
-        len: u64,
-    ) -> Arc<Shadow> {
-        let marks = marks().take(pages(start, len));
-        let shadow = Arc::new(Shadow {
-            buffer,
-            data,
-            gpu,
-            start,
-            len,
-            tracked: None,
-            pending: Mutex::default(),
-            before: Mutex::default(),
-            marks,
-            widened: Mutex::default(),
-            widened_source: Mutex::default(),
-            has_widened: AtomicBool::new(false),
-            base: 0,
-            slice: None,
-            aliased: true,
-            used: AtomicU64::new(crate::queue::presented()),
-            view: false,
-            hold: None,
-            reach: None,
-            verify: crate::alias_verify::Attached::default(),
-            copied: std::sync::OnceLock::new(),
-        });
-        if let Some(base) = marks {
-            self::marks().owners.insert(base, Arc::downgrade(&shadow));
-        }
-        shadow
-    }
 
     /// mac: a view of title memory in a piece of a reservation or in a
     /// section's heap (`crate::alias_physical`, I4 and I4b): the buffer from
@@ -645,24 +443,8 @@ impl Shadow {
         self.base
     }
 
-    /// Whether the title's memory is this copy's own (`crate::alias`): it is
-    /// never copied, nor copied back.
-    pub(crate) fn is_aliased(&self) -> bool {
-        self.aliased
-    }
 
-    /// mac: its page tracker, if its memory is tracked (`crate::host::lander`).
-    pub(crate) fn tracker(&self) -> Option<&crate::watch::Tracked> {
-        self.tracked.as_ref()
-    }
 
-    /// mac: its bytes at title addresses `[from, to)` (cut to the copy), for
-    /// `HAYT_LANDER=verify`'s compare with title memory.
-    pub(crate) fn host_bytes(&self, from: usize, to: usize) -> &[u8] {
-        let (a, b) = self.inside(from, to.saturating_sub(from));
-        // SAFETY: inside the mapping, which lives as long as the copy.
-        unsafe { std::slice::from_raw_parts(self.data.add(a), b.saturating_sub(a)) }
-    }
 
     /// Where title address `address` is in the copy's mapping.
     ///
@@ -673,639 +455,21 @@ impl Shadow {
         unsafe { self.data.add((address - self.start) as usize) }
     }
 
-    /// The view-mark entry (`hayt_shader::emit`, "Write marks") of a
-    /// view of this copy whose first byte is at title address `start`: the
-    /// bit of that byte's page and its offset in the page. None where
-    /// writes through it are not marked (memory not tracked, or no bits
-    /// left): such views declare what they write ([`Shadow::gpu_writes`]).
-    pub(crate) fn mark_entry(&self, start: u64) -> Option<(u32, u32)> {
-        let base = self.marks?;
-        let page = (start >> 16).checked_sub(self.start >> 16)?;
-        Some((base + u32::try_from(page).ok()?, (start & 0xFFFF) as u32))
-    }
-
-    /// Whether writes through views of this copy are marked.
-    pub(crate) fn marked(&self) -> bool {
-        self.marks.is_some()
-    }
-
-    /// `[address, address + len)` cut to the buffer, as offsets in the copy.
-    fn inside(&self, address: usize, len: usize) -> (usize, usize) {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let from = address.clamp(start, end);
-        (from - start, (address + len).clamp(from, end) - start)
-    }
 
 
-    /// At submission, after the range's refresh: a submitted list's shaders
-    /// write this range. Its bytes are kept to tell later what the GPU wrote:
-    /// per copy and submission, segments covering the ranges the submission
-    /// declares (the world declares overlapping views of its 174 MB heap
-    /// dozens of times; one segment over all of them copied most of the
-    /// heap), in reused memory (fresh snapshots cost ~2.3 million page
-    /// faults per world frame).
-    ///
-    /// With `marked`, nothing is kept: the pages are armed instead, so that
-    /// a title write there before the copy-back keeps the page's bytes from
-    /// before it ([`crate::watch::Tracked::arm`]).
-    pub(crate) fn writing(&self, address: usize, len: usize, marked: bool) {
-        self.writing_by(address, len, marked, 0);
-    }
-
-    /// [`Shadow::writing`] for submission `by` (mac: the relay's number of
-    /// the submission being prepared, `crate::host::relay::declare`; 0
-    /// without it): its pending range is counted for it ([`hold_pending`]).
-    pub(crate) fn writing_by(&self, address: usize, len: usize, marked: bool, by: u64) {
-        if self.aliased {
-            // Nothing to keep: shaders write title memory itself. A range
-            // whose writes are not marked (root views) is noted, so that its
-            // copy-back tells the other trackers over it; marked writes are
-            // told page by page from the marks ([`Shadow::copy_back_marked`]).
-            if !marked {
-                hold_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len), by);
-            }
-            return;
-        }
-        hold_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len), by);
-        if marked && let Some(t) = &self.tracked {
-            t.arm(address, address + len);
-            // mac (`HAYT_NMT_PAGES=copies|views`): a page its take left open
-            // (unguarded, still changed) is taken again now that it is
-            // armed: guarded, and copied as it is now. Left so, the
-            // copy-back would find it changed with nothing saved and keep
-            // The title's bytes over the shaders' (`prepare_marked`); and a
-            // refresh of the range made before this arming may already be
-            // done (refreshes go in batches). `lander::declare` waited for
-            // a landing of this copy just before (with `HAYT_LANDER=2`,
-            // for every flight that writes it). What a landing or a flight
-            // may still write there through another copy is waited for
-            // first, as a refresh at the flush would (`lander::at_flush`):
-            // the retake reads title memory, so those writes must be in it.
-            if crate::nmt_pages::keeps_open() && !t.unchanged(address, address + len) {
-                crate::host::lander::range(crate::host::lander::Why::Refresh, address, len);
-                self.update(address, len);
-            }
-            return;
-        }
-        let (from, to) = self.inside(address, len);
-        if from >= to {
-            return;
-        }
-        // SAFETY: inside the mapping.
-        let host =
-            |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
-        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        // mac: `HAYT_SNAPSHOT_SPANS=1`: only the
-        // bytes no earlier declaration of the submission took are copied.
-        // The form is chosen by the snapshot's first capture and kept until
-        // copy-back empties it.
-        if !before.2.is_empty() || (before.0.is_empty() && crate::mac_switches::snapshot_spans()) {
-            let started = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(started, crate::copystat::C::SnapshotUs);
-            let (copied, moved) = before.2.capture(from, host(from, to));
-            if copied + moved != 0 {
-                SNAPSHOTS[0].fetch_add(copied as u64, Ordering::Relaxed);
-                SNAPSHOTS[1].fetch_add(moved as u64, Ordering::Relaxed);
-                SNAPSHOTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                SNAPSHOTS[3].fetch_add(1, Ordering::Relaxed);
-                // Moves on growth are snapshot traffic too.
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::add(crate::copystat::C::SnapshotBytes, (copied + moved) as u64);
-                    crate::copystat::snapshot(self.start, self.len, (copied + moved) as u64);
-                }
-            }
-            return;
-        }
-        let segments = &mut before.0;
-        // The segments the range overlaps or touches.
-        let first = segments.partition_point(|(at, bytes)| at + bytes.len() < from);
-        let last = first + segments[first..].iter().take_while(|(at, _)| *at <= to).count();
-        if let [(at, bytes)] = &segments[first..last]
-            && *at <= from
-            && to <= at + bytes.len()
-        {
-            return;
-        }
-        let start = segments.get(first).filter(|_| first < last).map_or(from, |s| s.0.min(from));
-        let end = segments[first..last].last().map_or(to, |(at, bytes)| (at + bytes.len()).max(to));
-        let started = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        let _timed = crate::watch::Timed(started, crate::copystat::C::SnapshotUs);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::SnapshotBytes, (end - start) as u64);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::snapshot(self.start, self.len, (end - start) as u64);
-        // Parts newly covered from the copy, the rest as it was taken.
-        let mut grown = pooled(end - start);
-        let mut at = start;
-        for (taken, bytes) in segments.drain(first..last) {
-            grown.extend_from_slice(host(at, taken));
-            grown.extend_from_slice(&bytes);
-            at = taken + bytes.len();
-            give_back(bytes);
-        }
-        grown.extend_from_slice(host(at, end));
-        segments.insert(first, (start, grown));
-        SNAPSHOTS[0].fetch_add((end - start) as u64, Ordering::Relaxed);
-        SNAPSHOTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        SNAPSHOTS[3].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// `[address, address + len)` expanded outward to 64 KiB page
-    /// boundaries and cut to the copy (`[start, start + len)`): whole pages
-    /// so [`crate::watch::Tracked::take`] guards them for
-    /// [`Shadow::copy_back_marked`].
-    pub(crate) fn page_range(&self, address: u64, len: u64) -> (u64, u64) {
-        let end = self.start.saturating_add(self.len);
-        let from = address.clamp(self.start, end);
-        let to = address.saturating_add(len).clamp(from, end);
-        if from >= to {
-            return (from, 0);
-        }
-        let page = PAGE as u64;
-        let from = (from & !(page - 1)).max(self.start);
-        let to = to.checked_next_multiple_of(page).unwrap_or(end).min(end);
-        (from, to - from)
-    }
-
-    /// After the submission ran: copies the bytes its shaders wrote back
-    /// into title memory (unmapped pages left alone), and only those: the
-    /// title's threads write the same buffers while the GPU runs (its
-    /// command memory shares the big GPU heap with what shaders write), and
-    /// putting back the copy's older bytes there broke the title's own
-    /// records (a fence list read as -1). Returns the bytes
-    /// written.
-    pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        self.copy_back_or_not(address, len, true)
-    }
-
-    /// After the submission ran: what its shaders wrote in the range stays
-    /// in the copy and does not go into title memory (they computed it
-    /// from memory with no copy, `crate::memory`).
-    pub(crate) fn keep_writes(&self, address: usize, len: usize) {
-        // mac: `HAYT_ALIAS_PHYSICAL=verify`: would a view have let them in?
-        crate::alias_verify::withheld(self, address, len);
-        self.copy_back_or_not(address, len, false);
-    }
-
-    fn copy_back_or_not(&self, address: usize, len: usize, back: bool) -> usize {
-        if self.aliased {
-            // Shaders wrote title memory itself. The other trackers over a
-            // range are told here only where its writes were not marked (the
-            // marks told them page by page): every declared range told whole
-            // marked all of the title's big heaps changed at each submission.
-            // Writes meant to stay out of title memory (`crate::memory::
-            // withholding`, `back` false) are in it already; their marks were
-            // dropped, so the range is told whole, and counted.
-            // mac: counted per submission ([`release_pending`]): with the relay a
-            // later flight declaring the same range keeps it declared, so
-            // its own copy-back tells the trackers too.
-            let declared = release_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len));
-            // mac (`HAYT_LANDER=verify2`): the relay's order of it.
-            if declared && crate::host::relay::verifying() {
-                crate::host::relay::verify_released(std::ptr::from_ref(self) as usize, address, address + len);
-            }
-            let (from, to) = self.inside(address, len);
-            if from < to && (declared || !back) {
-                let start = self.start as usize;
-                if self.has_widened.load(Ordering::Acquire) {
-                    let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-                    self.refresh_widened(start + from, start + to);
-                }
-                let marked = crate::watch::notify_written(start + from, to - from);
-                crate::alias::noted(to - from, marked, !back);
-            }
-            return 0;
-        }
-        if crate::mac_switches::copy_back_spans() {
-            return self.copy_back_or_not_spans(address, len, back);
-        }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let Snapshot(segments, compared, spans) = &mut *snapshot;
-        let mut written = 0;
-        let (from, to) = self.inside(address, len);
-        let start = self.start as usize;
-        // mac: `HAYT_COPY_BACK_RACE_COUNT` (`crate::copy_back_race`).
-        let race = back && crate::copy_back_race::on();
-        // The range's bytes before the submission: one segment's part, or
-        // (`HAYT_SNAPSHOT_SPANS`) spans covering it, read piece by piece.
-        let before = if !spans.is_empty() {
-            spans.covers(from, to).then_some(None)
-        } else {
-            segments
-                .iter()
-                .find(|(at, bytes)| *at <= from && to <= at + bytes.len())
-                .map(|(taken, before)| Some(&before[from - taken..to - taken]))
-        };
-        if let Some(before) = before
-            && back
-            && from < to
-        {
-            let started = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            let _timed = crate::watch::Timed(started, crate::copystat::C::CompareUs);
-            // By 64 KiB piece: the copy compared with its bytes before the
-            // submission, title memory read only where the GPU wrote.
-            const PIECE: usize = 64 << 10;
-            let mut title = vec![0u8; PIECE];
-            let mut scratch = Vec::new();
-            let mut synced = Vec::new();
-            let mut at = from;
-            while at < to {
-                let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the mapping; only the submitting thread
-                // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let title = &mut title[..n];
-                // A whole piece is compared once per submission, whichever
-                // declared ranges overlap it: then what the GPU wrote there
-                // went back.
-                if n == PIECE && !compared.insert(start + at) {
-                    at += n;
-                    continue;
-                }
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::CompareBytes, n as u64);
-                SNAPSHOTS[4].fetch_add(n as u64, Ordering::Relaxed);
-                // Its bytes before, where they differ from the copy's now.
-                let old = match before {
-                    Some(before) => {
-                        let old = &before[at - from..at - from + n];
-                        (*host != *old).then_some(old)
-                    }
-                    None => spans.changed_piece(at, host, &mut scratch),
-                };
-                if let Some(old) = old
-                    && crate::host::read_into((start + at) as *const u8, title)
-                {
-                    #[cfg(test)]
-                    crate::copy_back_race::hook(crate::copy_back_race::Stage::Read, start + at);
-                    // mac: our read's digest, before the merge changes it; the
-                    // copy takes the title's bytes, so nothing of the page is stale.
-                    let read = race.then(|| {
-                        crate::copy_back_race::looked(crate::copy_back_race::Path::Snapshot);
-                        crate::copy_back_race::healed(std::ptr::from_ref(self) as usize, (start + at) / PAGE);
-                        crate::copy_back_race::digest(title)
-                    });
-                    // mac (`HAYT_LANDER=verify2`): the words the GPU changed.
-                    if crate::host::relay::verifying() {
-                        crate::host::relay::verify_changed(start + at, host, old);
-                    }
-                    // Title memory with the GPU's bytes put in; the copy
-                    // takes the title's bytes in turn.
-                    if merge_writeback(title, host, old) {
-                        let _writing = crate::watch::writing(start + at, n);
-                        if let Some(read) = read {
-                            self.race_before_write(crate::copy_back_race::Path::Snapshot, start + at, n, read, false);
-                        }
-                        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                        crate::alias_verify::gpu_wrote(self, start + at, n);
-                        written += n;
-                    }
-                    synced.push((start + at) / PAGE);
-                }
-                if self.has_widened.load(Ordering::Acquire) {
-                    self.refresh_widened(start + at, start + at + n);
-                }
-                at += n;
-            }
-            // Pages made equal to title memory are current in the copy, so
-            // our own write is not taken for the title's; others keep what
-            // they had (a title write there shows at the next refresh).
-            let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
-            if let Some(t) = &self.tracked {
-                let whole: Vec<usize> = synced.into_iter().filter(|p| (first..last).contains(p)).collect();
-                #[cfg(test)]
-                crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, start + from);
-                t.taken(&whole);
-                if race {
-                    self.race_after_reguard(t, &whole, crate::copy_back_race::Path::Snapshot);
-                }
-            }
-            SNAPSHOTS[5].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-        // Kept GPU writes stay in the normal shadow for later submissions;
-        // their widened readers must follow even though nothing goes back.
-        if !back && from < to && self.has_widened.load(Ordering::Acquire) {
-            self.refresh_widened(start + from, start + to);
-        }
-        // Every submitted step that declared the range is done with it (one
-        // submission runs at a time), and the snapshot with the last range.
-        // mac: the relay still waits for a flight writing a copy that is
-        // not aliased (`crate::host::relay::declare`), so a count here is 1.
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if release_pending(&mut pending, (address, address + len)) {
-            // mac (`HAYT_RELAY_DECLARE_ALL`): must not be an earlier
-            // flight's on a copy armed ahead for a later one.
-            crate::host::relay::declare_all::released(std::ptr::from_ref(self) as usize);
-        }
-        if pending.is_empty() {
-            crate::host::relay::declare_all::clear(std::ptr::from_ref(self) as usize);
-            compared.clear();
-            for (_, bytes) in segments.drain(..) {
-                give_back(bytes);
-            }
-            spans.clear();
-            if let Some(t) = &self.tracked {
-                t.disarm();
-            }
-        }
-        written
-    }
-
-    /// After a submission whose shaders marked the 64 KiB title page at
-    /// `page` as written through views of this copy: the bytes they changed
-    /// go into title memory, and the copy takes the title's others. What
-    /// they changed is what differs from the copy's bytes before the
-    /// submission: title memory where the title has not written the page
-    /// since the copy took it, else what the page held when the title first
-    /// wrote it ([`crate::watch::Tracked::saved`], if the page was armed).
-    /// Returns the bytes written.
-    // shortcut: a page the title wrote that was not armed (a write through
-    // the heap's views no list declared) keeps the title's bytes, losing
-    // the shaders' there (counted).
-    pub(crate) fn copy_back_marked(&self, pages: &[usize]) -> usize {
-        if self.aliased {
-            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-            let mut run: Option<(usize, usize)> = None;
-            let flush = |from: usize, to: usize| {
-                if self.has_widened.load(Ordering::Acquire) {
-                    let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-                    self.refresh_widened(from, to);
-                }
-                let marked = crate::watch::notify_written(from, to - from);
-                crate::alias::noted(to - from, marked, false);
-            };
-            for &page in pages {
-                let (from, to) = (page.max(start), (page + PAGE).min(end));
-                if from >= to {
-                    continue;
-                }
-                match run {
-                    Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
-                    Some((r_from, r_to)) => {
-                        flush(r_from, r_to);
-                        run = Some((from, to));
-                    }
-                    None => run = Some((from, to)),
-                }
-            }
-            if let Some((from, to)) = run {
-                flush(from, to);
-            }
-            return 0;
-        }
-        if crate::mac_switches::copy_back_spans() {
-            return self.copy_back_marked_spans(pages);
-        }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(t) = &self.tracked else {
-            return 0;
-        };
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        // What goes back (address ranges), and the pages equal to title
-        // memory once it has: written, then guarded, all at once (each
-        // opening and guarding is a Wine call and a guard-lock round trip,
-        // ~1,000 pages a frame in one world measured).
-        // mac: with `HAYT_COPY_BACK_SPLIT=1`, a long list of one copy's
-        // pages is looked at, and then written, on several threads
-        // ([`copy_back_split`]); else on this one, as before.
-        let long = copy_back_split() && pages.len() >= SPLIT_MIN_PAGES && !self.has_widened.load(Ordering::Acquire);
-        let split = long && !crate::watch::aliased(start, end - start);
-        if long {
-            split_said(split, pages.len());
-        }
-        #[cfg(test)]
-        MARKED_SPLIT.with(|taken| taken.set(Some(split)));
-        // mac: `HAYT_COPY_BACK_RACE_COUNT` (`crate::copy_back_race`): what
-        // the look saw of each page, for the checks at the write and re-guard.
-        let looks = crate::copy_back_race::on().then(crate::copy_back_race::Looks::default);
-        // mac (`HAYT_RELAY_DECLARE_ALL`): an earlier flight's landing
-        // while the pages are armed for a later submission: left armed,
-        // their saved bytes the later one's (`marked_pages`).
-        let later = crate::host::relay::declare_all::later(std::ptr::from_ref(self) as usize, pages.len());
-        let (writes, taken) = if split {
-            let parts = pages.len().div_ceil(SPLIT_MIN_PAGES / 2).min(SPLIT_PARTS);
-            let each = pages.len().div_ceil(parts);
-            let done: Vec<Mutex<(crate::watch::Runs, Vec<usize>)>> = (0..parts).map(|_| Mutex::default()).collect();
-            crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
-                let part = &pages[(k * each).min(pages.len())..((k + 1) * each).min(pages.len())];
-                *done[k].lock().unwrap_or_else(|e| e.into_inner()) = self.marked_pages(t, part, start, end, looks.as_ref(), later);
-            });
-            let (mut writes, mut taken) = (Vec::new(), Vec::new());
-            for part in done {
-                let (w, p) = part.into_inner().unwrap_or_else(|e| e.into_inner());
-                writes.extend(w);
-                taken.extend(p);
-            }
-            (writes, taken)
-        } else {
-            self.marked_pages(t, pages, start, end, looks.as_ref(), later)
-        };
-        let write = |(from, to): (usize, usize)| {
-            let len = to - from;
-            let _writing = crate::watch::writing(from, len);
-            // SAFETY: this run is inside the shadow. The GPU is done and
-            // widened_source keeps the merged bytes stable until the write.
-            let src = unsafe { self.data.add(from - start) };
-            if let Some(looks) = &looks {
-                let mut at = from;
-                while at < to {
-                    let next = ((at / PAGE + 1) * PAGE).min(to);
-                    if let Some((Some(read), faulted)) = looks.get(at / PAGE * PAGE) {
-                        self.race_before_write(crate::copy_back_race::Path::Marked, at, next - at, read, faulted);
-                    }
-                    at = next;
-                }
-            }
-            crate::host::write_mapped(from as *mut u8, src, len);
-            // mac (`HAYT_RELAY_DECLARE_ALL`): the pages it saved as our
-            // write began (armed for the later submission) take what title
-            // memory holds now, as its arming after this landing would see.
-            if later {
-                // SAFETY: as above.
-                t.refreshed(from, unsafe { std::slice::from_raw_parts(src, len) });
-            }
-            crate::alias_verify::gpu_wrote(self, from, len);
-            len
-        };
-        let written = if split && writes.len() >= 2 {
-            // The runs do not overlap: each part writes its own.
-            let parts = writes.len().min(SPLIT_PARTS);
-            let each = writes.len().div_ceil(parts);
-            let total = std::sync::atomic::AtomicUsize::new(0);
-            crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, parts, |k| {
-                let part = &writes[(k * each).min(writes.len())..((k + 1) * each).min(writes.len())];
-                let n: usize = part.iter().map(|&run| write(run)).sum();
-                total.fetch_add(n, Ordering::Relaxed);
-            });
-            total.into_inner()
-        } else {
-            writes.into_iter().map(write).sum()
-        };
-        #[cfg(test)]
-        crate::copy_back_race::hook(crate::copy_back_race::Stage::Wrote, start);
-        if !taken.is_empty() {
-            t.taken(&taken);
-        }
-        if looks.is_some() {
-            self.race_after_reguard(t, &taken, crate::copy_back_race::Path::Marked);
-        }
-        written
-    }
-
-    /// [`Shadow::copy_back_marked`]'s look at `pages` (in order) of the
-    /// copy at `[start, end)`: the title ranges that go back (written
-    /// after, with the copy's bytes), and the pages that are then equal to
-    /// title memory. Pages of one copy are each looked at by one call, so
-    /// calls on disjoint lists may run at once (`HAYT_COPY_BACK_SPLIT`).
-    /// mac: `looks` (`HAYT_COPY_BACK_RACE_COUNT`): each page read is
-    /// counted and noted there.
-    fn marked_pages(
-        &self,
-        t: &crate::watch::Tracked,
-        pages: &[usize],
-        start: usize,
-        end: usize,
-        looks: Option<&crate::copy_back_race::Looks>,
-        later: bool,
-    ) -> (crate::watch::Runs, Vec<usize>) {
-        let mut writes: crate::watch::Runs = Vec::new();
-        let mut taken = Vec::new();
-        let mut title = Vec::new();
-        for &page in pages {
-            let (from, to) = (page.max(start), (page + PAGE).min(end));
-            if from >= to {
-                continue;
-            }
-            // Taken early, while the submission ran: as a page the title wrote.
-            if self.kept_early(page) {
-                continue;
-            }
-            // mac (`HAYT_RELAY_DECLARE_ALL`): armed for a later
-            // submission, not for this one: seen as the plain order sees it
-            // (nothing armed, nothing saved), the arming and any saved bytes
-            // left for the later one's landing.
-            let saved = if later {
-                if t.changed(page / PAGE) && t.has_saved(page / PAGE) {
-                    crate::host::relay::declare_all::kept();
-                }
-                None
-            } else {
-                // Our own write below must not save the page for this copy again.
-                t.unarm(page / PAGE);
-                t.saved(page / PAGE)
-            };
-            if saved.is_none() && t.changed(page / PAGE) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::MarkedKept, 1);
-                continue;
-            }
-            let n = to - from;
-            // SAFETY: inside the mapping; only the submitting thread writes
-            // it (mac: with the split, one thread each page).
-            let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
-            title.resize(n, 0);
-            #[cfg(test)]
-            crate::copy_back_race::hook(crate::copy_back_race::Stage::BeforeRead, from);
-            if !crate::host::read_into(from as *const u8, &mut title) {
-                continue;
-            }
-            #[cfg(test)]
-            crate::copy_back_race::hook(crate::copy_back_race::Stage::Read, from);
-            // mac: our read's digest before the merge changes it, and whether
-            // the page faulted since the check above found it unchanged.
-            let race = looks.map(|looks| {
-                let faulted = saved.is_none() && t.changed(page / PAGE);
-                (looks, crate::copy_back_race::digest(&title), faulted)
-            });
-            // mac (`HAYT_LANDER=verify2`): the words the GPU changed.
-            if crate::host::relay::verifying() {
-                let old = saved.as_ref().map_or(&title[..], |before| &before[from - page..to - page]);
-                crate::host::relay::verify_changed(from, host, old);
-            }
-            let differs = match &saved {
-                // The title's bytes are the copy's from before: what differs
-                // is the shaders'.
-                None => *host != title[..],
-                Some(before) => {
-                    let before = &before[from - page..to - page];
-                    merge_writeback(&mut title, host, before)
-                }
-            };
-            if let Some((looks, read, faulted)) = race {
-                // Nothing saved and different: the copy's bytes go over title
-                // memory as they are, a stale page's too (lost); else the copy
-                // took the title's bytes, or equals them.
-                crate::copy_back_race::looked(crate::copy_back_race::Path::Marked);
-                let key = std::ptr::from_ref(self) as usize;
-                if differs && saved.is_none() {
-                    crate::copy_back_race::lost_if_stale(key, from, &title, host);
-                } else {
-                    crate::copy_back_race::healed(key, page / PAGE);
-                }
-                looks.note(page, differs.then_some(read), faulted);
-            }
-            if differs {
-                match writes.last_mut() {
-                    Some((_, end)) if *end == from => *end = to,
-                    _ => writes.push((from, to)),
-                }
-            }
-            if self.has_widened.load(Ordering::Acquire) {
-                self.refresh_widened(from, to);
-            }
-            // Equal to title memory now: taken, unless it holds the page in part.
-            if from == page && to == page + PAGE {
-                taken.push(page / PAGE);
-            }
-        }
-        (writes, taken)
-    }
 
 
-    /// mac: `HAYT_COPY_BACK_RACE_COUNT`: our write of the copy's bytes over
-    /// `[from, from + n)` (inside one page, opened by our `writing`) is
-    /// next: whether title memory still is what we read (digest `read`).
-    fn race_before_write(&self, path: crate::copy_back_race::Path, from: usize, n: usize, read: u64, faulted: bool) {
-        let now = crate::copy_back_race::with_scratch(n, |title| {
-            crate::host::read_into(from as *const u8, title).then(|| crate::copy_back_race::digest(title))
-        });
-        crate::copy_back_race::before_write(path, read, now, faulted);
-    }
 
-    /// mac: `HAYT_COPY_BACK_RACE_COUNT`: `pages` (page numbers) of `path`
-    /// were made read-only again (`Tracked::taken`): where title memory now
-    /// differs from the copy and the page is not changed, the copy is stale.
-    fn race_after_reguard(&self, t: &crate::watch::Tracked, pages: &[usize], path: crate::copy_back_race::Path) {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        for &page in pages {
-            let (from, to) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
-            if from >= to {
-                continue;
-            }
-            // SAFETY: inside the mapping; only the submitting thread writes it.
-            let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
-            crate::copy_back_race::with_scratch(to - from, |title| {
-                if crate::host::read_into(from as *const u8, title) {
-                    let copy = std::ptr::from_ref(self) as usize;
-                    crate::copy_back_race::after_reguard(path, copy, from, title, held, || t.changed(page));
-                }
-            });
-        }
-    }
 
-    /// Whether the title wrote none of the copy's memory since the copy took
-    /// it (tracked memory only): [`Shadow::update`] would copy nothing.
-    pub(crate) fn clean(&self) -> bool {
-        if self.aliased {
-            return !self.has_widened.load(Ordering::Acquire);
-        }
-        self.tracked.as_ref().is_some_and(crate::watch::Tracked::clean)
-    }
+
+
+
+
+
+
+
+
+
 
     /// Its tracker's bit: `crate::watch::clean_bit` of it is
     /// [`Shadow::clean`] (none for memory that is not tracked: never clean).
@@ -1314,210 +478,13 @@ impl Shadow {
     }
 
 
-    /// At submission: copies what changed of `[address, address + len)`
-    /// since it was last copied (all of it if the memory is not
-    /// write-watched). Returns the bytes copied.
-    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        if self.aliased {
-            if self.has_widened.load(Ordering::Acquire) {
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                let (from, to) = (address.max(start), address.saturating_add(len).min(end));
-                if from < to {
-                    let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-                    self.refresh_widened(from, to);
-                }
-            }
-            return 0;
-        }
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-        if self.clean() {
-            return 0;
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return 0;
-        }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        if self.tracked.is_some() {
-            return self.update_tracked(from, to, !busy.is_empty(), false);
-        }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame). Under them, the title's bytes
-            // as well, as nothing says what it wrote since: a submission
-            // waits for the one before it, so none of this submission's
-            // shaders has run yet, and a constant the title wrote there
-            // would stay stale for the whole submission. The same bytes go
-            // into the snapshot `writing` took, so copy-back tells the
-            // shader's write from them.
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                let (a, e) = (a.max(from), e.min(to));
-                if a > at {
-                    bytes += self.update_untracked(at, a);
-                }
-                if e > a.max(at) {
-                    let (a, e) = (a.max(at), e);
-                    bytes += self.update_untracked(a, e);
-                    self.sync_snapshot(a, e);
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                bytes += self.update_untracked(at, to);
-            }
-            return bytes;
-        }
-        self.update_untracked(from, to)
-    }
-
-    /// [`Shadow::update`] of `[from, to)` (inside the buffer) where the
-    /// memory is tracked: the pages the title wrote since they were taken,
-    /// in one [`crate::watch::Tracked::take`], so that a page wholly in the
-    /// range is guarded even where shaders write part of it (split at those
-    /// ranges it stayed changed, and [`Shadow::copy_back_marked`] dropped
-    /// what they wrote).
-    ///
-    /// `busy`: a list submitted earlier declared that shaders write in the
-    /// range. A submission waits for the one before it, so none of this
-    /// submission's shaders has run yet: the pages the title wrote are
-    /// copied as anywhere else. Skipped, the title's constants there stayed
-    /// stale for the whole submission (a dispatch read its sizes as zeros
-    /// and looped until the device was removed). The same bytes go into the
-    /// snapshot `writing` took, so copy-back neither takes them for the
-    /// GPU's nor puts them back over a later title write.
-    ///
-    /// `early` ([`Shadow::update_early`]): the pages taken are noted, and
-    /// the parts on memory that is not the runtime's are left for the
-    /// submission's own refresh (copied whole each time, they would only
-    /// be copied twice).
-    fn update_tracked(&self, from: usize, to: usize, busy: bool, early: bool) -> usize {
-        let Some(t) = &self.tracked else {
-            return 0;
-        };
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        let (runs, unmapped) = t.take_split(from, to);
-        if early {
-            self.note_early(runs.iter().chain(&unmapped));
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
-        self.copy_taken(from, to, busy, early, runs, unmapped)
-    }
 
 
 
-    /// [`Shadow::update_tracked`] after its take: the runs `runs` copied,
-    /// those on pages with nothing mapped (`unmapped`) zeroed, the parts on
-    /// memory that is not the runtime's copied whole.
-    fn copy_taken(
-        &self,
-        from: usize,
-        to: usize,
-        busy: bool,
-        early: bool,
-        runs: crate::watch::Runs,
-        unmapped: crate::watch::Runs,
-    ) -> usize {
-        let Some(t) = &self.tracked else {
-            return 0;
-        };
-        let start = self.start as usize;
-        let mut before = busy.then(|| self.before.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut sync_before = |a: usize, b: usize| {
-            if let Some(before) = &mut before {
-                self.sync_snapshot_in(before, a, b);
-            }
-        };
-        let mut copied = 0;
-        for (a, b) in runs {
-            copied += self.copy(a, b);
-            sync_before(a, b);
-        }
-        for (a, b) in unmapped {
-            // SAFETY: inside the mapping (`take_split` cuts to the buffer).
-            unsafe { self.data.add(a - start).write_bytes(0, b - a) };
-            if self.has_widened.load(Ordering::Acquire) {
-                self.refresh_widened(a, b);
-            }
-            sync_before(a, b);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::Unmapped, (b - a) as u64);
-        }
-        // Parts on memory that is not the runtime's: whole, as below.
-        for (a, b) in t.untracked(from, to).into_iter().filter(|_| !early) {
-            #[cfg(feature = "diagnostics")]
-            let started = std::time::Instant::now();
-            self.note_whole(a, b);
-            copied += self.copy(a, b);
-            sync_before(a, b);
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::WholeBytes, (b - a) as u64);
-                add(C::WholeUs, started.elapsed().as_micros() as u64);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::Watches, 1);
-            add(C::Checked, (to - from) as u64);
-            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-        }
-        copied
-    }
 
-    /// Puts the copy's bytes of `[a, b)` (title addresses), just updated,
-    /// into the snapshot a submission that is writing took.
-    fn sync_snapshot(&self, a: usize, b: usize) {
-        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        self.sync_snapshot_in(&mut before, a, b);
-    }
 
-    fn sync_snapshot_in(&self, before: &mut Snapshot, a: usize, b: usize) {
-        let start = self.start as usize;
-        let (a, b) = (a - start, b - start);
-        for (at, bytes) in before.0.iter_mut() {
-            let (s, e) = ((*at).max(a), (*at + bytes.len()).min(b));
-            if s < e {
-                // SAFETY: inside the mapping.
-                let host = unsafe { std::slice::from_raw_parts(self.data.add(s), e - s) };
-                bytes[s - *at..e - *at].copy_from_slice(host);
-            }
-        }
-        if !before.2.is_empty() {
-            // SAFETY: inside the mapping (the caller just refreshed it).
-            let host = unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
-            before.2.refresh(a, host);
-        }
-    }
 
-    /// [`Shadow::update`] of untracked `[from, to)` (inside the buffer).
-    fn update_untracked(&self, from: usize, to: usize) -> usize {
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        self.note_whole(from, to);
-        self.copy(from, to);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::WholeBytes, (to - from) as u64);
-            add(C::WholeUs, started.elapsed().as_micros() as u64);
-        }
-        to - from
-    }
+
 
     /// Tests: how many submissions not copied back hold `[from, to)`
     /// pending (mac, [`hold_pending`]).
@@ -1528,138 +495,16 @@ impl Shadow {
 
 
 
-    /// Whether the copy may be brought up to date while a submission still
-    /// runs on the host GPU ([`Shadow::update_early`]): its memory is
-    /// tracked, and no submitted list declared that its shaders write it
-    /// (no range pending, no snapshot kept).
-    pub(crate) fn idle(&self) -> bool {
-        self.tracked.is_some()
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.before.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-    }
 
-    /// [`Shadow::update`] made early, for a submission not yet prepared,
-    /// while the one before it still runs on the host GPU
-    /// (`crate::host::unwaited`, under the submission lock): the pages of
-    /// `[address, address + len)` the title wrote since the copy took them
-    /// are taken and copied now, so the submission's own refresh finds them
-    /// done unless the title writes them again. Only for a copy that is
-    /// [`Shadow::idle`] (`None` otherwise, and nothing is touched): where
-    /// shaders of the running submission write, title memory is older than
-    /// the copy until they are copied back, and `update` would put it over
-    /// what they wrote.
-    ///
-    /// The pages taken are noted until the running submission is finished
-    /// ([`forget_early`]): should its shaders have marked one as written
-    /// all the same (through a view no list declared), the title's bytes
-    /// are kept there, as for a page the title wrote meanwhile
-    /// ([`Shadow::kept_early`]).
-    pub(crate) fn update_early(&self, address: usize, len: usize) -> Option<usize> {
-        let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.idle() {
-            return None;
-        }
-        if self.clean() {
-            return Some(0);
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return Some(0);
-        }
-        Some(self.update_tracked(from, to, false, true))
-    }
 
-    /// Notes the pages of `runs` (title addresses) as taken early.
-    fn note_early<'a>(&self, runs: impl Iterator<Item = &'a (usize, usize)>) {
-        let key = std::ptr::from_ref(self) as usize;
-        let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
-        for &(a, b) in runs {
-            early.extend((a / PAGE..b.div_ceil(PAGE)).map(|page| (key, page)));
-        }
-        EARLY_ANY.store(!early.is_empty(), Ordering::Release);
-    }
 
-    /// After a submission whose shaders marked the 64 KiB title page at
-    /// `page` as written in this copy: whether the copy took the page
-    /// early, while that submission ran ([`Shadow::update_early`]). Then
-    /// the copy's bytes there are title memory's with, at most, a part of
-    /// what the shaders wrote: nothing goes back, and the copy takes the
-    /// page from title memory again at its next refresh, which is what
-    /// becomes of a page the title wrote while shaders wrote it. Counted:
-    /// the copies refreshed early are chosen so that this does not happen.
-    fn kept_early(&self, page: usize) -> bool {
-        if !EARLY_ANY.load(Ordering::Acquire) {
-            return false;
-        }
-        let key = (std::ptr::from_ref(self) as usize, page / PAGE);
-        if !EARLY.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
-            return false;
-        }
-        crate::watch::retake(page, PAGE);
-        EARLY_MARKED.fetch_add(1, Ordering::Relaxed);
-        true
-    }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
-    /// mac: before `[from, to)` is copied whole, what of it changed since
-    /// its last copy (`HAYT_WHOLE_CHANGED`; one load without it).
-    fn note_whole(&self, from: usize, to: usize) {
-        if !crate::whole_changed::on() {
-            return;
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (from.max(start), to.min(end));
-        if from >= to {
-            return;
-        }
-        // SAFETY: inside the mapping; only read here.
-        let ours = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
-        crate::whole_changed::note(ours, |buf| crate::host::read_into(from as *const u8, buf));
-    }
 
-    fn copy(&self, from: usize, to: usize) -> usize {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (from.max(start), to.min(end));
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        // mac: timed by the kind of memory (`HAYT_MEMORY_KINDS`).
-        let timed = crate::memory_kinds::on().then(std::time::Instant::now);
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        if let Some(t) = timed {
-            crate::memory_kinds::copied(from, to - from, t.elapsed().as_micros() as u64);
-        }
-        if self.has_widened.load(Ordering::Acquire) {
-            self.refresh_widened(from, to);
-        }
-        if let Some(t) = &self.tracked {
-            // SAFETY: `to - from` bytes inside the mapping, just copied.
-            t.refreshed(from, unsafe { std::slice::from_raw_parts(at, to - from) });
-        }
-        to - from
-    }
 }
 
-/// The pages (copy, page number) copies took early, while a submission ran
-/// on the host GPU ([`Shadow::update_early`]), until it is finished
-/// ([`forget_early`]); whoever notes them holds the copies that long, so
-/// that a copy's address names no other.
-static EARLY: Mutex<std::collections::BTreeSet<(usize, usize)>> = Mutex::new(std::collections::BTreeSet::new());
 
-/// Whether [`EARLY`] holds anything (asked at every page that goes back).
-static EARLY_ANY: AtomicBool = AtomicBool::new(false);
 
-/// Pages taken early that the running submission's shaders marked as
-/// written all the same ([`Shadow::kept_early`]), since last asked.
-pub(crate) static EARLY_MARKED: AtomicU64 = AtomicU64::new(0);
 
-/// The submission that ran while copies took pages early is finished: its
-/// shaders' writes have gone back, and the pages are as any other.
-pub(crate) fn forget_early() {
-    if EARLY_ANY.swap(false, Ordering::AcqRel) {
-        EARLY.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-}
 
 impl Drop for Shadow {
     fn drop(&mut self) {
@@ -1742,54 +587,11 @@ impl Marks {
     }
 }
 
-/// The buffer views' written-pages bitmap: the buffer, its mapping (bits
-/// as dwords) and host GPU address.
-struct Bitmap {
-    _buffer: ID3D12Resource,
-    data: usize,
-    gpu: u64,
-}
-
-// SAFETY: D3D12 resources are free-threaded; the mapping is read and cleared
-// only between submissions, which run one at a time.
-unsafe impl Send for Bitmap {}
-// SAFETY: as above.
-unsafe impl Sync for Bitmap {}
-
-/// The two bitmaps of [`bitmap`], each made when first asked for.
-static BITMAPS: [std::sync::OnceLock<Option<Bitmap>>; 2] =
-    [const { std::sync::OnceLock::new() }; 2];
-
-/// The bitmap of other shaders, or (`memory`) of shaders that use title
-/// memory, whose marks go back only while it is not withheld
-/// (`crate::memory::withholding`).
-fn bitmap(memory: bool) -> Option<&'static Bitmap> {
-    BITMAPS[usize::from(memory)]
-        .get_or_init(|| {
-            // Written pages, then one read mark per heap index, then the lock
-            // words of emulated 64-bit atomics.
-            let bytes = u64::from(hayt_shader::emit::VIEW_WRITES_BYTES);
-            let (buffer, data) = host()?.shared_buffer(bytes)?;
-            crate::host::name(&buffer, || "views' written pages and read slots".into());
-            // SAFETY: our mapped buffer of `bytes` bytes.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some(Bitmap {
-                _buffer: buffer,
-                data: data as usize,
-                gpu,
-            })
-        })
-        .as_ref()
-}
 
 
-/// The buffer of [`view_writes`] (made if not yet): the tests, and the
-/// marks slots' tails (`crate::host::relay::marks`, `HAYT_RELAY_MARKS`).
-pub(crate) fn view_writes_buffer(memory: bool) -> Option<ID3D12Resource> {
-    bitmap(memory).map(|b| b._buffer.clone())
-}
+
+
+
 
 thread_local! {
     /// mac (`crate::host::relay::marks`): the next [`take_marks`] on this
@@ -1801,148 +603,18 @@ thread_local! {
     static TAKE_COPIES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
-/// mac (`crate::host::relay::marks`): whether the next [`take_marks`] on
-/// this thread leaves the bitmaps' marks set for a later look.
-pub(crate) fn leave_marks(leave: bool) {
-    LEAVE_MARKS.with(|l| l.set(leave));
-}
-
-/// mac (`crate::host::relay::marks`, `HAYT_RELAY_MARKS`): the next
-/// [`take_marks`] on this thread reads (and clears) the written pages in
-/// `copies` (mapped, each [`hayt_shader::emit::VIEW_WRITE_BITS`] bits;
-/// one per bitmap, other shaders' first), not in the bitmaps. `[0; 2]`:
-/// the bitmaps.
-pub(crate) fn take_copies(copies: [usize; 2]) {
-    TAKE_COPIES.with(|c| c.set(copies));
-}
 
 
-/// Frees the lock words of emulated 64-bit atomics (`hayt_shader::emit`,
-/// "Atomic locks") in the bitmaps made so far, after a submission the host
-/// GPU ended: a lane that held a lock when its shader was cut short never
-/// frees it, and every later atomic on that lock would wait out its bound
-/// and go on without it. Returns how many were taken. No submission
-/// runs then, so no lane holds one.
-pub(crate) fn free_atomic_locks() -> usize {
-    let dwords = (hayt_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
-    BITMAPS
-        .iter()
-        .filter_map(|b| b.get()?.as_ref())
-        .map(|b| {
-            // SAFETY: the mapped buffer of `dwords` dwords; the GPU is done
-            // with it (one submission runs at a time, and none runs now).
-            let words = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, dwords) };
-            free_locks(words)
-        })
-        .sum()
-}
 
-/// Clears the lock words in `words`, a bitmap buffer's dwords, leaving the
-/// written pages and read marks before them and the give-up count after
-/// them. Returns how many were taken.
-fn free_locks(words: &mut [u32]) -> usize {
-    let first = (hayt_shader::emit::ATOMIC_LOCKS_AT / 4) as usize;
-    let locks = &mut words[first..first + hayt_shader::emit::ATOMIC_LOCKS as usize];
-    let taken = locks.iter().filter(|&&w| w != 0).count();
-    locks.fill(0);
-    taken
-}
 
-/// After a submission: how many lanes gave up waiting for a 64-bit
-/// atomic's lock since the last call and went on without it, so that their
-/// updates may be lost (`hayt_shader::emit`, "Atomic locks"). The
-/// counts are cleared.
-pub(crate) fn take_gave_up() -> u64 {
-    let dwords = (hayt_shader::emit::VIEW_WRITES_BYTES / 4) as usize;
-    BITMAPS
-        .iter()
-        .filter_map(|b| b.get()?.as_ref())
-        .map(|b| {
-            // SAFETY: the mapped buffer of `dwords` dwords; the GPU is done
-            // with it (one submission runs at a time, and none runs now).
-            let words = unsafe { std::slice::from_raw_parts_mut(b.data as *mut u32, dwords) };
-            take_count(words)
-        })
-        .sum()
-}
 
-/// Takes the give-up count from `words`, a bitmap buffer's dwords.
-fn take_count(words: &mut [u32]) -> u64 {
-    u64::from(std::mem::take(
-        &mut words[(hayt_shader::emit::ATOMIC_LOCKS_GAVE_UP_AT / 4) as usize],
-    ))
-}
+
 
 /// Heap slots whose texture views shaders read: the marks seen so far (a
 /// slot's stays set in the bitmap until [`forget_read`]), and the slots to
 /// clear at the next [`take_reads`].
 static READS: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
 
-/// After a submission: the heap slots its shaders first read texture views
-/// at (`hayt_shader::emit`, "Read marks"), each once until
-/// [`forget_read`]. Clears the slots forgotten since first.
-pub(crate) fn take_reads() -> Vec<u32> {
-    let words = (hayt_shader::emit::HEAP_VIEWS / 32) as usize;
-    let first = (hayt_shader::emit::VIEW_READS / 32) as usize;
-    // Both bitmaps: shaders that use title memory mark their reads in theirs.
-    let mut maps: Vec<&mut [u32]> = [false, true]
-        .into_iter()
-        .filter_map(bitmap)
-        // SAFETY: the mapped bitmap's read marks; the GPU is done with them
-        // (one submission runs at a time).
-        .map(|b| unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(first), words) })
-        .collect();
-    // mac (prep115, `HAYT_READ_MARKS=host`): the reads the host marked
-    // for the submissions handed over since (`crate::marks`), also when no
-    // shader binds a bitmap.
-    let host = crate::marks::take_for_reads();
-    crate::marks::maybe_line();
-    if maps.is_empty() && host.is_empty() {
-        return Vec::new();
-    }
-    // mac (prep115, `HAYT_READ_MARKS=verify`): the shaders' marks of
-    // those reads, checked against the host's, then taken as read marks.
-    if crate::marks::read_marks() == crate::marks::ReadMarks::Verify {
-        let at = (hayt_shader::emit::VIEW_READS_VERIFY / 32) as usize;
-        for (b, bits) in [false, true].into_iter().filter_map(bitmap).zip(maps.iter_mut()) {
-            // SAFETY: the mapped bitmap's verify read marks, past the lock
-            // words; the GPU is done with them, as with the marks above.
-            let verify = unsafe { std::slice::from_raw_parts_mut((b.data as *mut u32).add(at), words) };
-            for slot in crate::marks::check(verify) {
-                bits[(slot / 32) as usize] |= 1 << (slot % 32);
-            }
-        }
-    }
-    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
-    let (seen, forgotten) = &mut *reads;
-    seen.resize(words, 0);
-    for slot in forgotten.drain(..) {
-        let (w, bit) = ((slot / 32) as usize, 1u32 << (slot % 32));
-        if w < words {
-            maps.iter_mut().for_each(|bits| bits[w] &= !bit);
-            seen[w] &= !bit;
-        }
-    }
-    let mut new = Vec::new();
-    for (w, s) in seen.iter_mut().enumerate() {
-        let mut fresh = maps.iter().fold(0, |x, bits| x | bits[w]) & !*s;
-        *s |= fresh;
-        while fresh != 0 {
-            new.push(w as u32 * 32 + fresh.trailing_zeros());
-            fresh &= fresh - 1;
-        }
-    }
-    // mac (prep115): the host's, as the shaders' marks are seen: new only
-    // once until forgotten.
-    for slot in host {
-        let (w, bit) = ((slot / 32) as usize, 1u32 << (slot % 32));
-        if w < words && seen[w] & bit == 0 {
-            seen[w] |= bit;
-            new.push(slot);
-        }
-    }
-    new
-}
 
 
 /// Heap slot `slot` now holds a texture view left null: its next read is
@@ -1957,19 +629,8 @@ pub(crate) fn forget_reads(slots: &[u32]) {
     READS.lock().unwrap_or_else(|e| e.into_inner()).1.extend_from_slice(slots);
 }
 
-pub(crate) const PARALLEL_COPY_BACK_MIN_BYTES: usize = 64 << 10;
 
-fn parallel_copies_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
-    value != Some(std::ffi::OsStr::new("0"))
-}
 
-/// mac: `HAYT_AB` (`crate::ab`) flips it per refresh flush and
-/// copy-back: only how many threads do the same copies.
-pub(crate) fn parallel_copies_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let a = *ON.get_or_init(|| parallel_copies_enabled_value(std::env::var_os("HAYT_PARALLEL_COPIES").as_deref()));
-    crate::ab::flag("HAYT_PARALLEL_COPIES", a, |v| parallel_copies_enabled_value(Some(std::ffi::OsStr::new(v))))
-}
 
 /// Whether `(start, len)` ranges are pairwise disjoint.
 #[cfg(test)]
@@ -1982,79 +643,15 @@ pub(crate) fn ranges_disjoint(ranges: &[(u64, u64)]) -> bool {
     )
 }
 
-fn spans_disjoint(mut spans: Vec<(u64, u64)>) -> bool {
-    spans.sort_unstable();
-    spans.windows(2).all(|w| w[0].1 <= w[1].0)
-}
 
-/// Copy-back workers must own different watch pages. Distinct virtual pages
-/// may still share backing memory, so ranges with a reported alias stay serial.
-pub(crate) fn copy_back_ranges_disjoint(ranges: &[(u64, u64)]) -> bool {
-    let page = PAGE as u64;
-    let spans = ranges
-        .iter()
-        .filter(|&&(_, len)| len != 0)
-        .map(|&(start, len)| (start / page, start.saturating_add(len).div_ceil(page)));
-    spans_disjoint(spans.collect())
-        && !ranges.iter().any(|&(start, len)| {
-            len != 0 && crate::watch::aliased(start as usize, len as usize)
-        })
-}
 
 #[cfg(test)]
 thread_local! {
     static MARKED_COPY_BACK_PARALLEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// mac: whether one copy's marked pages go back on several threads
-/// (`HAYT_COPY_BACK_SPLIT=1`, off by default): the frame's big compute
-/// submission marks some 2,000 pages of one copy, which went back on one
-/// thread in 50 to 60 ms a frame ("marked pages: 2033 compared, 97.4 MB
-/// written back in 50.5 ms", diagnostics run of 26 November 23:29), with
-/// the next submission waiting. Not for a copy whose memory is shown at
-/// two addresses (a page written through one could be read through the
-/// other by another thread), nor one with widened readers.
-///
-/// mac: `HAYT_AB` (`crate::ab`) flips it per copy's copy-back: only how
-/// many threads write the same pages.
-fn copy_back_split() -> bool {
-    #[cfg(test)]
-    if let Some(on) = SPLIT_FORCED.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let a = *ON.get_or_init(|| {
-        let on = crate::switch::on("HAYT_COPY_BACK_SPLIT");
-        if on {
-            tracing::info!(
-                "HAYT_COPY_BACK_SPLIT: the marked pages of one copy go back on several threads ({SPLIT_PARTS} parts at most)"
-            );
-        }
-        on
-    });
-    crate::ab::flag("HAYT_COPY_BACK_SPLIT", a, |v| crate::switch::value_is_on(Some(std::ffi::OsStr::new(v))))
-}
 
-/// The first split, and the first copy left to one thread as its memory
-/// is shown at two addresses, each said once (whether the split applies to
-/// the frame's big copy shows in the log of an A/B run).
-fn split_said(split: bool, pages: usize) {
-    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
-    SAID[usize::from(split)].call_once(|| {
-        if split {
-            tracing::info!("HAYT_COPY_BACK_SPLIT: first split, {pages} marked pages of one copy");
-        } else {
-            tracing::info!(
-                "HAYT_COPY_BACK_SPLIT: {pages} marked pages of a copy whose memory is shown at two addresses go back on one thread (said once)"
-            );
-        }
-    });
-}
 
-/// A copy's marked pages are split from this many on, in parts of half as many at least.
-const SPLIT_MIN_PAGES: usize = 64;
-/// Into this many parts at most (the texture workers take them).
-const SPLIT_PARTS: usize = 8;
 
 #[cfg(test)]
 thread_local! {
@@ -2066,38 +663,14 @@ thread_local! {
     static LAST_MARKED_BLOCKS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// mac: of [`copy_back_marks`] since the last frame line: marked pages of
-/// host copies compared with title memory, marked pages of aliased copies
-/// (told to the other trackers, nothing to compare), bytes written back
-/// from the compared pages, the calls' microseconds, and with
-/// `HAYT_COPY_BACK_SPANS=1` only (`copy_back_fast`) 4 KiB blocks written
-/// back and 4 KiB blocks compared: the default path compares a page whole,
-/// stopping at its first difference, as before.
-static MARKED_BACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-pub(super) fn record_marked_blocks(blocks_changed: u64, blocks_compared: u64) {
-    MARKED_BACK[4].fetch_add(blocks_changed, Ordering::Relaxed);
-    MARKED_BACK[5].fetch_add(blocks_compared, Ordering::Relaxed);
-    #[cfg(test)]
-    LAST_MARKED_BLOCKS.with(|c| {
-        let (prev_c, prev_n) = c.get();
-        c.set((prev_c + blocks_changed, prev_n + blocks_compared));
-    });
-}
 
 #[cfg(test)]
 pub(super) fn take_last_marked_blocks() -> (u64, u64) {
     LAST_MARKED_BLOCKS.with(|c| c.replace((0, 0)))
 }
 
-/// Adds the time it lived to [`MARKED_BACK`]'s microseconds.
-struct MarkedClock(std::time::Instant);
 
-impl Drop for MarkedClock {
-    fn drop(&mut self) {
-        MARKED_BACK[3].fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-}
 
 
 
@@ -2109,154 +682,9 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
     copy_back_taken_from(started, take_marks(withheld, memory_withheld));
 }
 
-/// Marked pages taken from the bitmaps, per copy in page order
-/// ([`take_marks`]), to go back with [`copy_back_taken`].
-pub(crate) type Marked = Vec<(Arc<Shadow>, Vec<usize>)>;
 
-/// mac: the half of [`copy_back_marks`] that reads and clears the bitmaps
-/// and finds each marked page's copy (`crate::host::lander`: done before the
-/// next submission is prepared, so the next one's marks and copies cannot
-/// mix with these). Pages of `withheld` ranges are left out; held-back
-/// memory marks are dropped from their copies here, as before.
-pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) -> Marked {
-    // mac (`crate::host::relay::marks`, `HAYT_RELAY_MARKS`): a marks
-    // slot's copies instead of the bitmaps.
-    let copies = TAKE_COPIES.with(|c| c.replace([0; 2]));
-    // mac (`crate::host::relay::marks`): a later flight's look takes them.
-    if LEAVE_MARKS.with(|l| l.replace(false)) {
-        return Vec::new();
-    }
-    let (mut marked, mut held) = (Vec::new(), Vec::new());
-    for memory in [false, true] {
-        let Some(b) = bitmap(memory) else {
-            continue;
-        };
-        let data = match copies[usize::from(memory)] {
-            0 => b.data,
-            copy => copy,
-        };
-        let words = (hayt_shader::emit::VIEW_WRITE_BITS / 32) as usize;
-        // SAFETY: the mapped bitmap, or a slot's mapped copy of its written
-        // pages; the GPU is done with it (one submission runs at a time, or
-        // the flight whose tail wrote the copy has run).
-        let bits = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, words) };
-        // Marks of offsets past the bitmap land in its last bit, no copy's.
-        bits[words - 1] = 0;
-        let used = (marks().end as usize).div_ceil(32).min(words);
-        for (w, word) in bits[..used].iter_mut().enumerate() {
-            let mut x = std::mem::take(word);
-            let into = if memory && memory_withheld { &mut held } else { &mut marked };
-            while x != 0 {
-                into.push((w * 32) as u32 + x.trailing_zeros());
-                x &= x - 1;
-            }
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    let _timed = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MarkedUs);
-    marked.sort_unstable();
-    marked.dedup();
-    let page_of = |m: &Marks, n: u32| {
-        let (&base, copy) = m.owners.range(..=n).next_back()?;
-        let copy = copy.upgrade()?;
-        let k = n - base;
-        (k < pages(copy.start, copy.len)).then(|| {
-            let page = (((copy.start >> 16) + u64::from(k)) << 16) as usize;
-            (copy, page)
-        })
-    };
-    // Held back: dropped from the copies (`crate::memory::drop_withheld`).
-    if !held.is_empty() {
-        let m = marks();
-        for (_, page) in held.into_iter().filter_map(|n| page_of(&m, n)) {
-            crate::memory::drop_withheld(page, PAGE);
-        }
-    }
-    if marked.is_empty() {
-        return Vec::new();
-    }
-    let pages: Vec<(Arc<Shadow>, usize)> = {
-        let m = marks();
-        marked.iter().filter_map(|&n| page_of(&m, n)).collect()
-    };
-    // Per copy, in page order, so its pages go back together.
-    let mut by_copy: Vec<(Arc<Shadow>, Vec<usize>)> = Vec::new();
-    for (copy, page) in pages {
-        if withheld
-            .iter()
-            .any(|(c, a, n)| Arc::ptr_eq(c, &copy) && *a < page + PAGE && page < a + n)
-        {
-            continue;
-        }
-        match by_copy.iter_mut().find(|(c, _)| Arc::ptr_eq(c, &copy)) {
-            Some((_, list)) => list.push(page),
-            None => by_copy.push((copy, vec![page])),
-        }
-    }
-    for (_, list) in &mut by_copy {
-        list.sort_unstable();
-        list.dedup();
-    }
-    by_copy
-}
 
-/// mac: the half of [`copy_back_marks`] that writes the pages
-/// [`take_marks`] took back into title memory (on the lander's thread with
-/// `crate::host::lander`, there clocked as part of the marked copy-back).
-pub(crate) fn copy_back_taken(by_copy: Marked) {
-    copy_back_taken_from(std::time::Instant::now(), by_copy);
-}
 
-/// [`copy_back_taken`], clocked from `started`.
-fn copy_back_taken_from(started: std::time::Instant, by_copy: Marked) {
-    let _clocked = MarkedClock(started);
-    if by_copy.is_empty() {
-        return;
-    }
-    let total_bytes: usize = by_copy.iter().map(|(_, list)| list.len() * PAGE).sum();
-    for (copy, list) in &by_copy {
-        MARKED_BACK[usize::from(copy.is_aliased())].fetch_add(list.len() as u64, Ordering::Relaxed);
-    }
-    let shadow_ranges: Vec<(u64, u64)> = by_copy.iter().map(|(copy, _)| copy.range()).collect();
-    let parallel = parallel_copies_enabled()
-        && by_copy.len() >= 2
-        && total_bytes >= PARALLEL_COPY_BACK_MIN_BYTES
-        && copy_back_ranges_disjoint(&shadow_ranges);
-    #[cfg(test)]
-    MARKED_COPY_BACK_PARALLEL.with(|taken| taken.set(Some(parallel)));
-    if parallel {
-        let total_pages: usize = by_copy.iter().map(|(_, list)| list.len()).sum();
-        let total_written = std::sync::atomic::AtomicUsize::new(0);
-        crate::texture::in_parallel(crate::serial_clocks::Parallel::Marked, by_copy.len(), |i| {
-            let (copy, list) = &by_copy[i];
-            let written = copy.copy_back_marked(list);
-            total_written.fetch_add(written, Ordering::Relaxed);
-        });
-        MARKED_BACK[2].fetch_add(total_written.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, total_pages as u64);
-            crate::copystat::add(
-                crate::copystat::C::MarkedBytes,
-                total_written.into_inner() as u64,
-            );
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (total_pages, total_written);
-        return;
-    }
-    for (copy, list) in by_copy {
-        let written = copy.copy_back_marked(&list);
-        MARKED_BACK[2].fetch_add(written as u64, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::copystat::add(crate::copystat::C::MarkedPages, list.len() as u64);
-            crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = written;
-    }
-}
 
 struct Entry {
     end: u64,
@@ -2509,28 +937,6 @@ pub(crate) fn carved(from: u64, to: u64) -> bool {
     ANY_CARVED.load(Ordering::Acquire) && CARVED.read().unwrap_or_else(|e| e.into_inner()).overlaps(from..to)
 }
 
-/// mac: a withheld write of `[address, address + len)` landed in title
-/// memory through an alias or a view (or, `HAYT_WITHHELD_COPIES=all`, is
-/// about to): the innermost title buffer holding it, else its window, is
-/// carved out of aliasing for the rest of the run. Views over it leave the
-/// registries; later lookups get a host copy. Whether anything new was
-/// carved.
-pub(crate) fn carve(address: u64, len: u64) -> bool {
-    let end = address.saturating_add(len.max(1));
-    let buffer = {
-        let map = buffers_read();
-        enclosing(&map, MAX_SPAN.load(Ordering::Relaxed), address, end)
-            .and_then(|key| map.get(&key).map(|e| key.0..e.end))
-    };
-    let range = crate::carve_set::carve_range(address, len, buffer, loose_window_bytes());
-    if !CARVED.write().unwrap_or_else(|e| e.into_inner()).insert(range.clone()) {
-        return false;
-    }
-    ANY_CARVED.store(true, Ordering::Release);
-    drop_views(range.start, range.end, None);
-    changed();
-    true
-}
 
 
 /// Zero-copy title regions aliased onto host buffers (`crate::alias`), by start address.
@@ -2570,14 +976,6 @@ pub(crate) fn try_aliased_overlap(start: u64, end: u64) -> Option<bool> {
     Some(map.range(lowest..end).any(|(&s, sh)| s + sh.len > start))
 }
 
-pub(crate) fn register_aliased(shadow: Arc<Shadow>) {
-    ALIASED_SPAN.fetch_max(shadow.len, Ordering::Relaxed);
-    let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
-    if map.insert(shadow.start, shadow).is_none() {
-        ALIASED_COUNT.fetch_add(1, Ordering::Release);
-    }
-    changed();
-}
 
 pub(crate) fn unregister_aliased(start: u64) -> bool {
     let mut map = ALIASED.write().unwrap_or_else(|e| e.into_inner());
@@ -2846,12 +1244,8 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end);
     };
-    // mac: a copy the GPU side makes holds its pages (the one-range rule),
-    // once the registry's lock is gone.
-    let mut made = None;
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
-        let len = entry.end - key.0;
         // mac: in one piece of a reservation (`HAYT_ALIAS_PHYSICAL=gpu`,
         // `crate::alias_physical`): a view of the piece, no copy. With
         // `=verify` the view is only kept beside the copy, to be checked
@@ -2866,43 +1260,11 @@ fn find_uncached(address: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             None
         };
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(1 << 16))?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let copy = Shadow::new(buffer, data, gpu, key.0, len);
-        // mac: where `=gpu` makes a copy too (no view), its pages are held
-        // for the one-range rule, with `=verify` too.
-        if checked.as_ref().is_none_or(Option::is_none) {
-            made = crate::alias_physical::copy_made(key.0 as usize, entry.end as usize).map(|m| (copy.clone(), m));
-        }
-        if let Some(view) = checked {
-            copy.verify.buffer(view);
-        }
-        entry.shadow = Some(copy);
-        released().remade(key.0);
-        changed();
+        // No view: there is no copy to make without a host.
+        return None;
     }
     let found = entry.shadow.clone();
     drop(map);
-    if let Some((copy, made)) = made {
-        copy.hold_copy(Some(made));
-    }
     found
 }
 
@@ -2979,31 +1341,7 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     if !crate::texture::committed(address as *const u8, 1) {
         return None;
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        "loose memory copied to the host"
-    );
-    let shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.verify.window();
-    // mac: the window's copy holds its pages for the one-range rule (with
-    // `=verify`, `crate::alias_verify` does as `=gpu` would).
-    let made = if crate::alias_physical::verifying() {
-        None
-    } else {
-        crate::alias_physical::copy_made(start as usize, (start + len) as usize)
-    };
-    released().remade(start);
-    LOOSE_SPAN.fetch_max(len, Ordering::Relaxed);
-    map.insert((start, len), shadow.clone());
-    changed();
-    drop(map);
-    shadow.hold_copy(made);
-    Some(shadow)
+    None
 }
 
 /// The copy a buffer view of `len` bytes at `address`, whose elements are
@@ -3125,8 +1463,6 @@ struct Arena {
     chunks: Vec<(ID3D12Resource, usize, u64, BTreeMap<u64, u64>)>,
 }
 
-/// Bytes of each arena buffer (a larger copy gets one of its size).
-const CHUNK: u64 = 16 << 20;
 
 static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: Vec::new() });
 
@@ -3155,17 +1491,7 @@ impl Arena {
         let found = self.chunks.iter().enumerate().find_map(|(c, chunk)| fits(&chunk.3).map(|f| (c, f)));
         let (chunk, (at, n, start)) = match found {
             Some(found) => found,
-            None => {
-                let size = CHUNK.max((len + align).next_multiple_of(1 << 16));
-                let (buffer, data) = host()?.shared_buffer(size)?;
-                crate::host::name(&buffer, || format!("title views {size:#x}"));
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                let free = BTreeMap::from([(0, size)]);
-                self.chunks.push((buffer, data as usize, gpu, free));
-                let c = self.chunks.len() - 1;
-                (c, fits(&self.chunks[c].3)?)
-            }
+            None => return None,
         };
         let (buffer, data, gpu, free) = &mut self.chunks[chunk];
         free.remove(&at);
@@ -3291,72 +1617,15 @@ fn drop_checked(from: u64, to: u64, kind: Option<crate::alias_physical::Kind>) -
 }
 
 
-/// Title addresses of copies [`release_idle`] gave up, to count those made
-/// again (bounded: cleared when it grows past [`Released::CAP`]).
-#[derive(Default)]
-struct Released {
-    starts: std::collections::HashSet<u64>,
-    remade: u64,
-}
-
-impl Released {
-
-    fn remade(&mut self, start: u64) {
-        if self.starts.remove(&start) {
-            self.remade += 1;
-        }
-    }
-}
-
-static RELEASED: std::sync::LazyLock<Mutex<Released>> = std::sync::LazyLock::new(Mutex::default);
-
-fn released() -> std::sync::MutexGuard<'static, Released> {
-    RELEASED.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 
 
 
 
 
-/// For device-removed reports: the copy of title memory whose host range
-/// starts closest below host GPU address `va`, and where `va` is in it.
-pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = ALIASED
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .map(|s| (s.gpu, s.start, s.len))
-        .collect();
-    all.extend(
-        buffers_read()
-            .values()
-            .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len))),
-    );
-    all.extend(
-        LOOSE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
-    let below = all.iter().filter(|c| c.0 <= va).max();
-    let above = all.iter().filter(|c| c.0 > va).min();
-    let mut text = match below {
-        Some(&(gpu, start, len)) => format!(
-            "; the nearest title memory copy below it: {start:#x}+{len:#x} at host {gpu:#x}, offset {:#x}",
-            va - gpu
-        ),
-        None => "; no title memory copy below it".into(),
-    };
-    if let Some(&(gpu, start, len)) = above {
-        text.push_str(&format!(
-            "; the nearest above: {start:#x}+{len:#x} at host {gpu:#x} ({} copies in all)",
-            all.len()
-        ));
-    }
-    text
-}
+
+
+
 
 mod copy_back_fast;
 

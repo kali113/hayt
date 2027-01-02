@@ -100,10 +100,6 @@ pub(crate) fn nulls() -> Mode {
     mode(1)
 }
 
-/// `HAYT_PREP_GATHER`: the heaps' textures walked once and reused.
-pub(crate) fn gather() -> Mode {
-    mode(2)
-}
 
 /// What is counted between two lines.
 #[derive(Clone, Copy)]

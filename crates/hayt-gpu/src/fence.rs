@@ -160,9 +160,6 @@ pub(crate) fn value(this: This) -> u64 {
 pub(crate) fn keep(this: This) {
     object::add_ref(this);
 }
-pub(crate) fn let_go(this: This) {
-    release(this);
-}
 
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags

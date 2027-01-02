@@ -204,30 +204,6 @@ impl Saved {
         self.armed.get(i).is_some_and(|&(first, _)| first <= page) && !self.unarmed.contains(&page)
     }
 
-    /// Arms pages `[first, last)`.
-    fn arm(&mut self, first: usize, last: usize) {
-        if first >= last {
-            return;
-        }
-        if !self.unarmed.is_empty() {
-            let pages: Vec<usize> = self.unarmed.range(first..last).copied().collect();
-            for page in pages {
-                self.unarmed.remove(&page);
-            }
-        }
-        // Runs `[lo, hi)` overlap or touch the new one: it replaces them.
-        let lo = self.armed.partition_point(|&(_, b)| b < first);
-        let hi = self.armed.partition_point(|&(a, _)| a <= last);
-        if lo + 1 == hi && self.armed[lo].0 <= first && last <= self.armed[lo].1 {
-            return;
-        }
-        let run = if lo < hi {
-            (self.armed[lo].0.min(first), self.armed[hi - 1].1.max(last))
-        } else {
-            (first, last)
-        };
-        self.armed.splice(lo..hi, [run]);
-    }
 }
 
 impl Changed {
@@ -2530,36 +2506,7 @@ impl Tracked {
         Err(ask_outside(&unknown))
     }
 
-    /// Whether page `page` (a page number) changed since it was taken.
-    pub(crate) fn changed(&self, page: usize) -> bool {
-        self.changed
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&page)
-    }
 
-    /// The caller made pages (page numbers) of its copy equal to title
-    /// memory itself (what shaders wrote went back): taken and guarded.
-    pub(crate) fn taken(&self, pages: &[usize]) {
-        if stripes() {
-            return self.taken_striped(pages);
-        }
-        let mut g = guards();
-        let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-        let others = aliases(&g, pages);
-        let unguarded = guard_aliases(&mut g, &others, &[]);
-        let pages: Vec<usize> = pages
-            .iter()
-            .copied()
-            .filter(|p| !unguarded.contains(p) && !g.open.contains_key(p))
-            .collect();
-        for page in protect(&mut g, &pages) {
-            changed.remove(&page);
-            self.changed.taken(page);
-        }
-        set_dirty(self.changed.2, !changed.is_empty());
-    }
 
     /// Whether no page changed since it was taken: then [`Tracked::take`]
     /// finds nothing, and asking costs no lock. A write racing this answer
@@ -2574,28 +2521,6 @@ impl Tracked {
         self.changed.2
     }
 
-    /// Whether no page of `[from, to)` is in the
-    /// changed set, so that [`Tracked::take`] of the range would find
-    /// nothing (`HAYT_SYNC_EPOCH`, `crate::shadow::Shadow::synced`). A
-    /// page leaves the set only as a take guards it (or finds nothing
-    /// mapped) or [`Tracked::taken`] guards it after a copy-back, and comes
-    /// back at a fault, a [`writing`] (at its start and its end), a remap, a
-    /// shader write to aliased memory ([`notify_written`]) or a [`retake`].
-    /// One look at the set under its lock, as `take` looks; a write racing
-    /// the answer is found by the next asking, as one racing a take.
-    pub(crate) fn unchanged(&self, from: usize, to: usize) -> bool {
-        let (from, to) = (from.max(self.start), to.min(self.end));
-        if from >= to || self.clean() {
-            return true;
-        }
-        self.changed
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .range(from / PAGE..to.div_ceil(PAGE))
-            .next()
-            .is_none()
-    }
 
     /// The parts of `[from, to)` that are not tracked (see
     /// [`Tracked::untracked`] field): to be copied whole at each use.
@@ -2607,85 +2532,11 @@ impl Tracked {
             .collect()
     }
 
-    /// Shaders may write the copy's bytes `[from, to)` until [`Tracked::disarm`]:
-    /// pages there written next after they were taken have their bytes kept
-    /// first ([`Tracked::saved`]).
-    pub(crate) fn arm(&self, from: usize, to: usize) {
-        let (from, to) = (from.max(self.start), to.min(self.end));
-        // mac: pages shaders may write are guarded again (`HAYT_HOT_OPEN`).
-        if from < to && OPEN_PAGES.load(Ordering::Relaxed) > 0 {
-            let mut g = guards();
-            let (p0, p1) = (from / PAGE, to.div_ceil(PAGE));
-            let mut open: Vec<usize> = g.open.range(p0..p1).map(|(&p, _)| p).collect();
-            for (_, others) in g.alias_of.range(p0..p1) {
-                for &a in others {
-                    if g.open.contains_key(&a) {
-                        open.push(a);
-                    }
-                }
-            }
-            for page in open {
-                close(&mut g, page);
-            }
-        }
-        if from < to {
-            let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-            self.changed.7.store(true, Ordering::Release);
-            saved.arm(from / PAGE, to.div_ceil(PAGE));
-        }
-    }
 
-    /// Page `page` (a page number) needs no saving any more: its copy-back
-    /// is under way.
-    pub(crate) fn unarm(&self, page: usize) {
-        let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-        if saved.armed(page) {
-            saved.unarmed.insert(page);
-        }
-    }
 
-    /// mac (`HAYT_RELAY_DECLARE_ALL`): whether page `page` (a page
-    /// number) has bytes saved ([`Tracked::saved`] without taking them).
-    pub(crate) fn has_saved(&self, page: usize) -> bool {
-        self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.contains_key(&page)
-    }
 
-    /// No shader writes the copy any more: nothing is armed or kept.
-    pub(crate) fn disarm(&self) {
-        let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-        saved.armed.clear();
-        saved.unarmed.clear();
-        saved.bytes.clear();
-        self.changed.7.store(false, Ordering::Release);
-    }
 
-    /// The bytes page `page` (a page number) held when it was first written
-    /// since it was taken, if it was armed then (and so changed), with what
-    /// the copy took of it since: the copy's bytes before the submission.
-    pub(crate) fn saved(&self, page: usize) -> Option<Box<[u8]>> {
-        self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.remove(&page)
-    }
 
-    /// The copy took `bytes` at title address `from`: any saved bytes of pages
-    /// it covers take them too, so marked copy-back neither takes a partial
-    /// refresh for the GPU's nor drops a shader write back to the pre-fault byte.
-    pub(crate) fn refreshed(&self, from: usize, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-        if saved.bytes.is_empty() {
-            return;
-        }
-        let to = from + bytes.len();
-        for page in from / PAGE..to.div_ceil(PAGE) {
-            if let Some(before) = saved.bytes.get_mut(&page) {
-                let (a, b) = (from.max(page * PAGE), to.min((page + 1) * PAGE));
-                before[a - page * PAGE..b - page * PAGE]
-                    .copy_from_slice(&bytes[a - from..b - from]);
-            }
-        }
-    }
 }
 
 /// Makes `pages` read-only where not already (in runs), and returns those
@@ -3148,36 +2999,7 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     marked
 }
 
-/// What shaders wrote into host copies of `[at, at + len)` is dropped:
-/// every host buffer copy holding the memory takes it from title memory
-/// again at its next refresh (the pages count as changed in each, aliases
-/// too). Title memory itself did not change, so its guards stay (opened page
-/// by page, they cost ~15 % of the submitting thread at each frame end, run
-/// perf15), and other trackers (textures' staging, heaps) are left alone:
-/// shaders' writes never reach them (marked, textures over withheld ranges
-/// were uploaded again for nothing: 19 % of the uploads, run evict3).
-pub(crate) fn retake(at: usize, len: usize) {
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    // Marks only the trackers' own sets, under their own locks.
-    let g = guards_read();
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-    mark_copies(&g, first, last);
-    for page in others {
-        mark_copies(&g, page, page + 1);
-    }
-}
 
-/// Pages `[first, last)` count as changed in every host buffer copy's
-/// tracker holding them.
-fn mark_copies(g: &Guards, first: usize, last: usize) {
-    for (&page, holders) in g.holders.range(first..last) {
-        for c in holders.iter().filter(|c| c.3) {
-            let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
-            set_dirty(c.2, true);
-            set.insert(page);
-        }
-    }
-}
 
 /// The runtime mapped the page at `at` where `others` show it already: the
 /// pages are linked both ways, and if we guard it there, it is guarded here
@@ -3263,53 +3085,19 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
     }
 }
 
-/// Whether a page of `[at, at + len)` is shown elsewhere too, as the
-/// runtime told when it mapped it (tracked or not): a write here changes
-/// the bytes there. Asked at submission, by a batch of refreshes that
-/// keeps what a copy into title memory cannot have changed; it takes the
-/// guard lock for one lookup and allocates nothing under it.
-pub(crate) fn aliased(at: usize, len: usize) -> bool {
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards_read().alias_of.range(first..last).next().is_some()
-}
 
 /// mac: links between addresses made so far ([`title_memory_aliased`]):
 /// what [`shown_elsewhere`] found is still all there is while this has not
 /// moved (links that go only make it find more than there is).
 static LINKS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// mac: [`LINKS_MADE`] now: read before [`shown_elsewhere`], it tells
-/// whether a link was made after that look.
-pub(crate) fn links_made() -> u64 {
-    LINKS_MADE.load(std::sync::atomic::Ordering::Acquire)
-}
 
 /// mac: remappings that took links away so far ([`title_memory_remapped`]):
 /// with [`LINKS_MADE`], what [`shown_elsewhere`] finds is the same while
 /// neither has moved (`HAYT_FLIGHTS_FOOTPRINT=fast` keeps it).
 static LINKS_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// mac: [`LINKS_GONE`] now (read as [`links_made`]).
-pub(crate) fn links_gone() -> u64 {
-    LINKS_GONE.load(std::sync::atomic::Ordering::Acquire)
-}
 
-/// mac: the title addresses of the pages that show a page of `ranges`
-/// elsewhere, as the runtime told when it mapped them (a write there marks
-/// the trackers here too, [`notify_written`]): pushed to `out`, once per
-/// page of a range. One take of the guard lock (`crate::host::unwaited::
-/// flights`, for the submission left to the GPU).
-pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out: &mut Vec<usize>) {
-    let g = guards_read();
-    if g.alias_of.is_empty() {
-        return;
-    }
-    for (from, to) in ranges {
-        for (_, others) in g.alias_of.range(from / PAGE..to.div_ceil(PAGE)) {
-            out.extend(others.iter().map(|&o| o * PAGE));
-        }
-    }
-}
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
@@ -3514,101 +3302,9 @@ impl Drop for Timed {
     }
 }
 
-/// One marked page prepared for `HAYT_COPY_BACK_SPANS`: its base address,
-/// clamped byte range `[from, to)`, and any pre-fault bytes saved while armed.
-pub(crate) struct MarkedPage {
-    pub(crate) page: usize,
-    pub(crate) from: usize,
-    pub(crate) to: usize,
-    pub(crate) saved: Option<Box<[u8]>>,
-}
+
 
 impl Tracked {
-    /// Removes saved pre-fault bytes for `pages` and omits pages the title
-    /// wrote while unarmed (`MarkedKept`) under one hold of `changed` and
-    /// `saved`, keeping `pages` armed until [`Tracked::unarm_marked`] right
-    /// before writeback so a title fault racing the scan still saves pre-fault
-    /// bytes. A page omitted so is unarmed here, as the default path
-    /// (`Shadow::marked_pages`) unarms every page before it looks at it.
-    pub(crate) fn prepare_marked(
-        &self,
-        pages: &[usize],
-        start: usize,
-        end: usize,
-    ) -> Vec<MarkedPage> {
-        if pages.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(pages.len());
-        #[cfg(feature = "diagnostics")]
-        let mut kept = 0u64;
-        {
-            let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-            for &page in pages {
-                let (from, to) = (page.max(start), (page + PAGE).min(end));
-                if from >= to {
-                    continue;
-                }
-                let idx = page / PAGE;
-                let before = saved.bytes.remove(&idx);
-                if before.is_none() && changed.contains(&idx) {
-                    if saved.armed(idx) {
-                        saved.unarmed.insert(idx);
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        kept += 1;
-                    }
-                    continue;
-                }
-                out.push(MarkedPage {
-                    page,
-                    from,
-                    to,
-                    saved: before,
-                });
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        if kept > 0 {
-            crate::copystat::add(crate::copystat::C::MarkedKept, kept);
-        }
-        out
-    }
-
-    /// Unarms `planned` right before writeback so our own writes do not save
-    /// them again, and omits from `taken` any page that took a title fault
-    /// after [`Tracked::prepare_marked`] (its bytes saved since; the scan
-    /// reads them without taking them, [`Tracked::saved_now`]) so it stays
-    /// changed for the next refresh.
-    pub(crate) fn unarm_marked(&self, planned: &[MarkedPage], taken: &mut Vec<usize>) {
-        if planned.is_empty() {
-            return;
-        }
-        let mut saved = self.changed.1.lock().unwrap_or_else(|e| e.into_inner());
-        let mut late_faulted = BTreeSet::new();
-        for item in planned {
-            let idx = item.page / PAGE;
-            if saved.armed(idx) {
-                saved.unarmed.insert(idx);
-            }
-            if saved.bytes.remove(&idx).is_some() {
-                late_faulted.insert(idx);
-            }
-        }
-        if !late_faulted.is_empty() {
-            taken.retain(|p| !late_faulted.contains(p));
-        }
-    }
-}
-
-impl Tracked {
-    /// [`Tracked::saved`] without taking them: the bytes stay for
-    /// [`Tracked::unarm_marked`], which keeps such a page changed.
-    pub(crate) fn saved_now(&self, page: usize) -> Option<Box<[u8]>> {
-        self.changed.1.lock().unwrap_or_else(|e| e.into_inner()).bytes.get(&page).cloned()
-    }
 
     /// Whether page `page` (a page number) is armed (tests).
     #[cfg(test)]
@@ -3617,86 +3313,9 @@ impl Tracked {
     }
 }
 
-/// Batched [`Writing`] guard over sorted page-number intervals `[first, last)`.
-#[must_use = "the writes must happen while this lives"]
-pub(crate) struct WritingRuns {
-    runs: Vec<(usize, usize)>,
-}
 
-/// Opens all guarded pages in `runs` (`[first_page, last_page)`), marks them
-/// changed (saving pre-write bytes on any armed alias pages, including inside
-/// the same copy), and keeps them busy under a single hold of the guard lock.
-pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
-    if stripes() {
-        return striped::writing_runs_striped(runs);
-    }
-    if runs.is_empty() {
-        return WritingRuns { runs: Vec::new() };
-    }
-    let mut g = guards();
-    for &(first, last) in runs {
-        g.busy.push((first, last));
-        changed(&mut g, first, last, true);
-    }
-    WritingRuns {
-        runs: runs.to_vec(),
-    }
-}
 
-impl WritingRuns {
-    /// Ends the busy intervals and re-guards `taken` (page numbers) in one
-    /// hold of the guard lock, using [`protect`] so default region and view
-    /// boundary checks stay active when `HAYT_VETTED_PAGES` is off.
-    pub(crate) fn finish_and_take(mut self, tracked: &Tracked, taken: &[usize]) {
-        if stripes() {
-            return self.finish_and_take_striped(tracked, taken);
-        }
-        let runs = std::mem::take(&mut self.runs);
-        if runs.is_empty() && taken.is_empty() {
-            return;
-        }
-        let mut g = guards();
-        for (first, last) in runs {
-            if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                g.busy.swap_remove(i);
-            }
-            changed(&mut g, first, last, false);
-        }
-        if !taken.is_empty() {
-            let mut changed_set = tracked.changed.0.lock().unwrap_or_else(|e| e.into_inner());
-            let others = aliases(&g, taken);
-            let unguarded = guard_aliases(&mut g, &others, &[]);
-            let pages: Vec<usize> = taken
-                .iter()
-                .copied()
-                .filter(|p| !unguarded.contains(p))
-                .collect();
-            for page in protect(&mut g, &pages) {
-                changed_set.remove(&page);
-                tracked.changed.taken(page);
-            }
-            set_dirty(tracked.changed.2, !changed_set.is_empty());
-        }
-    }
-}
 
-impl Drop for WritingRuns {
-    fn drop(&mut self) {
-        if stripes() {
-            return self.drop_striped();
-        }
-        if self.runs.is_empty() {
-            return;
-        }
-        let mut g = guards();
-        for (first, last) in self.runs.drain(..) {
-            if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                g.busy.swap_remove(i);
-            }
-            changed(&mut g, first, last, false);
-        }
-    }
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -17,7 +17,6 @@ hayt-pe.workspace = true
 hayt-loader.workspace = true
 hayt-hle.workspace = true
 hayt-gpu.workspace = true
-hayt-replay.workspace = true
 hayt-metal-bridge.workspace = true
 hayt-shader = { workspace = true, features = ["host"] }
 hayt-game.workspace = true

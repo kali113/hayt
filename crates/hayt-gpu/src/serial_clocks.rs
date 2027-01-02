@@ -38,7 +38,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{ AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Whether the clocks run: always (some 0.08 ms a frame, see the module's
@@ -51,41 +51,8 @@ const PARTS: usize = 8;
 
 const STEPS: usize = 8;
 
-/// Who called `crate::texture::in_parallel_by`, whose wait for the texture
-/// workers is timed.
-#[derive(Clone, Copy)]
-pub(crate) enum Parallel {
-    /// `Batch::flush_work`.
-    Refresh,
-    /// `crate::texture::refresh_all`.
-    Textures,
-    /// The placed views' slots (`crate::descriptor`).
-    Slots,
-    /// Declared ranges' copy-back (`Host::finish`).
-    CopyBack,
-    /// Marked pages' copy-back (`crate::shadow::copy_back_marks`, `Shadow::copy_back_marked`).
-    Marked,
-}
 const PARALLEL: usize = 5;
 
-/// What the submission lock's holder does ([`hold`]).
-#[derive(Clone, Copy)]
-pub(crate) enum Holder {
-    /// Nothing marked: `Host::quiet`, a settle's bookkeeping, a lock being given up.
-    Other,
-    /// `Host::run` from `started` to `prepared`.
-    Preparing,
-    /// `Host::run` after `prepared`: the give, our own submissions' runs.
-    Giving,
-    /// A wait for the host GPU (`Host::wait_left`, `Host::wait_for` in `run`).
-    GpuWait,
-    /// A round of the heap sync ahead (`crate::descriptor::sync_heaps_ahead`).
-    Round,
-    /// `Host::finish`.
-    Finish,
-    /// `Host::prewarm`.
-    Prewarm,
-}
 const HOLDERS: usize = 7;
 
 /// The thread that waited for the guard lock ([`guard_wait`]).
@@ -137,8 +104,6 @@ const TOTALS_LEN: usize = GUARD0 + ROLES;
 /// Since the last line, nanoseconds (or counts, [`COUNTS`]).
 static TOTALS: [AtomicU64; TOTALS_LEN] = [const { AtomicU64::new(0) }; TOTALS_LEN];
 
-/// The submission lock holder's state ([`Holder`]).
-static HOLDER: AtomicU8 = AtomicU8::new(Holder::Other as u8);
 
 struct Kept {
     /// The thread is in a submission's preparing.
@@ -185,15 +150,6 @@ pub(crate) fn now() -> Option<Instant> {
 
 
 
-/// A caller asleep in `crate::texture::in_parallel_by` since `at`.
-pub(crate) fn asleep(by: Parallel, at: Option<Instant>) {
-    if let Some(from) = at {
-        let n = nanos(from.elapsed());
-        if !keep(ASLEEP_IN0 + by as usize, n) {
-            total(ASLEEP_OUT0 + by as usize, n);
-        }
-    }
-}
 
 /// The heap sync pool's caller waited since `at` for its workers to leave
 /// a pass (`crate::descriptor::pool`).
@@ -210,54 +166,13 @@ pub(crate) fn pool_wait(at: Option<Instant>) {
 }
 
 
-/// `Host::finish` from `at` to its copying back (`copying`).
-pub(crate) fn finish_head(at: Option<Instant>, copying: Instant) {
-    if let Some(from) = at {
-        total(FINISH_HEAD, nanos(copying.saturating_duration_since(from)));
-    }
-}
-
-/// `Host::finish` from its copying back's end (`copied`) until now.
-pub(crate) fn finish_tail(copied: Instant) {
-    if on() {
-        total(FINISH_TAIL, nanos(copied.elapsed()));
-    }
-}
-
-/// The submission lock's holder marks what it does while this lives (then
-/// what it did before is back). Only the holder marks, and drops this
-/// before it gives the lock up (else it would put its mark back over the
-/// next holder's).
-pub(crate) struct Hold(Option<u8>);
-
-/// Marks the holder as doing `what` ([`Hold`]).
-pub(crate) fn hold(what: Holder) -> Hold {
-    Hold(on().then(|| HOLDER.swap(what as u8, Relaxed)))
-}
 
 
-impl Drop for Hold {
-    fn drop(&mut self) {
-        if let Some(before) = self.0 {
-            HOLDER.store(before, Relaxed);
-        }
-    }
-}
 
-/// What the submission lock's holder does now, for a wait about to begin.
-pub(crate) fn holder() -> u8 {
-    HOLDER.load(Relaxed)
-}
 
-/// A wait of `waited` for the submission lock, which began while its holder
-/// did `holder` ([`holder`]); `preparing`: the waiter prepares next
-/// (`Host::run`), else it settles.
-pub(crate) fn lock_wait(preparing: bool, holder: u8, waited: Duration) {
-    if on() {
-        let i = if preparing { LOCK0 + (holder as usize).min(HOLDERS - 1) } else { LOCK_OTHER };
-        total(i, nanos(waited));
-    }
-}
+
+
+
 
 /// A contended wait for the guard lock of `us` microseconds by `role`.
 pub(crate) fn guard_wait(role: Role, us: u64) {
@@ -266,36 +181,9 @@ pub(crate) fn guard_wait(role: Role, us: u64) {
     }
 }
 
-/// A round ahead on this thread while this lives: the holder marked as in a
-/// round, and the round's tail timed from [`gpu_ran`].
-pub(crate) struct Round {
-    _holder: Hold,
-}
 
-pub(crate) fn round() -> Round {
-    ROUND_RAN.with(|r| r.set(None));
-    Round { _holder: hold(Holder::Round) }
-}
 
-/// The running round's `ran` found that the GPU had run (the first time counts).
-pub(crate) fn gpu_ran() {
-    if on() {
-        ROUND_RAN.with(|r| {
-            if r.get().is_none() {
-                r.set(Some(Instant::now()));
-            }
-        });
-    }
-}
 
-impl Drop for Round {
-    fn drop(&mut self) {
-        if let Some(ran) = ROUND_RAN.with(|r| r.take()) {
-            total(ROUND_TAIL, nanos(ran.elapsed()));
-            total(ROUND_TAILS_N, 1);
-        }
-    }
-}
 
 
 
