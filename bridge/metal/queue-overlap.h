@@ -22,14 +22,23 @@
 // 3: opens the file for a run, in the folder `at` (0: the fixed one): what an earlier run wrote stays if it is at most
 //    `count` bytes, else the file begins anew. `count` out: its bytes.
 // 4: adds the `count` bytes at `at` to the file. `ok` 0: that failed.
+// For crates/hayt-gpu/src/switch_in_play.rs:
+// 5: `id`: the bits of switch-in-play.h from now on; `count`: the percentage to show + 1, 0: as it is. `now`: the
+//    processor time of this process in ns.
+// 6: the `count` bytes at `at` are the whole of switch-in-play.txt from now on, in the folder `id` (0: the fixed one): a
+//    file beside it takes its place once it is written, so a run that is killed leaves the old one or the new one.
+// 7: up to `count` bytes of that file to `at`; `count` out.
+// 8: up to `count` compute pipelines to `at`, the one of `pipe` 2 first; `count` out: how many there are.
 #pragma once
 #include <fcntl.h>
 #include <sys/stat.h>
 
 // One row as Rust reads it (`Row`). `start`, `end`: ns on the clock of mach_absolute_time, both 0: no time.
-// kind: 0 compute encoder, 1 render, 2 upscaler, 15: a command buffer of `submission` is over, and it had `ops` of them
+// kind: 0 compute encoder, 1 render, 2 upscaler, 3 compute encoder with ray structures in it, 15: a command buffer of `submission` is over, and it had `ops` of them
 // (0: not the last one); its times are then those of the command buffer.
-struct qo_row { uint64_t start, end; uint32_t submission, encoder, node, kind, ops, spare; };
+// pipe: what those commands were: 0 no dispatch of the title's (draws, copies, fills), 1 ray structures, from 2 on the
+// compute pipeline with this number (op 8).
+struct qo_row { uint64_t start, end; uint32_t submission, encoder, node, kind, ops, pipe; };
 _Static_assert(sizeof(struct qo_row) == 40, "a row as Rust lays it out");
 struct qo_mark { uint32_t word, node; };        // from this word on it is the work of this piece
 struct qo_args { uint64_t op, at, count, id, now, lost, ok; char text[256]; };
@@ -37,7 +46,7 @@ enum { QO_BUFFER = 15 };
 
 // A process gets 32 counter heaps of at most 4096 marks (Apple 10, macOS 27), and others want some too: a few heaps,
 // each cut into places for several command buffers.
-enum { QO_ENCODERS = 512, QO_SHARES = 2048, QO_HEAPS = 9, QO_CUTS = 4, QO_PLACES = QO_HEAPS * QO_CUTS, QO_ROWS = 65536 };
+enum { QO_ENCODERS = 512, QO_SHARES = 4096, QO_HEAPS = 9, QO_CUTS = 4, QO_PLACES = QO_HEAPS * QO_CUTS, QO_ROWS = 65536 };
 static os_unfair_lock qo_lock = OS_UNFAIR_LOCK_INIT;
 static struct qo_row *qo_ring;
 static uint64_t qo_in, qo_out, qo_lost;
@@ -71,22 +80,23 @@ static int qo_works(uint64_t kind)
 struct qo_buffer {
     int place;                                  // where its marks go, -1: no place was free
     int encoders, shares, open, pending;        // open: the encoder commands go to now, -1: none
-    uint32_t submission, node;                  // node: the piece of the command at hand
+    uint32_t submission, node, pipe;            // node, pipe: of the command at hand
     uint64_t over;                              // encoders past QO_ENCODERS
     // blind: copies or ray structures in it; seen: dispatches or draws; until: ray structures that run beside what
     // follows last at most until this encoder begins, which waits for them.
     struct { uint32_t kind, opener; uint8_t blind, seen, lane; int32_t until; } encoder[QO_ENCODERS];
-    struct { uint32_t encoder, node, ops; } share[QO_SHARES];
+    struct { uint32_t encoder, node, ops, pipe; } share[QO_SHARES];
 };
 
 static void qo_share(struct qo_buffer *b, int encoder, uint32_t node)
 {
     if (encoder < 0) return;
     const int last = b->shares - 1;
-    if (last >= 0 && b->share[last].encoder == (uint32_t)encoder && b->share[last].node == node) { b->share[last].ops++; return; }
+    if (last >= 0 && b->share[last].encoder == (uint32_t)encoder && b->share[last].node == node && b->share[last].pipe == b->pipe) { b->share[last].ops++; return; }
     if (b->shares == QO_SHARES) return;
     b->share[b->shares].encoder = (uint32_t)encoder;
     b->share[b->shares].node = node;
+    b->share[b->shares].pipe = b->pipe;
     b->share[b->shares++].ops = 1;
 }
 
@@ -96,7 +106,28 @@ static void qo_command(struct qo_buffer *b, uint64_t kind, uint32_t node)
     if (!b) return;
     if (b->pending) qo_share(b, b->open >= 0 ? b->open : b->encoders - 1, b->node);
     b->node = node;
+    b->pipe = 0;
     b->pending = qo_works(kind);
+}
+
+// The numbers of the compute pipelines, by their handle. submit_lock.
+enum { QO_PIPES = 16384 };
+static uint64_t qo_pipes[QO_PIPES];             // in the order they came
+static uint32_t qo_pipe_at[2 * QO_PIPES];       // their number + 1 by hash, 0: free
+static _Atomic uint32_t qo_pipe_n;
+
+static void qo_pipe(struct qo_buffer *b, uint64_t handle)
+{
+    if (!b) return;
+    uint32_t at = (uint32_t)((handle >> 4) * 0x9e3779b97f4a7c15ull >> 49);      // 15 bits
+    for (; qo_pipe_at[at]; at = (at + 1) % (2 * QO_PIPES))
+        if (qo_pipes[qo_pipe_at[at] - 1] == handle) { b->pipe = qo_pipe_at[at] + 1; return; }
+    const uint32_t n = atomic_load_explicit(&qo_pipe_n, memory_order_relaxed);
+    if (n == QO_PIPES) return;
+    qo_pipes[n] = handle;
+    qo_pipe_at[at] = n + 1;
+    atomic_store_explicit(&qo_pipe_n, n + 1, memory_order_release);
+    b->pipe = n + 2;
 }
 
 static uint32_t qo_node(const struct qo_mark *marks, uint32_t count, uint32_t *at, uint64_t word)
@@ -133,6 +164,7 @@ static int qo_close(struct qo_buffer *b)
 }
 
 static void qo_blind(struct qo_buffer *b) { if (b && b->open >= 0) b->encoder[b->open].blind = 1; }
+static void qo_rays(struct qo_buffer *b) { if (b && b->open >= 0) { b->encoder[b->open].kind = 3; b->pipe = 1; } }
 static void qo_seen(struct qo_buffer *b) { if (b && b->open >= 0) b->encoder[b->open].seen = 1; }
 // The open encoder runs beside what follows; `joined`: it waits for the last one that did.
 static void qo_lane(struct qo_buffer *b, int lane, int joined)
@@ -199,11 +231,12 @@ static void qo_rows(const struct qo_buffer *b, const uint64_t *ticks, double ns_
     const uint32_t first = atomic_fetch_add(&qo_number, (uint32_t)b->encoders + 1);
     int n = 0, s = 0;
     for (int e = 0; e < b->encoders; e++) {
-        struct qo_row r = { t[2 * e], t[2 * e + 1], b->submission, first + (uint32_t)e, b->encoder[e].opener, b->encoder[e].kind, 1, 0 };
+        struct qo_row r = { t[2 * e], t[2 * e + 1], b->submission, first + (uint32_t)e, b->encoder[e].opener, b->encoder[e].kind, 1, b->encoder[e].kind == 3 };
         if (s >= b->shares || b->share[s].encoder != (uint32_t)e) rows[n++] = r;
         for (; s < b->shares && b->share[s].encoder == (uint32_t)e; s++) {
             r.node = b->share[s].node;
             r.ops = b->share[s].ops;
+            r.pipe = b->share[s].pipe;
             rows[n++] = r;
         }
     }
@@ -229,7 +262,7 @@ static struct qo_buffer *qo_begin(uint32_t submission) API_AVAILABLE(macos(26.0)
     b->encoders = b->shares = b->pending = 0;
     b->open = -1;
     b->submission = submission;
-    b->node = 0;
+    b->node = b->pipe = 0;
     b->over = 0;
     os_unfair_lock_lock(&qo_lock);
     if (qo_free_n) b->place = qo_free[--qo_free_n];
@@ -252,7 +285,7 @@ static struct qo_buffer *qo_begin(uint32_t submission) API_AVAILABLE(macos(26.0)
 static struct qo_buffer *qo_begin_next(const struct qo_buffer *b, uint32_t submission) API_AVAILABLE(macos(26.0))
 {
     struct qo_buffer *next = qo_begin(submission);
-    if (next && b) { next->node = b->node; next->pending = b->pending; }
+    if (next && b) { next->node = b->node; next->pipe = b->pipe; next->pending = b->pending; }
     return next;
 }
 
@@ -296,6 +329,13 @@ static void qo_over(struct qo_buffer *b, uint32_t of, double began, double ended
     if (_q >= 0) [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:QO_HEAP(b) atIndex:QO_AT(b, 2 * _q + 1)]; \
 } while (0)
 #endif // HAYT_HAVE_MTL4
+
+// ~/Library/Logs/Hayt/switch-in-play.txt, or in `folder`.
+static NSString *sip_path(const char *folder)
+{
+    NSString *in = folder ? @(folder) : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Hayt"];
+    return [in stringByAppendingPathComponent:@"switch-in-play.txt"];
+}
 
 static NTSTATUS queue_overlap(void *p)
 {
@@ -344,6 +384,30 @@ static NTSTATUS queue_overlap(void *p)
             const int fd = qo_path[0] ? open(qo_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644) : -1;
             a->ok = fd >= 0 && write(fd, (const void *)(uintptr_t)a->at, (size_t)a->count) == (ssize_t)a->count;
             if (fd >= 0) close(fd);
+            break;
+        }
+        case 5:
+            atomic_store_explicit(&sip_wanted, (uint32_t)a->id, memory_order_relaxed);
+            if (a->count) atomic_store_explicit(&sip_percent, (int)a->count - 1, memory_order_relaxed);
+            a->now = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
+            break;
+        case 6: @autoreleasepool {
+            NSString *path = sip_path((const char *)(uintptr_t)a->id);
+            [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            NSData *all = [NSData dataWithBytesNoCopy:(void *)(uintptr_t)a->at length:(NSUInteger)a->count freeWhenDone:NO];
+            a->ok = [all writeToFile:path options:NSDataWritingAtomic error:nil];
+            break;
+        }
+        case 7: @autoreleasepool {
+            NSData *all = [NSData dataWithContentsOfFile:sip_path((const char *)(uintptr_t)a->id)];
+            a->count = all.length < a->count ? all.length : a->count;
+            if (a->count) memcpy((void *)(uintptr_t)a->at, all.bytes, (size_t)a->count);
+            break;
+        }
+        case 8: {
+            const uint64_t room = a->count;
+            a->count = atomic_load_explicit(&qo_pipe_n, memory_order_acquire);
+            memcpy((void *)(uintptr_t)a->at, qo_pipes, (size_t)(a->count < room ? a->count : room) * 8);
             break;
         }
         default: a->ok = 0;

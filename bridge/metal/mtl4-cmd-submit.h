@@ -27,6 +27,10 @@
 #include "barrier-chains.h"
 #include "slot-room.h"
 #include "queue-overlap.h"
+#include "switch-in-play.h"
+
+// lamp_layers_of, or none while the frames go as main has them (switch-in-play.h).
+static int sip_lamp_layers(const u64 *o) { return sip_now & SIP_GRID ? 0 : lamp_layers_of(o); }
 #include "mtl4-pass-metadata.h"
 #include "rt-side.h"
 
@@ -269,7 +273,7 @@ static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
     pass.renderTargetHeight = (NSUInteger)o[49];
     pass.defaultRasterSampleCount = o[50] ? (NSUInteger)o[50] : 1;
     if (o[51] > 1) pass.renderTargetArrayLength = (NSUInteger)o[51];
-    else if (lamp_layers_of(o)) pass.renderTargetArrayLength = (NSUInteger)lamp_layers_of(o);
+    else if (sip_lamp_layers(o)) pass.renderTargetArrayLength = (NSUInteger)sip_lamp_layers(o);
     return pass;
 }
 
@@ -369,6 +373,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const uint32_t qo_count = qo_next.count, qo_id = qo_next.id;
         qo_next.count = qo_next.id = 0;
         pthread_mutex_lock(&submit_lock);
+        sip_now = atomic_load_explicit(&sip_wanted, memory_order_relaxed);
         if (fg_composite_target) {
             unsigned later = fg_tail_target_write_op(fg_composite_target, w, 0, a->words);
             if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
@@ -444,7 +449,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
         }
         // (A run of ray structures on the Metal 3 queue takes the lane's place: never both.)
-        const int lane_use = rt_m3 ? 0 : rl_mode();
+        const int lane_use = rt_m3 || (sip_now & SIP_LANE) ? 0 : rl_mode();
         rl_reset_for_gen(atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed));
         u64 lane_q[RL_PARTS][2], lane_back = 0;
         int lane_n = 0, lane_i = 0, lane_on = 0;
@@ -457,15 +462,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             !profile_cpu && !error_encoders();
 #endif
 
-        static int serial_compute = -1;
-        if (serial_compute < 0) {
+        static int serial_set = -1;
+        if (serial_set < 0) {
             const char *v = getenv("HAYT_METAL_SERIAL_COMPUTE");
-            if (!v || !v[0]) serial_compute = 1;
-            else if (strcmp(v, "pipeline") == 0) serial_compute = 2;
-            else if (strcmp(v, "direct") == 0) serial_compute = 3;
-            else if (strcmp(v, "0") == 0) serial_compute = 0;
-            else serial_compute = 1;
+            if (!v || !v[0]) serial_set = 1;
+            else if (strcmp(v, "pipeline") == 0) serial_set = 2;
+            else if (strcmp(v, "direct") == 0) serial_set = 3;
+            else if (strcmp(v, "0") == 0) serial_set = 0;
+            else serial_set = 1;
         }
+        const int serial_compute = sip_now & SIP_SERIAL ? 0 : serial_set;
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
             const char *v = getenv("HAYT_METAL_DIRECT_INDIRECT_COMPUTE");
@@ -978,6 +984,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     M4_OPEN_CE4(); \
     if (!ok) break; \
     qo_blind(qo); \
+    qo_rays(qo); \
     MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit); \
     MTLStages _w = ce4_bar_accel | _x; \
     if (_w) { \
@@ -1406,6 +1413,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, o[0]); }
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
+                qo_pipe(qo, o[0]);
                 M4_RAY_START(o[0]);
                 if (!ok) break;
                 M4_GT_OWN(o[0]);
@@ -1862,6 +1870,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     if ((header >> 32) & 1) { M4_LANE_JOIN(); if (!ok) break; }
+                    qo_pipe(qo, o[8]);
                     M4_RAY_START(o[8]);
                     if (!ok) break;
                     M4_GT_OWN(o[8]);
@@ -2811,7 +2820,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
                     : 0;
                 MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, last_pass_o, dc_mask, profile_cpu);
-                lamp_layers = lamp_layers_of(o); lamp_at = 0;
+                lamp_layers = sip_lamp_layers(o); lamp_at = 0;
                 if (lamp_layers) {
                     static int said;
                     if (!said) {

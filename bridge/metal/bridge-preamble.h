@@ -461,6 +461,7 @@ static void al_sleep(double seconds)
     mach_wait_until(mach_absolute_time() + (u64)(seconds * 1e9 * base.denom / base.numer));
 }
 // Anti-lag: the title looks at the controller later.
+#include "switch-in-play.h"
 #include "anti-lag.h"
 #include "anti-lag-glue.h"
 // HAYT_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after

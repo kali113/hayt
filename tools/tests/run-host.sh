@@ -195,6 +195,7 @@ for test_script in \
     tools/tests/icb-plan.sh \
     tools/tests/icb-draws.sh \
     tools/tests/queue-overlap.sh \
+    tools/tests/switch-in-play.sh \
     tools/tests/heap-translate.sh \
     tools/tests/handoff-gate.sh \
     tools/tests/redstone-net.sh \

@@ -1383,6 +1383,8 @@ static id<MTLTexture> update_fps_hud(
         int nf = atomic_load_explicit(&hud_snap_toast_frames, memory_order_relaxed);
         if (nf < 1) nf = 1;
         snprintf(st.snap_badge_str, sizeof(st.snap_badge_str), "SNAP SAVED (%df)", nf);
+    } else if (atomic_load_explicit(&sip_percent, memory_order_relaxed) >= 0) { // switch-in-play.h
+        snprintf(st.snap_badge_str, sizeof(st.snap_badge_str), "TEST %d %%", atomic_load_explicit(&sip_percent, memory_order_relaxed));
     }
     hud_fill_upscaler(&st, now, present_scaled, plane_w, plane_h, disp_w, disp_h);
 

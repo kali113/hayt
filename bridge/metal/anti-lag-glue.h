@@ -21,7 +21,7 @@ static int al_side(double now, int *settled)
 {
     (void)now;
     *settled = 1;
-    return 1;
+    return !(atomic_load_explicit(&sip_wanted, memory_order_relaxed) & SIP_HAND);   // switch-in-play.h
 }
 #endif
 static os_unfair_lock al_lock = OS_UNFAIR_LOCK_INIT;
