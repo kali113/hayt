@@ -51,6 +51,10 @@
 //! - Graphics reset: done only where it was made ready ([`reset_order`]).
 //! - Sound effects: clears on their way counted, and nothing filled or tuned
 //!   meanwhile ([`mixer_clears`]).
+//! - Lists of records given back: room for 262,144 in place of 40,000, whose
+//!   end nothing checks ([`release_lists`]).
+//! - Shelf goods: not counted as moving in every frame by the ray-traced light
+//!   ([`drawn_steps`]).
 //!
 //! Each compares every byte it relies on, or its hash, before it writes any, is placed or
 //! left out on its own, and leaves another build as it is. On by default;
@@ -60,6 +64,7 @@ mod asm;
 mod child_entities;
 mod collider_tables;
 mod collisions;
+mod drawn_steps;
 mod element_pool;
 mod entities;
 mod frame_batch;
@@ -77,6 +82,7 @@ mod path_regions;
 mod races;
 mod record_sets;
 mod records;
+mod release_lists;
 mod renderer;
 mod reset_order;
 mod saves;
@@ -296,7 +302,7 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     type Place = unsafe fn(Title) -> Result<(), String>;
-    let guards: [(&str, Place); 37] = [
+    let guards: [(&str, Place); 39] = [
         ("load workers", loading::place_pool_phase),
         ("early constants", loading::place_early_upload),
         ("room for records", records::place_room),
@@ -334,6 +340,8 @@ pub unsafe fn install(base: usize, size: usize) {
         ("path regions", path_regions::place),
         ("reset order", reset_order::place),
         ("mixer clears", mixer_clears::place),
+        ("lists of records given back", release_lists::place),
+        ("shelf goods", drawn_steps::place),
     ];
     let count = guards.len();
     let mut placed = 0;

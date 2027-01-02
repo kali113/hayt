@@ -82,6 +82,14 @@ Adapted code
   by page in the fullest step they fit in, and empty steps kept, adapted from
   Silica (https://github.com/Silica01/Silica, commits 1072166 and dcd823e,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-game/src/title_guards/release_lists.rs: room in the two lists of
+  the records a frame gives back, adapted from Tequila
+  (https://github.com/recompdev/tequila, GPL-3.0-or-later), which has it from
+  Rum (commit 37a5c331a0) and Coroq (commit f0fef15e), changed for Hayt.
+- crates/hayt-game/src/title_guards/drawn_steps.rs: goods drawn beside their
+  entity's place no longer count as moving for the ray-traced light, adapted
+  from Tequila (https://github.com/recompdev/tequila, GPL-3.0-or-later),
+  changed for Hayt.
 - apps/hayt/src/steady_areas.rs: places the title's scripts name now and then
   stay named in between, adapted from Tequila
   (https://github.com/recompdev/tequila, GPL-3.0-or-later), changed for Hayt.
