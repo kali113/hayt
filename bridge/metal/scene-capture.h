@@ -90,6 +90,35 @@ static int sc_forget(u64 handle)
     return 0;
 }
 
+// Which memory the pages of a shared buffer are, as the kernel numbers it: an object and a place in it, for each run.
+struct sc_memory { u64 length, object, offset; };
+enum { SC_RUNS = 64 };
+static uint32_t sc_memory_of(u64 at, u64 length, struct sc_memory *out)
+{
+    u64 start = at & ~(u64)(SCENE_PAGE - 1), end = (at + length + SCENE_PAGE - 1) & ~(u64)(SCENE_PAGE - 1);
+    static _Atomic u64 unknown;
+    uint32_t n = 0;
+    while (start < end) {
+        mach_vm_address_t region = start; mach_vm_size_t size = 0; natural_t depth = 64;
+        vm_region_submap_info_data_64_t info; mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        int known = n + 1 < SC_RUNS
+            && mach_vm_region_recurse(mach_task_self(), &region, &size, &depth, (vm_region_recurse_info_t)&info, &count) == KERN_SUCCESS
+            && region <= start && info.object_id_full;
+        u64 stop = known && region + size < end ? region + size : end;
+        // (Memory with no number shares nothing: one of its own.)
+        out[n++] = known ? (struct sc_memory){ stop - start, info.object_id_full, info.offset + (start - region) }
+                         : (struct sc_memory){ stop - start, ~atomic_fetch_add(&unknown, 1), 0 };
+        start = stop;
+    }
+    return n * (uint32_t)sizeof *out;
+}
+static void sc_note_buffer(u64 handle, uint32_t entry, int live)
+{
+    id<MTLBuffer> b = OBJ(handle);
+    struct sc_memory m[SC_RUNS];
+    sc_note(handle, SC_BUFFER, entry, live, 0, m, sc_memory_of((u64)(uintptr_t)b.contents, b.length, m), NULL);
+}
+
 // --- Programs: each once, in a file without a name ------------------------------------------------------------------
 
 static int sc_programs_fd = -1;
@@ -154,21 +183,23 @@ done:
 
 // --- The capture ----------------------------------------------------------------------------------------------------
 
-// Memory the processor sees, in runs of pages that never overlap; `hash` a page, 0 for one that shows memory of a run
-// before it (an alias).
-struct sc_zone { u64 start, pages; u64 *hash; uint8_t *changed; };
+// Shared memory in runs of pages, each page once, looked at by the GPU through the first buffer that shows it: the GPU
+// reads far faster than the kernel copies, and what the title unmaps or protects meanwhile stays there for it. `hash` of
+// a page: SC_NEW before the first look (a page's hash is 0 or has bit 1 set).
+enum { SC_NEW = 1 };
+struct sc_zone { u64 pages, gpu; u64 *hash; uint8_t *changed; };
 static struct sc_zone *sc_zones; static size_t sc_zone_n, sc_zone_room;
 static u64 *sc_phys; static size_t sc_phys_room, sc_phys_n;      // the physical pages seen
 static u64 sc_zones_of;                                          // the value of `sc_made` the runs were made for
 static NSMutableData *sc_log;
 static os_unfair_lock sc_log_lock = OS_UNFAIR_LOCK_INIT;
 static int sc_fd = -1;
-static _Atomic u64 sc_file_at, sc_raw, sc_bad, sc_unread;
+static _Atomic u64 sc_file_at, sc_raw, sc_bad;
 static char sc_path[1200];
 static int sc_frames_left, sc_by_hand;
 static u64 sc_submits, sc_frames, sc_t0, sc_scan_ns, sc_first_ns;
 static struct scene_mover sc_mover;
-static id<MTLBuffer> sc_warmer;
+static id<MTLBuffer> sc_warmer, sc_look_in, sc_look_out;
 static scene_codec sc_encode;
 static _Atomic u64 sc_words;                   // words submitted since the last present
 static _Atomic u64 sc_compiled;                // when a pipeline was last built for real
@@ -229,130 +260,181 @@ static int sc_phys_new(u64 key)
     sc_phys[k] = key; sc_phys_n++;
     return 1;
 }
-static void sc_add_zone(u64 start, u64 end)
+static void sc_add_zone(u64 gpu, u64 pages)
 {
     if (sc_zone_n == sc_zone_room) {
         sc_zone_room = sc_zone_room ? sc_zone_room * 2 : 4096;
         sc_zones = realloc(sc_zones, sc_zone_room * sizeof *sc_zones);
     }
     struct sc_zone *z = &sc_zones[sc_zone_n++];
-    z->start = start; z->pages = (end - start) / SCENE_PAGE;
-    z->hash = malloc(z->pages * 8); z->changed = calloc(z->pages, 1);
-    for (u64 i = 0; i < z->pages; i++) z->hash[i] = 1;      // never a page's hash: not looked at yet
-    // Which physical memory it is: two addresses of one page are one page in a replay too.
-    mach_vm_address_t at = start;
-    while (at < end) {
-        mach_vm_address_t region = at; mach_vm_size_t size = 0; natural_t depth = 64;
-        vm_region_submap_info_data_64_t info; mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        if (mach_vm_region_recurse(mach_task_self(), &region, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS) break;
-        if (region >= end) break;
-        u64 from = region > at ? region : at, to = region + size < end ? region + size : end;
-        if (info.object_id_full) {
-            struct scene_segment s = { from, to - from, info.object_id_full, info.offset + (from - region) };
-            sc_append(SR_SEGMENT, &s, sizeof s, NULL, 0);
-            for (u64 p = from; p < to; p += SCENE_PAGE)
-                if (!sc_phys_new(scene_mix(s.object, 0xa0761d6478bd642full) ^ ((s.offset + (p - from)) / SCENE_PAGE + 1)))
-                    z->hash[(p - start) / SCENE_PAGE] = 0;
-        }
-        at = to;
-    }
+    *z = (struct sc_zone){ pages, gpu, malloc(pages * 8), calloc(pages, 1) };
+    for (u64 i = 0; i < pages; i++) z->hash[i] = SC_NEW;
 }
 static int sc_by_start(const void *a, const void *b) { u64 x = *(const u64 *)a, y = *(const u64 *)b; return x < y ? -1 : x > y; }
 
-// The live buffers' memory that no run holds yet.
+// The live buffers' memory that no run holds yet. Which memory a buffer shows was asked when it was made (sc_memory_of):
+// its address can have been given to other memory since, and the buffer still shows the old.
 static void sc_update_zones(void)
 {
-    struct { u64 start, end; } *r; size_t n = 0, room = 0;
     os_unfair_lock_lock(&sc_table_lock);
     if (sc_zones_of == sc_made) { os_unfair_lock_unlock(&sc_table_lock); return; }
     sc_zones_of = sc_made;
-    for (unsigned b = 0; b < SC_BUCKETS; b++) for (struct sc_obj *o = sc_table[b]; o; o = o->next) room += o->kind == SC_BUFFER && o->live;
-    room += sc_zone_n;
-    r = malloc((room + 1) * sizeof *r);
     for (unsigned b = 0; b < SC_BUCKETS; b++) for (struct sc_obj *o = sc_table[b]; o; o = o->next) {
-        if (o->kind != SC_BUFFER || !o->live) continue;
+        if (o->kind != SC_BUFFER || !o->live || o->used) continue;
         id<MTLBuffer> buf = OBJ(o->handle);
-        u64 at = (u64)(uintptr_t)buf.contents;
-        if (!at || !buf.length) continue;
-        r[n].start = at & ~(u64)(SCENE_PAGE - 1);
-        r[n++].end = (at + buf.length + SCENE_PAGE - 1) & ~(u64)(SCENE_PAGE - 1);
-    }
-    os_unfair_lock_unlock(&sc_table_lock);
-    qsort(r, n, sizeof *r, sc_by_start);
-    struct sc_zone *old = malloc((sc_zone_n + 1) * sizeof *old);
-    size_t old_n = sc_zone_n, z = 0;
-    memcpy(old, sc_zones, old_n * sizeof *old);
-    qsort(old, old_n, sizeof *old, sc_by_start);
-    for (size_t i = 0; i < n;) {
-        u64 start = r[i].start, end = r[i].end;
-        for (i++; i < n && r[i].start <= end; i++) if (r[i].end > end) end = r[i].end;
-        while (z < old_n && old[z].start + old[z].pages * SCENE_PAGE <= start) z++;
-        for (size_t k = z; start < end; k++) {
-            u64 stop = k < old_n && old[k].start < end ? old[k].start : end;
-            if (start < stop) sc_add_zone(start, stop);
-            if (stop == end) break;
-            u64 past = old[k].start + old[k].pages * SCENE_PAGE;
-            start = past > start ? past : start;
+        if (buf.storageMode != MTLStorageModeShared || !buf.length) continue;
+        o->used = 1;
+        [sc_mover.set addAllocation:buf.heap ? (id<MTLAllocation>)buf.heap : buf];
+        u64 gpu = buf.gpuAddress & ~(u64)(SCENE_PAGE - 1);
+        for (const struct sc_memory *m = (const void *)o->args, *end = m + o->bytes / sizeof *m; m < end; m++) {
+            struct scene_segment s = { gpu, m->length, m->object, m->offset };
+            sc_append(SR_SEGMENT, &s, sizeof s, NULL, 0);
+            u64 run = 0, pages = m->length / SCENE_PAGE;
+            for (u64 p = 0; p <= pages; p++) {
+                if (p < pages && sc_phys_new(scene_mix(m->object, 0xa0761d6478bd642full) ^ (m->offset / SCENE_PAGE + p + 1))) { run++; continue; }
+                if (run) sc_add_zone(gpu + (p - run) * SCENE_PAGE, run);
+                run = 0;
+            }
+            gpu += m->length;
         }
     }
-    free(r); free(old);
+    os_unfair_lock_unlock(&sc_table_lock);
+    [sc_mover.set commit];
 }
 
-// Looks at every page and writes down what is not as it was. `last`: says instead what each page that ever changed holds.
-static void sc_scan(int last)
+// Contents on their way out: from GPU addresses through a few staging buffers to the disk. `what`: the space and address
+// a span is known by. `hash`: says what each span holds instead.
+#define SC_STAGING (64ull << 20)
+struct sc_span { u64 gpu, bytes, space, address; int fresh; };
+static NSMutableArray<id<MTLBuffer>> *sc_spare;
+static void sc_take(const struct sc_span *s, size_t n, int hash)
+{
+    enum { SPANS = 4096 };
+    dispatch_semaphore_t ahead = dispatch_semaphore_create(3);
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_queue_t side = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    if (!sc_spare) sc_spare = [NSMutableArray new];
+    NSMutableArray<id<MTLBuffer>> *spare = sc_spare;
+    size_t i = 0; u64 done = 0;
+    while (i < n) @autoreleasepool {
+        struct scene_span *move = malloc(SPANS * sizeof *move);
+        struct sc_span *what = malloc(SPANS * sizeof *what);
+        size_t k = 0; u64 used = 0;
+        while (i < n && k < SPANS && used < SC_STAGING) {
+            u64 take = MIN(s[i].bytes - done, SC_STAGING - used);
+            move[k] = (struct scene_span){ s[i].gpu + done, used, take };
+            what[k++] = (struct sc_span){ 0, take, s[i].space, s[i].address + done, s[i].fresh };
+            used += (take + 255) & ~255ull;
+            done += take;
+            if (done >= s[i].bytes) { i++; done = 0; }
+        }
+        dispatch_semaphore_wait(ahead, DISPATCH_TIME_FOREVER);
+        id<MTLBuffer> staging;
+        @synchronized (spare) { staging = spare.lastObject; if (staging) [spare removeLastObject]; }
+        if (!staging) {
+            staging = [device newBufferWithLength:SC_STAGING + SPANS * 256 options:MTLResourceStorageModeShared];
+            if (staging) { [sc_mover.set addAllocation:staging]; [sc_mover.set commit]; }
+        }
+        if (!staging || !scene_move(&sc_mover, 0, staging, move, k)) atomic_fetch_add(&sc_bad, 1);
+        dispatch_group_async(group, side, ^{
+            const uint8_t *bytes = staging.contents;
+            dispatch_apply(staging ? k : 0, side, ^(size_t q) {
+                const uint8_t *from = bytes + move[q].staging;
+                if (hash) {
+                    struct scene_check c = { what[q].space, what[q].address, what[q].bytes, scene_hash(from, what[q].bytes) };
+                    sc_append(SR_CHECK, &c, sizeof c, NULL, 0);
+                    return;
+                }
+                dispatch_apply((what[q].bytes + SCENE_PIECE - 1) / SCENE_PIECE, side, ^(size_t p) {
+                    u64 at = p * SCENE_PIECE;
+                    sc_contents(what[q].space, what[q].address + at, from + at, MIN(what[q].bytes - at, SCENE_PIECE), what[q].fresh);
+                });
+            });
+            free(move); free(what);
+            @synchronized (spare) { if (staging) [spare addObject:staging]; }
+            dispatch_semaphore_signal(ahead);
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+}
+
+// Looks at every page. SC_AHEAD of a submission: writes down what is not as the look behind the last one found it. SC_BEHIND
+// one: what changed meanwhile is the GPU's work or the processor's, nobody can say which; it is written down ahead of the
+// next submission, and a replay leaves out what its own GPU wrote just the same.
+enum { SC_AHEAD, SC_BEHIND };
+enum { SC_EVER = 1, SC_MEANWHILE = 2 };
+static void sc_scan(int when)
 {
     const u64 t0 = now_ns();
     sc_update_zones();
-    const u64 per = SCENE_PIECE / SCENE_PAGE;
-    size_t n = 0;
-    for (size_t i = 0; i < sc_zone_n; i++) n += (sc_zones[i].pages + per - 1) / per;
-    struct piece { uint32_t zone; u64 page; } *todo = malloc((n + 1) * sizeof *todo);
-    n = 0;
-    for (size_t i = 0; i < sc_zone_n; i++) for (u64 p = 0; p < sc_zones[i].pages; p += per) { todo[n].zone = (uint32_t)i; todo[n++].page = p; }
-    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        static _Thread_local uint8_t *bytes;
-        if (!bytes && posix_memalign((void **)&bytes, SCENE_PAGE, SCENE_PIECE)) { atomic_fetch_add(&sc_bad, 1); return; }
-        struct sc_zone *z = &sc_zones[todo[i].zone];
-        u64 first = todo[i].page, count = z->pages - first < per ? z->pages - first : per;
-        u64 address = z->start + first * SCENE_PAGE;
-        mach_vm_size_t got = 0;
-        // (Read through the kernel: the title may unmap a page of a buffer it has released.)
-        int whole = mach_vm_read_overwrite(mach_task_self(), address, count * SCENE_PAGE, (mach_vm_address_t)(uintptr_t)bytes, &got) == KERN_SUCCESS;
-        u64 run = 0, from = 0; int fresh = 1;
-        for (u64 k = 0; k <= count; k++) {
-            int write = 0;
-            if (k < count && z->hash[first + k]) {
-                int ok = whole || mach_vm_read_overwrite(mach_task_self(), address + k * SCENE_PAGE, SCENE_PAGE,
-                                                         (mach_vm_address_t)(uintptr_t)(bytes + k * SCENE_PAGE), &got) == KERN_SUCCESS;
-                if (ok) {
-                    u64 h = scene_hash(bytes + k * SCENE_PAGE, SCENE_PAGE) | 2, was = z->hash[first + k];
-                    if (last) {
-                        if (h != was || z->changed[first + k]) {
-                            struct scene_check c = { SCENE_CPU, address + k * SCENE_PAGE, SCENE_PAGE, h };
-                            sc_append(SR_CHECK, &c, sizeof c, NULL, 0);
-                        }
-                    } else if (h != was) {
-                        write = 1;
-                        if (was != 1) { fresh = 0; z->changed[first + k] = 1; }
-                        z->hash[first + k] = h;
-                    }
-                } else atomic_fetch_add(&sc_unread, 1);
+    enum { AT_ONCE = 1 << 17 };      // pages: 2 GiB
+    if (!sc_look_in) {
+        sc_look_in = [device newBufferWithLength:AT_ONCE * 8 options:MTLResourceStorageModeShared];
+        sc_look_out = [device newBufferWithLength:AT_ONCE * 16 options:MTLResourceStorageModeShared];
+        if (!sc_look_in || !sc_look_out) { sc_look_in = nil; atomic_fetch_add(&sc_bad, 1); return; }
+    }
+    u64 *in = sc_look_in.contents; const uint32_t *out = sc_look_out.contents;
+    struct at { uint32_t zone, page; } *of = malloc(AT_ONCE * sizeof *of);
+    struct sc_span *s = NULL; size_t sn = 0, room = 0, zi = 0; u64 page = 0;
+    while (zi < sc_zone_n) @autoreleasepool {
+        size_t n = 0;
+        for (; zi < sc_zone_n && n < AT_ONCE; zi++, page = 0) {
+            const struct sc_zone *z = &sc_zones[zi];
+            for (; page < z->pages && n < AT_ONCE; page++) {
+                of[n] = (struct at){ (uint32_t)zi, (uint32_t)page };
+                in[n++] = z->gpu + page * SCENE_PAGE;
             }
-            if (write) { if (!run) from = k; run++; }
-            else if (run) { sc_contents(SCENE_CPU, address + from * SCENE_PAGE, bytes + from * SCENE_PAGE, run * SCENE_PAGE, fresh); run = 0; fresh = 1; }
+            if (page < z->pages) break;
         }
-    });
-    free(todo);
+        if (!n) continue;
+        memset(sc_look_out.contents, 0, n * 16);
+        id<MTLCommandBuffer> c = [sc_mover.queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+        [e setComputePipelineState:sc_mover.look];
+        [e setBuffer:sc_look_in offset:0 atIndex:0];
+        [e setBuffer:sc_look_out offset:0 atIndex:1];
+        [e dispatchThreads:MTLSizeMake(n * 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [e endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+        if (c.status != MTLCommandBufferStatusCompleted) { atomic_fetch_add(&sc_bad, 1); break; }
+        for (size_t i = 0; i < n; i++) {
+            struct sc_zone *z = &sc_zones[of[i].zone];
+            const u64 p = of[i].page, h = scene_page_hash_of(out[i * 4], out[i * 4 + 1], out[i * 4 + 2]), was = z->hash[p];
+            const u64 address = z->gpu + p * SCENE_PAGE;
+            if (when == SC_BEHIND) {
+                if (h == was || was == SC_NEW) continue;      // (new: the look ahead of the next submission takes it)
+                z->hash[p] = h;
+                z->changed[p] = SC_EVER | SC_MEANWHILE;
+                continue;
+            }
+            if (h == was && !(z->changed[p] & SC_MEANWHILE)) continue;
+            const int fresh = was == SC_NEW;
+            z->hash[p] = h;
+            z->changed[p] = fresh ? 0 : SC_EVER;
+            if (!h) {       // zeros need no copy, and a replay's memory starts as zeros
+                struct scene_data d = { SCENE_SHARED, address, SCENE_PAGE, 0, 0 };
+                atomic_fetch_add(&sc_raw, SCENE_PAGE);
+                if (!fresh) sc_append(SR_DATA, &d, sizeof d, NULL, 0);
+                continue;
+            }
+            struct sc_span *l = sn ? &s[sn - 1] : NULL;
+            if (l && l->address + l->bytes == address && l->fresh == fresh && l->bytes < SCENE_PIECE) { l->bytes += SCENE_PAGE; continue; }
+            if (sn == room) { room = room ? room * 2 : 4096; s = realloc(s, room * sizeof *s); }
+            s[sn++] = (struct sc_span){ in[i], SCENE_PAGE, SCENE_SHARED, address, fresh };
+        }
+    }
+    sc_take(s, sn, 0);
+    free(s); free(of);
     sc_scan_ns += now_ns() - t0;
 }
 
-// Memory only the GPU sees: every private texture and ray structure, through a few staging buffers.
+// Memory only the GPU sees: every private texture and ray structure.
 // `last`: what those the GPU may write hold now, without writing it.
-#define SC_STAGING (64ull << 20)
 static void sc_scan_private(int last)
 {
-    struct scene_span *s = NULL; size_t n = 0, room = 0;
-#define SC_SPAN(a, b) do { if (n == room) { room = room ? room * 2 : 4096; s = realloc(s, room * sizeof *s); } s[n++] = (struct scene_span){ (a), 0, (b) }; } while (0)
+    struct sc_span *s = NULL; size_t n = 0, room = 0;
+#define SC_SPAN(a, b) do { if (n == room) { room = room ? room * 2 : 4096; s = realloc(s, room * sizeof *s); } s[n++] = (struct sc_span){ (a), (b), SCENE_PRIVATE, (a), 1 }; } while (0)
     os_unfair_lock_lock(&sc_table_lock);
     for (unsigned b = 0; b < SC_BUCKETS; b++) for (struct sc_obj *o = sc_table[b]; o; o = o->next) {
         if (o->kind == SC_TEXTURE) {
@@ -383,49 +465,10 @@ static void sc_scan_private(int last)
     }
     os_unfair_lock_unlock(&sc_table_lock);
     [sc_mover.set commit];
-    // Each once, in pieces of at most a staging buffer.
-    qsort(s, n, sizeof *s, sc_by_start);
+    qsort(s, n, sizeof *s, sc_by_start);       // each once
     size_t m = 0;
     for (size_t i = 0; i < n; i++) if (!i || s[i].gpu != s[i - 1].gpu) s[m++] = s[i];
-    n = m;
-    dispatch_semaphore_t room4 = dispatch_semaphore_create(3);
-    dispatch_group_t group = dispatch_group_create();
-    dispatch_queue_t side = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    NSMutableArray<id<MTLBuffer>> *spare = [NSMutableArray new];
-    size_t i = 0; u64 done = 0;
-    while (i < n) @autoreleasepool {
-        struct scene_span *batch = malloc(4096 * sizeof *batch); size_t k = 0; u64 used = 0;
-        while (i < n && k < 4096 && used < SC_STAGING) {
-            u64 left = s[i].bytes - done, take = MIN(left, SC_STAGING - used);
-            batch[k++] = (struct scene_span){ s[i].gpu + done, used, take };
-            used += (take + 255) & ~255ull;
-            done += take;
-            if (done >= s[i].bytes) { i++; done = 0; }
-        }
-        dispatch_semaphore_wait(room4, DISPATCH_TIME_FOREVER);
-        id<MTLBuffer> staging;
-        @synchronized (spare) { staging = spare.lastObject; if (staging) [spare removeLastObject]; }
-        if (!staging) staging = [device newBufferWithLength:SC_STAGING + 4096 * 256 options:MTLResourceStorageModeShared];
-        if (!staging || !scene_move(&sc_mover, 0, staging, batch, k)) atomic_fetch_add(&sc_bad, 1);
-        dispatch_group_async(group, side, ^{
-            const uint8_t *bytes = staging.contents;
-            dispatch_apply(k, side, ^(size_t q) {
-                if (last) {
-                    struct scene_check c = { SCENE_GPU, batch[q].gpu, batch[q].bytes, scene_hash(bytes + batch[q].staging, batch[q].bytes) };
-                    sc_append(SR_CHECK, &c, sizeof c, NULL, 0);
-                    return;
-                }
-                dispatch_apply((batch[q].bytes + SCENE_PIECE - 1) / SCENE_PIECE, side, ^(size_t p) {
-                    u64 at = p * SCENE_PIECE;
-                    sc_contents(SCENE_GPU, batch[q].gpu + at, bytes + batch[q].staging + at, MIN(batch[q].bytes - at, SCENE_PIECE), 1);
-                });
-            });
-            free(batch);
-            @synchronized (spare) { if (staging) [spare addObject:staging]; }
-            dispatch_semaphore_signal(room4);
-        });
-    }
-    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    sc_take(s, m, last);
     free(s);
 #undef SC_SPAN
 }
@@ -470,7 +513,8 @@ static void sc_over(void)
     sc_log = nil;
     [sc_mover.queue removeResidencySet:sc_mover.set];
     sc_mover.device = nil;
-    sc_mover.queue = nil; sc_mover.get = sc_mover.put = nil; sc_mover.set = nil; sc_warmer = nil;
+    sc_mover.queue = nil; sc_mover.get = sc_mover.put = nil; sc_mover.look = nil; sc_mover.set = nil;
+    sc_warmer = sc_look_in = sc_look_out = nil; sc_spare = nil;
     atomic_store(&sc_state, SC_IDLE);
     sc_flush_releases();
 }
@@ -532,7 +576,7 @@ static int sc_begin(void)
 {
     sc_t0 = now_ns();
     sc_submits = sc_frames = sc_scan_ns = 0;
-    atomic_store(&sc_file_at, 0); atomic_store(&sc_raw, 0); atomic_store(&sc_bad, 0); atomic_store(&sc_unread, 0);
+    atomic_store(&sc_file_at, 0); atomic_store(&sc_raw, 0); atomic_store(&sc_bad, 0);
     sc_path[0] = 0;
     mkdir(sc_root(), 0700);
     if (!sc_room(sc_by_hand)) { sc_drop("no room (see docs/scene-replay.md)"); return 0; }
@@ -540,6 +584,7 @@ static int sc_begin(void)
     localtime_r(&t, &tm);
     strftime(name, sizeof name, "%Y%m%d-%H%M%S", &tm);
     snprintf(sc_path, sizeof sc_path, "%s/%s", sc_root(), name);
+    for (int k = 2; k < 1000 && !access(sc_path, F_OK); k++) snprintf(sc_path, sizeof sc_path, "%s/%s-%d", sc_root(), name, k);
     if (mkdir(sc_path, 0700)) { sc_path[0] = 0; sc_drop("its folder cannot be made"); return 0; }
     char file[1300];
     snprintf(file, sizeof file, "%s/data.bin", sc_path);
@@ -552,10 +597,13 @@ static int sc_begin(void)
     if (!scene_mover_make(&sc_mover, device, 4096)) { sc_drop("no pipelines to read private memory with"); return 0; }
     sc_warmer = [device newBufferWithLength:16 << 20 options:MTLResourceStorageModeShared];
     [sc_mover.set addAllocation:sc_warmer];
+    os_unfair_lock_lock(&sc_table_lock);
+    for (unsigned b = 0; b < SC_BUCKETS; b++) for (struct sc_obj *o = sc_table[b]; o; o = o->next) o->used = 0;
+    os_unfair_lock_unlock(&sc_table_lock);
     atomic_store(&sc_state, SC_RUN);        // releases wait from here on
     while (atomic_load(&sc_inside)) usleep(20);
     sc_wait_idle();
-    sc_scan(0);
+    sc_scan(SC_AHEAD);
     sc_scan_private(0);
     sc_first_ns = now_ns() - sc_t0;
     return 1;
@@ -588,7 +636,7 @@ static void sc_describe_buffer(id<MTLBuffer> b, u64 handle, int live, NSMutableS
 {
     if ([said containsObject:@(handle)]) return;
     [said addObject:@(handle)];
-    struct scene_buffer d = { handle, b.gpuAddress, (u64)(uintptr_t)b.contents, b.length, !b.heap && [b.label isEqualToString:@"w"],
+    struct scene_buffer d = { handle, b.gpuAddress, b.length, !b.heap && [b.label isEqualToString:@"w"],
                               b.storageMode == MTLStorageModeShared, (u64)(uintptr_t)(__bridge void *)b.heap, (u64)live };
     sc_append(SR_BUFFER, &d, sizeof d, NULL, 0);
 }
@@ -609,7 +657,12 @@ static int sc_write_file(const char *name, const void *p, size_t n)
 static void sc_finish(void)
 {
     sc_wait_idle();
-    sc_scan(1);
+    // What each page that ever changed held behind the last submission.
+    for (size_t i = 0; i < sc_zone_n; i++) for (u64 p = 0; p < sc_zones[i].pages; p++) {
+        if (!sc_zones[i].changed[p]) continue;
+        struct scene_check c = { SCENE_SHARED, sc_zones[i].gpu + p * SCENE_PAGE, SCENE_PAGE, sc_zones[i].hash[p] };
+        sc_append(SR_CHECK, &c, sizeof c, NULL, 0);
+    }
     sc_scan_private(1);
     const u64 paused = now_ns() - sc_t0;
     NSMutableSet *said = [NSMutableSet new];
@@ -627,7 +680,7 @@ static void sc_finish(void)
     for (size_t i = 0; i < n; i++) @autoreleasepool {
         struct sc_obj *o = all[i];
         switch (o->kind) {
-        case SC_BUFFER: sc_describe_buffer(OBJ(o->handle), o->handle, o->live, said); break;
+        case SC_BUFFER: sc_describe_buffer(OBJ(o->handle), o->handle, o->live, said); o->used = 0; break;
         case SC_TEXTURE: {
             id<MTLTexture> t = OBJ(o->handle);
             if (t.buffer) sc_describe_buffer(t.buffer, (u64)(uintptr_t)(__bridge void *)t.buffer, 1, said);
@@ -671,7 +724,7 @@ static void sc_finish(void)
         counts[o->kind]++;
     }
     free(all);
-    struct scene_end e = { sc_frames, sc_submits, atomic_load(&sc_raw), atomic_load(&sc_file_at), paused, atomic_load(&sc_unread) };
+    struct scene_end e = { sc_frames, sc_submits, atomic_load(&sc_raw), atomic_load(&sc_file_at), paused, 0 };
     sc_append(SR_END, &e, sizeof e, NULL, 0);
     int ok = sc_write_file("programs.bin", programs.bytes, programs.length) && sc_write_file("log.bin", sc_log.bytes, sc_log.length);
     if (!ok || atomic_load(&sc_bad)) { sc_drop(ok ? "part of it could not be read or written" : "its files cannot be written"); return; }
@@ -679,9 +732,9 @@ static void sc_finish(void)
     char notes[1024];
     int k = snprintf(notes, sizeof notes,
         "frames %llu, submissions %llu\nstood still %.2f s (the first look %.2f s, all looks at shared memory %.2f s)\n"
-        "looked at and kept %.2f GiB, on disk %.2f GiB\nbuffers %llu, textures and views %llu, ray structures %llu, heaps %llu, states %llu\npages not readable %llu\n",
+        "looked at and kept %.2f GiB, on disk %.2f GiB\nbuffers %llu, textures and views %llu, ray structures %llu, heaps %llu, states %llu\n",
         sc_frames, sc_submits, paused / 1e9, sc_first_ns / 1e9, sc_scan_ns / 1e9, e.raw_bytes / (double)SC_GIB, e.file_bytes / (double)SC_GIB,
-        counts[SC_BUFFER], counts[SC_TEXTURE], counts[SC_STRUCTURE], counts[SC_HEAP], counts[SC_STATE], e.missed);
+        counts[SC_BUFFER], counts[SC_TEXTURE], counts[SC_STRUCTURE], counts[SC_HEAP], counts[SC_STATE]);
     sc_write_file("notes.txt", notes, (size_t)k);
     fprintf(stderr, "hayt_metal: scene captured: %s: %llu frames, %llu submissions, %.2f GiB, stood still %.1f s\n",
             strrchr(sc_path, '/') + 1, sc_frames, sc_submits, e.file_bytes / (double)SC_GIB, paused / 1e9);
@@ -689,17 +742,19 @@ static void sc_finish(void)
 
 // --- In front of the entries ------------------------------------------------------------------------------------------
 
-// HAYT_SCENE_CAPTURE_AT=<first>:<count>: these submissions of a program that presents nothing (tests).
-static void sc_asked(u64 *first, u64 *count)
+// HAYT_SCENE_CAPTURE_AT=<first>:<count>[:<every>]: these submissions of a program that need present nothing, and the same
+// again every so many (tests).
+static u64 sc_asked(u64 number, u64 *count)
 {
-    static u64 f, c;
+    static u64 f, c, e;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *v = getenv("HAYT_SCENE_CAPTURE_AT");
-        unsigned long long x = 0, y = 0;
-        if (v && sscanf(v, "%llu:%llu", &x, &y) == 2) { f = x; c = y; }
+        unsigned long long x = 0, y = 0, z = 0;
+        if (v && sscanf(v, "%llu:%llu:%llu", &x, &y, &z) >= 2) { f = x; c = y; e = z; }
     });
-    *first = f; *count = c;
+    *count = c;
+    return c && number >= f && (e ? (number - f) % e == 0 : number == f);
 }
 
 static NTSTATUS sc_submit(void *p)
@@ -707,9 +762,8 @@ static NTSTATUS sc_submit(void *p)
     struct submit_args *a = p;
     if (!sc_on()) return submit_ct(p);
     static _Atomic u64 seen;
-    u64 first, count;
-    sc_asked(&first, &count);
-    if (count && atomic_fetch_add(&seen, 1) == first) {
+    u64 count;
+    if (sc_asked(atomic_fetch_add(&seen, 1), &count)) {
         int idle = SC_IDLE;
         sc_by_hand = 1; sc_frames_left = INT_MAX;
         atomic_compare_exchange_strong(&sc_state, &idle, SC_ARMED);
@@ -727,7 +781,7 @@ static NTSTATUS sc_submit(void *p)
     @autoreleasepool {
         if (atomic_load(&sc_state) == SC_ARMED && !sc_begin()) sc_over();
         if (atomic_load(&sc_state) != SC_RUN) { r = submit_ct(p); pthread_mutex_unlock(&sc_gate); return r; }
-        if (sc_submits) { sc_wait_idle(); sc_scan(0); }
+        if (sc_submits) { sc_wait_idle(); sc_scan(SC_AHEAD); }
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         NSMutableData *blobs = [NSMutableData new], *bytes = [NSMutableData new];
         for (u64 i = 0; i < a->words;) {
@@ -745,7 +799,7 @@ static NTSTATUS sc_submit(void *p)
         os_unfair_lock_lock(&sc_table_lock);
         for (u64 i = 0; i < a->words; i++) {
             struct sc_obj *o = w[i] > 0xffff ? sc_find_locked(w[i]) : NULL;
-            if (o) o->used = 1;
+            if (o && o->kind == SC_STATE) o->used = 1;
         }
         os_unfair_lock_unlock(&sc_table_lock);
         struct scene_submit s = { a->words, blobs.length / 24, bytes.length, 0 };
@@ -763,6 +817,7 @@ static NTSTATUS sc_submit(void *p)
         os_unfair_lock_lock(&sc_log_lock);
         [sc_log replaceBytesInRange:NSMakeRange(where, 8) withBytes:&s.gpu_ns];
         os_unfair_lock_unlock(&sc_log_lock);
+        sc_scan(SC_BEHIND);
         sc_submits++;
         if (count && sc_submits >= count) { sc_finish(); sc_over(); }
     }
@@ -838,14 +893,14 @@ static NTSTATUS sc_wrap(void *p)
 {
     struct wrap_args *a = p; const int later = a->ok == 2;
     NTSTATUS r = wrap_ct(p);
-    if (sc_on() && a->ok && a->handle) sc_note(a->handle, SC_BUFFER, 4, !later, 0, NULL, 0, NULL);
+    if (sc_on() && a->ok && a->handle) sc_note_buffer(a->handle, 4, !later);
     return r;
 }
 static NTSTATUS sc_make_buffer(void *p)
 {
     struct new_buffer_args *a = p; const int later = a->ok == 2;
     NTSTATUS r = make_buffer_ct(p);
-    if (sc_on() && a->ok && a->handle) sc_note(a->handle, SC_BUFFER, 16, !later, 0, NULL, 0, NULL);
+    if (sc_on() && a->ok && a->handle) sc_note_buffer(a->handle, 16, !later);
     return r;
 }
 static NTSTATUS sc_resident(void *p)
@@ -869,8 +924,8 @@ static NTSTATUS sc_placed(void *p)
 {
     struct placed_args *a = p; const u64 op = a->op;
     NTSTATUS r = placed(p);
-    if (sc_on() && a->ok && a->handle && op >= 1 && op <= 4)
-        sc_note(a->handle, op == 1 ? SC_HEAP : op == 3 ? SC_BUFFER : SC_TEXTURE, 21, 1, 0, NULL, 0, NULL);
+    if (sc_on() && a->ok && a->handle && op == 3) sc_note_buffer(a->handle, 21, 1);
+    else if (sc_on() && a->ok && a->handle && op >= 1 && op <= 4) sc_note(a->handle, op == 1 ? SC_HEAP : SC_TEXTURE, 21, 1, 0, NULL, 0, NULL);
     return r;
 }
 static NTSTATUS sc_structure(void *p)

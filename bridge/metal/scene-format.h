@@ -28,7 +28,7 @@ enum {
     SR_HEAP,         // struct scene_heap: a private placement heap a handle names
     SR_STATE,        // struct scene_state, then the entry's own arguments; its programs are in the data
     SR_DATA,         // struct scene_data: contents from here on in the order of the records
-    SR_SEGMENT,      // struct scene_segment: which physical memory a run of processor addresses shows
+    SR_SEGMENT,      // struct scene_segment: which memory a run of a shared buffer's pages is (two buffers can show one)
     SR_SUBMIT,       // struct scene_submit, its words, then the bytes its words point to
     SR_REGION,       // the words of entry 11 (a write), then its bytes
     SR_PRESENT,      // struct scene_present
@@ -38,7 +38,7 @@ enum {
 
 struct scene_rec { uint64_t kind, bytes; };
 struct scene_head { uint64_t magic, version, abi, init_flags, family; char device[64], system[64]; };
-struct scene_buffer { uint64_t handle, gpu, cpu, length, wrapped, shared, heap, live; };
+struct scene_buffer { uint64_t handle, gpu, length, wrapped, shared, heap, live; };
 struct scene_texture {
     uint64_t handle, id, gpu, bytes;
     uint64_t type, format, width, height, depth, levels, samples, layers, usage, storage, optimised;
@@ -50,13 +50,14 @@ struct scene_structure { uint64_t handle, id, gpu, bytes; };
 struct scene_heap { uint64_t handle, gpu, bytes; };
 enum { SCENE_COMPUTE = 6, SCENE_SAMPLER = 10, SCENE_GRAPHICS = 12, SCENE_DEPTH = 13 };   // the entry that made it
 struct scene_state { uint64_t handle, entry, id, bytes, program[3]; };   // program: offset in programs.bin plus 1, or 0
-enum { SCENE_CPU = 0, SCENE_GPU = 1 };
+// Addresses are the GPU's. SHARED: memory the processor sees, by the page; PRIVATE: what only the GPU sees.
+enum { SCENE_SHARED = 0, SCENE_PRIVATE = 1 };
 struct scene_data { uint64_t space, address, length, at, stored; };      // stored 0: zeros; == length: as it is; less: LZ4
-struct scene_segment { uint64_t cpu, length, object, offset; };
+struct scene_segment { uint64_t gpu, length, object, offset; };
 struct scene_submit { uint64_t words, blobs, blob_bytes, gpu_ns; };      // blobs: {word index, offset, length} each
 struct scene_present { uint64_t texture, hash, width, height, frame; };
-struct scene_check { uint64_t space, address, length, hash; };
-struct scene_end { uint64_t frames, submits, raw_bytes, file_bytes, paused_ns, missed; };
+struct scene_check { uint64_t space, address, length, hash; };     // of a shared page: scene_page_hash
+struct scene_end { uint64_t frames, submits, raw_bytes, file_bytes, paused_ns, spare; };
 
 static inline uint64_t scene_mix(uint64_t a, uint64_t b)
 {
@@ -125,7 +126,44 @@ static const char *const SCENE_MOVE_SOURCE =
     "}\n"
     "kernel void scene_put(const device ulong *in [[buffer(0)]], constant ulong &to [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
     "    *reinterpret_cast<device ulong *>(to + ulong(i) * 8ul) = in[i];\n"
+    "}\n"
+    "kernel void scene_look(const device ulong *pages [[buffer(0)]], device atomic_uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+    "    uint page = i >> 4, part = i & 15u;\n"
+    "    const device uint4 *w = reinterpret_cast<const device uint4 *>(pages[page] + ulong(part) * 1024ul);\n"
+    "    uint4 h = part * 0x9E3779B1u + uint4(1u, 2u, 3u, 4u), any = 0u;\n"
+    "    for (uint k = 0; k < 64u; k++) {\n"
+    "        uint4 v = w[k];\n"
+    "        any |= v;\n"
+    "        h = (h ^ v) * 0x85EBCA77u;\n"
+    "        h = h.yzwx ^ (h >> 15);\n"
+    "    }\n"
+    "    h = (h ^ (h >> 13)) * 0xC2B2AE3Du;\n"
+    "    h ^= h >> 16;\n"
+    "    atomic_fetch_add_explicit(out + page * 4u, h.x + h.y * 3u, memory_order_relaxed);\n"
+    "    atomic_fetch_add_explicit(out + page * 4u + 1u, h.z + h.w * 3u, memory_order_relaxed);\n"
+    "    any.xy |= any.zw;\n"
+    "    atomic_fetch_or_explicit(out + page * 4u + 2u, any.x | any.y, memory_order_relaxed);\n"
     "}\n";
+
+// What `scene_look` says of a page, by the processor: 0 for zeros, never 0 or 1 for another.
+static inline uint64_t scene_page_hash_of(uint32_t a, uint32_t b, uint32_t any) { return any ? ((uint64_t)b << 32 | a) | 2 : 0; }
+static inline uint64_t scene_page_hash(const void *p)
+{
+    uint32_t a = 0, b = 0, all = 0;
+    for (uint32_t part = 0; part < 16; part++) {
+        uint32_t w[256], h[4], n[4];
+        memcpy(w, (const uint8_t *)p + part * 1024u, 1024);
+        for (uint32_t c = 0; c < 4; c++) h[c] = part * 0x9E3779B1u + c + 1;
+        for (uint32_t k = 0; k < 256; k += 4) {
+            for (int c = 0; c < 4; c++) { all |= w[k + c]; h[c] = (h[c] ^ w[k + c]) * 0x85EBCA77u; }
+            for (int c = 0; c < 4; c++) n[c] = h[(c + 1) & 3] ^ (h[c] >> 15);
+            memcpy(h, n, 16);
+        }
+        for (int c = 0; c < 4; c++) { h[c] = (h[c] ^ (h[c] >> 13)) * 0xC2B2AE3Du; h[c] ^= h[c] >> 16; }
+        a += h[0] + h[1] * 3; b += h[2] + h[3] * 3;
+    }
+    return scene_page_hash_of(a, b, all);
+}
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -141,7 +179,7 @@ static inline uint64_t scene_address(id<MTLResource> r)
 struct scene_mover {
     __unsafe_unretained id<MTLDevice> device;
     __strong id<MTLCommandQueue> queue;
-    __strong id<MTLComputePipelineState> get, put;
+    __strong id<MTLComputePipelineState> get, put, look;
     __strong id<MTLResidencySet> set;
 };
 static inline int scene_mover_make(struct scene_mover *m, id<MTLDevice> device, NSUInteger room)
@@ -150,14 +188,15 @@ static inline int scene_mover_make(struct scene_mover *m, id<MTLDevice> device, 
     m->device = device;
     m->queue = [device newCommandQueue];
     id<MTLLibrary> l = [device newLibraryWithSource:@(SCENE_MOVE_SOURCE) options:nil error:&e];
-    id<MTLFunction> g = [l newFunctionWithName:@"scene_get"], p = [l newFunctionWithName:@"scene_put"];
+    id<MTLFunction> g = [l newFunctionWithName:@"scene_get"], p = [l newFunctionWithName:@"scene_put"], k = [l newFunctionWithName:@"scene_look"];
     m->get = g ? [device newComputePipelineStateWithFunction:g error:&e] : nil;
     m->put = p ? [device newComputePipelineStateWithFunction:p error:&e] : nil;
+    m->look = k ? [device newComputePipelineStateWithFunction:k error:&e] : nil;
     MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
     d.initialCapacity = room;
     m->set = [device newResidencySetWithDescriptor:d error:&e];
     if (m->set) [m->queue addResidencySet:m->set];
-    return m->queue && m->get && m->put && m->set;
+    return m->queue && m->get && m->put && m->look && m->set;
 }
 struct scene_span { uint64_t gpu, staging, bytes; };
 // Moves the spans between their addresses and `staging`; lengths are rounded up to 8 bytes.

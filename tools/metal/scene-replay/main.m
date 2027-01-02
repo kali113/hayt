@@ -147,6 +147,28 @@ static id steer(u64 want, NSMutableArray *fill, id (^make)(u64 *at))
     return nil;
 }
 
+// Which memory here stands for an object's pages.
+struct own { u64 object, offset, bytes, at; };
+static struct own *g_own; static size_t g_own_n;
+static int own_order(const void *a, const void *b)
+{
+    const struct own *x = a, *y = b;
+    return x->object != y->object ? x->object < y->object ? -1 : 1 : x->offset != y->offset ? x->offset < y->offset ? -1 : 1 : 0;
+}
+// The address of a page of an object and how far it goes on from there. Metal's own memory (the first `metal`) goes first.
+static u64 own_find(size_t metal, u64 object, u64 offset, u64 *rest)
+{
+    u64 until = ~0ull;
+    for (int part = 0; part < 2; part++) {
+        size_t lo = part ? metal : 0, hi = part ? g_own_n : metal, low = lo;
+        while (lo < hi) { size_t q = (lo + hi) / 2; if (g_own[q].object < object || (g_own[q].object == object && g_own[q].offset <= offset)) lo = q + 1; else hi = q; }
+        for (size_t k = lo; k > low && g_own[k - 1].object == object; k--)
+            if (offset < g_own[k - 1].offset + g_own[k - 1].bytes) { *rest = MIN(g_own[k - 1].offset + g_own[k - 1].bytes - offset, until); return g_own[k - 1].at + (offset - g_own[k - 1].offset); }
+        if (!part && lo < metal && g_own[lo].object == object) until = g_own[lo].offset - offset;      // (Metal's begins further on)
+    }
+    return 0;
+}
+
 static void make_memory(void)
 {
     NSMutableArray *fill = [NSMutableArray new];
@@ -200,65 +222,98 @@ static void make_memory(void)
         [g_set addAllocation:q->heap];
     }
 
-    // The processor's addresses: a wrap's at the title's own where they are free here, a buffer of Metal's where Metal put it.
-    g_cpu = calloc(nb * 2 + 1, sizeof *g_cpu);
-    struct span *r = calloc(nb + 1, sizeof *r); size_t rn = 0;
-    for (size_t i = 0; i < nb; i++) {
-        const struct scene_buffer *b = REC(scene_buffer, g_rec[SR_BUFFER].at[i]);
-        u64 from = b->cpu & ~(u64)(SCENE_PAGE - 1), end = (b->cpu + b->length + SCENE_PAGE - 1) & ~(u64)(SCENE_PAGE - 1);
-        if (b->wrapped) { r[rn++] = (struct span){ from, end - from, 0 }; continue; }
-        if (!b->shared || !b->cpu) continue;
-        for (size_t k = 0; k < m; k++) if (joined[k].all && b->gpu >= joined[k].gpu && b->gpu < joined[k].gpu + joined[k].bytes)
-            g_cpu[g_cpu_n++] = (struct span){ from, end - from, (u64)(uintptr_t)joined[k].all.contents + (b->gpu - joined[k].gpu) - (b->cpu - from) };
+    // The memory behind shared buffers. What a heap of Metal's holds is there already; the rest is made here, each
+    // object's pages once, and a wrap that shows several runs, or memory of Metal's, shows the same pages.
+    g_cpu = calloc(m + 1, sizeof *g_cpu);
+    size_t sn = g_rec[SR_SEGMENT].n;
+    g_own = calloc(sn * 2 + 1, sizeof *g_own);
+    struct span *wraps = calloc(nb + 1, sizeof *wraps); size_t wn = 0;
+    for (size_t i = 0; i < nb; i++) { const struct scene_buffer *b = REC(scene_buffer, g_rec[SR_BUFFER].at[i]); if (b->wrapped) wraps[wn++] = (struct span){ b->gpu, b->length, i }; }
+    qsort(wraps, wn, sizeof *wraps, span_order);
+    for (size_t k = 0; k < m; k++) if (joined[k].all && joined[k].shared) g_cpu[g_cpu_n++] = (struct span){ joined[k].gpu, joined[k].bytes, (u64)(uintptr_t)joined[k].all.contents };
+    qsort(g_cpu, g_cpu_n, sizeof *g_cpu, span_order);
+    for (size_t i = 0; i < sn; i++) {
+        const struct scene_segment *s = REC(scene_segment, g_rec[SR_SEGMENT].at[i]);
+        u64 at = span_find(g_cpu, g_cpu_n, s->gpu);
+        if (at) g_own[g_own_n++] = (struct own){ s->object, s->offset, s->length, at };
     }
-    size_t metal_n = g_cpu_n;
-    qsort(r, rn, sizeof *r, span_order);
-    for (size_t i = 0; i < rn;) {
-        u64 from = r[i].from, end = from + r[i].bytes;
-        for (i++; i < rn && r[i].from <= end; i++) end = MAX(end, r[i].from + r[i].bytes);
-        void *at = mmap((void *)(uintptr_t)from, end - from, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
-        if (at == MAP_FAILED) DIE("no memory for %llu bytes", end - from);
-        g_cpu[g_cpu_n++] = (struct span){ from, end - from, (u64)(uintptr_t)at };
+    qsort(g_own, g_own_n, sizeof *g_own, own_order);
+    size_t metal_n = g_own_n, left_n = 0;
+    struct own *left = calloc(sn + 1, sizeof *left);
+    for (size_t i = 0; i < sn; i++) {
+        const struct scene_segment *s = REC(scene_segment, g_rec[SR_SEGMENT].at[i]);
+        if (!span_find(g_cpu, g_cpu_n, s->gpu)) left[left_n++] = (struct own){ s->object, s->offset, s->length, 0 };
     }
-    // (Runs of Metal's memory lie in order of their own; a page two small buffers share is there twice with one answer.)
-    struct span *metal = malloc((metal_n + 1) * sizeof *metal);
-    memcpy(metal, g_cpu, metal_n * sizeof *metal);
-    qsort(metal, metal_n, sizeof *metal, span_order);
+    qsort(left, left_n, sizeof *left, own_order);
+    for (size_t i = 0; i < left_n;) {
+        struct own one = left[i++];
+        for (; i < left_n && left[i].object == one.object && left[i].offset <= one.offset + one.bytes; i++) one.bytes = MAX(one.bytes, left[i].offset + left[i].bytes - one.offset);
+        void *at = mmap(NULL, one.bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+        if (at == MAP_FAILED) DIE("no memory for %llu bytes", one.bytes);
+        one.at = (u64)(uintptr_t)at;
+        g_own[g_own_n++] = one;
+    }
+    free(left);
+    // (Metal's come first in the order where both have a page.)
+    struct list *parts = calloc(wn + 1, sizeof *parts);       // the segments of each wrap, in order
+    for (size_t i = 0; i < sn; i++) {
+        const struct scene_segment *s = REC(scene_segment, g_rec[SR_SEGMENT].at[i]);
+        size_t lo = 0, hi = wn;
+        while (lo < hi) { size_t q = (lo + hi) / 2; if (wraps[q].from <= s->gpu) lo = q + 1; else hi = q; }
+        if (lo && s->gpu < wraps[lo - 1].from + wraps[lo - 1].bytes) push(&parts[lo - 1], g_rec[SR_SEGMENT].at[i]);
+    }
+    u64 again = 0, unmapped = 0;
+    size_t cpu_metal = g_cpu_n;
+    g_cpu = realloc(g_cpu, (g_cpu_n + wn + 1) * sizeof *g_cpu);
+    for (size_t i = 0; i < wn; i++) {
+        struct piece { u64 at, to, bytes; } *pieces = NULL; size_t pn = 0, proom = 0; u64 pos = 0;
+        for (size_t k = 0; k < parts[i].n; k++) {
+            const struct scene_segment *s = REC(scene_segment, parts[i].at[k]);
+            for (u64 x = 0; x < s->length;) {
+                u64 rest = 0, at = own_find(metal_n, s->object, s->offset + x, &rest);
+                if (!at) DIE("a buffer's memory is not in the capture");
+                u64 take = MIN(rest, s->length - x);
+                if (pn && pieces[pn - 1].at + pieces[pn - 1].bytes == at) pieces[pn - 1].bytes += take;
+                else {
+                    if (pn == proom) { proom = proom ? proom * 2 : 8; pieces = realloc(pieces, proom * sizeof *pieces); }
+                    pieces[pn++] = (struct piece){ at, pos, take };
+                }
+                pos += take; x += take;
+            }
+        }
+        u64 at = pn == 1 ? pieces[0].at : 0;
+        if (pn != 1) {       // (none: a wrap not looked at, whose memory the GPU never had)
+            void *room = mmap(NULL, MAX(wraps[i].bytes, pos), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+            if (room == MAP_FAILED) DIE("no address space");
+            at = (u64)(uintptr_t)room;
+            if (!pn) unmapped++;
+        }
+        for (size_t k = 0; pn > 1 && k < pn; k++) {
+            mach_vm_address_t to = at + pieces[k].to; vm_prot_t a, b;
+            if (mach_vm_remap(mach_task_self(), &to, pieces[k].bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), pieces[k].at, FALSE, &a, &b, VM_INHERIT_COPY) != KERN_SUCCESS) off("memory shown twice", pieces[k].at, 0);
+            again += pieces[k].bytes;
+        }
+        free(pieces); free(parts[i].at);
+        g_cpu[g_cpu_n++] = (struct span){ wraps[i].from, wraps[i].bytes, at };
+    }
+    free(parts);
+    (void)cpu_metal;
     qsort(g_cpu, g_cpu_n, sizeof *g_cpu, span_order);
 
-    // One physical page under two addresses is one here too: Metal's buffers own theirs, then whoever comes first.
-    size_t sn = g_rec[SR_SEGMENT].n, on = 0;
-    struct owner { u64 object, offset, bytes, cpu; } *own = calloc(sn + 1, sizeof *own);
-    u64 shared_again = 0;
-    for (int pass = 0; pass < 2; pass++) for (size_t i = 0; i < sn; i++) {
-        const struct scene_segment *s = REC(scene_segment, g_rec[SR_SEGMENT].at[i]);
-        int is_metal = span_find(metal, metal_n, s->cpu) != 0;
-        if (is_metal != (pass == 0)) continue;
-        for (size_t k = 0; pass && k < on; k++) {
-            if (own[k].object != s->object) continue;
-            u64 lo = MAX(own[k].offset, s->offset), hi = MIN(own[k].offset + own[k].bytes, s->offset + s->length);
-            if (lo >= hi) continue;
-            mach_vm_address_t to = span_find(g_cpu, g_cpu_n, s->cpu + (lo - s->offset)), from = span_find(g_cpu, g_cpu_n, own[k].cpu + (lo - own[k].offset));
-            vm_prot_t a, b;
-            if (!to || !from || mach_vm_remap(mach_task_self(), &to, hi - lo, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), from, FALSE, &a, &b, VM_INHERIT_COPY) != KERN_SUCCESS) off("memory under two addresses", s->cpu, from);
-            shared_again += hi - lo;
-        }
-        own[on++] = (struct owner){ s->object, s->offset, s->length, s->cpu };
-    }
-    free(own); free(metal); free(r);
-
+    struct table by_gpu = {0};
+    for (size_t i = 0; i < wn; i++) table_put(&by_gpu, wraps[i].from, g_rec[SR_BUFFER].at[wraps[i].to] + 1);
     for (size_t i = 0; i < m; i++) @autoreleasepool {
         if (!joined[i].wrapped || held[i] == NSNull.null) continue;
-        const struct scene_buffer *b = NULL;
-        for (size_t k = 0; k < nb && !b; k++) { const struct scene_buffer *x = REC(scene_buffer, g_rec[SR_BUFFER].at[k]); if (x->handle == joined[i].handle) b = x; }
+        const struct scene_buffer *b = REC(scene_buffer, table_get(&by_gpu, joined[i].gpu) - 1);
         held[i] = NSNull.null;
-        id<MTLBuffer> w = [g_device newBufferWithBytesNoCopy:(void *)(uintptr_t)span_find(g_cpu, g_cpu_n, b->cpu) length:b->length
+        id<MTLBuffer> w = [g_device newBufferWithBytesNoCopy:(void *)(uintptr_t)span_find(g_cpu, g_cpu_n, b->gpu) length:b->length
                                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked deallocator:nil];
         if (w.gpuAddress != b->gpu) { off("a wrapped buffer's own address", b->gpu, w.gpuAddress); continue; }
         [g_keep addObject:w];
-        [g_set addAllocation:w];
+        if (b->live) [g_set addAllocation:w];
         table_put(&g_objects, b->handle, (u64)(uintptr_t)(__bridge void *)w);
     }
+    free(wraps); free(by_gpu.key); free(by_gpu.value);
     for (size_t i = 0; i < nb; i++) {
         const struct scene_buffer *b = REC(scene_buffer, g_rec[SR_BUFFER].at[i]);
         for (size_t k = 0; !b->wrapped && k < m; k++) if (joined[k].heap && b->gpu >= joined[k].gpu && b->gpu < joined[k].gpu + joined[k].bytes) {
@@ -297,8 +352,8 @@ static void make_memory(void)
             g_gpu[g_gpu_n++] = (struct span){ s->gpu, s->bytes, s->gpu };
         }
     }
-    printf("memory: %zu buffers and %zu ray structures in %zu places, %lu holes filled, %.1f MiB under two addresses\n",
-           nb, ns, m, (unsigned long)fill.count, shared_again / 1048576.0);
+    printf("memory: %zu buffers and %zu ray structures in %zu places, %lu holes filled, %.1f MiB shown through more than one run, %llu wraps without memory\n",
+           nb, ns, m, (unsigned long)fill.count, again / 1048576.0, unmapped);
     free(p); free(joined);
 }
 
@@ -397,7 +452,7 @@ static void put_all(const u64 *at, size_t n)
     dispatch_queue_t side = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_apply(n, side, ^(size_t i) {
         const struct scene_data *d = REC(scene_data, at[i]);
-        if (d->space != SCENE_CPU) return;
+        if (d->space != SCENE_SHARED) return;
         u64 to = span_find(g_cpu, g_cpu_n, d->address);
         if (to) read_piece(d, (void *)(uintptr_t)to);
     });
@@ -408,7 +463,7 @@ static void put_all(const u64 *at, size_t n)
         size_t k = 0; u64 used = 0;
         for (; i < n && k < 8192 && used + SCENE_PIECE <= STAGING; i++) {
             const struct scene_data *d = REC(scene_data, at[i]);
-            u64 to = d->space == SCENE_GPU ? span_find(g_gpu, g_gpu_n, d->address) : 0;
+            u64 to = d->space == SCENE_PRIVATE ? span_find(g_gpu, g_gpu_n, d->address) : 0;
             if (!to) continue;
             of[k] = d;
             s[k++] = (struct scene_span){ to, used, d->length };
@@ -425,7 +480,7 @@ static void put_all(const u64 *at, size_t n)
 // Between two runs: every page that is not as the first look found it, and the private memory the frames may write.
 static u64 *g_page_hash; static size_t g_pages; static u64 *g_page_at;
 static u64 *g_written; static size_t g_written_n;      // private contents to put back
-static struct table g_data_of_page;                    // page (the capture's address) -> record plus 1
+static struct table g_data_of_page;                    // page here -> record plus 1
 static void hash_pages(u64 *out)
 {
     dispatch_apply((g_pages + 15) / 16, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -438,12 +493,19 @@ static void remember(void)
     for (size_t i = 0; i < g_cpu_n; i++) g_pages += g_cpu[i].bytes / SCENE_PAGE;
     g_page_at = malloc((g_pages + 1) * 8); g_page_hash = malloc((g_pages + 1) * 8);
     size_t n = 0;
-    for (size_t i = 0; i < g_cpu_n; i++) for (u64 p = 0; p < g_cpu[i].bytes; p += SCENE_PAGE) g_page_at[n++] = g_cpu[i].from + p;
+    struct table seen = {0};       // each page of memory once
+    for (size_t i = 0; i < g_cpu_n; i++) for (u64 p = 0; p < g_cpu[i].bytes; p += SCENE_PAGE) {
+        if (table_get(&seen, g_cpu[i].to + p)) continue;
+        table_put(&seen, g_cpu[i].to + p, 1);
+        g_page_at[n++] = g_cpu[i].from + p;
+    }
+    g_pages = n;
+    free(seen.key); free(seen.value);
     hash_pages(g_page_hash);
     struct table written = {0};
     for (size_t i = 0; i < g_rec[SR_CHECK].n; i++) {
         const struct scene_check *c = REC(scene_check, g_rec[SR_CHECK].at[i]);
-        if (c->space == SCENE_GPU) table_put(&written, c->address, c->length);
+        if (c->space == SCENE_PRIVATE) table_put(&written, c->address, c->length);
     }
     struct span *w = malloc((written.n + 1) * sizeof *w); size_t wn = 0;
     for (size_t i = 0; i < written.room; i++) if (written.key[i]) w[wn++] = (struct span){ written.key[i], written.value[i], 1 };
@@ -451,8 +513,8 @@ static void remember(void)
     g_written = malloc((g_first.n + 1) * 8);
     for (size_t i = 0; i < g_first.n; i++) {
         const struct scene_data *d = REC(scene_data, g_first.at[i]);
-        if (d->space == SCENE_GPU) { if (span_find(w, wn, d->address)) g_written[g_written_n++] = g_first.at[i]; continue; }
-        for (u64 p = 0; p < d->length; p += SCENE_PAGE) table_put(&g_data_of_page, d->address + p, g_first.at[i] + 1);
+        if (d->space == SCENE_PRIVATE) { if (span_find(w, wn, d->address)) g_written[g_written_n++] = g_first.at[i]; continue; }
+        for (u64 p = 0; p < d->length; p += SCENE_PAGE) table_put(&g_data_of_page, span_find(g_cpu, g_cpu_n, d->address + p), g_first.at[i] + 1);
     }
     free(w); free(written.key); free(written.value);
 }
@@ -463,8 +525,8 @@ static void restore(void)
     struct list again = {0}; struct table said = {0};
     for (size_t i = 0; i < g_pages; i++) {
         if (now[i] == g_page_hash[i]) continue;
-        u64 rec = table_get(&g_data_of_page, g_page_at[i]);
-        if (!rec) { memset((void *)(uintptr_t)span_find(g_cpu, g_cpu_n, g_page_at[i]), 0, SCENE_PAGE); continue; }   // (or an alias, written below)
+        u64 rec = table_get(&g_data_of_page, span_find(g_cpu, g_cpu_n, g_page_at[i]));
+        if (!rec) { memset((void *)(uintptr_t)span_find(g_cpu, g_cpu_n, g_page_at[i]), 0, SCENE_PAGE); continue; }
         if (table_get(&said, rec)) continue;
         table_put(&said, rec, 1);
         push(&again, rec - 1);
@@ -684,21 +746,21 @@ static void write_png(NSData *d, id<MTLTexture> t, NSString *path)
 // What an address of the capture belongs to.
 static void say_where(struct side *s, const struct scene_check *c)
 {
-    for (size_t i = 0; c->space == SCENE_CPU && i < g_rec[SR_BUFFER].n; i++) {
+    for (size_t i = 0; c->space == SCENE_SHARED && i < g_rec[SR_BUFFER].n; i++) {
         const struct scene_buffer *b = REC(scene_buffer, g_rec[SR_BUFFER].at[i]);
-        if (c->address + c->length > b->cpu && c->address < b->cpu + b->length) {
-            printf("  %s: differs: a page at 0x%llx of a %s buffer of 0x%llx bytes\n", s->name, c->address > b->cpu ? c->address - b->cpu : 0, b->wrapped ? "wrapped" : "Metal", b->length);
+        if (c->address + c->length > b->gpu && c->address < b->gpu + b->length) {
+            printf("  %s: differs: a page at 0x%llx of a %s buffer of 0x%llx bytes\n", s->name, c->address > b->gpu ? c->address - b->gpu : 0, b->wrapped ? "wrapped" : "Metal", b->length);
             return;
         }
     }
-    for (size_t i = 0; c->space == SCENE_GPU && i < g_rec[SR_TEXTURE].n; i++) {
+    for (size_t i = 0; c->space == SCENE_PRIVATE && i < g_rec[SR_TEXTURE].n; i++) {
         const struct scene_texture *t = REC(scene_texture, g_rec[SR_TEXTURE].at[i]);
         if (!t->parent && c->address >= t->gpu && c->address < t->gpu + t->bytes) {
             printf("  %s: differs: bytes at 0x%llx of a texture, format %llu, %llux%llu, usage %llu, samples %llu\n", s->name, c->address - t->gpu, t->format, t->width, t->height, t->usage, t->samples);
             return;
         }
     }
-    for (size_t i = 0; c->space == SCENE_GPU && i < g_rec[SR_STRUCTURE].n; i++) {
+    for (size_t i = 0; c->space == SCENE_PRIVATE && i < g_rec[SR_STRUCTURE].n; i++) {
         const struct scene_structure *t = REC(scene_structure, g_rec[SR_STRUCTURE].at[i]);
         if (c->address >= t->gpu && c->address < t->gpu + t->bytes) { printf("  %s: differs: a ray structure of 0x%llx bytes\n", s->name, t->bytes); return; }
     }
@@ -713,7 +775,7 @@ static int page_is_ours(u64 page)
         again = 0;
         for (size_t i = 0; i < g_rec[SR_BUFFER].n; i++) {
             const struct scene_buffer *b = REC(scene_buffer, g_rec[SR_BUFFER].at[i]);
-            if (b->cpu <= at && b->cpu + b->length > at) { at = b->cpu + b->length; again = 1; }
+            if (b->gpu <= at && b->gpu + b->length > at) { at = b->gpu + b->length; again = 1; }
         }
     }
     return at >= page + SCENE_PAGE;
@@ -724,10 +786,10 @@ static void check_memory(struct side *s)
     id<MTLBuffer> room = nil;
     for (size_t i = 0; i < n; i++) @autoreleasepool {
         const struct scene_check *c = REC(scene_check, g_rec[SR_CHECK].at[i]);
-        int kind = c->space == SCENE_CPU ? 0 : 1, differs;
+        int kind = c->space == SCENE_SHARED ? 0 : 1, differs;
         if (!kind) {
             u64 at = span_find(g_cpu, g_cpu_n, c->address);
-            differs = !at || (scene_hash((const void *)(uintptr_t)at, c->length) | 2) != c->hash;
+            differs = !at || scene_page_hash((const void *)(uintptr_t)at) != c->hash;
             if (differs && !page_is_ours(c->address)) continue;
         } else {
             for (size_t k = 0; k < g_rec[SR_STRUCTURE].n && kind == 1; k++) {
@@ -745,6 +807,27 @@ static void check_memory(struct side *s)
            s->name, bad[0], count[0], bad[1], count[1], bad[2], count[2]);
 }
 
+// What a run's memory already holds is not put there again: a page both the title's GPU and this one wrote is in the capture
+// too. Found out once, by the first build's first run.
+static uint8_t *g_needless; static int g_settled; static size_t g_needed;
+static void put_changes(size_t from, size_t to)
+{
+    if (!g_settled) dispatch_apply(to - from, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        static _Thread_local uint8_t *bytes;
+        const struct scene_data *d = REC(scene_data, g_events.at[from + i]);
+        u64 at = d->space == SCENE_SHARED ? span_find(g_cpu, g_cpu_n, d->address) : 0;
+        if (!at) return;
+        if (!bytes) bytes = malloc(SCENE_PIECE);
+        read_piece(d, bytes);
+        g_needless[from + i] = !memcmp(bytes, (const void *)(uintptr_t)at, d->length);
+    });
+    struct list l = {0};
+    for (size_t i = from; i < to; i++) if (!g_needless[i]) push(&l, g_events.at[i]);
+    if (!g_settled) g_needed += l.n;
+    if (l.n) put_all(l.at, l.n);
+    free(l.at);
+}
+
 // The frames once. `look`: also the pictures' hashes (and a PNG of the last), and what memory holds at the end.
 static void run(struct side *s, double *ms, int look, NSString *png)
 {
@@ -756,7 +839,7 @@ static void run(struct side *s, double *ms, int look, NSString *png)
         if (kind == SR_DATA) {
             size_t k = i;
             while (k < g_events.n && rec_kind(g_events.at[k]) == SR_DATA) k++;
-            put_all(g_events.at + i, k - i);
+            put_changes(i, k);
             i = k;
             continue;
         }
@@ -789,6 +872,7 @@ static void run(struct side *s, double *ms, int look, NSString *png)
             if (png && d) write_png(d, t, png);
         }
     }
+    g_settled = 1;
     if (look) check_memory(s);
 }
 
@@ -903,6 +987,7 @@ int main(int argc, char **argv)
         for (int s = 0; s < g_side_n; s++) side_open(&g_sides[s], s);
         if (g_off) DIE("%llu objects are not at the address or under the id they had: nothing measured", g_off);
 
+        g_needless = calloc(g_events.n + 1, 1);
         // Once without a clock: pipelines warm up, the pictures and memory are compared.
         for (int s = 0; s < g_side_n; s++) {
             if (s) restore();
@@ -923,6 +1008,7 @@ int main(int argc, char **argv)
             scene_warm(&g_mover, g_staging, 30000000ull);
             run(&g_sides[s], g_sides[s].ms + (size_t)l * ns, 0, nil);
         }
+        printf("between the submissions: %zu changes of the processor's in %zu kept\n", g_needed, g_rec[SR_DATA].n - g_first.n);
         printf("%d runs each, memory put back in %.0f ms a run\n", g_loops, back / 1e6 / (g_loops * g_side_n));
 
         // A frame's submissions are those before its present.
