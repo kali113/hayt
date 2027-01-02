@@ -49,7 +49,6 @@
 
 
 
-#[cfg(windows)]
 
 #[cfg(windows)]
 mod lookups {

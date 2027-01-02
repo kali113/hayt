@@ -137,8 +137,6 @@ pub(crate) enum Why {
     Timer,
 }
 
-#[cfg(windows)]
-#[cfg(windows)]
 
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {

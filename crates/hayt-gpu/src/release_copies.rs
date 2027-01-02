@@ -40,7 +40,6 @@
 
 
 
-#[cfg(windows)]
 
 #[cfg(windows)]
 mod imp {

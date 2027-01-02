@@ -45,7 +45,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-#[cfg(windows)]
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;

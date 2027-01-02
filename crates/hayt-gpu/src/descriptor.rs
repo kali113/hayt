@@ -87,7 +87,6 @@ pub(crate) struct Heap {
     written: Option<crate::watch::Tracked>,
 }
 
-#[cfg(windows)]
 
 /// A title heap's host copy.
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {

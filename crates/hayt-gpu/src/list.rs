@@ -667,13 +667,11 @@ fn count_masked(list: This) {
 /// shortcut: dropped until their shaders translate (decision 0007).
 #[cfg(not(windows))]
 extern "system" fn draw(_: This) {
-    count_draw();
 }
 
 
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
-    count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TITLE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

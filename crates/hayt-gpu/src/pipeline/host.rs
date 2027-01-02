@@ -22,7 +22,6 @@ use super::d3d12_types::*;
 
 #[cfg(windows)]
 use super::Shader;
-#[cfg(windows)]
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.

@@ -9,7 +9,6 @@
 //! beside the segments (shared by both forms), not in here; and the module
 //! sits outside `shadow` so that its tests run on any host.
 
-#[cfg(windows)]
 
 /// Off Windows (native tests) there is no snapshot pool.
 #[cfg(not(windows))]

@@ -436,7 +436,6 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 
 /// The host device's state: the console's device is removed when the host's is.
 extern "system" fn removed_reason(_: This) -> HRESULT {
-    #[cfg(windows)]
     S_OK
 }
 
