@@ -131,36 +131,24 @@ impl Fade {
     }
 }
 
-/// `ecx` is the opacity and `edx` where it goes. The new one is left in `edx`.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-extern "system" fn coming() {
-    core::arch::naked_asm!(
-        "add ecx, dword ptr [rip + {part}]",
-        "cmp ecx, edx",
-        "cmovb edx, ecx",
-        "ret",
-        part = sym COMES,
-    )
+/// `ecx` is the opacity and `edx` where it goes. The new one is left in `edx`. The code is the title's own kind on
+/// every build of ours, so it is written as bytes; `part` is the address of [`COMES`].
+#[cfg(any(windows, test))]
+fn coming(part: usize) -> Vec<u8> {
+    let mut code = vec![0x50, 0x48, 0xB8]; // push rax; mov rax, part
+    code.extend_from_slice(&(part as u64).to_le_bytes());
+    // add ecx, [rax]; pop rax; cmp ecx, edx; cmovb edx, ecx; ret
+    code.extend_from_slice(&[0x03, 0x08, 0x58, 0x39, 0xD1, 0x0F, 0x42, 0xD1, 0xC3]);
+    code
 }
 
-/// `ecx` is the opacity. The new one, not below nought, is left in `edx`.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-extern "system" fn going() {
-    core::arch::naked_asm!(
-        "xor edx, edx",
-        "sub ecx, dword ptr [rip + {part}]",
-        "cmovae edx, ecx",
-        "ret",
-        part = sym GOES,
-    )
-}
-
-/// A jump to `ours` from anywhere, which needs no register.
-fn jump_to(ours: usize) -> [u8; 14] {
-    let mut code = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    code[6..].copy_from_slice(&(ours as u64).to_le_bytes());
+/// `ecx` is the opacity. The new one, not below nought, is left in `edx`. `part` is the address of [`GOES`].
+#[cfg(any(windows, test))]
+fn going(part: usize) -> Vec<u8> {
+    let mut code = vec![0x50, 0x48, 0xB8]; // push rax; mov rax, part
+    code.extend_from_slice(&(part as u64).to_le_bytes());
+    // xor edx, edx; sub ecx, [rax]; pop rax; cmovae edx, ecx; ret
+    code.extend_from_slice(&[0x31, 0xD2, 0x2B, 0x08, 0x58, 0x0F, 0x43, 0xD1, 0xC3]);
     code
 }
 
@@ -280,9 +268,8 @@ mod run {
         // give the title's own 51.
         unsafe {
             compare(base, &[PREPARE, COMING, GOING])?;
-            for (place, ours) in [(COMING, coming as *const () as usize), (GOING, going as *const () as usize)] {
-                hayt_loader::detour::call_stub(base + place.at, place.bytes, &jump_to(ours))
-                    .map_err(|e| e.to_string())?;
+            for (place, ours) in [(COMING, coming(COMES.as_ptr() as usize)), (GOING, going(GOES.as_ptr() as usize))] {
+                hayt_loader::detour::call_stub(base + place.at, place.bytes, &ours).map_err(|e| e.to_string())?;
             }
             call(base, PREPARE, prepare as *const () as usize)
         }
@@ -364,6 +351,42 @@ mod tests {
         assert_eq!(target(PREPARE), PREPARE_TITLE);
         assert_eq!(target(SCRIPT_ASK), RATE.at);
         assert_eq!([told(30), told(240), told(1000)], [30, 60, 60]);
+    }
+
+    /// Both fades as the title has them and with ours in their place, run.
+    #[cfg(windows)]
+    #[test]
+    fn a_fade_steps_as_the_titles_own_at_51_and_by_the_part_given_below() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        type Step = unsafe extern "system" fn(u32, u32) -> u32;
+        let part = AtomicU32::new(51);
+        // SAFETY: a page of our own with whole functions of two numbers (ecx, edx) that give `edx` back.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let put = |at: usize, place: Place| {
+                let code = [place.bytes, &[0x89, 0xD0, 0xC3]].concat(); // mov eax, edx; ret
+                std::ptr::copy_nonoverlapping(code.as_ptr(), (page + at) as *mut u8, code.len());
+                std::mem::transmute::<usize, Step>(page + at)
+            };
+            let titles = [put(0, COMING), put(0x40, GOING)];
+            let ours = [put(0x80, COMING), put(0xC0, GOING)];
+            hayt_loader::detour::call_stub(page + 0x80, COMING.bytes, &coming(part.as_ptr() as usize)).unwrap();
+            hayt_loader::detour::call_stub(page + 0xC0, GOING.bytes, &going(part.as_ptr() as usize)).unwrap();
+            for opacity in 0..=255 {
+                for to in [0, 1, 50, 51, 52, 128, 254, 255] {
+                    for k in 0..2 {
+                        assert_eq!(ours[k](opacity, to), titles[k](opacity, to), "{k}: {opacity} to {to}");
+                    }
+                }
+            }
+            part.store(13, std::sync::atomic::Ordering::Relaxed);
+            for opacity in 0..=255u32 {
+                assert_eq!(ours[0](opacity, 255), (opacity + 13).min(255));
+                assert_eq!(ours[1](opacity, 255), opacity.saturating_sub(13));
+            }
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[cfg(windows)]
