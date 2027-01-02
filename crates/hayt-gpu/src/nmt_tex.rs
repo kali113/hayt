@@ -68,6 +68,7 @@ impl Drop for Kept {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
 
     thread_local! {
         pub(crate) static MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };

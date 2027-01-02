@@ -17,6 +17,8 @@
 //! memory: it compares title memory after the landing with what was read, as
 //! flights here also write aliased memory in place on the GPU, where no
 //! landing copies anything.
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 

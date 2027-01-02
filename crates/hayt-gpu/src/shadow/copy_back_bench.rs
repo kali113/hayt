@@ -4,9 +4,12 @@
 //! Run the benchmark alone, in release, under Wine + D3DMetal:
 //! `tools/macos/test-wine.sh --release -p hayt-gpu --lib world_marked_and_snapshot_copy_back -- --ignored --nocapture --test-threads=1`
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use super::*;
-use crate::watch::PAGE;
+use crate::mac_switches::tests::CopyBackSpansHere;
+use crate::watch::{PAGE, tests as watch_tests};
 
 fn page_protections(base: usize, n_pages: usize) -> Vec<u32> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};

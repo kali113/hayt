@@ -72,6 +72,7 @@ pub(crate) fn line() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     const LIFT_TAKEN: u64 = u64::MAX - 1;
 

@@ -19,10 +19,17 @@
 //! gets the later upload after the earlier one's readers.
 //!
 //! `=1` takes 4 slots, `=2` to `=4` that many.
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 
 
+/// Tests: the slots plus 1 (1: off; 0: the environment).
+#[cfg(test)]
+pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 

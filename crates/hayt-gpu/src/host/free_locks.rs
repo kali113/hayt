@@ -51,6 +51,7 @@ pub(super) fn on() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 
 }

@@ -148,7 +148,9 @@ pub(crate) mod model {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::model::self;
+    #[allow(unused_imports)]
+    use super::model::{self, BUDGET};
+    use super::{SOURCES, Table};
 
     /// One indirect execution's clamp, for the tests here and those on the
     /// host GPU: `words` are its records (`stride` bytes each), which lie in

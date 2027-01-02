@@ -16,6 +16,8 @@
 //! nothing later in the air, which the present gave each frame). A resize
 //! of the swap chain or a new one waits for the copies in the air. Without
 //! the relay (`HAYT_LANDER` unset, 1, verify, verify2) nothing changes.
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 use std::time::{Duration, Instant};
 

@@ -29,6 +29,12 @@
 //! that is not aliased (a snapshot or armed pages per copy, and a landing
 //! that writes the copy) a declaration still waits for the last flight that
 //! may write it ([`Why::Declare`]).
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Release;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Acquire;
@@ -48,6 +54,8 @@ pub(crate) mod marks;
 mod programs;
 pub(crate) mod textures_ahead;
 pub(crate) mod uploads;
+#[cfg(test)]
+pub(crate) use ahead::{FORCED as AHEAD_FORCED};
 
 /// Whether the relay is on (`HAYT_LANDER=2`, [`lander::mode`]).
 pub(crate) fn on() -> bool {
@@ -55,6 +63,9 @@ pub(crate) fn on() -> bool {
 }
 
 
+/// Tests: the cap, if not 0.
+#[cfg(test)]
+pub(crate) static FORCED_CAP: AtomicU64 = AtomicU64::new(0);
 
 /// Copies with their ranges (from, to) at title addresses.
 pub(crate) type ByCopy = Vec<(Arc<Shadow>, Vec<(usize, usize)>)>;
@@ -267,6 +278,20 @@ pub(crate) fn settle(why: Why) -> bool {
 
 
 
+/// Tests: flight `seq` lands without a landing (a flight made by hand,
+/// whose fence value the GPU never reaches).
+#[cfg(test)]
+pub(crate) fn land_by_hand(seq: u64) {
+    let mut l = line();
+    if let Some(at) = l.flights.iter().position(|f| f.seq == seq) {
+        let f = l.flights.remove(at).expect("found");
+        l.lists = l.lists.saturating_sub(f.plan.host_lists);
+    }
+    l.landed = l.landed.max(seq);
+    AIR.store(!l.flights.is_empty(), Release);
+    drop(l);
+    LANDED.notify_all();
+}
 
 
 

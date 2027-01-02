@@ -1,3 +1,4 @@
+use super::*;
 use crate::watch::PAGE;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,

@@ -115,6 +115,8 @@ pub(crate) fn hook(stage: Stage, at: usize) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
     use super::*;
 
     type Hook = Box<dyn FnMut(Stage, usize)>;

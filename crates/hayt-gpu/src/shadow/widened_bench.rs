@@ -4,4 +4,5 @@
 //! test alone, in release, under Wine, with
 //! `--ignored --nocapture --test-threads=1`.
 
+use super::*;
 

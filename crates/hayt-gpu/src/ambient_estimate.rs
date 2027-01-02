@@ -647,8 +647,13 @@ pub(crate) fn metal_hold_float(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::host::Host;
+    #[allow(unused_imports)]
+    use crate::host::HostList;
+    #[allow(unused_imports)]
     use super::*;
-    use set::reference::{  V3, V4};
+    use set::reference::{self, Scene, V3, V4};
 
 
     /// A value as an unsigned float of `bits` mantissa bits and a 5-bit

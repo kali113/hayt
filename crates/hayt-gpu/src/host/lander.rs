@@ -317,6 +317,7 @@ pub(crate) fn waits(why: Why) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 
 

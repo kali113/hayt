@@ -74,6 +74,8 @@
 //! submission (`crate::flights::Beside`). Asks for clean host copies its
 //! landing may tell are set aside, and only those whose copies were told
 //! are made after its finish (`crate::flights::Stash`).
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::*;
 
@@ -95,7 +97,7 @@ pub(in crate::host) static FORCED: std::sync::atomic::AtomicBool = std::sync::at
 /// the host GPU still runs (`HAYT_FLIGHTS=1`, with `HAYT_ASYNC_SUBMIT=1`).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if FORCED.load(std::sync::atomic::Ordering::Relaxed) && super::tests::ours() {
+    if FORCED.load(Relaxed) && super::tests::ours() {
         return super::on();
     }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -210,7 +212,7 @@ fn with() -> u32 {
 /// Whether flights take zero-copy title buffers (`HAYT_FLIGHTS_WITH=alias`).
 pub(crate) fn with_alias() -> bool {
     #[cfg(test)]
-    if FORCED_ALIAS.load(std::sync::atomic::Ordering::Relaxed) {
+    if FORCED_ALIAS.load(Relaxed) {
         return on();
     }
     on() && with() & 1 != 0

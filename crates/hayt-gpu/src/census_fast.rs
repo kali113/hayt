@@ -216,6 +216,8 @@ pub(crate) fn at_once() {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Acquire;
     use super::*;
     use std::collections::HashMap;
 
@@ -471,7 +473,90 @@ mod tests {
     /// An update as a pass holds it: slot, ticket, range and copy.
     type Held = (u32, u64, Option<(Range, Arc<Copy>)>);
 
+    /// The pass rule (`Hold`): a "pass" thread makes slots and holds their
+    /// census updates, entering a batch now and then, while a "title thread"
+    /// makes the same slots and enters each at once, every making under the
+    /// slot's lock. When the pass has returned, a reader ordered after it
+    /// (here: after the join) finds each slot as its last making left it.
+    /// The negative control: a pass that returns with updates still held
+    /// leaves slots the reader misses (its last 200 makings come after all
+    /// of the title thread's, so some held ones are the slots' last).
+    fn pass_then_read(enter_at_end: bool) -> Result<usize, String> {
+        const SLOTS: usize = 600;
+        let fast = Fast::default();
+        let census = Mutex::new(Census::new());
+        let made: Vec<Mutex<Option<u64>>> = (0..SLOTS).map(|_| Mutex::new(None)).collect();
+        let next = AtomicU64::new(1);
+        let title_done = std::sync::atomic::AtomicBool::new(false);
+        let copy = Arc::new(Copy(0));
+        let pc = Arc::as_ptr(&copy) as usize;
+        // A making's value: none (a cleared record, `make_null`) or a range.
+        let range =
+            |v: u64| (!v.is_multiple_of(5)).then(|| ((pc, 16 * (v % 499), 16 * (v % 499) + 16, v.is_multiple_of(3)), copy.clone()));
+        let enter = |updates: Vec<Held>| {
+            let mut c = census.lock().unwrap();
+            for (slot, ticket, seen) in updates {
+                c.set(&fast, slot, ticket, seen);
+            }
+        };
+        let mut late = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut hold = Hold::new(1);
+                for round in 0..3_000usize {
+                    if round == 2_800 {
+                        while !title_done.load(Acquire) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    let slot = (round * 7) % SLOTS;
+                    {
+                        let mut m = made[slot].lock().unwrap();
+                        let v = next.fetch_add(1, Relaxed);
+                        *m = Some(v);
+                        let held = hold.hold(1, (slot as u32, fast.ticket(), range(v)));
+                        assert!(held.is_ok());
+                    }
+                    // With no slot lock held.
+                    enter(hold.take(false));
+                }
+                if enter_at_end {
+                    enter(hold.take(true));
+                }
+            });
+            s.spawn(|| {
+                for round in 0..3_000usize {
+                    let slot = (round * 11) % SLOTS;
+                    let mut m = made[slot].lock().unwrap();
+                    let v = next.fetch_add(1, Relaxed);
+                    *m = Some(v);
+                    let ticket = fast.ticket();
+                    census.lock().unwrap().set(&fast, slot as u32, ticket, range(v));
+                }
+                title_done.store(true, Release);
+            });
+        });
+        let c = census.lock().unwrap();
+        for (slot, m) in made.iter().enumerate() {
+            let Some(v) = *m.lock().unwrap() else { continue };
+            let want = range(v).map(|r| r.0);
+            let got = c.slots.get(&(slot as u32)).map(|(k, _)| *k);
+            if got != want {
+                late += 1;
+                if enter_at_end {
+                    return Err(format!("slot {slot}: {got:?}, its last making {want:?}"));
+                }
+            }
+        }
+        Ok(late)
+    }
 
+    #[test]
+    fn a_pass_that_returned_has_entered_every_slot_it_made() {
+        assert_eq!(pass_then_read(true), Ok(0));
+        let missed = pass_then_read(false).unwrap();
+        assert!(missed > 0, "the negative control: updates still held are missed ({missed})");
+    }
 
 
 

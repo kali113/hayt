@@ -444,7 +444,8 @@ pub(crate) fn start_line(
 /// here and the GPU tests of `crate::ambient_estimate` compare with.
 #[cfg(test)]
 pub(crate) mod reference {
-    use super::{   PX, PY};
+    #[allow(unused_imports)]
+    use super::{ CX, CY, PX, PY};
 
     pub(crate) type V3 = [f32; 3];
     pub(crate) type V4 = [f32; 4];
@@ -785,7 +786,8 @@ pub(crate) mod reference {
 
 #[cfg(test)]
 mod tests {
-    use super::reference::{Scene,   luma,  pack, unpack};
+    #[allow(unused_imports)]
+    use super::reference::{Scene, V3,  luma, mean, pack, unpack};
     use super::*;
 
     /// `estimate` and `estimate:<share>` ask for the estimate; everything

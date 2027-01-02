@@ -21,6 +21,10 @@
 //! Two declarers on one copy (a flight in the air holds a pending range on
 //! it), unmarked declarations (a snapshot), copy-back spans and pages left
 //! open (`HAYT_NMT_PAGES`) still wait, counted apart.
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::{Acquire,  Release};
@@ -28,6 +32,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 
+/// Tests: 1 on, 2 off, else the environment.
+#[cfg(test)]
+pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 /// Copies armed ahead (by address) for the submission that declared there.

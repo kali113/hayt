@@ -53,6 +53,9 @@ pub(crate) fn publish_or_abort(publish: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
 
     #[test]
     fn immediate_completion_requires_gpu_completion_and_an_empty_queue() {

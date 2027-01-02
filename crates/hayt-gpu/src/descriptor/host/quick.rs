@@ -289,6 +289,7 @@ impl HostHeap {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
     use super::*;
 
     /// What a slot shows of itself: whether it is made and holds a host

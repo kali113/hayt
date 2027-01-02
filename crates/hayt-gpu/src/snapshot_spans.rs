@@ -51,6 +51,7 @@ impl Spans {
 
 #[cfg(test)]
 mod tests {
+    use super::Spans;
 
 
 }

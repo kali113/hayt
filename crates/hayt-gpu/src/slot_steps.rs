@@ -60,12 +60,16 @@ mod lookups {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 
 
     #[cfg(windows)]
     mod lookups {
-        use crate::bindless::Seen;
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
+        use super::super::*;
+        use crate::bindless::{Seen, Viewed};
         use crate::shadow::Shadow;
         use std::sync::Arc;
 

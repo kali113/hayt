@@ -1,7 +1,7 @@
 //! mac: tests of a host heap whose slots have locks of their own
 //! (`HAYT_HEAP_LOCKS=1`, `crate::descriptor::slots`), on the host GPU.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 

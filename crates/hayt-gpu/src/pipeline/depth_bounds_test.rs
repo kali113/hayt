@@ -2,9 +2,15 @@
 //! draws that go through the title entry points.
 
 use super::*;
+use crate::object::{S_OK, slot};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{  PCSTR, s};
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+use windows::core::{GUID, Interface, PCSTR, s};
 
 #[repr(C, align(8))]
 struct Depth1(u32, D3D12_DEPTH_STENCIL_DESC1);

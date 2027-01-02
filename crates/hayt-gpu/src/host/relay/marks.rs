@@ -26,6 +26,10 @@
 //! left them). Its look reads the slot. A slot is taken again only once its
 //! last flight has been looked at; that wait remains ("a look for the
 //! shared marks").
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 
@@ -39,9 +43,15 @@ pub(crate) static OLD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 #[cfg(test)]
 pub(crate) static LOOKS: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
 
+/// Tests: the slots' tails given.
+#[cfg(test)]
+static TAILS: AtomicU64 = AtomicU64::new(0);
 
 
 
+/// Tests: the slots plus 1 (1: off; 0: the environment).
+#[cfg(test)]
+pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 

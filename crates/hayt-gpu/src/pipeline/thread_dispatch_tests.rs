@@ -6,8 +6,12 @@
 //! `a_dispatch_counted_in_threads_runs_only_those_threads`'s,
 //! here with the form whose lanes past the count start with EXEC off.
 
-use crate::object::{ This,  slot};
-use hayt_shader::FourCC;
+use super::{ ComputeHead, Bytecode, PIPELINE_IIDS, builder,  create_compute, make, pipeline};
+use crate::object::{S_OK, This, guid, slot};
+use hayt_shader::{FourCC, RootType, emit};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+use windows::core::Interface;
 
 /// A title object of ours, released as the title releases it.
 struct Guest(This);

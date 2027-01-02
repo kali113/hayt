@@ -66,6 +66,7 @@ impl<T> Paged<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn made<T>(table: &Paged<T>) -> usize {
         table.pages.iter().flatten().count()

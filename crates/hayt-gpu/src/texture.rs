@@ -26,6 +26,8 @@
 //! memory itself are not made for the heap (see `descriptor::host`). Plane
 //! 0 is uploaded (every mip and array slice), depth and stencil planes are
 //! not.
+#[cfg(test)]
+use crate::object::This;
 
 use std::sync::{ Mutex, OnceLock};
 
@@ -164,7 +166,21 @@ pub(crate) fn flags_title_written(flags: u32) -> bool {
 
 
 
+/// The uploads [`record_upload`] recorded into `resource`'s host texture
+/// (tests: counts of their own texture, whatever other tests upload
+/// meanwhile).
+#[cfg(test)]
+pub(crate) fn uploads(resource: This) -> u64 {
+    let staging = crate::resource::host_copy(resource).and_then(|c| c.staging.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    staging.map_or(0, |s| s.uploads.load(std::sync::atomic::Ordering::Relaxed))
+}
 
+/// The subresources those uploads copied (tests, as [`uploads`]).
+#[cfg(test)]
+pub(crate) fn copied(resource: This) -> u64 {
+    let staging = crate::resource::host_copy(resource).and_then(|c| c.staging.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    staging.map_or(0, |s| s.copied.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 
 
@@ -294,6 +310,10 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[allow(unused_imports)]
+    use crate::object::This;
+    #[allow(unused_imports)]
+    use std::sync::Arc;
     use super::*;
 
     pub(crate) fn untracked_bytes(staging: &Staging) -> Vec<(usize, usize)> {
@@ -493,6 +513,12 @@ pub(crate) mod tests {
     }
 
 
+    fn release_staging(object: This, s: Arc<Staging>) {
+        if let Some(copy) = crate::resource::host_copy(object) {
+            copy.staging.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        drop(s);
+    }
 
 
 

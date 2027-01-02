@@ -911,6 +911,8 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
     use crate::object::{HRESULT, S_OK};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::s;
 
     /// Reads slots 0 (raw buffer) and 2 (texture) of the heap and writes
     /// slot 1 (raw unordered buffer): through a table over the heap's

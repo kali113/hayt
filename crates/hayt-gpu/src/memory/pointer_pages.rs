@@ -107,6 +107,7 @@ pub(crate) static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 
 

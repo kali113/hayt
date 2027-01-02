@@ -26,6 +26,8 @@ pub(super) struct BarrierList {
 
 #[cfg(test)]
 mod tests {
+    use crate::hold::ValueWait;
+    use crate::queue::Written;
 
 
 }

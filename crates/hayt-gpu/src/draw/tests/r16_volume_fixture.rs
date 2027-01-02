@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use super::*;
 
 const WIDTH: usize = 60;
 const HEIGHT: usize = 34;

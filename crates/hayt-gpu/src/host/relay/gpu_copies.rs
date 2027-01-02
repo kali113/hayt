@@ -17,12 +17,19 @@
 //! upload memory at the copy (after its gates). A later CPU step of the
 //! same submission that reads the destination or writes either side makes
 //! the pending copies it meets on the CPU first, with the old gates.
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 
 
 
 
+/// Tests: 1 off, 2 on, 3 verify (0: the environment).
+#[cfg(test)]
+pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 
 

@@ -1584,6 +1584,8 @@ mod widened_bench;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[allow(unused_imports)]
+    use crate::watch::PAGE;
     use super::*;
 
     /// Lets go of the copies this thread's lookups keep ([`find`]'s cache),

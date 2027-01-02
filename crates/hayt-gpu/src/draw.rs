@@ -192,14 +192,31 @@ fn describe(view: Option<&View>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::descriptor::View;
+    #[allow(unused_imports)]
+    use crate::host::HostList;
+    #[allow(unused_imports)]
+    use crate::object::This;
+    #[allow(unused_imports)]
+    use crate::pipeline::host::HostPipeline;
+    #[allow(unused_imports)]
+    use hayt_shader::ResourceType;
+    #[allow(unused_imports)]
+    use hayt_shader::RootType;
+    #[allow(unused_imports)]
+    use hayt_shader::UsedResource;
     // mac: `HAYT_TABLE_MEMO`.
     mod table_memo;
     mod tracked_rows;
 
+    use super::*;
 
 
 
 
+    use crate::object::{HRESULT, S_OK};
+    use windows::core::s;
 
 
     /// Reads 16 dwords 64 bytes apart from `offset` past the root view
@@ -232,6 +249,42 @@ void main() {
 
 
 
+    fn buffer_at_address(address: u64, bytes: u64) -> This {
+        let desc: [u32; 14] = [
+            1,
+            0,
+            0,
+            0,
+            bytes as u32,
+            (bytes >> 32) as u32,
+            1,
+            1 | 1 << 16,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+        ];
+        let mut out = std::ptr::null();
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let made = crate::resource::create_at_address(
+            std::ptr::null(),
+            address,
+            desc.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &iid,
+            &mut out,
+        );
+        assert_eq!(made, S_OK);
+        out
+    }
 
 
 
@@ -246,6 +299,25 @@ void main() {
 
 
 
+    /// A title buffer of `bytes` in memory of its own.
+    fn buffer(bytes: u64) -> This {
+        let desc: [u32; 14] = [1, 0, 0, 0, bytes as u32, (bytes >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let properties = [1u32, 0, 0, 0, 0];
+        let mut out = std::ptr::null();
+        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let made: HRESULT = crate::resource::create_committed(
+            std::ptr::null(),
+            properties.as_ptr().cast(),
+            0,
+            desc.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &iid,
+            &mut out,
+        );
+        assert_eq!(made, S_OK);
+        out
+    }
 
 
 
@@ -266,8 +338,35 @@ void main() {
         [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, layout, flags, 0]
     }
 
+    /// A title texture (resource object) at `address`.
+    fn texture_at_address(address: u64, words: &[u32; 14]) -> This {
+        let iid = crate::object::guid(0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad]);
+        let mut out = std::ptr::null();
+        let made = crate::resource::create_at_address(std::ptr::null(), address, words.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut out);
+        assert_eq!(made, S_OK);
+        out
+    }
 
+    /// A placed shader view (device 0x230) of a 2D texture at `address`.
+    fn placed_view(address: u64, words: [u32; 14]) -> View {
+        let mut desc = [0u32; 16];
+        desc[..6].copy_from_slice(&[words[8], 4, 0x1688, 0, 0, 1]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, words, desc)
+    }
 
+    fn used(kind: ResourceType) -> UsedResource {
+        UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Rewrite {
@@ -294,6 +393,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 
 
+
+
+
+
+
+
+
+
+
+
+    #[path = "r16_volume_fixture.rs"]
+    mod r16_volume_fixture;
 
 
 

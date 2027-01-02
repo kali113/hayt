@@ -812,11 +812,27 @@ pub fn unalias_region(base: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+    #[allow(unused_imports)]
+    use windows_sys::Win32::System::Memory::MEM_RESERVE;
+    #[allow(unused_imports)]
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    #[allow(unused_imports)]
+    use windows_sys::Win32::System::Memory::VirtualAlloc;
+    #[allow(unused_imports)]
+    use windows_sys::Win32::System::Memory::VirtualFree;
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+    use std::sync::Arc;
     use windows_sys::Win32::System::Memory::{
-         VirtualQuery, MEMORY_BASIC_INFORMATION};
+        VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_DECOMMIT, PAGE_READONLY,
+    };
 
     struct AliasedAlloc {
         ptr: *mut u8,
@@ -824,6 +840,25 @@ mod tests {
     }
 
     impl AliasedAlloc {
+        fn new(len: usize, init: Option<&dyn Fn(*mut u8)>, preserve: bool) -> Self {
+            // SAFETY: allocating `len` bytes of RW memory for the test.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .cast::<u8>();
+            assert!(!ptr.is_null());
+            if let Some(f) = init {
+                f(ptr);
+            }
+            let aliased = alias_region(ptr as usize, len, preserve);
+            assert!(aliased, "alias_region failed");
+            Self { ptr, aliased }
+        }
     }
 
     impl Drop for AliasedAlloc {

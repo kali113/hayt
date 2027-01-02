@@ -29,5 +29,6 @@ pub(crate) type Censuses = Vec<(Arc<Viewed>, Vec<u32>)>;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 }

@@ -18,6 +18,8 @@
 //! Its own file and log parts ([`line_part`], [`verify_part`]) so the
 //! relay's long format strings and counter arrays stay as other changes left
 //! them.
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 

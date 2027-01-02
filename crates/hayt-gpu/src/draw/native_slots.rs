@@ -24,7 +24,29 @@
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use hayt_shader::ResourceType;
+    #[allow(unused_imports)]
+    use hayt_shader::RootType;
+    #[allow(unused_imports)]
+    use hayt_shader::UsedResource;
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
+    #[allow(unused_imports)]
+    use super::*;
 
+    fn texture(slot: u8, offset: u32) -> UsedResource {
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        }
+    }
 
 
 

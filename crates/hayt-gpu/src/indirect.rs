@@ -127,6 +127,8 @@ unsafe impl Send for Pending {}
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering;
 
     /// Every word the clamp `c` writes for `records` records of `kind` made
     /// from `seed` by a small generator, in one list with no count buffer.

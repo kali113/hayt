@@ -26,6 +26,8 @@
 //! two compared part by part (title-memory programs, spans, other
 //! addresses, copies); counted as not compared if a census's set or a link
 //! moved between them.
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::*;
 
@@ -110,6 +112,10 @@ pub(crate) fn census_keeps() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
+    #[allow(unused_imports)]
+    use std::time::Duration;
     use super::*;
 
     /// Taken first by the tests here: they read [`LAST`] and the counts by

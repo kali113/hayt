@@ -23,6 +23,8 @@
 //!   and contention with `Host::execute`.
 //! - Table-bound textures (`Step::Texture`) stay synchronous in `Host::execute`
 //!   so UI and explicit draws never flicker.
+#[cfg(test)]
+use crate::descriptor::Heap;
 
 use std::sync::atomic::{AtomicBool,   Ordering::Relaxed};
 use std::sync::{  Mutex, MutexGuard, OnceLock};
@@ -146,6 +148,13 @@ impl EnableForTest {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::Arc;
+    #[allow(unused_imports)]
+    use std::time::Instant;
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
 
 
 }

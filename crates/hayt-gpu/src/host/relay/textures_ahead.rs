@@ -28,6 +28,8 @@
 //! changed again, or the whole texture refreshed), so its next refresh reads
 //! the landed bytes. Until then the submissions prepared meanwhile sample the
 //! bytes from before (counted: "touched").
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 

@@ -273,6 +273,8 @@ pub(crate) fn has_table(key: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use hayt_formats::pagetable::LEVEL1;
     use super::*;
     use hayt_formats::pagetable::table;
 
@@ -348,6 +350,18 @@ mod tests {
         assert_eq!(blocks.len(), 3, "null, low 256 MiB, the high buffer's");
     }
 
+    /// Copies in more regions than a table has room for: the largest are
+    /// named, the rest read as missing; the table fits its buffer.
+    #[test]
+    fn a_full_table_names_the_largest_copies() {
+        let copies: Vec<(u64, u64)> = (0..CAPACITY as u64 + 2).map(|k| (k << 28, 0x1_0000 + k)).collect();
+        let pairs: Vec<u32> = (0..copies.len() as u32).map(|k| 10 + 2 * k).collect();
+        let (dwords, blocks, _) = table(&copies, &pairs, 4);
+        assert_eq!(blocks.len(), CAPACITY + 1);
+        assert_eq!(dwords.len(), LEVEL1 + (CAPACITY + 1) * BLOCK * 2);
+        assert_eq!(look_up(&dwords, (CAPACITY as u64 + 1) << 28).0, pairs[CAPACITY + 1]);
+        assert_eq!(look_up(&dwords, 0).0, 4, "the smallest copy is left out");
+    }
 
     #[test]
     fn table_skips_overflowing_and_out_of_range_copies() {

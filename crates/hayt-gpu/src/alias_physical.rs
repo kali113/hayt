@@ -993,7 +993,10 @@ fn start_check_placed() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::Instant;
     use super::*;
+    use windows::core::s;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };

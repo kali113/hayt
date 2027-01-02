@@ -347,9 +347,18 @@ impl HostHeap {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::object::This;
+    #[allow(unused_imports)]
+    use super::super::HeldSource;
+    #[allow(unused_imports)]
+    use windows::core::Interface;
     use std::cell::RefCell;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     use super::*;
+    use crate::descriptor::host::split_tests::{Title, random, shown};
 
     /// Where a pass is (`HostHeap::make_stale_staged`): at the lookup of
     /// stale slot `index`, or between the lookups and the pins under `VIEWS`.
@@ -380,8 +389,38 @@ mod tests {
         HOOK.with(|h| *h.borrow_mut() = f);
     }
 
+    /// A title resource's release, through its own table.
+    fn release_of(resource: This) -> extern "system" fn(This) -> u32 {
+        crate::object::slot::<extern "system" fn(This) -> u32>(resource, 0x10)
+    }
 
+    /// The shader view record of `count` raw words of `resource` from word
+    /// `first`, as the title writes it.
+    fn srv_record(resource: This, first: u32, count: u32) -> [u32; 8] {
+        let mut record = [0u32; 8];
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            resource,
+            &[62, 1, 0x1688, 0, first, 0, count, 0, 0, 0],
+            record.as_mut_ptr() as u64,
+        );
+        record
+    }
 
+    /// What slot `index` keeps: the host resource, and as what (0 alone, 1
+    /// with its copy, 2 widened).
+    fn kept_of(heap: &HostHeap, index: u32) -> Option<(usize, u8)> {
+        heap.kept.get(index as usize, |held| {
+            held.map(|(buffer, source)| {
+                let kind = match source {
+                    None => 0,
+                    Some(HeldSource::Shadow(_)) => 1,
+                    Some(HeldSource::Widened(..)) => 2,
+                };
+                (Interface::as_raw(buffer) as usize, kind)
+            })
+        })
+    }
 
     /// Slot `index`'s mark words, if the heap has marks.
     fn mark_of(heap: &HostHeap, index: u32) -> Option<(u32, u32)> {
@@ -450,6 +489,24 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
 
+        /// Records with `record`, runs it and waits for it (10 s at most).
+        fn run(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            // SAFETY: our own list, queue and fence, one run at a time.
+            unsafe {
+                self.allocator.Reset().unwrap();
+                self.list.Reset(&self.allocator, None).unwrap();
+                record(&self.list);
+                self.list.Close().unwrap();
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+                self.done.set(self.done.get() + 1);
+                self.queue.Signal(&self.fence, self.done.get()).unwrap();
+                let began = Instant::now();
+                while self.fence.GetCompletedValue() < self.done.get() {
+                    assert!(began.elapsed().as_secs() < 10, "the list ran");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
     }
 
 

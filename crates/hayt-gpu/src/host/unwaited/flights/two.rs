@@ -31,6 +31,8 @@
 //! note: reads of the next one that are not known per submission (where it
 //! reads the other address, or the aliased word), the title waiting without
 //! an event, and the state this line keeps once (marks, the Mark, slots).
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 
 
@@ -55,5 +57,8 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::time::Duration;
+    use super::*;
 
 }

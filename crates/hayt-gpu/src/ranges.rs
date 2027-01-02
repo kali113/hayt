@@ -149,7 +149,7 @@ impl SmallReads {
 
 #[cfg(test)]
 mod tests {
-    use super::{REFRESH_TOP,  RefreshSummary, SMALL_READ, SmallReads};
+    use super::{REFRESH_TOP, Ranges, RefreshSummary, SMALL_READ, SmallReads};
 
 
 

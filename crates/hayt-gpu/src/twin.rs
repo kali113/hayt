@@ -102,6 +102,9 @@ pub(crate) struct Use {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
+    use super::*;
 
 
 

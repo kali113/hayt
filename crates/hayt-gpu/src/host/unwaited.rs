@@ -49,6 +49,8 @@
 //! (`crate::shadow::Shadow::update_tracked`). So only the copies the
 //! running submission cannot write are refreshed early, and only with
 //! `HAYT_ASYNC_PREWARM=1` ([`Host::prewarm`]).
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Acquire;
@@ -64,7 +66,7 @@ pub(crate) mod lines;
 /// them (`HAYT_ASYNC_SUBMIT=1`).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if tests::FORCED.load(std::sync::atomic::Ordering::Relaxed) && tests::ours() {
+    if tests::FORCED.load(Relaxed) && tests::ours() {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -159,6 +161,8 @@ fn settle_before(by: By, next: &[&HostList]) -> bool {
 /// Tests: taken by what waits for the submission lock ([`Host::run`],
 /// [`settle`], [`Host::quiet`]), so that it stays out while a test here has
 /// the submissions to itself.
+#[cfg(test)]
+pub(super) use tests::{Shared, shared};
 
 
 /// mac (`super::relay`): a settle for `why` by any thread: as the
@@ -192,6 +196,14 @@ fn lander_why(by: By) -> Option<super::lander::Why> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Release;
+    #[allow(unused_imports)]
+    use std::time::Duration;
+    #[allow(unused_imports)]
+    use super::super::lander::Why;
     use super::*;
 
     /// Turns the switch on for the tests here, whatever the environment.
@@ -257,8 +269,47 @@ mod tests {
     struct Exclusive(std::sync::RwLockWriteGuard<'static, ()>);
 
     impl Exclusive {
+        fn enter(forced: bool, flights_on: bool, idle_held: bool) -> Exclusive {
+            let guard = EXCLUSIVE.write().unwrap_or_else(|e| e.into_inner());
+            OWNS_EXCLUSIVE.with(|f| f.set(true));
+            settle(By::Signal);
+            IDLE_HELD.store(idle_held, Relaxed);
+            flights::FORCED.store(flights_on, Relaxed);
+            FORCED.store(forced, Relaxed);
+            Exclusive(guard)
+        }
     }
 
+    impl Drop for Exclusive {
+        fn drop(&mut self) {
+            // What the test left is finished before another test runs, and
+            // the switches are off again whatever that does. A panic from
+            // it (its lists' work for after runs here) goes on after
+            // them, but not in a test that failed already: one that left
+            // this drop while the first unwinds would abort the whole
+            // test binary.
+            let settled = std::panic::catch_unwind(|| settle(By::Signal));
+            IDLE_HELD.store(false, Relaxed);
+            // mac: a test that failed with one of these on (they are set
+            // under this guard) leaves it on no longer than the guard.
+            flights::FORCED_ALIAS.store(false, Relaxed);
+            flights::FORCED_WRITES.store(false, Relaxed);
+            flights::FORCED_UPLOADS.store(false, Relaxed);
+            flights::FORCED_UPLOADS2.store(false, Relaxed);
+            flights::FORCED.store(false, Relaxed);
+            FORCED.store(false, Relaxed);
+            // mac: after the settle, which waited for a landing.
+            crate::host::lander::FORCED.store(0, Relaxed);
+            crate::host::relay::FORCED_CAP.store(0, Relaxed);
+            OWNS_EXCLUSIVE.with(|f| f.set(false));
+            let _ = &self.0;
+            if let Err(panic) = settled
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
 
     /// mac: both switches on (`HAYT_ASYNC_SUBMIT`, `HAYT_FLIGHTS`),
     /// and our thread held off, exclusively, until dropped.
@@ -267,6 +318,11 @@ mod tests {
     }
 
     impl Flights {
+        fn on() -> Flights {
+            Flights {
+                _exclusive: Exclusive::enter(true, true, true),
+            }
+        }
     }
 
 
@@ -295,8 +351,28 @@ mod tests {
     struct E2b(#[allow(dead_code)] Flights);
 
     impl E2b {
+        fn on(rule: Rule) -> Option<E2b> {
+            let flights = Flights::on();
+            if !crate::watch::rosetta() || !crate::descriptor::ahead::on() {
+                eprintln!("skipped: needs Rosetta and HAYT_ASYNC_HEAP_SYNC=1");
+                return None;
+            }
+            flights::FORCED_ALIAS.store(true, Relaxed);
+            match rule {
+                Rule::E2b => flights::FORCED_UPLOADS.store(true, Relaxed),
+                Rule::E2c => flights::FORCED_UPLOADS2.store(true, Relaxed),
+            }
+            Some(E2b(flights))
+        }
     }
 
+    impl Drop for E2b {
+        fn drop(&mut self) {
+            flights::FORCED_UPLOADS2.store(false, Relaxed);
+            flights::FORCED_UPLOADS.store(false, Relaxed);
+            flights::FORCED_ALIAS.store(false, Relaxed);
+        }
+    }
 
 
 
@@ -352,6 +428,14 @@ mod tests {
             })
         }
 
+        /// Its refresh: title memory read if due (the first, or made stale).
+        fn refresh(&self) {
+            if self.due.swap(false, Relaxed) {
+                // SAFETY: the test's own buffer, alive while the texture is used.
+                let now = unsafe { std::slice::from_raw_parts(self.at as *const u8, 256) }.to_vec();
+                *self.held.lock().unwrap_or_else(|e| e.into_inner()) = now;
+            }
+        }
 
         fn holds(&self, v: u8) -> bool {
             let held = self.held.lock().unwrap_or_else(|e| e.into_inner());

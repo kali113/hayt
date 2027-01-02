@@ -2022,7 +2022,9 @@ pub(crate) mod mirror {
 
     #[cfg(test)]
     mod tests {
-        use super::{Shape, TextureWhy, static_sampler,   view_shape, whole};
+        use super::NativeSlots;
+        use super::{Shape, TextureWhy, static_sampler,  texture_word, view_shape, whole};
+        use hayt_metal_proto::TextureUse;
         use hayt_metal_proto::TextureDesc;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -2473,8 +2475,38 @@ pub(crate) mod args {
 
     #[cfg(test)]
     mod tests {
+    #[allow(unused_imports)]
+    use windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER1;
+    #[allow(unused_imports)]
+    use windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV,
+            D3D12_ROOT_PARAMETER1_0,
+        };
 
+        fn constants(n: u32) -> D3D12_ROOT_PARAMETER1 {
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: n,
+                    },
+                },
+                ..Default::default()
+            }
+        }
 
+        fn view(
+            kind: windows::Win32::Graphics::Direct3D12::D3D12_ROOT_PARAMETER_TYPE,
+        ) -> D3D12_ROOT_PARAMETER1 {
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                ..Default::default()
+            }
+        }
 
 
 
@@ -2484,12 +2516,14 @@ pub(crate) mod args {
 
 #[cfg(test)]
 mod changes_tests {
+    use super::{CHANGES_KEPT, changed};
 
 }
 
 #[cfg(test)]
 mod depth_tests {
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
 
     fn desc() -> D3D12_DEPTH_STENCIL_DESC {
         let face = |op, func| D3D12_DEPTH_STENCILOP_DESC {
@@ -2514,6 +2548,8 @@ mod depth_tests {
 
 #[cfg(test)]
 mod raster_tests {
+    #[allow(unused_imports)]
+    use windows::Win32::Graphics::Direct3D12::*;
 
 }
 

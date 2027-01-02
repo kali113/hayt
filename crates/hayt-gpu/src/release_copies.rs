@@ -65,6 +65,7 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     const G: u64 = 1 << 30;
 

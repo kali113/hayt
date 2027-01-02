@@ -26,6 +26,7 @@
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     fn oracle_merge(title: &[u8], host: &[u8], old: &[u8]) -> (Vec<u8>, bool) {
         let expected: Vec<u8> = host

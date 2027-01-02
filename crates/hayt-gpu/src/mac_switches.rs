@@ -2546,6 +2546,7 @@ pub(crate) fn key(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[allow(unused_imports)]
     use super::{
         AliasPhysical,  alias_physical_rule,  copy_order,  heap_locks,  heap_sync_fast_rule, heap_sync_pause,
         heap_sync_threads, key, order_matches,  quick, setting,  texture_workers,

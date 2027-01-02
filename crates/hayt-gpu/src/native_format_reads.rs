@@ -41,6 +41,10 @@ const _: () = assert!(TYPED_BUFFER == crate::native_metal::mirror::TYPED_BUFFER)
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::sync::atomic::Ordering::Relaxed;
+    use super::*;
+    use hayt_metal_proto::texel;
 
 
 

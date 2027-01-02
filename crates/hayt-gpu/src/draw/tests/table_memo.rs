@@ -2,7 +2,8 @@
 //! host tests adapted: copies made are held on the test's thread, as other
 //! tests make copies meanwhile.
 
-use crate::draw::table_memo::self;
+use super::*;
+use crate::draw::table_memo::{self,      ModeHere};
 
 /// Holds `copies_made` on this thread at `g` while it lives.
 struct Generation;

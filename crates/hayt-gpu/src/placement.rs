@@ -125,6 +125,7 @@ pub(crate) fn free(resource: ID3D12Resource, p: Placement) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 
 }

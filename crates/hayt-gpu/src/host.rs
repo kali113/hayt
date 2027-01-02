@@ -218,6 +218,8 @@ fn log_gpu_times(frames: f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[allow(unused_imports)]
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     #[test]
     fn mesh_support_requires_both_feature_queries_to_confirm_support() {
         use super::MeshSupport;
@@ -302,6 +304,7 @@ pub(crate) mod tests {
 
 
 
+    use super::*;
 
 
 
@@ -1719,7 +1722,11 @@ mod withholding {
 
 #[cfg(test)]
 mod marks {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Direct3D::*;
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::s;
 
 
 

@@ -20,5 +20,6 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
 }

@@ -56,6 +56,8 @@ impl Pool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::collections::VecDeque;
     use super::*;
 
     const FRAME: Duration = Duration::from_millis(33);
